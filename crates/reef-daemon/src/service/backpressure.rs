@@ -16,8 +16,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use reef_api::error;
+use reef_api::v1;
 use reef_lib::error::{Classify, ErrorKind};
 use reef_lib::jj::conflict;
+use reef_lib::jj::rebase::{Action, RebaseMode, RebasePlan};
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::{ChangeIdHex, CommitIdHex, ReadonlyRepo};
 use tonic::Status;
@@ -47,6 +49,8 @@ pub(crate) enum Operation {
     Move,
     /// `EditFiles`.
     Edit,
+    /// `RebaseChange`.
+    Rebase,
 }
 
 impl Operation {
@@ -55,6 +59,7 @@ impl Operation {
             Self::Create => "create",
             Self::Move => "move",
             Self::Edit => "edit",
+            Self::Rebase => "rebase",
         }
     }
 }
@@ -157,6 +162,10 @@ struct Counted {
     incomplete: bool,
     /// `trunk()`'s commit and policy; read only when `from_base > 0`
     /// (outer `None`: not read; inner `None`: `trunk()` did not resolve).
+    #[expect(
+        clippy::option_option,
+        reason = "not read, and read from a trunk() that did not resolve, are different"
+    )]
     policy: Option<Option<(String, Option<PolicyFile>)>>,
 }
 
@@ -276,9 +285,14 @@ pub(super) async fn new_on(
     operation: Operation,
     arrived: Instant,
     agent: Option<String>,
-) -> Result<(), Status> {
+) -> Result<Option<v1::Operation>, Status> {
+    // A workspace that is not active cannot move or be edited; the write
+    // path refuses it with its own reason, which is the one callers know.
+    if operation != Operation::Create && target.active().is_none() {
+        return Ok(None);
+    }
     let needed = uses_working_copy(state, target, vec![revision.to_owned()]).await?;
-    snapshot_first(state, target, needed, arrived, agent).await?;
+    let snapshot = snapshot_first(state, target, needed, arrived, agent).await?;
     let head = state.reads.current(&target.handle).await.map_err(status)?;
     let read_target = target.clone();
     let revision = revision.to_owned();
@@ -286,15 +300,66 @@ pub(super) async fn new_on(
         .reads
         .run(&target.handle, move || async move {
             let scope = read_target.scope();
-            let resolved = revset::resolve_revision(&head, &revision, &scope)
-                .await
-                .map_err(status)?;
+            // A revision that does not resolve here (a colocated repository
+            // imports its refs inside the write) is the write's to refuse.
+            let resolved = match revset::resolve_revision(&head, &revision, &scope).await {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    tracing::debug!(%error, revision, "backpressure skipped: the revision does not resolve yet");
+                    return Ok(None);
+                }
+            };
             let revset = format!("::{} & mutable()", resolved.commit_id);
-            count(&head, &scope, resolved.commit_id, revset, None).await
+            count(&head, &scope, resolved.commit_id, revset, None)
+                .await
+                .map(Some)
         })
         .await
         .map_err(status)??;
-    judge(state, counted, operation).await
+    let Some(counted) = counted else {
+        return Ok(snapshot.operation);
+    };
+    judge(state, counted, operation).await?;
+    Ok(snapshot.operation)
+}
+
+/// Refuses a rebase onto a destination that brings unresolved conflicts,
+/// past the limit.
+pub(super) async fn rebase(
+    state: &AppState,
+    target: &Target,
+    plan: &RebasePlan,
+    mode: RebaseMode,
+) -> Result<(), Status> {
+    let destination = &plan.destination.commit_id;
+    let (base_revset, total_revset) = match &plan.action {
+        Action::UpToDate => return Ok(()),
+        Action::StartOn { .. } => (format!("::{destination} & mutable()"), None),
+        Action::Move { .. } => match mode {
+            RebaseMode::Source => (format!("::{destination} & mutable()"), None),
+            RebaseMode::Branch | RebaseMode::Children => {
+                let rev = &plan.commit_id;
+                (
+                    format!("::{destination} & mutable()"),
+                    Some(format!(
+                        "(::{destination} | ({destination}..{rev})) & mutable() ~ {rev}"
+                    )),
+                )
+            }
+        },
+    };
+    let head = state.reads.current(&target.handle).await.map_err(status)?;
+    let read_target = target.clone();
+    let base = destination.clone();
+    let counted = state
+        .reads
+        .run(&target.handle, move || async move {
+            let scope = read_target.scope();
+            count(&head, &scope, base, base_revset, total_revset).await
+        })
+        .await
+        .map_err(status)??;
+    judge(state, counted, Operation::Rebase).await
 }
 
 /// A change that would rest on more unresolved conflicts than the policy

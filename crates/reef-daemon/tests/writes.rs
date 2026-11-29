@@ -942,7 +942,9 @@ async fn every_operation_is_tagged() {
     let written = [
         (released.final_snapshot.unwrap(), "snapshot", Some("final")),
         (inspected, "snapshot", Some("explicit")),
-        (moved.final_snapshot.unwrap(), "snapshot", Some("move")),
+        // The backpressure check snapshots first for a working-copy start
+        // (R3.30); its snapshot is the move's final one.
+        (moved.final_snapshot.unwrap(), "snapshot", Some("explicit")),
         (moved.operation.unwrap(), "move-workspace", None),
         (created.operation.unwrap(), "create-workspace", None),
         (snapshot, "snapshot", Some("explicit")),

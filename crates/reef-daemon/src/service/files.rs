@@ -239,7 +239,7 @@ impl FileService for FilesHandler {
             None => EditTarget::Rewrite(String::new()),
         };
         if let EditTarget::NewOn(revision) = &edit_target {
-            super::backpressure::new_on(
+            let _ = super::backpressure::new_on(
                 &self.state,
                 &target,
                 revision,

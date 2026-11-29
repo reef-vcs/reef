@@ -429,7 +429,7 @@ impl WorkspaceService for WorkspacesService {
         };
         if let Start::NewOn(revision) = &start {
             let target = super::reading::target(&self.state, &request.repo, "")?;
-            super::backpressure::new_on(
+            let _ = super::backpressure::new_on(
                 &self.state,
                 &target,
                 revision,
@@ -863,7 +863,7 @@ impl WorkspaceService for WorkspacesService {
             Some(move_workspace_request::Target::NewOn(text)) => Start::NewOn(text),
             None => Start::Default,
         };
-        if let Start::NewOn(revision) = &start {
+        let checked_snapshot = if let Start::NewOn(revision) = &start {
             let target = super::reading::target(&self.state, &request.repo, &request.workspace)?;
             super::backpressure::new_on(
                 &self.state,
@@ -873,8 +873,10 @@ impl WorkspaceService for WorkspacesService {
                 arrived,
                 agent.clone(),
             )
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
         let moved = manager
             .move_to(record.id, start, missing_stores, agent.clone())
             .await
@@ -892,18 +894,33 @@ impl WorkspaceService for WorkspacesService {
             },
         )
         .await?;
-        let final_snapshot = written_operation(
-            &self.state,
-            record.repo_id,
-            moved.final_op_id.as_deref(),
-            Written {
-                kind: OperationKind::Snapshot,
-                snapshot: Some(SnapshotKind::Move),
-                workspace: Some(&workspace_id),
-                agent: agent.as_deref().unwrap_or(&record.owner),
-            },
-        )
-        .await?;
+        // The backpressure check snapshots the change the move leaves first
+        // (R3.30); when that recorded it, the move has nothing left to
+        // snapshot and reports the check's as its final one.
+        let checked = checked_snapshot.filter(|checked| {
+            moved
+                .final_op_id
+                .as_deref()
+                .is_none_or(|op| op == checked.id)
+        });
+        let final_snapshot = match (&moved.final_op_id, checked) {
+            (_, Some(checked)) => Some(checked),
+            (Some(op), None) => {
+                written_operation(
+                    &self.state,
+                    record.repo_id,
+                    Some(op),
+                    Written {
+                        kind: OperationKind::Snapshot,
+                        snapshot: Some(SnapshotKind::Move),
+                        workspace: Some(&workspace_id),
+                        agent: agent.as_deref().unwrap_or(&record.owner),
+                    },
+                )
+                .await?
+            }
+            (None, None) => None,
+        };
         Ok(Response::new(MoveWorkspaceResponse {
             workspace: Some(Workspace::from(WorkspaceView {
                 record: &moved.record,

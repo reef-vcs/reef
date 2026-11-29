@@ -907,7 +907,9 @@ async fn operations() {
         Some((OperationKind::ReleaseWorkspace, SnapshotKind::Unspecified)),
         released.then_some((OperationKind::Snapshot, SnapshotKind::Final)),
         Some((OperationKind::MoveWorkspace, SnapshotKind::Unspecified)),
-        moved.then_some((OperationKind::Snapshot, SnapshotKind::Move)),
+        // For a start that reads the working copy, the backpressure check
+        // snapshots first (R3.30), so the move reports that explicit one.
+        moved.then_some((OperationKind::Snapshot, SnapshotKind::Explicit)),
         explicit.then_some((OperationKind::Snapshot, SnapshotKind::Explicit)),
         Some((OperationKind::CreateWorkspace, SnapshotKind::Unspecified)),
     ]

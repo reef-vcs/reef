@@ -23,7 +23,8 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use reef_api::v1::{
     self, Change, CreateWorkspaceRequest, EditFilesRequest, GetChangeRequest, GetConflictRequest,
     GetWorkspaceRequest, ListChangesRequest, ListWorkspacesRequest, MoveWorkspaceRequest,
-    Workspace, create_workspace_request, edit_files_request, file_edit, move_workspace_request,
+    RebaseChangeRequest, RebaseMode, Workspace, create_workspace_request, edit_files_request,
+    file_edit, move_workspace_request,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
@@ -240,6 +241,14 @@ async fn workspaces(client: &Client, repo: &str) -> Vec<Workspace> {
         .unwrap()
 }
 
+/// Releases `ws` without a final snapshot, leaving its change.
+async fn release(client: &Client, ws: &Workspace) {
+    client
+        .release_workspace("", &ws.id, false, true)
+        .await
+        .unwrap();
+}
+
 fn of(ws: &Workspace) -> GetWorkspaceRequest {
     GetWorkspaceRequest {
         workspace: ws.id.clone(),
@@ -250,6 +259,8 @@ fn of(ws: &Workspace) -> GetWorkspaceRequest {
 /// One conflict introduced by `commit`, rebased onto a change outside the
 /// daemon, with the change that carries it.
 struct Stack {
+    x: Workspace,
+    y: Workspace,
     m: Workspace,
     x_change: String,
     y_change: String,
@@ -284,6 +295,8 @@ async fn scene(daemon: &TestDaemon, repo: &SyntheticRepo) -> Stack {
     assert!(introduced(client, &repo.id, &x1).await > 0, "{x1}");
     assert!(introduced(client, &repo.id, &y1).await > 0, "{y1}");
     Stack {
+        x,
+        y,
         m,
         x_change: x_change.change_id,
         y_change: y_change.change_id,
@@ -598,4 +611,126 @@ async fn resolving_the_oldest_lifts_the_refusal() {
     )
     .await
     .unwrap();
+}
+
+// 16. A rebase onto a destination with two unresolved conflicts is
+// refused, and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_onto_two_conflicts_is_refused() {
+    let (daemon, repo) = with_conflicts("").await;
+    let s = scene(&daemon, &repo).await;
+    let client = &daemon.client;
+    let c = create(client, &repo.id, "c@test", None).await.unwrap();
+    let c_change = write(client, &c, "g.txt", "g\n").await;
+    let error = client
+        .rebase_change(RebaseChangeRequest {
+            workspace: c.id.clone(),
+            revision: "@".to_owned(),
+            onto: s.y1.clone(),
+            skip_fetch: true,
+            ..RebaseChangeRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reason(&error),
+        (Code::FailedPrecondition, "CONFLICT_ANCESTORS".to_owned())
+    );
+    let meta = metadata(&error);
+    assert_eq!(meta["operation"], "rebase");
+    assert_eq!(meta["count"], "2");
+    assert_eq!(meta["commit_id"], s.y1);
+    assert_eq!(
+        change(client, &repo.id, &c_change.change_id)
+            .await
+            .commit_id,
+        c_change.commit_id
+    );
+}
+
+// 17. A rebase onto a clean destination is never refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_onto_a_clean_destination_is_never_refused() {
+    let (daemon, repo) = with_conflicts("").await;
+    let s = scene(&daemon, &repo).await;
+    let client = &daemon.client;
+    policy_on_main(
+        client,
+        &repo,
+        &format!("{OWNERS}[conflicts]\nancestors = 1\n"),
+    )
+    .await;
+    // The branch moves M, X and Y, whose workspaces must not be writing
+    // them.
+    release(client, &s.m).await;
+    release(client, &s.y).await;
+    release(client, &s.x).await;
+    let c = create(client, &repo.id, "c@test", None).await.unwrap();
+    let rebased = client
+        .rebase_change(RebaseChangeRequest {
+            workspace: c.id.clone(),
+            revision: s.y1.clone(),
+            onto: "main".to_owned(),
+            skip_fetch: true,
+            ..RebaseChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let moved: Vec<&str> = rebased
+        .rebased
+        .iter()
+        .map(|change| change.change_id.as_str())
+        .collect();
+    assert!(moved.contains(&s.x_change.as_str()), "{moved:?}");
+    assert!(moved.contains(&s.y_change.as_str()), "{moved:?}");
+}
+
+// 18. A branch rebase counts its own stack; the source mode moves only the
+// change, so its count is the destination's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_rebase_counts_its_own_stack() {
+    let (daemon, repo) = with_conflicts("").await;
+    let s = scene(&daemon, &repo).await;
+    let client = &daemon.client;
+    let p = create(client, &repo.id, "p@test", None).await.unwrap();
+    let p_change = write(client, &p, "h.txt", "one\nP-two\nthree\n").await;
+    let q = create(client, &repo.id, "q@test", None).await.unwrap();
+    let q_change = write(client, &q, "h.txt", "one\nQ-two\nthree\n").await;
+    let q1 = rebase(&repo.root, &q_change.commit_id, &p_change.commit_id);
+    assert!(introduced(client, &repo.id, &q1).await > 0, "{q1}");
+    let r = create(
+        client,
+        &repo.id,
+        "r@test",
+        Some(create_workspace_request::Start::NewOn(q1.clone())),
+    )
+    .await
+    .unwrap();
+    write(client, &r, "r.txt", "r\n").await;
+    // The branch moves P and Q, whose workspaces must not be writing them.
+    release(client, &p).await;
+    release(client, &q).await;
+    let branch = client
+        .rebase_change(RebaseChangeRequest {
+            workspace: r.id.clone(),
+            revision: "@".to_owned(),
+            onto: s.x1.clone(),
+            skip_fetch: true,
+            ..RebaseChangeRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&branch).1, "CONFLICT_ANCESTORS");
+    assert_eq!(metadata(&branch)["count"], "2");
+    client
+        .rebase_change(RebaseChangeRequest {
+            workspace: r.id.clone(),
+            revision: "@".to_owned(),
+            onto: s.x1.clone(),
+            mode: RebaseMode::Source.into(),
+            skip_fetch: true,
+            ..RebaseChangeRequest::default()
+        })
+        .await
+        .unwrap();
 }
