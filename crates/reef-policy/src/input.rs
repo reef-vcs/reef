@@ -49,8 +49,10 @@ pub struct Input {
     /// The batch the change lands in (R3.14): empty at the gate, in
     /// `EvaluatePolicy` and in simulation; set in a landing's evaluations.
     pub batch: Batch,
-    /// The stack the change lands in (R3.24). Empty outside a stack
-    /// judgment: `EvaluatePolicy` without `stack` and simulation.
+    /// The stack the change lands in (R3.24). `EvaluatePolicy` without
+    /// `stack` reports a one-change stack in the input it returns;
+    /// simulation leaves it empty, and the evaluator reads an empty stack
+    /// as a stack of one.
     pub stack: Stack,
 }
 
