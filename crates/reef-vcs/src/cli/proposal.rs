@@ -14,6 +14,7 @@ use reef_client::json::{
 };
 
 use super::advice::AdviceCtx;
+use super::ambient;
 use super::changes::short;
 use super::out::{TextRender, TextRow, block};
 use super::scope::{self, ScopeArgs};
@@ -58,6 +59,20 @@ impl From<ActorArg> for v1::TransitionActor {
             ActorArg::Human => Self::Human,
             ActorArg::Agent => Self::Agent,
         }
+    }
+}
+
+/// The actor a request declares (R3.21): `--actor` when given; otherwise
+/// `agent` when the environment names a coding agent (R3.44's harness table)
+/// and no agent name is set, so a harness agent without `REEF_AGENT` is not
+/// recorded as a person; otherwise nothing, and the daemon's default stands.
+pub(crate) fn declared_actor(flag: Option<ActorArg>, named: bool) -> v1::TransitionActor {
+    match flag {
+        Some(actor) => actor.into(),
+        None if !named && ambient::Ambient::current().harness.is_some() => {
+            v1::TransitionActor::Agent
+        }
+        None => v1::TransitionActor::Unspecified,
     }
 }
 
@@ -278,10 +293,7 @@ async fn transition(
         reason: flags.message.unwrap_or_default(),
         superseded_by,
         destination,
-        actor: flags
-            .actor
-            .map_or(v1::TransitionActor::Unspecified, v1::TransitionActor::from)
-            .into(),
+        actor: declared_actor(flags.actor, ctx.agent.is_some()).into(),
         skip_snapshot: false,
         stack,
     };

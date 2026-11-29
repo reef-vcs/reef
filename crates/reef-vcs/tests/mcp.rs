@@ -1934,3 +1934,70 @@ async fn ask_for_help_on_a_blocked_conflict_is_withdrawn_by_an_allow() {
     let after = mcp.ok("get_workspace", json!({})).await;
     assert_eq!(after["step"], "resolve", "{after}");
 }
+
+/// R3.21 test 19: `propose_change` and `land_change` declare `agent`, since
+/// MCP is the agent interface; `tools/list` stays the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_propose_and_land_declare_agent() {
+    let (daemon, repo) = fixture().await;
+    common::set_main_with_policy(&repo.root);
+    let mut root = server(&daemon, &repo.root).await;
+    let listed = root.request("tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, TOOLS);
+    let created = root.ok("create_workspace", json!({"new_on": "main"})).await;
+    let change = created["change_id"].as_str().unwrap().to_owned();
+    write(&created, "agent.txt", "agent\n");
+    let mut mcp = server(&daemon, &path(&created)).await;
+    mcp.ok("describe_change", json!({"description": "agent\n"}))
+        .await;
+    mcp.ok("propose_change", json!({"revision": "@"})).await;
+    let transitions = daemon
+        .client
+        .list_transitions(
+            v1::ListTransitionsRequest {
+                repo: repo.id.clone(),
+                changes: vec![change.clone()],
+                ..v1::ListTransitionsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    let proposed = transitions
+        .iter()
+        .find(|transition| transition.to() == v1::LifecycleState::Proposed)
+        .unwrap();
+    assert_eq!(
+        proposed.actor(),
+        v1::TransitionActor::Agent,
+        "{transitions:?}"
+    );
+
+    let landed = mcp.ok("land_change", json!({"revision": "@"})).await;
+    assert_eq!(landed["outcome"], "landed", "{landed}");
+    let landings = daemon
+        .client
+        .list_landings(
+            v1::ListLandingsRequest {
+                repo: repo.id.clone(),
+                changes: vec![change],
+                ..v1::ListLandingsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        landings[0].actor(),
+        v1::TransitionActor::Agent,
+        "{landings:?}"
+    );
+}

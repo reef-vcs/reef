@@ -24,7 +24,7 @@ use super::advice::AdviceCtx;
 use super::changes::short;
 use super::out::{TextRender, TextRow, block};
 use super::policy::{PolicySource, evaluation_of, render_rules};
-use super::proposal::ActorArg;
+use super::proposal::{ActorArg, declared_actor};
 use super::scope::{self, ScopeArgs};
 use super::{CliError, Ctx};
 
@@ -593,10 +593,7 @@ pub(crate) async fn land(ctx: &Ctx, args: LandArgs) -> Result<(), CliError> {
         revision: args.revision.clone(),
         expected_commit_id: args.expected_commit.unwrap_or_default(),
         wait_ms: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
-        actor: args
-            .actor
-            .map_or(v1::TransitionActor::Unspecified, v1::TransitionActor::from)
-            .into(),
+        actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         skip_snapshot: false,
     };
     let response = Box::pin(ctx.call_within(wait + ctx.timeout, ctx.client.land_change(request)))

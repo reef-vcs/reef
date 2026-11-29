@@ -3032,3 +3032,57 @@ async fn disk_shown_only_when_not_ok() {
     assert_eq!(refused["error"]["reason"], "DISK_SPACE_LOW", "{refused}");
     assert_eq!(next_of(&output), ["reef", "ws", "list"]);
 }
+
+/// R3.21 test 18: `reef propose` and `reef land` declare `agent` when the
+/// environment names a coding agent (R3.44's harness table, `AI_AGENT`) and
+/// no agent name is set, so a harness agent without `REEF_AGENT` is not
+/// recorded as a person; `--actor human` declares a person, and with no
+/// harness the default is a person.
+#[tokio::test(flavor = "multi_thread")]
+async fn land_and_propose_declare_agent_under_a_harness() {
+    let (daemon, repo) = with_repo().await;
+    common::set_main_with_policy(&repo.root);
+    for (index, (harness, actor, expected)) in [
+        (true, None, "agent"),
+        (true, Some("human"), "human"),
+        (false, None, "human"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let created = json(
+            &run(
+                reef(&daemon),
+                &["ws", "create", "--repo", &repo.id, "--new-on", "main"],
+            )
+            .await,
+        );
+        let path = PathBuf::from(created["path"].as_str().unwrap());
+        std::fs::write(path.join(format!("edit-{index}.txt")), "edit\n").unwrap();
+        let in_workspace = || {
+            let mut command = reef(&daemon);
+            command.current_dir(&path);
+            if harness {
+                command.env("AI_AGENT", "claude-code_2-1-316_agent");
+            }
+            command
+        };
+        let mut args = vec!["propose"];
+        if let Some(actor) = actor {
+            args.extend(["--actor", actor]);
+        }
+        json(&run(in_workspace(), &args).await);
+        let proposal = json(&run(in_workspace(), &["-o", "json", "proposal", "show", "@"]).await);
+        assert_eq!(proposal["transitions"][0]["to"], "proposed", "{proposal}");
+        assert_eq!(proposal["transitions"][0]["actor"], expected, "{proposal}");
+
+        let mut args = vec!["land", "--no-wait"];
+        if let Some(actor) = actor {
+            args.extend(["--actor", actor]);
+        }
+        let landed = json(&run(in_workspace(), &args).await);
+        let id = landed["id"].as_str().unwrap().to_owned();
+        let shown = json(&run(in_workspace(), &["-o", "json", "landing", "show", &id]).await);
+        assert_eq!(shown["actor"], expected, "{shown}");
+    }
+}
