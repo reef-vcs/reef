@@ -26,6 +26,7 @@ use crate::landing::messages::{
     batch_message, destination_push_message, fill_pushes, landing_message, landing_push, outcome_of,
 };
 use crate::landing::{LandRequest, LandingError};
+use crate::model::Timestamp;
 
 const LIST_LANDINGS: &str = "/reef.api.v1.LandingService/ListLandings";
 const LIST_BATCHES: &str = "/reef.api.v1.LandingService/ListBatches";
@@ -159,7 +160,8 @@ impl LandingService for LandingHandler {
         };
         let mut change = outcome.change.as_ref().map(convert::change);
         crate::lifecycle::messages::fill(state, target.repo.id, change.iter_mut(), None).await;
-        let mut landing = landing_message(&outcome.landing, true);
+        let now = Timestamp::now();
+        let mut landing = landing_message(&outcome.landing, true, now);
         // A landing onto a pushing destination waits, within its own wait,
         // for the push that carries it (R3.17); its outcome is the
         // landing's either way.
@@ -184,7 +186,7 @@ impl LandingService for LandingHandler {
         let mut stack: Vec<v1::Landing> = outcome
             .stack
             .iter()
-            .map(|member| landing_message(member, true))
+            .map(|member| landing_message(member, true, now))
             .collect();
         fill_pushes(
             state,
@@ -251,7 +253,8 @@ impl LandingService for LandingHandler {
         } else {
             String::new()
         };
-        let mut message = landing_message(&landing, true);
+        let now = Timestamp::now();
+        let mut message = landing_message(&landing, true, now);
         fill_pushes(state, [(&landing.row, &mut message)]);
         let members = match &landing.row.stack {
             Some(stack) => state
@@ -265,7 +268,7 @@ impl LandingService for LandingHandler {
         };
         let mut stack: Vec<v1::Landing> = members
             .iter()
-            .map(|member| landing_message(member, true))
+            .map(|member| landing_message(member, true, now))
             .collect();
         fill_pushes(
             state,
@@ -299,6 +302,18 @@ impl LandingService for LandingHandler {
             },
         )
         .map_err(status)?;
+        if request.queue_order {
+            if request.finished_after.is_some() {
+                return Err(status(LandingError::QueueOrder("finished_after")));
+            }
+            if request
+                .outcomes
+                .iter()
+                .any(|value| *value != i32::from(v1::LandingOutcome::Queued))
+            {
+                return Err(status(LandingError::QueueOrder("outcomes")));
+            }
+        }
         let target = target(state, &request.repo, "")?;
         let mut outcomes = Vec::new();
         for value in &request.outcomes {
@@ -315,46 +330,84 @@ impl LandingService for LandingHandler {
                 })
             })?);
         }
-        let filter = crate::db::LandingFilter {
-            destinations: request.destinations.clone(),
-            outcomes,
-            changes,
-            finished_after: request
-                .finished_after
-                .as_ref()
-                .map(|after| crate::model::Timestamp(millis(after))),
-        };
-        let cursor = match page.cursor() {
-            None => None,
-            Some(text) => {
-                let (at, id) = text.split_once(':').ok_or_else(bad_token)?;
-                Some((
-                    crate::model::Timestamp(at.parse::<i64>().map_err(|_| bad_token())?),
-                    id.to_owned(),
-                ))
-            }
-        };
         let size = page.size();
-        let mut rows = state
-            .db
-            .landing_page(
-                target.repo.id,
-                &filter,
-                cursor.as_ref().map(|(at, id)| (*at, id.as_str())),
-                size + 1,
-            )
-            .map_err(status)?;
+        let now;
+        let mut rows;
+        if request.queue_order {
+            let (at, after) = match page.cursor() {
+                None => (Timestamp::now(), None),
+                Some(text) => {
+                    let (at, effective, created_at, id) = parse_queue_cursor(text)?;
+                    (at, Some((std::cmp::Reverse(effective), created_at, id)))
+                }
+            };
+            now = at;
+            let mut open = state.db.open_landings(target.repo.id).map_err(status)?;
+            open.retain(|landing| {
+                (request.destinations.is_empty()
+                    || request
+                        .destinations
+                        .iter()
+                        .any(|destination| destination == &landing.row.destination))
+                    && (changes.is_empty()
+                        || landing.changes.iter().any(|change| {
+                            changes
+                                .iter()
+                                .any(|prefix| change.change_id.starts_with(prefix.as_str()))
+                        }))
+                    && after.as_ref().is_none_or(|after| {
+                        crate::landing::priority::queue_key(landing, now) > *after
+                    })
+            });
+            open.sort_by_cached_key(|landing| crate::landing::priority::queue_key(landing, now));
+            rows = open;
+        } else {
+            now = Timestamp::now();
+            let filter = crate::db::LandingFilter {
+                destinations: request.destinations.clone(),
+                outcomes,
+                changes,
+                finished_after: request
+                    .finished_after
+                    .as_ref()
+                    .map(|after| Timestamp(millis(after))),
+            };
+            let cursor = match page.cursor() {
+                None => None,
+                Some(text) => {
+                    let (at, id) = text.split_once(':').ok_or_else(bad_token)?;
+                    Some((
+                        Timestamp(at.parse::<i64>().map_err(|_| bad_token())?),
+                        id.to_owned(),
+                    ))
+                }
+            };
+            rows = state
+                .db
+                .landing_page(
+                    target.repo.id,
+                    &filter,
+                    cursor.as_ref().map(|(at, id)| (*at, id.as_str())),
+                    size + 1,
+                )
+                .map_err(status)?;
+        }
         let more = rows.len() > size;
         rows.truncate(size);
         let next_page_token = match (more, rows.last()) {
             (true, Some(last)) => {
-                page.token_at(&format!("{}:{}", last.row.created_at.0, last.row.id), "")
+                let cursor = if request.queue_order {
+                    queue_cursor(now, last)
+                } else {
+                    format!("{}:{}", last.row.created_at.0, last.row.id)
+                };
+                page.token_at(&cursor, "")
             }
             _ => String::new(),
         };
         let mut landings = rows
             .iter()
-            .map(|landing| landing_message(landing, false))
+            .map(|landing| landing_message(landing, false, now))
             .collect::<Vec<v1::Landing>>();
         fill_pushes(
             state,
@@ -428,14 +481,14 @@ impl LandingService for LandingHandler {
             finished_after: request
                 .finished_after
                 .as_ref()
-                .map(|after| crate::model::Timestamp(millis(after))),
+                .map(|after| Timestamp(millis(after))),
         };
         let cursor = match page.cursor() {
             None => None,
             Some(text) => {
                 let (at, id) = text.split_once(':').ok_or_else(bad_token)?;
                 Some((
-                    crate::model::Timestamp(at.parse::<i64>().map_err(|_| bad_token())?),
+                    Timestamp(at.parse::<i64>().map_err(|_| bad_token())?),
                     id.to_owned(),
                 ))
             }
@@ -623,5 +676,105 @@ impl LandingService for LandingHandler {
             push: Some(destination_push_message(&row)),
             operation,
         }))
+    }
+}
+
+/// The cursor of a `queue_order` page: the instant it orders at, the last
+/// row's effective priority, its `created_at` and its id (R3.34).
+fn queue_cursor(now: Timestamp, landing: &crate::db::StoredLanding) -> String {
+    let effective = crate::landing::priority::effective(
+        crate::landing::priority::Priority::of_row(&landing.row).base(),
+        landing.row.created_at,
+        now,
+    );
+    format!(
+        "{}:{}:{}:{}",
+        now.0, effective, landing.row.created_at.0, landing.row.id
+    )
+}
+
+/// [`queue_cursor`] read back; anything else is `INVALID_PAGE_TOKEN`.
+fn parse_queue_cursor(text: &str) -> Result<(Timestamp, i64, Timestamp, String), Status> {
+    let mut parts = text.splitn(4, ':');
+    let now = parts.next().ok_or_else(bad_token)?;
+    let effective = parts.next().ok_or_else(bad_token)?;
+    let created_at = parts.next().ok_or_else(bad_token)?;
+    let id = parts.next().ok_or_else(bad_token)?;
+    Ok((
+        Timestamp(now.parse().map_err(|_| bad_token())?),
+        effective.parse().map_err(|_| bad_token())?,
+        Timestamp(created_at.parse().map_err(|_| bad_token())?),
+        id.to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::LandingRow;
+    use crate::model::RepoId;
+
+    fn landing(id: &str, created: Timestamp) -> crate::db::StoredLanding {
+        crate::db::StoredLanding {
+            row: LandingRow {
+                repo_id: RepoId::generate(),
+                id: id.to_owned(),
+                destination: "main".to_owned(),
+                destination_before: None,
+                destination_after: None,
+                outcome: "queued".to_owned(),
+                reason: None,
+                message: None,
+                policy_commit: None,
+                policy_blob: None,
+                policy_sha256: None,
+                attempts: 1,
+                enqueue_operation_id: None,
+                operation_id: None,
+                operation_collected: false,
+                agent: None,
+                actor: None,
+                identity_name: None,
+                remote_token: None,
+                remote_token_name: None,
+                web_session: None,
+                created_at: created,
+                finished_at: None,
+                batch_id: None,
+                history: None,
+                pushed_at: None,
+                push_operation_id: None,
+                stack: None,
+                stack_position: None,
+                automatic_key: None,
+                priority_add: 0,
+                priority_human: reef_policy::DEFAULT_HUMAN_PRIORITY,
+                waiting: String::new(),
+                priority_rules: Vec::new(),
+            },
+            changes: Vec::new(),
+            pinned: Vec::new(),
+        }
+    }
+
+    // Test 2.
+    #[test]
+    fn queue_cursor_round_trips() {
+        let now = Timestamp(2_000 * 60_000);
+        let row = landing("lnd_0000000000000001", Timestamp(now.0 - 2 * 60_000));
+        let (at, effective, created_at, id) = parse_queue_cursor(&queue_cursor(now, &row)).unwrap();
+        assert_eq!(at, now);
+        assert_eq!(effective, 2);
+        assert_eq!(created_at, row.row.created_at);
+        assert_eq!(id, row.row.id);
+
+        for text in ["x", "1:2:3", "1:a:3:lnd_x"] {
+            let error = parse_queue_cursor(text).unwrap_err();
+            assert_eq!(
+                crate::error::detail_of(&error).unwrap().reason,
+                reef_api::error::INVALID_PAGE_TOKEN,
+                "{text}"
+            );
+        }
     }
 }

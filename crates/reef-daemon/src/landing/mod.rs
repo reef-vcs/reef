@@ -23,7 +23,7 @@ mod batch;
 mod history;
 pub(crate) mod instruct;
 pub mod messages;
-mod priority;
+pub(crate) mod priority;
 pub(crate) mod push;
 mod stack_input;
 mod touch;
@@ -286,6 +286,10 @@ pub enum LandingError {
     /// A wait over [`MAX_WAIT`].
     #[error("wait_ms is at most {}", MAX_WAIT.as_millis())]
     InvalidWait,
+    /// `ListLandings` with `queue_order` and a filter only the default order
+    /// takes (R3.34).
+    #[error("queue_order lists only queued landings: leave {0} unset")]
+    QueueOrder(&'static str),
     /// No landing has the id, or the change has none.
     #[error("no landing {0}")]
     NotFound(String),
@@ -348,7 +352,7 @@ impl Classify for LandingError {
             | Self::StackDestinationMismatch { .. }
             | Self::IdentityUnset { .. } => ErrorKind::Conflict,
             Self::QueueFull => ErrorKind::Unavailable,
-            Self::InvalidWait | Self::Selector => ErrorKind::InvalidArgument,
+            Self::InvalidWait | Self::Selector | Self::QueueOrder(_) => ErrorKind::InvalidArgument,
             Self::NotFound(_) | Self::BatchNotFound(_) => ErrorKind::NotFound,
             Self::Revision(error) => error.kind(),
             Self::Rewrite(error) => error.kind(),
@@ -440,10 +444,13 @@ impl Advise for LandingError {
             ))),
             Self::QueueFull => Some(Advice::run(
                 "Wait for queued landings to finish.",
-                ["reef", "landing", "list", "--outcome", "queued"],
+                ["reef", "landing", "list", "--queue"],
             )),
             Self::InvalidWait => Some(Advice::hint(
                 "Wait at most ten minutes; poll with `reef landing show`.",
+            )),
+            Self::QueueOrder(_) => Some(Advice::hint(
+                "List the queue alone (`reef landing list --queue`), or drop --queue to filter by outcome or finish time.",
             )),
             Self::NotFound(_) => Some(Advice::run(
                 "List the repository's landings.",
@@ -536,6 +543,10 @@ impl LandingError {
             Self::InvalidWait => (
                 reason::INVALID_WAIT,
                 vec![("max", MAX_WAIT.as_millis().to_string())],
+            ),
+            Self::QueueOrder(field) => (
+                reason::INVALID_QUEUE_ORDER,
+                vec![("field", (*field).to_owned())],
             ),
             Self::BatchNotFound(what) => (
                 reason::BATCH_NOT_FOUND,

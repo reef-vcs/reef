@@ -22,8 +22,9 @@ use reef_api::v1::{
     self, AddEvidenceRequest, ClaimJobRequest, CompleteJobRequest, CreateIdentityRequest,
     EditFilesRequest, ExecutorInfo, FileEdit, GetBatchRequest, GetLandingRequest,
     IdentityKind as Kind, JobOutcome, LandChangeRequest, LandingOutcome as Outcome,
-    LandingReason as Reason, ListBatchesRequest, ListJobsRequest, OperationKind, ReadFileRequest,
-    SignedEvidence, TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
+    LandingReason as Reason, ListBatchesRequest, ListJobsRequest, ListLandingsRequest,
+    ListOperationsRequest, OperationFilter, OperationKind, ReadFileRequest, SignedEvidence,
+    TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
 };
 use reef_daemon::client::Client;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
@@ -866,6 +867,98 @@ async fn withdrawn_member_reforms() {
     daemon.stop().await;
 }
 
+// 4. An open batch reads as the landing page draws it: its members carry
+// their batch and position, and the batch is the one `ListBatches` returns
+// with the operation that wrote its trial. Protects
+// `web/src/views/pipeline-logic.ts`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_batch_reads_as_the_landing_page_draws_it() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(2, "1m", "")).await;
+    let key = trusted_key(client).await;
+    // Agents' changes fill the batch of two at once; no executor runs.
+    let one = queue(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")], &key).await;
+    let two = queue(client, &repo.id, &main.commit_id, &[("b.txt", "b\n")], &key).await;
+    let batch = batch_until(client, &repo.id, |batch| {
+        batch.trials.iter().any(|trial| !trial.job_ids.is_empty())
+    })
+    .await;
+
+    let queued = client
+        .list_landings(
+            ListLandingsRequest {
+                repo: repo.id.clone(),
+                queue_order: true,
+                ..ListLandingsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued.items.len(), 2, "{:#?}", queued.items);
+    for landing in &queued.items {
+        assert_eq!(landing.batch_id, batch.id, "{landing:#?}");
+        let position = batch
+            .members
+            .iter()
+            .find(|member| member.landing_id == landing.id)
+            .map(|member| member.position)
+            .unwrap();
+        assert_eq!(landing.changes[0].batch_position, position, "{landing:#?}");
+    }
+    assert!(
+        queued
+            .items
+            .iter()
+            .any(|landing| landing.changes[0].change_id == one.change_id)
+    );
+    assert!(
+        queued
+            .items
+            .iter()
+            .any(|landing| landing.changes[0].change_id == two.change_id)
+    );
+
+    let listed = client
+        .list_batches(
+            ListBatchesRequest {
+                repo: repo.id.clone(),
+                finished_after: Some(prost_types::Timestamp::from(
+                    now() - Duration::from_secs(3_600),
+                )),
+                page_size: 11,
+                ..ListBatchesRequest::default()
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.items[0].id, batch.id);
+    assert_eq!(listed.items[0].state(), v1::BatchState::Testing);
+
+    let operations = client
+        .list_operations_limited(
+            ListOperationsRequest {
+                repo: repo.id.clone(),
+                filter: Some(OperationFilter {
+                    kinds: vec![OperationKind::Batch as i32],
+                    ..OperationFilter::default()
+                }),
+                ..ListOperationsRequest::default()
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        operations.items[0].batch_id, batch.id,
+        "{:#?}",
+        operations.items[0]
+    );
+    daemon.stop().await;
+}
+
 /// The change's landing as it is, queued or finished.
 async fn landing_of(client: &Client, repo: &str, change: &str) -> v1::Landing {
     client
@@ -1121,6 +1214,228 @@ async fn a_person_lands_first() {
     let a2_landing = landing_of(client, &repo.id, &a2.change_id).await;
     assert_eq!(a2_landing.priority, 0, "{a2_landing:#?}");
     assert!(a2_landing.waiting.is_empty(), "{a2_landing:#?}");
+}
+
+// 3. `queue_order` lists the queue in the worker's order, paged at one
+// instant, with each landing's effective priority.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario end to end: the queue, its pages, the refusals, then the worker's order"
+)]
+async fn the_queue_reads_in_the_workers_order() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(1, "0s", "")).await;
+    let key = trusted_key(client).await;
+    // A fast-forward, which lands with no job.
+    let c0 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c0.txt", "c0\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    assert_eq!(
+        finished(client, &repo.id, &c0.change_id).await.outcome(),
+        Outcome::Landed
+    );
+    // It is rebased, its batch asks for `test`, and no executor runs yet, so
+    // it waits in its batch.
+    let c1 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c1.txt", "c1\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let a2 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a2.txt", "a2\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let a3 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a3.txt", "a3\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let h = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("h.txt", "h\n")],
+        &key,
+        v1::TransitionActor::Human,
+    )
+    .await;
+
+    let request = ListLandingsRequest {
+        repo: repo.id.clone(),
+        queue_order: true,
+        page_size: 2,
+        ..ListLandingsRequest::default()
+    };
+    let first = client.list_landings_page(request.clone()).await.unwrap();
+    let ids = |landings: &[v1::Landing]| {
+        landings
+            .iter()
+            .map(|landing| landing.changes[0].change_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&first.landings),
+        [h.change_id.clone(), c1.change_id.clone()]
+    );
+    assert_ne!(first.next_page_token, "");
+    assert_eq!(first.landings[0].effective_priority, Some(100));
+    assert_eq!(first.landings[0].priority, 100);
+    assert_eq!(first.landings[1].effective_priority, Some(0));
+    assert_eq!(first.landings[1].priority, 0);
+    let second = client
+        .list_landings_page(ListLandingsRequest {
+            page_token: first.next_page_token.clone(),
+            ..request.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&second.landings),
+        [a2.change_id.clone(), a3.change_id.clone()]
+    );
+    assert_eq!(second.next_page_token, "");
+    assert!(
+        second
+            .landings
+            .iter()
+            .all(|landing| landing.effective_priority == Some(0))
+    );
+
+    // Only QUEUED, said explicitly, is the same four in the same order.
+    let queued = client
+        .list_landings(
+            ListLandingsRequest {
+                outcomes: vec![Outcome::Queued as i32],
+                ..request.clone()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&queued.items),
+        [
+            h.change_id.clone(),
+            c1.change_id.clone(),
+            a2.change_id.clone(),
+            a3.change_id.clone()
+        ]
+    );
+
+    let other_outcome = client
+        .list_landings(
+            ListLandingsRequest {
+                outcomes: vec![Outcome::Landed as i32],
+                ..request.clone()
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(other_outcome.reason(), "INVALID_QUEUE_ORDER");
+    assert_eq!(
+        other_outcome.metadata().get("field").map(String::as_str),
+        Some("outcomes")
+    );
+    let finish_bound = client
+        .list_landings(
+            ListLandingsRequest {
+                finished_after: Some(prost_types::Timestamp::from(
+                    now() - Duration::from_secs(3_600),
+                )),
+                ..request
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(finish_bound.reason(), "INVALID_QUEUE_ORDER");
+    assert_eq!(
+        finish_bound.metadata().get("field").map(String::as_str),
+        Some("finished_after")
+    );
+
+    // The default order stays newest first, and a queued landing carries
+    // its effective priority there too.
+    let newest = client
+        .list_landings(
+            ListLandingsRequest {
+                repo: repo.id.clone(),
+                ..ListLandingsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(newest.items[0].changes[0].change_id, h.change_id);
+    for landing in &newest.items {
+        let change = &landing.changes[0].change_id;
+        if *change == c0.change_id {
+            assert_eq!(landing.effective_priority, None, "{landing:#?}");
+        } else {
+            assert!(landing.effective_priority.is_some(), "{landing:#?}");
+        }
+    }
+    assert_eq!(
+        landing_of(client, &repo.id, &h.change_id)
+            .await
+            .effective_priority,
+        Some(100)
+    );
+
+    // The worker lands the queue in the order `queue_order` gave, without
+    // the change its batch already holds.
+    let executor = Executor::start(client, &repo.id, trusted_key(client).await, 0);
+    for change in [&c1, &h, &a2, &a3] {
+        assert_eq!(
+            finished(client, &repo.id, &change.change_id)
+                .await
+                .outcome(),
+            Outcome::Landed,
+            "{}",
+            change.change_id
+        );
+    }
+    executor.stop().await;
+    let batches = batches_in_order(client, &repo.id).await;
+    assert_eq!(
+        batches,
+        [
+            vec![c0.change_id.clone()],
+            vec![c1.change_id.clone()],
+            vec![h.change_id.clone()],
+            vec![a2.change_id.clone()],
+            vec![a3.change_id.clone()],
+        ]
+    );
+    assert_eq!(
+        landing_of(client, &repo.id, &h.change_id)
+            .await
+            .effective_priority,
+        None
+    );
+    daemon.stop().await;
 }
 
 // 12. A priority rule orders the queue.
