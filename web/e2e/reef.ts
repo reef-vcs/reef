@@ -19,9 +19,23 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
 
 const run = promisify(execFile);
+
+/** Nothing scrolls sideways on `page`, scrolled as far right as it goes. */
+export async function noSidewaysScroll(page: Page, where: string) {
+  const widths = await page.evaluate(() => {
+    const y = window.scrollY;
+    window.scrollTo(1_000, y);
+    const scrolled = window.scrollX;
+    window.scrollTo(0, y);
+    const page = document.documentElement;
+    return { scrolled, content: page.scrollWidth, view: page.clientWidth };
+  });
+  expect(widths.scrolled, where).toBe(0);
+  expect(widths.content, where).toBeLessThanOrEqual(widths.view);
+}
 
 /** `web/`. */
 export const WEB_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
