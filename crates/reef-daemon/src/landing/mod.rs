@@ -58,7 +58,7 @@ use self::priority::{Priority, Waiting};
 pub(crate) use automatic::start as start_automatic;
 pub use automatic::{
     Automatic, MAX_OPEN_JOBS as AUTOMATIC_MAX_OPEN_JOBS, PER_PASS as AUTOMATIC_PER_PASS,
-    PROPOSAL_PRIORITY, State as AutomaticState, Status as AutomaticStatus,
+    State as AutomaticState, Status as AutomaticStatus,
 };
 pub use batch::{AGENT as BATCH_AGENT, BATCH_QUEUE_TIMEOUT, MAX_TRIAL_ATTEMPTS};
 pub use push::Pushes;
@@ -1181,10 +1181,11 @@ pub(crate) fn decision_text(decision: Decision) -> &'static str {
     }
 }
 
-/// Who `request` is, as a landing records it.
-fn requester(state: &AppState, request: &LandRequest) -> Requester {
-    let (agent, remote_name, web) = crate::lifecycle::caller_parts(request.agent.as_deref());
-    let actor = if request.remote.is_some() {
+/// The actor `request` declares, as the landing records it: a remote call
+/// is an agent's; otherwise the declared actor, else an agent's when a
+/// `reef-agent` name is set, else a person's (R3.21).
+fn declared_actor(request: &LandRequest, agent: Option<&str>) -> Actor {
+    if request.remote.is_some() {
         Actor::Agent
     } else {
         request.actor.unwrap_or(if agent.is_some() {
@@ -1192,7 +1193,21 @@ fn requester(state: &AppState, request: &LandRequest) -> Requester {
         } else {
             Actor::Human
         })
-    };
+    }
+}
+
+/// Whether `request` is a person's: through the web UI, or a local call
+/// that declares `human` or declares nothing with no agent name, the same
+/// rule as [`Requester::is_person`] (R3.21).
+fn person_request(request: &LandRequest) -> bool {
+    let (agent, _, web) = crate::lifecycle::caller_parts(request.agent.as_deref());
+    web.is_some() || declared_actor(request, agent.as_deref()) == Actor::Human
+}
+
+/// Who `request` is, as a landing records it.
+fn requester(state: &AppState, request: &LandRequest) -> Requester {
+    let (agent, remote_name, web) = crate::lifecycle::caller_parts(request.agent.as_deref());
+    let actor = declared_actor(request, agent.as_deref());
     let (identity_id, identity_name, session_id) =
         crate::lifecycle::identity_for(state, request.workspace.as_ref(), request.remote.as_ref());
     let remote = request
@@ -1386,6 +1401,7 @@ pub async fn land_change(
         info.change_id.as_str(),
         started + wait,
         !wait.is_zero(),
+        person_request(&request),
     )
     .await
     {
