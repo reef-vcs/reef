@@ -9,6 +9,13 @@ use crate::env;
 use crate::format::{Policy, Tier};
 use crate::input::ConflictInput;
 
+/// How many unresolved conflicts a change may rest on through Reef
+/// (R3.30): `[conflicts] ancestors`, [`DEFAULT_ANCESTORS`] when absent.
+pub const ANCESTORS: std::ops::RangeInclusive<i64> = 0..=32;
+
+/// `[conflicts] ancestors` when the table does not set it (R3.30).
+pub const DEFAULT_ANCESTORS: u32 = 1;
+
 /// What the policy says for one conflict.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +87,12 @@ impl Policy {
             rule: None,
         })
     }
+
+    /// How many unresolved conflicts a change may rest on through Reef
+    /// (R3.30): `[conflicts] ancestors`, else [`DEFAULT_ANCESTORS`].
+    pub fn conflict_ancestors(&self) -> u32 {
+        self.conflicts.ancestors
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +123,25 @@ mod tests {
             (decision.tier, decision.attempts, decision.rule),
             (Tier::Approve, 3, None)
         );
+    }
+
+    #[test]
+    fn ancestors_default_to_one() {
+        let policy = Policy::load(BASE.as_bytes()).unwrap();
+        assert_eq!(policy.conflict_ancestors(), DEFAULT_ANCESTORS);
+        let policy =
+            Policy::load(format!("{BASE}[conflicts]\ntier = \"ask\"\n").as_bytes()).unwrap();
+        assert_eq!(policy.conflict_ancestors(), DEFAULT_ANCESTORS);
+    }
+
+    #[test]
+    fn ancestors_are_read() {
+        let policy =
+            Policy::load(format!("{BASE}[conflicts]\nancestors = 0\n").as_bytes()).unwrap();
+        assert_eq!(policy.conflict_ancestors(), 0);
+        let policy =
+            Policy::load(format!("{BASE}[conflicts]\nancestors = 32\n").as_bytes()).unwrap();
+        assert_eq!(policy.conflict_ancestors(), 32);
     }
 
     #[test]

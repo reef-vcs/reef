@@ -223,6 +223,9 @@ struct Conflicts {
     tier: Option<String>,
     /// 1 to 20; default 3.
     attempts: Option<u32>,
+    /// 0 to 32; default 1: how many unresolved conflicts a change may rest
+    /// on through Reef (R3.30).
+    ancestors: Option<u32>,
     #[serde(default)]
     rule: Vec<ConflictRule>,
 }

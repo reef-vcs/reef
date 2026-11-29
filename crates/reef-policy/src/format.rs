@@ -238,6 +238,7 @@ struct RawSignoff {
 struct RawConflicts {
     tier: Option<Text>,
     attempts: Option<Spanned<i64>>,
+    ancestors: Option<Spanned<i64>>,
     #[serde(default)]
     rule: Vec<Spanned<RawConflictRule>>,
 }
@@ -780,6 +781,7 @@ impl Tier {
 pub(crate) struct Conflicts {
     pub(crate) tier: Tier,
     pub(crate) attempts: i64,
+    pub(crate) ancestors: u32,
     pub(crate) rules: Vec<ConflictRule>,
 }
 
@@ -1805,6 +1807,7 @@ impl Loader<'_> {
             None => Conflicts {
                 tier: DEFAULT_TIER,
                 attempts: DEFAULT_ATTEMPTS,
+                ancestors: crate::conflict::DEFAULT_ANCESTORS,
                 rules: Vec::new(),
             },
             Some(conflicts) => {
@@ -1813,6 +1816,9 @@ impl Loader<'_> {
                 let attempts = self
                     .attempts(conflicts.attempts.as_ref())
                     .unwrap_or(DEFAULT_ATTEMPTS);
+                let ancestors = self
+                    .ancestors(conflicts.ancestors.as_ref())
+                    .unwrap_or(crate::conflict::DEFAULT_ANCESTORS);
                 let mut rules = Vec::new();
                 for (index, rule) in conflicts.rule.iter().enumerate() {
                     let at = rule.span().start;
@@ -1833,6 +1839,7 @@ impl Loader<'_> {
                 Conflicts {
                     tier,
                     attempts,
+                    ancestors,
                     rules,
                 }
             }
@@ -2085,6 +2092,26 @@ impl Loader<'_> {
                     attempts.get_ref(),
                     ATTEMPTS.start(),
                     ATTEMPTS.end()
+                ),
+            );
+            None
+        }
+    }
+
+    fn ancestors(&mut self, ancestors: Option<&Spanned<i64>>) -> Option<u32> {
+        let ancestors = ancestors?;
+        if crate::conflict::ANCESTORS.contains(ancestors.get_ref()) {
+            u32::try_from(*ancestors.get_ref()).ok()
+        } else {
+            self.at(
+                "conflicts",
+                "ancestors",
+                ancestors.span().start,
+                format!(
+                    "{} is not from {} to {}",
+                    ancestors.get_ref(),
+                    crate::conflict::ANCESTORS.start(),
+                    crate::conflict::ANCESTORS.end()
                 ),
             );
             None
@@ -2437,6 +2464,18 @@ message = "every commit of the change has a signed, bound provenance record"
         one(
             &with("[conflicts]\n[[conflicts.rule]]\nattempts = 0\n"),
             "is not from 1 to 20",
+        );
+        one(
+            &with("[conflicts]\nancestors = 33\n"),
+            "is not from 0 to 32",
+        );
+        one(
+            &with("[conflicts]\nancestors = -1\n"),
+            "is not from 0 to 32",
+        );
+        one(
+            &with("[conflicts]\n[[conflicts.rule]]\nancestors = 2\n"),
+            "unknown field",
         );
         one(
             &with("[attestors.ci]\nidentities = [\"a\"]\nactors = [\"robot\"]\n"),
