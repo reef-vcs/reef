@@ -48,4 +48,5 @@ Errors: `{"error": {kind, reason, message, hint, next}}`. Exit 0 ok,
 Revisions are jj revsets. To finish, follow `reef here`'s `next`: describe it, then
 `reef propose` and `reef land` where a policy lands changes, else `reef publish` to a git
 branch. `reef rebase` brings it onto trunk; `reef conflict show` explains a conflict.
+`reef explain <file> --lines N` names the change, agent and instruction behind a line.
 `reef ask -m why --tried what --wait 10m` asks a person.

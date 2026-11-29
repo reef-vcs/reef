@@ -30,7 +30,7 @@ mod env;
 mod error;
 mod evidence;
 mod executor;
-mod explain;
+pub(crate) mod explain;
 mod file;
 pub(crate) mod guide;
 pub(crate) mod heartbeat;

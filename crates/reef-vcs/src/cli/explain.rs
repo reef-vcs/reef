@@ -195,7 +195,10 @@ pub(crate) struct Explained {
     pub(crate) at_operation: Option<String>,
 }
 
-fn explanation_of(change: &v1::ChangeExplanation, touches: Vec<SymbolTouch>) -> Explanation {
+pub(crate) fn explanation_of(
+    change: &v1::ChangeExplanation,
+    touches: Vec<SymbolTouch>,
+) -> Explanation {
     Explanation {
         change_id_reverse_hex: json::reverse_hex(&change.change_id),
         change_id: change.change_id.clone(),
@@ -220,6 +223,68 @@ fn explanation_of(change: &v1::ChangeExplanation, touches: Vec<SymbolTouch>) -> 
         evidence: change.evidence.iter().map(json::Evidence::from).collect(),
         evidence_total: change.evidence_total,
         touches,
+    }
+}
+
+/// A lines answer as [`Explained`].
+pub(crate) fn explained_lines(
+    answer: v1::ExplainLinesResponse,
+    at_operation: Option<String>,
+) -> Explained {
+    Explained {
+        commit_id: Some(answer.commit_id),
+        path: Some(answer.path),
+        line_count: Some(answer.line_count),
+        spans: answer
+            .spans
+            .iter()
+            .map(|span| Span {
+                start_line: span.start_line,
+                end_line: span.end_line,
+                commit_id: span.commit_id.clone(),
+                change_id: span.change_id.clone(),
+                origin_line: span.origin_line,
+                text: (!span.text.is_empty()).then(|| span.text.clone()),
+            })
+            .collect(),
+        spans_truncated: answer.spans_truncated,
+        symbol: None,
+        changes: answer
+            .changes
+            .into_iter()
+            .map(|change| explanation_of(&change, Vec::new()))
+            .collect(),
+        changes_total: answer.changes_total,
+        coverage: None,
+        at_operation,
+    }
+}
+
+/// Changes explained for `symbol` as [`Explained`].
+pub(crate) fn explained_symbol(
+    symbol: String,
+    changes: Vec<v1::ChangeExplanation>,
+    changes_total: u32,
+    coverage: Option<HistoryCoverage>,
+    touches: &std::collections::HashMap<String, Vec<SymbolTouch>>,
+) -> Explained {
+    Explained {
+        commit_id: None,
+        path: None,
+        line_count: None,
+        spans: Vec::new(),
+        spans_truncated: false,
+        symbol: Some(symbol),
+        changes: changes
+            .into_iter()
+            .map(|change| {
+                let touches = touches.get(&change.change_id).cloned().unwrap_or_default();
+                explanation_of(&change, touches)
+            })
+            .collect(),
+        changes_total,
+        coverage,
+        at_operation: None,
     }
 }
 
@@ -580,33 +645,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             }))
             .await
             .map_err(|error| advice.refine(error))?;
-        let explained = Explained {
-            commit_id: Some(answer.commit_id),
-            path: Some(answer.path),
-            line_count: Some(answer.line_count),
-            spans: answer
-                .spans
-                .iter()
-                .map(|span| Span {
-                    start_line: span.start_line,
-                    end_line: span.end_line,
-                    commit_id: span.commit_id.clone(),
-                    change_id: span.change_id.clone(),
-                    origin_line: span.origin_line,
-                    text: (!span.text.is_empty()).then(|| span.text.clone()),
-                })
-                .collect(),
-            spans_truncated: answer.spans_truncated,
-            symbol: None,
-            changes: answer
-                .changes
-                .into_iter()
-                .map(|change| explanation_of(&change, Vec::new()))
-                .collect(),
-            changes_total: answer.changes_total,
-            coverage: None,
-            at_operation: (!at_operation.is_empty()).then_some(at_operation),
-        };
+        let explained = explained_lines(answer, (!at_operation.is_empty()).then_some(at_operation));
         return ctx.out.object_with(&explained, BriefExplained::of);
     }
 
@@ -656,24 +695,13 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
         .await
         .map_err(|error| advice.refine(error))?
         .changes
-        .into_iter()
-        .map(|change| {
-            let touches = touches.get(&change.change_id).cloned().unwrap_or_default();
-            explanation_of(&change, touches)
-        })
-        .collect()
     };
-    let explained = Explained {
-        commit_id: None,
-        path: None,
-        line_count: None,
-        spans: Vec::new(),
-        spans_truncated: false,
-        symbol: Some(symbol),
+    let explained = explained_symbol(
+        symbol,
         changes,
-        changes_total: u32::try_from(ids.len()).unwrap_or(u32::MAX),
-        coverage: page.coverage.as_ref().map(HistoryCoverage::from),
-        at_operation: None,
-    };
+        u32::try_from(ids.len()).unwrap_or(u32::MAX),
+        page.coverage.as_ref().map(HistoryCoverage::from),
+        &touches,
+    );
     ctx.out.object_with(&explained, BriefExplained::of)
 }

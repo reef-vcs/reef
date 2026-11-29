@@ -14,11 +14,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reef_api::v1::{
     self, AbandonChangeRequest, CreateWorkspaceRequest, DescribeChangeRequest, EditFilesRequest,
-    GetChangeRequest, GetDiffRequest, GetStatusRequest, GetWorkspaceRequest, ListChangesRequest,
-    ListFilesRequest, ListOperationsRequest, ListRepositoriesRequest, ListWorkspacesRequest,
-    MoveWorkspaceRequest, OperationFilter, PublishChangeRequest, QueryChangesRequest,
-    ReadFileRequest, UndoOperationRequest, create_workspace_request, edit_files_request, file_edit,
-    move_workspace_request,
+    ExplainChangesRequest, ExplainLinesRequest, GetChangeRequest, GetDiffRequest, GetStatusRequest,
+    GetWorkspaceRequest, ListChangesRequest, ListFilesRequest, ListOperationsRequest,
+    ListRepositoriesRequest, ListWorkspacesRequest, MoveWorkspaceRequest, OperationFilter,
+    PublishChangeRequest, QueryChangesRequest, ReadFileRequest, UndoOperationRequest,
+    create_workspace_request, edit_files_request, file_edit, move_workspace_request,
 };
 use reef_client::brief;
 use reef_client::json::{
@@ -364,6 +364,17 @@ pub(super) const TOOLS: &[ToolDef] = &[
         schema: schema::<args::QueryChanges>,
         output: output::<HistoryPage>,
         call: query_changes,
+    },
+    ToolDef {
+        name: "explain",
+        title: "Explain lines or a symbol",
+        rpc: "/reef.api.v1.HistoryService/ExplainLines",
+        description: "Why lines of a file exist, or which changes touched a symbol: each change's agent, model, task, instruction, landing and evidence. Returns {spans, changes}.",
+        destructive: false,
+        idempotent: false,
+        schema: schema::<args::Explain>,
+        output: output::<crate::cli::explain::Explained>,
+        call: explain,
     },
     ToolDef {
         name: "get_operation",
@@ -877,20 +888,16 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "declared by the harness's hooks and by the server from its environment and the client's initialize, not by a tool call",
     ),
     (
-        "/reef.api.v1.HistoryService/ExplainLines",
-        "read by the `explain` tool and by `reef explain`",
-    ),
-    (
         "/reef.api.v1.HistoryService/ExplainChanges",
         "read by the `explain` tool for a symbol and by `reef explain --symbol`",
     ),
     (
         "/reef.api.v1.ProvenanceService/GetProvenance",
-        "read by `reef provenance show` and R3.37's explain; tools/list is at its budget (#116)",
+        "read by `reef provenance show`; the `explain` tool carries a change's records; tools/list is at its budget (#116)",
     ),
     (
         "/reef.api.v1.ProvenanceService/ListProvenance",
-        "read by `reef provenance list` and R3.37's explain; tools/list is at its budget (#116)",
+        "read by `reef provenance list`; the `explain` tool carries a change's records; tools/list is at its budget (#116)",
     ),
     (
         "/reef.api.v1.ExecutorService/SubmitJob",
@@ -1259,6 +1266,105 @@ tool!(query_changes, args::QueryChanges, |call, args| {
         history: History::from(&response),
         next_page_token: token(response.next_page_token),
     })
+});
+
+tool!(explain, args::Explain, |call, args| {
+    let ctx = call.ctx;
+    let (path, symbol) = (args.path, args.symbol);
+    match (path, symbol) {
+        (Some(path), None) => {
+            let scope = call
+                .scope(args.repo.as_ref(), args.workspace.as_ref())
+                .await?;
+            let (start_line, end_line) = match &args.lines {
+                Some(lines) => crate::cli::comment::parse_lines(lines).map_err(|error| {
+                    ToolError::invalid("lines", error.to_string(), "Give N or N-M, 1-based.")
+                })?,
+                None => (0, 0),
+            };
+            let revision = args.revision.unwrap_or_else(|| {
+                if scope.workspace.is_some() {
+                    "@".to_owned()
+                } else {
+                    "trunk()".to_owned()
+                }
+            });
+            let response = ctx
+                .call(ctx.client.explain_lines(ExplainLinesRequest {
+                    repo: scope.repo_id.clone(),
+                    workspace: scope.workspace_id(),
+                    revision,
+                    path: repo_path(&scope, path),
+                    start_line,
+                    end_line,
+                    include_text: true,
+                    ..ExplainLinesRequest::default()
+                }))
+                .await?;
+            to_value(&crate::cli::explain::explained_lines(response, None))
+        }
+        (None, Some(symbol)) => {
+            let scope = call.scope(args.repo.as_ref(), None).await?;
+            let since = match args.since {
+                Some(since) => Some(humantime::parse_rfc3339_weak(&since).map_err(|_| {
+                    ToolError::invalid(
+                        "since",
+                        format!("since {since:?} is not an RFC 3339 time"),
+                        "Pass since as an RFC 3339 time, such as 2026-10-01T00:00:00Z.",
+                    )
+                })?),
+                None => None,
+            };
+            let page = ctx
+                .call(ctx.client.query_changes(QueryChangesRequest {
+                    repo: scope.repo_id.clone(),
+                    symbols: vec![symbol.clone()],
+                    agents: args.agents.unwrap_or_default(),
+                    models: args.models.unwrap_or_default(),
+                    since: since.map(prost_types::Timestamp::from),
+                    page_size: page(args.page_size, 20),
+                    ..QueryChangesRequest::default()
+                }))
+                .await?;
+            let ids: Vec<String> = page
+                .changes
+                .iter()
+                .map(|change| change.change_id.clone())
+                .collect();
+            let touches: std::collections::HashMap<String, Vec<json::SymbolTouch>> = page
+                .changes
+                .iter()
+                .map(|change| {
+                    (
+                        change.change_id.clone(),
+                        change.touches.iter().map(json::SymbolTouch::from).collect(),
+                    )
+                })
+                .collect();
+            let changes = if ids.is_empty() {
+                Vec::new()
+            } else {
+                ctx.call(ctx.client.explain_changes(ExplainChangesRequest {
+                    repo: scope.repo_id.clone(),
+                    change_ids: ids.clone(),
+                }))
+                .await?
+                .changes
+            };
+            to_value(&crate::cli::explain::explained_symbol(
+                symbol,
+                changes,
+                u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                page.coverage.as_ref().map(json::HistoryCoverage::from),
+                &touches,
+            ))
+        }
+        _ => Err(ToolError::invalid(
+            "path",
+            "give a file, or a symbol, not both or neither",
+            "Pass `path` with `lines`, or `symbol`.",
+        )),
+    }
 });
 
 tool!(get_operation, args::GetOperation, |call, args| {
@@ -1979,7 +2085,7 @@ mod tests {
             method(path);
         }
         let names: BTreeSet<&str> = TOOLS.iter().map(|tool| tool.name).collect();
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 28);
     }
 
     #[test]

@@ -219,6 +219,32 @@ pub(super) struct QueryChanges {
     pub(super) page_token: Option<String>,
 }
 
+/// `explain`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Explain {
+    /// Repository: id, prefix, or absolute path in it.
+    pub(super) repo: Option<String>,
+    /// Workspace: id, prefix, or path inside it.
+    pub(super) workspace: Option<String>,
+    /// A file, repository-relative; or give `symbol`.
+    pub(super) path: Option<String>,
+    /// `N` or `N-M`, 1-based [default: the whole file].
+    pub(super) lines: Option<String>,
+    /// [default: `@` in a workspace, else `trunk()`].
+    pub(super) revision: Option<String>,
+    /// Symbol, `Class#method()` suffix, or name.
+    pub(super) symbol: Option<String>,
+    /// Only changes these agents wrote.
+    pub(super) agents: Option<Vec<String>>,
+    /// Only changes whose provenance declared these models.
+    pub(super) models: Option<Vec<String>>,
+    /// Only changes written since (RFC 3339).
+    pub(super) since: Option<String>,
+    /// Changes for `symbol` [default: 20, at most 100].
+    pub(super) page_size: Option<u32>,
+}
+
 /// What became of a change.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]

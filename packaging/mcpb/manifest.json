@@ -62,6 +62,10 @@
       "description": "Which changes touched these files or symbols: who wrote them, when, and whether they landed. Newest first. Returns {changes, coverage, next_page_token}."
     },
     {
+      "name": "explain",
+      "description": "Why lines of a file exist, or which changes touched a symbol: each change's agent, model, task, instruction, landing and evidence. Returns {spans, changes}."
+    },
+    {
       "name": "get_operation",
       "description": "Show one operation and what it changed (effects). Returns the operation."
     },
