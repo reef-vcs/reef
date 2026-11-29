@@ -143,6 +143,8 @@ pub fn advice_of(error: &(dyn Error + 'static)) -> Option<Advice> {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<crate::rebase::RebaseRefusal>() {
             error.advice()
+        } else if let Some(error) = error.downcast_ref::<crate::service::backpressure::Refusal>() {
+            error.advice()
         } else if let Some(error) = error.downcast_ref::<crate::fetch::FetchFailure>() {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<crate::disk::DiskError>() {
@@ -802,6 +804,8 @@ fn reason_and_metadata(
         } else if let Some(error) = error.downcast_ref::<reef_lib::jj::rebase::RebaseError>() {
             crate::rebase::reason(error).map(|(reason, pairs)| (reason, meta(&pairs)))
         } else if let Some(error) = error.downcast_ref::<crate::rebase::RebaseRefusal>() {
+            error.reason().map(|(reason, pairs)| (reason, meta(&pairs)))
+        } else if let Some(error) = error.downcast_ref::<crate::service::backpressure::Refusal>() {
             error.reason().map(|(reason, pairs)| (reason, meta(&pairs)))
         } else if let Some(error) = error.downcast_ref::<crate::fetch::FetchFailure>() {
             error.reason().map(|(reason, pairs)| (reason, meta(&pairs)))

@@ -46,6 +46,12 @@ service WorkspaceService {
   // INVALID_PURPOSE (metadata `bytes`, `max_bytes`) for a purpose over
   // 1,024 bytes, or INVALID_OWNER (metadata `bytes`, `max_bytes`) for an
   // owner over 256.
+  //
+  // Errors (backpressure, R3.30): FAILED_PRECONDITION with reason
+  // CONFLICT_ANCESTORS (metadata `operation`, `commit_id`, `count`,
+  // `limit`, `oldest_change_id`, `change_ids`, `policy`, `policy_commit`)
+  // when `new_on` would rest the new change on more unresolved conflicts
+  // than `[conflicts] ancestors` in the policy at `trunk()` allows.
   rpc CreateWorkspace(CreateWorkspaceRequest) returns (CreateWorkspaceResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }
@@ -102,6 +108,12 @@ service WorkspaceService {
   // unmounted (lazily if busy) and mounted again: a process whose working
   // directory is inside it keeps the old tree until it changes directory
   // into the path again.
+  //
+  // Errors (backpressure, R3.30): FAILED_PRECONDITION with reason
+  // CONFLICT_ANCESTORS (metadata `operation`, `commit_id`, `count`,
+  // `limit`, `oldest_change_id`, `change_ids`, `policy`, `policy_commit`)
+  // when `new_on` would rest the new change on more unresolved conflicts
+  // than `[conflicts] ancestors` in the policy at `trunk()` allows.
   rpc MoveWorkspace(MoveWorkspaceRequest) returns (MoveWorkspaceResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }

@@ -9,7 +9,7 @@ use reef_lib::jj::conflict::{self, ReadOptions};
 use reef_lib::jj::fetch::FetchError;
 use reef_lib::jj::lifecycle::{LifecycleState, local_bookmark_exists};
 use reef_lib::jj::push::PushError;
-use reef_lib::jj::rebase::{self, Action, RebaseMode, RebaseRequest};
+use reef_lib::jj::rebase::{self, Action, RebaseMode, RebasePlan, RebaseRequest};
 use reef_lib::jj::revset::RevisionError;
 use reef_lib::jj::{ChangeIdHex, CommitIdHex};
 use tonic::{Request, Response, Status};
@@ -60,7 +60,7 @@ pub(super) async fn rebase_change(
     .await?;
 
     // A queued change lands exactly the queued commit (R3.13).
-    let moving = moving_changes(state, &target, &request, mode).await?;
+    let (moving, plan) = moving_changes(state, &target, &request, mode).await?;
     for change in &moving {
         let current = crate::lifecycle::state_of_change(state, target.repo.id, change.as_str())
             .map_err(status)?;
@@ -69,6 +69,9 @@ pub(super) async fn rebase_change(
                 change: change.to_string(),
             }));
         }
+    }
+    if let Some(plan) = &plan {
+        super::backpressure::rebase(state, &target, plan, mode).await?;
     }
 
     let write = Write::Rebase {
@@ -212,14 +215,14 @@ async fn fetch_target(
     Ok(exists.then(|| (String::new(), vec![onto.to_owned()])))
 }
 
-/// The changes the rebase would move, as planned now; empty when the plan
-/// fails (the write reports why).
+/// The changes the rebase would move, as planned now, and the plan; empty
+/// when the plan fails (the write reports why).
 async fn moving_changes(
     state: &AppState,
     target: &Target,
     request: &RebaseChangeRequest,
     mode: RebaseMode,
-) -> Result<Vec<ChangeIdHex>, Status> {
+) -> Result<(Vec<ChangeIdHex>, Option<RebasePlan>), Status> {
     let head = state.reads.current(&target.handle).await.map_err(status)?;
     let read_target = target.clone();
     let (revision, onto) = (request.revision.clone(), request.onto.clone());
@@ -234,19 +237,32 @@ async fn moving_changes(
                 expected: None,
                 remote: None,
             };
-            let Ok(plan) = rebase::plan(&head, &request, &target.scope()).await else {
-                return Vec::new();
+            let plan = match rebase::plan(&head, &request, &target.scope()).await {
+                Ok(plan) => plan,
+                Err(error) => {
+                    // The write plans again and imports a colocated
+                    // repository's refs first, so a destination only that
+                    // import makes visible is not judged (R3.30, ADR 0098).
+                    tracing::debug!(
+                        %error,
+                        revision,
+                        "backpressure skipped: the rebase plan failed; the write reports why"
+                    );
+                    return (Vec::new(), None);
+                }
             };
-            let Action::Move { moved, .. } = plan.action else {
-                return Vec::new();
-            };
-            let mut changes = Vec::with_capacity(moved.len());
-            for commit in &moved {
-                if let Ok(Some(change)) = reef_lib::jj::land::visible_change(&head, commit).await {
-                    changes.push(change);
+            let mut changes = Vec::new();
+            if let Action::Move { moved, .. } = &plan.action {
+                changes.reserve(moved.len());
+                for commit in moved {
+                    if let Ok(Some(change)) =
+                        reef_lib::jj::land::visible_change(&head, commit).await
+                    {
+                        changes.push(change);
+                    }
                 }
             }
-            changes
+            (changes, Some(plan))
         })
         .await
         .map_err(status)

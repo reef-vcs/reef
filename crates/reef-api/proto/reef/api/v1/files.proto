@@ -74,6 +74,12 @@ service FileService {
   // `occurrences`), FILE_TOO_LARGE (metadata `size`) or STORE_MOUNT_PATH
   // (metadata `mount`), each about one edit with metadata `edit_index` and
   // `path`.
+  //
+  // Errors (backpressure, R3.30): FAILED_PRECONDITION with reason
+  // CONFLICT_ANCESTORS (metadata `operation`, `commit_id`, `count`,
+  // `limit`, `oldest_change_id`, `change_ids`, `policy`, `policy_commit`)
+  // when `new_on` would rest the new change on more unresolved conflicts
+  // than `[conflicts] ancestors` in the policy at `trunk()` allows.
   rpc EditFiles(EditFilesRequest) returns (EditFilesResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }

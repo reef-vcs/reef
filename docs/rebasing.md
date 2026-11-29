@@ -57,6 +57,7 @@ A rebase records no lifecycle transition. A proposed change it moves reads `amen
 | `IMMUTABLE_REVISION` | a commit to move is already on trunk or under a tag | rebase a change above it; start new work with `reef ws move <id> --new-on main` |
 | `CHANGE_DIVERGENT` | a change to move has two visible commits | abandon the one you do not want |
 | `CHANGE_QUEUED` | a change to move is queued to land | wait for it, or withdraw it first |
+| `CONFLICT_ANCESTORS` | the destination brings unresolved conflicts and the change would rest on more than the policy allows ([conflicts](conflicts.md#building-on-conflicts), R3.30) | resolve them first (`next` lists them), rebase onto another destination, or `--source` |
 | `REBASE_ONTO_DESCENDANT` | the destination is one of the moved commits or above one | choose a destination outside the stack |
 | `RANGE_TOO_LARGE` | more than 1,000 commits would move | `--source`, or a smaller set |
 | `NO_DESTINATION` | no `--onto` and no `trunk()` | name the destination |

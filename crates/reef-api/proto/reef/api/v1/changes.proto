@@ -233,6 +233,13 @@ service ChangeService {
   // INCLUDES_WORKING_COPY (metadata `change_id`, `commit_id`, `workspace`),
   // RANGE_TOO_LARGE (metadata `count`) or NO_DESTINATION; or a fetch's
   // reasons, as GitService.FetchGitRemote lists them.
+  //
+  // Errors (backpressure, R3.30): FAILED_PRECONDITION with reason
+  // CONFLICT_ANCESTORS (metadata `operation`, `commit_id`, `count`,
+  // `limit`, `oldest_change_id`, `change_ids`, `policy`, `policy_commit`)
+  // when the destination brings unresolved conflicts and the change would
+  // rest on more than `[conflicts] ancestors` in the policy at `trunk()`
+  // allows.
   rpc RebaseChange(RebaseChangeRequest) returns (RebaseChangeResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }

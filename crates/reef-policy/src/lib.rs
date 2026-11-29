@@ -44,7 +44,7 @@ pub mod origin;
 pub mod priority;
 pub mod schema;
 
-pub use conflict::ConflictDecision;
+pub use conflict::{ConflictDecision, DEFAULT_ANCESTORS};
 pub use eval::{
     Decision, Evaluation, InputSummary, Need, Rejected, RuleKind, RuleResult, SignoffNeed, Status,
     Unpinned, VerifiedSigner,

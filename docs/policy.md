@@ -104,6 +104,7 @@ message = "write the tests in a change by another agent"   # optional; one is ge
 [conflicts]                                # tiers and attempt caps for conflicts (conflicts.md)
 tier = "approve"                           # land | approve | ask; default approve
 attempts = 3                               # 1 to 20; default 3
+ancestors = 1                              # 0 to 32; default 1 (R3.30)
 
 [[conflicts.rule]]
 paths = ["docs/**"]
@@ -303,6 +304,10 @@ Every rule is evaluated and reported, so a blocked change sees every reason at o
 ### Conflict tiers
 
 `[conflicts]` and `[[conflicts.rule]]` are not part of a change's evaluation: the daemon looks each conflict's tier up from them, with the policy at `trunk()`, and applies it ([conflicts](conflicts.md#tiers-and-attempts), R3.28). For a conflict, the first `[[conflicts.rule]]` whose `paths` match one of the conflict's paths (or that names none) and whose `when` holds gives the tier and attempt cap; else `[conflicts]` does (`approve` and 3 without the table, or without a policy). A `when` that errors, or an invalid policy, gives the strictest tier, `ask`. A rule's `when` sees `conflict`: `{change_id, paths, sides}`, each side `{change_id, identity, agent, actor}`, filled only for a `verified` side (a label proves nothing). `reef policy check --input` with `{"conflict": {...}}` prints the tier; `reef conflict show -r <rev> --policy-input` prints the input the daemon uses for a real conflict, its sides from their [provenance](conflicts.md#who-wrote-each-side).
+
+### Building on conflicts
+
+`[conflicts] ancestors` is how many unresolved conflicts a change may rest on through Reef: `CreateWorkspace`, `MoveWorkspace` and `EditFiles` with `new_on`, and `RebaseChange` onto a destination that brings unresolved conflicts, are refused past it with `CONFLICT_ANCESTORS` ([conflicts](conflicts.md#building-on-conflicts), R3.30). It is 0 to 32, default 1 even with no policy file, and 0 when the policy at `trunk()` does not load, the strictest. A conflict counts when it is a mutable commit that introduces a conflict jj stores; inherited ones count once, and the change the operation names is never counted. An operation on a clean base reads no policy.
 
 ### Built-in rules
 
