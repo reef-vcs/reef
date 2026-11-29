@@ -965,6 +965,34 @@ impl TextRender for Landing {
                     .unwrap_or_default();
                 pairs.push(("tested", format!("tree {}{commit}", short(tested))));
             }
+            if let Some(evaluation) = &change.tested_evaluation {
+                let transferred: Vec<&reef_policy::Transferred> = evaluation
+                    .rules
+                    .iter()
+                    .flat_map(|rule| &rule.transferred)
+                    .collect();
+                if let Some(first) = transferred.first() {
+                    let pairs_text = transferred
+                        .iter()
+                        .map(|t| {
+                            let target = if t.target.is_empty() {
+                                String::new()
+                            } else {
+                                format!(":{}", t.target)
+                            };
+                            format!("{}{target} ({})", t.kind, t.rule)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    pairs.push((
+                        "transferred",
+                        format!(
+                            "{pairs_text} from the submitted tree {}",
+                            short(&first.tree)
+                        ),
+                    ));
+                }
+            }
         }
         if let Some(batch) = &self.batch_id {
             let position = self
@@ -1341,6 +1369,47 @@ impl TextRow for LandingBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transferred_pair_prints_its_tree() {
+        let tree = "24e853a656d18e6a56efc15c600e50f10a87fe66";
+        let landing = landing_of(&v1::Landing {
+            id: "lnd_0000000000000001".to_owned(),
+            destination: "main".to_owned(),
+            outcome: v1::LandingOutcome::Landed.into(),
+            changes: vec![v1::LandedChange {
+                change_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                tested_tree_id: tree.to_owned(),
+                tested_evaluation: Some(v1::PolicyEvaluation {
+                    rules: vec![v1::PolicyRuleResult {
+                        name: "checks".to_owned(),
+                        kind: v1::PolicyRuleKind::Require.into(),
+                        status: v1::PolicyRuleStatus::Satisfied.into(),
+                        transferred: vec![v1::PolicyTransferredEvidence {
+                            kind: "lint".to_owned(),
+                            tree_id: tree.to_owned(),
+                            rule: "format".to_owned(),
+                            ..v1::PolicyTransferredEvidence::default()
+                        }],
+                        ..v1::PolicyRuleResult::default()
+                    }],
+                    ..v1::PolicyEvaluation::default()
+                }),
+                ..v1::LandedChange::default()
+            }],
+            ..v1::Landing::default()
+        });
+        let mut text = Vec::new();
+        landing.render(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("transferred: lint (format) from the submitted tree 24e853a656d1"),
+            "{text}"
+        );
+        let evaluation = landing.changes[0].tested_evaluation.as_ref().unwrap();
+        let json = serde_json::to_string(evaluation).unwrap();
+        assert!(json.contains("\"transferred\""), "{json}");
+    }
 
     #[test]
     fn an_empty_landing_advises_withdrawing() {

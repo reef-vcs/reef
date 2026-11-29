@@ -187,6 +187,21 @@ message PolicyRejectedEvidence {
   string why = 2;
 }
 
+// A `[[require]]` pair a landing's tested evaluation took from the change's
+// submitted tree under a `[[transfer]]` rule (R3.15).
+message PolicyTransferredEvidence {
+  // The evidence kind.
+  string kind = 1;
+  // The target; empty for the whole check.
+  string target = 2;
+  // The evidence object that satisfied it, on `tree_id`.
+  string evidence_id = 3;
+  // The submitted tree the object is about.
+  string tree_id = 4;
+  // The `[[transfer]]` rule that took it.
+  string rule = 5;
+}
+
 // A sign-off a rule needs, and what it has.
 message PolicySignoff {
   // The groups whose members may sign.
@@ -227,6 +242,10 @@ message PolicyRuleResult {
   PolicySignoff signoff = 9;
   // The evidence that satisfied it.
   repeated string evidence_ids = 10;
+  // The pairs taken from the submitted tree, in a landing's tested
+  // evaluation (R3.15); their objects are in evidence_ids too. Empty
+  // everywhere else.
+  repeated PolicyTransferredEvidence transferred = 11;
 }
 
 // What the evaluation saw, in counts.

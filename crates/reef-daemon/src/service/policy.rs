@@ -939,6 +939,17 @@ pub(crate) fn evaluation_message(evaluation: &Evaluation) -> v1::PolicyEvaluatio
                     kinds: s.kinds.clone(),
                 }),
                 evidence_ids: rule.evidence_ids.clone(),
+                transferred: rule
+                    .transferred
+                    .iter()
+                    .map(|t| v1::PolicyTransferredEvidence {
+                        kind: t.kind.clone(),
+                        target: t.target.clone(),
+                        evidence_id: t.evidence_id.clone(),
+                        tree_id: t.tree.clone(),
+                        rule: t.rule.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         input: Some(v1::PolicyInputSummary {
