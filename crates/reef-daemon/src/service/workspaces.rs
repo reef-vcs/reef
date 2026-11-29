@@ -897,15 +897,8 @@ impl WorkspaceService for WorkspacesService {
         // The backpressure check snapshots the change the move leaves first
         // (R3.30); when that recorded it, the move has nothing left to
         // snapshot and reports the check's as its final one.
-        let checked = checked_snapshot.filter(|checked| {
-            moved
-                .final_op_id
-                .as_deref()
-                .is_none_or(|op| op == checked.id)
-        });
-        let final_snapshot = match (&moved.final_op_id, checked) {
-            (_, Some(checked)) => Some(checked),
-            (Some(op), None) => {
+        let final_snapshot = match (&moved.final_op_id, checked_snapshot) {
+            (Some(op), _) => {
                 written_operation(
                     &self.state,
                     record.repo_id,
@@ -919,7 +912,7 @@ impl WorkspaceService for WorkspacesService {
                 )
                 .await?
             }
-            (None, None) => None,
+            (None, checked) => checked,
         };
         Ok(Response::new(MoveWorkspaceResponse {
             workspace: Some(Workspace::from(WorkspaceView {

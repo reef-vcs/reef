@@ -472,6 +472,33 @@ async fn move_and_edit_are_refused_too() {
     assert_eq!(children_of(client, &repo.id, &s.y1).await, before);
 }
 
+// 10b. An edit in repository scope names no workspace, and its write would
+// create a change on the conflicted base, so it is refused like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_in_repository_scope_is_refused_too() {
+    let (daemon, repo) = with_conflicts("").await;
+    let s = scene(&daemon, &repo).await;
+    let client = &daemon.client;
+    let before = children_of(client, &repo.id, &s.y1).await;
+    let error = client
+        .edit_files(EditFilesRequest {
+            repo: repo.id.clone(),
+            target: Some(edit_files_request::Target::NewOn(s.y1.clone())),
+            edits: vec![v1::FileEdit {
+                path: "g.txt".to_owned(),
+                action: Some(file_edit::Action::Content(b"g\n".to_vec())),
+                executable: None,
+            }],
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error).1, "CONFLICT_ANCESTORS");
+    assert_eq!(metadata(&error)["operation"], "edit");
+    assert_eq!(metadata(&error)["count"], "2");
+    assert_eq!(children_of(client, &repo.id, &s.y1).await, before);
+}
+
 // 11. Editing a conflicted change is the way to resolve it, so it is never
 // refused.
 #[tokio::test(flavor = "multi_thread")]

@@ -286,9 +286,11 @@ pub(super) async fn new_on(
     arrived: Instant,
     agent: Option<String>,
 ) -> Result<Option<v1::Operation>, Status> {
-    // A workspace that is not active cannot move or be edited; the write
-    // path refuses it with its own reason, which is the one callers know.
-    if operation != Operation::Create && target.active().is_none() {
+    // A workspace that was named and is not active cannot move or be
+    // edited; the write path refuses it with its own reason, which is the
+    // one callers know. `EditFiles` in repository scope names none, and its
+    // write succeeds, so it is checked.
+    if operation != Operation::Create && target.workspace.is_some() && target.active().is_none() {
         return Ok(None);
     }
     let needed = uses_working_copy(state, target, vec![revision.to_owned()]).await?;

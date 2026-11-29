@@ -237,8 +237,19 @@ async fn moving_changes(
                 expected: None,
                 remote: None,
             };
-            let Ok(plan) = rebase::plan(&head, &request, &target.scope()).await else {
-                return (Vec::new(), None);
+            let plan = match rebase::plan(&head, &request, &target.scope()).await {
+                Ok(plan) => plan,
+                Err(error) => {
+                    // The write plans again and imports a colocated
+                    // repository's refs first, so a destination only that
+                    // import makes visible is not judged (R3.30, ADR 0098).
+                    tracing::debug!(
+                        %error,
+                        revision,
+                        "backpressure skipped: the rebase plan failed; the write reports why"
+                    );
+                    return (Vec::new(), None);
+                }
             };
             let mut changes = Vec::new();
             if let Action::Move { moved, .. } = &plan.action {
