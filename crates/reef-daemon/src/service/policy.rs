@@ -1179,6 +1179,7 @@ impl PolicyService for PolicyHandler {
                 proposed_policy: proposed_policy(&state, proposed.as_ref()),
                 landing,
                 batch: reef_policy::Batch::default(),
+                stack: reef_policy::Stack::default(),
             };
             let policy = if from_request {
                 Source::Text(&request_policy)

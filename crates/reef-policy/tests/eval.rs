@@ -12,7 +12,8 @@
 use std::fmt::Write as _;
 
 use reef_policy::input::{
-    Artifact, Change, Evidence, File, Key, ProposedPolicy, Provenance, Resolution,
+    Artifact, Change, Evidence, File, Key, ProposedPolicy, Provenance, Resolution, Stack,
+    StackChange,
 };
 use reef_policy::{Decision, Evaluation, Input, Policy, RuleResult, Status};
 
@@ -1316,4 +1317,104 @@ expr = "'alice' in groups.maintainers"
             "round {round}"
         );
     }
+}
+
+fn record(session: &str) -> Provenance {
+    Provenance {
+        session: session.to_owned(),
+        signature: "valid".to_owned(),
+        ..Provenance::default()
+    }
+}
+
+#[test]
+fn the_stack_input_is_normalized() {
+    // An empty stack is the change alone, built from `change` and
+    // `provenance`.
+    let placed = policy(
+        r#"
+[[rule]]
+name = "placed"
+expr = 'stack.size == 1 && stack.position == 1 && stack.changes.size() == 1 && stack.changes[0].id == "c0ffee" && stack.changes[0].position == 1 && stack.changes[0].records == 2 && stack.changes[0].sessions == ["ses_1", "ses_2"]'
+"#,
+    );
+    let mut alone = input(&["src/a.rs"], Vec::new());
+    alone.provenance = vec![record("ses_2"), record("ses_1")];
+    assert_eq!(
+        rule(&placed.evaluate(&alone), "placed").status,
+        Status::Satisfied
+    );
+
+    // A given stack has its judged entry replaced and positions set.
+    let stacked_policy = policy(
+        r#"
+[[rule]]
+name = "placed"
+expr = 'stack.size == 2 && stack.position == 2 && stack.changes[0].id == "other" && stack.changes[0].position == 1 && stack.changes[1].id == "c0ffee" && stack.changes[1].position == 2 && stack.changes[1].records == 1 && stack.changes[1].sessions == ["ses_3"]'
+"#,
+    );
+    let mut stacked = input(&["src/a.rs"], Vec::new());
+    stacked.provenance = vec![record("ses_3")];
+    stacked.stack = Stack {
+        changes: vec![
+            StackChange {
+                id: "other".to_owned(),
+                paths: vec!["tests/a.rs".to_owned()],
+                ..StackChange::default()
+            },
+            StackChange {
+                id: "c0ffee".to_owned(),
+                records: 99,
+                ..StackChange::default()
+            },
+        ],
+        ..Stack::default()
+    };
+    assert_eq!(
+        rule(&stacked_policy.evaluate(&stacked), "placed").status,
+        Status::Satisfied
+    );
+
+    // A stack without the change, or of more than 32 changes, is an input
+    // problem.
+    let policy = policy("");
+    let mut missing = input(&["src/a.rs"], Vec::new());
+    missing.stack = Stack {
+        changes: vec![StackChange {
+            id: "other".to_owned(),
+            ..StackChange::default()
+        }],
+        ..Stack::default()
+    };
+    let evaluated = policy.evaluate(&missing);
+    let input_problem = rule(&evaluated, "builtin:input");
+    assert_eq!(input_problem.status, Status::Error);
+    assert!(
+        input_problem.message.contains("does not contain"),
+        "{}",
+        input_problem.message
+    );
+
+    let mut wide = input(&["src/a.rs"], Vec::new());
+    wide.stack = Stack {
+        changes: (0..33)
+            .map(|n| StackChange {
+                id: if n == 0 {
+                    "c0ffee".to_owned()
+                } else {
+                    format!("other-{n}")
+                },
+                ..StackChange::default()
+            })
+            .collect(),
+        ..Stack::default()
+    };
+    let evaluated = policy.evaluate(&wide);
+    let input_problem = rule(&evaluated, "builtin:input");
+    assert_eq!(input_problem.status, Status::Error);
+    assert!(
+        input_problem.message.contains("at most 32"),
+        "{}",
+        input_problem.message
+    );
 }

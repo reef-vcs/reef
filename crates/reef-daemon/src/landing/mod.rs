@@ -857,6 +857,7 @@ pub(crate) async fn judge_with(
                 proposed_policy: proposed_policy(&policies, proposed.as_ref()),
                 landing,
                 batch,
+                stack: reef_policy::Stack::default(),
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);

@@ -494,6 +494,50 @@ fn mark_self(input: &mut Input) {
     }
 }
 
+/// Normalizes `input.stack` (R3.24): the judged change's entry built from
+/// `change` and `provenance`, positions from 1, each change's paths sorted,
+/// deduped and cut to [`crate::MAX_STACK_PATHS`], and `size` and `position`.
+/// An empty `changes` is the change alone. Returns an input problem, if any.
+fn normalize_stack(input: &mut Input) -> Option<String> {
+    let judged = crate::input::StackChange::of(&input.change, &input.provenance);
+    let id = judged.id.clone();
+    let mut problem = None;
+    let mut changes = std::mem::take(&mut input.stack.changes);
+    if changes.is_empty() {
+        changes.push(judged.clone());
+    } else if let Some(at) = changes.iter().position(|change| change.id == id) {
+        changes[at] = judged.clone();
+    } else {
+        problem = Some("the stack does not contain the change judged".to_owned());
+        changes.push(judged.clone());
+    }
+    if changes.len() > crate::MAX_STACK {
+        problem.get_or_insert_with(|| {
+            format!(
+                "the stack has {} changes; a policy judges at most {}",
+                changes.len(),
+                crate::MAX_STACK
+            )
+        });
+        changes.truncate(crate::MAX_STACK);
+    }
+    for (index, change) in changes.iter_mut().enumerate() {
+        change.position = i64::try_from(index + 1).unwrap_or(i64::MAX);
+        change.paths.sort();
+        change.paths.dedup();
+        let total = i64::try_from(change.paths.len()).unwrap_or(i64::MAX);
+        change.paths_total = change.paths_total.max(total);
+        change.paths.truncate(crate::MAX_STACK_PATHS);
+    }
+    input.stack.position = changes
+        .iter()
+        .find(|change| change.id == id)
+        .map_or(0, |change| change.position);
+    input.stack.size = i64::try_from(changes.len()).unwrap_or(i64::MAX);
+    input.stack.changes = changes;
+    problem
+}
+
 impl Policy {
     /// The presence `key` counts as under this policy (R3.43, ADR 0085):
     /// `user_verified` only when its certificate says so and one pin of its
@@ -794,6 +838,9 @@ impl Policy {
             ));
         }
         mark_self(&mut input);
+        if let Some(problem) = normalize_stack(&mut input) {
+            problems.push(problem);
+        }
 
         let groups_value = env::to_value(&self.groups);
         let groups_json = serde_json::to_value(&self.groups).unwrap_or_default();
@@ -925,6 +972,7 @@ impl Policy {
         let provenance = serde_json::to_value(&evaluator.input.provenance).unwrap_or_default();
         let landing = serde_json::to_value(&evaluator.input.landing).unwrap_or_default();
         let batch = serde_json::to_value(&evaluator.input.batch).unwrap_or_default();
+        let stack = serde_json::to_value(&evaluator.input.stack).unwrap_or_default();
         let shapes = shapes();
         evaluator.sizes = Sizes::of(&[
             ("change", &change, &shapes.change),
@@ -932,6 +980,7 @@ impl Policy {
             ("provenance", &provenance, &shapes.provenance),
             ("landing", &landing, &shapes.landing),
             ("batch", &batch, &shapes.batch),
+            ("stack", &stack, &shapes.stack),
             ("groups", &groups_json, &shapes.groups),
         ]);
         evaluator.context = env::context(vec![
@@ -940,6 +989,7 @@ impl Policy {
             ("provenance", env::to_value(&evaluator.input.provenance)),
             ("landing", env::to_value(&evaluator.input.landing)),
             ("batch", env::to_value(&evaluator.input.batch)),
+            ("stack", env::to_value(&evaluator.input.stack)),
             ("groups", groups_value),
         ]);
         if !problems.is_empty() {

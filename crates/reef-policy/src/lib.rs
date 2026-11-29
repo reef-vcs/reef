@@ -48,7 +48,7 @@ pub use format::{
     Checks, DEFAULT_ATTEMPTS, DEFAULT_TIER, Diagnostic, HistorySettings, LandingSettings, Message,
     POLICY_FILES, Pin, Policy, Presence, Tier, TrailerSet, VERSION, valid_remote_name,
 };
-pub use input::{Batch, Case, ConflictInput, Input};
+pub use input::{Batch, Case, ConflictInput, Input, Stack, StackChange};
 pub use origin::Origin;
 
 /// Where a tree's policy file is: at its root.
@@ -67,6 +67,14 @@ pub const BUILTIN_RULES: [&str; 6] = [
 /// The most touched paths (and files) a policy judges; a larger change is
 /// `builtin:input`'s error, which blocks it.
 pub const MAX_PATHS: usize = 100_000;
+
+/// The most changes one stack judgment reads (R3.24); the same as
+/// `reef_lib::jj::land::MAX_STACK`, which this crate cannot import.
+pub const MAX_STACK: usize = 32;
+
+/// The most paths [`input::StackChange::paths`] lists of one change; a
+/// larger change has them cut, and `paths_total` counts them all (R3.24).
+pub const MAX_STACK_PATHS: usize = 10_000;
 
 /// The most evidence objects that count under a policy (that satisfy an
 /// attestor set or a sign-off rule) one evaluation reads; more is
