@@ -105,8 +105,8 @@ pub use lifecycle::{
 /// `0026_resolution_tiers` (R3.28, numbered after R3.32's, which merged
 /// first; `0024` is unused), `0027_dependent_lifecycle` (R3.11),
 /// `0028_passkeys` (R3.43), `0029_web_audit` (R3.31),
-/// `0030_inbox_marks` (R3.33), `0031_inbox_raises` (R3.39) and
-/// `0032_paired_devices` (R3.40).
+/// `0030_inbox_marks` (R3.33), `0031_inbox_raises` (R3.39),
+/// `0032_paired_devices` (R3.40) and `0033_landing_priority` (R3.21).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -214,6 +214,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0032_paired_devices",
         include_str!("migrations/0032_paired_devices.sql"),
+    ),
+    (
+        "0033_landing_priority",
+        include_str!("migrations/0033_landing_priority.sql"),
     ),
 ];
 
@@ -1003,7 +1007,8 @@ mod tests {
                 "0029_web_audit",
                 "0030_inbox_marks",
                 "0031_inbox_raises",
-                "0032_paired_devices"
+                "0032_paired_devices",
+                "0033_landing_priority"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1062,7 +1067,8 @@ mod tests {
                 "0029_web_audit",
                 "0030_inbox_marks",
                 "0031_inbox_raises",
-                "0032_paired_devices"
+                "0032_paired_devices",
+                "0033_landing_priority"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

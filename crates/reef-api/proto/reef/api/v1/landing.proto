@@ -341,6 +341,12 @@ message Landing {
   string stack = 23;
   // The web UI session that asked (R3.31); unset for any other call.
   WebCaller web = 24;
+  // Its priority as last judged (R3.21), as on AutomaticStatus.
+  int32 priority = 25;
+  // Why a person waits on it; empty when only an agent does.
+  repeated WaitingReason waiting = 26;
+  // The [[priority.rule]] entries that matched, by index from 0.
+  repeated uint32 priority_rules = 27;
 }
 
 // Whether a destination's landed history is on its git remote (R3.17).

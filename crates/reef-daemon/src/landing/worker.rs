@@ -187,6 +187,8 @@ pub(super) fn record_policy(landing: &mut StoredLanding, judged: &Judged) {
     landing.row.policy_commit = Some(judged.policy.commit.clone());
     landing.row.policy_blob.clone_from(&judged.policy.blob);
     landing.row.policy_sha256.clone_from(&judged.policy.sha256);
+    // The queue's order reads these columns (R3.21).
+    judged.priority.record(&mut landing.row);
 }
 
 /// When the landing has nothing left to do (its change is no longer queued

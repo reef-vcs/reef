@@ -45,6 +45,7 @@ use tokio::sync::Notify;
 
 use super::Reason;
 use super::batch::AGENT;
+use super::priority::Waiting;
 use crate::daemon::AppState;
 use crate::db::{JobState, LifecycleRow};
 use crate::model::{RepoId, Timestamp};
@@ -160,6 +161,11 @@ pub struct Status {
     pub destination: String,
     /// Whether that destination's policy says `[landing] automatic = true`.
     pub automatic: bool,
+    /// Its base priority and why a person waits, from its last judgment
+    /// (R3.21).
+    pub priority: i64,
+    /// Why a person waits on it.
+    pub(crate) waiting: Waiting,
     /// The key it was judged under.
     key: String,
     /// Whether its judgment depended on the destination's head.
@@ -192,6 +198,8 @@ impl Status {
             commit: commit.to_owned(),
             destination: String::new(),
             automatic: false,
+            priority: 0,
+            waiting: Waiting::default(),
             key: String::new(),
             sensitive: false,
             retry_at: None,

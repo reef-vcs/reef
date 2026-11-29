@@ -96,6 +96,8 @@ impl Judging<'_> {
             remote: None,
             automatic_key: Some(self.key.to_owned()),
             needs_touch: false,
+            // The automatic service's person mark (R3.21), added in step 5.
+            person_waits: false,
         })
     }
 

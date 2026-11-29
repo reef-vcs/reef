@@ -27,6 +27,7 @@ use reef_lib::jj::oplog::{self, OpMeta};
 use reef_lib::jj::{CommitIdHex, OpKind, files};
 use reef_policy::{Checks, Evaluation, Need, RuleKind, Status};
 
+use super::priority::Waiting;
 use super::worker::{
     dequeue, dequeue_locked, fail, find_written, finish, operation_end, record_policy,
     refused_before_writing, settled, who_of,
@@ -166,6 +167,7 @@ impl Member {
             below: self.below.clone(),
             above: self.above.clone(),
             policy: None,
+            person_waits: Waiting::parse(&self.landing.row.waiting).human(),
         }
     }
 }
@@ -598,6 +600,7 @@ async fn form(
             let context = JudgeContext {
                 below: below.clone(),
                 above: above.clone(),
+                person_waits: Waiting::parse(&landing.row.waiting).human(),
                 ..JudgeContext::default()
             };
             // One landing that cannot be judged must not hold up the rest: it

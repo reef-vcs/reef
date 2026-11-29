@@ -213,6 +213,28 @@ async fn queue(
     files: &[(&str, &str)],
     key: &SigningKey,
 ) -> v1::Change {
+    queue_as(
+        client,
+        repo,
+        on,
+        files,
+        key,
+        v1::TransitionActor::Unspecified,
+    )
+    .await
+}
+
+/// [`queue`], with the proposal and the request declaring `actor`: the test
+/// client sends no agent name, so without one the daemon reads a person
+/// (R3.21).
+async fn queue_as(
+    client: &Client,
+    repo: &str,
+    on: &str,
+    files: &[(&str, &str)],
+    key: &SigningKey,
+    actor: v1::TransitionActor,
+) -> v1::Change {
     let change = commit_on(client, repo, on, files).await;
     let signed = signed("test", Verdict::Pass, None, &change.tree_id, key);
     client
@@ -230,6 +252,7 @@ async fn queue(
             repo: repo.to_owned(),
             revision: change.commit_id.clone(),
             to: v1::LifecycleState::Proposed.into(),
+            actor: actor.into(),
             ..TransitionChangeRequest::default()
         })
         .await
@@ -239,6 +262,7 @@ async fn queue(
             repo: repo.to_owned(),
             revision: change.commit_id.clone(),
             wait_ms: 0,
+            actor: actor.into(),
             ..LandChangeRequest::default()
         })
         .await
@@ -846,4 +870,121 @@ async fn withdrawn_member_reforms() {
     );
     executor.stop().await;
     daemon.stop().await;
+}
+
+/// The change's landing as it is, queued or finished.
+async fn landing_of(client: &Client, repo: &str, change: &str) -> v1::Landing {
+    client
+        .get_landing(GetLandingRequest {
+            repo: repo.to_owned(),
+            change: change.to_owned(),
+            ..GetLandingRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap()
+}
+
+// 11. A person's sign-off makes a person wait on an agent's change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_makes_a_person_wait() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    // Nothing required, so the sign-off is the only thing a person waits
+    // on and the gate queues it.
+    let permissive = "version = 1\n[owners]\nidentities = [\"alice\"]\n\
+                      [landing]\nbatch_max = 1\n";
+    let _main = setup(&daemon, &repo, permissive).await;
+    let change = commit_on(client, &repo.id, "main", &[("signed.txt", "signed\n")]).await;
+    let human = client
+        .issue_session_key("alice", Actor::Human, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let evidence = signed("signoff", Verdict::Pass, None, &change.tree_id, &human);
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.id.clone(),
+            workspace: String::new(),
+            envelope: evidence.envelope,
+            public_key: evidence.public_key,
+            revision: String::new(),
+        })
+        .await
+        .unwrap();
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            actor: v1::TransitionActor::Agent.into(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let response = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 0,
+            actor: v1::TransitionActor::Agent.into(),
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        response.landing.as_ref().unwrap().outcome(),
+        Outcome::Queued,
+        "{response:#?}"
+    );
+    let landing = landing_of(client, &repo.id, &change.change_id).await;
+    assert_eq!(landing.priority, 100, "{landing:#?}");
+    assert_eq!(landing.waiting, [v1::WaitingReason::Signoff as i32]);
+}
+
+// 14. A person's later request raises a queued change at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_request_raises_a_queued_change() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(1, "0s", "")).await;
+    let key = trusted_key(client).await;
+    let _c1 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c1.txt", "c1\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let target = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("target.txt", "target\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let response = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: target.commit_id.clone(),
+            wait_ms: 0,
+            actor: v1::TransitionActor::Human.into(),
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let landing = response.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Queued, "{landing:#?}");
+    assert_eq!(landing.priority, 100, "{landing:#?}");
+    assert!(
+        landing
+            .waiting
+            .contains(&(v1::WaitingReason::Request as i32)),
+        "{landing:#?}"
+    );
 }

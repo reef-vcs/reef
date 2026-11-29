@@ -23,6 +23,7 @@ mod batch;
 mod history;
 pub(crate) mod instruct;
 pub mod messages;
+mod priority;
 pub(crate) mod push;
 mod touch;
 mod worker;
@@ -51,6 +52,8 @@ use crate::model::{RepoId, Timestamp, WorkspaceRecord};
 use crate::repo::RepoThreadError;
 use crate::service::policy as policy_input;
 use crate::workspace::ManagerError;
+
+use self::priority::{Priority, Waiting};
 
 pub(crate) use automatic::start as start_automatic;
 pub use automatic::{
@@ -590,6 +593,10 @@ pub struct LandRequest {
     /// commit asked for carries a sign-off approved by a live passkey the
     /// destination's policy pins (`touch`).
     pub needs_touch: bool,
+    /// Whether a person waits on it besides the request itself (R3.21):
+    /// the automatic service's mark for a person's `reef land` waiting on
+    /// its evidence.
+    pub person_waits: bool,
 }
 
 /// What [`land_change`] did.
@@ -622,6 +629,15 @@ pub(crate) struct Requester {
     pub(crate) marked: Option<String>,
 }
 
+impl Requester {
+    /// Whether a person asked: through the web UI, or declaring `human` on
+    /// the socket (never through the remote listener, which is always an
+    /// agent) (R3.21).
+    pub(crate) fn is_person(&self) -> bool {
+        self.web.is_some() || (self.remote.is_none() && self.actor.as_deref() == Some("human"))
+    }
+}
+
 /// Whether the policy a judgment ran says `[landing] push` (R3.17).
 fn pushes(state: &AppState, policy: &PolicyUsed) -> bool {
     policy.bytes.as_deref().is_some_and(|bytes| {
@@ -647,6 +663,8 @@ pub(crate) struct Judged {
     pub(crate) policy: PolicyUsed,
     /// The change's touched paths (R3.14: `[landing] alone`).
     pub(crate) paths: Vec<String>,
+    /// What its last judgment found about its place in the queue (R3.21).
+    pub(crate) priority: Priority,
 }
 
 /// What a judgment sees beyond the change itself (R3.14): the `landing`
@@ -668,6 +686,10 @@ pub(crate) struct JudgeContext {
     /// A policy file's bytes to judge with instead of the destination's
     /// (R3.45: `EvaluatePolicy` over a stack with `policy`).
     pub(crate) policy: Option<Vec<u8>>,
+    /// Whether a person already waits on the change (R3.21): a person's
+    /// request, or the automatic service's mark while a person waits on its
+    /// evidence.
+    pub(crate) person_waits: bool,
 }
 
 /// What judging a change found.
@@ -790,6 +812,19 @@ pub(crate) async fn judge_with(
     let Some(mut change) = read.change else {
         return Err(LandingError::Input("the change was not read".to_owned()));
     };
+    // Why a person waits besides a request (R3.21): a person proposed it,
+    // and a person signed it off (from the policy below, with the input).
+    let proposed = state
+        .db
+        .last_transition(repo, &change.change.id, TransitionCause::Landing.as_str())?
+        .is_some_and(|transition| {
+            transition.to_state == LifecycleState::Proposed.as_str() && transition.actor == "human"
+        });
+    let waiting = Waiting {
+        request: context.person_waits,
+        proposal: proposed,
+        signoff: false,
+    };
     LifecycleState::Queued
         .as_str()
         .clone_into(&mut change.change.state);
@@ -860,11 +895,26 @@ pub(crate) async fn judge_with(
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);
-            evaluation
+            let decision = match &policy_file {
+                Some(file) => match &file.bytes {
+                    Ok(bytes) => match &*policies.load(bytes) {
+                        crate::policy::Loaded::Policy(policy) => policy.priority(&input),
+                        crate::policy::Loaded::Invalid(_) => {
+                            reef_policy::PriorityDecision::default()
+                        }
+                    },
+                    Err(_) => reef_policy::PriorityDecision::default(),
+                },
+                None => reef_policy::PriorityDecision::default(),
+            };
+            let mut waiting = waiting;
+            waiting.signoff = decision.signed_off;
+            (evaluation, Priority::from_decision(&decision, waiting))
         })
         .await
         .map_err(|error| LandingError::Input(error.to_string()))?
     };
+    let (evaluated, priority) = evaluated;
     let policy = PolicyUsed {
         commit: preview.destination.as_str().to_owned(),
         blob: policy_file.as_ref().map(|file| file.blob_id.clone()),
@@ -877,6 +927,7 @@ pub(crate) async fn judge_with(
         evaluation: evaluated,
         policy,
         paths,
+        priority,
     });
     if judged.evaluation.decision == Decision::Allow {
         return Ok(Verdict::Allow(judged));
@@ -1198,6 +1249,10 @@ pub(crate) fn new_row(repo: RepoId, destination: &str, who: &Requester) -> Landi
         stack: None,
         stack_position: None,
         automatic_key: None,
+        priority_add: 0,
+        priority_human: reef_policy::DEFAULT_HUMAN_PRIORITY,
+        waiting: String::new(),
+        priority_rules: Vec::new(),
     }
 }
 
@@ -1506,9 +1561,18 @@ pub(crate) async fn decide(
         .as_ref()
         .and_then(|row| row.state.parse().ok())
         .unwrap_or(LifecycleState::Draft);
+    let who = requester(state, request);
     if current == LifecycleState::Queued
-        && let Some(open) = state.db.open_landing_of(repo, &change)?
+        && let Some(mut open) = state.db.open_landing_of(repo, &change)?
     {
+        // A person's request raises a queued change at once, with no
+        // judgment (R3.21); the row the answer carries says so.
+        if who.is_person() {
+            state.db.add_waiting(repo, &open.row.id, "request")?;
+            let mut priority = Priority::of_row(&open.row);
+            priority.waiting.request = true;
+            priority.record(&mut open.row);
+        }
         return Ok(Gate::Queued(Box::new(queued_outcome(
             state, repo, open, info,
         )?)));
@@ -1536,14 +1600,16 @@ pub(crate) async fn decide(
         touch::require(state, repo, &info, &destination).await?;
     }
     let slots = stack_slots(state, repo, &info, &destination).await?;
-    let who = requester(state, request);
     let (decided, pushing) = judge_slots(
         state,
         repo,
         &slots,
         &destination,
         &who,
-        &JudgeContext::default(),
+        &JudgeContext {
+            person_waits: request.person_waits,
+            ..JudgeContext::default()
+        },
     )
     .await?;
     Ok(Gate::Judged(Box::new(Judgment {
@@ -1591,6 +1657,7 @@ pub(crate) async fn judge_slots(
         let short: String = slot.target.change.as_str().chars().take(12).collect();
         let context = JudgeContext {
             below: below.clone(),
+            person_waits: base_context.person_waits || who.is_person(),
             // Only the changes above it that have it as an ancestor: a
             // reviewer of those read its diff.
             above: slots
@@ -1719,6 +1786,7 @@ pub(crate) async fn judge_slots(
                 row.policy_commit = Some(judged.policy.commit.clone());
                 row.policy_blob.clone_from(&judged.policy.blob);
                 row.policy_sha256.clone_from(&judged.policy.sha256);
+                judged.priority.record(&mut row);
                 let change = change_row(&slot.target, slot.tree.clone(), None, Some(&judged));
                 below.push(slot.target.clone());
                 decided.push(Decided::Pass {
@@ -2192,6 +2260,15 @@ async fn enqueue(
     let _held = lifecycle_lock.lock().await;
     // Read again under the lock: another request may have queued a change.
     let checked = recheck(state, repo, decided)?;
+    // A person's request raises each member queued, including one another
+    // request queued between the gate and this recheck (R3.21).
+    if who.is_person() {
+        for decision in &checked {
+            if let Decided::Open(open) = decision {
+                state.db.add_waiting(repo, &open.row.id, "request")?;
+            }
+        }
+    }
     let passes: Vec<&LandTarget> = checked
         .iter()
         .filter_map(|decision| match decision {

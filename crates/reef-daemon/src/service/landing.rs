@@ -93,6 +93,7 @@ impl LandingService for LandingHandler {
                 remote,
                 automatic_key: None,
                 needs_touch: web,
+                person_waits: false,
             },
         )
         .await

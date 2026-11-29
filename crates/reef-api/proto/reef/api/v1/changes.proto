@@ -645,6 +645,27 @@ message AutomaticStatus {
   // moved under its landing). False when it waits for someone: a person to
   // land it again, or an executor to claim its checks (R3.33).
   bool retrying = 10;
+  // Its priority (R3.21): the policy's `human` when a person waits, plus what
+  // its [[priority.rule]] entries add, -1000 to 1000; one more point for each
+  // minute it waits, up to 1000 more, orders it.
+  int32 priority = 11;
+  // Why a person waits on it; empty when only an agent does.
+  repeated WaitingReason waiting = 12;
+}
+
+// Why a person waits on a landing or a proposal (R3.21). None: only an agent
+// does.
+enum WaitingReason {
+  WAITING_REASON_UNSPECIFIED = 0;
+  // A person asked to land it: `reef land` declared `human` on the socket, or
+  // the web UI; for a proposal, a person's `reef land` waiting on its evidence
+  // now.
+  WAITING_REASON_REQUEST = 1;
+  // A person proposed it.
+  WAITING_REASON_PROPOSAL = 2;
+  // A person signed it off: a passing sign-off from a bound person key on its
+  // tree, or on a change above it in its stack.
+  WAITING_REASON_SIGNOFF = 3;
 }
 
 // A page of recorded lifecycles.
