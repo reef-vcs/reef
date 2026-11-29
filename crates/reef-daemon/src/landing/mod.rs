@@ -694,6 +694,11 @@ pub(crate) struct JudgeContext {
     /// The `stack` input's changes (R3.24), read once per stack by the
     /// caller; `None` judges the change as a stack of one.
     pub(crate) stack: Option<Arc<[reef_policy::input::StackChange]>>,
+    /// What a batch's tested evaluation offers for `[[transfer]]` (R3.15):
+    /// the change's submitted tree, the tested tree, and the paths that
+    /// differ between them; [`judge_with`] adds the submitted tree's
+    /// evidence. `None` everywhere else.
+    pub(crate) transfer: Option<reef_policy::Transfer>,
 }
 
 /// What judging a change found.
@@ -859,6 +864,20 @@ pub(crate) async fn judge_with(
         }),
         None => read.policy,
     };
+    // R3.15: the submitted tree's evidence, offered for `[[transfer]]`; the
+    // evaluator decides what counts.
+    let transfer = match &context.transfer {
+        Some(offered) if change.tree_id.as_deref() == Some(offered.tree.as_str()) => {
+            let read = policy_input::read_evidence(state, repo, &offered.tree)
+                .await
+                .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+            reef_policy::Transfer {
+                evidence: read.evidence,
+                ..offered.clone()
+            }
+        }
+        _ => reef_policy::Transfer::default(),
+    };
     if !context.above.is_empty() {
         let signoffs = signoffs_above(state, repo, policy_file.as_ref(), &context.above).await?;
         for found in signoffs {
@@ -901,7 +920,7 @@ pub(crate) async fn judge_with(
                     changes: stack.as_deref().map(<[_]>::to_vec).unwrap_or_default(),
                     ..reef_policy::input::Stack::default()
                 },
-                transfer: reef_policy::Transfer::default(),
+                transfer,
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);
