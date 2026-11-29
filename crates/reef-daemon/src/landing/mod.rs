@@ -901,6 +901,7 @@ pub(crate) async fn judge_with(
                     changes: stack.as_deref().map(<[_]>::to_vec).unwrap_or_default(),
                     ..reef_policy::input::Stack::default()
                 },
+                transfer: reef_policy::Transfer::default(),
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);

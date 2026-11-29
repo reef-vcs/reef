@@ -702,6 +702,7 @@ fn convert(
                 job,
                 from_self: false,
                 attestors: Vec::new(),
+                transferred_from: String::new(),
             });
         }
         Ok((evidence, invalid))
@@ -1193,6 +1194,7 @@ impl PolicyService for PolicyHandler {
                 landing,
                 batch: reef_policy::Batch::default(),
                 stack,
+                transfer: reef_policy::Transfer::default(),
             };
             let policy = if from_request {
                 Source::Text(&request_policy)
@@ -1265,6 +1267,7 @@ mod tests {
             failed: Vec::new(),
             signoff: None,
             evidence_ids: Vec::new(),
+            transferred: Vec::new(),
         };
         rule.missing.push(reef_policy::Need {
             kind: "lint".to_owned(),

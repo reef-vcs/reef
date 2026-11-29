@@ -137,6 +137,8 @@ struct RawFile {
     #[serde(default)]
     rule: Vec<Spanned<RawRule>>,
     priority: Option<Spanned<RawPriority>>,
+    #[serde(default)]
+    transfer: Vec<Spanned<RawTransfer>>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +319,16 @@ struct RawPriorityRule {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTransfer {
+    name: Text,
+    kinds: Spanned<List>,
+    #[serde(default)]
+    unchanged: List,
+    when: Option<Text>,
+}
+
+#[derive(Deserialize)]
 struct VersionOnly {
     version: Option<Spanned<toml::Value>>,
 }
@@ -379,6 +391,7 @@ pub struct Policy {
     pub(crate) landing: LandingSettings,
     pub(crate) history: HistorySettings,
     pub(crate) priority: PrioritySettings,
+    pub(crate) transfers: Vec<TransferRule>,
     pub(crate) reads_destination: bool,
     pub(crate) warnings: Vec<Diagnostic>,
 }
@@ -427,6 +440,29 @@ impl Policy {
             })
             .chain(std::iter::once(&self.owners))
             .flat_map(|signoff| signoff.kinds.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// Whether the policy has `[[transfer]]` rules (R3.15): without one, a
+    /// landing offers nothing for transfer.
+    pub fn has_transfers(&self) -> bool {
+        !self.transfers.is_empty()
+    }
+
+    /// Whether some `[[transfer]]` rule's `unchanged` matches `path`: a
+    /// path whose change between the submitted and the tested tree the
+    /// landing reports (R3.15).
+    pub fn transfer_watches(&self, path: &str) -> bool {
+        self.transfers
+            .iter()
+            .any(|rule| rule.unchanged.matches(path))
+    }
+
+    /// The kinds some `[[transfer]]` rule names.
+    pub(crate) fn transfer_kinds(&self) -> BTreeSet<&str> {
+        self.transfers
+            .iter()
+            .flat_map(|rule| rule.kinds.iter().map(String::as_str))
             .collect()
     }
 }
@@ -618,6 +654,17 @@ pub(crate) struct PriorityRule {
     pub(crate) filter: PathFilter,
     pub(crate) when: Option<Expression>,
     pub(crate) add: i64,
+}
+
+/// A `[[transfer]]` rule (R3.15): kinds whose verdict on a change's
+/// submitted tree may stand on its batch's tested tree, the paths whose
+/// change stops it, and when it applies.
+#[derive(Debug)]
+pub(crate) struct TransferRule {
+    pub(crate) name: String,
+    pub(crate) kinds: Vec<String>,
+    pub(crate) unchanged: Patterns,
+    pub(crate) when: Option<Expression>,
 }
 
 /// Whether `name` can be `[landing] push`: a git remote's name, never a
@@ -1105,7 +1152,7 @@ impl Loader<'_> {
                 rule,
                 "",
                 at,
-                format!("more than {MAX_ENTRIES} entries across [[require]], [[forbid]], [[signoff]], [[independent_tests]], [[conflicts.rule]], [[priority.rule]] and [[rule]]"),
+                format!("more than {MAX_ENTRIES} entries across [[require]], [[forbid]], [[signoff]], [[independent_tests]], [[conflicts.rule]], [[priority.rule]], [[transfer]] and [[rule]]"),
             );
         }
     }
@@ -1708,6 +1755,7 @@ impl Loader<'_> {
             .chain(raw.signoff.iter().map(|s| &s.get_ref().name))
             .chain(raw.independent_tests.iter().map(|i| &i.get_ref().name))
             .chain(raw.rule.iter().map(|r| &r.get_ref().name))
+            .chain(raw.transfer.iter().map(|t| &t.get_ref().name))
             .map(|name| (name.span().start, name.get_ref()))
             .collect();
         names.sort();
@@ -2092,6 +2140,7 @@ impl Loader<'_> {
         let landing = self.landing(raw.landing.as_ref());
         let history = self.history(raw.history.as_ref());
         let priority = self.priority(raw.priority.as_ref());
+        let transfers = self.transfers(&raw.transfer, &seen, &entries, &owners, landing.checks);
 
         // Pins and presence rules are only as strong as what may change
         // them: the owners' sign-off on this file.
@@ -2118,6 +2167,7 @@ impl Loader<'_> {
             landing,
             history,
             priority,
+            transfers,
             reads_destination: self.reads_destination,
             warnings: Vec::new(),
         }
@@ -2272,6 +2322,97 @@ impl Loader<'_> {
             settings.rules.push(PriorityRule { filter, when, add });
         }
         settings
+    }
+
+    /// `[[transfer]]` (R3.15): the kinds a batch may take from a change's
+    /// submitted tree, and what stops each rule.
+    fn transfers(
+        &mut self,
+        raw: &[Spanned<RawTransfer>],
+        seen: &BTreeMap<String, usize>,
+        entries: &[(usize, Entry)],
+        owners: &Signoff,
+        checks: Checks,
+    ) -> Vec<TransferRule> {
+        let mut signoff_kinds: BTreeSet<&str> = std::iter::once("signoff")
+            .chain(owners.kinds.iter().map(String::as_str))
+            .collect();
+        for (_, entry) in entries {
+            match entry {
+                Entry::Signoff(signoff) => {
+                    signoff_kinds.extend(signoff.kinds.iter().map(String::as_str));
+                }
+                Entry::IndependentTests(independent) => {
+                    if let Some(signoff) = &independent.signoff {
+                        signoff_kinds.extend(signoff.kinds.iter().map(String::as_str));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let required: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|(_, entry)| match entry {
+                Entry::Require(require) => Some(require),
+                _ => None,
+            })
+            .flat_map(|require| require.kinds.iter().map(String::as_str))
+            .collect();
+        let mut transfers = Vec::new();
+        for (index, rule) in raw.iter().enumerate() {
+            let at = rule.span().start;
+            let rule = rule.get_ref();
+            let name = self.name(&rule.name, seen);
+            self.entry(&name, at);
+            let kinds = self.kinds(
+                &name,
+                "kinds",
+                rule.kinds.get_ref(),
+                rule.kinds.span().start,
+            );
+            for kind in rule.kinds.get_ref() {
+                if signoff_kinds.contains(kind.get_ref().as_str()) {
+                    self.at(
+                        &name,
+                        "kinds",
+                        kind.span().start,
+                        format!(
+                            "{:?} is a sign-off kind; a sign-off is a person's judgment of one tree and never transfers",
+                            kind.get_ref()
+                        ),
+                    );
+                } else if !required.contains(kind.get_ref().as_str()) {
+                    let warning = self.diagnostic(
+                        &name,
+                        "kinds",
+                        kind.span().start,
+                        format!(
+                            "no [[require]] names kind {:?}: this rule transfers nothing",
+                            kind.get_ref()
+                        ),
+                    );
+                    self.warnings.push(warning);
+                }
+            }
+            if index == 0 && checks == Checks::Proposal {
+                let warning = self.diagnostic(
+                    &name,
+                    "",
+                    at,
+                    "[[transfer]] carries evidence to a batch's tested tree, which [landing] checks = \"proposal\" does not judge: these rules do nothing".to_owned(),
+                );
+                self.warnings.push(warning);
+            }
+            let unchanged = self.patterns(&name, "unchanged", &rule.unchanged);
+            let (when, _) = self.when(&name, rule.when.as_ref(), Scope::Change);
+            transfers.push(TransferRule {
+                name,
+                kinds,
+                unchanged,
+                when,
+            });
+        }
+        transfers
     }
 
     fn landing(&mut self, raw: Option<&Spanned<RawLanding>>) -> LandingSettings {
@@ -2446,6 +2587,12 @@ attestors = ["ci"]
 when = 'change.lines_added > 0'
 message = "crate changes need CI's tests and lint"
 
+[[transfer]]
+name = "cheap"
+kinds = ["lint"]
+unchanged = ["rustfmt.toml"]
+when = '!change.paths.exists(p, p.endsWith(".lock"))'
+
 [limits]
 max_files = 400
 max_lines = 4000
@@ -2535,6 +2682,7 @@ message = "every commit of the change has a signed, bound provenance record"
         );
         assert_eq!(policy.attestors.len(), 1);
         assert_eq!(policy.conflicts.rules.len(), 1);
+        assert_eq!(policy.transfers.len(), 1);
         assert_eq!(policy.sha256.len(), 64);
         let Entry::Limits(limits) = &policy.entries[1] else {
             panic!()
@@ -3134,6 +3282,92 @@ message = "write the tests elsewhere"
         )
         .unwrap();
         assert!(reading.reads_destination());
+    }
+
+    #[test]
+    fn the_transfer_table() {
+        let table = r#"
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "checks"
+kinds = ["lint", "fmt"]
+attestors = ["ci"]
+
+[[transfer]]
+name = "cheap"
+kinds = ["lint"]
+
+[[transfer]]
+name = "format"
+kinds = ["fmt"]
+unchanged = ["rustfmt.toml"]
+"#;
+        let loaded = Policy::load(with(table).as_bytes()).unwrap();
+        assert_eq!(loaded.transfers.len(), 2);
+        assert!(loaded.has_transfers());
+        assert!(loaded.transfer_watches("RUSTFMT.toml"));
+        assert!(!loaded.transfer_watches("src/lib.rs"));
+
+        one(
+            &with("[[transfer]]\nname = \"cheap\"\nkinds = []\n"),
+            "is empty",
+        );
+        one(
+            &with("[[transfer]]\nname = \"cheap\"\nkinds = [\"signoff\"]\n"),
+            "is a sign-off kind",
+        );
+        one(
+            &with(
+                "[[signoff]]\nname = \"review-area\"\npaths = [\"docs/**\"]\nidentities = [\"alice\"]\nkinds = [\"review\"]\n\
+                 [[transfer]]\nname = \"cheap\"\nkinds = [\"review\"]\n",
+            ),
+            "is a sign-off kind",
+        );
+        one(
+            &with(
+                "[[require]]\nname = \"checks\"\nkinds = [\"lint\"]\nattestors = []\n\
+                 [[transfer]]\nname = \"checks\"\nkinds = [\"lint\"]\n",
+            ),
+            "a second rule named",
+        );
+        one(
+            &with("[[transfer]]\nname = \"cheap\"\nkinds = [\"lint\"]\nunchanged = [\"/x\"]\n"),
+            "pattern \"/x\"",
+        );
+        one(
+            &with("[[transfer]]\nname = \"cheap\"\nkinds = [\"lint\"]\ntargets = [\"a\"]\n"),
+            "unknown field",
+        );
+        one(
+            &with("[[transfer]]\nname = \"cheap\"\nkinds = [\"lint\"]\nwhen = 'e.kind == \"x\"'\n"),
+            "unknown variable `e`",
+        );
+
+        let unrequired =
+            Policy::load(with("[[transfer]]\nname = \"cheap\"\nkinds = [\"lnit\"]\n").as_bytes())
+                .unwrap();
+        assert!(
+            unrequired.warnings().iter().any(|warning| warning
+                .message
+                .contains("no [[require]] names kind \"lnit\"")),
+            "{:#?}",
+            unrequired.warnings()
+        );
+        let proposal = Policy::load(
+            with("[landing]\nchecks = \"proposal\"\n[[transfer]]\nname = \"cheap\"\nkinds = [\"lint\"]\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            proposal.warnings().iter().any(|warning| warning
+                .message
+                .contains("checks = \"proposal\" does not judge")),
+            "{:#?}",
+            proposal.warnings()
+        );
     }
 
     #[test]

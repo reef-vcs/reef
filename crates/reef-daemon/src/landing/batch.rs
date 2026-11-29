@@ -2376,6 +2376,7 @@ mod tests {
             failed: failed.iter().map(need).collect(),
             signoff: None,
             evidence_ids: Vec::new(),
+            transferred: Vec::new(),
         }
     }
 

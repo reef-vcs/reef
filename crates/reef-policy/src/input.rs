@@ -54,6 +54,11 @@ pub struct Input {
     /// simulation leaves it empty, and the evaluator reads an empty stack
     /// as a stack of one.
     pub stack: Stack,
+    /// What a landing's tested evaluation offers for `[[transfer]]` (R3.15):
+    /// empty at the gate, in `EvaluatePolicy` and in simulation. CEL does
+    /// not read it; the evaluator moves the evidence it offers into
+    /// `evidence`.
+    pub transfer: Transfer,
 }
 
 /// The stack the change lands in (R3.10, R3.24): its changes, bottom first,
@@ -182,6 +187,31 @@ pub struct Batch {
     pub tree: String,
     /// The trial commit carrying `tree`; empty when none was written.
     pub commit: String,
+}
+
+/// What a landing's tested evaluation offers for `[[transfer]]` (R3.15):
+/// the change's submitted tree, the tested tree, the paths that differ
+/// between them, and the evidence on the submitted tree. The daemon fills
+/// it; the evaluator moves the offered evidence of a kind a rule names into
+/// `evidence`, and decides which pairs it satisfies.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Transfer")]
+pub struct Transfer {
+    /// The submitted tree whose evidence is offered; must equal
+    /// `change.tree`.
+    pub tree: String,
+    /// The tree it was compared with; must equal `batch.tree`.
+    pub tested_tree: String,
+    /// Paths whose entry differs between the two trees, among the change's
+    /// own and those an `unchanged` pattern matches; sorted, at most
+    /// [`crate::MAX_OVERLAP_PATHS`].
+    pub changed: Vec<String>,
+    /// How many such paths there are; more than `changed` holds when it was
+    /// cut.
+    pub changed_total: i64,
+    /// The verified evidence on `tree`.
+    pub evidence: Vec<Evidence>,
 }
 
 /// What landing the change does (R3.13, ADR 0064): the destination it
@@ -345,6 +375,11 @@ pub struct Evidence {
     /// The names of the policy's attestor sets it satisfies. Computed by the
     /// evaluator; a value in the input is replaced.
     pub attestors: Vec<String>,
+    /// The submitted tree this object is about, when a landing's tested
+    /// evaluation took it for a `[[transfer]]` rule (R3.15); empty for an
+    /// object on the judged tree. Computed by the evaluator; a value in the
+    /// input is replaced.
+    pub transferred_from: String,
 }
 
 /// One artifact an evidence object names.

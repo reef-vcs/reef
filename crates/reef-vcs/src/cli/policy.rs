@@ -746,6 +746,7 @@ fn rule_of(rule: &v1::PolicyRuleResult) -> RuleResult {
             kinds: s.kinds.clone(),
         }),
         evidence_ids: rule.evidence_ids.clone(),
+        transferred: Vec::new(),
     }
 }
 
