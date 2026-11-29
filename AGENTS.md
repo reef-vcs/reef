@@ -15,3 +15,13 @@ From inside the repository:
 The first command in a repository registers it (adding jj beside git).
 Output is JSON when piped; errors carry `hint` and `next`, a command to run.
 <!-- reef:end -->
+
+## Review
+
+Every pull request gets a thermo-nuclear review round before a human reviews
+it: a diff-scoped audit for bugs, broken behavior, security issues, devex
+regressions and feature-gate leaks, run on the pushed head, with its findings
+addressed or answered in the pull request. The `thermo-nuclear-review` skill
+in the pstack plugin is the reference procedure; when it is not installed,
+run the audit adversarially, reading every changed hunk and its callers and
+reporting only findings proven against the code.

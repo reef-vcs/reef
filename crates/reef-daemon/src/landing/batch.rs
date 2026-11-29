@@ -149,6 +149,9 @@ struct Member {
     /// The submitted trees of its stack's members above it in the batch
     /// that have it as an ancestor, whose sign-offs count for it (R3.10).
     above: Vec<String>,
+    /// The `stack` input's changes (R3.24), read once for its group in
+    /// formation; `None` judges the member as a stack of one.
+    stack: Option<Arc<[reef_policy::input::StackChange]>>,
     /// The landings of its stack group that are its ancestors (R3.10): it
     /// cannot land without them, and their landing rewrites it.
     ancestors: HashSet<String>,
@@ -166,6 +169,7 @@ impl Member {
             below: self.below.clone(),
             above: self.above.clone(),
             policy: None,
+            stack: self.stack.clone(),
         }
     }
 }
@@ -512,6 +516,15 @@ async fn form(
                 )
             })
             .collect();
+        let stack = super::stack_input::read(
+            state,
+            repo,
+            &group
+                .iter()
+                .filter_map(|(landing, _)| target_of(landing, destination))
+                .collect::<Vec<_>>(),
+        )
+        .await?;
         let mut added: Vec<Member> = Vec::new();
         let mut alone = false;
         // A member returned takes its descendants in the group with it:
@@ -598,6 +611,7 @@ async fn form(
             let context = JudgeContext {
                 below: below.clone(),
                 above: above.clone(),
+                stack: stack.clone(),
                 ..JudgeContext::default()
             };
             // One landing that cannot be judged must not hold up the rest: it
@@ -633,6 +647,7 @@ async fn form(
                         planned,
                         below,
                         above,
+                        stack: stack.clone(),
                         ancestors,
                         group: group_index,
                     });
@@ -1666,6 +1681,11 @@ async fn reform(
     for index in 0..batch.members.len() {
         refresh(state, repo, &mut batch.members[index])?;
         let member = &mut batch.members[index];
+        // A member another step just finished keeps its outcome (R3.24: a
+        // landing round's block must not become `cancelled` here).
+        if member.landing.row.outcome != Outcome::Queued.as_str() {
+            continue;
+        }
         if let Some(done) = settled(state, repo, &mut member.landing, &member.target)? {
             done?;
             batch.member_result(index, "left");

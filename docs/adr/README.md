@@ -72,7 +72,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0058](0058-provenance-records.md) | Provenance records | accepted |
 | [0059](0059-executor-protocol.md) | Executor protocol | accepted |
 | [0060](0060-reference-executor.md) | Reference executor | accepted |
-| [0061](0061-repository-policy-file.md) | Repository policy file | accepted (amended by [0094](0094-the-pinned-web-origin.md)) |
+| [0061](0061-repository-policy-file.md) | Repository policy file | accepted (amended by [0094](0094-the-pinned-web-origin.md), [0097](0097-independent-test-authorship.md)) |
 | [0062](0062-policy-simulation.md) | Policy simulation | accepted |
 | [0063](0063-change-lifecycle.md) | Change lifecycle | accepted |
 | [0064](0064-landing-service-local.md) | Landing service, local | accepted |
@@ -107,4 +107,5 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0093](0093-the-desktop-shell-and-raised-items.md) | The desktop shell, and the daemon numbering what needs you | accepted |
 | [0094](0094-the-pinned-web-origin.md) | The pinned web origin: a name of each run under `reef.localhost`, pinned by its port | accepted |
 | [0095](0095-paired-devices.md) | Paired devices: a phone's token that only reads, at one address, from a code typed once | accepted |
+| [0097](0097-independent-test-authorship.md) | Independent test authorship: code and tests from changes with no author in common | accepted |
 | [0098](0098-conflict-backpressure.md) | Conflict backpressure: a change rests on at most `[conflicts] ancestors` unresolved conflicts through Reef | accepted |

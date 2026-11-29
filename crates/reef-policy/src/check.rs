@@ -145,6 +145,7 @@ pub(crate) struct Shapes {
     pub(crate) provenance: Shape,
     pub(crate) landing: Shape,
     pub(crate) batch: Shape,
+    pub(crate) stack: Shape,
     pub(crate) groups: Shape,
     pub(crate) e: Shape,
     pub(crate) conflict: Shape,
@@ -164,6 +165,7 @@ pub(crate) fn shapes() -> &'static Shapes {
             provenance: field("provenance"),
             landing: field("landing"),
             batch: field("batch"),
+            stack: field("stack"),
             groups: Shape::Map(Box::new(Shape::List(Box::new(Shape::Scalar)))),
             e: Shape::of::<Evidence>(),
             conflict: Shape::of::<ConflictInput>(),
@@ -182,6 +184,7 @@ impl Scope {
                 ("provenance", &shapes.provenance, "provenance"),
                 ("landing", &shapes.landing, "landing"),
                 ("batch", &shapes.batch, "batch"),
+                ("stack", &shapes.stack, "stack"),
                 ("groups", &shapes.groups, "groups"),
             ],
             Scope::Evidence => vec![
@@ -375,9 +378,10 @@ impl Checker {
             (Scope::Change, "e") => {
                 "; `e` is an attestor set's `when` variable: iterate `evidence` instead"
             }
-            (Scope::Evidence, "change" | "evidence" | "provenance" | "landing" | "batch") => {
-                "; an attestor set's `when` sees one evidence object, `e`"
-            }
+            (
+                Scope::Evidence,
+                "change" | "evidence" | "provenance" | "landing" | "batch" | "stack",
+            ) => "; an attestor set's `when` sees one evidence object, `e`",
             _ => "",
         };
         self.problem(
@@ -588,6 +592,7 @@ mod tests {
             "[1, 2].exists_one(x, x == 1)",
             "batch.size <= 1 || batch.tree == change.tree",
             "batch.position == 1 && batch.id.startsWith('bat_') && batch.commit != ''",
+            "stack.changes.exists(c, c.sessions.size() > 0) && stack.position == stack.size",
         ] {
             assert_eq!(
                 problems(source, Scope::Change),
@@ -626,6 +631,16 @@ mod tests {
                 "batch.members.size() > 0",
                 Scope::Change,
                 "no field `members`",
+            ),
+            (
+                "stack.members.size() > 0",
+                Scope::Change,
+                "no field `members`",
+            ),
+            (
+                "stack.size > 0",
+                Scope::Evidence,
+                "unknown variable `stack`",
             ),
             (
                 "change.files.all(f, f.lines > 0)",

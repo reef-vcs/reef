@@ -1,0 +1,22 @@
+{
+  "change": {
+    "id": "bbbbbbbbbbbb",
+    "commit": "c2",
+    "tree": "t2",
+    "paths": ["tests/a.rs"],
+    "files": [{"path": "tests/a.rs", "status": "added", "lines_added": 10, "size": 100}],
+    "lines_added": 10,
+    "description": "the tests\n"
+  },
+  "provenance": [
+    {"id": "p2", "session": "ses_b", "client_session": "s2", "signature": "valid"}
+  ],
+  "stack": {
+    "changes": [
+      {"id": "aaaaaaaaaaaa", "paths": ["src/a.rs"], "paths_total": 1, "records": 1,
+       "sessions": ["ses_a"], "client_sessions": ["s1"]},
+      {"id": "bbbbbbbbbbbb", "paths": ["tests/a.rs"], "paths_total": 1, "records": 1,
+       "sessions": ["ses_b"], "client_sessions": ["s2"]}
+    ]
+  }
+}

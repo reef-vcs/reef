@@ -106,6 +106,8 @@ enum PolicyRuleKind {
   POLICY_RULE_KIND_SIGNOFF = 5;
   // A `[[rule]]` entry.
   POLICY_RULE_KIND_RULE = 6;
+  // An `[[independent_tests]]` entry (R3.24).
+  POLICY_RULE_KIND_INDEPENDENT_TESTS = 7;
 }
 
 // A rule's outcome.
