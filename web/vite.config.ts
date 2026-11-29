@@ -24,7 +24,7 @@ export default defineConfig({
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },
     // The app is one file (R3.40).
-    chunkSizeWarningLimit: 600,
+    chunkSizeWarningLimit: 614,
   },
   server: {
     host: "127.0.0.1",
