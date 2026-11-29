@@ -603,6 +603,10 @@ impl TextRender for ProposalHistory {
         }
         if let Some(automatic) = &self.automatic {
             pairs.push(("automatic", automatic.words()));
+            pairs.push((
+                "priority",
+                super::land::priority_words(automatic.priority, &automatic.waiting, &[]),
+            ));
             if !automatic.message.is_empty() {
                 pairs.push(("why", automatic.message.clone()));
             }

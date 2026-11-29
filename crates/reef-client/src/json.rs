@@ -90,6 +90,23 @@ fn text(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// The words of a landing's or an automatic status's `waiting` reasons
+/// (R3.21): `request`, `proposal`, `signoff`; values this build does not
+/// know are dropped.
+pub fn waiting_words(reasons: &[i32]) -> Vec<String> {
+    reasons
+        .iter()
+        .filter_map(|reason| v1::WaitingReason::try_from(*reason).ok())
+        .filter_map(|reason| {
+            let name = reason.as_str_name();
+            (name != "WAITING_REASON_UNSPECIFIED").then(|| {
+                name.trim_start_matches("WAITING_REASON_")
+                    .to_ascii_lowercase()
+            })
+        })
+        .collect()
+}
+
 /// What an enum value this build does not know prints as.
 pub const UNKNOWN: &str = "unknown";
 
@@ -2745,6 +2762,11 @@ pub struct AutomaticStatus {
     pub next: Vec<String>,
     /// `returned`: the service queues it again by itself.
     pub retrying: bool,
+    /// Its priority as last judged (R3.21).
+    pub priority: i32,
+    /// Why a person waits on it: `request`, `proposal`, `signoff`; empty
+    /// when only an agent does (R3.21).
+    pub waiting: Vec<String>,
     /// When it was judged.
     pub evaluated_at: Option<String>,
 }
@@ -2784,6 +2806,8 @@ impl From<&v1::AutomaticStatus> for AutomaticStatus {
             reason: text(&status.reason),
             next: status.next.clone(),
             retrying: status.retrying,
+            priority: status.priority,
+            waiting: waiting_words(&status.waiting),
             evaluated_at: status.evaluated_at.as_ref().map(rfc3339),
         }
     }

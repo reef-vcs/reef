@@ -348,6 +348,14 @@ pub(crate) struct Landing {
     pub(crate) destination_before: Option<String>,
     /// Its head after a landing.
     pub(crate) destination_after: Option<String>,
+    /// Its priority as last judged (R3.21).
+    pub(crate) priority: i32,
+    /// Why a person waits on it: `request`, `proposal`, `signoff`; empty
+    /// when only an agent does (R3.21).
+    pub(crate) waiting: Vec<String>,
+    /// The `[[priority.rule]]` entries that matched, by index from 0
+    /// (R3.21).
+    pub(crate) priority_rules: Vec<u32>,
     /// `blocked`, `queued`, `landed`, `dequeued` or `cancelled`; `waiting`
     /// when the change still waits for evidence the daemon asked executors
     /// for, and nothing was recorded (R3.45).
@@ -474,6 +482,30 @@ impl<'a> BriefLanding<'a> {
     }
 }
 
+/// A landing's or an automatic status's priority line (R3.21): `150 (a
+/// person waits: request, proposal; rules 0, 2)`, `50 (rules 0)`, or `0`.
+pub(crate) fn priority_words(priority: i32, waiting: &[String], rules: &[u32]) -> String {
+    let rules = if rules.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "rules {}",
+            rules
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    };
+    let people = (!waiting.is_empty()).then(|| format!("a person waits: {}", waiting.join(", ")));
+    match (people, rules) {
+        (None, None) => priority.to_string(),
+        (Some(people), None) => format!("{priority} ({people})"),
+        (None, Some(rules)) => format!("{priority} ({rules})"),
+        (Some(people), Some(rules)) => format!("{priority} ({people}; {rules})"),
+    }
+}
+
 fn some(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
@@ -490,6 +522,9 @@ pub(crate) fn landing_of(message: &v1::Landing) -> Landing {
         destination: message.destination.clone(),
         destination_before: some(&message.destination_before),
         destination_after: some(&message.destination_after),
+        priority: message.priority,
+        waiting: reef_client::json::waiting_words(&message.waiting),
+        priority_rules: message.priority_rules.clone(),
         outcome: word(message.outcome().as_str_name(), "LANDING_OUTCOME_").unwrap_or_default(),
         reason: word(message.reason().as_str_name(), "LANDING_REASON_"),
         batch_id: some(&message.batch_id),
@@ -877,6 +912,10 @@ impl TextRender for Landing {
                 },
             ),
             ("destination", self.destination.clone()),
+            (
+                "priority",
+                priority_words(self.priority, &self.waiting, &self.priority_rules),
+            ),
         ];
         for member in &self.stack {
             pairs.push(("below", member.text()));
