@@ -1,17 +1,19 @@
 // The repository pages' tabs (R2.20; in the app bar since the design pass):
-// Smartlog, Workspaces, Activity and Inbox (R3.33, in place of R3.31's
-// Proposals), the current one marked; a proposal's page is under the Inbox.
-// A read at an operation keeps its `at` across the first three; the inbox
-// is read live, and first on a phone (R3.40), where the row scrolls.
+// Smartlog, Workspaces, Activity, Landing (R3.34) and Inbox (R3.33, in place
+// of R3.31's Proposals), the current one marked; a proposal's page is under
+// the Inbox. A read at an operation keeps its `at` across the first three;
+// the Landing tab reads live after Activity, and the inbox is live and first
+// on a phone (R3.40), where the row scrolls, with Landing second.
 import { activityHref } from "../views/activity-route";
 import { fleetHref } from "../views/fleet-route";
+import { pipelineHref } from "../views/pipeline-route";
 import { smartlogHref } from "../views/smartlog-route";
 import { inboxHref } from "../views/inbox-route";
-import { GraphIcon, InboxIcon, LayersIcon, PulseIcon } from "./icons";
+import { GraphIcon, InboxIcon, LandingIcon, LayersIcon, PulseIcon } from "./icons";
 import { useNarrow } from "./narrow";
 import { Link } from "./router";
 
-export type RepoPage = "smartlog" | "workspaces" | "activity" | "inbox" | "proposal";
+export type RepoPage = "smartlog" | "workspaces" | "activity" | "landing" | "inbox" | "proposal";
 
 export function RepoNav({
   repo,
@@ -27,6 +29,16 @@ export function RepoNav({
   needs?: number;
 }) {
   const narrow = useNarrow();
+  const landing = (
+    <Link
+      key="landing"
+      to={pipelineHref({ repo })}
+      current={current === "landing" ? "page" : undefined}
+    >
+      <LandingIcon />
+      Landing
+    </Link>
+  );
   const inbox = (
     <Link
       key="inbox"
@@ -46,6 +58,7 @@ export function RepoNav({
   return (
     <nav className="repo-nav" aria-label="Repository">
       {narrow && inbox}
+      {narrow && landing}
       <Link
         to={smartlogHref({ repo, at: at ?? "" })}
         current={current === "smartlog" ? "page" : undefined}
@@ -67,6 +80,7 @@ export function RepoNav({
         <PulseIcon />
         Activity
       </Link>
+      {!narrow && landing}
       {!narrow && inbox}
     </nav>
   );

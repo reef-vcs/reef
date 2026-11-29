@@ -74,6 +74,14 @@ export function InboxIcon() {
   );
 }
 
+export function LandingIcon() {
+  return (
+    <Icon>
+      <path d="M2.5 4h7M2.5 8h7M2.5 12h7M12.5 3v10M11 11.5l1.5 1.5 1.5-1.5" />
+    </Icon>
+  );
+}
+
 export function CopyIcon() {
   return (
     <Icon>

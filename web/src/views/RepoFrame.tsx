@@ -1,6 +1,7 @@
 // The repository pages' frame (R2.21; the proposal page since R3.31, the
-// inbox since R3.33): one operation window per repository, the shared header
-// over it, and the page. Keyed by the repository alone, so
+// inbox since R3.33, the landing page since R3.34): one operation window per
+// repository, the shared header over it, and the page. Keyed by the
+// repository alone, so
 // the window survives moving between the pages and moving `at`.
 import { useEffect, useState } from "react";
 import type { Connection } from "../api/connection";
@@ -14,6 +15,7 @@ import { activityParams } from "./activity-route";
 import { Fleet } from "./Fleet";
 import { fleetParams } from "./fleet-route";
 import { Inbox } from "./Inbox";
+import { Pipeline } from "./Pipeline";
 import { Proposal } from "./Proposal";
 import { Smartlog } from "./Smartlog";
 import { smartlogParams } from "./smartlog-route";
@@ -57,6 +59,9 @@ export function RepoFrame({
   } else if (page === "proposal") {
     // Proposals are read live: `ListProposals` has no `at_operation`.
     body = <Proposal key={change} {...shared} repo={repo} change={change} />;
+  } else if (page === "landing") {
+    // The pipeline is read live too: `ListLandings` has no `at_operation`.
+    body = <Pipeline {...shared} repo={repo} at={at} />;
   } else if (page === "inbox") {
     const item = new URLSearchParams(search).get("item") ?? "";
     body = <Inbox key={item} {...shared} repo={repo} at={at} item={item} />;
