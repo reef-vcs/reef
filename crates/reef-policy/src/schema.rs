@@ -54,6 +54,35 @@ struct File {
     /// Free rules in CEL.
     #[serde(default)]
     rule: Vec<Rule>,
+    /// What the landing queue's priority adds (R3.21).
+    priority: Option<PriorityTable>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "policy.file.Priority")]
+struct PriorityTable {
+    /// Added when a person waits on a change; 0 to 1000; default 100.
+    human: Option<i64>,
+    #[serde(default)]
+    rule: Vec<PriorityRuleTable>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "policy.file.PriorityRule")]
+struct PriorityRuleTable {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    except: Vec<String>,
+    /// A CEL condition over `change`, `evidence`, `provenance`, `landing`,
+    /// `batch` and `groups`.
+    when: Option<String>,
+    /// -1000 to 1000.
+    add: i64,
 }
 
 #[allow(dead_code)]

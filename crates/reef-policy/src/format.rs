@@ -26,7 +26,8 @@ pub const VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
 
 /// The most `[[require]]`, `[[forbid]]`, `[[signoff]]`,
-/// `[[conflicts.rule]]` and `[[rule]]` entries a file may have together.
+/// `[[conflicts.rule]]`, `[[priority.rule]]` and `[[rule]]` entries a file
+/// may have together.
 pub const MAX_ENTRIES: usize = 256;
 
 /// The most groups a file may name.
@@ -58,6 +59,13 @@ pub const DEFAULT_BATCH_MAX: u32 = 8;
 
 /// `[landing] batch_wait`'s longest value.
 pub const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_mins(10);
+
+/// What a `[[priority.rule]]`'s `add` may be, and the bounds a priority's
+/// added amount is clamped to (R3.21).
+pub const PRIORITY: std::ops::RangeInclusive<i64> = -1000..=1000;
+
+/// What `[priority] human` adds when a person waits on a change (R3.21).
+pub const DEFAULT_HUMAN_PRIORITY: i64 = 100;
 
 /// The files whose changes `builtin:owners` covers: the policy itself and
 /// R3.06's check declarations, since a change to either changes how a tree
@@ -125,6 +133,7 @@ struct RawFile {
     history: Option<Spanned<RawHistory>>,
     #[serde(default)]
     rule: Vec<Spanned<RawRule>>,
+    priority: Option<Spanned<RawPriority>>,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +273,25 @@ struct RawRule {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPriority {
+    human: Option<Spanned<i64>>,
+    #[serde(default)]
+    rule: Vec<Spanned<RawPriorityRule>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPriorityRule {
+    #[serde(default)]
+    paths: List,
+    #[serde(default)]
+    except: List,
+    when: Option<Text>,
+    add: Spanned<i64>,
+}
+
+#[derive(Deserialize)]
 struct VersionOnly {
     version: Option<Spanned<toml::Value>>,
 }
@@ -325,6 +353,7 @@ pub struct Policy {
     pub(crate) conflicts: Conflicts,
     pub(crate) landing: LandingSettings,
     pub(crate) history: HistorySettings,
+    pub(crate) priority: PrioritySettings,
     pub(crate) reads_destination: bool,
     pub(crate) warnings: Vec<Diagnostic>,
 }
@@ -535,6 +564,34 @@ impl Default for LandingSettings {
             automatic: false,
         }
     }
+}
+
+/// `[priority]` (R3.21): what a destination adds to a landing's place in
+/// the queue.
+#[derive(Debug)]
+pub(crate) struct PrioritySettings {
+    /// `[priority] human`: what a person's wait adds (100 by default).
+    pub(crate) human: i64,
+    /// Every `[[priority.rule]]`, in the order they may add.
+    pub(crate) rules: Vec<PriorityRule>,
+}
+
+impl Default for PrioritySettings {
+    fn default() -> Self {
+        Self {
+            human: DEFAULT_HUMAN_PRIORITY,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// A `[[priority.rule]]`: what it covers, when it applies, and how much it
+/// adds.
+#[derive(Debug)]
+pub(crate) struct PriorityRule {
+    pub(crate) filter: PathFilter,
+    pub(crate) when: Option<Expression>,
+    pub(crate) add: i64,
 }
 
 /// Whether `name` can be `[landing] push`: a git remote's name, never a
@@ -1003,7 +1060,7 @@ impl Loader<'_> {
                 rule,
                 "",
                 at,
-                format!("more than {MAX_ENTRIES} entries across [[require]], [[forbid]], [[signoff]], [[conflicts.rule]] and [[rule]]"),
+                format!("more than {MAX_ENTRIES} entries across [[require]], [[forbid]], [[signoff]], [[conflicts.rule]], [[priority.rule]] and [[rule]]"),
             );
         }
     }
@@ -1840,6 +1897,7 @@ impl Loader<'_> {
 
         let landing = self.landing(raw.landing.as_ref());
         let history = self.history(raw.history.as_ref());
+        let priority = self.priority(raw.priority.as_ref());
 
         // Pins and presence rules are only as strong as what may change
         // them: the owners' sign-off on this file.
@@ -1865,6 +1923,7 @@ impl Loader<'_> {
             conflicts,
             landing,
             history,
+            priority,
             reads_destination: self.reads_destination,
             warnings: Vec::new(),
         }
@@ -1976,6 +2035,47 @@ impl Loader<'_> {
                 }
                 settings.trailers.sort();
             }
+        }
+        settings
+    }
+
+    fn priority(&mut self, raw: Option<&Spanned<RawPriority>>) -> PrioritySettings {
+        let mut settings = PrioritySettings::default();
+        let Some(raw) = raw else {
+            return settings;
+        };
+        let raw = raw.get_ref();
+        if let Some(human) = &raw.human {
+            if (0..=1_000).contains(human.get_ref()) {
+                settings.human = *human.get_ref();
+            } else {
+                self.at(
+                    "priority",
+                    "human",
+                    human.span().start,
+                    format!("{} is not from 0 to 1000", human.get_ref()),
+                );
+            }
+        }
+        for (index, rule) in raw.rule.iter().enumerate() {
+            let at = rule.span().start;
+            let rule = rule.get_ref();
+            let label = format!("priority.rule[{index}]");
+            self.entry(&label, at);
+            let filter = self.filter(&label, &rule.paths, &rule.except);
+            let (when, _) = self.when(&label, rule.when.as_ref(), Scope::Change);
+            let add = if PRIORITY.contains(rule.add.get_ref()) {
+                *rule.add.get_ref()
+            } else {
+                self.at(
+                    &label,
+                    "add",
+                    rule.add.span().start,
+                    format!("{} is not from -1000 to 1000", rule.add.get_ref()),
+                );
+                0
+            };
+            settings.rules.push(PriorityRule { filter, when, add });
         }
         settings
     }
@@ -2625,6 +2725,63 @@ message = "every commit of the change has a signed, bound provenance record"
             );
         }
         one(&with("[landing]\nalone = [\"a/[\"]\n"), "pattern \"a/[\"");
+    }
+
+    #[test]
+    fn the_priority_table() {
+        let defaults = Policy::load(with("").as_bytes()).unwrap();
+        assert_eq!(defaults.priority.human, DEFAULT_HUMAN_PRIORITY);
+        assert!(defaults.priority.rules.is_empty());
+        let loaded = Policy::load(
+            with(
+                "[priority]\nhuman = 50\n\
+                 [[priority.rule]]\npaths = [\"hot/**\"]\nexcept = [\"hot/README.md\"]\nadd = 50\n\
+                 [[priority.rule]]\nwhen = '!change.description.startsWith(\"wip\")'\nadd = -10\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(loaded.priority.human, 50);
+        assert_eq!(loaded.priority.rules.len(), 2);
+        assert_eq!(loaded.priority.rules[0].add, 50);
+        assert!(loaded.priority.rules[0].when.is_none());
+        assert_eq!(loaded.priority.rules[1].add, -10);
+        assert!(loaded.priority.rules[1].when.is_some());
+        let human_under = one(&with("[priority]\nhuman = -1\n"), "is not from 0 to 1000");
+        assert_eq!(
+            (human_under.rule.as_str(), human_under.field.as_str()),
+            ("priority", "human")
+        );
+        assert!(human_under.line > 0 && human_under.column > 0);
+        let human_over = one(&with("[priority]\nhuman = 1001\n"), "is not from 0 to 1000");
+        assert!(human_over.line > 0 && human_over.column > 0);
+        let add_over = one(
+            &with("[priority]\n[[priority.rule]]\nadd = 1001\n"),
+            "is not from -1000 to 1000",
+        );
+        assert_eq!(
+            (add_over.rule.as_str(), add_over.field.as_str()),
+            ("priority.rule[0]", "add")
+        );
+        assert!(add_over.line > 0 && add_over.column > 0);
+        assert_eq!(
+            one(
+                &with("[priority]\n[[priority.rule]]\npaths = [\"a\"]\n"),
+                "missing field `add`"
+            )
+            .message,
+            "missing field `add`"
+        );
+        one(&with("[priority]\nhuman = 1\nrank = 2\n"), "unknown field");
+        one(
+            &with("[priority]\n[[priority.rule]]\nwhen = 'conflict.tier == \"ask\"'\nadd = 1\n"),
+            "unknown variable `conflict`",
+        );
+        let reading = Policy::load(
+            with("[priority]\n[[priority.rule]]\nwhen = 'landing.rebased'\nadd = 1\n").as_bytes(),
+        )
+        .unwrap();
+        assert!(reading.reads_destination());
     }
 
     #[test]
