@@ -224,7 +224,7 @@ A conflicted commit is a legal parent, so without a limit agents would keep star
 
 **The refusal.** `FAILED_PRECONDITION`, kind `Conflict` (CLI exit 5), reason `CONFLICT_ANCESTORS`. Its metadata names the `operation` (`create`, `move`, `edit` or `rebase`), the full `commit_id` of the base, the `count` of unresolved conflicts found (at most 33), the `limit`, the `oldest_change_id`, the first five `change_ids` newest first, and the `policy` (`file`, `default` or `invalid`) and its `policy_commit`. Its hint names the oldest conflict and the `reef ws create --change <id>` that edits it, and its `next` is `reef conflict list --introduced -r <the revset counted>`, so what an agent reads is exactly what was counted. With the limit from an invalid policy, the message says the policy at `trunk()` does not load and why.
 
-A check looks at at most 10,000 commits; a count that stops there and is within the limit is allowed, and logged (S-307). A conflict another agent makes between the check and the write is not counted (S-306), and a policy that cannot decide gives 0, the strictest (S-308).
+A check looks at at most 10,000 commits; a count that stops there and is within the limit is allowed, and logged (S-307). A conflict another agent makes between the check and the write is not counted (S-306), and a policy that cannot decide gives 0, the strictest (S-308). A rebase whose plan fails skips the check, and the write plans again: in a colocated repository a destination ref that only the write's import makes visible is not judged, and the skip is logged at debug level.
 
 ## Limits
 

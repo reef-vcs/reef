@@ -23,7 +23,9 @@ A conflicted commit is a legal parent, so an agent can start work on a pile of c
 ## Consequences
 
 - Agents learn to resolve conflicts bottom-up: the refusal names the oldest one, and a resolution lets the work above it proceed.
-- Three of the four RPCs now snapshot a workspace first with a working-copy start; that snapshot can be the move's final one, and the move reports it.
+- Three of the four RPCs now snapshot a workspace first with a working-copy start; that snapshot can be the move's final one, and the move reports it. The snapshot is recorded as `explicit`, so the operation log shows `reef: snapshot workspace …` where a move with a working-copy start used to record `reef: move workspace …`, and the manager writes no `move`-kind snapshot because nothing is left to record.
+- A refused move or edit with a working-copy start has already recorded the workspace's unrecorded files: the check snapshots before it judges. The conflict refusal also comes before `expected_commit_id`, `dry_run` and `INVALID_EDIT`, so a request that would fail one of those is refused for the conflicts first.
+- A `RebaseChange` whose plan fails skips the check, and the write plans again. Most plan failures fail the write too, and the skip is logged at debug level; but in a colocated repository a destination ref that only the write's import makes visible is judged by no check.
 - A repository that never opted in has the default 1, so building on two unresolved conflicts is refused everywhere Reef runs, the Reef repository included. Raising the limit is a change to `reef-policy.toml`, which needs its owners' sign-off (`builtin:policy-file`).
 - The jj CLI is not held (S-305), and a change that already rests on too many conflicts is told so by the next Reef operation that builds on it, not before.
 
