@@ -117,15 +117,16 @@ use reef_api::v1::{
     RotateRemoteTokenResponse, StartPairingRequest, StartPairingResponse,
 };
 use reef_api::v1::{
+    ExplainChangesRequest, ExplainChangesResponse, ExplainLinesRequest, ExplainLinesResponse,
+    IndexSymbolsRequest, IndexSymbolsResponse, ListSymbolsRequest, ListSymbolsResponse,
+    QueryChangesRequest, QueryChangesResponse, UploadScipDocumentsRequest,
+    UploadScipDocumentsResponse,
+};
+use reef_api::v1::{
     GetChangeRequest, GetChangeResponse, GetDiffRequest, GetDiffResponse, GetOperationRequest,
     GetOperationResponse, GetStatusRequest, GetStatusResponse, ListChangesRequest,
     ListChangesResponse, ListOperationsRequest, ListOperationsResponse, LogEntry, Operation,
     ReadChangeDescriptionRequest,
-};
-use reef_api::v1::{
-    IndexSymbolsRequest, IndexSymbolsResponse, ListSymbolsRequest, ListSymbolsResponse,
-    QueryChangesRequest, QueryChangesResponse, UploadScipDocumentsRequest,
-    UploadScipDocumentsResponse,
 };
 use reef_error::{Advice, Classify, ErrorKind};
 use tokio::net::UnixStream;
@@ -1792,6 +1793,28 @@ impl Client {
         let mut client =
             HistoryServiceClient::with_interceptor(self.channel.clone(), self.agent.clone());
         self.call("QueryChanges", client.query_changes(request))
+            .await
+    }
+
+    /// A file's lines and the change each span names (R3.37).
+    pub async fn explain_lines(
+        &self,
+        request: ExplainLinesRequest,
+    ) -> Result<ExplainLinesResponse, ClientError> {
+        let mut client =
+            HistoryServiceClient::with_interceptor(self.channel.clone(), self.agent.clone());
+        self.call("ExplainLines", client.explain_lines(request))
+            .await
+    }
+
+    /// What Reef recorded about each change (R3.37).
+    pub async fn explain_changes(
+        &self,
+        request: ExplainChangesRequest,
+    ) -> Result<ExplainChangesResponse, ClientError> {
+        let mut client =
+            HistoryServiceClient::with_interceptor(self.channel.clone(), self.agent.clone());
+        self.call("ExplainChanges", client.explain_changes(request))
             .await
     }
 

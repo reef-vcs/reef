@@ -91,6 +91,7 @@ fn entries(field: &'static str, entries: &[String]) -> Result<Vec<String>, Statu
 fn query_of(
     state: &AppState,
     repo: &str,
+    repo_id: crate::model::RepoId,
     request: &QueryChangesRequest,
     page: &PageRequest,
 ) -> Result<Query, Status> {
@@ -166,6 +167,28 @@ fn query_of(
     }
     let since = request.since.as_ref().map(ms);
     let until = request.until.as_ref().map(ms);
+    let models = entries("models", &request.models)?;
+    let change_ids = if models.is_empty() {
+        None
+    } else {
+        let ids = state
+            .db
+            .changes_with_models(
+                repo_id,
+                &models,
+                since.map(crate::model::Timestamp),
+                until.map(crate::model::Timestamp),
+                10_001,
+            )
+            .map_err(status)?;
+        if ids.len() > 10_000 {
+            return Err(invalid(
+                "models",
+                "matches more than 10,000 changes; narrow it with since or until",
+            ));
+        }
+        Some(ids)
+    };
     if let (Some(since), Some(until)) = (since, until)
         && since > until
     {
@@ -201,6 +224,7 @@ fn query_of(
         agents,
         workspaces,
         changes,
+        change_ids,
         outcomes,
         since,
         until,
@@ -275,16 +299,16 @@ fn change_message(change: query::Row) -> HistoryChange {
 impl HistoryService for HistoryHandler {
     async fn explain_lines(
         &self,
-        _request: Request<ExplainLinesRequest>,
+        request: Request<ExplainLinesRequest>,
     ) -> Result<Response<ExplainLinesResponse>, Status> {
-        Err(Status::unimplemented("R3.37"))
+        super::explain::lines(&self.state, request).await
     }
 
     async fn explain_changes(
         &self,
-        _request: Request<ExplainChangesRequest>,
+        request: Request<ExplainChangesRequest>,
     ) -> Result<Response<ExplainChangesResponse>, Status> {
-        Err(Status::unimplemented("R3.37"))
+        super::explain::changes(&self.state, request).await
     }
 
     async fn query_changes(
@@ -312,7 +336,13 @@ impl HistoryService for HistoryHandler {
         )
         .map_err(status)?;
         let target = target(state, &request.repo, "")?;
-        let query = query_of(state, &target.repo.id.as_hex(), &request, &page)?;
+        let query = query_of(
+            state,
+            &target.repo.id.as_hex(),
+            target.repo.id,
+            &request,
+            &page,
+        )?;
         if !query.symbols.is_empty() && !state.symbols.enabled() {
             return Err(status(SymbolError::Disabled));
         }

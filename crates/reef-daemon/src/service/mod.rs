@@ -43,6 +43,7 @@ pub mod workspaces;
 
 pub(crate) mod backpressure;
 pub(crate) mod convert;
+pub(crate) mod explain;
 pub(crate) mod op_filter;
 pub(crate) mod reading;
 mod rebase;

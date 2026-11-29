@@ -42,6 +42,8 @@ pub(crate) struct Query {
     pub workspaces: Vec<String>,
     /// Change id hex prefixes.
     pub changes: Vec<String>,
+    /// Exact change ids, from `models`; `Some` and empty matches nothing.
+    pub change_ids: Option<Vec<String>>,
     pub outcomes: Vec<Outcome>,
     pub since: Option<i64>,
     pub until: Option<i64>,
@@ -266,6 +268,18 @@ pub(crate) fn run(conn: &Connection, query: &Query) -> rusqlite::Result<Answer> 
             .collect::<Vec<_>>()
             .join(",");
         conds.push(format!("c.outcome IN ({list})"));
+    }
+    if let Some(ids) = &query.change_ids {
+        if ids.is_empty() {
+            conds.push("0".to_owned());
+        } else {
+            let json = serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_owned());
+            params.push(Value::Text(json));
+            let at = params.len();
+            conds.push(format!(
+                "c.change_id IN (SELECT value FROM json_each(?{at}))"
+            ));
+        }
     }
     if !query.changes.is_empty() {
         let mut parts = Vec::new();

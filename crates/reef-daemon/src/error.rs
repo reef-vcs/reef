@@ -21,6 +21,7 @@ use std::error::Error;
 use prost::Message as _;
 use reef_api::v1;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
+use reef_lib::jj::annotate::AnnotateError;
 use reef_lib::jj::conflict::ConflictError;
 use reef_lib::jj::diff::{EntryKind, PathError};
 use reef_lib::jj::files::{EditError, EditProblem, FileError};
@@ -176,6 +177,8 @@ pub fn advice_of(error: &(dyn Error + 'static)) -> Option<Advice> {
             undo_advice(error)
         } else if let Some(error) = error.downcast_ref::<FileError>() {
             file_advice(error)
+        } else if let Some(error) = error.downcast_ref::<AnnotateError>() {
+            annotate_advice(error)
         } else if let Some(error) = error.downcast_ref::<EditError>() {
             edit_advice(error)
         } else {
@@ -574,6 +577,32 @@ fn file_reason(error: &FileError) -> Option<(&'static str, BTreeMap<String, Stri
     })
 }
 
+fn annotate_reason(error: &AnnotateError) -> Option<(&'static str, BTreeMap<String, String>)> {
+    use reef_api::error as reason;
+    Some(match error {
+        AnnotateError::File(error) => return file_reason(error),
+        AnnotateError::TooLarge { path, size, .. } => (
+            reason::FILE_TOO_LARGE,
+            meta(&[("path", path.clone()), ("size", size.to_string())]),
+        ),
+        AnnotateError::Lines {
+            path,
+            start,
+            end,
+            line_count,
+        } => (
+            reason::INVALID_LINES,
+            meta(&[
+                ("path", path.clone()),
+                ("start_line", start.to_string()),
+                ("end_line", end.to_string()),
+                ("line_count", line_count.to_string()),
+            ]),
+        ),
+        _ => return None,
+    })
+}
+
 fn edit_reason(error: &EditError) -> Option<(&'static str, BTreeMap<String, String>)> {
     use reef_api::error as reason;
     let (index, edit_path, problem) = match error {
@@ -762,6 +791,8 @@ fn reason_and_metadata(
             undo_reason(error)
         } else if let Some(error) = error.downcast_ref::<FileError>() {
             file_reason(error)
+        } else if let Some(error) = error.downcast_ref::<AnnotateError>() {
+            annotate_reason(error)
         } else if let Some(error) = error.downcast_ref::<EditError>() {
             edit_reason(error)
         } else if let Some(error) = error.downcast_ref::<SubscribeError>() {
@@ -882,6 +913,19 @@ fn file_advice(error: &FileError) -> Option<Advice> {
         FileError::NotADirectory { .. } => Some(Advice::hint(
             "It is not a directory; ReadFile reads it, and ListFiles of its parent lists it.",
         )),
+        _ => None,
+    }
+}
+
+fn annotate_advice(error: &AnnotateError) -> Option<Advice> {
+    match error {
+        AnnotateError::File(error) => file_advice(error),
+        AnnotateError::TooLarge { .. } => Some(Advice::hint(
+            "Explain a range of a smaller file, or list the changes that touched it: reef history <path>.",
+        )),
+        AnnotateError::Lines { line_count, .. } => Some(Advice::hint(format!(
+            "Lines are 1-based and inclusive, within the file's {line_count} lines; give --lines N or N-M."
+        ))),
         _ => None,
     }
 }
