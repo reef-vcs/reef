@@ -206,6 +206,7 @@ fn judge(
         // Each landing is judged on its own tree, as it landed.
         landing: reef_policy::input::Landing::default(),
         batch: reef_policy::Batch::default(),
+        stack: reef_policy::Stack::default(),
     };
     let evaluation = proposed.evaluate(&input);
     // As `EvaluatePolicy` evaluates it, through the cache.

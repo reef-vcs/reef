@@ -45,6 +45,10 @@ struct File {
     /// Areas that need a person's sign-off.
     #[serde(default)]
     signoff: Vec<SignoffArea>,
+    /// Code and its tests must come from changes with no author in common
+    /// (R3.24).
+    #[serde(default)]
+    independent_tests: Vec<IndependentTests>,
     /// Conflict resolution tiers and attempt caps (R3.28 applies them).
     conflicts: Option<Conflicts>,
     /// How the landing service batches and checks landings (R3.14).
@@ -201,6 +205,33 @@ struct SignoffArea {
     count: Option<u32>,
     presence: Option<String>,
     /// Evidence kinds that count as a sign-off; default `["signoff"]`.
+    kinds: Option<Vec<String>>,
+    when: Option<String>,
+    message: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "policy.file.IndependentTests")]
+struct IndependentTests {
+    name: String,
+    /// The code paths; required.
+    code: Option<Vec<String>>,
+    /// The test paths, which win over `code`; required.
+    tests: Option<Vec<String>>,
+    #[serde(default)]
+    except: Vec<String>,
+    /// `workspace`, `session` (default) or `agent`.
+    by: Option<String>,
+    /// Whether a person's sign-off satisfies it; default true.
+    signoff: Option<bool>,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    identities: Vec<String>,
+    count: Option<u32>,
+    presence: Option<String>,
     kinds: Option<Vec<String>>,
     when: Option<String>,
     message: Option<String>,

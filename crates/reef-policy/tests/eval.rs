@@ -12,7 +12,8 @@
 use std::fmt::Write as _;
 
 use reef_policy::input::{
-    Artifact, Change, Evidence, File, Key, ProposedPolicy, Provenance, Resolution,
+    Artifact, Change, Evidence, File, Key, ProposedPolicy, Provenance, Resolution, Stack,
+    StackChange,
 };
 use reef_policy::{Decision, Evaluation, Input, Policy, RuleResult, Status};
 
@@ -1316,4 +1317,470 @@ expr = "'alice' in groups.maintainers"
             "round {round}"
         );
     }
+}
+
+fn record(session: &str) -> Provenance {
+    Provenance {
+        session: session.to_owned(),
+        signature: "valid".to_owned(),
+        ..Provenance::default()
+    }
+}
+
+#[test]
+fn the_stack_input_is_normalized() {
+    // An empty stack is the change alone, built from `change` and
+    // `provenance`.
+    let placed = policy(
+        r#"
+[[rule]]
+name = "placed"
+expr = 'stack.size == 1 && stack.position == 1 && stack.changes.size() == 1 && stack.changes[0].id == "c0ffee" && stack.changes[0].position == 1 && stack.changes[0].records == 2 && stack.changes[0].sessions == ["ses_1", "ses_2"]'
+"#,
+    );
+    let mut alone = input(&["src/a.rs"], Vec::new());
+    alone.provenance = vec![record("ses_2"), record("ses_1")];
+    assert_eq!(
+        rule(&placed.evaluate(&alone), "placed").status,
+        Status::Satisfied
+    );
+
+    // A given stack has its judged entry replaced and positions set.
+    let stacked_policy = policy(
+        r#"
+[[rule]]
+name = "placed"
+expr = 'stack.size == 2 && stack.position == 2 && stack.changes[0].id == "other" && stack.changes[0].position == 1 && stack.changes[0].sessions == ["ses_a", "ses_b"] && stack.changes[1].id == "c0ffee" && stack.changes[1].position == 2 && stack.changes[1].records == 1 && stack.changes[1].sessions == ["ses_3"]'
+"#,
+    );
+    let mut stacked = input(&["src/a.rs"], Vec::new());
+    stacked.provenance = vec![record("ses_3")];
+    stacked.stack = Stack {
+        changes: vec![
+            StackChange {
+                id: "other".to_owned(),
+                paths: vec!["tests/a.rs".to_owned()],
+                sessions: vec!["ses_b".to_owned(), "ses_a".to_owned()],
+                ..StackChange::default()
+            },
+            StackChange {
+                id: "c0ffee".to_owned(),
+                records: 99,
+                ..StackChange::default()
+            },
+        ],
+        ..Stack::default()
+    };
+    assert_eq!(
+        rule(&stacked_policy.evaluate(&stacked), "placed").status,
+        Status::Satisfied
+    );
+
+    // A stack without the change, or of more than 32 changes, is an input
+    // problem.
+    let policy = policy("");
+    let mut missing = input(&["src/a.rs"], Vec::new());
+    missing.stack = Stack {
+        changes: vec![StackChange {
+            id: "other".to_owned(),
+            ..StackChange::default()
+        }],
+        ..Stack::default()
+    };
+    let evaluated = policy.evaluate(&missing);
+    let input_problem = rule(&evaluated, "builtin:input");
+    assert_eq!(input_problem.status, Status::Error);
+    assert!(
+        input_problem.message.contains("does not contain"),
+        "{}",
+        input_problem.message
+    );
+
+    let mut wide = input(&["src/a.rs"], Vec::new());
+    wide.stack = Stack {
+        changes: (0..33)
+            .map(|n| StackChange {
+                id: if n == 0 {
+                    "c0ffee".to_owned()
+                } else {
+                    format!("other-{n}")
+                },
+                ..StackChange::default()
+            })
+            .collect(),
+        ..Stack::default()
+    };
+    let evaluated = policy.evaluate(&wide);
+    let input_problem = rule(&evaluated, "builtin:input");
+    assert_eq!(input_problem.status, Status::Error);
+    assert!(
+        input_problem.message.contains("at most 32"),
+        "{}",
+        input_problem.message
+    );
+}
+
+const AUTHORSHIP: &str = r#"
+[[independent_tests]]
+name = "core-tests"
+code = ["src/**"]
+tests = ["tests/**"]
+"#;
+
+fn authored(client_session: &str) -> Provenance {
+    Provenance {
+        session: format!("ses_{client_session}"),
+        client_session: client_session.to_owned(),
+        signature: "valid".to_owned(),
+        ..Provenance::default()
+    }
+}
+
+fn member(id: &str, paths: &[&str], client_session: &str) -> StackChange {
+    StackChange {
+        id: id.to_owned(),
+        paths: paths.iter().map(|&path| path.to_owned()).collect(),
+        paths_total: i64::try_from(paths.len()).unwrap(),
+        records: 1,
+        sessions: vec![format!("ses_{id}")],
+        client_sessions: vec![client_session.to_owned()],
+        ..StackChange::default()
+    }
+}
+
+fn judged(
+    id: &str,
+    paths: &[&str],
+    provenance: Vec<Provenance>,
+    changes: Vec<StackChange>,
+) -> Input {
+    let mut change = change(paths);
+    id.clone_into(&mut change.id);
+    Input {
+        change,
+        provenance,
+        stack: Stack {
+            changes,
+            ..Stack::default()
+        },
+        ..Input::default()
+    }
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "the brief's cases in one test")]
+fn independent_tests_pairs_code_and_tests_across_the_stack() {
+    let table = policy(AUTHORSHIP);
+    let code = member("aaaaaaaaaaaa", &["src/a.rs"], "s1");
+    let tests = member("bbbbbbbbbbbb", &["tests/a.rs"], "s1");
+
+    // Code at position 1 and tests at 2 by one client session: both are
+    // blocked, each naming the other.
+    let below = judged(
+        "bbbbbbbbbbbb",
+        &["tests/a.rs"],
+        vec![authored("s1")],
+        vec![code.clone(), tests.clone()],
+    );
+    let evaluation = table.evaluate(&below);
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Unsatisfied);
+    assert_eq!(result.kind, reef_policy::RuleKind::IndependentTests);
+    assert!(
+        result.message.contains("aaaaaaaaaaaa") && result.message.contains("client session s1"),
+        "{}",
+        result.message
+    );
+    let above = judged(
+        "aaaaaaaaaaaa",
+        &["src/a.rs"],
+        vec![authored("s1")],
+        vec![code.clone(), tests.clone()],
+    );
+    let evaluation = table.evaluate(&above);
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Unsatisfied);
+    assert!(
+        result.message.contains("bbbbbbbbbbbb") && result.message.contains("above"),
+        "{}",
+        result.message
+    );
+
+    // Different client sessions: independent.
+    let independent = judged(
+        "bbbbbbbbbbbb",
+        &["tests/a.rs"],
+        vec![authored("s2")],
+        vec![code.clone(), member("bbbbbbbbbbbb", &["tests/a.rs"], "s2")],
+    );
+    assert_eq!(
+        rule(&table.evaluate(&independent), "core-tests").status,
+        Status::Satisfied
+    );
+
+    // One client session, by = "workspace": independent.
+    let workspace = policy(&format!("{AUTHORSHIP}by = \"workspace\"\n"));
+    let one_client = judged(
+        "bbbbbbbbbbbb",
+        &["tests/a.rs"],
+        vec![authored("s1")],
+        vec![code.clone(), tests.clone()],
+    );
+    assert_eq!(
+        rule(&workspace.evaluate(&one_client), "core-tests").status,
+        Status::Satisfied
+    );
+
+    // One change touching both: never independent of itself.
+    let both = judged(
+        "c0ffee",
+        &["src/a.rs", "tests/a.rs"],
+        vec![authored("s1")],
+        Vec::new(),
+    );
+    let evaluation = table.evaluate(&both);
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Unsatisfied);
+    assert!(
+        result.message.contains("this change touches both"),
+        "{}",
+        result.message
+    );
+
+    // A member with no provenance record is never independent.
+    let mut unrecorded = code.clone();
+    unrecorded.records = 0;
+    let evaluation = table.evaluate(&judged(
+        "bbbbbbbbbbbb",
+        &["tests/a.rs"],
+        vec![authored("s1")],
+        vec![unrecorded, tests.clone()],
+    ));
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Unsatisfied);
+    assert!(
+        result
+            .message
+            .contains("which Reef has no provenance record of"),
+        "{}",
+        result.message
+    );
+
+    // The judged change with no record says so.
+    let evaluation = table.evaluate(&judged(
+        "bbbbbbbbbbbb",
+        &["tests/a.rs"],
+        Vec::new(),
+        vec![code.clone(), tests.clone()],
+    ));
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Unsatisfied);
+    assert!(
+        result
+            .message
+            .contains("this change has no provenance record"),
+        "{}",
+        result.message
+    );
+
+    // A member whose paths the input cut is treated as touching both.
+    let cut = StackChange {
+        id: "bbbbbbbbbbbb".to_owned(),
+        paths: (0..10_000).map(|n| format!("other/p{n:05}")).collect(),
+        paths_total: 10_001,
+        records: 1,
+        client_sessions: vec!["s1".to_owned()],
+        ..StackChange::default()
+    };
+    let evaluation = table.evaluate(&judged(
+        "aaaaaaaaaaaa",
+        &["src/a.rs"],
+        vec![authored("s1")],
+        vec![member("aaaaaaaaaaaa", &["src/a.rs"], "s1"), cut],
+    ));
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Unsatisfied);
+    assert!(
+        result.message.contains("bbbbbbbbbbbb"),
+        "{}",
+        result.message
+    );
+    let mut whole = member("bbbbbbbbbbbb", &["other/a.rs"], "s1");
+    whole.paths = vec!["other/a.rs".to_owned()];
+    whole.paths_total = 1;
+    assert_eq!(
+        rule(
+            &table.evaluate(&judged(
+                "aaaaaaaaaaaa",
+                &["src/a.rs"],
+                vec![authored("s1")],
+                vec![member("aaaaaaaaaaaa", &["src/a.rs"], "s1"), whole],
+            )),
+            "core-tests"
+        )
+        .status,
+        Status::Satisfied
+    );
+
+    // A change touching neither kind does not apply; nor does a false when.
+    assert_eq!(
+        rule(
+            &table.evaluate(&judged(
+                "c0ffee",
+                &["docs/a.md"],
+                vec![authored("s1")],
+                Vec::new(),
+            )),
+            "core-tests"
+        )
+        .status,
+        Status::NotApplicable
+    );
+    let off = policy(&format!("{AUTHORSHIP}when = 'false'\n"));
+    assert_eq!(
+        rule(
+            &off.evaluate(&judged(
+                "c0ffee",
+                &["src/a.rs", "tests/a.rs"],
+                vec![authored("s1")],
+                Vec::new(),
+            )),
+            "core-tests"
+        )
+        .status,
+        Status::NotApplicable
+    );
+
+    // S-304: many entries over a large stack pass the evaluation's cost.
+    let mut many = String::new();
+    for n in 0..130 {
+        let _ = write!(
+            many,
+            "[[independent_tests]]\nname = \"core-{n}\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\n"
+        );
+    }
+    let expensive = policy(&many);
+    let mut large = change(&[]);
+    large.id = "c0ffee".to_owned();
+    large.paths = (0..100_000).map(|n| format!("src/p{n:06}")).collect();
+    let members: Vec<StackChange> = (0..31)
+        .map(|index| StackChange {
+            id: format!("m{index}"),
+            paths: (0..10_000).map(|n| format!("tests/p{n:05}")).collect(),
+            paths_total: 10_000,
+            records: 1,
+            sessions: vec![format!("ses_m{index}")],
+            ..StackChange::default()
+        })
+        .collect();
+    let mut input = Input {
+        change: large,
+        provenance: vec![authored("solo")],
+        stack: Stack {
+            changes: members,
+            ..Stack::default()
+        },
+        ..Input::default()
+    };
+    input.evidence = Vec::new();
+    let evaluation = expensive.evaluate(&input);
+    let first = rule(&evaluation, "core-0");
+    assert_eq!(first.status, Status::Satisfied, "{}", first.message);
+    let refused = evaluation
+        .rules
+        .iter()
+        .find(|result| {
+            result.name.starts_with("core-")
+                && result.status == Status::Error
+                && result.message.contains("cost")
+        })
+        .unwrap_or_else(|| panic!("no entry refused for cost: {:#?}", evaluation.rules));
+    assert!(
+        refused.message.contains("the evaluation's cost would pass"),
+        "{}",
+        refused.message
+    );
+}
+
+#[test]
+fn a_person_signs_off_dependent_tests() {
+    let dependent = |policy: &Policy, evidence: Vec<Evidence>| {
+        let mut input = judged(
+            "bbbbbbbbbbbb",
+            &["tests/a.rs"],
+            vec![authored("s1")],
+            vec![
+                member("aaaaaaaaaaaa", &["src/a.rs"], "s1"),
+                member("bbbbbbbbbbbb", &["tests/a.rs"], "s1"),
+            ],
+        );
+        input.evidence = evidence;
+        policy.evaluate(&input)
+    };
+    let person = evidence(
+        "e1",
+        "signoff",
+        "pass",
+        1_000,
+        key("alice", ALICE_ID, "person", "human"),
+    );
+    let agent = evidence(
+        "e2",
+        "signoff",
+        "pass",
+        1_000,
+        key("agent", ALICE_ID, "person", "agent"),
+    );
+
+    // Any person, with no groups: a person's sign-off satisfies the rule.
+    let any = policy(AUTHORSHIP);
+    let evaluation = dependent(&any, vec![person.clone()]);
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Satisfied);
+    assert_eq!(result.evidence_ids, ["e1"]);
+    assert_eq!(
+        rule(&dependent(&any, vec![agent]), "core-tests").status,
+        Status::Unsatisfied
+    );
+
+    // Only a member's sign-off counts with groups.
+    let grouped = policy(&format!("{AUTHORSHIP}groups = [\"maintainers\"]\n"));
+    assert_eq!(
+        rule(&dependent(&grouped, vec![person.clone()]), "core-tests").status,
+        Status::Satisfied
+    );
+    let bob = evidence(
+        "e3",
+        "signoff",
+        "pass",
+        1_000,
+        key("bob", "idn_00000000000000b0", "person", "human"),
+    );
+    assert_eq!(
+        rule(&dependent(&grouped, vec![bob]), "core-tests").status,
+        Status::Unsatisfied
+    );
+
+    // signoff = false needs independence.
+    let strict = policy(&format!("{AUTHORSHIP}signoff = false\n"));
+    let evaluation = dependent(&strict, vec![person.clone()]);
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Unsatisfied);
+    assert!(result.signoff.is_none());
+
+    // The sign-off survives the cap, even as the oldest object.
+    let mut flooded = vec![person];
+    flooded.extend((0..1_500).map(|n| {
+        evidence(
+            &format!("t{n}"),
+            "test",
+            "pass",
+            n + 1,
+            key("ci-main", CI_ID, "ci", "executor"),
+        )
+    }));
+    let evaluation = dependent(&any, flooded);
+    let result = rule(&evaluation, "core-tests");
+    assert_eq!(result.status, Status::Satisfied);
+    assert_eq!(result.evidence_ids, ["e1"]);
 }

@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use toml::Spanned;
 
+use crate::authorship::Authorship;
 use crate::check::{self, Scope};
 use crate::env::{self, Parsed};
 use crate::glob::{PathFilter, Patterns};
@@ -26,8 +27,8 @@ pub const VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
 
 /// The most `[[require]]`, `[[forbid]]`, `[[signoff]]`,
-/// `[[conflicts.rule]]`, `[[priority.rule]]` and `[[rule]]` entries a file
-/// may have together.
+/// `[[independent_tests]]`, `[[conflicts.rule]]`, `[[priority.rule]]` and
+/// `[[rule]]` entries a file may have together.
 pub const MAX_ENTRIES: usize = 256;
 
 /// The most groups a file may name.
@@ -128,6 +129,8 @@ struct RawFile {
     forbid: Vec<Spanned<RawForbid>>,
     #[serde(default)]
     signoff: Vec<Spanned<RawSignoff>>,
+    #[serde(default)]
+    independent_tests: Vec<Spanned<RawIndependentTests>>,
     conflicts: Option<Spanned<RawConflicts>>,
     landing: Option<Spanned<RawLanding>>,
     history: Option<Spanned<RawHistory>>,
@@ -231,6 +234,27 @@ struct RawSignoff {
     paths: List,
     #[serde(default)]
     except: List,
+    #[serde(default)]
+    groups: List,
+    #[serde(default)]
+    identities: List,
+    count: Option<Spanned<i64>>,
+    presence: Option<Text>,
+    kinds: Option<Spanned<List>>,
+    when: Option<Text>,
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIndependentTests {
+    name: Text,
+    code: Option<List>,
+    tests: Option<List>,
+    #[serde(default)]
+    except: List,
+    by: Option<Text>,
+    signoff: Option<Spanned<toml::Value>>,
     #[serde(default)]
     groups: List,
     #[serde(default)]
@@ -397,6 +421,7 @@ impl Policy {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Signoff(signoff) => Some(signoff),
+                Entry::IndependentTests(independent) => independent.signoff.as_ref(),
                 _ => None,
             })
             .chain(std::iter::once(&self.owners))
@@ -642,6 +667,7 @@ pub(crate) enum Entry {
     Limits(Limits),
     Forbid(Forbid),
     Signoff(Signoff),
+    IndependentTests(Box<IndependentTests>),
     Rule(Rule),
 }
 
@@ -652,6 +678,7 @@ impl Entry {
             Entry::Limits(_) => "limits",
             Entry::Forbid(forbid) => &forbid.name,
             Entry::Signoff(signoff) => &signoff.name,
+            Entry::IndependentTests(independent) => &independent.name,
             Entry::Rule(rule) => &rule.name,
         }
     }
@@ -778,6 +805,22 @@ pub(crate) struct Signoff {
     pub(crate) count: i64,
     pub(crate) presence: Presence,
     pub(crate) kinds: Vec<String>,
+    pub(crate) when: Option<Expression>,
+    pub(crate) message: String,
+}
+
+/// An `[[independent_tests]]` entry (R3.24): for its `code` and `tests`
+/// paths, code and tests in one stack must come from changes with no author
+/// in common, unless a person signs off.
+#[derive(Debug)]
+pub(crate) struct IndependentTests {
+    pub(crate) name: String,
+    pub(crate) code: Patterns,
+    pub(crate) tests: Patterns,
+    pub(crate) except: Patterns,
+    pub(crate) by: Authorship,
+    /// The sign-off that satisfies it; `None` for `signoff = false`.
+    pub(crate) signoff: Option<Signoff>,
     pub(crate) when: Option<Expression>,
     pub(crate) message: String,
 }
@@ -1060,7 +1103,7 @@ impl Loader<'_> {
                 rule,
                 "",
                 at,
-                format!("more than {MAX_ENTRIES} entries across [[require]], [[forbid]], [[signoff]], [[conflicts.rule]], [[priority.rule]] and [[rule]]"),
+                format!("more than {MAX_ENTRIES} entries across [[require]], [[forbid]], [[signoff]], [[independent_tests]], [[conflicts.rule]], [[priority.rule]] and [[rule]]"),
             );
         }
     }
@@ -1661,6 +1704,7 @@ impl Loader<'_> {
             .map(|r| &r.get_ref().name)
             .chain(raw.forbid.iter().map(|f| &f.get_ref().name))
             .chain(raw.signoff.iter().map(|s| &s.get_ref().name))
+            .chain(raw.independent_tests.iter().map(|i| &i.get_ref().name))
             .chain(raw.rule.iter().map(|r| &r.get_ref().name))
             .map(|name| (name.span().start, name.get_ref()))
             .collect();
@@ -1829,6 +1873,149 @@ impl Loader<'_> {
                     when,
                     message: signoff.message.clone().unwrap_or_default(),
                 }),
+            ));
+        }
+        for independent in &raw.independent_tests {
+            let at = independent.span().start;
+            let independent = independent.get_ref();
+            let name = self.name(&independent.name, &seen);
+            self.entry(&name, at);
+            let code = match &independent.code {
+                Some(code) if !code.is_empty() => self.patterns(&name, "code", code),
+                _ => {
+                    self.at(&name, "code", at, "is empty; name the code paths");
+                    Patterns::empty()
+                }
+            };
+            let tests = match &independent.tests {
+                Some(tests) if !tests.is_empty() => self.patterns(&name, "tests", tests),
+                _ => {
+                    self.at(&name, "tests", at, "is empty; name the test paths");
+                    Patterns::empty()
+                }
+            };
+            let except = if independent.except.is_empty() {
+                Patterns::empty()
+            } else {
+                self.patterns(&name, "except", &independent.except)
+            };
+            let by = match &independent.by {
+                None => Authorship::Session,
+                Some(text) => {
+                    if let Some(by) = Authorship::parse(text.get_ref()) {
+                        by
+                    } else {
+                        self.at(
+                            &name,
+                            "by",
+                            text.span().start,
+                            format!(
+                                "{:?} is not one of workspace, session or agent",
+                                text.get_ref()
+                            ),
+                        );
+                        Authorship::Session
+                    }
+                }
+            };
+            let enabled = match &independent.signoff {
+                None => true,
+                Some(value) => match value.get_ref() {
+                    toml::Value::Boolean(enabled) => *enabled,
+                    other => {
+                        self.at(
+                            &name,
+                            "signoff",
+                            value.span().start,
+                            format!("{other} is not true or false"),
+                        );
+                        true
+                    }
+                },
+            };
+            let signoff = if enabled {
+                let members = if independent.groups.is_empty() && independent.identities.is_empty()
+                {
+                    Members {
+                        anyone: true,
+                        ..Members::default()
+                    }
+                } else {
+                    self.members(
+                        &name,
+                        &independent.groups,
+                        &independent.identities,
+                        &groups,
+                        at,
+                    )
+                };
+                let count = self.count(&name, independent.count.as_ref());
+                let presence =
+                    self.presence(&name, independent.presence.as_ref(), &members, &passkeys);
+                let kinds = match &independent.kinds {
+                    Some(kinds) => self.kinds(&name, "kinds", kinds.get_ref(), kinds.span().start),
+                    None => vec!["signoff".to_owned()],
+                };
+                Some(Signoff {
+                    name: name.clone(),
+                    filter: PathFilter {
+                        paths: Patterns::empty(),
+                        except: Patterns::empty(),
+                    },
+                    members,
+                    count,
+                    presence,
+                    kinds,
+                    when: None,
+                    message: String::new(),
+                })
+            } else {
+                for (field, found) in [
+                    (
+                        "groups",
+                        independent.groups.first().map(|text| text.span().start),
+                    ),
+                    (
+                        "identities",
+                        independent.identities.first().map(|text| text.span().start),
+                    ),
+                    (
+                        "count",
+                        independent.count.as_ref().map(|value| value.span().start),
+                    ),
+                    (
+                        "presence",
+                        independent.presence.as_ref().map(|text| text.span().start),
+                    ),
+                    (
+                        "kinds",
+                        independent.kinds.as_ref().map(|value| value.span().start),
+                    ),
+                ] {
+                    if let Some(found) = found {
+                        self.at(
+                            &name,
+                            field,
+                            found,
+                            "has no sign-off to configure: signoff = false needs independence",
+                        );
+                    }
+                }
+                None
+            };
+            let (when, _) = self.when(&name, independent.when.as_ref(), Scope::Change);
+            entries.push((
+                at,
+                Entry::IndependentTests(Box::new(IndependentTests {
+                    name,
+                    code,
+                    tests,
+                    except,
+                    by,
+                    signoff,
+                    when,
+                    message: independent.message.clone().unwrap_or_default(),
+                })),
             ));
         }
         for rule in &raw.rule {
@@ -2255,6 +2442,21 @@ presence = "none"
 kinds = ["signoff"]
 when = ''
 
+[[independent_tests]]
+name = "core-tests"
+code = ["crates/**"]
+tests = ["crates/*/tests/**", "crates/*/benches/**"]
+except = ["**/*.md"]
+by = "session"
+signoff = true
+groups = ["maintainers"]
+identities = []
+count = 1
+presence = "none"
+kinds = ["signoff"]
+when = 'change.state != "draft"'
+message = "write the tests in a change by another agent"
+
 [conflicts]
 tier = "approve"
 attempts = 3
@@ -2295,7 +2497,14 @@ message = "every commit of the change has a signed, bound provenance record"
         let names: Vec<&str> = policy.entries.iter().map(Entry::name).collect();
         assert_eq!(
             names,
-            ["tests", "limits", "secrets", "ci-config", "provenance"]
+            [
+                "tests",
+                "limits",
+                "secrets",
+                "ci-config",
+                "core-tests",
+                "provenance"
+            ]
         );
         assert_eq!(policy.attestors.len(), 1);
         assert_eq!(policy.conflicts.rules.len(), 1);
@@ -2311,6 +2520,110 @@ message = "every commit of the change has a signed, bound provenance record"
             ["alice", "idn_8f3a0c2d91e4b675"]
         );
         assert_eq!(policy.warnings(), []);
+    }
+
+    #[test]
+    fn independent_tests_load_and_refuse() {
+        let full = with(
+            r#"[[independent_tests]]
+name = "core-tests"
+code = ["src/**"]
+tests = ["tests/**"]
+except = ["**/*.md"]
+by = "agent"
+signoff = true
+identities = ["alice"]
+count = 2
+presence = "none"
+kinds = ["approval"]
+when = 'change.state != "draft"'
+message = "write the tests elsewhere"
+"#,
+        );
+        let policy = Policy::load(full.as_bytes()).unwrap();
+        let Some(Entry::IndependentTests(rule)) = policy
+            .entries
+            .iter()
+            .find(|entry| entry.name() == "core-tests")
+        else {
+            panic!("{:?}", policy.entries)
+        };
+        assert_eq!(rule.by, Authorship::Agent);
+        assert!(rule.code.matches("src/a.rs"));
+        assert!(rule.tests.matches("tests/a.rs"));
+        assert!(rule.except.matches("tests/a.md"));
+        let spec = rule.signoff.as_ref().unwrap();
+        assert_eq!(spec.count, 2);
+        assert_eq!(spec.kinds, ["approval"]);
+        assert!(spec.members.contains("", "alice"));
+        assert!(policy.signoff_kinds().contains("approval"));
+
+        // No groups and no identities: any person.
+        let anyone = Policy::load(
+            with("[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let Some(Entry::IndependentTests(rule)) =
+            anyone.entries.iter().find(|entry| entry.name() == "core")
+        else {
+            panic!()
+        };
+        assert!(rule.signoff.as_ref().unwrap().members.anyone);
+
+        for (entry, wanted, field) in [
+            (
+                "[[independent_tests]]\nname = \"core\"\ntests = [\"tests/**\"]\n",
+                "is empty; name the code paths",
+                "code",
+            ),
+            (
+                "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\n",
+                "is empty; name the test paths",
+                "tests",
+            ),
+            (
+                "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\nexcept = [\"a/[\"]\n",
+                "pattern",
+                "except",
+            ),
+            (
+                "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\nby = \"team\"\n",
+                "is not one of",
+                "by",
+            ),
+            (
+                "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\ncount = 0\n",
+                "is not a count",
+                "count",
+            ),
+            (
+                "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\npresence = \"always\"\n",
+                "is not a presence",
+                "presence",
+            ),
+            (
+                "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\nkinds = []\n",
+                "is empty; name at least one",
+                "kinds",
+            ),
+            (
+                "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\ngroups = [\"nobody\"]\nsignoff = false\n",
+                "has no sign-off to configure",
+                "groups",
+            ),
+        ] {
+            let found = one(&with(entry), wanted);
+            assert_eq!(found.field, field, "{entry}");
+        }
+
+        let duplicate = one(
+            &with(
+                "[[signoff]]\nname = \"area\"\npaths = [\"**\"]\nidentities = [\"alice\"]\n[[independent_tests]]\nname = \"area\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\n",
+            ),
+            "a second rule named",
+        );
+        assert_eq!(duplicate.field, "name");
     }
 
     const FINGERPRINT: &str = "3c9e0d5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f";

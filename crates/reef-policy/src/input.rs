@@ -49,6 +49,117 @@ pub struct Input {
     /// The batch the change lands in (R3.14): empty at the gate, in
     /// `EvaluatePolicy` and in simulation; set in a landing's evaluations.
     pub batch: Batch,
+    /// The stack the change lands in (R3.24). `EvaluatePolicy` without
+    /// `stack` reports a one-change stack in the input it returns;
+    /// simulation leaves it empty, and the evaluator reads an empty stack
+    /// as a stack of one.
+    pub stack: Stack,
+}
+
+/// The stack the change lands in (R3.10, R3.24): its changes, bottom first,
+/// the judged one among them. The daemon fills `changes`; the evaluator sets
+/// `size`, `position` and each change's `position`, and replaces the judged
+/// change's entry with one built from `change` and `provenance`. Empty
+/// `changes` reads as a stack of one, the change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Stack")]
+pub struct Stack {
+    /// How many changes: 1 for a change on the destination.
+    pub size: i64,
+    /// The judged change's place, from 1 at the bottom.
+    pub position: i64,
+    /// Each change, bottom first.
+    pub changes: Vec<StackChange>,
+}
+
+/// One change of the stack, and who wrote it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.StackChange")]
+pub struct StackChange {
+    /// The change id, as hex.
+    pub id: String,
+    /// The commit judged.
+    pub commit: String,
+    /// Its tree.
+    pub tree: String,
+    /// Its place, from 1 at the bottom.
+    pub position: i64,
+    /// Whether its tree has a conflict.
+    pub conflicted: bool,
+    /// Its touched paths, sorted, at most [`crate::MAX_STACK_PATHS`].
+    pub paths: Vec<String>,
+    /// How many there are; more than `paths` holds when it was cut.
+    pub paths_total: i64,
+    /// Its provenance records read; 0: Reef did not record who wrote it.
+    pub records: i64,
+    /// The distinct workspace sessions of those records, sorted.
+    pub sessions: Vec<String>,
+    /// The distinct declared client sessions of those records, sorted.
+    pub client_sessions: Vec<String>,
+    /// The distinct agent labels of those records, sorted.
+    pub agents: Vec<String>,
+    /// The distinct declared models of those records, sorted.
+    pub models: Vec<String>,
+    /// The distinct key actors of those records, sorted.
+    pub actors: Vec<String>,
+}
+
+impl StackChange {
+    /// The entry for `change`, with the authors its `provenance` records
+    /// name. `position` is left 0.
+    pub fn of(change: &Change, provenance: &[Provenance]) -> StackChange {
+        let mut paths = change.paths.clone();
+        paths.sort();
+        paths.dedup();
+        let paths_total = i64::try_from(paths.len()).unwrap_or(i64::MAX);
+        paths.truncate(crate::MAX_STACK_PATHS);
+        let mut sessions = Vec::new();
+        let mut client_sessions = Vec::new();
+        let mut agents = Vec::new();
+        let mut models = Vec::new();
+        let mut actors = Vec::new();
+        for record in provenance {
+            push(&mut sessions, &record.session);
+            push(&mut client_sessions, &record.client_session);
+            push(&mut agents, &record.agent);
+            push(&mut models, &record.model);
+            push(&mut actors, &record.key.actor);
+        }
+        for values in [
+            &mut sessions,
+            &mut client_sessions,
+            &mut agents,
+            &mut models,
+            &mut actors,
+        ] {
+            values.sort();
+            values.dedup();
+        }
+        StackChange {
+            id: change.id.clone(),
+            commit: change.commit.clone(),
+            tree: change.tree.clone(),
+            position: 0,
+            conflicted: change.conflicted,
+            paths,
+            paths_total,
+            records: i64::try_from(provenance.len()).unwrap_or(i64::MAX),
+            sessions,
+            client_sessions,
+            agents,
+            models,
+            actors,
+        }
+    }
+}
+
+/// Adds `value` to `values` unless it is empty.
+fn push(values: &mut Vec<String>, value: &str) {
+    if !value.is_empty() {
+        values.push(value.to_owned());
+    }
 }
 
 /// The batch a change lands in (R3.14, ADR 0067): its id, how many changes
@@ -416,5 +527,56 @@ impl Case {
                     format!("not a policy input (`reef schema policy input`): {error}")
                 })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(session: &str, client_session: &str, agent: &str, actor: &str) -> Provenance {
+        Provenance {
+            session: session.to_owned(),
+            client_session: client_session.to_owned(),
+            agent: agent.to_owned(),
+            key: Key {
+                actor: actor.to_owned(),
+                ..Key::default()
+            },
+            ..Provenance::default()
+        }
+    }
+
+    #[test]
+    fn stack_change_of_collects_authors() {
+        let change = Change {
+            id: "c0ffee".to_owned(),
+            paths: ["b.rs", "a.rs"].map(str::to_owned).to_vec(),
+            ..Change::default()
+        };
+        let provenance = [
+            record("ses_2", "client-1", "", "agent"),
+            record("ses_1", "client-1", "me@host", "human"),
+        ];
+        let entry = StackChange::of(&change, &provenance);
+        assert_eq!(entry.records, 2);
+        assert_eq!(entry.sessions, ["ses_1", "ses_2"]);
+        assert_eq!(entry.client_sessions, ["client-1"]);
+        assert_eq!(entry.agents, ["me@host"]);
+        assert_eq!(entry.actors, ["agent", "human"]);
+        assert_eq!(entry.models, Vec::<String>::new());
+        assert_eq!(entry.paths, ["a.rs", "b.rs"]);
+        assert_eq!(entry.paths_total, 2);
+        assert_eq!(entry.position, 0);
+
+        let many = Change {
+            paths: (0..10_001).map(|n| format!("p{n:05}")).collect(),
+            ..Change::default()
+        };
+        let entry = StackChange::of(&many, &[]);
+        assert_eq!(entry.paths.len(), crate::MAX_STACK_PATHS);
+        assert_eq!(entry.paths_total, 10_001);
+        assert_eq!(entry.records, 0);
+        assert_eq!(entry.sessions, Vec::<String>::new());
     }
 }
