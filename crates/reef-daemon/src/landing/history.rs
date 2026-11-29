@@ -121,6 +121,7 @@ fn reviewers(db: &Db, evaluation: &Evaluation) -> Result<Vec<String>, DbError> {
         .filter(|rule| rule.status == Status::Satisfied)
         .filter(|rule| {
             rule.kind == RuleKind::Signoff
+                || (rule.kind == RuleKind::IndependentTests && rule.signoff.is_some())
                 || (rule.kind == RuleKind::Builtin
                     && matches!(rule.name.as_str(), "builtin:owners" | "builtin:resolution"))
         })
