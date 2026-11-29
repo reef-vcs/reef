@@ -107,3 +107,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0093](0093-the-desktop-shell-and-raised-items.md) | The desktop shell, and the daemon numbering what needs you | accepted |
 | [0094](0094-the-pinned-web-origin.md) | The pinned web origin: a name of each run under `reef.localhost`, pinned by its port | accepted |
 | [0095](0095-paired-devices.md) | Paired devices: a phone's token that only reads, at one address, from a code typed once | accepted |
+| [0098](0098-conflict-backpressure.md) | Conflict backpressure: a change rests on at most `[conflicts] ancestors` unresolved conflicts through Reef | accepted |

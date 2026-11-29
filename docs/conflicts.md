@@ -205,6 +205,27 @@ A resolution is marked in the proposal flow: `reef proposal list` and `ListPropo
 
 A resolution moved into another change (the conflicted change abandoned and its content written anew, or squashed into another change) leaves no record; the new change is ordinary work under the policy's other rules.
 
+## Building on conflicts
+
+A conflicted commit is a legal parent, so without a limit agents would keep starting work on a pile of conflicts nobody has resolved, and every resolution below would rewrite the work above it. Backpressure stops that ([ADR 0098](adr/0098-conflict-backpressure.md)): a change may rest on at most `[conflicts] ancestors` unresolved conflicts through Reef, from 0 to 32, default 1 even with no policy file, and 0 when the policy at `trunk()` does not load ([policy](policy.md#building-on-conflicts)). One unresolved conflict below a change is allowed; a second needs the policy to allow it.
+
+**What is counted.** A commit in the base's mutable ancestry, the base included, that *introduces* a conflict jj stores: a conflicted path no parent carries with the same file id ([Reading conflicts](#reading-conflicts), R3.25). A change that only inherits a conflict counts nothing, so one conflict under a stack of five counts once, and the change the operation names is never counted: its own conflict is its own work. A branch-mode rebase also counts its own stack below the change, as it is before the rebase. The assignment does not matter: an `unowned`, `assigned`, `queued`, `blocked` or `taken` conflict all count, and a resolved commit stops counting. R3.11's `missing_dependency` conflicts are not trees and never count.
+
+**The four operations.** Each is refused when the base brings at least one conflict and the total is more than the limit:
+
+| RPC | Base | Counted |
+| --- | --- | --- |
+| `CreateWorkspace`, `MoveWorkspace`, `EditFiles` with `new_on` | the revision | `::<base> & mutable()` |
+| `RebaseChange`, plan `Move`, branch mode | the destination | `(::<dest> | (<dest>..<rev>)) & mutable() ~ <rev>` |
+| `RebaseChange`, plan `Move`, source mode, or `StartOn` | the destination | `::<dest> & mutable()` |
+| `RebaseChange`, `UpToDate` | none | nothing |
+
+**Never refused.** Editing an existing change (`change`, or `EditFiles` without `new_on`, and `reef conflict claim`) is how a resolver reaches a conflict. Snapshots never block, and neither do the dependent rebases jj does on them when an amend makes a dependent conflict, as the design says of amends; R3.11's supersede is the daemon's own move of dependents and is not checked either. A default start is a bookmark on `trunk()` except in a repository with none, so it is not checked. And the jj CLI is not held: `jj new` or `jj rebase` can still build on a pile, but such a change cannot land while a parent is conflicted (`builtin:conflicts`), and the next Reef operation that builds on it is refused (S-305).
+
+**The refusal.** `FAILED_PRECONDITION`, kind `Conflict` (CLI exit 5), reason `CONFLICT_ANCESTORS`. Its metadata names the `operation` (`create`, `move`, `edit` or `rebase`), the full `commit_id` of the base, the `count` of unresolved conflicts found (at most 33), the `limit`, the `oldest_change_id`, the first five `change_ids` newest first, and the `policy` (`file`, `default` or `invalid`) and its `policy_commit`. Its hint names the oldest conflict and the `reef ws create --change <id>` that edits it, and its `next` is `reef conflict list --introduced -r <the revset counted>`, so what an agent reads is exactly what was counted. With the limit from an invalid policy, the message says the policy at `trunk()` does not load and why.
+
+A check looks at at most 10,000 commits; a count that stops there and is within the limit is allowed, and logged (S-307). A conflict another agent makes between the check and the write is not counted (S-306), and a policy that cannot decide gives 0, the strictest (S-308).
+
 ## Limits
 
 | What | Limit |
@@ -229,3 +250,5 @@ A resolution moved into another change (the conflicted change abandoned and its 
 | Tiers looked up again per look (a changed conflict or policy, or a lookup that failed a minute ago) | 64; new conflicts are always looked up |
 | Conflicted paths in a policy input | 10,000; a wider conflict is `ask` |
 | Attempts one grant adds | 1 to 20 |
+| Unresolved conflicts a change may rest on through Reef | `[conflicts] ancestors`, 0 to 32, default 1 |
+| Commits one backpressure check looks at | 10,000; past that, a count within the limit is allowed |
