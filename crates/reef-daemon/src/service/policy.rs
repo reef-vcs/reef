@@ -1169,6 +1169,17 @@ impl PolicyService for PolicyHandler {
             proposed,
             ..
         } = read;
+        // A change judged alone is a stack of one (R3.24); its input shows
+        // that, as the evaluator's normalization would.
+        let stack = input::Stack {
+            size: 1,
+            position: 1,
+            changes: vec![{
+                let mut entry = input::StackChange::of(&change, &provenance);
+                entry.position = 1;
+                entry
+            }],
+        };
         let evaluation = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let input = Input {
@@ -1180,7 +1191,7 @@ impl PolicyService for PolicyHandler {
                 proposed_policy: proposed_policy(&state, proposed.as_ref()),
                 landing,
                 batch: reef_policy::Batch::default(),
-                stack: reef_policy::Stack::default(),
+                stack,
             };
             let policy = if from_request {
                 Source::Text(&request_policy)
