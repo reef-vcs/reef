@@ -23,7 +23,7 @@ Nothing in the policy input said who wrote a change other than the one judged, o
 
 **Bounds.** At most 32 changes, each classified against the entry; the paths classified are charged to the evaluation's cost total (S-304), past which the rule is `error`. The judged change is judged on its own paths (up to 100,000), never on its cut 10,000.
 
-**The surface.** `PolicyRuleKind.POLICY_RULE_KIND_INDEPENDENT_TESTS` is API revision 51 on this branch (the base's 50 plus one; whichever of R3.21, R3.24 and R3.30 merges later renumbers). No migration: nothing is stored, so the schema stays 32.
+**The surface.** `PolicyRuleKind.POLICY_RULE_KIND_INDEPENDENT_TESTS` is API revision 51 on this branch (the base's 50 plus one; whichever of R3.21, R3.24 and R3.30 merges later renumbers). No migration: nothing is stored, so the schema stays 30.
 
 ## Consequences
 
