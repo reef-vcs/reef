@@ -877,6 +877,14 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "declared by the harness's hooks and by the server from its environment and the client's initialize, not by a tool call",
     ),
     (
+        "/reef.api.v1.HistoryService/ExplainLines",
+        "read by the `explain` tool and by `reef explain`",
+    ),
+    (
+        "/reef.api.v1.HistoryService/ExplainChanges",
+        "read by the `explain` tool for a symbol and by `reef explain --symbol`",
+    ),
+    (
         "/reef.api.v1.ProvenanceService/GetProvenance",
         "read by `reef provenance show` and R3.37's explain; tools/list is at its budget (#116)",
     ),

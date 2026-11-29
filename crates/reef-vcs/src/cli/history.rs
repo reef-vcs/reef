@@ -29,6 +29,9 @@ pub(crate) struct Args {
     /// Only changes this agent wrote; repeatable.
     #[arg(long, value_name = "AGENT")]
     by: Vec<String>,
+    /// Only changes whose provenance declared this model; repeatable.
+    #[arg(long, value_name = "MODEL")]
+    model: Vec<String>,
     /// Only changes written in this workspace (id, prefix, or path); repeatable.
     #[arg(long, value_name = "WS")]
     workspace: Vec<String>,
@@ -127,6 +130,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             })
             .collect(),
         agents: args.by,
+        models: args.model,
         workspaces: args
             .workspace
             .iter()

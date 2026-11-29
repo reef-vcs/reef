@@ -23,8 +23,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Value, json};
 
 use crate::cli::{
-    ask, comment, conflict, conflict_assign, guide, here, inbox, init, land, policy, presence,
-    provider, remote, ws, ws_run,
+    ask, comment, conflict, conflict_assign, explain, guide, here, inbox, init, land, policy,
+    presence, provider, remote, ws, ws_run,
 };
 
 /// A schema of what a command prints, built in the document's generator
@@ -426,6 +426,11 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
     row(&["op", "show"], object::<Operation>),
     lines(&["op", "watch"], object::<Operation>),
     row(&["history"], object::<History>),
+    view(
+        &["explain"],
+        object::<explain::Explained>,
+        object::<explain::BriefExplained<'static>>,
+    ),
     lines(&["presence", "watch"], object::<PresenceEvent>),
     row(&["presence", "report"], object::<Presence>),
     row(&["presence", "clear"], object::<presence::Cleared>),

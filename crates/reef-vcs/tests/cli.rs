@@ -1775,8 +1775,8 @@ fn no_args_prints_guide_and_exits_zero() {
     output.clone().assert().success();
     let text = stdout(&output);
     assert!(text.starts_with("# Reef\n"), "{text}");
-    // The long form's budget (`cli/guide.rs`), 1,850 since #262.
-    assert!(text.len() <= 1850, "{} bytes", text.len());
+    // The long form's budget (`cli/guide.rs`), 1,940 since R3.37's explain line.
+    assert!(text.len() <= 1940, "{} bytes", text.len());
     assert!(!text.contains("reef:long"), "{text}");
     assert!(text.contains("reef ws run -- <command>"), "{text}");
     for args in [&["guide"][..], &["agent-guide"], &["gui"]] {
@@ -3085,4 +3085,112 @@ async fn land_and_propose_declare_agent_under_a_harness() {
         let shown = json(&run(in_workspace(), &["-o", "json", "landing", "show", &id]).await);
         assert_eq!(shown["actor"], expected, "{shown}");
     }
+}
+
+/// R3.37 test 15: `reef explain` names the change behind a line from the
+/// repository root, where `@` would fail; its brief keeps the subject and
+/// drops the author; neither or both modes is a usage error.
+fn set_main_files(root: &Path, files: &[(&str, &str)]) {
+    use jj_lib::default_backend_factories::{
+        default_backend_factories, default_working_copy_factories,
+    };
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::RefName;
+    use jj_lib::repo::Repo as _;
+    let settings = reef_daemon::testing::test_settings();
+    let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+        .create(root)
+        .unwrap()
+        .load(
+            &settings,
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .unwrap();
+    let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let mut builder =
+        jj_lib::merged_tree_builder::MergedTreeBuilder::new(store.empty_merged_tree());
+    for (name, text) in files {
+        let path = jj_lib::repo_path::RepoPathBuf::from_internal_string(*name).unwrap();
+        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        builder.set_or_remove(
+            path,
+            Some(jj_lib::backend::TreeValue::File {
+                id,
+                executable: false,
+                copy_id: jj_lib::backend::CopyId::placeholder(),
+            }),
+        );
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let root = tx.repo().store().root_commit_id().clone();
+    let commit = pollster::block_on(tx.repo_mut().new_commit(vec![root], tree).write()).unwrap();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
+    pollster::block_on(tx.commit("main")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_cli() {
+    let (daemon, repo) = with_repo().await;
+    set_main_files(
+        &repo.root,
+        &[
+            (
+                "reef-policy.toml",
+                "version = 1\n\n[owners]\nidentities = [\"alice\"]\n\n[landing]\nchecks = \"proposal\"\n",
+            ),
+            ("lib.py", "def parse(x):\n    return x\n"),
+        ],
+    );
+    let created = json(
+        &run(
+            reef(&daemon),
+            &["ws", "create", "--repo", &repo.id, "--new-on", "main"],
+        )
+        .await,
+    );
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    std::fs::write(path.join("lib.py"), "def parse(x):\n    return x.strip()\n").unwrap();
+    let in_workspace = || {
+        let mut command = reef(&daemon);
+        command.current_dir(&path);
+        command
+    };
+    json(&run(in_workspace(), &["describe", "-m", "strip x"]).await);
+    json(&run(in_workspace(), &["propose"]).await);
+    json(&run(in_workspace(), &["land", "--wait", "60s"]).await);
+
+    // From the repository root: no workspace, so `trunk()`.
+    let explained = json(
+        &run(
+            reef_at(&daemon, &repo.root),
+            &["explain", "lib.py", "--lines", "2", "-o", "json"],
+        )
+        .await,
+    );
+    let change = &explained["changes"][0];
+    assert_eq!(change["subject"], "strip x", "{explained}");
+    assert_eq!(change["outcome"], "landed", "{explained}");
+    let brief = json(
+        &run(
+            reef_at(&daemon, &repo.root),
+            &["explain", "lib.py", "--lines", "2", "-o", "brief"],
+        )
+        .await,
+    );
+    assert_eq!(brief["changes"][0]["subject"], "strip x", "{brief}");
+    assert!(brief["changes"][0].get("author").is_none(), "{brief}");
+
+    let alone = run(reef(&daemon), &["explain"]).await;
+    failed(&alone, 2, "invalid_argument");
+    assert!(
+        stderr(&alone).contains("give a file, or --symbol"),
+        "{}",
+        stderr(&alone)
+    );
+    let both = run(reef(&daemon), &["explain", "lib.py", "--symbol", "f"]).await;
+    assert_eq!(both.status.code(), Some(2), "{}", stderr(&both));
 }

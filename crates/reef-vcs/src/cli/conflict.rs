@@ -222,20 +222,20 @@ pub(crate) struct ConflictSource {
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub(crate) struct ConflictSideProvenance {
     /// The change the records are of.
-    change_id: String,
+    pub(crate) change_id: String,
     /// The record of the source commit itself, when one exists.
-    commit_record: Option<json::ProvenanceRecord>,
+    pub(crate) commit_record: Option<json::ProvenanceRecord>,
     /// The change's newest record at or before the source commit.
-    latest_record: Option<json::ProvenanceRecord>,
+    pub(crate) latest_record: Option<json::ProvenanceRecord>,
     /// The sessions with records of the change, newest first, at most 10;
     /// `records` counts each one's records of this change.
-    sessions: Vec<json::ProvenanceSession>,
+    pub(crate) sessions: Vec<json::ProvenanceSession>,
     /// Sessions with records of the change, in all.
-    sessions_total: u32,
+    pub(crate) sessions_total: u32,
     /// Records of the change, in all.
-    records: u64,
+    pub(crate) records: u64,
     /// Of the newest 200, those that do not verify.
-    invalid_records: u64,
+    pub(crate) invalid_records: u64,
 }
 
 /// One term of the conflicted tree.
@@ -351,7 +351,7 @@ pub(crate) struct Conflict {
     dependency: Option<json::MissingDependency>,
 }
 
-fn provenance_of(summary: &v1::ConflictSideProvenance) -> ConflictSideProvenance {
+pub(crate) fn provenance_of(summary: &v1::ConflictSideProvenance) -> ConflictSideProvenance {
     ConflictSideProvenance {
         change_id: summary.change_id.clone(),
         commit_record: summary

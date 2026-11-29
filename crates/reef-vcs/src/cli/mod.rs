@@ -30,6 +30,7 @@ mod env;
 mod error;
 mod evidence;
 mod executor;
+mod explain;
 mod file;
 pub(crate) mod guide;
 pub(crate) mod heartbeat;
@@ -376,6 +377,11 @@ enum Command {
         after_help = "Example: reef history src/parser.py --since 7d   # or --symbol Parser#parse --group-by agent"
     )]
     History(history::Args),
+    /// Show why a file's lines exist, or which changes touched a symbol.
+    #[command(
+        after_help = "Example: reef explain src/parser.py --lines 40-52   # or --symbol Parser#parse --model example/model-x"
+    )]
+    Explain(explain::Args),
     /// Show what agents are doing now: activity, editing, leases, progress.
     #[command(infer_subcommands = true)]
     Presence(presence::Args),
@@ -900,6 +906,7 @@ async fn run(global: Global, command: Command, out: &Out) -> Result<ExitCode, Cl
         Command::Undo(args) => op::undo(&connect(&global, out).await?, args).await,
         Command::Op(args) => op::run(&connect(&global, out).await?, args).await,
         Command::History(args) => history::run(&connect(&global, out).await?, args).await,
+        Command::Explain(args) => Box::pin(explain::run(&connect(&global, out).await?, args)).await,
         Command::Presence(args) if args.is_hook() => match args.into_hook() {
             Some(hook) => Box::pin(hook::run(&global, hook)).await,
             None => Ok(()),
