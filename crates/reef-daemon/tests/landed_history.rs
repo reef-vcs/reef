@@ -184,6 +184,9 @@ async fn propose(client: &Client, repo: &str, commit: &str) {
             repo: repo.to_owned(),
             revision: commit.to_owned(),
             to: v1::LifecycleState::Proposed.into(),
+            // An agent's, so `batch_wait` fills the batch: an anonymous
+            // request is a person's and does not wait (R3.21).
+            actor: v1::TransitionActor::Agent.into(),
             ..TransitionChangeRequest::default()
         })
         .await
@@ -198,6 +201,7 @@ async fn land(client: &Client, repo: &str, commit: &str, wait_ms: u32) -> v1::La
             repo: repo.to_owned(),
             revision: commit.to_owned(),
             wait_ms,
+            actor: v1::TransitionActor::Agent.into(),
             ..LandChangeRequest::default()
         })
         .await

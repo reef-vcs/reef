@@ -22,8 +22,8 @@ use reef_api::v1::{
     self, AddEvidenceRequest, ClaimJobRequest, CompleteJobRequest, CreateIdentityRequest,
     EditFilesRequest, ExecutorInfo, FileEdit, GetBatchRequest, GetLandingRequest,
     IdentityKind as Kind, JobOutcome, LandChangeRequest, LandingOutcome as Outcome,
-    LandingReason as Reason, ListBatchesRequest, OperationKind, ReadFileRequest, SignedEvidence,
-    TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
+    LandingReason as Reason, ListBatchesRequest, ListJobsRequest, OperationKind, ReadFileRequest,
+    SignedEvidence, TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
 };
 use reef_daemon::client::Client;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
@@ -213,15 +213,9 @@ async fn queue(
     files: &[(&str, &str)],
     key: &SigningKey,
 ) -> v1::Change {
-    queue_as(
-        client,
-        repo,
-        on,
-        files,
-        key,
-        v1::TransitionActor::Unspecified,
-    )
-    .await
+    // An agent's, so `batch_wait` fills the batch: an anonymous request is
+    // a person's and a person's change does not wait to fill (R3.21).
+    queue_as(client, repo, on, files, key, v1::TransitionActor::Agent).await
 }
 
 /// [`queue`], with the proposal and the request declaring `actor`: the test
@@ -950,6 +944,19 @@ async fn a_persons_request_raises_a_queued_change() {
     let client = &daemon.client;
     let main = setup(&daemon, &repo, &policy(1, "0s", "")).await;
     let key = trusted_key(client).await;
+    let c0 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c0.txt", "c0\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    assert_eq!(
+        finished(client, &repo.id, &c0.change_id).await.outcome(),
+        Outcome::Landed
+    );
     let _c1 = queue_as(
         client,
         &repo.id,
@@ -987,4 +994,326 @@ async fn a_persons_request_raises_a_queued_change() {
             .contains(&(v1::WaitingReason::Request as i32)),
         "{landing:#?}"
     );
+}
+
+/// Each batch's member change ids, oldest batch first.
+async fn batches_in_order(client: &Client, repo: &str) -> Vec<Vec<String>> {
+    let batches = client
+        .list_batches(
+            ListBatchesRequest {
+                repo: repo.to_owned(),
+                ..ListBatchesRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let mut items = batches.items;
+    items.sort_by_key(|batch| {
+        batch
+            .created_at
+            .as_ref()
+            .map(|at| (at.seconds, at.nanos))
+            .unwrap_or_default()
+    });
+    items
+        .iter()
+        .map(|batch| {
+            batch
+                .members
+                .iter()
+                .map(|member| member.change_id.clone())
+                .collect()
+        })
+        .collect()
+}
+
+// 10. A person's change lands before the agents' queued behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_lands_first() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(1, "0s", "")).await;
+    let key = trusted_key(client).await;
+    // A fast-forward, which lands with no job.
+    let c0 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c0.txt", "c0\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    assert_eq!(
+        finished(client, &repo.id, &c0.change_id).await.outcome(),
+        Outcome::Landed
+    );
+    // It is rebased, its batch asks for `test`, and no executor runs yet,
+    // so it waits.
+    let c1 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c1.txt", "c1\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let a2 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a2.txt", "a2\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let a3 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a3.txt", "a3\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let h = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("h.txt", "h\n")],
+        &key,
+        v1::TransitionActor::Human,
+    )
+    .await;
+    let executor = Executor::start(client, &repo.id, trusted_key(client).await, 0);
+    for change in [&c1, &h, &a2, &a3] {
+        assert_eq!(
+            finished(client, &repo.id, &change.change_id)
+                .await
+                .outcome(),
+            Outcome::Landed,
+            "{}",
+            change.change_id
+        );
+    }
+    executor.stop().await;
+    assert_eq!(
+        batches_in_order(client, &repo.id).await,
+        [
+            vec![c0.change_id.clone()],
+            vec![c1.change_id.clone()],
+            vec![h.change_id.clone()],
+            vec![a2.change_id.clone()],
+            vec![a3.change_id.clone()],
+        ]
+    );
+    let h_landing = landing_of(client, &repo.id, &h.change_id).await;
+    assert_eq!(h_landing.priority, 100, "{h_landing:#?}");
+    assert_eq!(
+        h_landing.waiting,
+        [
+            v1::WaitingReason::Request as i32,
+            v1::WaitingReason::Proposal as i32
+        ]
+    );
+    let a2_landing = landing_of(client, &repo.id, &a2.change_id).await;
+    assert_eq!(a2_landing.priority, 0, "{a2_landing:#?}");
+    assert!(a2_landing.waiting.is_empty(), "{a2_landing:#?}");
+}
+
+// 12. A priority rule orders the queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_order_the_queue() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(
+        &daemon,
+        &repo,
+        &policy(
+            1,
+            "0s",
+            "[[priority.rule]]\npaths = [\"hot/**\"]\nadd = 50\n",
+        ),
+    )
+    .await;
+    let key = trusted_key(client).await;
+    let c0 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c0.txt", "c0\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    assert_eq!(
+        finished(client, &repo.id, &c0.change_id).await.outcome(),
+        Outcome::Landed
+    );
+    let c1 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c1.txt", "c1\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let a = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a.txt", "a\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let hot = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("hot/b.txt", "hot\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let executor = Executor::start(client, &repo.id, trusted_key(client).await, 0);
+    for change in [&c1, &a, &hot] {
+        assert_eq!(
+            finished(client, &repo.id, &change.change_id)
+                .await
+                .outcome(),
+            Outcome::Landed,
+            "{}",
+            change.change_id
+        );
+    }
+    executor.stop().await;
+    let hot_landing = landing_of(client, &repo.id, &hot.change_id).await;
+    assert_eq!(hot_landing.priority, 50, "{hot_landing:#?}");
+    assert_eq!(hot_landing.priority_rules, [0]);
+    assert_eq!(
+        batches_in_order(client, &repo.id).await,
+        [
+            vec![c0.change_id.clone()],
+            vec![c1.change_id.clone()],
+            vec![hot.change_id.clone()],
+            vec![a.change_id.clone()],
+        ]
+    );
+}
+
+// 13. The batch's chain puts a person's change first, and bisect lands it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_puts_a_person_first() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(4, "1m", "")).await;
+    let key = trusted_key(client).await;
+    let _a1 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a1.txt", "a1\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let _a2 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a2.txt", "a2\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let bad = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("bad.txt", "bad\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let h = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("h.txt", "h\n")],
+        &key,
+        v1::TransitionActor::Human,
+    )
+    .await;
+    let executor = Executor::start(client, &repo.id, trusted_key(client).await, 0);
+    let landed = batch_until(client, &repo.id, |batch| batch.members.len() == 4).await;
+    assert_eq!(landed.members[0].change_id, h.change_id);
+    assert_eq!(
+        finished(client, &repo.id, &h.change_id).await.outcome(),
+        Outcome::Landed
+    );
+    assert_eq!(
+        finished(client, &repo.id, &bad.change_id).await.outcome(),
+        Outcome::Dequeued
+    );
+    executor.stop().await;
+}
+
+// 15. A batch's jobs carry its members' effective priority.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_jobs_carry_the_priority() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(1, "0s", "")).await;
+    let key = trusted_key(client).await;
+    let c0 = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("c0.txt", "c0\n")],
+        &key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    assert_eq!(
+        finished(client, &repo.id, &c0.change_id).await.outcome(),
+        Outcome::Landed
+    );
+    let _h = queue_as(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("h.txt", "h\n")],
+        &key,
+        v1::TransitionActor::Human,
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let jobs = loop {
+        let jobs = client
+            .list_jobs(
+                ListJobsRequest {
+                    repo: repo.id.clone(),
+                    queue_order: true,
+                    ..ListJobsRequest::default()
+                },
+                0,
+            )
+            .await
+            .unwrap()
+            .items;
+        if let Some(job) = jobs.first() {
+            break (job.clone(), jobs);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "its batch never asked for a job"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (job, jobs) = jobs;
+    assert_eq!(job.spec.as_ref().unwrap().priority, 4_201, "{jobs:#?}");
 }

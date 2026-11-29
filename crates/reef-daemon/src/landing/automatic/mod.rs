@@ -54,9 +54,8 @@ use crate::presence::{DaemonKey, PresenceHub, Report};
 use crate::service::policy as policy_input;
 use judge::{Budget, Judging};
 
-/// The priority of the jobs asked for proposals: below a batch's
-/// ([`super::BATCH_PRIORITY`]), so landings finish first (R3.21 replaces
-/// both).
+/// The priority of the jobs asked for proposals: below a landing batch's,
+/// so landings finish first (R3.21 replaces both).
 pub const PROPOSAL_PRIORITY: i32 = 500;
 
 /// The most open jobs the service keeps asked for in one repository.

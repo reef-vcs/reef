@@ -60,7 +60,7 @@ pub use automatic::{
     Automatic, MAX_OPEN_JOBS as AUTOMATIC_MAX_OPEN_JOBS, PER_PASS as AUTOMATIC_PER_PASS,
     PROPOSAL_PRIORITY, State as AutomaticState, Status as AutomaticStatus,
 };
-pub use batch::{AGENT as BATCH_AGENT, BATCH_PRIORITY, BATCH_QUEUE_TIMEOUT, MAX_TRIAL_ATTEMPTS};
+pub use batch::{AGENT as BATCH_AGENT, BATCH_QUEUE_TIMEOUT, MAX_TRIAL_ATTEMPTS};
 pub use push::Pushes;
 pub(crate) use worker::operation_end;
 pub use worker::start;

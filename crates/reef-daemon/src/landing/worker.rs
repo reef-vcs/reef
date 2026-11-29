@@ -1,5 +1,5 @@
 //! The landing worker (R3.13): one per repository with queued changes,
-//! landing them one at a time, oldest first, then stopping.
+//! landing them one at a time, in priority order, then stopping.
 //!
 //! The queue is the repository's `queued` landings. At start, a queued
 //! change with no open landing (a crash between its enqueue and its row)

@@ -1,7 +1,7 @@
 //! Batches and bisect (R3.14, ADR 0067; `docs/landing.md`).
 //!
 //! The worker lands queued changes in batches: the queued changes for one
-//! destination, oldest first, up to the destination policy's `[landing]
+//! destination, in priority order, up to the destination policy's `[landing]
 //! batch_max`, each judged as R3.13 judges it, then rebased one on another
 //! onto the destination's head (the chain). Under `checks = "batch"`, each
 //! member's `[[require]]` rules are judged again over the evidence on the
@@ -27,7 +27,7 @@ use reef_lib::jj::oplog::{self, OpMeta};
 use reef_lib::jj::{CommitIdHex, OpKind, files};
 use reef_policy::{Checks, Evaluation, Need, RuleKind, Status};
 
-use super::priority::Waiting;
+use super::priority::{self, Priority, Stage, Waiting, effective, job_priority};
 use super::worker::{
     dequeue, dequeue_locked, fail, find_written, finish, operation_end, record_policy,
     refused_before_writing, settled, who_of,
@@ -46,9 +46,6 @@ use crate::model::{RepoId, Timestamp};
 use crate::policy::Loaded;
 use crate::service::policy as policy_input;
 use crate::workspace::{ManagerError, Write, WriteRequest};
-
-/// The priority of a batch's jobs, above a proposal's (R3.21 replaces it).
-pub const BATCH_PRIORITY: i32 = 1_000;
 
 /// How long a batch's job may wait unclaimed before it expires.
 pub const BATCH_QUEUE_TIMEOUT: Duration = Duration::from_mins(15);
@@ -386,7 +383,8 @@ pub(crate) async fn drive(
     repo: RepoId,
     pace: &mut Pace,
 ) -> Result<Next, LandingError> {
-    let open = state.db.open_landings(repo)?;
+    let mut open = state.db.open_landings(repo)?;
+    priority::order(&mut open, Timestamp::now());
     let Some(first) = open.first() else {
         return Ok(Next::Idle);
     };
@@ -407,10 +405,12 @@ pub(crate) async fn drive(
         settings = self::settings(state, repo, &destination).await?;
     }
     // A change that was in a batch before (requeued behind a culprit, or
-    // re-formed) has waited already.
+    // re-formed) has waited already, and a person waiting on the first
+    // candidate does not wait to fill the batch (R3.21).
     if !settings.wait.is_zero()
         && candidates.len() < settings.max
         && candidates[0].row.batch_id.is_none()
+        && !Waiting::parse(&candidates[0].row.waiting).human()
     {
         let due = candidates[0]
             .row
@@ -455,7 +455,7 @@ pub(crate) async fn drive(
     }
 }
 
-/// Forms a batch from `candidates` (oldest first, all for `destination`):
+/// Forms a batch from `candidates` (in priority order, all for `destination`):
 /// judges each, dequeuing those the gate would refuse now, up to the
 /// policy's size; then rebases them as a chain, leaving out a member that
 /// conflicts with an earlier one.
@@ -839,9 +839,9 @@ async fn form(
     Ok(Formation::Formed(Box::new(formed)))
 }
 
-/// The candidates (oldest first) as stack groups (R3.10): each queued
+/// The candidates (in priority order) as stack groups (R3.10): each queued
 /// change with the queued changes above it, read from the queued commits'
-/// parents, in queue order of their oldest member, each group bottom first.
+/// parents, in queue order of their first member, each group bottom first.
 /// A queued change with no queued parent or child is a group of one. Each
 /// landing comes with the landing ids of its ancestors in its group.
 async fn stack_groups(
@@ -1399,12 +1399,24 @@ async fn request(
 ) -> Result<Vec<String>, LandingError> {
     let tree = batch.stored.trials[index].tree.clone();
     let (commit, change) = trial_commit(state, repo, batch, index, k).await?;
+    let now = Timestamp::now();
+    let effective = batch.members[..k]
+        .iter()
+        .map(|member| {
+            effective(
+                Priority::of_row(&member.landing.row).base(),
+                member.landing.row.created_at,
+                now,
+            )
+        })
+        .max()
+        .unwrap_or(0);
     let asked = Ask {
         repo,
         tree: &tree,
         commit: &commit,
         change: &change,
-        priority: BATCH_PRIORITY,
+        priority: job_priority(effective, Stage::Batch),
         queue_timeout: Some(BATCH_QUEUE_TIMEOUT),
     };
     let mut ids = Vec::new();
