@@ -404,6 +404,7 @@ impl WorkspaceService for WorkspacesService {
         &self,
         request: Request<CreateWorkspaceRequest>,
     ) -> Result<Response<CreateWorkspaceResponse>, Status> {
+        let arrived = std::time::Instant::now();
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
         let channel = super::identity::channel_of(&self.state, &request);
@@ -426,6 +427,18 @@ impl WorkspaceService for WorkspacesService {
             Some(create_workspace_request::Start::NewOn(text)) => Start::NewOn(text),
             None => Start::Default,
         };
+        if let Start::NewOn(revision) = &start {
+            let target = super::reading::target(&self.state, &request.repo, "")?;
+            let _ = super::backpressure::new_on(
+                &self.state,
+                &target,
+                revision,
+                super::backpressure::Operation::Create,
+                arrived,
+                agent.clone(),
+            )
+            .await?;
+        }
         let created = manager
             .create(CreateSpec {
                 repo: repo.id,
@@ -832,6 +845,7 @@ impl WorkspaceService for WorkspacesService {
         &self,
         request: Request<MoveWorkspaceRequest>,
     ) -> Result<Response<MoveWorkspaceResponse>, Status> {
+        let arrived = std::time::Instant::now();
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
         let request = request.into_inner();
@@ -848,6 +862,20 @@ impl WorkspaceService for WorkspacesService {
             Some(move_workspace_request::Target::Change(text)) => Start::Change(text),
             Some(move_workspace_request::Target::NewOn(text)) => Start::NewOn(text),
             None => Start::Default,
+        };
+        let checked_snapshot = if let Start::NewOn(revision) = &start {
+            let target = super::reading::target(&self.state, &request.repo, &request.workspace)?;
+            super::backpressure::new_on(
+                &self.state,
+                &target,
+                revision,
+                super::backpressure::Operation::Move,
+                arrived,
+                agent.clone(),
+            )
+            .await?
+        } else {
+            None
         };
         let moved = manager
             .move_to(record.id, start, missing_stores, agent.clone())
@@ -866,18 +894,26 @@ impl WorkspaceService for WorkspacesService {
             },
         )
         .await?;
-        let final_snapshot = written_operation(
-            &self.state,
-            record.repo_id,
-            moved.final_op_id.as_deref(),
-            Written {
-                kind: OperationKind::Snapshot,
-                snapshot: Some(SnapshotKind::Move),
-                workspace: Some(&workspace_id),
-                agent: agent.as_deref().unwrap_or(&record.owner),
-            },
-        )
-        .await?;
+        // The backpressure check snapshots the change the move leaves first
+        // (R3.30); when that recorded it, the move has nothing left to
+        // snapshot and reports the check's as its final one.
+        let final_snapshot = match (&moved.final_op_id, checked_snapshot) {
+            (Some(op), _) => {
+                written_operation(
+                    &self.state,
+                    record.repo_id,
+                    Some(op),
+                    Written {
+                        kind: OperationKind::Snapshot,
+                        snapshot: Some(SnapshotKind::Move),
+                        workspace: Some(&workspace_id),
+                        agent: agent.as_deref().unwrap_or(&record.owner),
+                    },
+                )
+                .await?
+            }
+            (None, checked) => checked,
+        };
         Ok(Response::new(MoveWorkspaceResponse {
             workspace: Some(Workspace::from(WorkspaceView {
                 record: &moved.record,

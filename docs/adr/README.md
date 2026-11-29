@@ -108,3 +108,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0094](0094-the-pinned-web-origin.md) | The pinned web origin: a name of each run under `reef.localhost`, pinned by its port | accepted |
 | [0095](0095-paired-devices.md) | Paired devices: a phone's token that only reads, at one address, from a code typed once | accepted |
 | [0097](0097-independent-test-authorship.md) | Independent test authorship: code and tests from changes with no author in common | accepted |
+| [0098](0098-conflict-backpressure.md) | Conflict backpressure: a change rests on at most `[conflicts] ancestors` unresolved conflicts through Reef | accepted |

@@ -41,6 +41,7 @@ pub mod stores;
 pub mod symbols;
 pub mod workspaces;
 
+pub(crate) mod backpressure;
 pub(crate) mod convert;
 pub(crate) mod op_filter;
 pub(crate) mod reading;

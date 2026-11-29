@@ -1045,6 +1045,12 @@ pub mod error {
     /// `AssignConflict.attempts` outside 1 to 20 (R3.28). Metadata: `min`,
     /// `max`.
     pub const INVALID_ATTEMPTS: &str = "INVALID_ATTEMPTS";
+    /// A new change, or a rebase, that would rest on more unresolved
+    /// conflicts than the policy at `trunk()` allows (R3.30,
+    /// `[conflicts] ancestors`). Metadata: `operation`, `commit_id`,
+    /// `count`, `limit`, `oldest_change_id`, `change_ids`, `policy`,
+    /// `policy_commit`.
+    pub const CONFLICT_ANCESTORS: &str = "CONFLICT_ANCESTORS";
     /// An `expected_conflict_id` that is not the assignment's conflict
     /// (R3.27), or a help request's conflict id the change no longer has
     /// (R3.32). Metadata: `conflict_id`.
