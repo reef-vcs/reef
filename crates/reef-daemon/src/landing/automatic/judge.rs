@@ -78,12 +78,21 @@ enum Verdict {
 }
 
 impl Judging<'_> {
-    fn request(&self, head: &str) -> Result<LandRequest, String> {
+    fn request(&self, head: &str, members: &[StackMember]) -> Result<LandRequest, String> {
         let record = self
             .state
             .db
             .repository(self.repo)
             .map_err(|error| ErrorChain(&error).to_string())?;
+        // A person's request may name any change of the stack; the pass
+        // judges the stack by its head, so check every member (R3.21).
+        let mut names: Vec<&str> = members
+            .iter()
+            .map(|member| member.change.as_str())
+            .collect();
+        if !names.contains(&head) {
+            names.push(head);
+        }
         Ok(LandRequest {
             repo: self.repo,
             workspace: None,
@@ -97,7 +106,7 @@ impl Judging<'_> {
             remote: None,
             automatic_key: Some(self.key.to_owned()),
             needs_touch: false,
-            person_waits: self.state.automatic.person_waits(self.repo, &[head]),
+            person_waits: self.state.automatic.person_waits(self.repo, &names),
         })
     }
 
@@ -122,7 +131,7 @@ impl Judging<'_> {
         if let Some(held) = self.held_for_help(members) {
             return held;
         }
-        let request = match self.request(head) {
+        let request = match self.request(head, members) {
             Ok(request) => request,
             Err(error) => {
                 let mut status = Status::new(State::Needs, &head_commit);
@@ -641,6 +650,16 @@ impl Judging<'_> {
             }
             submit.push(kind);
         }
+        // A person's wait raises the jobs already open for it, before any
+        // branch returns; the DB never lowers one (R3.21).
+        if !open.is_empty()
+            && let Err(error) = self
+                .state
+                .db
+                .raise_job_priority(self.repo, &open, job_priority)
+        {
+            tracing::warn!(repo = %self.repo, change_id = change, error = %ErrorChain(&error), "cannot raise a proposal's jobs");
+        }
         if !failed.is_empty() {
             status.state = State::Needs;
             status.message = format!(
@@ -729,16 +748,6 @@ impl Judging<'_> {
             if !open.is_empty() {
                 tracing::info!(repo = %self.repo, change_id = change, jobs = open.len(), "asked executors for a proposal's evidence");
             }
-        }
-        // A person's wait raises the jobs already open for it; the DB never
-        // lowers one (R3.21).
-        if !open.is_empty()
-            && let Err(error) = self
-                .state
-                .db
-                .raise_job_priority(self.repo, &open, job_priority)
-        {
-            tracing::warn!(repo = %self.repo, change_id = change, error = %ErrorChain(&error), "cannot raise a proposal's jobs");
         }
         if open.is_empty() {
             status.state = State::Pending;

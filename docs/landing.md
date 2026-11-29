@@ -119,7 +119,7 @@ The number is `human` when a person waits, plus every matching rule's `add`, cla
 
 **`batch_wait`.** A batch led by a person's change does not wait to fill: it forms at once.
 
-**The jobs.** A landing job's priority is `4,000 + 2 × effective + stage`, where the stage is 1 for a batch's job and 0 for a proposal's. At equal priority a batch's job is claimed first, one point of priority outranks the stage, and every landing job is above a `reef job submit` at its default 0. A person's request raises the open jobs of a queued change at once, and a job is never lowered.
+**The jobs.** A landing job's priority is `4,000 + 2 × effective + stage`, where the stage is 1 for a batch's job and 0 for a proposal's. At equal priority a batch's job is claimed first, one point of priority outranks the stage, and every landing job is above a `reef job submit` at its default 0. A person's later `reef land` of a queued change updates the row's `waiting` at once; a person waiting on evidence marks the change so the automatic pass raises its open proposal jobs. A job is never lowered.
 
 **What shows.** `reef landing show` and `reef proposal show` print it: `priority 150 (a person waits: request, proposal; rules 0, 2)`, or `priority 0` when only an agent waits and no rule matched.
 

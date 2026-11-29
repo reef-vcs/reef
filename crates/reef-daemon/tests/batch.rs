@@ -1317,3 +1317,142 @@ async fn batch_jobs_carry_the_priority() {
     let (job, jobs) = jobs;
     assert_eq!(job.spec.as_ref().unwrap().priority, 4_201, "{jobs:#?}");
 }
+
+/// A change queued behind a landed fast-forward, in a batch that is testing:
+/// its rebased tree differs from its own, so with no executor it stays
+/// queued and formation's own judgment is the row's last word.
+async fn formed_behind_c0(
+    client: &Client,
+    repo: &SyntheticRepo,
+    main: &str,
+    key: &SigningKey,
+    signoff: bool,
+    propose: v1::TransitionActor,
+) -> v1::Change {
+    let c0 = queue_as(
+        client,
+        &repo.id,
+        main,
+        &[("formed-c0.txt", "c0\n")],
+        key,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    assert_eq!(
+        finished(client, &repo.id, &c0.change_id).await.outcome(),
+        Outcome::Landed
+    );
+    let change = commit_on(client, &repo.id, main, &[("formed.txt", "formed\n")]).await;
+    let evidence = signed("test", Verdict::Pass, None, &change.tree_id, key);
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.id.clone(),
+            workspace: String::new(),
+            envelope: evidence.envelope,
+            public_key: evidence.public_key,
+            revision: String::new(),
+        })
+        .await
+        .unwrap();
+    if signoff {
+        let human = client
+            .issue_session_key("alice", Actor::Human, None, "")
+            .await
+            .unwrap()
+            .signing_key;
+        let evidence = signed("signoff", Verdict::Pass, None, &change.tree_id, &human);
+        client
+            .add_evidence(AddEvidenceRequest {
+                repo: repo.id.clone(),
+                workspace: String::new(),
+                envelope: evidence.envelope,
+                public_key: evidence.public_key,
+                revision: String::new(),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            actor: propose.into(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let response = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 0,
+            actor: v1::TransitionActor::Agent.into(),
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        response.landing.as_ref().unwrap().outcome(),
+        Outcome::Queued,
+        "{response:#?}"
+    );
+    batch_until(client, &repo.id, |batch| {
+        batch
+            .members
+            .iter()
+            .any(|member| member.change_id == change.change_id)
+    })
+    .await;
+    change
+}
+
+// A sign-off is not a request: formation must not invent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn formation_keeps_a_signoff_only_waiting() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(1, "0s", "")).await;
+    let key = trusted_key(client).await;
+    let change = formed_behind_c0(
+        client,
+        &repo,
+        &main.commit_id,
+        &key,
+        true,
+        v1::TransitionActor::Agent,
+    )
+    .await;
+    let landing = landing_of(client, &repo.id, &change.change_id).await;
+    assert_eq!(
+        landing.waiting,
+        [v1::WaitingReason::Signoff as i32],
+        "{landing:#?}"
+    );
+    assert_eq!(landing.priority, 100, "{landing:#?}");
+}
+
+// A proposal is not a request: formation must not invent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn formation_never_invents_a_request_from_a_proposal() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy(1, "0s", "")).await;
+    let key = trusted_key(client).await;
+    let change = formed_behind_c0(
+        client,
+        &repo,
+        &main.commit_id,
+        &key,
+        false,
+        v1::TransitionActor::Human,
+    )
+    .await;
+    let landing = landing_of(client, &repo.id, &change.change_id).await;
+    assert_eq!(
+        landing.waiting,
+        [v1::WaitingReason::Proposal as i32],
+        "{landing:#?}"
+    );
+    assert_eq!(landing.priority, 100, "{landing:#?}");
+}

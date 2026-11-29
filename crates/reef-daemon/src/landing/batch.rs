@@ -164,7 +164,7 @@ impl Member {
             below: self.below.clone(),
             above: self.above.clone(),
             policy: None,
-            person_waits: Waiting::parse(&self.landing.row.waiting).human(),
+            person_waits: Waiting::parse(&self.landing.row.waiting).request,
         }
     }
 }
@@ -600,7 +600,7 @@ async fn form(
             let context = JudgeContext {
                 below: below.clone(),
                 above: above.clone(),
-                person_waits: Waiting::parse(&landing.row.waiting).human(),
+                person_waits: Waiting::parse(&landing.row.waiting).request,
                 ..JudgeContext::default()
             };
             // One landing that cannot be judged must not hold up the rest: it
