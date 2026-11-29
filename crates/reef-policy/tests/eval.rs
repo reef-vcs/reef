@@ -1350,7 +1350,7 @@ expr = 'stack.size == 1 && stack.position == 1 && stack.changes.size() == 1 && s
         r#"
 [[rule]]
 name = "placed"
-expr = 'stack.size == 2 && stack.position == 2 && stack.changes[0].id == "other" && stack.changes[0].position == 1 && stack.changes[1].id == "c0ffee" && stack.changes[1].position == 2 && stack.changes[1].records == 1 && stack.changes[1].sessions == ["ses_3"]'
+expr = 'stack.size == 2 && stack.position == 2 && stack.changes[0].id == "other" && stack.changes[0].position == 1 && stack.changes[0].sessions == ["ses_a", "ses_b"] && stack.changes[1].id == "c0ffee" && stack.changes[1].position == 2 && stack.changes[1].records == 1 && stack.changes[1].sessions == ["ses_3"]'
 "#,
     );
     let mut stacked = input(&["src/a.rs"], Vec::new());
@@ -1360,6 +1360,7 @@ expr = 'stack.size == 2 && stack.position == 2 && stack.changes[0].id == "other"
             StackChange {
                 id: "other".to_owned(),
                 paths: vec!["tests/a.rs".to_owned()],
+                sessions: vec!["ses_b".to_owned(), "ses_a".to_owned()],
                 ..StackChange::default()
             },
             StackChange {

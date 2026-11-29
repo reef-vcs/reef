@@ -532,6 +532,18 @@ fn normalize_stack(input: &mut Input) -> Option<String> {
         let total = i64::try_from(change.paths.len()).unwrap_or(i64::MAX);
         change.paths_total = change.paths_total.max(total);
         change.paths.truncate(crate::MAX_STACK_PATHS);
+        // The author lists are sorted and deduplicated so that a pair's
+        // smallest shared value is found by a linear merge (S-304).
+        for values in [
+            &mut change.sessions,
+            &mut change.client_sessions,
+            &mut change.agents,
+            &mut change.models,
+            &mut change.actors,
+        ] {
+            values.sort();
+            values.dedup();
+        }
     }
     input.stack.position = changes
         .iter()
@@ -1209,7 +1221,9 @@ impl Policy {
         }
         // The paths this entry classifies: the judged change's, which the
         // input never cuts below 100,000, and every other member's, which
-        // the stack input cuts at 10,000 (S-304).
+        // the stack input cuts at 10,000. The members' author lists are
+        // charged too, so a stack padded with them cannot stall the
+        // evaluation unmeasured (S-304).
         let classified = evaluator.input.change.paths.len()
             + evaluator
                 .input
@@ -1218,6 +1232,19 @@ impl Policy {
                 .iter()
                 .filter(|change| change.position != evaluator.input.stack.position)
                 .map(|change| change.paths.len())
+                .sum::<usize>()
+            + evaluator
+                .input
+                .stack
+                .changes
+                .iter()
+                .map(|change| {
+                    change.sessions.len()
+                        + change.client_sessions.len()
+                        + change.agents.len()
+                        + change.models.len()
+                        + change.actors.len()
+                })
                 .sum::<usize>();
         if let Err(error) = evaluator.charge(u64::try_from(classified).unwrap_or(u64::MAX)) {
             return RuleResult::new(&rule.name, kind, Status::Error).with_message(error);

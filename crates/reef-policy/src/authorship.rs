@@ -111,13 +111,20 @@ pub(crate) fn shared(a: &StackChange, b: &StackChange, by: Authorship) -> Option
     common(&a.agents, &b.agents).map(Shared::Agent)
 }
 
-/// The smallest value both lists hold, so the answer does not depend on
-/// their order.
+/// The smallest value both lists hold, in time linear in their lengths:
+/// both are sorted and deduplicated, by [`crate::input::StackChange::of`]
+/// and again by the evaluator's normalization, so a merge finds it. The
+/// answer does not depend on their order.
 fn common(left: &[String], right: &[String]) -> Option<String> {
-    left.iter()
-        .filter(|value| right.contains(value))
-        .min()
-        .cloned()
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => return Some(left[i].clone()),
+        }
+    }
+    None
 }
 
 /// The conflicts in `stack` whose one side is the change at
@@ -315,5 +322,15 @@ mod tests {
                 Some(Shared::Unrecorded(1))
             );
         }
+    }
+
+    #[test]
+    fn common_finds_the_smallest_shared_value_in_long_lists() {
+        let left: Vec<String> = (0..10_000).map(|n| format!("v{n:05}")).collect();
+        let right: Vec<String> = (9_000..19_000).map(|n| format!("v{n:05}")).collect();
+        assert_eq!(common(&left, &right), Some("v09000".to_owned()));
+        assert_eq!(common(&left, &left), Some("v00000".to_owned()));
+        let disjoint: Vec<String> = (20_000..30_000).map(|n| format!("v{n:05}")).collect();
+        assert_eq!(common(&left, &disjoint), None);
     }
 }
