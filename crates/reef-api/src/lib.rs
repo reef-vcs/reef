@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 51;
+pub const API_REVISION: u32 = 52;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -229,6 +229,8 @@ pub const API_DIGESTS: &[&str] = &[
     "5db5419bea5fc87a0eaefc814653166450ad4b005b30ce46f6fff197d35eef86",
     // R3.24: `PolicyRuleKind.POLICY_RULE_KIND_INDEPENDENT_TESTS`.
     "b31d93c5aabfa17652c8dbc0e570fb00b416dc02d3dd9cf22023e6e339e5be1d",
+    // R3.21: landing and automatic priority, WaitingReason, after R3.24.
+    "595f6443774fccb3cd4d9eb02118729db42e82d417ba51ab3496d836dbfaa55d",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

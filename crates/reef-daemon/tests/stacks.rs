@@ -211,6 +211,9 @@ fn transition(repo: &str, revision: &str, to: State, stack: bool) -> TransitionC
         revision: revision.to_owned(),
         to: to.into(),
         stack,
+        // An agent's, so a batch waits to fill: an anonymous request is a
+        // person's and a person's change does not wait (R3.21).
+        actor: v1::TransitionActor::Agent.into(),
         ..TransitionChangeRequest::default()
     }
 }
@@ -227,6 +230,7 @@ fn land(repo: &str, revision: &str, wait_ms: u32) -> LandChangeRequest {
         repo: repo.to_owned(),
         revision: revision.to_owned(),
         wait_ms,
+        actor: v1::TransitionActor::Agent.into(),
         ..LandChangeRequest::default()
     }
 }
@@ -963,13 +967,45 @@ async fn landing_again_returns_the_open_landings() {
     daemon.stop().await;
 }
 
-// Review finding 3: a policy change queued by an earlier request still
-// lands on its own; a change above it waits.
+// Review finding 3, as R3.21 changes it: a policy change queued by an
+// earlier request still lands on its own; a change above it waits. The
+// policy change is a person's (its owners' sign-off), so its batch does not
+// wait to fill; it stays queued for the test evidence its rebased tree
+// still needs.
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_policy_change_holds_the_changes_above() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
-    let main = setup(client, &repo, &policy("batch_wait = \"10s\"\n")).await;
+    let main = setup(client, &repo, TESTED).await;
+    let key = client
+        .issue_session_key("alice", Actor::Executor, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    // A first agent change lands, so the policy change below it is rebased
+    // and its own evidence no longer covers the tested tree.
+    let first = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("first.txt", "first\n")],
+    )
+    .await;
+    add(
+        client,
+        &repo.id,
+        signed("test", Verdict::Pass, None, &first.tree_id, &key),
+    )
+    .await;
+    propose_stack(client, &repo.id, &first.commit_id).await;
+    client
+        .land_change(land(&repo.id, &first.commit_id, 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        finished(client, &repo.id, &first.change_id).await.outcome(),
+        Outcome::Landed
+    );
     let p = commit_on(
         client,
         &repo.id,
@@ -978,6 +1014,12 @@ async fn queued_policy_change_holds_the_changes_above() {
             "reef-policy.toml",
             &policy("batch_wait = \"10s\"\nbatch_max = 4\n"),
         )],
+    )
+    .await;
+    add(
+        client,
+        &repo.id,
+        signed("test", Verdict::Pass, None, &p.tree_id, &key),
     )
     .await;
     sign_off(client, &repo.id, &p.tree_id).await;

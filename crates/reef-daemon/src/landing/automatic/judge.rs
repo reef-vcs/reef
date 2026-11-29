@@ -13,13 +13,14 @@ use reef_lib::jj::land::StackMember;
 use reef_policy::{Evaluation, Need, RuleKind, Status as RuleStatus};
 
 use super::{
-    BUSY_AFTER, MAX_BUSY, MAX_INFRASTRUCTURE, MAX_OPEN_JOBS, PROPOSAL_PRIORITY, RETRY, Settings,
-    State, Status, change_revision, short,
+    BUSY_AFTER, MAX_BUSY, MAX_INFRASTRUCTURE, MAX_OPEN_JOBS, RETRY, Settings, State, Status,
+    change_revision, short,
 };
 use crate::daemon::AppState;
 use crate::db::{JobRow, JobState, LifecycleRow};
 use crate::error::Advise as _;
 use crate::landing::batch::{AGENT, Ask, job_groups, submit_needs};
+use crate::landing::priority::{Priority, Stage, effective, job_priority};
 use crate::landing::{
     Decided, Gate, JudgeContext, Judged, LandRequest, LandingError, Outcome, Reason,
     Verdict as LandVerdict, decide, judge_with, policy_message,
@@ -77,12 +78,21 @@ enum Verdict {
 }
 
 impl Judging<'_> {
-    fn request(&self, head: &str) -> Result<LandRequest, String> {
+    fn request(&self, head: &str, members: &[StackMember]) -> Result<LandRequest, String> {
         let record = self
             .state
             .db
             .repository(self.repo)
             .map_err(|error| ErrorChain(&error).to_string())?;
+        // A person's request may name any change of the stack; the pass
+        // judges the stack by its head, so check every member (R3.21).
+        let mut names: Vec<&str> = members
+            .iter()
+            .map(|member| member.change.as_str())
+            .collect();
+        if !names.contains(&head) {
+            names.push(head);
+        }
         Ok(LandRequest {
             repo: self.repo,
             workspace: None,
@@ -96,6 +106,7 @@ impl Judging<'_> {
             remote: None,
             automatic_key: Some(self.key.to_owned()),
             needs_touch: false,
+            person_waits: self.state.automatic.person_waits(self.repo, &names),
         })
     }
 
@@ -120,7 +131,7 @@ impl Judging<'_> {
         if let Some(held) = self.held_for_help(members) {
             return held;
         }
-        let request = match self.request(head) {
+        let request = match self.request(head, members) {
             Ok(request) => request,
             Err(error) => {
                 let mut status = Status::new(State::Needs, &head_commit);
@@ -152,12 +163,13 @@ impl Judging<'_> {
                 return Box::pin(self.refused(head, &head_commit, members, &error, budget)).await;
             }
         };
-        let mut verdicts: Vec<(String, String, Option<String>, Verdict)> = Vec::new();
+        let mut verdicts: Vec<(String, String, Option<String>, Verdict, Priority)> = Vec::new();
         let mut targets: Vec<Option<LandTarget>> = Vec::new();
         let mut sensitive = false;
         for decision in &judgment.decided {
             match decision {
                 Decided::Open(open) => {
+                    let priority = Priority::of_row(&open.row);
                     for change in &open.changes {
                         targets.push(None);
                         verdicts.push((
@@ -165,6 +177,7 @@ impl Judging<'_> {
                             change.queued_commit.clone(),
                             change.queued_tree.clone(),
                             Verdict::Queued(open.row.id.clone()),
+                            priority.clone(),
                         ));
                     }
                 }
@@ -175,6 +188,7 @@ impl Judging<'_> {
                         target.commit.as_str().to_owned(),
                         judged.tree.clone(),
                         Verdict::Passes,
+                        judged.priority.clone(),
                     ));
                 }
                 Decided::Block {
@@ -198,14 +212,23 @@ impl Judging<'_> {
                         sensitive = true;
                     }
                     targets.push(Some(target.clone()));
-                    verdicts.push((target.change.as_str().to_owned(), commit, tree, verdict));
+                    let priority = judged
+                        .as_ref()
+                        .map_or_else(Priority::default, |judged| judged.priority.clone());
+                    verdicts.push((
+                        target.change.as_str().to_owned(),
+                        commit,
+                        tree,
+                        verdict,
+                        priority,
+                    ));
                 }
             }
         }
         // Ask for what is missing, then turn each verdict into a status.
         let mut out: Vec<(String, Status)> = Vec::with_capacity(verdicts.len());
         let mut first_open: Option<usize> = None;
-        for (index, (change, commit, tree, verdict)) in verdicts.into_iter().enumerate() {
+        for (index, (change, commit, tree, verdict, priority)) in verdicts.into_iter().enumerate() {
             let mut status = match verdict {
                 Verdict::Passes => {
                     let mut status = Status::new(State::Ready, &commit);
@@ -227,9 +250,11 @@ impl Judging<'_> {
                 }
                 Verdict::Blocked(status) => *status,
                 Verdict::Lacks(needs) => {
-                    self.lacks(&change, &commit, tree.as_deref(), needs, budget)
+                    self.lacks(&change, &commit, tree.as_deref(), &priority, needs, budget)
                 }
             };
+            status.priority = priority.base();
+            status.waiting = priority.waiting;
             status.tree = tree;
             if first_open.is_none() && !matches!(status.state, State::Ready | State::Queued) {
                 first_open = Some(index);
@@ -253,7 +278,8 @@ impl Judging<'_> {
                     Some(target) => {
                         let below: Vec<LandTarget> =
                             targets[..index].iter().flatten().cloned().collect();
-                        self.own_checks(&target, below, budget).await
+                        self.own_checks(&target, below, request.person_waits, budget)
+                            .await
                     }
                     None => Vec::new(),
                 };
@@ -472,10 +498,12 @@ impl Judging<'_> {
         &self,
         target: &LandTarget,
         below: Vec<LandTarget>,
+        person_waits: bool,
         budget: &mut Budget,
     ) -> Vec<String> {
         let context = JudgeContext {
             below,
+            person_waits,
             ..JudgeContext::default()
         };
         let Ok(LandVerdict::Block {
@@ -494,6 +522,7 @@ impl Judging<'_> {
             target.change.as_str(),
             target.commit.as_str(),
             judged.tree.as_deref(),
+            &judged.priority,
             found.missing,
             budget,
         )
@@ -557,10 +586,21 @@ impl Judging<'_> {
         change: &str,
         commit: &str,
         tree: Option<&str>,
+        priority: &Priority,
         needs: Vec<Need>,
         budget: &mut Budget,
     ) -> Status {
         let mut status = Status::new(State::Waiting, commit);
+        let now = Timestamp::now();
+        let since = self
+            .state
+            .db
+            .lifecycle_row(self.repo, change)
+            .ok()
+            .flatten()
+            .map_or(now, |row| row.updated_at);
+        let effective_priority = effective(priority.base(), since, now);
+        let job_priority = job_priority(effective_priority, Stage::Proposal);
         status.reason = Some(Reason::Policy.as_str().to_owned());
         status.next = vec!["reef".into(), "land".into(), change_revision(change)];
         let kinds: BTreeSet<&str> = needs.iter().map(|need| need.kind.as_str()).collect();
@@ -609,6 +649,16 @@ impl Judging<'_> {
                 continue;
             }
             submit.push(kind);
+        }
+        // A person's wait raises the jobs already open for it, before any
+        // branch returns; the DB never lowers one (R3.21).
+        if !open.is_empty()
+            && let Err(error) = self
+                .state
+                .db
+                .raise_job_priority(self.repo, &open, job_priority)
+        {
+            tracing::warn!(repo = %self.repo, change_id = change, error = %ErrorChain(&error), "cannot raise a proposal's jobs");
         }
         if !failed.is_empty() {
             status.state = State::Needs;
@@ -679,7 +729,7 @@ impl Judging<'_> {
                 tree,
                 commit,
                 change,
-                priority: PROPOSAL_PRIORITY,
+                priority: job_priority,
                 queue_timeout: None,
             };
             for (kind, submitted) in submit_needs(self.state, &ask, &wanted) {

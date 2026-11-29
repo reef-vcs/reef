@@ -13,6 +13,9 @@
 //!   [`Decision`] and a result per rule, with the evidence still missing and
 //!   the sign-offs still needed.
 //! - [`conflict`]: [`Policy::conflict_tier`], which R3.28 applies.
+//! - [`priority`]: [`Policy::priority`], what the destination's `[priority]`
+//!   table adds to a landing's place in the queue, which the landing service
+//!   applies (R3.21).
 //! - [`schema`]: the file, the input and the evaluation as JSON Schema.
 //!
 //! CEL runs on cel-rust's `cel`, pinned exactly, behind Reef's own static
@@ -38,6 +41,7 @@ pub mod format;
 pub mod glob;
 pub mod input;
 pub mod origin;
+pub mod priority;
 pub mod schema;
 
 pub use conflict::{ConflictDecision, DEFAULT_ANCESTORS};
@@ -46,11 +50,13 @@ pub use eval::{
     Unpinned, VerifiedSigner,
 };
 pub use format::{
-    Checks, DEFAULT_ATTEMPTS, DEFAULT_TIER, Diagnostic, HistorySettings, LandingSettings, Message,
-    POLICY_FILES, Pin, Policy, Presence, Tier, TrailerSet, VERSION, valid_remote_name,
+    Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER, Diagnostic, HistorySettings,
+    LandingSettings, Message, POLICY_FILES, PRIORITY, Pin, Policy, Presence, Tier, TrailerSet,
+    VERSION, valid_remote_name,
 };
 pub use input::{Batch, Case, ConflictInput, Input, Stack, StackChange};
 pub use origin::Origin;
+pub use priority::PriorityDecision;
 
 /// Where a tree's policy file is: at its root.
 pub const POLICY_PATH: &str = "reef-policy.toml";

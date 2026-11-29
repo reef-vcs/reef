@@ -45,6 +45,7 @@ use tokio::sync::Notify;
 
 use super::Reason;
 use super::batch::AGENT;
+use super::priority::{Waiting, effective};
 use crate::daemon::AppState;
 use crate::db::{JobState, LifecycleRow};
 use crate::model::{RepoId, Timestamp};
@@ -52,11 +53,6 @@ use crate::policy::Loaded;
 use crate::presence::{DaemonKey, PresenceHub, Report};
 use crate::service::policy as policy_input;
 use judge::{Budget, Judging};
-
-/// The priority of the jobs asked for proposals: below a batch's
-/// ([`super::BATCH_PRIORITY`]), so landings finish first (R3.21 replaces
-/// both).
-pub const PROPOSAL_PRIORITY: i32 = 500;
 
 /// The most open jobs the service keeps asked for in one repository.
 pub const MAX_OPEN_JOBS: usize = 32;
@@ -160,6 +156,11 @@ pub struct Status {
     pub destination: String,
     /// Whether that destination's policy says `[landing] automatic = true`.
     pub automatic: bool,
+    /// Its base priority and why a person waits, from its last judgment
+    /// (R3.21).
+    pub priority: i64,
+    /// Why a person waits on it.
+    pub(crate) waiting: Waiting,
     /// The key it was judged under.
     key: String,
     /// Whether its judgment depended on the destination's head.
@@ -192,6 +193,8 @@ impl Status {
             commit: commit.to_owned(),
             destination: String::new(),
             automatic: false,
+            priority: 0,
+            waiting: Waiting::default(),
             key: String::new(),
             sensitive: false,
             retry_at: None,
@@ -246,6 +249,8 @@ struct Inner {
     all: HashSet<RepoId>,
     passed: HashMap<RepoId, Instant>,
     versions: HashMap<RepoId, u64>,
+    /// Changes a person's request waits on until then (R3.21).
+    people: HashMap<(RepoId, String), Instant>,
 }
 
 impl Automatic {
@@ -268,6 +273,29 @@ impl Automatic {
             inner.dirty.insert(repo);
         });
         self.wake.notify_one();
+    }
+
+    /// Notes that a person waits on `repo`'s `change` until `until`
+    /// (R3.21): the next pass judges it as a person's, so its status says
+    /// so and its open jobs are raised. Marked as [`Automatic::mark`] does.
+    pub fn note_person(&self, repo: RepoId, change: &str, until: Instant) {
+        self.with(|inner| {
+            inner.people.insert((repo, change.to_owned()), until);
+            inner.dirty.insert(repo);
+        });
+        self.wake.notify_one();
+    }
+
+    /// Whether a person waits on any of `changes`, dropping expired marks
+    /// (R3.21).
+    pub fn person_waits(&self, repo: RepoId, changes: &[&str]) -> bool {
+        let now = Instant::now();
+        self.with(|inner| {
+            inner.people.retain(|(_, _), until| *until > now);
+            changes
+                .iter()
+                .any(|change| inner.people.contains_key(&(repo, (*change).to_owned())))
+        })
     }
 
     /// Every proposal of `repo` must be judged again: something outside
@@ -763,12 +791,32 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
             continue;
         };
         let mut heads = heads(destination);
-        // The longest waiting proposal first.
-        heads.sort_by_key(|(change, _)| {
+        // The highest effective priority first, then the longest waiting
+        // (R3.21).
+        let now = Timestamp::now();
+        let position = |change: &str| {
             proposals
                 .iter()
-                .position(|row| &row.change_id == change)
+                .position(|row| row.change_id == change)
                 .unwrap_or(usize::MAX)
+        };
+        let queued_at = |change: &str| {
+            proposals
+                .iter()
+                .find(|row| row.change_id == change)
+                .map_or(now, |row| row.updated_at)
+        };
+        heads.sort_by_key(|(change, members)| {
+            let priority = members
+                .iter()
+                .filter_map(|member| {
+                    let name = member.change.as_str();
+                    let status = before.get(name)?;
+                    Some(effective(status.priority, queued_at(name), now))
+                })
+                .max()
+                .unwrap_or(i64::MIN);
+            (std::cmp::Reverse(priority), position(change))
         });
         for (head, members) in heads {
             let previous = before.get(&head);
@@ -956,6 +1004,7 @@ pub(crate) async fn wait_for_evidence(
     change: &str,
     deadline: Instant,
     evaluate: bool,
+    person: bool,
 ) -> Option<Status> {
     let proposed = state
         .db
@@ -975,6 +1024,9 @@ pub(crate) async fn wait_for_evidence(
             .status(repo, change)
             .is_none_or(|status| matches!(status.state, State::Pending | State::Waiting));
     if evaluate {
+        if person {
+            state.automatic.note_person(repo, change, deadline);
+        }
         state.automatic.mark(repo, [change.to_owned()]);
     } else if state
         .automatic

@@ -629,6 +629,28 @@ impl Db {
         unique_match(WHAT, &format!("job_{prefix}"), found, |job| job.id.clone())
     }
 
+    /// Raises each queued job among `ids` in `repo` to `priority`, never
+    /// lowering one (R3.21). Returns how many changed; a running or
+    /// finished job is left as it is.
+    pub fn raise_job_priority(
+        &self,
+        repo: RepoId,
+        ids: &[String],
+        priority: i32,
+    ) -> Result<usize, DbError> {
+        self.in_transaction(|tx| {
+            let mut changed = 0;
+            for id in ids {
+                changed += tx.execute(
+                    "UPDATE jobs SET priority = ?3
+                     WHERE repo_id = ?1 AND id = ?2 AND state = 'queued' AND priority < ?3",
+                    params![repo, id, priority],
+                )?;
+            }
+            Ok(changed)
+        })
+    }
+
     /// Every open job, for the executor module's start.
     pub fn open_jobs(&self) -> Result<Vec<JobRow>, DbError> {
         self.with(|conn| {

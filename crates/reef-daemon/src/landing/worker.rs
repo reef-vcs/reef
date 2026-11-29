@@ -1,5 +1,5 @@
 //! The landing worker (R3.13): one per repository with queued changes,
-//! landing them one at a time, oldest first, then stopping.
+//! landing them one at a time, in priority order, then stopping.
 //!
 //! The queue is the repository's `queued` landings. At start, a queued
 //! change with no open landing (a crash between its enqueue and its row)
@@ -187,6 +187,8 @@ pub(super) fn record_policy(landing: &mut StoredLanding, judged: &Judged) {
     landing.row.policy_commit = Some(judged.policy.commit.clone());
     landing.row.policy_blob.clone_from(&judged.policy.blob);
     landing.row.policy_sha256.clone_from(&judged.policy.sha256);
+    // The queue's order reads these columns (R3.21).
+    judged.priority.record(&mut landing.row);
 }
 
 /// When the landing has nothing left to do (its change is no longer queued

@@ -85,6 +85,15 @@ pub struct LandingRow {
     /// The evaluation key the automatic service queued it under (R3.45);
     /// `None` for a landing a client asked for.
     pub automatic_key: Option<String>,
+    /// What its last judgment's `[[priority.rule]]` entries added (R3.21).
+    pub priority_add: i64,
+    /// The policy's `[priority] human` then (R3.21).
+    pub priority_human: i64,
+    /// Why a person waits on it: `request`, `proposal`, `signoff`,
+    /// comma-separated; empty when only an agent does (R3.21).
+    pub waiting: String,
+    /// The `[[priority.rule]]` entries that matched, by index (R3.21).
+    pub priority_rules: Vec<u32>,
 }
 
 /// One change of a landing, as `landing_changes` holds it.
@@ -156,7 +165,8 @@ const COLUMNS: &str = "repo_id, id, destination, destination_before, destination
      reason, message, policy_commit, policy_blob, policy_sha256, attempts, enqueue_operation_id,
      operation_id, operation_collected, agent, actor, identity_name, remote_token,
      remote_token_name, created_at, finished_at, batch_id, history, pushed_at, push_operation_id,
-     stack, stack_position, automatic_key, web_session";
+     stack, stack_position, automatic_key, web_session, priority_add, priority_human, waiting,
+     priority_rules";
 
 const CHANGE_COLUMNS: &str = "position, change_id, queued_commit, queued_tree, landed_commit,
      landed_tree, rebased, overlap, conflicts, decision, evaluation, evaluation_sha256,
@@ -196,6 +206,18 @@ fn landing_from_row(row: &Row<'_>) -> rusqlite::Result<LandingRow> {
             .and_then(|position| u32::try_from(position).ok()),
         automatic_key: row.get(28)?,
         web_session: row.get(29)?,
+        priority_add: row.get(30)?,
+        priority_human: row.get(31)?,
+        waiting: row.get(32)?,
+        priority_rules: row.get::<_, String>(33).and_then(|text| {
+            serde_json::from_str(&text).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    33,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })?,
     })
 }
 
@@ -228,7 +250,8 @@ fn write_landing_in(tx: &Transaction<'_>, row: &LandingRow) -> rusqlite::Result<
         &format!(
             "INSERT OR REPLACE INTO landings({COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)"
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
+                     ?31, ?32, ?33, ?34)"
         ),
         params![
             row.repo_id,
@@ -261,6 +284,10 @@ fn write_landing_in(tx: &Transaction<'_>, row: &LandingRow) -> rusqlite::Result<
             row.stack_position.map(i64::from),
             row.automatic_key,
             row.web_session,
+            row.priority_add,
+            row.priority_human,
+            row.waiting,
+            serde_json::to_string(&row.priority_rules).unwrap_or_else(|_| "[]".to_owned()),
         ],
     )?;
     Ok(())
@@ -389,6 +416,42 @@ impl Db {
                     params![row.repo_id, sha256, bytes, at],
                 )?;
             }
+            Ok(())
+        })
+    }
+
+    /// Adds `reason` to queued landing `id`'s `waiting`, keeping the order
+    /// `request,proposal,signoff`; a no-op when it is already there or the
+    /// landing is no longer queued (R3.21).
+    pub fn add_waiting(&self, repo: RepoId, id: &str, reason: &str) -> Result<(), DbError> {
+        self.in_transaction(|tx| {
+            let waiting: Option<String> = tx
+                .query_row(
+                    "SELECT waiting FROM landings
+                     WHERE repo_id = ?1 AND id = ?2 AND outcome = 'queued'",
+                    params![repo, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(waiting) = waiting else {
+                return Ok(());
+            };
+            let mut present: Vec<&str> =
+                waiting.split(',').filter(|word| !word.is_empty()).collect();
+            if !present.contains(&reason) {
+                present.push(reason);
+            }
+            let order = ["request", "proposal", "signoff"];
+            present.sort_by_key(|word| {
+                order
+                    .iter()
+                    .position(|known| known == word)
+                    .unwrap_or(usize::MAX)
+            });
+            tx.execute(
+                "UPDATE landings SET waiting = ?3 WHERE repo_id = ?1 AND id = ?2",
+                params![repo, id, present.join(",")],
+            )?;
             Ok(())
         })
     }

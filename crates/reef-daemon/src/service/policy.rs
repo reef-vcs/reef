@@ -1020,6 +1020,7 @@ async fn evaluate_stack(
         remote: None,
         automatic_key: None,
         needs_touch: false,
+        person_waits: false,
     };
     let policy = (!request.policy.is_empty()).then(|| request.policy.clone());
     let decided = crate::landing::judge_stack(state, &land, &destination, policy)

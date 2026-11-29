@@ -197,11 +197,18 @@ async fn setup(daemon: &TestDaemon, repo: &SyntheticRepo, policy: &str) -> v1::C
 
 /// Proposes `change` (and its stack) for `main`.
 async fn propose(client: &Client, repo: &str, change: &v1::Change) {
+    propose_as(client, repo, change, v1::TransitionActor::Unspecified).await;
+}
+
+/// [`propose`], declaring `actor`: the test client sends no agent name, so
+/// without one the daemon reads the proposer as a person (R3.21).
+async fn propose_as(client: &Client, repo: &str, change: &v1::Change, actor: v1::TransitionActor) {
     client
         .transition_change(TransitionChangeRequest {
             repo: repo.to_owned(),
             revision: change.commit_id.clone(),
             to: v1::LifecycleState::Proposed.into(),
+            actor: actor.into(),
             stack: true,
             ..TransitionChangeRequest::default()
         })
@@ -476,7 +483,10 @@ async fn requests_then_lands_without_a_request() {
     let spec = job.spec.clone().unwrap();
     assert_eq!(spec.commit_id, change.commit_id, "asked by revision");
     assert_eq!(spec.tree_id, change.tree_id);
-    assert_eq!(spec.priority, 500, "below a batch's 1,000");
+    assert_eq!(
+        spec.priority, 4_200,
+        "4,000 + 2 x 100: a person proposed it, below its batch's 4,201"
+    );
     assert_eq!(job.requested_by_agent, "reef-landing");
 
     let executor = Executor::start(client, &repo.id, trusted_key(client).await);
@@ -1070,4 +1080,252 @@ async fn help_request_holds_automatic_landing() {
         .await
         .unwrap();
     assert_eq!(response.landing.unwrap().outcome(), Outcome::Landed);
+}
+
+/// The two proposals' `test` jobs, in claim order.
+async fn test_jobs(client: &Client, repo: &str) -> Vec<v1::Job> {
+    client
+        .list_jobs(
+            ListJobsRequest {
+                repo: repo.to_owned(),
+                queue_order: true,
+                ..ListJobsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|job| job.spec.as_ref().is_some_and(|spec| spec.kinds == ["test"]))
+        .collect()
+}
+
+// 16. A person's proposal's job outranks an agent's.
+#[tokio::test(flavor = "multi_thread")]
+async fn proposal_jobs_follow_who_waits() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy("batch_max = 1")).await;
+    let a = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose_as(client, &repo.id, &a, v1::TransitionActor::Agent).await;
+    let h = commit_on(client, &repo.id, &main.commit_id, &[("h.txt", "h\n")]).await;
+    propose_as(client, &repo.id, &h, v1::TransitionActor::Human).await;
+    let h_status = status_until(client, &repo.id, &h, AutomaticState::Waiting).await;
+    assert_eq!(h_status.priority, 100, "{h_status:#?}");
+    assert_eq!(h_status.waiting, [v1::WaitingReason::Proposal as i32]);
+    let a_status = status_until(client, &repo.id, &a, AutomaticState::Waiting).await;
+    assert_eq!(a_status.priority, 0, "{a_status:#?}");
+    let jobs = test_jobs(client, &repo.id).await;
+    assert_eq!(jobs.len(), 2, "{jobs:#?}");
+    assert_eq!(jobs[0].spec.as_ref().unwrap().priority, 4_200, "{jobs:#?}");
+    assert_eq!(jobs[1].spec.as_ref().unwrap().priority, 4_000, "{jobs:#?}");
+}
+
+// 17. A person's wait raises the proposal's open job, and never lowers one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_waiting_raises_open_jobs() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy("batch_max = 1")).await;
+    let a = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose_as(client, &repo.id, &a, v1::TransitionActor::Agent).await;
+    status_until(client, &repo.id, &a, AutomaticState::Waiting).await;
+    let jobs = test_jobs(client, &repo.id).await;
+    assert_eq!(jobs.len(), 1, "{jobs:#?}");
+    assert_eq!(jobs[0].spec.as_ref().unwrap().priority, 4_000);
+    // The mark lives until the wait's deadline, so look at the status while
+    // the request waits. A pass already in flight may have judged it before
+    // the mark landed; the mark's wake judges it again.
+    let land = tokio::spawn({
+        let client = client.clone();
+        let repo = repo.id.clone();
+        let revision = a.commit_id.clone();
+        async move {
+            client
+                .land_change(LandChangeRequest {
+                    repo,
+                    revision,
+                    wait_ms: 5_000,
+                    actor: v1::TransitionActor::Human.into(),
+                    ..LandChangeRequest::default()
+                })
+                .await
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = status(client, &repo.id, &a).await.unwrap();
+        if status
+            .waiting
+            .contains(&(v1::WaitingReason::Request as i32))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let response = land.await.unwrap().unwrap();
+    assert!(response.waiting.is_some(), "{response:#?}");
+    let jobs = test_jobs(client, &repo.id).await;
+    assert_eq!(jobs[0].spec.as_ref().unwrap().priority, 4_200, "{jobs:#?}");
+    // A raised job is never lowered.
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let job_id = jobs[0].job_id.clone();
+    assert_eq!(
+        daemon
+            .handle
+            .state()
+            .db
+            .raise_job_priority(repo_id, &[job_id], 4_000)
+            .unwrap(),
+        0
+    );
+    let jobs = test_jobs(client, &repo.id).await;
+    assert_eq!(jobs[0].spec.as_ref().unwrap().priority, 4_200, "{jobs:#?}");
+}
+
+// 17b. The plain person at a terminal: no `--actor` and no agent name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_actors_wait_raises_open_jobs() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy("batch_max = 1")).await;
+    let change = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("default.txt", "default\n")],
+    )
+    .await;
+    propose_as(client, &repo.id, &change, v1::TransitionActor::Agent).await;
+    status_until(client, &repo.id, &change, AutomaticState::Waiting).await;
+    let jobs = test_jobs(client, &repo.id).await;
+    assert_eq!(jobs.len(), 1, "{jobs:#?}");
+    assert_eq!(jobs[0].spec.as_ref().unwrap().priority, 4_000);
+    let job_id = jobs[0].job_id.clone();
+    // No actor is declared: the test client sends no agent name either, so
+    // the daemon reads a person.
+    let land = tokio::spawn({
+        let client = client.clone();
+        let repo = repo.id.clone();
+        let revision = change.commit_id.clone();
+        async move {
+            client
+                .land_change(LandChangeRequest {
+                    repo,
+                    revision,
+                    wait_ms: 5_000,
+                    ..LandChangeRequest::default()
+                })
+                .await
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = status(client, &repo.id, &change).await.unwrap();
+        if status
+            .waiting
+            .contains(&(v1::WaitingReason::Request as i32))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let response = land.await.unwrap().unwrap();
+    assert!(response.waiting.is_some(), "{response:#?}");
+    let jobs = test_jobs(client, &repo.id).await;
+    let job = jobs
+        .iter()
+        .find(|job| job.job_id == job_id)
+        .unwrap_or_else(|| panic!("{jobs:#?}"));
+    assert_eq!(job.spec.as_ref().unwrap().priority, 4_200, "{jobs:#?}");
+}
+
+// A person's wait on a change below a stack's head reaches the head's
+// judgment, so the head's open job is raised too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lower_members_person_wait_reaches_the_head() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy("batch_max = 1")).await;
+    let bottom = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("bottom.txt", "bottom\n")],
+    )
+    .await;
+    let top = commit_on(client, &repo.id, &bottom.commit_id, &[("top.txt", "top\n")]).await;
+    propose_as(client, &repo.id, &top, v1::TransitionActor::Agent).await;
+    let bottom_status = status_until(client, &repo.id, &bottom, AutomaticState::Waiting).await;
+    let job_id = bottom_status.job_ids[0].clone();
+    let jobs = client
+        .list_jobs(
+            ListJobsRequest {
+                repo: repo.id.clone(),
+                queue_order: true,
+                ..ListJobsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    let job = jobs
+        .iter()
+        .find(|job| job.job_id == job_id)
+        .unwrap_or_else(|| panic!("{jobs:#?}"));
+    assert_eq!(job.spec.as_ref().unwrap().priority, 4_000, "{jobs:#?}");
+
+    // The request names the bottom change; the pass judges the stack by its
+    // head, and the bottom member's judgment must see the mark.
+    let land = tokio::spawn({
+        let client = client.clone();
+        let repo = repo.id.clone();
+        let revision = bottom.commit_id.clone();
+        async move {
+            client
+                .land_change(LandChangeRequest {
+                    repo,
+                    revision,
+                    wait_ms: 5_000,
+                    actor: v1::TransitionActor::Human.into(),
+                    ..LandChangeRequest::default()
+                })
+                .await
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = status(client, &repo.id, &bottom).await.unwrap();
+        if status
+            .waiting
+            .contains(&(v1::WaitingReason::Request as i32))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let response = land.await.unwrap().unwrap();
+    assert!(response.waiting.is_some(), "{response:#?}");
+    let jobs = client
+        .list_jobs(
+            ListJobsRequest {
+                repo: repo.id.clone(),
+                queue_order: true,
+                ..ListJobsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    let job = jobs
+        .iter()
+        .find(|job| job.job_id == job_id)
+        .unwrap_or_else(|| panic!("{jobs:#?}"));
+    assert_eq!(job.spec.as_ref().unwrap().priority, 4_200, "{jobs:#?}");
 }

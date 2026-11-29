@@ -1511,6 +1511,8 @@ tool!(propose_change, args::ProposeChange, |call, args| {
             workspace: scope.workspace_id(),
             revision: at(args.revision),
             to: v1::LifecycleState::Proposed.into(),
+            // MCP is the agent interface (R3.21).
+            actor: v1::TransitionActor::Agent.into(),
             stack: !args.only.unwrap_or(false),
             ..v1::TransitionChangeRequest::default()
         })),
@@ -1598,6 +1600,8 @@ tool!(land_change, args::LandChange, |call, args| {
             workspace: scope.workspace_id(),
             revision: at(args.revision),
             wait_ms: u32::try_from(LAND_WAIT.as_millis()).unwrap_or(u32::MAX),
+            // MCP is the agent interface (R3.21).
+            actor: v1::TransitionActor::Agent.into(),
             ..v1::LandChangeRequest::default()
         }),
     ))

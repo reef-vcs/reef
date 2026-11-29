@@ -122,6 +122,14 @@ push = "origin"                            # push each landing to this git remot
 message = "summary"                        # summary | keep; "summary" when the table is there, "keep" without it
 trailers = ["change", "landing"]           # change | landing | agents | signoffs; default change, landing
 
+[priority]                                 # the landing queue's priority (R3.21, landing.md#priority)
+human = 100                                # 0 to 1000: what a person's wait adds; default 100
+
+[[priority.rule]]                          # every matching rule adds, clamped to ±1000
+paths = ["hotfix/**"]                      # optional; with except, as [[conflicts.rule]]
+when = '!change.description.startsWith("wip")'   # optional: a change condition
+add = 50                                   # -1000 to 1000
+
 [[rule]]                                   # anything else, in CEL
 name = "provenance"
 when = 'change.files.size() > 0'           # optional: false makes it not apply
@@ -536,6 +544,26 @@ trailers = ["change", "landing"]
 name = "dco"
 expr = 'change.description.matches("(?m)^Signed-off-by: .+ <.+>$")'
 message = "sign off the change: reef describe --signoff"
+```
+
+Hotfixes first, docs last: a person's wait counts most, a hotfix adds, and a documentation-only change gives way.
+
+```toml policy
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[priority]
+human = 100
+
+[[priority.rule]]
+paths = ["hotfix/**", "crash/**"]
+add = 50
+
+[[priority.rule]]
+paths = ["docs/**", "**/*.md"]
+add = -20
 ```
 
 Code and its tests must come from changes with no author in common ([Independent tests](#independent-tests)). A sign-off from a person is the way through when one agent wrote both.

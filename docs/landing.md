@@ -21,7 +21,7 @@ Nobody has to run `reef land`: the daemon asks executors for the checks a propos
 ## What happens
 
 1. **The gate.** A change still waiting for checks the daemon asked executors for ([below](#automatic-landing)) is judged once they finish, within the wait. The change must be proposed, at the commit its proposal recorded (`reef propose` again after an edit). Its destination must be a local bookmark that exists and is not conflicted. The gate previews the landing at the bookmark's head and evaluates the policy there over the recorded commit. Anything but `allow` is a landing with outcome `blocked`; the change stays proposed. A retry with nothing new counts on the same record (`attempts`).
-2. **The queue.** A change the gate allows is queued (the `queued` state, recorded by the daemon), and the repository's landing worker lands queued changes one at a time, oldest first. At most 1,000 changes are queued per repository.
+2. **The queue.** A change the gate allows is queued (the `queued` state, recorded by the daemon), and the repository's landing worker lands queued changes one at a time, in priority order ([below](#priority)). At most 1,000 changes are queued per repository.
 3. **The batch.** The worker takes queued changes for one destination together (below), judges each again at the bookmark's head (the destination may have moved, and its policy with it), and rebases them one on another onto it. Under `checks = "batch"`, the required checks must also pass on the tree the batch lands as: the executor is asked for whatever evidence that tree lacks.
 4. **The landing.** In one operation: rebases the changes onto the head (none for a change already on it), writes each one's description as the destination's `[history]` table says (below), gives every workspace sitting on a landed change a new empty change on top, moves the bookmark to the last landed commit, and records each change `landed`. If something stops a change, it returns to `proposed` with a reason.
 
@@ -46,7 +46,7 @@ or, for landings that touch nothing the destination changed, `expr = 'landing.ov
 
 ## Batches
 
-A **batch** is the queued changes for one destination landed together: `bat_` and 16 hex digits. The worker takes them oldest first, up to the policy's `batch_max`, and rebases them as a **chain**: the first onto the destination's head, each next one onto the one before. The chain's tree after each change is a **prefix**; the last is the batch's **head tree**. A change that conflicts with an earlier change of the chain (but not with the destination) waits for the next batch, which judges it against what landed.
+A **batch** is the queued changes for one destination landed together: `bat_` and 16 hex digits. The worker takes them in priority order ([below](#priority)), up to the policy's `batch_max`, and rebases them as a **chain**: the first onto the destination's head, each next one onto the one before. The chain's tree after each change is a **prefix**; the last is the batch's **head tree**. A change that conflicts with an earlier change of the chain (but not with the destination) waits for the next batch, which judges it against what landed.
 
 ```toml
 [landing]                 # in reef-policy.toml, at the destination's head
@@ -90,6 +90,38 @@ Nothing is locked while checks run. Every few seconds, and whenever a job change
 | `reformed` | The destination moved or a change left; the rest form the next batch. |
 | `interrupted` | The daemon stopped; the next batch forms from the queue. |
 | `busy` | The destination moved under three batches in a row. |
+
+## Priority
+
+A queued change has a **priority**. The worker serves the highest first, so a person's change leads the chain, and a person's landing does not wait for a batch to fill.
+
+```toml
+[priority]                # in reef-policy.toml, at the destination's head
+human = 100               # 0 to 1,000: what a person's wait adds; default 100
+
+[[priority.rule]]         # every matching rule adds, clamped to ±1,000
+paths = ["hotfix/**"]     # optional, with except
+when = '!change.description.startsWith("wip")'   # optional, a change condition
+add = 50                  # -1,000 to 1,000
+```
+
+The number is `human` when a person waits, plus every matching rule's `add`, clamped to ±1,000, plus one point for each whole minute the change has been queued, at most 1,000. A rule that errors adds nothing: priority never admits or blocks anything. With no `[priority]` table and every change an agent's, the order is the age order it was.
+
+**Who waits.** A person waits on a change for one of these reasons, each recorded:
+
+- **request**: a person asked to land it (`reef land` declaring `human`, the default without a coding agent's harness; or the web UI), or a person's `reef land` is waiting for its checks now.
+- **proposal**: a person proposed it.
+- **signoff**: a person signed it off, with a passing sign-off from a bound person key on its tree, or on a change above it in its stack.
+
+`reef land`, `reef propose` and `reef proposal` declare `agent` when the environment names a coding agent ([provenance](provenance.md), `AI_AGENT`) and no agent name is set, so a harness that sets no `REEF_AGENT` is not read as a person; `--actor human` overrides. MCP's `propose_change` and `land_change` always declare `agent`. What the record holds is declared, never verified (S-295).
+
+**Aging, no preemption.** An agent behind a steady stream of a person's landings waits at most `human` minutes, and behind the strongest rule about 17 hours. A batch that is testing is never cancelled for a higher priority: one batch is in flight per repository, so a person's change waits at most one batch's checks.
+
+**`batch_wait`.** A batch led by a person's change does not wait to fill: it forms at once.
+
+**The jobs.** A landing job's priority is `4,000 + 2 × effective + stage`, where the stage is 1 for a batch's job and 0 for a proposal's. At equal priority a batch's job is claimed first, one point of priority outranks the stage, and every landing job is above a `reef job submit` at its default 0. A person's later `reef land` of a queued change updates the row's `waiting` at once; a person waiting on evidence marks the change so the automatic pass raises its open proposal jobs. A job is never lowered.
+
+**What shows.** `reef landing show` and `reef proposal show` print it: `priority 150 (a person waits: request, proposal; rules 0, 2)`, or `priority 0` when only an agent waits and no rule matched.
 
 ## Stacks
 
@@ -162,7 +194,7 @@ The daemon keeps a status for every proposal, judged again whenever something th
 
 A sign-off a rule still needs (a `[[signoff]]` rule, the owners' on a change to the policy, a resolution's approval) is in a `needs` status's missing list as kind `signoff`, its target the rule's name and its attestors the groups and identities that may sign, and a rule that blocks with nothing to ask for is there as kind `rule`; a `returned` status says `retrying` while the service will queue it again by itself; the triage inbox lists a proposal whose only missing needs are sign-offs as needing a person ([inbox](inbox.md)). Each status other than `off` is also a presence entry of kind `automatic` ([ADR 0088](adr/0088-triage-inbox.md)), replaced when the status's state moves or new evidence lands on its trees and ended when the proposal leaves review (a status first judged `off` is published and ended at once, so the inbox's words for it follow), so a client can wait on it instead of polling: `reef presence watch --kind automatic`.
 
-**Checks are asked for.** Under `[landing] checks = "batch"` (the default), the daemon asks executors for every `[[require]]` pair a proposal lacks on its own tree, one job per kind, by revision, at priority 500 (a batch's jobs are 1,000), as `reef-landing`. Two proposals on one tree, a batch on the same tree, and `reef job submit` share one job. A job that ends with no verdict is asked for once more; after a second, the pair is for a person (`reef job submit`). At most 32 of these jobs are open per repository. While no executor answers for a kind (a job of it expired unclaimed, and none has been claimed since), the daemon keeps one job of that kind open in the repository, for the first executor that starts to claim, and the other proposals read `no_executor`. When a proposal is withdrawn or amended, its jobs that no other open proposal or batch needs are cancelled if no executor has claimed them yet.
+**Checks are asked for.** Under `[landing] checks = "batch"` (the default), the daemon asks executors for every `[[require]]` pair a proposal lacks on its own tree, one job per kind, by revision, at `4,000 + 2 × effective`, as `reef-landing` ([priority](#priority)); a batch's job adds one. Two proposals on one tree, a batch on the same tree, and `reef job submit` share one job. A job that ends with no verdict is asked for once more; after a second, the pair is for a person (`reef job submit`). At most 32 of these jobs are open per repository. While no executor answers for a kind (a job of it expired unclaimed, and none has been claimed since), the daemon keeps one job of that kind open in the repository, for the first executor that starts to claim, and the other proposals read `no_executor`. When a proposal is withdrawn or amended, its jobs that no other open proposal or batch needs are cancelled if no executor has claimed them yet.
 
 **Landing with no command.** With `automatic = true` in the destination's `[landing]` table, a proposal the gate allows is queued as `reef land` would queue it, and lands through the same batches and checks. A stack waits while the first change that does not pass is only waiting for its checks, and lands its passing prefix when that change is blocked for good. A landing that comes back is queued again only when the change, its evidence or the policy changes; `busy` is tried again after a minute, up to three times, and `unavailable` once an executor claims a job again.
 

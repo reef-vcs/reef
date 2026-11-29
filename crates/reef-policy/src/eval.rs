@@ -388,8 +388,8 @@ pub(crate) fn scientific(n: u64) -> String {
     }
 }
 
-struct Evaluator {
-    input: Input,
+pub(crate) struct Evaluator {
+    pub(crate) input: Input,
     sizes: Sizes,
     context: Context<'static, 'static>,
     total: u64,
@@ -429,7 +429,7 @@ impl Evaluator {
     }
 
     /// An optional condition: true when absent.
-    fn condition(&mut self, when: Option<&Expression>) -> Result<bool, String> {
+    pub(crate) fn condition(&mut self, when: Option<&Expression>) -> Result<bool, String> {
         match when {
             None => Ok(true),
             Some(expr) => self.run(expr, None, None),
@@ -801,7 +801,7 @@ impl Policy {
     /// Sorts the input, marks `self` and attestor sets, keeps what the policy
     /// can use, and binds the CEL variables.
     #[allow(clippy::too_many_lines)]
-    fn prepare(&self, input: &Input) -> Evaluator {
+    pub(crate) fn prepare(&self, input: &Input) -> Evaluator {
         let mut input = input.clone();
         let mut problems = Vec::new();
         input.change.paths.sort();

@@ -164,6 +164,13 @@ pub fn landing_message(landing: &StoredLanding, whole: bool) -> v1::Landing {
             token_name: row.remote_token_name.clone().unwrap_or_default(),
         }),
         web: crate::lifecycle::messages::web_caller(row.web_session.as_deref()),
+        priority: i32::try_from(super::priority::Priority::of_row(row).base()).unwrap_or(0),
+        waiting: super::priority::Waiting::parse(&row.waiting)
+            .reasons()
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        priority_rules: row.priority_rules.clone(),
         created_at: Some(timestamp(row.created_at)),
         finished_at: row.finished_at.map(timestamp),
         batch_id: row.batch_id.clone().unwrap_or_default(),
@@ -463,5 +470,12 @@ pub fn automatic_message(status: &super::AutomaticStatus) -> v1::AutomaticStatus
         next: status.next.clone(),
         evaluated_at: Some(timestamp(status.evaluated_at)),
         retrying: status.retrying(),
+        priority: i32::try_from(status.priority).unwrap_or(i32::MAX),
+        waiting: status
+            .waiting
+            .reasons()
+            .into_iter()
+            .map(Into::into)
+            .collect(),
     }
 }
