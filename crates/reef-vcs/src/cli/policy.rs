@@ -695,6 +695,7 @@ fn kind_of(kind: i32) -> RuleKind {
         v1::PolicyRuleKind::Limits => RuleKind::Limits,
         v1::PolicyRuleKind::Forbid => RuleKind::Forbid,
         v1::PolicyRuleKind::Signoff => RuleKind::Signoff,
+        v1::PolicyRuleKind::IndependentTests => RuleKind::IndependentTests,
         v1::PolicyRuleKind::Rule => RuleKind::Rule,
         v1::PolicyRuleKind::Builtin | v1::PolicyRuleKind::Unspecified => RuleKind::Builtin,
     }

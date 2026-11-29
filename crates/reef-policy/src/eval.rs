@@ -12,11 +12,13 @@ use cel::Context;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::authorship::{Conflict, Shared};
 use crate::check::shapes;
 use crate::cost::{self, MAX_EVALUATION_COST, MAX_EXPRESSION_COST, Sizes};
 use crate::env;
 use crate::format::{
-    Attestor, Diagnostic, Entry, Expression, Members, Policy, Presence, Require, Signoff,
+    Attestor, Diagnostic, Entry, Expression, IndependentTests, Members, Policy, Presence, Require,
+    Signoff,
 };
 use crate::glob::{PathFilter, Patterns};
 use crate::input::{Evidence, Input, Key};
@@ -52,6 +54,8 @@ pub enum RuleKind {
     Forbid,
     /// A `[[signoff]]` entry.
     Signoff,
+    /// An `[[independent_tests]]` entry (R3.24).
+    IndependentTests,
     /// A `[[rule]]` entry.
     Rule,
 }
@@ -707,6 +711,9 @@ impl Policy {
                     }
                 }
                 Entry::Signoff(signoff) => self.signoff(&mut evaluator, signoff, RuleKind::Signoff),
+                Entry::IndependentTests(independent) => {
+                    self.independent_tests(&mut evaluator, independent)
+                }
                 Entry::Rule(rule) => match evaluator.condition(rule.when.as_ref()) {
                     Err(error) => RuleResult::new(&rule.name, RuleKind::Rule, Status::Error)
                         .with_message(format!("when: {error}")),
@@ -926,6 +933,7 @@ impl Policy {
             .into_iter()
             .chain(self.entries.iter().filter_map(|entry| match entry {
                 Entry::Signoff(signoff) => Some(signoff),
+                Entry::IndependentTests(independent) => independent.signoff.as_ref(),
                 _ => None,
             }))
             .collect();
@@ -1181,6 +1189,133 @@ impl Policy {
         }
         signed(self, evaluator, spec, kind, &covered)
     }
+
+    /// An `[[independent_tests]]` entry (R3.24): for its `code` and `tests`
+    /// paths, code and tests in the change's stack must come from changes
+    /// with no author in common, unless a person signs off.
+    fn independent_tests(&self, evaluator: &mut Evaluator, rule: &IndependentTests) -> RuleResult {
+        let kind = RuleKind::IndependentTests;
+        let touches = crate::authorship::classify(rule, &evaluator.input.change.paths);
+        if touches.code.is_empty() && touches.tests.is_empty() {
+            return RuleResult::new(&rule.name, kind, Status::NotApplicable);
+        }
+        match evaluator.condition(rule.when.as_ref()) {
+            Err(error) => {
+                return RuleResult::new(&rule.name, kind, Status::Error)
+                    .with_message(format!("when: {error}"));
+            }
+            Ok(false) => return RuleResult::new(&rule.name, kind, Status::NotApplicable),
+            Ok(true) => {}
+        }
+        // The paths this entry classifies: the judged change's, which the
+        // input never cuts below 100,000, and every other member's, which
+        // the stack input cuts at 10,000 (S-304).
+        let classified = evaluator.input.change.paths.len()
+            + evaluator
+                .input
+                .stack
+                .changes
+                .iter()
+                .filter(|change| change.position != evaluator.input.stack.position)
+                .map(|change| change.paths.len())
+                .sum::<usize>();
+        if let Err(error) = evaluator.charge(u64::try_from(classified).unwrap_or(u64::MAX)) {
+            return RuleResult::new(&rule.name, kind, Status::Error).with_message(error);
+        }
+        let mut paths = touches.code.clone();
+        paths.extend(touches.tests.iter().cloned());
+        let conflicts = crate::authorship::conflicts(
+            rule,
+            &evaluator.input.change.paths,
+            &evaluator.input.stack,
+        );
+        if conflicts.is_empty() {
+            return RuleResult::new(&rule.name, kind, Status::Satisfied).with_paths(&paths);
+        }
+        let mut result = match &rule.signoff {
+            None => RuleResult::new(&rule.name, kind, Status::Unsatisfied).with_paths(&paths),
+            Some(spec) => signed(self, evaluator, spec, kind, &paths),
+        };
+        if result.status == Status::Unsatisfied {
+            result.message = if rule.message.is_empty() {
+                independent_message(
+                    &conflicts,
+                    result.signoff.as_ref(),
+                    evaluator.input.stack.position,
+                )
+            } else {
+                rule.message.clone()
+            };
+        }
+        result
+    }
+}
+
+/// Why an `[[independent_tests]]` entry is unsatisfied (R3.24): the
+/// conflicts, at most three, and the sign-off it could take.
+fn independent_message(
+    conflicts: &[Conflict],
+    signoff: Option<&SignoffNeed>,
+    position: i64,
+) -> String {
+    let mut items: Vec<String> = conflicts
+        .iter()
+        .map(|conflict| match conflict {
+            Conflict::Itself => "this change touches both".to_owned(),
+            Conflict::With {
+                position: at,
+                change,
+                shared,
+            } => {
+                let short: String = change.chars().take(12).collect();
+                let direction = if *at < position { "below" } else { "above" };
+                match shared {
+                    Shared::Unrecorded(no) if *no == position => {
+                        "this change has no provenance record".to_owned()
+                    }
+                    Shared::Unrecorded(_) => format!(
+                        "change {short} {direction} it, which Reef has no provenance record of"
+                    ),
+                    Shared::Workspace(session) => format!(
+                        "change {short} {direction} it, which shares workspace session {session}"
+                    ),
+                    Shared::ClientSession(session) => format!(
+                        "change {short} {direction} it, which shares client session {session}"
+                    ),
+                    Shared::Agent(agent) => {
+                        format!("change {short} {direction} it, which shares agent {agent}")
+                    }
+                }
+            }
+        })
+        .collect();
+    let more = items.len().saturating_sub(3);
+    items.truncate(3);
+    let mut list = items.join(", ");
+    if more > 0 {
+        list.push_str(&format!(", and {more} more"));
+    }
+    let tail = match signoff {
+        None => String::new(),
+        Some(need) => {
+            let mut who = need.groups.clone();
+            who.extend(need.identities.iter().cloned());
+            let who = if who.is_empty() {
+                "a person".to_owned()
+            } else {
+                who.join(", ")
+            };
+            format!(
+                ", or get {} sign-off{} from {who} ({} so far)",
+                need.count,
+                if need.count == 1 { "" } else { "s" },
+                need.have
+            )
+        }
+    };
+    format!(
+        "code and tests by one author: {list}; move the tests to a change by another author{tail}"
+    )
 }
 
 /// `spec`'s sign-offs on the tree, counted, as the result of a rule that

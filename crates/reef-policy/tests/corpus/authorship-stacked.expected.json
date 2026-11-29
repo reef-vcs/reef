@@ -1,0 +1,115 @@
+{
+  "cost": 2,
+  "decision": "block",
+  "diagnostics": [],
+  "input": {
+    "conflicted": false,
+    "evidence": 0,
+    "evidence_ignored": 0,
+    "lines_added": 10,
+    "lines_removed": 0,
+    "paths": 1,
+    "provenance": 1,
+    "resolutions": 0
+  },
+  "rules": [
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:input",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:conflicts",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:description",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:policy-file",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:owners",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:resolution",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "independent_tests",
+      "message": "code and tests by one author: change aaaaaaaaaaaa below it, which shares client session s1; move the tests to a change by another author, or get 1 sign-off from a person (0 so far)",
+      "missing": [],
+      "name": "core-tests",
+      "paths": [
+        "tests/a.rs"
+      ],
+      "paths_total": 1,
+      "signoff": {
+        "count": 1,
+        "groups": [],
+        "have": 0,
+        "identities": [],
+        "kinds": [
+          "signoff"
+        ],
+        "presence": "none",
+        "signed_by": []
+      },
+      "status": "unsatisfied"
+    }
+  ],
+  "sha256": "a00736fbb288b73b6454ad6e74feae5603a4e9f9e2dd0a9a380e7fe77a6dd292",
+  "version": 1
+}

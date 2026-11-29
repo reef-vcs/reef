@@ -828,6 +828,7 @@ fn rule_kind(kind: RuleKind) -> v1::PolicyRuleKind {
         RuleKind::Limits => v1::PolicyRuleKind::Limits,
         RuleKind::Forbid => v1::PolicyRuleKind::Forbid,
         RuleKind::Signoff => v1::PolicyRuleKind::Signoff,
+        RuleKind::IndependentTests => v1::PolicyRuleKind::IndependentTests,
         RuleKind::Rule => v1::PolicyRuleKind::Rule,
     }
 }

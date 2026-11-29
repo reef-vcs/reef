@@ -28,6 +28,7 @@
 
 use reef_error::{Classify, ErrorKind};
 
+mod authorship;
 pub mod check;
 pub mod conflict;
 pub mod cost;
