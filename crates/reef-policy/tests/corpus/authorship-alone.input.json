@@ -1,0 +1,17 @@
+{
+  "change": {
+    "id": "aaaaaaaaaaaa",
+    "commit": "c",
+    "tree": "t",
+    "paths": ["src/a.rs", "tests/a.rs"],
+    "files": [
+      {"path": "src/a.rs", "status": "added", "lines_added": 10, "size": 100},
+      {"path": "tests/a.rs", "status": "added", "lines_added": 10, "size": 100}
+    ],
+    "lines_added": 20,
+    "description": "code and its tests\n"
+  },
+  "provenance": [
+    {"id": "p1", "session": "ses_a", "client_session": "s1", "signature": "valid"}
+  ]
+}

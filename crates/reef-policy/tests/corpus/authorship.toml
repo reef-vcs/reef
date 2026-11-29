@@ -1,0 +1,11 @@
+# Code and its tests must come from changes with no author in common
+# (R3.24).
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[independent_tests]]
+name = "core-tests"
+code = ["src/**"]
+tests = ["tests/**"]

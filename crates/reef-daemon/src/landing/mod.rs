@@ -24,6 +24,7 @@ mod history;
 pub(crate) mod instruct;
 pub mod messages;
 pub(crate) mod push;
+mod stack_input;
 mod touch;
 mod worker;
 
@@ -668,6 +669,9 @@ pub(crate) struct JudgeContext {
     /// A policy file's bytes to judge with instead of the destination's
     /// (R3.45: `EvaluatePolicy` over a stack with `policy`).
     pub(crate) policy: Option<Vec<u8>>,
+    /// The `stack` input's changes (R3.24), read once per stack by the
+    /// caller; `None` judges the change as a stack of one.
+    pub(crate) stack: Option<Arc<[reef_policy::input::StackChange]>>,
 }
 
 /// What judging a change found.
@@ -838,6 +842,7 @@ pub(crate) async fn judge_with(
         .clone()
         .unwrap_or_else(|| policy_input::landing_input(&target.bookmark, &preview));
     let batch = context.batch.clone();
+    let stack = context.stack.clone();
     let turn = Arc::clone(&state.policy.turns)
         .acquire_owned()
         .await
@@ -857,6 +862,10 @@ pub(crate) async fn judge_with(
                 proposed_policy: proposed_policy(&policies, proposed.as_ref()),
                 landing,
                 batch,
+                stack: reef_policy::input::Stack {
+                    changes: stack.as_deref().map(<[_]>::to_vec).unwrap_or_default(),
+                    ..reef_policy::input::Stack::default()
+                },
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);
@@ -1581,6 +1590,15 @@ pub(crate) async fn judge_slots(
     let stacked = slots.len() > 1;
     let head_id = crate::identity::new_id("lnd_");
     let base = Timestamp::now();
+    let stack = stack_input::read(
+        state,
+        repo,
+        &slots
+            .iter()
+            .map(|slot| slot.target.clone())
+            .collect::<Vec<_>>(),
+    )
+    .await?;
 
     // Judge in order; the first refusal stops the prefix.
     let mut decided = Vec::with_capacity(slots.len());
@@ -1591,6 +1609,7 @@ pub(crate) async fn judge_slots(
         let short: String = slot.target.change.as_str().chars().take(12).collect();
         let context = JudgeContext {
             below: below.clone(),
+            stack: stack.clone(),
             // Only the changes above it that have it as an ancestor: a
             // reviewer of those read its diff.
             above: slots
@@ -2399,5 +2418,13 @@ pub(crate) fn member_evaluation(decision: &Decided, position: usize) -> v1::Stac
                 .as_ref()
                 .map(|judged| crate::service::policy::evaluation_message(&judged.evaluation)),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stack_bound_matches() {
+        assert_eq!(reef_policy::MAX_STACK, reef_lib::jj::land::MAX_STACK);
     }
 }
