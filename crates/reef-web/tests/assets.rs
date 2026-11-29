@@ -129,11 +129,12 @@ fn bundle_budget() {
     let scripts: Vec<_> = all().iter().filter(|a| a.path.ends_with(".js")).collect();
     // The licenses file is text the browser never loads; it is not app weight.
     let licenses = get("THIRD_PARTY_LICENSES.txt").map_or(0, |a| a.bytes.len());
-    // 600 KiB, again since #252: Preact runs the app behind React's API. R3.42
-    // had raised it to 650 KiB as a stopgap (user, 2026-11-09).
+    // 700 KiB for the rest of Phase 3 (user, 2026-11-29, R3.34 and R3.37;
+    // ADR 0100). 600 KiB since #252, and 650 KiB as R3.42's stopgap (user,
+    // 2026-11-09).
     assert!(
-        total - licenses <= 600 << 10,
-        "assets are {} bytes, over 600 KiB",
+        total - licenses <= 700 << 10,
+        "assets are {} bytes, over 700 KiB",
         total - licenses
     );
     // One file, so that a page opens though the connection died since the app
@@ -141,6 +142,7 @@ fn bundle_budget() {
     assert_eq!(scripts.len(), 1, "{scripts:?}");
     let js = scripts[0].bytes.len();
     eprintln!("assets: {total} bytes, JavaScript: {js} bytes");
-    // What a page loaded at most since R2.20.
-    assert!(js <= 500 << 10, "{js} bytes of JavaScript, over 500 KiB");
+    // 600 KiB of JavaScript for the rest of Phase 3 (user, 2026-11-29, R3.34
+    // and R3.37; ADR 0100). 500 KiB since R2.20.
+    assert!(js <= 600 << 10, "{js} bytes of JavaScript, over 600 KiB");
 }
