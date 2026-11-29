@@ -656,6 +656,7 @@ message AutomaticStatus {
 // Why a person waits on a landing or a proposal (R3.21). None: only an agent
 // does.
 enum WaitingReason {
+  // No reason: only an agent waits.
   WAITING_REASON_UNSPECIFIED = 0;
   // A person asked to land it: `reef land` declared `human` on the socket, or
   // the web UI; for a proposal, a person's `reef land` waiting on its evidence
