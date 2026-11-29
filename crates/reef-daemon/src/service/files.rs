@@ -226,6 +226,7 @@ impl FileService for FilesHandler {
         &self,
         request: Request<EditFilesRequest>,
     ) -> Result<Response<EditFilesResponse>, Status> {
+        let arrived = Instant::now();
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
         let request = request.into_inner();
@@ -237,6 +238,17 @@ impl FileService for FilesHandler {
             }
             None => EditTarget::Rewrite(String::new()),
         };
+        if let EditTarget::NewOn(revision) = &edit_target {
+            super::backpressure::new_on(
+                &self.state,
+                &target,
+                revision,
+                super::backpressure::Operation::Edit,
+                arrived,
+                agent.clone(),
+            )
+            .await?;
+        }
         let write = Write::Edit {
             target: edit_target,
             expected: request.expected_commit_id,
