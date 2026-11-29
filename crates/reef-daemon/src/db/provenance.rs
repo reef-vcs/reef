@@ -13,6 +13,7 @@
 //! client declared last. One per workspace is live (`ended_at` NULL).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension as _, Row, Transaction, params, params_from_iter};
@@ -610,6 +611,39 @@ impl Db {
                 |row| row.get(0),
             )?
             .collect()
+        })
+    }
+
+    /// The distinct changes of `repo` with a record declaring one of
+    /// `models`, at most `limit` (R3.37's `models` filter).
+    pub fn changes_with_models(
+        &self,
+        repo: RepoId,
+        models: &[String],
+        since: Option<Timestamp>,
+        until: Option<Timestamp>,
+        limit: usize,
+    ) -> Result<Vec<String>, DbError> {
+        let models = serde_json::to_string(models).unwrap_or_else(|_| "[]".to_owned());
+        let mut sql = String::from(
+            "SELECT DISTINCT change_id FROM provenance
+             WHERE repo_id = ?1 AND model IN (SELECT value FROM json_each(?2))",
+        );
+        let mut values = vec![SqlValue::Text(repo.to_string()), SqlValue::Text(models)];
+        if let Some(since) = since {
+            values.push(SqlValue::Integer(since.0));
+            let _ = write!(sql, " AND recorded_at >= ?{}", values.len());
+        }
+        if let Some(until) = until {
+            values.push(SqlValue::Integer(until.0));
+            let _ = write!(sql, " AND recorded_at < ?{}", values.len());
+        }
+        let _ = write!(sql, " LIMIT ?{}", values.len() + 1);
+        values.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        self.with(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            stmt.query_map(params_from_iter(values), |row| row.get(0))?
+                .collect()
         })
     }
 

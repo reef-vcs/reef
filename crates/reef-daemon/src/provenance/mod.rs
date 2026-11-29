@@ -24,6 +24,7 @@ pub mod read;
 pub mod record;
 pub mod retention;
 pub mod session;
+pub mod summary;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};

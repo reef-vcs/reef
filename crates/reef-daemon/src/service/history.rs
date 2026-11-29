@@ -11,7 +11,8 @@ use prost::Message as _;
 use prost_types::Timestamp;
 use reef_api::v1::history_service_server::HistoryService;
 use reef_api::v1::{
-    self, ChangeActivity, ChangeGroup, HistoryChange, HistoryCoverage, QueryChangesRequest,
+    self, ChangeActivity, ChangeGroup, ExplainChangesRequest, ExplainChangesResponse,
+    ExplainLinesRequest, ExplainLinesResponse, HistoryChange, HistoryCoverage, QueryChangesRequest,
     QueryChangesResponse, SymbolTouch,
 };
 use reef_lib::jj::oplog::{self, Frontier};
@@ -272,6 +273,20 @@ fn change_message(change: query::Row) -> HistoryChange {
 )]
 #[tonic::async_trait]
 impl HistoryService for HistoryHandler {
+    async fn explain_lines(
+        &self,
+        _request: Request<ExplainLinesRequest>,
+    ) -> Result<Response<ExplainLinesResponse>, Status> {
+        Err(Status::unimplemented("R3.37"))
+    }
+
+    async fn explain_changes(
+        &self,
+        _request: Request<ExplainChangesRequest>,
+    ) -> Result<Response<ExplainChangesResponse>, Status> {
+        Err(Status::unimplemented("R3.37"))
+    }
+
     async fn query_changes(
         &self,
         request: Request<QueryChangesRequest>,
