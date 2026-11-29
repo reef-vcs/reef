@@ -15,7 +15,8 @@ setup:
 build:
     cargo build --workspace --all-targets
 
-# The committed AGENTS.md, CLAUDE.md, and Claude Code skill are what `reef init` writes (R1.27).
+# What `reef init` writes is the reef:begin/reef:end section of AGENTS.md, plus CLAUDE.md and the
+# Claude Code skill (R1.27); anything outside the section is the repository's own.
 # Fix a failure with `cargo run -p reef-vcs -- init --agents claude --no-register` and commit.
 agent-files:
     cargo run -q -p reef-vcs -- init --agents claude --no-register --check -o text

@@ -9,6 +9,7 @@ R0.XX, or "none" with a sentence on why this change does not need one.
 ## Checklist
 
 - [ ] `just ci` passes locally
+- [ ] Thermo-nuclear review round run on the pushed head, its findings addressed or answered
 - [ ] Tests added or updated
 - [ ] Public items documented
 - [ ] ADR added or updated if this changes a dependency, protocol, storage format, or public API (`docs/adr/`)
