@@ -1293,7 +1293,8 @@ fn independent_message(
     items.truncate(3);
     let mut list = items.join(", ");
     if more > 0 {
-        list.push_str(&format!(", and {more} more"));
+        use std::fmt::Write as _;
+        let _ = write!(list, ", and {more} more");
     }
     let tail = match signoff {
         None => String::new(),

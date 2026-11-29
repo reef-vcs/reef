@@ -232,7 +232,7 @@ Phases are sequential at the milestone level, but later phases contain tickets t
 | R3.21 | Landing queue priority | Proposals a human is waiting on are scheduled before proposals an agent is waiting on. Policy can add priority rules. | S | R3.14 |
 | R3.22 | Behavioral diff evidence kind | The executor runs the suite on the base tree and on the proposal and attests to outcome changes: newly passing, newly failing, added, removed. Includes parsing a check's declared test report (JUnit XML) into per-test outcomes in the reference executor (R3.06 uploads reports unparsed). Rendered in the proposal view. | M | R3.06, R3.19 |
 | R3.23 | Test changes in the proposal view | Show tests added, changed, and deleted as a distinct section alongside the code, with deleted assertions called out. | M | R3.31 |
-| R3.24 | Independent test authorship rules | Policy rules in R3.07's file, over a `stack` input built from R3.10's dependency edges, requiring, for designated paths, that tests come from a different change than the code, or that test changes need human sign-off. | S | R3.07, R3.10 |
+| R3.24 | Independent test authorship rules | `[[independent_tests]]` in R3.07's file, over a `stack` input built from R3.10's dependency edges (each change's paths and provenance authors): for designated code and test paths, code and tests in one stack must come from changes with no author in common (a workspace or declared client session, by default), else a person signs off; sign-off on every test change is a `[[signoff]]` over the test paths. | S | R3.07, R3.10 |
 
 ### Workstream: conflicts
 

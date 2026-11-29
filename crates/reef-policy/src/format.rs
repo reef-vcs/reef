@@ -611,7 +611,7 @@ pub(crate) enum Entry {
     Limits(Limits),
     Forbid(Forbid),
     Signoff(Signoff),
-    IndependentTests(IndependentTests),
+    IndependentTests(Box<IndependentTests>),
     Rule(Rule),
 }
 
@@ -1845,9 +1845,10 @@ impl Loader<'_> {
             };
             let by = match &independent.by {
                 None => Authorship::Session,
-                Some(text) => match Authorship::parse(text.get_ref()) {
-                    Some(by) => by,
-                    None => {
+                Some(text) => {
+                    if let Some(by) = Authorship::parse(text.get_ref()) {
+                        by
+                    } else {
                         self.at(
                             &name,
                             "by",
@@ -1859,7 +1860,7 @@ impl Loader<'_> {
                         );
                         Authorship::Session
                     }
-                },
+                }
             };
             let enabled = match &independent.signoff {
                 None => true,
@@ -1949,7 +1950,7 @@ impl Loader<'_> {
             let (when, _) = self.when(&name, independent.when.as_ref(), Scope::Change);
             entries.push((
                 at,
-                Entry::IndependentTests(IndependentTests {
+                Entry::IndependentTests(Box::new(IndependentTests {
                     name,
                     code,
                     tests,
@@ -1958,7 +1959,7 @@ impl Loader<'_> {
                     signoff,
                     when,
                     message: independent.message.clone().unwrap_or_default(),
-                }),
+                })),
             ));
         }
         for rule in &raw.rule {

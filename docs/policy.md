@@ -86,6 +86,21 @@ count = 1
 presence = "none"
 kinds = ["signoff"]                        # evidence kinds that count as a sign-off; default ["signoff"]
 
+[[independent_tests]]                      # code and its tests must come from changes with no author in common (R3.24)
+name = "core-tests"                        # unique across [[require]], [[forbid]], [[signoff]], [[independent_tests]] and [[rule]]
+code = ["crates/**"]                       # required: the code paths
+tests = ["crates/*/tests/**", "crates/*/benches/**"]   # required: the test paths; a path in both is a test path
+except = ["crates/**/*.md"]                # left out of both
+by = "session"                             # workspace | session | agent; default session
+signoff = true                             # a person's sign-off satisfies it; default true
+groups = ["maintainers"]                   # who may sign, as [[signoff]]; with no groups and no identities, any person
+identities = []
+count = 1
+presence = "none"                          # none | user_verified
+kinds = ["signoff"]                        # evidence kinds that satisfy it; default ["signoff"]
+when = 'change.state != "draft"'           # optional CEL over the input, `stack` included
+message = "write the tests in a change by another agent"   # optional; one is generated otherwise
+
 [conflicts]                                # tiers and attempt caps for conflicts (conflicts.md)
 tier = "approve"                           # land | approve | ask; default approve
 attempts = 3                               # 1 to 20; default 3
@@ -113,7 +128,7 @@ expr = 'provenance.all(r, r.signature == "valid" && r.key.status == "bound")'
 message = "every commit of the change has a signed, bound provenance record"
 ```
 
-- **References are checked at load.** Every group an entry names exists in `[groups]`, every attestor set a `[[require]]` names exists, and every identity entry, `[passkeys]`' keys included, is an identity name (`[a-z0-9][a-z0-9._-]{0,62}`) or an id (`idn_` and 16 hex digits). Names are unique across `[[require]]`, `[[forbid]]`, `[[signoff]]` and `[[rule]]`; `limits` is the `[limits]` table's.
+- **References are checked at load.** Every group an entry names exists in `[groups]`, every attestor set a `[[require]]` names exists, and every identity entry, `[passkeys]`' keys included, is an identity name (`[a-z0-9][a-z0-9._-]{0,62}`) or an id (`idn_` and 16 hex digits). Names are unique across `[[require]]`, `[[forbid]]`, `[[signoff]]`, `[[independent_tests]]` and `[[rule]]`; `limits` is the `[limits]` table's.
 - **Sizes** are `"5MiB"`, `"512KiB"`, `"1GiB"` or a number of bytes.
 - **Every problem is reported**, each with its rule, key, line and column, except that a TOML syntax or schema error stops loading at the first.
 
@@ -188,6 +203,19 @@ These tables are evaluated by Reef itself, not compiled to CEL, so their results
 
 When a stack lands (R3.10, [landing](landing.md#stacks)), the sign-offs on the submitted tree of a change count for every change below it in the stack being landed: the kinds `[owners]` and each `[[signoff]]` name, verified as any evidence is, added to the lower change's `evidence`. A reviewer reads a stack as one diff from the destination to its top, so signing off the top accepts the stack, and signing off a change in the middle accepts the prefix up to it: the gate lands that prefix and blocks the rest. Only sign-offs reach down. A `[[require]]` rule's evidence stays on each change's own tree (and a batch's tested tree), since a stack whose top passes says nothing about a prefix that does not build. A change below that is amended rebases the changes above it, which takes their sign-offs away.
 
+## Independent tests
+
+An `[[independent_tests]]` entry (R3.24, [ADR 0097](adr/0097-independent-test-authorship.md)) blocks a change whose code and tests were written by one author. An agent that writes both the code and the tests produces circular evidence, and a second change by the same agent is no better, so the rule compares **authors**, not change ids.
+
+- **The paths.** `code` and `tests` are globs. A path is a **test path** when `tests` covers it and a **code path** when `code` covers it and `tests` does not, so `code = ["crates/**"]` with `tests = ["crates/*/tests/**"]` reads naturally. `except` removes a path from both. A rename touches its old and new path, as everywhere in policy.
+- **The rule.** It does not apply when the judged change touches neither kind, or when `when` is false. It is **satisfied** when no conflict is found. A **conflict** is a pair of one code path and one test path written by one author anywhere in the stack being judged, where one side is the judged change: the judged change touches both kinds (one change is never independent of itself), or the judged change touches one and another change touches the other. Both members of a conflict are blocked, whichever is lower. A change with no provenance record is never independent, since Reef cannot say who wrote it. A member whose paths were cut at 10,000 is treated as touching both kinds, so it conflicts whenever it shares an author; the judged change is judged on its own paths, never on its cut copy.
+- **Authors** (`by`). Two changes share an author when a workspace provenance session matches (`by = "workspace"`), or a workspace session or a declared client session matches (`by = "session"`, the default), or one of those or an agent label matches (`by = "agent"`). Each level includes the one above it, so a stricter `by` never lets more through, and every provenance record counts, signature valid or not. `session` is the default because a workspace session alone lets one agent pass by writing its tests in a second workspace, while the reference harness hooks declare the same client session for every workspace of a harness session ([provenance](provenance.md)); an agent label alone blocks every fleet that keeps the default `<user>@<host>` label. The cost: the subagents of one orchestrating harness session share its client session, so a tests subagent and a code subagent of one session are one author. A repository that runs that pattern on purpose writes `by = "workspace"`.
+- **How far it looks.** The whole stack being judged, below and above the judged change: at the gate and in `reef policy eval --stack`, the stack from the destination to the head named; in a batch, the change's stack group. Above matters under `[landing] checks = "batch"` (the default), where the batch's tested tree carries the members above, and for sign-offs from above.
+- **Sign-offs.** `signoff = true` (the default) lets a person's sign-off satisfy the rule when a conflict is found: `groups`, `identities`, `count`, `presence` and `kinds` are read as `[[signoff]]` reads them, and with neither `groups` nor `identities` any person may sign. `signoff = false` requires independence, and a sign-off key beside it is a load error. A sign-off on a change above counts for the members below it ([Sign-offs on a stack](#sign-offs-on-a-stack)); so `reef land` on a stack whose top is signed lands the whole stack.
+- **What it does not see.** Changes already on the destination: tests landed first by the same author, then the code, are two stacks. Tests inside code files (Rust's `#[cfg(test)]` modules) are code to this rule; so are test helpers outside the `tests` globs. `reef policy eval` without `--stack` and `reef policy simulate` judge one change, so only the single-change conflict shows there: use `reef policy eval --stack` to see a stack. Reading the destination's recent landings' authors is a follow-up.
+
+`reef policy eval -r <change> --stack` prints each member's evaluation, with `independent_tests` unsatisfied and the conflicting change in the message. The rule's result carries the code and test paths (`paths`), the sign-off it needs and has, and the evidence that satisfied it.
+
 ## Free rules
 
 `[[rule]]`'s `when` (optional) and `expr` are CEL over the whole input. `when` false: `not_applicable`. `expr` true: `satisfied`; false: `unsatisfied` with the rule's `message`; any other value, or any error at run time: `error`, with the error's text. The `when` of a `[[require]]`, `[[forbid]]` or `[[signoff]]` works the same way: one that errors, or yields anything but a boolean, makes its rule `error`.
@@ -203,15 +231,17 @@ What a policy sees about one change, built by the daemon. `reef schema policy in
 | `provenance` | every provenance record of `change.id`: `id`, `commit`, `tree`, `workspace`, `session`, `sequence`, `kind`, `agent`, `recorded_at`, `model`, `harness`, `task`, `instruction_sha256`, `client_session`, `signature` (`valid`, `invalid`), `key` |
 | `groups` | the policy's `[groups]`, from name to members as written |
 | `batch` | at landing only (R3.14): `{id, size, position, tree, commit}`, the batch the change lands in, its position from 1, and the tested tree and the trial commit carrying it (empty when none was needed); empty at the gate, in `reef policy eval` and in simulation |
+| `stack` | the stack being judged (R3.24), bottom first: `{size, position, changes}`, each change `{id, commit, tree, position, conflicted, paths, paths_total, records, sessions, client_sessions, agents, models, actors}`. `paths` is sorted and at most 10,000, with `paths_total` counting them all; `records` is 0 when Reef recorded no author; the lists are the distinct values of those records, sorted. Empty outside a stack judgment, where it reads as a stack of one |
 
 A `key` is `{id, status, identity, identity_id, identity_kind, actor, agent, session, presence, passkey, passkey_origin, custody, authority, issuer_kind, oidc_issuer, oidc_subject}`: `status` one of `unbound`, `bound`, `expired`, `revoked`, `invalid`, judged at the object's witness time; `identity_kind` `person` or `ci`; `actor` `human`, `agent` or `executor`; `presence` the key's effective presence under this policy, `none` or `user_verified` ([Pinned passkeys](#pinned-passkeys)), set before any rule or CEL expression reads it; `passkey` the fingerprint of the passkey that verified a `user_verified` key and `passkey_origin` the origin its touch ran at, both empty otherwise; `issuer_kind` `reef-daemon`, or `sigstore` for a keyless key, whose `oidc_issuer` and `oidc_subject` are its Fulcio certificate's (empty otherwise).
 
 - **Evidence is filtered before CEL, not trusted by it.** Objects whose signature does not verify are counted, not shown (`evidence_ignored`). Every object some attestor set or sign-off rule accepts is kept, up to 10,000 (more is `builtin:input`'s error, which blocks); the rest are kept newest first up to 1,000, so junk on a tree cannot push trusted evidence out of view (S-94). The daemon reads at most the newest 20,000 objects of a tree, and an object's annotations only when they are at most 16 KiB as JSON (otherwise `{}`, so a condition over them fails and blocks).
 - **Provenance**: every record of the change, up to 10,000; more is `builtin:input`'s error.
+- **The stack** (R3.24): at most 32 changes, each with at most 10,000 paths (a larger one has `paths` cut and `paths_total` counts them all); more changes, or a stack that does not contain the judged change, is `builtin:input`'s error. The judged change is judged on its own paths, up to the 100,000 above, never on its cut copy.
 - **No clock.** Nothing in the input is "now", and identity status is judged at each object's witness time, so an evaluation depends only on the policy's bytes and the input.
 - **Limits**: at most 100,000 touched paths; a larger change is `builtin:input`'s error.
 - **`change.state` and `landing`** (R3.13). `change.state` is the change's lifecycle state (`draft`, `proposed`, `queued`, `landed`, `declined`, `withdrawn`, `superseded`); inside a landing it is `queued`. `landing` is `{destination, destination_commit, rebased, overlap, overlap_total}`: the bookmark the change lands onto, its head, whether the change is rebased onto it (false for a fast-forward), and the paths both the change and the destination changed since the change's parents (at most 1,000, sorted). `reef policy eval` fills it from a preview onto the policy revision (`trunk()` by default, or `trunk()` for `--policy-file`); `reef policy simulate` judges each landing on its own tree (`rebased: false`).
-- **What later tickets add**, each a new field the static check learns: `stack` (R3.10, for R3.24) and `budget` (R3.20). A policy that names a field this Reef does not know is `invalid_policy`, so a policy written for a later Reef fails closed on an earlier one: **upgrade daemons before policies**.
+- **What later tickets add**, each a new field the static check learns: `budget` (R3.20). A policy that names a field this Reef does not know is `invalid_policy`, so a policy written for a later Reef fails closed on an earlier one: **upgrade daemons before policies**.
 
 ## CEL
 
@@ -226,7 +256,7 @@ Reef adds four functions, all pure:
 | `all_glob(paths, patterns)` | every path matches some pattern |
 | `matching(paths, patterns)` | the paths that match, in order |
 
-Each expression sees some of the variables: a `[[require]]`, `[[forbid]]`, `[[signoff]]` or `[[rule]]` expression sees `change`, `evidence`, `provenance` and `groups`; an attestor set's `when` sees `e` and `groups`; a `[[conflicts.rule]]`'s `when` sees `conflict` (`{change_id, paths, sides: [{change_id, identity, agent}]}`) and `groups`.
+Each expression sees some of the variables: a `[[require]]`, `[[forbid]]`, `[[signoff]]`, `[[independent_tests]]` or `[[rule]]` expression sees `change`, `evidence`, `provenance`, `landing`, `batch`, `stack` and `groups`; an attestor set's `when` sees `e` and `groups`; a `[[conflicts.rule]]`'s `when` sees `conflict` (`{change_id, paths, sides: [{change_id, identity, agent}]}`) and `groups`.
 
 ### The static check
 
@@ -501,6 +531,49 @@ trailers = ["change", "landing"]
 name = "dco"
 expr = 'change.description.matches("(?m)^Signed-off-by: .+ <.+>$")'
 message = "sign off the change: reef describe --signoff"
+```
+
+Code and its tests must come from changes with no author in common ([Independent tests](#independent-tests)). A sign-off from a person is the way through when one agent wrote both.
+
+```toml policy
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[independent_tests]]
+name = "core-tests"
+code = ["crates/**"]
+tests = ["crates/*/tests/**", "crates/*/benches/**"]
+```
+
+Every changed test needs a person's sign-off, even when the code change needs none, and a new test file does not. This is R3.07's `[[signoff]]` over the test paths, with no second way.
+
+```toml policy
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[signoff]]
+name = "test-changes"
+paths = ["crates/*/tests/**", "crates/*/benches/**"]
+identities = ["alice"]
+when = 'change.files.exists(f, f.status != "added" && any_glob([f.path], ["crates/*/tests/**", "crates/*/benches/**"]))'
+```
+
+No stack mixes two areas, in CEL over the `stack` input.
+
+```toml policy
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[rule]]
+name = "one-area"
+expr = 'stack.changes.all(c, !any_glob(c.paths, ["web/**"])) || stack.changes.all(c, !any_glob(c.paths, ["crates/**"]))'
+message = "a stack lands one area at a time"
 ```
 
 ## Upgrading

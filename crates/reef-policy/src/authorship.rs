@@ -144,9 +144,7 @@ pub(crate) fn conflicts(
         if member.position == stack.position {
             continue;
         }
-        let cut = i64::try_from(member.paths.len())
-            .map(|len| member.paths_total > len)
-            .unwrap_or(false);
+        let cut = usize::try_from(member.paths_total).is_ok_and(|total| total > member.paths.len());
         // A member whose paths the input cut may touch either kind.
         let touches = if cut {
             Touches {
@@ -201,7 +199,7 @@ mod tests {
             &["tests/**", "crates/*/tests/**"],
             &["**/*.md"],
         );
-        let touched = paths(&[
+        let input_paths = paths(&[
             "src/a.rs",
             "src/old.rs",
             "src/new.rs",
@@ -209,7 +207,7 @@ mod tests {
             "crates/x/tests/b.rs",
             "docs/a.md",
         ]);
-        let touches = classify(&rule, &touched);
+        let touches = classify(&rule, &input_paths);
         assert_eq!(touches.code, ["src/a.rs", "src/old.rs", "src/new.rs"]);
         assert_eq!(
             touches.tests,

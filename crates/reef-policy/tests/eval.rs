@@ -1454,7 +1454,7 @@ fn judged(
     changes: Vec<StackChange>,
 ) -> Input {
     let mut change = change(paths);
-    change.id = id.to_owned();
+    id.clone_into(&mut change.id);
     Input {
         change,
         provenance,
@@ -1467,8 +1467,9 @@ fn judged(
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "the brief's cases in one test")]
 fn independent_tests_pairs_code_and_tests_across_the_stack() {
-    let core = policy(AUTHORSHIP);
+    let table = policy(AUTHORSHIP);
     let code = member("aaaaaaaaaaaa", &["src/a.rs"], "s1");
     let tests = member("bbbbbbbbbbbb", &["tests/a.rs"], "s1");
 
@@ -1480,7 +1481,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
         vec![authored("s1")],
         vec![code.clone(), tests.clone()],
     );
-    let evaluation = core.evaluate(&below);
+    let evaluation = table.evaluate(&below);
     let result = rule(&evaluation, "core-tests");
     assert_eq!(result.status, Status::Unsatisfied);
     assert_eq!(result.kind, reef_policy::RuleKind::IndependentTests);
@@ -1495,7 +1496,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
         vec![authored("s1")],
         vec![code.clone(), tests.clone()],
     );
-    let evaluation = core.evaluate(&above);
+    let evaluation = table.evaluate(&above);
     let result = rule(&evaluation, "core-tests");
     assert_eq!(result.status, Status::Unsatisfied);
     assert!(
@@ -1512,7 +1513,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
         vec![code.clone(), member("bbbbbbbbbbbb", &["tests/a.rs"], "s2")],
     );
     assert_eq!(
-        rule(&core.evaluate(&independent), "core-tests").status,
+        rule(&table.evaluate(&independent), "core-tests").status,
         Status::Satisfied
     );
 
@@ -1536,7 +1537,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
         vec![authored("s1")],
         Vec::new(),
     );
-    let evaluation = core.evaluate(&both);
+    let evaluation = table.evaluate(&both);
     let result = rule(&evaluation, "core-tests");
     assert_eq!(result.status, Status::Unsatisfied);
     assert!(
@@ -1548,7 +1549,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
     // A member with no provenance record is never independent.
     let mut unrecorded = code.clone();
     unrecorded.records = 0;
-    let evaluation = core.evaluate(&judged(
+    let evaluation = table.evaluate(&judged(
         "bbbbbbbbbbbb",
         &["tests/a.rs"],
         vec![authored("s1")],
@@ -1565,7 +1566,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
     );
 
     // The judged change with no record says so.
-    let evaluation = core.evaluate(&judged(
+    let evaluation = table.evaluate(&judged(
         "bbbbbbbbbbbb",
         &["tests/a.rs"],
         Vec::new(),
@@ -1590,7 +1591,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
         client_sessions: vec!["s1".to_owned()],
         ..StackChange::default()
     };
-    let evaluation = core.evaluate(&judged(
+    let evaluation = table.evaluate(&judged(
         "aaaaaaaaaaaa",
         &["src/a.rs"],
         vec![authored("s1")],
@@ -1608,7 +1609,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
     whole.paths_total = 1;
     assert_eq!(
         rule(
-            &core.evaluate(&judged(
+            &table.evaluate(&judged(
                 "aaaaaaaaaaaa",
                 &["src/a.rs"],
                 vec![authored("s1")],
@@ -1623,7 +1624,7 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
     // A change touching neither kind does not apply; nor does a false when.
     assert_eq!(
         rule(
-            &core.evaluate(&judged(
+            &table.evaluate(&judged(
                 "c0ffee",
                 &["docs/a.md"],
                 vec![authored("s1")],
@@ -1650,13 +1651,13 @@ fn independent_tests_pairs_code_and_tests_across_the_stack() {
     );
 
     // S-304: many entries over a large stack pass the evaluation's cost.
-    let many: String = (0..130)
-        .map(|n| {
-            format!(
-                "[[independent_tests]]\nname = \"core-{n}\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\n"
-            )
-        })
-        .collect();
+    let mut many = String::new();
+    for n in 0..130 {
+        let _ = write!(
+            many,
+            "[[independent_tests]]\nname = \"core-{n}\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\n"
+        );
+    }
     let expensive = policy(&many);
     let mut large = change(&[]);
     large.id = "c0ffee".to_owned();
