@@ -1,6 +1,6 @@
 // The landing pipeline's words (R3.34): what a batch, a member, a trial and a
-// job are doing, in the state system's colours. Every table is total over its
-// enum, so a new value fails `tsc` instead of rendering blank.
+// job are doing, in the state system's colours. Every table and switch is
+// total over its enum, so a new value fails `tsc` instead of rendering blank.
 import type { Ending } from "../live/presence";
 import {
   BatchMemberResult,
@@ -77,19 +77,26 @@ export function priorityWords(landing: Landing): string {
     : `priority ${String(priority)}`;
 }
 
+/** Who a landing's actor is, in words; `someone` when it recorded none. */
+const ACTOR_WORDS: Record<TransitionActor, string> = {
+  [TransitionActor.UNSPECIFIED]: "someone",
+  [TransitionActor.HUMAN]: "a person",
+  [TransitionActor.AGENT]: "an agent",
+  [TransitionActor.DAEMON]: "the daemon",
+};
+
 /** Who asked to land it: the agent's name, else the declared actor. */
 export function agentWords(landing: Landing): string {
-  if (landing.agent) return landing.agent;
-  switch (landing.actor) {
-    case TransitionActor.HUMAN:
-      return "a person";
-    case TransitionActor.AGENT:
-      return "an agent";
-    case TransitionActor.DAEMON:
-      return "the daemon";
-    default:
-      return "";
-  }
+  return landing.agent || ACTOR_WORDS[landing.actor];
+}
+
+/**
+ * Words for an enum value no case handles. `tsc` refuses the call while an
+ * enum misses a case; a build with a stale generated client says so instead
+ * of rendering nothing.
+ */
+function missingWords(value: never): string {
+  return `unknown ${String(value)}`;
 }
 
 /**
@@ -106,6 +113,8 @@ export function jobWords(
   const prefix = job.kinds.length > 0 ? `${job.kinds.join(", ")}: ` : "";
   const progress = job.progress;
   switch (job.state) {
+    case JobState.UNSPECIFIED:
+      return `job ${jobId.slice(0, 12)}`;
     case JobState.QUEUED:
       return `${prefix}waiting for an executor`;
     case JobState.RUNNING: {
@@ -125,6 +134,6 @@ export function jobWords(
     case JobState.EXPIRED:
       return `${prefix}expired`;
     default:
-      return `job ${jobId.slice(0, 12)}`;
+      return missingWords(job.state);
   }
 }

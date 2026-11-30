@@ -13,9 +13,8 @@ import {
   type LandingBatch,
 } from "../gen/reef/api/v1/landing_pb";
 import { JobState } from "../gen/reef/api/v1/executor_pb";
-import { PresenceKind, type Presence } from "../gen/reef/api/v1/presence_pb";
+import { PresenceKind } from "../gen/reef/api/v1/presence_pb";
 import type { FrameScheduler } from "../live/frame";
-import type { Ending } from "../live/presence";
 import type { Live } from "../live/share";
 import { StateBadge } from "../state/StateBadge";
 import type { Labelled } from "../state/states";
@@ -33,19 +32,20 @@ import {
   NO_EXECUTOR_AFTER_MS,
   QUEUE_SHOWN,
   batchStage,
+  jobIndex,
   memberStage,
   ms,
   openTrial,
   pipeline,
+  queuedStage,
+  stackKey,
+  type JobEntry,
   type Pipeline as Shape,
 } from "./pipeline-logic";
 import { TRIAL_RESULT_WORDS, agentWords, jobWords, priorityWords } from "./pipeline-words";
 import { PipelineModel } from "./pipeline-model";
 import { changeLabel } from "./proposal-words";
 import { proposalHref } from "./proposal-route";
-
-/** A job's live entry, or the newest ending this tab saw. */
-type JobLookup = (jobId: string) => { entry: Presence | undefined; ending: Ending | undefined };
 
 /** Its parts joined as the app joins a row's facts. */
 function joined(parts: ReactNode[]): ReactNode {
@@ -107,9 +107,9 @@ function Row({
   );
 }
 
-function JobLine({ lookup, jobId }: { lookup: JobLookup; jobId: string }) {
-  const { entry, ending } = lookup(jobId);
-  return <span>{jobWords(entry, ending, jobId)}</span>;
+function JobLine({ jobs, jobId }: { jobs: ReadonlyMap<string, JobEntry>; jobId: string }) {
+  const found = jobs.get(jobId);
+  return <span>{jobWords(found?.entry, found?.ending, jobId)}</span>;
 }
 
 /** One batch as a card: its badge, its trial, its tested prefixes and its members. */
@@ -118,14 +118,14 @@ function BatchCard({
   batch,
   shape,
   subjects,
-  lookup,
+  jobs,
   open,
 }: {
   repo: string;
   batch: LandingBatch;
   shape: Shape;
   subjects: ReadonlyMap<string, string>;
-  lookup: JobLookup;
+  jobs: ReadonlyMap<string, JobEntry>;
   open: boolean;
 }) {
   const now = useNow();
@@ -138,7 +138,7 @@ function BatchCard({
     trial !== undefined &&
     trial.jobIds.length > 0 &&
     ms(trial.createdAt) <= now - NO_EXECUTOR_AFTER_MS &&
-    trial.jobIds.every((jobId) => lookup(jobId).entry?.job?.state === JobState.QUEUED);
+    trial.jobIds.every((jobId) => jobs.get(jobId)?.entry?.job?.state === JobState.QUEUED);
   return (
     <div className="card pipeline-batch">
       <p>
@@ -168,7 +168,7 @@ function BatchCard({
             <>
               {" · "}
               {joined(
-                trial.jobIds.map((jobId) => <JobLine key={jobId} lookup={lookup} jobId={jobId} />),
+                trial.jobIds.map((jobId) => <JobLine key={jobId} jobs={jobs} jobId={jobId} />),
               )}
             </>
           )}
@@ -239,7 +239,7 @@ function MemberRow({
       changeId={member.changeId}
       stage={memberStage(batch, member)}
       subject={subject}
-      parts={parts.filter((part) => part !== "")}
+      parts={parts}
     />
   );
 }
@@ -269,18 +269,15 @@ function QueueRow({
     </>,
   );
   if (shape.destinations) parts.push(` onto ${landing.destination}`);
-  const stack = shape.stacks.get(landing.stack || landing.id) ?? 1;
+  const stack = shape.stacks.get(stackKey(landing)) ?? 1;
   if (stack > 1) parts.push(`stack of ${String(stack)}`);
   return (
     <Row
       repo={repo}
       changeId={change.changeId}
-      stage={{
-        state: "queued",
-        label: landing.batchId ? "requeued" : "queued",
-      }}
+      stage={queuedStage(landing)}
       subject={subjectOf(subjects, change.changeId)}
-      parts={parts.filter((part) => part !== "")}
+      parts={parts}
     />
   );
 }
@@ -317,24 +314,10 @@ export function Pipeline({
   const shape = read ? pipeline(read.queued, read.batches) : null;
   const subjects = read?.subjects ?? new Map<string, string>();
   const repoId = snapshot.repository?.id ?? repo;
-  const lookup: JobLookup = (jobId) => {
-    for (const entry of live.presence.entries.values()) {
-      if (
-        entry.kind === PresenceKind.JOB &&
-        entry.repoId === repoId &&
-        entry.job?.jobId === jobId
-      ) {
-        return { entry, ending: undefined };
-      }
-    }
-    let ending: Ending | undefined;
-    for (const candidate of live.presence.endings.values()) {
-      if (candidate.presence.repoId !== repoId) continue;
-      if (candidate.presence.job?.jobId !== jobId) continue;
-      if (!ending || candidate.at > ending.at) ending = candidate;
-    }
-    return { entry: undefined, ending };
-  };
+  const jobs = jobIndex(
+    [...live.presence.entries.values()].filter((entry) => entry.repoId === repoId),
+    [...live.presence.endings.values()].filter((ending) => ending.presence.repoId === repoId),
+  );
   const automatic = [...live.presence.entries.values()].filter(
     (entry) =>
       entry.repoId === repoId &&
@@ -361,7 +344,7 @@ export function Pipeline({
                   batch={batch}
                   shape={shape}
                   subjects={subjects}
-                  lookup={lookup}
+                  jobs={jobs}
                   open
                 />
               ))
@@ -409,7 +392,7 @@ export function Pipeline({
                   batch={batch}
                   shape={shape}
                   subjects={subjects}
-                  lookup={lookup}
+                  jobs={jobs}
                   open={false}
                 />
               ))

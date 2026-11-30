@@ -11,6 +11,8 @@ import {
   type Landing,
   type LandingBatch,
 } from "../gen/reef/api/v1/landing_pb";
+import { PresenceKind, type Presence } from "../gen/reef/api/v1/presence_pb";
+import type { Ending } from "../live/presence";
 import type { Labelled } from "../state/states";
 import { BATCH_OUTCOME_WORDS, BATCH_STATE_WORDS, MEMBER_RESULT_WORDS } from "./pipeline-words";
 
@@ -50,7 +52,7 @@ export function pipeline(queued: readonly Landing[], batches: readonly LandingBa
 
   const stacks = new Map<string, number>();
   for (const landing of queued) {
-    const key = landing.stack || landing.id;
+    const key = stackKey(landing);
     stacks.set(key, (stacks.get(key) ?? 0) + 1);
   }
 
@@ -66,6 +68,19 @@ export function pipeline(queued: readonly Landing[], batches: readonly LandingBa
     stacks,
     destinations: destinations.size > 1,
   };
+}
+
+/** The key a queued landing's stack counts under: `stack`, else its own id. */
+export function stackKey(landing: Landing): string {
+  return landing.stack || landing.id;
+}
+
+/** A queued landing's stage: `requeued` when its `batch_id` names a batch that
+ * finished, since `pipeline` keeps only the landings outside open batches. */
+export function queuedStage(landing: Landing): Labelled {
+  return landing.batchId
+    ? { state: "queued", label: "requeued" }
+    : { state: "queued", label: "queued" };
 }
 
 /** The last trial without a result. */
@@ -117,6 +132,38 @@ export function describedIds(p: Pipeline): string[] {
   }
   for (const batch of p.recent) for (const member of batch.members) add(member.changeId);
   return ids;
+}
+
+/** A job's presence: its live entry, or the newest ending this tab saw. */
+export interface JobEntry {
+  entry: Presence | undefined;
+  ending: Ending | undefined;
+}
+
+/**
+ * Every `JOB` presence by job id: the live entry, else the newest ending.
+ * The page would otherwise scan the repository's entries once per job id it
+ * draws; this scans them once per render (R3.34).
+ */
+export function jobIndex(
+  entries: Iterable<Presence>,
+  endings: Iterable<Ending>,
+): ReadonlyMap<string, JobEntry> {
+  const index = new Map<string, JobEntry>();
+  for (const entry of entries) {
+    const jobId = entry.job?.jobId;
+    if (entry.kind !== PresenceKind.JOB || !jobId) continue;
+    index.set(jobId, { entry, ending: undefined });
+  }
+  for (const ending of endings) {
+    const presence = ending.presence;
+    const jobId = presence.job?.jobId;
+    if (presence.kind !== PresenceKind.JOB || !jobId) continue;
+    const held = index.get(jobId);
+    if (held?.entry || (held?.ending && held.ending.at >= ending.at)) continue;
+    index.set(jobId, { entry: undefined, ending });
+  }
+  return index;
 }
 
 /** Ms since the epoch of a `Timestamp`; 0 when unset. */

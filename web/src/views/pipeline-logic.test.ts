@@ -22,7 +22,13 @@ import {
   type LandingBatch,
 } from "../gen/reef/api/v1/landing_pb";
 import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
-import { JobPresenceSchema, PresenceSchema } from "../gen/reef/api/v1/presence_pb";
+import {
+  JobPresenceSchema,
+  PresenceEndReason,
+  PresenceKind,
+  PresenceSchema,
+} from "../gen/reef/api/v1/presence_pb";
+import type { Ending } from "../live/presence";
 import {
   BATCH_OUTCOME_WORDS,
   BATCH_STATE_WORDS,
@@ -36,9 +42,12 @@ import {
   DESCRIBED_MAX,
   QUEUE_SHOWN,
   describedIds,
+  jobIndex,
   memberStage,
   openTrial,
   pipeline,
+  queuedStage,
+  stackKey,
 } from "./pipeline-logic";
 
 const REPO = "a3dda866c7e8f343";
@@ -189,6 +198,8 @@ describe("pipeline", () => {
     const p = pipeline([...stacked, lone], []);
     expect(p.stacks.get("lnd_head")).toBe(3);
     expect(p.stacks.get("lnd_4")).toBe(1);
+    expect(stackKey(stacked[0]!)).toBe("lnd_head");
+    expect(stackKey(lone)).toBe("lnd_4");
 
     const open = batch("bat_open", {
       members: [member(1, "lnd_a", "a"), member(2, "lnd_b", "b")],
@@ -225,6 +236,16 @@ describe("pipeline", () => {
   });
 });
 
+describe("stages", () => {
+  it("a queued landing is requeued when a batch returned it", () => {
+    expect(queuedStage(landing("lnd_1", "c1"))).toEqual({ state: "queued", label: "queued" });
+    expect(queuedStage(landing("lnd_2", "c2", { batchId: "bat_done" }))).toEqual({
+      state: "queued",
+      label: "requeued",
+    });
+  });
+});
+
 describe("words", () => {
   it("every enum value has words", () => {
     for (const value of Object.values(BatchState)) {
@@ -242,6 +263,22 @@ describe("words", () => {
     for (const value of Object.values(TrialResult)) {
       if (typeof value !== "number") continue;
       expect(TRIAL_RESULT_WORDS[value], `TrialResult ${String(value)}`).not.toBe("");
+    }
+    for (const value of Object.values(JobState)) {
+      if (typeof value !== "number") continue;
+      const presence = create(PresenceSchema, {
+        id: "prs_job",
+        kind: PresenceKind.JOB,
+        job: create(JobPresenceSchema, { jobId: "job_1", kinds: ["test"], state: value }),
+      });
+      expect(jobWords(presence, undefined, "job_1"), `JobState ${String(value)}`).not.toBe("");
+    }
+    for (const value of Object.values(TransitionActor)) {
+      if (typeof value !== "number") continue;
+      expect(
+        agentWords(landing("lnd_a", "c1", { actor: value })),
+        `TransitionActor ${String(value)}`,
+      ).not.toBe("");
     }
   });
 
@@ -287,6 +324,34 @@ describe("words", () => {
     expect(jobWords(undefined, undefined, "job_cc1c2bda")).toBe("job job_cc1c2bda");
   });
 
+  it("indexes a job by its live entry, else its newest ending", () => {
+    const presence = (id: string, jobId: string, state: JobState) =>
+      create(PresenceSchema, {
+        id,
+        repoId: REPO,
+        kind: PresenceKind.JOB,
+        job: create(JobPresenceSchema, { jobId, state }),
+      });
+    const ending = (at: number, id: string, jobId: string, state: JobState): Ending => ({
+      presence: presence(id, jobId, state),
+      reason: PresenceEndReason.UNSPECIFIED,
+      at,
+    });
+    const live = presence("prs_live", "job_live", JobState.RUNNING);
+    const oldest = ending(1, "prs_old", "job_ended", JobState.QUEUED);
+    const newest = ending(2, "prs_new", "job_ended", JobState.EXPIRED);
+    const index = jobIndex([live], [newest, oldest]);
+    expect(index.get("job_live")?.entry).toBe(live);
+    expect(index.get("job_live")?.ending).toBeUndefined();
+    expect(index.get("job_ended")?.entry).toBeUndefined();
+    expect(index.get("job_ended")?.ending).toBe(newest);
+    expect(index.get("job_missing")).toBeUndefined();
+
+    // A live entry wins over an ending for the same job.
+    const mixed = jobIndex([live], [ending(3, "prs_gone", "job_live", JobState.COMPLETED)]);
+    expect(mixed.get("job_live")?.entry).toBe(live);
+  });
+
   it("agent words name who asked", () => {
     expect(agentWords(landing("lnd_1", "c1", { agent: "claude@e2e" }))).toBe("claude@e2e");
     expect(agentWords(landing("lnd_2", "c2", { actor: TransitionActor.HUMAN }))).toBe("a person");
@@ -294,6 +359,6 @@ describe("words", () => {
     expect(agentWords(landing("lnd_4", "c4", { actor: TransitionActor.DAEMON }))).toBe(
       "the daemon",
     );
-    expect(agentWords(landing("lnd_5", "c5"))).toBe("");
+    expect(agentWords(landing("lnd_5", "c5"))).toBe("someone");
   });
 });
