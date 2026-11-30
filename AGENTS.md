@@ -35,14 +35,15 @@ Reef daemon's snapshots, and the databases agents keep their sessions in.
 - At the start of every ticket, and whenever a write fails with "No space left
   on device" or "database or disk is full", run `just free-disk --delete`
   (`scripts/free-disk.sh --delete` without `just`). It removes this
-  checkout's `target/` unless a build uses it or wrote to it in the last 15
+  checkout's `target/` (or `$CARGO_TARGET_DIR`) unless a build uses it or wrote to it in the last 15
   minutes, the `reef-target` and `reef-tmp` Docker volumes unless a container
   holds them, and the `target/` of any other checkout under `$TMPDIR`, `/tmp`
   or Reef's workspace and state directories that no process uses and nothing
   has written to for 24 hours.
 - It lists every target directory it keeps and why. Ask the user before
   deleting one of those: another agent is using it or may come back to it.
-  Never delete a checkout itself, only its build output.
+  Never delete a checkout itself, only its build output: the script keeps
+  any directory with a `.git`, `.jj` or `Cargo.toml` in its top two levels.
 - Copy results you need out of `target/` first: benchmark and load-test
   output (`target/criterion`, `target/load`, `target/bench-ws.json`) goes
   with the rest.
