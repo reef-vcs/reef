@@ -18,7 +18,7 @@ use futures::StreamExt as _;
 use jj_lib::backend::{BackendError, CommitId, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::index::IndexError;
-use jj_lib::matchers::EverythingMatcher;
+use jj_lib::matchers::{EverythingMatcher, Matcher, Visit, VisitDirs, VisitFiles};
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId;
 use jj_lib::op_store::RefTarget;
@@ -330,6 +330,85 @@ pub async fn tree_changes(
         paths.insert(entry.path.as_internal_file_string().to_owned());
     }
     Ok(Some(paths))
+}
+
+/// Which files [`tree_files`] lists (R3.19): those below one of `dirs`
+/// (lowercase paths, `""` for the root; compared ASCII case-insensitively)
+/// that `keep` accepts. Directories outside `dirs` are not read.
+pub struct TreeFilter<'a> {
+    /// The directories to read.
+    pub dirs: &'a [String],
+    /// Which files to list.
+    pub keep: &'a (dyn Fn(&str) -> bool + Send + Sync),
+}
+
+impl std::fmt::Debug for TreeFilter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeFilter")
+            .field("dirs", &self.dirs)
+            .finish()
+    }
+}
+
+/// Whether `dir`, lowercased, can hold a file below `target` or is on the
+/// way to it.
+fn under_or_above(dir: &str, target: &str) -> bool {
+    target.is_empty()
+        || dir == target
+        || dir
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || target
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+impl Matcher for TreeFilter<'_> {
+    fn matches(&self, file: &jj_lib::repo_path::RepoPath) -> bool {
+        let path = file.as_internal_file_string().to_ascii_lowercase();
+        self.dirs.iter().any(|dir| under_or_above(&path, dir))
+            && (self.keep)(file.as_internal_file_string())
+    }
+
+    fn visit(&self, dir: &jj_lib::repo_path::RepoPath) -> Visit {
+        if dir.is_root() {
+            return Visit::Specific {
+                dirs: VisitDirs::All,
+                files: VisitFiles::All,
+            };
+        }
+        let path = dir.as_internal_file_string().to_ascii_lowercase();
+        if self.dirs.iter().any(|target| under_or_above(&path, target)) {
+            Visit::Specific {
+                dirs: VisitDirs::All,
+                files: VisitFiles::All,
+            }
+        } else {
+            Visit::Nothing
+        }
+    }
+}
+
+/// The files of the tree `hex` (a git tree id) that `filter` accepts, in
+/// path order, symlinks not followed; `None` past `max` files. A tree that
+/// is missing or cannot be read is an error.
+pub async fn tree_files(
+    repo: &ReadonlyRepo,
+    hex: &str,
+    filter: &TreeFilter<'_>,
+    max: usize,
+) -> Result<Option<Vec<String>>, LandError> {
+    let tree = resolved_tree(repo, hex).await?;
+    let mut entries = tree.entries_matching(filter);
+    let mut files = Vec::new();
+    while let Some((path, value)) = entries.next().await {
+        value?;
+        if files.len() >= max {
+            return Ok(None);
+        }
+        files.push(path.as_internal_file_string().to_owned());
+    }
+    Ok(Some(files))
 }
 
 /// The tree `hex` names in `repo`; [`LandError::NoTree`] when it is not one.
