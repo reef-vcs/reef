@@ -178,6 +178,7 @@ pub(crate) async fn run(ctx: &Ctx, args: AskArgs) -> Result<(), CliError> {
             conflict: args.conflict.clone().unwrap_or_default(),
             while_blocked: args.while_blocked,
         }),
+        actor: super::proposal::declared_actor(None, ctx.agent.is_some()).into(),
         client_session: session.clone(),
         ..CreateCommentRequest::default()
     };

@@ -117,7 +117,7 @@ The number is `human` when a person waits, plus every matching rule's `add`, cla
 - **proposal**: a person proposed it.
 - **signoff**: a person signed it off, with a passing sign-off from a bound person key on its tree, or on a change above it in its stack.
 
-`reef land`, `reef propose` and `reef proposal` declare `agent` when the environment names a coding agent ([provenance](provenance.md), `AI_AGENT`) and no agent name is set, so a harness that sets no `REEF_AGENT` is not read as a person; `--actor human` overrides. MCP's `propose_change` and `land_change` always declare `agent`. What the record holds is declared, never verified (S-295).
+`reef land`, `reef propose` and `reef proposal` (and `reef conflict take`, `allow` and `assign`, `reef comment add` and `answer`, and `reef ask`, #458) declare `agent` when the environment names a coding agent ([provenance](provenance.md), `AI_AGENT`) and no agent name is set, so a harness that sets no `REEF_AGENT` is not read as a person; `--actor human` overrides. MCP's `propose_change` and `land_change` always declare `agent`. What the record holds is declared, never verified (S-295).
 
 **Aging, no preemption.** An agent behind a steady stream of a person's landings waits at most `human` minutes, and behind the strongest rule about 17 hours. A batch that is testing is never cancelled for a higher priority: one batch is in flight per repository, so a person's change waits at most one batch's checks.
 

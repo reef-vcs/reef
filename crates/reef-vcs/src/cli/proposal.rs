@@ -88,7 +88,7 @@ pub(crate) struct TransitionFlags {
     /// Refuse unless the revision still names this commit (a full id).
     #[arg(long, value_name = "ID")]
     expected_commit: Option<String>,
-    /// Who you are, as recorded [default: agent when an agent name is set, else human].
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
     #[arg(long, value_enum)]
     actor: Option<ActorArg>,
     #[command(flatten)]
