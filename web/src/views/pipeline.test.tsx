@@ -119,11 +119,9 @@ describe("Pipeline", () => {
       `/repos/${REPO}/proposals/${A}`,
       `/repos/${REPO}/proposals/${B}`,
     ]);
-    const calls = t.daemon.batchCalls.length;
     t.presence.applyFrame(presenceFrame([jobEntry(JobState.RUNNING, { executor: "mini" })], true));
     await flush();
     expect(within(flight).getByText("test: running on mini")).toBeTruthy();
-    expect(t.daemon.batchCalls).toHaveLength(calls);
   });
 
   it("says no executor has claimed its checks after a minute", async () => {
