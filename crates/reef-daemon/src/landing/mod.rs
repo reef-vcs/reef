@@ -20,6 +20,7 @@
 
 pub(crate) mod automatic;
 mod batch;
+mod budget;
 mod history;
 pub(crate) mod instruct;
 pub mod messages;

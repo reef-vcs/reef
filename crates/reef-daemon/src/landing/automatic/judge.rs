@@ -725,6 +725,7 @@ impl Judging<'_> {
                 status.retry_at = Some(Instant::now() + RETRY);
                 return status.with_missing(needs);
             }
+            let charged = [change.to_owned()];
             let ask = Ask {
                 repo: self.repo,
                 tree,
@@ -732,6 +733,7 @@ impl Judging<'_> {
                 change,
                 priority: job_priority,
                 queue_timeout: None,
+                charged: &charged,
             };
             for (kind, submitted) in submit_needs(self.state, &ask, &wanted) {
                 match submitted {

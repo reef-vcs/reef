@@ -33,6 +33,7 @@ mod artifacts;
 pub(crate) mod automatic;
 mod base_cache;
 pub(crate) mod batches;
+pub(crate) mod charges;
 pub(crate) mod comments;
 pub(crate) mod conflict_assignments;
 mod evidence;
@@ -56,6 +57,7 @@ pub use artifacts::{
     ARTIFACT_DIGEST_LEN, ARTIFACT_EVIDENCE_IDS, ArtifactRow, ArtifactState, PlannedArtifact,
     index_artifacts_in,
 };
+pub use charges::{Owner, SpendRows};
 pub use conflict_assignments::{
     AssignmentEventRow, AssignmentFilter, AssignmentRow, OPEN_ASSIGNMENT_STATES, OwnerColumns,
     TierColumns,
@@ -106,9 +108,9 @@ pub use lifecycle::{
 /// first; `0024` is unused), `0027_dependent_lifecycle` (R3.11),
 /// `0028_passkeys` (R3.43), `0029_web_audit` (R3.31),
 /// `0030_inbox_marks` (R3.33), `0031_inbox_raises` (R3.39),
-/// `0032_paired_devices` (R3.40), `0033_landing_priority` (R3.21) and
+/// `0032_paired_devices` (R3.40), `0033_landing_priority` (R3.21),
 /// `0036_explain_indexes` (R3.37; `0034` and `0035` are the sibling tickets'
-/// slots).
+/// slots) and `0038_compute_charges` (R3.20).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -224,6 +226,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0036_explain_indexes",
         include_str!("migrations/0036_explain_indexes.sql"),
+    ),
+    (
+        "0038_compute_charges",
+        include_str!("migrations/0038_compute_charges.sql"),
     ),
 ];
 
@@ -1015,7 +1021,8 @@ mod tests {
                 "0031_inbox_raises",
                 "0032_paired_devices",
                 "0033_landing_priority",
-                "0036_explain_indexes"
+                "0036_explain_indexes",
+                "0038_compute_charges"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1076,7 +1083,8 @@ mod tests {
                 "0031_inbox_raises",
                 "0032_paired_devices",
                 "0033_landing_priority",
-                "0036_explain_indexes"
+                "0036_explain_indexes",
+                "0038_compute_charges"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

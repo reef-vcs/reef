@@ -1441,6 +1441,8 @@ pub(crate) struct Ask<'a> {
     pub(crate) change: &'a str,
     pub(crate) priority: i32,
     pub(crate) queue_timeout: Option<Duration>,
+    /// The proposals the jobs are asked for, charged their time (R3.20).
+    pub(crate) charged: &'a [String],
 }
 
 /// The jobs `missing` needs, grouped as an executor claims them: one per
@@ -1466,8 +1468,9 @@ pub(crate) fn job_groups(missing: &[Need]) -> Vec<(String, Vec<String>)> {
 pub(crate) type Submitted = Result<(crate::db::JobRow, bool), crate::executor::ExecutorError>;
 
 /// Submits the jobs `missing` needs on `ask`'s tree, by revision, as the
-/// landing service (R3.14's batches, R3.45's proposals). The executor
-/// returns an identical open job instead of queueing another.
+/// landing service (R3.14's batches, R3.45's proposals), and charges each
+/// job to `ask.charged` (R3.20). The executor returns an identical open
+/// job instead of queueing another.
 pub(crate) fn submit_needs(
     state: &AppState,
     ask: &Ask<'_>,
@@ -1493,6 +1496,9 @@ pub(crate) fn submit_needs(
                 token: None,
             };
             let submitted = state.executor.submit(&job);
+            if let Ok((row, _)) = &submitted {
+                super::budget::charge(state, ask.repo, &row.id, ask.charged);
+            }
             (kind, submitted)
         })
         .collect()
@@ -1522,6 +1528,10 @@ async fn request(
         })
         .max()
         .unwrap_or(0);
+    let members: Vec<String> = batch.members[..k]
+        .iter()
+        .map(|member| member.target.change.as_str().to_owned())
+        .collect();
     let asked = Ask {
         repo,
         tree: &tree,
@@ -1529,6 +1539,7 @@ async fn request(
         change: &change,
         priority: job_priority(effective, Stage::Batch),
         queue_timeout: Some(BATCH_QUEUE_TIMEOUT),
+        charged: &members,
     };
     let mut ids = Vec::new();
     for (kind, submitted) in submit_needs(state, &asked, missing) {
