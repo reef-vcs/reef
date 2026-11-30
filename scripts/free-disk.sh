@@ -124,20 +124,35 @@ held_paths() {
     fi
 }
 
+# How the process list spells directory $1: on macOS lsof escapes some
+# characters (a backslash, invisible Unicode), so ask lsof for the cwd of a
+# shell started there; /proc prints paths as they are. Empty when it fails.
+listed_path() {
+    if [ "$(uname -s)" = Darwin ]; then
+        (cd "$1" 2>/dev/null && LC_ALL=en_US.UTF-8 sh -c 'exec lsof -nP -w -a -p $$ -d cwd -Fn' 2>/dev/null) |
+            sed -n 's/^n//p' || true
+    else
+        (cd "$1" 2>/dev/null && env pwd -P) || true
+    fi
+}
+
 # Prints why target directory $1 is in use and succeeds, or fails when nothing
 # uses it. Fails closed: an empty process list or a failed check counts as in
 # use. A pipe, not a here-string or temp file, so it still works on a full disk.
 in_use() {
     local target=$1 out status=0 t c
-    t=$target/ c=$(dirname "$target")/
-    case $t in
+    case $target in
         *[[:cntrl:]]*)
             echo "its path has control characters, which the process list escapes"
             return 0
             ;;
     esac
-    # lsof prints a backslash in a path as two.
-    if [ "$(uname -s)" = Darwin ]; then t=${t//\\/\\\\} c=${c//\\/\\\\}; fi
+    t=$(listed_path "$target") c=$(listed_path "$(dirname "$target")")
+    if [ -z "$t" ] || [ -z "$c" ]; then
+        echo "its path could not be looked up in the process list"
+        return 0
+    fi
+    t=${t%/}/ c=${c%/}/
     # Paths reach awk through the environment: -v would process backslashes.
     out=$(held_paths "$target" | T=$t C=$c awk -F '\t' '
         BEGIN { t = ENVIRON["T"]; c = ENVIRON["C"] }
