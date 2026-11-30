@@ -25,3 +25,28 @@ addressed or answered in the pull request. The `thermo-nuclear-review` skill
 in the pstack plugin is the reference procedure; when it is not installed,
 run the audit adversarially, reading every changed hunk and its callers and
 reporting only findings proven against the code.
+
+## Disk
+
+One ticket's build output takes 20 to 140 GB, and every checkout an agent
+works in builds its own `target/`. A full disk fails every write: builds, the
+Reef daemon's snapshots, and the databases agents keep their sessions in.
+
+- At the start of every ticket, and whenever a write fails with "No space left
+  on device" or "database or disk is full", run `just free-disk --delete`
+  (`scripts/free-disk.sh --delete` without `just`). It removes this
+  checkout's `target/` (or `$CARGO_TARGET_DIR`) unless a build uses it or wrote to it in the last 15
+  minutes, the `reef-target` and `reef-tmp` Docker volumes unless a container
+  holds them, and the `target/` of any other checkout under `$TMPDIR`, `/tmp`
+  or Reef's workspace and state directories that no process uses and nothing
+  has written to for 24 hours.
+- It lists every target directory it keeps and why. Ask the user before
+  deleting one of those: another agent is using it or may come back to it.
+  Never delete a checkout itself, only its build output: the script keeps
+  any directory with a `.git`, `.jj` or `Cargo.toml` in its top two levels.
+- Copy results you need out of `target/` first: benchmark and load-test
+  output (`target/criterion`, `target/load`, `target/bench-ws.json`) goes
+  with the rest.
+- Build with `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only`,
+  on macOS and in the Linux container (`-e` on `docker run`). Together they
+  cut the Linux build cache from about 105 GB to 22 GB.

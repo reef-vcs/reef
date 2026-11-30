@@ -289,3 +289,7 @@ preflight: fmt-check doc-links
 
 clean:
     cargo clean
+
+# Lists idle Cargo build output and the Linux build volumes; --delete removes them (AGENTS.md).
+free-disk *ARGS:
+    scripts/free-disk.sh "$@"
