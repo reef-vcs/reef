@@ -21,12 +21,13 @@ use super::page::{PageRequest, fit_one_change};
 use super::reading::{bad_token, snapshot_first, target, uses_working_copy};
 use super::written_operation;
 use crate::daemon::AppState;
+use crate::db::{LandingFilter, StoredLanding};
 use crate::error::status;
 use crate::landing::messages::{
     batch_message, destination_push_message, fill_pushes, landing_message, landing_push, outcome_of,
 };
 use crate::landing::{LandRequest, LandingError};
-use crate::model::Timestamp;
+use crate::model::{RepoId, Timestamp};
 
 const LIST_LANDINGS: &str = "/reef.api.v1.LandingService/ListLandings";
 const LIST_BATCHES: &str = "/reef.api.v1.LandingService/ListBatches";
@@ -302,76 +303,13 @@ impl LandingService for LandingHandler {
             },
         )
         .map_err(status)?;
-        if request.queue_order {
-            if request.finished_after.is_some() {
-                return Err(status(LandingError::QueueOrder("finished_after")));
-            }
-            if request
-                .outcomes
-                .iter()
-                .any(|value| *value != i32::from(v1::LandingOutcome::Queued))
-            {
-                return Err(status(LandingError::QueueOrder("outcomes")));
-            }
-        }
+        let queued = queue_order(&request)?;
         let target = target(state, &request.repo, "")?;
-        let mut outcomes = Vec::new();
-        for value in &request.outcomes {
-            let outcome = outcome_of(*value).ok_or_else(|| {
-                Status::invalid_argument(format!("{value} is not a landing outcome"))
-            })?;
-            outcomes.push(outcome.to_owned());
-        }
-        let mut changes = Vec::new();
-        for change in &request.changes {
-            changes.push(super::operations::change_prefix(change).ok_or_else(|| {
-                status(super::operations::InvalidChangeFilter {
-                    change: change.clone(),
-                })
-            })?);
-        }
-        let size = page.size();
-        let now;
-        let mut rows;
-        if request.queue_order {
-            let (at, after) = match page.cursor() {
-                None => (Timestamp::now(), None),
-                Some(text) => {
-                    let (at, effective, created_at, id) = parse_queue_cursor(text)?;
-                    (at, Some((std::cmp::Reverse(effective), created_at, id)))
-                }
-            };
-            now = at;
-            let mut open = state.db.open_landings(target.repo.id).map_err(status)?;
-            open.retain(|landing| {
-                (request.destinations.is_empty()
-                    || request
-                        .destinations
-                        .iter()
-                        .any(|destination| destination == &landing.row.destination))
-                    && (changes.is_empty()
-                        || landing.changes.iter().any(|change| {
-                            changes
-                                .iter()
-                                .any(|prefix| change.change_id.starts_with(prefix.as_str()))
-                        }))
-                    && after.as_ref().is_none_or(|after| {
-                        crate::landing::priority::queue_key(landing, now) > *after
-                    })
-            });
-            open.sort_by_cached_key(|landing| crate::landing::priority::queue_key(landing, now));
-            rows = open;
+        let filter = filter_of(&request)?;
+        let (now, rows, next_page_token) = if queued {
+            queue_page(state, target.repo.id, &filter, &page)?
         } else {
-            now = Timestamp::now();
-            let filter = crate::db::LandingFilter {
-                destinations: request.destinations.clone(),
-                outcomes,
-                changes,
-                finished_after: request
-                    .finished_after
-                    .as_ref()
-                    .map(|after| Timestamp(millis(after))),
-            };
+            let size = page.size();
             let cursor = match page.cursor() {
                 None => None,
                 Some(text) => {
@@ -382,7 +320,7 @@ impl LandingService for LandingHandler {
                     ))
                 }
             };
-            rows = state
+            let mut rows = state
                 .db
                 .landing_page(
                     target.repo.id,
@@ -391,19 +329,15 @@ impl LandingService for LandingHandler {
                     size + 1,
                 )
                 .map_err(status)?;
-        }
-        let more = rows.len() > size;
-        rows.truncate(size);
-        let next_page_token = match (more, rows.last()) {
-            (true, Some(last)) => {
-                let cursor = if request.queue_order {
-                    queue_cursor(now, last)
-                } else {
-                    format!("{}:{}", last.row.created_at.0, last.row.id)
-                };
-                page.token_at(&cursor, "")
-            }
-            _ => String::new(),
+            let more = rows.len() > size;
+            rows.truncate(size);
+            let next_page_token = match (more, rows.last()) {
+                (true, Some(last)) => {
+                    page.token_at(&format!("{}:{}", last.row.created_at.0, last.row.id), "")
+                }
+                _ => String::new(),
+            };
+            (Timestamp::now(), rows, next_page_token)
         };
         let mut landings = rows
             .iter()
@@ -679,17 +613,97 @@ impl LandingService for LandingHandler {
     }
 }
 
+/// Whether `request` asks for the queue's order, and, when it does, that it
+/// names no other filter: `outcomes` must be empty or QUEUED, and
+/// `finished_after` unset (R3.34). Runs before the first read.
+fn queue_order(request: &ListLandingsRequest) -> Result<bool, Status> {
+    if !request.queue_order {
+        return Ok(false);
+    }
+    if request.finished_after.is_some() {
+        return Err(status(LandingError::QueueOrder("finished_after")));
+    }
+    if request
+        .outcomes
+        .iter()
+        .any(|value| *value != i32::from(v1::LandingOutcome::Queued))
+    {
+        return Err(status(LandingError::QueueOrder("outcomes")));
+    }
+    Ok(true)
+}
+
+/// The filter `request` asks for; a value that names no outcome or change is
+/// refused.
+fn filter_of(request: &ListLandingsRequest) -> Result<LandingFilter, Status> {
+    let mut outcomes = Vec::new();
+    for value in &request.outcomes {
+        let outcome = outcome_of(*value)
+            .ok_or_else(|| Status::invalid_argument(format!("{value} is not a landing outcome")))?;
+        outcomes.push(outcome.to_owned());
+    }
+    let mut changes = Vec::new();
+    for change in &request.changes {
+        changes.push(super::operations::change_prefix(change).ok_or_else(|| {
+            status(super::operations::InvalidChangeFilter {
+                change: change.clone(),
+            })
+        })?);
+    }
+    Ok(LandingFilter {
+        destinations: request.destinations.clone(),
+        outcomes,
+        changes,
+        finished_after: request
+            .finished_after
+            .as_ref()
+            .map(|after| Timestamp(millis(after))),
+    })
+}
+
+/// A `queue_order` page: the queued landings `filter` keeps, in the order the
+/// worker takes them at one instant, after the page's cursor; and the token
+/// for the next page (R3.34). The first page takes `now`, and its token's
+/// cursor carries it, so every page orders at the same instant.
+fn queue_page(
+    state: &AppState,
+    repo: RepoId,
+    filter: &LandingFilter,
+    page: &PageRequest,
+) -> Result<(Timestamp, Vec<StoredLanding>, String), Status> {
+    let (now, after) = match page.cursor() {
+        None => (Timestamp::now(), None),
+        Some(text) => {
+            let (at, effective, created_at, id) = parse_queue_cursor(text)?;
+            (at, Some((std::cmp::Reverse(effective), created_at, id)))
+        }
+    };
+    let mut rows = state.db.open_landings(repo).map_err(status)?;
+    rows.retain(|landing| {
+        filter.matches(landing)
+            && after
+                .as_ref()
+                .is_none_or(|after| crate::landing::priority::queue_key(landing, now) > *after)
+    });
+    rows.sort_by_cached_key(|landing| crate::landing::priority::queue_key(landing, now));
+    let more = rows.len() > page.size();
+    rows.truncate(page.size());
+    let next_page_token = match (more, rows.last()) {
+        (true, Some(last)) => page.token_at(&queue_cursor(now, last), ""),
+        _ => String::new(),
+    };
+    Ok((now, rows, next_page_token))
+}
+
 /// The cursor of a `queue_order` page: the instant it orders at, the last
 /// row's effective priority, its `created_at` and its id (R3.34).
-fn queue_cursor(now: Timestamp, landing: &crate::db::StoredLanding) -> String {
-    let effective = crate::landing::priority::effective(
-        crate::landing::priority::Priority::of_row(&landing.row).base(),
-        landing.row.created_at,
-        now,
-    );
+fn queue_cursor(now: Timestamp, landing: &StoredLanding) -> String {
     format!(
         "{}:{}:{}:{}",
-        now.0, effective, landing.row.created_at.0, landing.row.id
+        now.0,
+        crate::landing::priority::effective_of(landing, now),
+        landing.row.created_at.0,
+        landing.row.id
     )
 }
 
@@ -714,8 +728,8 @@ mod tests {
     use crate::db::LandingRow;
     use crate::model::RepoId;
 
-    fn landing(id: &str, created: Timestamp) -> crate::db::StoredLanding {
-        crate::db::StoredLanding {
+    fn landing(id: &str, created: Timestamp) -> StoredLanding {
+        StoredLanding {
             row: LandingRow {
                 repo_id: RepoId::generate(),
                 id: id.to_owned(),
@@ -755,6 +769,27 @@ mod tests {
             changes: Vec::new(),
             pinned: Vec::new(),
         }
+    }
+
+    // R3.34 review: the filter the queue applies in memory is the SQL's.
+    #[test]
+    fn landing_filter_matches_by_destination_and_change_prefix() {
+        let mut row = landing("lnd_0000000000000001", Timestamp(0));
+        row.changes = vec![crate::db::LandingChangeRow {
+            change_id: "abcd1234ef".to_owned(),
+            ..crate::db::LandingChangeRow::default()
+        }];
+        let filter = |destinations: &[&str], changes: &[&str]| LandingFilter {
+            destinations: destinations.iter().map(|one| (*one).to_owned()).collect(),
+            changes: changes.iter().map(|one| (*one).to_owned()).collect(),
+            ..LandingFilter::default()
+        };
+
+        assert!(LandingFilter::default().matches(&row));
+        assert!(filter(&["main"], &[]).matches(&row));
+        assert!(!filter(&["release"], &[]).matches(&row));
+        assert!(filter(&[], &["abcd"]).matches(&row));
+        assert!(!filter(&[], &["bbbb"]).matches(&row));
     }
 
     // Test 2.
