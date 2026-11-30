@@ -25,7 +25,7 @@ use reef_lib::jj::land::{self, LandError, LandPlan, LandTarget, PlannedMember};
 use reef_lib::jj::lifecycle::{LifecycleState, TransitionCause, TransitionRecord};
 use reef_lib::jj::oplog::{self, OpMeta};
 use reef_lib::jj::{CommitIdHex, OpKind, files};
-use reef_policy::{Checks, Evaluation, Need, RuleKind, Status};
+use reef_policy::{Checks, Evaluation, Need, Policy, RuleKind, Status};
 
 use super::priority::{self, Priority, Stage, Waiting, effective, job_priority};
 use super::worker::{
@@ -109,7 +109,7 @@ pub(crate) struct Settings {
     wait: Duration,
     loaded: Option<Arc<Loaded>>,
     /// The destination's policy when it has `[[transfer]]` rules (R3.15).
-    transfer: Option<Arc<Loaded>>,
+    transfer: Option<Arc<Policy>>,
     /// The destination's head the policy was read at.
     pub(crate) commit: Option<String>,
     sha256: Option<String>,
@@ -186,7 +186,7 @@ struct Formed {
     /// Whether the destination's policy pushes it to a git remote (R3.17).
     pushes: bool,
     /// The destination's policy when it has `[[transfer]]` rules (R3.15).
-    transfer: Option<Arc<Loaded>>,
+    transfer: Option<Arc<Policy>>,
 }
 
 impl Formed {
@@ -380,7 +380,7 @@ pub(crate) async fn settings(
             settings.history = policy.history().clone();
             settings.max = usize::try_from(table.batch_max).unwrap_or(1).max(1);
             settings.wait = table.batch_wait;
-            settings.transfer = policy.has_transfers().then(|| Arc::clone(&loaded));
+            settings.transfer = policy.has_transfers().then(|| Arc::clone(policy));
         }
         settings.loaded = Some(loaded);
     }
@@ -1230,11 +1230,9 @@ async fn test(
         };
         let trial = batch.stored.trials[trial_index].clone();
         let mut evaluations = Vec::with_capacity(k);
-        for (index, (member, transfer)) in
-            batch.members.iter().take(k).zip(offered.iter()).enumerate()
-        {
+        for (index, member) in batch.members.iter().take(k).enumerate() {
             let mut context = member.context(batch.input(index, Some(&trial)), Some(tree.clone()));
-            context.transfer = transfer.clone();
+            context.transfer = offered.get(&index).cloned();
             match judge_with(state, repo, &member.target, &context).await? {
                 Verdict::Allow(judged)
                 | Verdict::Block {
@@ -1303,23 +1301,23 @@ async fn test(
     }
 }
 
-/// What each of the first `k` members' tested evaluation on `tree` is
-/// offered for `[[transfer]]` (R3.15): its submitted tree and the paths
-/// that differ there, among its own and those the policy's `unchanged`
-/// patterns match. `None` for a member whose tree is `tree`, under a
-/// policy with no `[[transfer]]`, and when the trees cannot be compared:
-/// then nothing transfers.
+/// What the first `k` members' tested evaluations on `tree` are offered
+/// for `[[transfer]]` (R3.15), by member index: its submitted tree and the
+/// paths that differ there, among its own and those the policy's
+/// `unchanged` patterns match. A member with no entry has nothing offered:
+/// its tree is `tree`, the policy has no `[[transfer]]`, or the trees
+/// could not be compared.
 async fn transfers(
     state: &AppState,
     repo: RepoId,
     batch: &Formed,
     k: usize,
     tree: &str,
-) -> Vec<Option<reef_policy::Transfer>> {
-    let mut out = vec![None; k];
-    if !matches!(batch.transfer.as_deref(), Some(Loaded::Policy(_))) {
-        return out;
-    }
+) -> BTreeMap<usize, reef_policy::Transfer> {
+    let mut offers = BTreeMap::new();
+    let Some(policy) = batch.transfer.clone() else {
+        return offers;
+    };
     let mut offered: Vec<(usize, String, Vec<String>)> = Vec::new();
     let mut wanted: Vec<String> = Vec::new();
     for index in 0..k {
@@ -1336,10 +1334,10 @@ async fn transfers(
         offered.push((index, submitted, member.judged.paths.clone()));
     }
     if wanted.is_empty() {
-        return out;
+        return offers;
     }
     let Ok(handle) = state.manager.handle(repo) else {
-        return out;
+        return offers;
     };
     let tested = tree.to_owned();
     let results = handle
@@ -1359,27 +1357,27 @@ async fn transfers(
         Ok(Ok(results)) => results,
         Ok(Err(error)) => {
             tracing::warn!(repo = %repo, batch_id = %batch.id(), error = %ErrorChain(&error), "cannot compare a member's tree with the batch's; nothing transfers");
-            return out;
+            return offers;
         }
         Err(error) => {
             tracing::warn!(repo = %repo, batch_id = %batch.id(), error = %ErrorChain(&error), "cannot compare a member's tree with the batch's; nothing transfers");
-            return out;
+            return offers;
         }
-    };
-    let Some(Loaded::Policy(policy)) = batch.transfer.as_deref() else {
-        return out;
     };
     for ((index, submitted, own), result) in offered.into_iter().zip(results) {
         match result {
             Ok(Some(paths)) => {
                 let (changed, changed_total) = policy.offered_changes(&own, paths);
-                out[index] = Some(reef_policy::Transfer {
-                    tree: submitted,
-                    tested_tree: tree.to_owned(),
-                    changed,
-                    changed_total,
-                    evidence: Vec::new(),
-                });
+                offers.insert(
+                    index,
+                    reef_policy::Transfer {
+                        tree: submitted,
+                        tested_tree: tree.to_owned(),
+                        changed,
+                        changed_total,
+                        evidence: Vec::new(),
+                    },
+                );
             }
             Ok(None) => {}
             Err(error) => {
@@ -1387,7 +1385,7 @@ async fn transfers(
             }
         }
     }
-    out
+    offers
 }
 
 /// Sets trial `index`'s result and needs.
