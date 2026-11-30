@@ -7,10 +7,10 @@ import type { Live } from "../live/share";
 import type { OperationWindow } from "../log/window";
 import { daemonError, immediateFrames, settle } from "../test/fakes";
 import { FakeRepoDaemon, REPO } from "../test/smartlog-daemon";
-import { act, cleanup, fireEvent, render, screen } from "../test/testing-library";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "../test/testing-library";
 import { useSearch } from "../ui/router";
 import { Audit } from "./Audit";
-import { auditParams } from "./audit-route";
+import { auditParams, type AuditParams } from "./audit-route";
 
 afterEach(cleanup);
 
@@ -84,5 +84,54 @@ describe("Audit", () => {
     await flush();
     const alert = screen.getByRole("alert");
     expect(alert.textContent).toContain("lines 6-6 are not in lib.py");
+  });
+
+  it("reads once more for an operation during a read, and not for a re-render", async () => {
+    const daemon = new FakeRepoDaemon();
+    let release: () => void = () => undefined;
+    daemon.holdExplain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const listeners = new Set<() => void>();
+    let snapshot = { records: [{ id: "op00000000000001" }] };
+    const win = {
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      getSnapshot: () => snapshot,
+    } as unknown as OperationWindow;
+    const onSessionInvalid = vi.fn();
+    const connection = daemon.connection();
+    function Page({ params }: { params: AuditParams }) {
+      return (
+        <Audit
+          connection={connection}
+          live={{} as Live}
+          frame={immediateFrames}
+          onSessionInvalid={onSessionInvalid}
+          window={win}
+          params={params}
+        />
+      );
+    }
+    const view = render(<Page params={auditParams(REPO, "path=lib.py")} />);
+    await flush();
+    expect(daemon.explainCalls).toBe(1);
+
+    act(() => {
+      snapshot = { records: [{ id: "op00000000000002" }] };
+      for (const listener of listeners) listener();
+    });
+    release();
+    // Paced: the trailing read follows the one in flight, 250 ms later.
+    await waitFor(() => {
+      expect(daemon.explainCalls).toBe(2);
+    });
+
+    // A new params object with the same key asks for nothing.
+    view.rerender(<Page params={auditParams(REPO, "path=lib.py")} />);
+    await flush();
+    expect(daemon.explainCalls).toBe(2);
   });
 });

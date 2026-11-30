@@ -4,20 +4,14 @@ import type { ChangeExplanation } from "../gen/reef/api/v1/history_pb";
 import { SessionActor } from "../gen/reef/api/v1/identity_pb";
 import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import { PolicyDecision } from "../gen/reef/api/v1/policy_pb";
-import { EvidenceResult } from "../gen/reef/api/v1/evidence_pb";
 import { outcomeState } from "../state/states";
 import { StateBadge } from "../state/StateBadge";
 import { Identity } from "../ui/Avatar";
 import { shortId } from "../ui/ids";
 import { Link } from "../ui/router";
 import { Time } from "../ui/TimeLabel";
+import { RESULT_WORDS } from "../ui/words";
 import { activityHref } from "./activity-route";
-
-const RESULT_WORDS: Record<number, string> = {
-  [EvidenceResult.PASS]: "passed",
-  [EvidenceResult.FAIL]: "failed",
-  [EvidenceResult.ERROR]: "errored",
-};
 
 const DECISION_WORDS: Record<number, string> = {
   [PolicyDecision.ALLOW]: "allowed",
@@ -133,7 +127,7 @@ export function Explanation({
             <ul className="audit-evidence">
               {explanation.evidence.map((evidence) => (
                 <li key={evidence.evidenceId}>
-                  {evidence.kind} {RESULT_WORDS[evidence.result] ?? ""}
+                  {evidence.kind} {RESULT_WORDS[evidence.result] ?? "unknown result"}
                   {evidence.identity?.key && (
                     <>
                       {" "}

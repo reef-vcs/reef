@@ -1,9 +1,17 @@
 // The human vocabulary (the design pass), used outside developer mode. The
 // API's words (`operationLabel`, lease health words) stay what developer mode
 // shows, so a page can be checked against `reef` output.
+import { EvidenceResult } from "../gen/reef/api/v1/evidence_pb";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import { OperationKind, SnapshotKind, type Operation } from "../gen/reef/api/v1/operations_pb";
 import type { HealthWord } from "../fleet/lease";
+
+/** An evidence result in people's words; UNSPECIFIED has none. */
+export const RESULT_WORDS: Partial<Record<EvidenceResult, string>> = {
+  [EvidenceResult.PASS]: "pass",
+  [EvidenceResult.FAIL]: "fail",
+  [EvidenceResult.ERROR]: "error",
+};
 
 const SENTENCES: Partial<Record<OperationKind, string>> = {
   [OperationKind.CREATE_WORKSPACE]: "created a workspace",

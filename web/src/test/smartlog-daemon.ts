@@ -199,6 +199,8 @@ export class FakeRepoDaemon {
   readonly diffCalls: GetDiffRequest[] = [];
   readonly historyCalls: QueryChangesRequest[] = [];
   explainCalls = 0;
+  /** Holds each `ExplainLines` answer until it resolves. */
+  holdExplain: Promise<void> | undefined;
   failExplain: Error | undefined;
   readonly operationCalls: GetOperationRequest[] = [];
   /** Holds each `ListChanges` answer until it resolves. */
@@ -304,11 +306,12 @@ export class FakeRepoDaemon {
             ],
           });
         },
-        explainLines: () => {
+        explainLines: async () => {
+          this.explainCalls += 1;
+          await this.holdExplain;
           if (this.failExplain) throw this.failExplain;
           const base = changeExplanation("a".repeat(32), "base", false);
           const changed = changeExplanation("b".repeat(32), "strip x", true);
-          this.explainCalls += 1;
           return create(ExplainLinesResponseSchema, {
             commitId: "c".repeat(32),
             path: "lib.py",

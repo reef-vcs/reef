@@ -6,7 +6,7 @@ import { client, type Connection } from "../api/connection";
 import { isPassing, isSessionInvalid, reefError, type ReefError } from "../api/errors";
 import { useAgain } from "../api/streams";
 import type { Change } from "../gen/reef/api/v1/changes_pb";
-import { EvidenceResult, EvidenceService, type Evidence } from "../gen/reef/api/v1/evidence_pb";
+import { EvidenceService, type Evidence } from "../gen/reef/api/v1/evidence_pb";
 import { PolicyService, type PolicyVerifiedSigner } from "../gen/reef/api/v1/policy_pb";
 import {
   IdentityService,
@@ -21,6 +21,7 @@ import { FailureView } from "../ui/FailureView";
 import { reverseHex, shortId } from "../ui/ids";
 import { Link } from "../ui/router";
 import { Time } from "../ui/TimeLabel";
+import { RESULT_WORDS } from "../ui/words";
 import { NoPasskeysHere } from "./Handoff";
 
 export type Signer =
@@ -38,12 +39,6 @@ const STEP_WORDS: Record<SignOffStep, string> = {
   requesting: "Asking the daemon for an approval.",
   touching: "Touch your passkey to approve this sign-off.",
   adding: "Adding the sign-off.",
-};
-
-const RESULT_WORDS: Partial<Record<EvidenceResult, string>> = {
-  [EvidenceResult.PASS]: "pass",
-  [EvidenceResult.FAIL]: "fail",
-  [EvidenceResult.ERROR]: "error",
 };
 
 const STATUS_WORDS: Partial<Record<IdentityStatus, string>> = {

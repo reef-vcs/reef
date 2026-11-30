@@ -6,8 +6,7 @@ import type { Connection } from "../api/connection";
 import { isSessionInvalid, reefError, type ReefError } from "../api/errors";
 import { useAgain } from "../api/streams";
 import type { FrameScheduler } from "../live/frame";
-import { after } from "../live/backoff";
-import { spacing } from "../live/paced";
+import { Paced } from "../live/paced";
 import type { Live } from "../live/share";
 import type { OperationWindow } from "../log/window";
 import { shellQuote } from "../graph/revset";
@@ -38,47 +37,64 @@ function useAudit(
   const [answer, setAnswer] = useState<{ key: string; answer: AuditAnswer } | null>(null);
   const [error, setError] = useState<{ key: string; error: ReefError } | null>(null);
   const again = useAgain(connection, error?.key === key ? error.error : null, true);
-  const last = useRef({ key: "", cause: "", again, at: Number.NEGATIVE_INFINITY, duration: 0 });
-  const running = useRef(false);
+  // The current params, kept apart from the effect's dependencies: RepoFrame
+  // rebuilds the object every render, and a click that only selects a change
+  // must not re-annotate the file.
+  const latest = useRef({ connection, params, key, onSessionInvalid });
+  const alive = useRef(true);
+  const paced = useRef<Paced | null>(null);
   useEffect(() => {
-    if (!params.path && !params.symbol) return;
-    if (running.current) return;
-    let current = true;
-    const read = () => {
-      const started = Date.now();
-      last.current = { key, cause, again, at: started, duration: last.current.duration };
-      running.current = true;
-      const settle = () => {
-        last.current.duration = Date.now() - started;
-        running.current = false;
-      };
-      const request = params.symbol
-        ? readSymbol(connection, params)
-        : readLines(connection, params);
-      request.then(
-        (answer) => {
-          settle();
-          if (!current) return;
+    latest.current = { connection, params, key, onSessionInvalid };
+  });
+  useEffect(() => {
+    alive.current = true;
+    paced.current = new Paced(async () => {
+      const { connection, params, key, onSessionInvalid } = latest.current;
+      try {
+        const answer = params.symbol
+          ? await readSymbol(connection, params)
+          : await readLines(connection, params);
+        if (alive.current) {
           setError(null);
           setAnswer({ key, answer });
-        },
-        (thrown: unknown) => {
-          settle();
-          if (!current) return;
+        }
+      } catch (thrown: unknown) {
+        if (alive.current) {
           const error = reefError(thrown);
           if (isSessionInvalid(error)) onSessionInvalid();
           else setError({ key, error });
-        },
-      );
-    };
-    const spaced = last.current.key === key && last.current.cause === cause;
-    const wait = spaced ? spacing(last.current.at, last.current.duration, Date.now()) : 0;
-    const cancel = wait > 0 ? after(wait, read) : (read(), undefined);
+        }
+      }
+      return true;
+    });
     return () => {
-      current = false;
-      cancel?.();
+      alive.current = false;
+      paced.current?.stop();
     };
-  }, [connection, key, cause, again, params, onSessionInvalid]);
+  }, []);
+  const asked = useRef({
+    key: "",
+    cause: "",
+    again: -1,
+    connection: null as Connection | null,
+    onSessionInvalid: null as (() => void) | null,
+  });
+  useEffect(() => {
+    const before = asked.current;
+    if (
+      before.key === key &&
+      before.cause === cause &&
+      before.again === again &&
+      before.connection === connection &&
+      before.onSessionInvalid === onSessionInvalid
+    ) {
+      return;
+    }
+    asked.current = { key, cause, again, connection, onSessionInvalid };
+    const current = latest.current.params;
+    if (!current.path && !current.symbol) return;
+    paced.current?.request();
+  }, [connection, key, cause, again, onSessionInvalid]);
   return {
     answer: answer?.key === key ? answer.answer : null,
     error: error?.key === key ? error.error : null,
@@ -172,9 +188,21 @@ export function Audit({
     answer?.kind === "lines"
       ? answer.lines.changes.find((candidate) => candidate.changeId === selected)
       : undefined;
-  const command = params.symbol
-    ? `reef explain --symbol ${shellQuote(params.symbol)} --repo ${shellQuote(params.repo)}`
-    : `reef explain ${shellQuote(params.path)} --lines ${shellQuote(params.lines)} --repo ${shellQuote(params.repo)}`;
+  const command = (() => {
+    const parts = ["reef explain"];
+    if (params.symbol) {
+      parts.push("--symbol", shellQuote(params.symbol));
+      if (params.by) parts.push("--by", shellQuote(params.by));
+      if (params.model) parts.push("--model", shellQuote(params.model));
+      if (params.since) parts.push("--since", shellQuote(params.since));
+    } else {
+      parts.push(shellQuote(params.path));
+      if (params.lines) parts.push("--lines", shellQuote(params.lines));
+      if (params.rev) parts.push("-r", shellQuote(params.rev));
+    }
+    parts.push("--repo", shellQuote(params.repo));
+    return parts.join(" ");
+  })();
   const lastLine = answer?.kind === "lines" ? answer.lines.spans.at(-1)?.endLine : undefined;
   return (
     <section className="audit">
