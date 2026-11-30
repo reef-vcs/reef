@@ -22,9 +22,9 @@ test("the audit page names the change behind a landed line", async ({ page, reef
   const described = ((await reef.reef(["ws", "snapshot", ws.id])) as { commit_id: string })
     .commit_id;
   await reef.reef(["propose", described, "--repo", reef.repo, "-m", "ready"]);
-  expect(
-    JSON.stringify(await reef.reef(["land", described, "--repo", reef.repo])),
-  ).toContain("landed");
+  expect(JSON.stringify(await reef.reef(["land", described, "--repo", reef.repo]))).toContain(
+    "landed",
+  );
 
   const session = await reef.session();
   await page.goto(session.sessionUrl);
