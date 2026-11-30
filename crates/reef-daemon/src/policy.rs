@@ -11,6 +11,9 @@ use reef_policy::{Diagnostic, Policy};
 /// How many compiled policies a daemon keeps.
 pub const CACHE_ENTRIES: usize = 16;
 
+/// Target sets kept, by repository, tree and policy (R3.19).
+pub const TARGET_CACHE_ENTRIES: usize = 256;
+
 /// A policy file, loaded or not.
 #[derive(Debug)]
 pub enum Loaded {
@@ -46,6 +49,10 @@ pub const CONCURRENT_SIMULATIONS: usize = 2;
 pub struct Policies {
     cache: Mutex<VecDeque<(String, Arc<Loaded>)>>,
     compiles: AtomicU64,
+    /// Each `[targets]` kind's set, by repository, tree and policy.
+    targets: Mutex<VecDeque<(String, Arc<[reef_policy::TargetSet]>)>>,
+    /// How many target sets this daemon has read from a tree.
+    walks: AtomicU64,
     /// One permit per evaluation running. The permit is moved into the
     /// blocking task that evaluates, so a caller that goes away does not
     /// free it while the evaluation still runs.
@@ -73,6 +80,8 @@ impl Default for Policies {
         Policies {
             cache: Mutex::default(),
             compiles: AtomicU64::default(),
+            targets: Mutex::default(),
+            walks: AtomicU64::default(),
             turns: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_EVALUATIONS)),
             simulations: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_SIMULATIONS)),
             page_cost: AtomicU64::new(MAX_PAGE_COST),
@@ -118,5 +127,37 @@ impl Policies {
     /// not add to.
     pub fn compiles(&self) -> u64 {
         self.compiles.load(Ordering::Relaxed)
+    }
+
+    /// The cached target sets under `key`, moved to the front.
+    pub fn cached_targets(&self, key: &str) -> Option<Arc<[reef_policy::TargetSet]>> {
+        let mut cache = self
+            .targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = cache.iter().position(|(k, _)| k == key)?;
+        let entry = cache.remove(at).unwrap_or_else(|| unreachable!());
+        let sets = Arc::clone(&entry.1);
+        cache.push_front(entry);
+        Some(sets)
+    }
+
+    /// Caches a tree's target sets under `key`, dropping the oldest past
+    /// [`TARGET_CACHE_ENTRIES`].
+    pub fn cache_targets(&self, key: String, sets: Arc<[reef_policy::TargetSet]>) {
+        let mut cache = self
+            .targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|(k, _)| *k != key);
+        cache.push_front((key, sets));
+        cache.truncate(TARGET_CACHE_ENTRIES);
+        self.walks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many target sets this daemon has read from a tree: what a cache
+    /// hit does not add to.
+    pub fn target_walks(&self) -> u64 {
+        self.walks.load(Ordering::Relaxed)
     }
 }

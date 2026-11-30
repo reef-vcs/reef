@@ -875,6 +875,20 @@ pub(crate) async fn judge_with(
         }),
         None => read.policy,
     };
+    // R3.19: the targets of the policy's `[targets]` kinds on the tree whose
+    // evidence is judged.
+    let targets = match (
+        policy_file
+            .as_ref()
+            .and_then(|file| file.bytes.as_ref().ok()),
+        evidence_tree,
+    ) {
+        (Some(bytes), Some(tree)) => match policy_input::loaded(&state.policy, bytes).await {
+            Some(policy) => policy_input::read_targets(state, repo, tree, &[policy]).await,
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
     // R3.15: the submitted tree's evidence, offered for `[[transfer]]`; the
     // evaluator decides what counts.
     let transfer = match &context.transfer {
@@ -932,7 +946,7 @@ pub(crate) async fn judge_with(
                     ..reef_policy::input::Stack::default()
                 },
                 transfer,
-                targets: Vec::new(),
+                targets,
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);
