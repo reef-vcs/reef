@@ -60,6 +60,9 @@ struct File {
     rule: Vec<Rule>,
     /// What the landing queue's priority adds (R3.21).
     priority: Option<PriorityTable>,
+    /// Evidence a batch takes from the submitted tree (R3.15).
+    #[serde(default)]
+    transfer: Vec<Transfer>,
 }
 
 #[allow(dead_code)]
@@ -87,6 +90,25 @@ struct PriorityRuleTable {
     when: Option<String>,
     /// -1000 to 1000.
     add: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "policy.file.Transfer")]
+struct Transfer {
+    /// The rule's name; unique in the file.
+    name: String,
+    /// The evidence kinds whose verdict on the submitted tree counts on
+    /// the batch's tree; never a sign-off kind.
+    kinds: Vec<String>,
+    /// Path patterns that must also be the same on both trees: the check's
+    /// configuration.
+    #[serde(default)]
+    unchanged: Vec<String>,
+    /// A CEL condition over `change`, `evidence`, `provenance`, `landing`,
+    /// `batch`, `stack` and `groups`.
+    when: Option<String>,
 }
 
 #[allow(dead_code)]

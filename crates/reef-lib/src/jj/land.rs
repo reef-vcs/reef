@@ -309,6 +309,46 @@ async fn changed(from: &MergedTree, to: &MergedTree) -> (BTreeSet<String>, bool)
     (paths, false)
 }
 
+/// The paths whose entries differ between the trees `from` and `to` (git
+/// tree ids): R3.15's test of whether a batch left a change's files as it
+/// submitted them. `None` when the diff passes [`MAX_COMPARED_PATHS`]. A
+/// tree that is missing or cannot be read is an error, never "unchanged".
+pub async fn tree_changes(
+    repo: &ReadonlyRepo,
+    from: &str,
+    to: &str,
+) -> Result<Option<BTreeSet<String>>, LandError> {
+    let from = resolved_tree(repo, from).await?;
+    let to = resolved_tree(repo, to).await?;
+    let mut stream = from.diff(&to, &EverythingMatcher);
+    let mut paths = BTreeSet::new();
+    while let Some(entry) = stream.next().await {
+        entry.values?;
+        if paths.len() >= MAX_COMPARED_PATHS {
+            return Ok(None);
+        }
+        paths.insert(entry.path.as_internal_file_string().to_owned());
+    }
+    Ok(Some(paths))
+}
+
+/// The tree `hex` names in `repo`; [`LandError::NoTree`] when it is not one.
+async fn resolved_tree(repo: &ReadonlyRepo, hex: &str) -> Result<MergedTree, LandError> {
+    let id = TreeId::try_from_hex(hex).ok_or_else(|| LandError::NoTree(hex.to_owned()))?;
+    match repo
+        .store()
+        .get_tree(jj_lib::repo_path::RepoPathBuf::root(), &id)
+        .await
+    {
+        Ok(_) => {}
+        Err(BackendError::ObjectNotFound { .. }) => {
+            return Err(LandError::NoTree(hex.to_owned()));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(MergedTree::resolved(repo.store().clone(), id))
+}
+
 /// The rebase of `commit` onto `onto` in `mut_repo`, or `commit` itself
 /// when `onto` is its only parent.
 async fn rebased(

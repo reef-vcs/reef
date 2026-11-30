@@ -116,6 +116,24 @@ pub struct Rejected {
     pub why: String,
 }
 
+/// A `[[require]]` pair a landing's tested evaluation took from the
+/// change's submitted tree under a `[[transfer]]` rule (R3.15).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Transferred")]
+pub struct Transferred {
+    /// The evidence kind.
+    pub kind: String,
+    /// The target; empty for the whole check.
+    pub target: String,
+    /// The evidence object that satisfied it, on `tree`.
+    pub evidence_id: String,
+    /// The submitted tree the object is about.
+    pub tree: String,
+    /// The `[[transfer]]` rule that took it.
+    pub rule: String,
+}
+
 /// An evidence object signed by a key whose certificate says
 /// `user_verified`, and whether this policy pins its passkey at the origin
 /// the touch ran at (R3.43, #346).
@@ -213,6 +231,11 @@ pub struct RuleResult {
     /// The evidence that satisfied it.
     #[serde(default)]
     pub evidence_ids: Vec<String>,
+    /// The `[[require]]` pairs a landing's tested evaluation took from the
+    /// change's submitted tree (R3.15); their objects are in `evidence_ids`
+    /// too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transferred: Vec<Transferred>,
 }
 
 impl RuleResult {
@@ -228,6 +251,7 @@ impl RuleResult {
             failed: Vec::new(),
             signoff: None,
             evidence_ids: Vec::new(),
+            transferred: Vec::new(),
         }
     }
 
@@ -258,7 +282,9 @@ pub struct InputSummary {
     pub lines_added: i64,
     /// Lines removed.
     pub lines_removed: i64,
-    /// Evidence objects the policy saw.
+    /// Evidence objects the policy saw on the judged tree. Offered objects
+    /// a `[[transfer]]` rule took are in `evidence_ids` and `transferred`,
+    /// not here (R3.15).
     pub evidence: i64,
     /// Evidence objects left out: not verified, or untrusted over the cap.
     pub evidence_ignored: i64,
@@ -277,7 +303,11 @@ impl InputSummary {
             paths: len(input.change.paths.len()),
             lines_added: input.change.lines_added,
             lines_removed: input.change.lines_removed,
-            evidence: len(input.evidence.len()),
+            evidence: len(input
+                .evidence
+                .iter()
+                .filter(|e| e.transferred_from.is_empty())
+                .count()),
             evidence_ignored: input.evidence_ignored,
             provenance: len(input.provenance.len()),
             conflicted: input.change.conflicted,
@@ -554,6 +584,27 @@ fn normalize_stack(input: &mut Input) -> Option<String> {
     problem
 }
 
+/// Which tree an evidence object in a tested evaluation is about (R3.15):
+/// the one being judged, or the submitted tree a `[[transfer]]` rule
+/// offers.
+#[derive(Clone, Copy)]
+enum Source {
+    /// On the judged tree.
+    Judged,
+    /// On the submitted tree, offered for transfer.
+    Transfer,
+}
+
+impl Source {
+    /// Whether `e` is an object of this source.
+    fn holds(self, e: &Evidence) -> bool {
+        match self {
+            Source::Judged => e.transferred_from.is_empty(),
+            Source::Transfer => !e.transferred_from.is_empty(),
+        }
+    }
+}
+
 impl Policy {
     /// The presence `key` counts as under this policy (R3.43, ADR 0085):
     /// `user_verified` only when its certificate says so and one pin of its
@@ -668,6 +719,7 @@ impl Policy {
     #[allow(clippy::too_many_lines)]
     fn evaluate_here(&self, input: &Input) -> Evaluation {
         let mut evaluator = self.prepare(input);
+        let transfers = self.transferable(&mut evaluator);
         let mut rules = Vec::new();
         rules.push(match &evaluator.input_problem {
             None => RuleResult::new("builtin:input", RuleKind::Builtin, Status::Satisfied),
@@ -686,7 +738,7 @@ impl Policy {
         rules.push(resolution(self, &mut evaluator));
         for entry in &self.entries {
             let result = match entry {
-                Entry::Require(require) => self.require(&mut evaluator, require),
+                Entry::Require(require) => self.require(&mut evaluator, require, &transfers),
                 Entry::Limits(limits) => limits_result(&evaluator.input, limits),
                 Entry::Forbid(forbid) => {
                     let covered: Vec<String> = forbid
@@ -803,6 +855,22 @@ impl Policy {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn prepare(&self, input: &Input) -> Evaluator {
         let mut input = input.clone();
+        // R3.15: only the evaluator marks an object transferred, and only an
+        // offered object of a kind a `[[transfer]]` rule names joins.
+        for e in &mut input.evidence {
+            e.transferred_from.clear();
+        }
+        let offered = std::mem::take(&mut input.transfer.evidence);
+        if !input.transfer.tree.is_empty() {
+            let kinds = self.transfer_kinds();
+            let known: BTreeSet<String> = input.evidence.iter().map(|e| e.id.clone()).collect();
+            for mut e in offered {
+                if kinds.contains(e.kind.as_str()) && !known.contains(&e.id) {
+                    e.transferred_from.clone_from(&input.transfer.tree);
+                    input.evidence.push(e);
+                }
+            }
+        }
         let mut problems = Vec::new();
         input.change.paths.sort();
         input.change.paths.dedup();
@@ -1062,11 +1130,102 @@ impl Policy {
         "untrusted"
     }
 
+    /// The kinds a `[[transfer]]` rule allows in this evaluation, each
+    /// mapped to the first rule that took it (R3.15): empty unless this is
+    /// a tested evaluation whose trees the input names, whose changed paths
+    /// miss every path the change touches, and whose rules' `unchanged`
+    /// paths and `when`s allow.
+    fn transferable(&self, evaluator: &mut Evaluator) -> BTreeMap<String, String> {
+        let mut allowed = BTreeMap::new();
+        if self.transfers.is_empty() || evaluator.input_problem.is_some() {
+            return allowed;
+        }
+        let transfer = &evaluator.input.transfer;
+        if transfer.tree.is_empty()
+            || transfer.tree != evaluator.input.change.tree
+            || evaluator.input.batch.tree.is_empty()
+            || evaluator.input.batch.tree == evaluator.input.change.tree
+            || transfer.tested_tree != evaluator.input.batch.tree
+            || transfer.changed.len() > crate::MAX_OVERLAP_PATHS
+            || transfer.changed_total > i64::try_from(transfer.changed.len()).unwrap_or(i64::MAX)
+        {
+            return allowed;
+        }
+        let changed: Vec<String> = transfer
+            .changed
+            .iter()
+            .map(|path| path.to_ascii_lowercase())
+            .collect();
+        let touched: BTreeSet<String> = evaluator
+            .input
+            .change
+            .paths
+            .iter()
+            .map(|path| path.to_ascii_lowercase())
+            .collect();
+        if changed.iter().any(|path| touched.contains(path)) {
+            return allowed;
+        }
+        for rule in &self.transfers {
+            if changed.iter().any(|path| rule.unchanged.matches(path)) {
+                continue;
+            }
+            match evaluator.condition(rule.when.as_ref()) {
+                Err(message) => evaluator.diagnostics.push(Diagnostic {
+                    rule: rule.name.clone(),
+                    field: "when".to_owned(),
+                    message,
+                    ..Diagnostic::default()
+                }),
+                Ok(false) => {}
+                Ok(true) => {
+                    for kind in &rule.kinds {
+                        allowed
+                            .entry(kind.clone())
+                            .or_insert_with(|| rule.name.clone());
+                    }
+                }
+            }
+        }
+        allowed
+    }
+
+    /// The newest object of `kind` and `target` that counts for `require`
+    /// on `source`: a `pass` or `fail` from the rule's attestor sets, by
+    /// witness time, a failure winning a tie (review finding 12).
+    fn newest<'a>(
+        evaluator: &'a Evaluator,
+        require: &Require,
+        kind: &str,
+        target: &str,
+        source: Source,
+    ) -> Option<&'a Evidence> {
+        evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| {
+                source.holds(e)
+                    && e.kind == kind
+                    && e.target == target
+                    && (e.result == "pass" || e.result == "fail")
+                    && e.attestors
+                        .iter()
+                        .any(|set| require.attestors.contains(set))
+            })
+            .max_by_key(|e| (e.added_at, e.result == "fail"))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "each pair's newest verdict, then the message"
     )]
-    fn require(&self, evaluator: &mut Evaluator, require: &Require) -> RuleResult {
+    fn require(
+        &self,
+        evaluator: &mut Evaluator,
+        require: &Require,
+        transfers: &BTreeMap<String, String>,
+    ) -> RuleResult {
         let covered: Vec<String> = require
             .filter
             .covered(&evaluator.input.change.paths)
@@ -1095,21 +1254,7 @@ impl Policy {
             .with_paths(&covered);
         for kind in &require.kinds {
             for target in &targets {
-                // The newest by witness time; at the same millisecond, a
-                // failure wins (review finding 12).
-                let newest = evaluator
-                    .input
-                    .evidence
-                    .iter()
-                    .filter(|e| {
-                        e.kind == *kind
-                            && e.target == *target
-                            && (e.result == "pass" || e.result == "fail")
-                            && e.attestors
-                                .iter()
-                                .any(|set| require.attestors.contains(set))
-                    })
-                    .max_by_key(|e| (e.added_at, e.result == "fail"));
+                let judged = Self::newest(evaluator, require, kind, target, Source::Judged);
                 let need = |ids: Vec<String>| Need {
                     kind: kind.clone(),
                     target: (*target).to_owned(),
@@ -1118,15 +1263,32 @@ impl Policy {
                     rejected: Vec::new(),
                     rejected_total: 0,
                 };
-                match newest {
+                match judged {
                     None => {
+                        if let Some(rule) = transfers.get(kind.as_str()) {
+                            let offered =
+                                Self::newest(evaluator, require, kind, target, Source::Transfer);
+                            if let Some(e) = offered.filter(|e| e.result == "pass") {
+                                result.evidence_ids.push(e.id.clone());
+                                result.transferred.push(Transferred {
+                                    kind: kind.clone(),
+                                    target: (*target).to_owned(),
+                                    evidence_id: e.id.clone(),
+                                    tree: e.transferred_from.clone(),
+                                    rule: rule.clone(),
+                                });
+                                continue;
+                            }
+                        }
                         let mut missing = need(Vec::new());
                         let rejected: Vec<Rejected> = evaluator
                             .input
                             .evidence
                             .iter()
                             .rev()
-                            .filter(|e| e.kind == *kind && e.target == *target)
+                            .filter(|e| {
+                                Source::Judged.holds(e) && e.kind == *kind && e.target == *target
+                            })
                             .map(|e| Rejected {
                                 evidence_id: e.id.clone(),
                                 why: self.rejection(require, e).to_owned(),

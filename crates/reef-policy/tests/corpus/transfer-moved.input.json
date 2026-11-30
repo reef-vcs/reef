@@ -1,0 +1,18 @@
+{
+  "change": {"id": "x1", "commit": "c", "tree": "s1", "state": "queued", "paths": ["src/lib.rs"],
+             "files": [{"path": "src/lib.rs", "status": "modified", "lines_added": 3, "lines_removed": 1, "size": 40}],
+             "lines_added": 3, "lines_removed": 1},
+  "landing": {"destination": "main", "destination_commit": "c0", "rebased": true},
+  "batch": {"id": "bat_0000000000000001", "size": 2, "position": 1, "tree": "t2", "commit": "trial"},
+  "evidence": [
+    {"id": "ev-test", "kind": "test", "result": "pass", "added_at": 20,
+     "key": {"status": "bound", "identity": "ci-main", "identity_id": "idn_00000000000000c1", "identity_kind": "ci", "actor": "executor"}}
+  ],
+  "transfer": {"tree": "s1", "tested_tree": "t2", "changed": ["rustfmt.toml"], "changed_total": 1,
+    "evidence": [
+      {"id": "ev-lint", "kind": "lint", "result": "pass", "added_at": 10,
+       "key": {"status": "bound", "identity": "ci-main", "identity_id": "idn_00000000000000c1", "identity_kind": "ci", "actor": "executor"}},
+      {"id": "ev-fmt", "kind": "fmt", "result": "pass", "added_at": 11,
+       "key": {"status": "bound", "identity": "ci-main", "identity_id": "idn_00000000000000c1", "identity_kind": "ci", "actor": "executor"}}
+    ]}
+}
