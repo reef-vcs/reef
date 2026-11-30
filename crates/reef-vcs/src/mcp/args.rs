@@ -229,9 +229,9 @@ pub(super) struct Explain {
     pub(super) workspace: Option<String>,
     /// A file, repository-relative; or give `symbol`.
     pub(super) path: Option<String>,
-    /// `N` or `N-M`, 1-based [default: the whole file].
+    /// `N` or `N-M`, 1-based; default the whole file.
     pub(super) lines: Option<String>,
-    /// [default: `@` in a workspace, else `trunk()`].
+    /// Default `@` in a workspace, else `trunk()`.
     pub(super) revision: Option<String>,
     /// Symbol, `Class#method()` suffix, or name.
     pub(super) symbol: Option<String>,
@@ -241,7 +241,7 @@ pub(super) struct Explain {
     pub(super) models: Option<Vec<String>>,
     /// Only changes written since (RFC 3339).
     pub(super) since: Option<String>,
-    /// Changes for `symbol` [default: 20, at most 100].
+    /// Changes for `symbol`; default 20, at most 100.
     pub(super) page_size: Option<u32>,
 }
 

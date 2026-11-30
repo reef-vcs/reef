@@ -276,7 +276,7 @@ async fn starts_without_a_daemon() {
     command.env_remove("REEF_STATE_DIR");
     let mut mcp = Mcp::start(command).await;
     let listed = mcp.request("tools/list", json!({})).await;
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 28);
     let error = mcp.err("get_status", json!({})).await;
     assert_eq!(error["kind"], "unavailable", "{error}");
     assert_eq!(
@@ -571,7 +571,7 @@ async fn reads() {
         "{explained}"
     );
     let by_symbol = mcp.ok("explain", json!({"symbol": "parse"})).await;
-    assert!(by_symbol["changes"].is_array(), "{by_symbol}");
+    assert!(by_symbol["changes_total"].is_u64(), "{by_symbol}");
     let both = mcp
         .err(
             "explain",
@@ -1479,6 +1479,12 @@ async fn every_tool_result_matches_its_output_schema() {
     call(&mut mcp, "get_change", json!({})).await;
     call(&mut mcp, "get_diff", json!({})).await;
     call(&mut mcp, "read_file", json!({"path": "notes/a.txt"})).await;
+    call(
+        &mut mcp,
+        "explain",
+        json!({"path": "notes/a.txt", "lines": "1"}),
+    )
+    .await;
     call(&mut mcp, "list_files", json!({"path": "notes"})).await;
     let described = call(&mut mcp, "describe_change", json!({"description": "x\n"})).await;
     let op = described["operation"]["id"].as_str().unwrap().to_owned();

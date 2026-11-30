@@ -1014,7 +1014,8 @@ mod tests {
                 "0030_inbox_marks",
                 "0031_inbox_raises",
                 "0032_paired_devices",
-                "0033_landing_priority"
+                "0033_landing_priority",
+                "0036_explain_indexes"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1074,7 +1075,8 @@ mod tests {
                 "0030_inbox_marks",
                 "0031_inbox_raises",
                 "0032_paired_devices",
-                "0033_landing_priority"
+                "0033_landing_priority",
+                "0036_explain_indexes"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
