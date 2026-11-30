@@ -152,6 +152,17 @@ pub(crate) fn effective(base: i64, since: Timestamp, now: Timestamp) -> i64 {
     base + minutes.clamp(0, MAX_AGE)
 }
 
+/// `landing`'s effective priority at `now`: its base plus its age. This is
+/// the one number `queue_key`, `Landing.effective_priority` and the queue's
+/// cursor report, so they cannot disagree.
+pub(crate) fn effective_of(landing: &StoredLanding, now: Timestamp) -> i64 {
+    effective(
+        Priority::of_row(&landing.row).base(),
+        landing.row.created_at,
+        now,
+    )
+}
+
 /// What the worker orders queued landings by at `now`: highest effective
 /// priority, then oldest, then id. `order`, `ListLandings`' `queue_order`
 /// and its cursor all use it.
@@ -160,11 +171,7 @@ pub(crate) fn queue_key(
     now: Timestamp,
 ) -> (std::cmp::Reverse<i64>, Timestamp, String) {
     (
-        std::cmp::Reverse(effective(
-            Priority::of_row(&landing.row).base(),
-            landing.row.created_at,
-            now,
-        )),
+        std::cmp::Reverse(effective_of(landing, now)),
         landing.row.created_at,
         landing.row.id.clone(),
     )
@@ -313,6 +320,30 @@ mod tests {
         order(&mut tied, now);
         let ids: Vec<&str> = tied.iter().map(|landing| landing.row.id.as_str()).collect();
         assert_eq!(ids, ["older", "a", "b"]);
+    }
+
+    // R3.34 review: one effective priority, reported three ways.
+    #[test]
+    fn effective_of_is_the_key_and_the_message() {
+        let now = Timestamp(1_000 * 60_000);
+        let row = landing(
+            "lnd_0000000000000001",
+            0,
+            true,
+            Timestamp(now.0 - 5 * 60_000),
+        );
+        assert_eq!(effective_of(&row, now), 105);
+        assert_eq!(
+            std::cmp::Reverse(effective_of(&row, now)),
+            queue_key(&row, now).0
+        );
+
+        let message = crate::landing::messages::landing_message(&row, false, now);
+        assert_eq!(message.effective_priority, Some(105));
+        assert_eq!(
+            i64::from(message.effective_priority.unwrap_or_default()),
+            effective_of(&row, now)
+        );
     }
 
     // Test 1.

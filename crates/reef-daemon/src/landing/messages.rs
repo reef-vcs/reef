@@ -174,12 +174,7 @@ pub fn landing_message(landing: &StoredLanding, whole: bool, now: Timestamp) -> 
             .collect(),
         priority_rules: row.priority_rules.clone(),
         effective_priority: (row.outcome == Outcome::Queued.as_str()).then(|| {
-            i32::try_from(super::priority::effective(
-                super::priority::Priority::of_row(row).base(),
-                row.created_at,
-                now,
-            ))
-            .unwrap_or(i32::MAX)
+            i32::try_from(super::priority::effective_of(landing, now)).unwrap_or(i32::MAX)
         }),
         created_at: Some(timestamp(row.created_at)),
         finished_at: row.finished_at.map(timestamp),
