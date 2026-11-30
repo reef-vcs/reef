@@ -18,11 +18,12 @@ const PAGE_TITLES: Record<RepoPage, string> = {
   smartlog: "Smartlog",
   workspaces: "Workspaces",
   activity: "Activity",
+  landing: "Landing",
   inbox: "Inbox",
   proposal: "Proposal",
 };
 
-/** The pages that read at an operation; the inbox and a proposal are live (R3.40). */
+/** The pages that read at an operation; landing, the inbox and a proposal are live (R3.34, R3.40). */
 const AT_OPERATION: ReadonlySet<RepoPage> = new Set(["smartlog", "workspaces", "activity"]);
 
 /** A repository's name: the last component of its root. */

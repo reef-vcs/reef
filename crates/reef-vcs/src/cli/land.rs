@@ -171,6 +171,9 @@ struct ListArgs {
     /// Only this change, by id prefix (repeatable).
     #[arg(long = "change", value_name = "ID")]
     changes: Vec<String>,
+    /// Only queued landings, in the order they land (R3.34).
+    #[arg(long, conflicts_with = "outcomes")]
+    queue: bool,
     /// At most this many (0 for all).
     #[arg(long, default_value_t = 50)]
     limit: usize,
@@ -356,6 +359,9 @@ pub(crate) struct Landing {
     /// The `[[priority.rule]]` entries that matched, by index from 0
     /// (R3.21).
     pub(crate) priority_rules: Vec<u32>,
+    /// While queued, its priority with age now: the order it lands in
+    /// (R3.34); null otherwise.
+    pub(crate) effective_priority: Option<i32>,
     /// `blocked`, `queued`, `landed`, `dequeued` or `cancelled`; `waiting`
     /// when the change still waits for evidence the daemon asked executors
     /// for, and nothing was recorded (R3.45).
@@ -423,6 +429,10 @@ pub(crate) struct BriefLanding<'a> {
     /// The push's state, when the destination pushes (R3.17).
     #[serde(skip_serializing_if = "Option::is_none")]
     push: Option<&'a str>,
+    /// While queued, its priority with age now: the order it lands in
+    /// (R3.34).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_priority: Option<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     blocking: Vec<&'a str>,
     /// More about the reason (R3.10: which change of the stack stopped it).
@@ -454,6 +464,7 @@ impl<'a> BriefLanding<'a> {
             reason: landing.reason.as_deref(),
             destination_after: landing.destination_after.as_deref(),
             push: landing.push.as_ref().map(|push| push.state.as_str()),
+            effective_priority: landing.effective_priority,
             blocking: landing
                 .changes
                 .iter()
@@ -525,6 +536,7 @@ pub(crate) fn landing_of(message: &v1::Landing) -> Landing {
         priority: message.priority,
         waiting: reef_client::json::waiting_words(&message.waiting),
         priority_rules: message.priority_rules.clone(),
+        effective_priority: message.effective_priority,
         outcome: word(message.outcome().as_str_name(), "LANDING_OUTCOME_").unwrap_or_default(),
         reason: word(message.reason().as_str_name(), "LANDING_REASON_"),
         batch_id: some(&message.batch_id),
@@ -841,6 +853,7 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<(), CliError> {
                         .map(|outcome| v1::LandingOutcome::from(*outcome).into())
                         .collect(),
                     changes: args.changes.clone(),
+                    queue_order: args.queue,
                     ..ListLandingsRequest::default()
                 },
                 args.limit,
@@ -1047,7 +1060,8 @@ impl TextRender for Landing {
 }
 
 impl TextRow for Landing {
-    const HEADER: &'static [&'static str] = &["LANDING", "OUTCOME", "CHANGE", "TO", "FINISHED"];
+    const HEADER: &'static [&'static str] =
+        &["LANDING", "OUTCOME", "PRIORITY", "CHANGE", "TO", "FINISHED"];
 
     fn row(&self) -> Vec<String> {
         vec![
@@ -1056,6 +1070,8 @@ impl TextRow for Landing {
                 Some(reason) => format!("{} ({reason})", self.outcome),
                 None => self.outcome.clone(),
             },
+            self.effective_priority
+                .map_or_else(|| "-".to_owned(), |priority| priority.to_string()),
             self.changes.first().map_or_else(
                 || "-".to_owned(),
                 |change| short(&change.change_id_reverse_hex),

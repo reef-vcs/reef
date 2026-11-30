@@ -152,22 +152,35 @@ pub(crate) fn effective(base: i64, since: Timestamp, now: Timestamp) -> i64 {
     base + minutes.clamp(0, MAX_AGE)
 }
 
+/// `landing`'s effective priority at `now`: its base plus its age. This is
+/// the one number `queue_key`, `Landing.effective_priority` and the queue's
+/// cursor report, so they cannot disagree.
+pub(crate) fn effective_of(landing: &StoredLanding, now: Timestamp) -> i64 {
+    effective(
+        Priority::of_row(&landing.row).base(),
+        landing.row.created_at,
+        now,
+    )
+}
+
+/// What the worker orders queued landings by at `now`: highest effective
+/// priority, then oldest, then id. `order`, `ListLandings`' `queue_order`
+/// and its cursor all use it.
+pub(crate) fn queue_key(
+    landing: &StoredLanding,
+    now: Timestamp,
+) -> (std::cmp::Reverse<i64>, Timestamp, String) {
+    (
+        std::cmp::Reverse(effective_of(landing, now)),
+        landing.row.created_at,
+        landing.row.id.clone(),
+    )
+}
+
 /// Orders queued landings for the worker: highest effective priority
 /// first, then oldest, then id.
 pub(crate) fn order(landings: &mut [StoredLanding], now: Timestamp) {
-    landings.sort_by(|a, b| {
-        let priority = |landing: &StoredLanding| {
-            effective(
-                Priority::of_row(&landing.row).base(),
-                landing.row.created_at,
-                now,
-            )
-        };
-        priority(b)
-            .cmp(&priority(a))
-            .then(a.row.created_at.cmp(&b.row.created_at))
-            .then(a.row.id.cmp(&b.row.id))
-    });
+    landings.sort_by_cached_key(|landing| queue_key(landing, now));
 }
 
 /// What an executor job is for: a proposal's check or a batch's.
@@ -305,6 +318,59 @@ mod tests {
             landing("older", 0, true, Timestamp(at.0 - minute)),
         ];
         order(&mut tied, now);
+        let ids: Vec<&str> = tied.iter().map(|landing| landing.row.id.as_str()).collect();
+        assert_eq!(ids, ["older", "a", "b"]);
+    }
+
+    // R3.34 review: one effective priority, reported three ways.
+    #[test]
+    fn effective_of_is_the_key_and_the_message() {
+        let now = Timestamp(1_000 * 60_000);
+        let row = landing(
+            "lnd_0000000000000001",
+            0,
+            true,
+            Timestamp(now.0 - 5 * 60_000),
+        );
+        assert_eq!(effective_of(&row, now), 105);
+        assert_eq!(
+            std::cmp::Reverse(effective_of(&row, now)),
+            queue_key(&row, now).0
+        );
+
+        let message = crate::landing::messages::landing_message(&row, false, now);
+        assert_eq!(message.effective_priority, Some(105));
+        assert_eq!(
+            i64::from(message.effective_priority.unwrap_or_default()),
+            effective_of(&row, now)
+        );
+    }
+
+    // Test 1.
+    #[test]
+    fn queue_key_is_the_order() {
+        let now = Timestamp(1_000 * 60_000);
+        let minute = 60_000;
+        let mut landings = [
+            landing("agent-10", 0, false, Timestamp(now.0 - 10 * minute)),
+            landing("person-new", 0, true, now),
+            landing("agent-new", 0, false, now),
+            landing("agent-150", 0, false, Timestamp(now.0 - 150 * minute)),
+        ];
+        landings.sort_by_cached_key(|landing| queue_key(landing, now));
+        let ids: Vec<&str> = landings
+            .iter()
+            .map(|landing| landing.row.id.as_str())
+            .collect();
+        assert_eq!(ids, ["agent-150", "person-new", "agent-10", "agent-new"]);
+
+        let at = Timestamp(now.0 - 2 * minute);
+        let mut tied = [
+            landing("b", 0, true, at),
+            landing("a", 0, true, at),
+            landing("older", 0, true, Timestamp(at.0 - minute)),
+        ];
+        tied.sort_by_cached_key(|landing| queue_key(landing, now));
         let ids: Vec<&str> = tied.iter().map(|landing| landing.row.id.as_str()).collect();
         assert_eq!(ids, ["older", "a", "b"]);
     }

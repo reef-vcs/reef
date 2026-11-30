@@ -4,6 +4,7 @@ use reef_api::v1;
 
 use super::{Outcome, Reason};
 use crate::db::{BatchTrialRow, LandingChangeRow, StoredBatch, StoredLanding};
+use crate::model::Timestamp;
 use crate::service::convert::timestamp;
 
 /// An outcome as the v1 enum.
@@ -134,8 +135,9 @@ fn change_message(
     }
 }
 
-/// A landing as the v1 message; `whole` keeps every evaluation's rules.
-pub fn landing_message(landing: &StoredLanding, whole: bool) -> v1::Landing {
+/// A landing as the v1 message; `whole` keeps every evaluation's rules, and
+/// `now` is the instant its `effective_priority` is read at (R3.34).
+pub fn landing_message(landing: &StoredLanding, whole: bool, now: Timestamp) -> v1::Landing {
     let row = &landing.row;
     v1::Landing {
         id: row.id.clone(),
@@ -171,6 +173,9 @@ pub fn landing_message(landing: &StoredLanding, whole: bool) -> v1::Landing {
             .map(Into::into)
             .collect(),
         priority_rules: row.priority_rules.clone(),
+        effective_priority: (row.outcome == Outcome::Queued.as_str()).then(|| {
+            i32::try_from(super::priority::effective_of(landing, now)).unwrap_or(i32::MAX)
+        }),
         created_at: Some(timestamp(row.created_at)),
         finished_at: row.finished_at.map(timestamp),
         batch_id: row.batch_id.clone().unwrap_or_default(),

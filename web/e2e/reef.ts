@@ -19,9 +19,23 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
 
 const run = promisify(execFile);
+
+/** Nothing scrolls sideways on `page`, scrolled as far right as it goes. */
+export async function noSidewaysScroll(page: Page, where: string) {
+  const widths = await page.evaluate(() => {
+    const y = window.scrollY;
+    window.scrollTo(1_000, y);
+    const scrolled = window.scrollX;
+    window.scrollTo(0, y);
+    const page = document.documentElement;
+    return { scrolled, content: page.scrollWidth, view: page.clientWidth };
+  });
+  expect(widths.scrolled, where).toBe(0);
+  expect(widths.content, where).toBeLessThanOrEqual(widths.view);
+}
 
 /** `web/`. */
 export const WEB_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -239,7 +253,10 @@ export class Reef {
   async writeConfig(listen: string) {
     await writeFile(
       join(this.state, "config.toml"),
-      `[ui]\nlisten = "${listen}"\n\n[watcher]\nbackend = "notify"\n\n[lease]\nheartbeat = "5s"\n`,
+      // A scratch daemon's state is in TMPDIR, and a CI disk or a laptop
+      // shared with other work can be under the 46 GiB floor; the floor is
+      // not what these tests test.
+      `[ui]\nlisten = "${listen}"\n\n[watcher]\nbackend = "notify"\n\n[lease]\nheartbeat = "5s"\n\n[disk]\nfloor = "0"\n`,
     );
   }
 

@@ -6,7 +6,7 @@
 // the inbox, a proposal and its diff, writes nothing, and ends when told.
 import type { Browser, Page } from "@playwright/test";
 import { FreezingProxy } from "./freeze";
-import { expect, freePort, test, type Reef } from "./reef";
+import { expect, freePort, noSidewaysScroll, test, type Reef } from "./reef";
 
 const AGENT = "claude@e2e";
 const LONG = "a_very_long_name_that_no_phone_is_wide_enough_for_".repeat(4);
@@ -69,19 +69,6 @@ async function needYou(reef: Reef) {
       { timeout: 30_000 },
     )
     .toBe(2);
-}
-
-async function noSidewaysScroll(page: Page, where: string) {
-  const widths = await page.evaluate(() => {
-    const y = window.scrollY;
-    window.scrollTo(1_000, y);
-    const scrolled = window.scrollX;
-    window.scrollTo(0, y);
-    const page = document.documentElement;
-    return { scrolled, content: page.scrollWidth, view: page.clientWidth };
-  });
-  expect(widths.scrolled, where).toBe(0);
-  expect(widths.content, where).toBeLessThanOrEqual(widths.view);
 }
 
 /** What iOS would zoom into on focus. */

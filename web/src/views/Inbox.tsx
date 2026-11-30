@@ -6,14 +6,7 @@
 // row, dimmed, until the person shows the new ones. A help request is
 // answered here; everything else opens the page that acts on it. All text an
 // agent wrote is rendered as text (S-262).
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Connection } from "../api/connection";
 import { reefError } from "../api/errors";
 import { device, DEVICE_READS } from "../device";
@@ -25,6 +18,7 @@ import { after } from "../live/backoff";
 import type { FrameScheduler } from "../live/frame";
 import type { Live } from "../live/share";
 import { ErrorView } from "../ui/ErrorView";
+import { Fold } from "../ui/Fold";
 import { useNarrow } from "../ui/narrow";
 import { Link } from "../ui/router";
 import { useElementAnchor } from "../ui/scroll-anchor";
@@ -183,43 +177,6 @@ function Row({
         )}
       </div>
     </li>
-  );
-}
-
-/** A bucket with its heading; `folded`, the heading opens it. */
-function Fold({
-  title,
-  count,
-  folded,
-  open = false,
-  children,
-}: {
-  title: string;
-  count: number | undefined;
-  folded: boolean;
-  /** It holds the item the page was opened at. */
-  open?: boolean;
-  children: ReactNode;
-}) {
-  const heading = (
-    <h2>
-      {title} {count !== undefined && <span className="secondary">({count})</span>}
-    </h2>
-  );
-  return (
-    <section className="inbox-bucket" aria-label={title}>
-      {folded ? (
-        <details open={open}>
-          <summary>{heading}</summary>
-          {children}
-        </details>
-      ) : (
-        <>
-          {heading}
-          {children}
-        </>
-      )}
-    </section>
   );
 }
 

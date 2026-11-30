@@ -2168,3 +2168,24 @@ textarea {
     min-height: 44px;
   }
 }
+
+/* The landing pipeline (R3.34): the inbox's rows and folds, a stage column
+   and cards per batch. */
+.pipeline {
+  max-width: 64rem;
+  margin-bottom: var(--space-6);
+}
+
+.pipeline-batch + .pipeline-batch {
+  margin-top: var(--space-3);
+}
+
+.pipeline-batch > p {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.pipeline-stage {
+  flex: none;
+  min-width: 7rem;
+}

@@ -109,9 +109,16 @@ describe("RepoFrame", () => {
       "Smartlog",
       "Workspaces",
       "Activity",
+      "Landing",
       "Inbox 1",
     ]);
-    expect(links.map((l) => l.getAttribute("aria-current"))).toEqual([null, null, "page", null]);
+    expect(links.map((l) => l.getAttribute("aria-current"))).toEqual([
+      null,
+      null,
+      "page",
+      null,
+      null,
+    ]);
     expect(screen.getByRole("slider")).toBeTruthy();
     expect(await screen.findByRole("table", { name: "Activity" })).toBeTruthy();
   });
@@ -151,6 +158,11 @@ describe("RepoFrame", () => {
       await settle(300);
     });
     expect(screen.queryByRole("slider")).toBeNull();
+    await act(async () => {
+      navigate(`/repos/${REPO}/landing`);
+      await settle(300);
+    });
+    expect(screen.queryByRole("slider")).toBeNull();
   });
 
   it("on a phone, puts the inbox first", async () => {
@@ -160,6 +172,7 @@ describe("RepoFrame", () => {
     const links = within(nav()).getAllByRole("link");
     expect(links.map((l) => l.textContent)).toEqual([
       "Inbox 1",
+      "Landing",
       "Smartlog",
       "Workspaces",
       "Activity",
