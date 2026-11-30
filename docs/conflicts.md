@@ -129,7 +129,7 @@ A **claim** is held by the claiming workspace's provenance session, for as long 
 ### People
 
 - `reef conflict assign <id> --to <workspace>` gives it to that workspace's live session; `--queue` puts it in the queue (an `unowned` one too); `--priority N` reorders it. Any caller that can write may do this; each change records who made it.
-- `reef conflict take <id>` is a person's takeover: the assignment is `taken` by the daemon's default person identity, survives every session's end, and is resolved however that person likes. It is refused through the remote listener and for a caller that names an agent, and is the one change allowed once an assignment has 1,000 events. `reef conflict release <id>` gives it back to the queue.
+- `reef conflict take <id>` is a person's takeover: the assignment is `taken` by the daemon's default person identity, survives every session's end, and is resolved however that person likes. It is refused through the remote listener and for a caller that names or declares an agent (the CLI declares `agent` when the environment names a coding agent and no `REEF_AGENT` is set; `--actor human` overrides), and is the one change allowed once an assignment has 1,000 events. `reef conflict release <id>` gives it back to the queue.
 - An agent that assigns a conflict to a workspace is held to a claim's rules: only a queued conflict.
 
 ### When the conflict goes away
@@ -195,7 +195,7 @@ reef conflict allow <id> --attempts 2        # out of attempts: two more
 reef conflict take <id>                      # or take it over
 ```
 
-The go-ahead is once per conflict and covers its attempts up to the limit; a repository that wants to be asked before every attempt writes `attempts = 1` on its `ask` rule. A person's `reef conflict assign --to` or `--queue` is a go-ahead too, and grants one attempt when none is left. `allow` and `--attempts` are refused to a caller that names an agent and through the remote listener.
+The go-ahead is once per conflict and covers its attempts up to the limit; a repository that wants to be asked before every attempt writes `attempts = 1` on its `ask` rule. A person's `reef conflict assign --to` or `--queue` is a go-ahead too, and grants one attempt when none is left. `allow` and `--attempts` are refused to a caller that names or declares an agent, as `take` is, and through the remote listener.
 
 ### Resolutions
 

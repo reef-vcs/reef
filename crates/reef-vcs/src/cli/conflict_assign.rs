@@ -22,6 +22,7 @@ use serde::Serialize;
 use super::advice::AdviceCtx;
 use super::conflict::clean;
 use super::out::{TextRender, TextRow};
+use super::proposal::{ActorArg, declared_actor};
 use super::scope::{self, Scope, ScopeArgs};
 use super::{CliError, Ctx, Global, RepoArg};
 
@@ -117,6 +118,9 @@ pub(crate) struct AssignArgs {
     /// Refuse if the conflict is no longer this one (its cfl_ id).
     #[arg(long = "expect", value_name = "CONFLICT_ID")]
     expect: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -130,6 +134,9 @@ pub(crate) struct TakeArgs {
     /// Why.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -146,6 +153,9 @@ pub(crate) struct AllowArgs {
     /// Why.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -782,6 +792,7 @@ pub(crate) async fn assign(ctx: &Ctx, args: AssignArgs) -> Result<(), CliError> 
             priority: args.priority,
             reason: reason_of(args.reason),
             caller_workspace: scope.workspace_id(),
+            actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
             ..AssignConflictRequest::default()
         },
     )
@@ -801,6 +812,7 @@ pub(crate) async fn allow(ctx: &Ctx, args: AllowArgs) -> Result<(), CliError> {
             attempts: args.attempts,
             reason: reason_of(args.reason),
             caller_workspace: scope.workspace_id(),
+            actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
             ..AssignConflictRequest::default()
         },
     )
@@ -819,6 +831,7 @@ pub(crate) async fn take(ctx: &Ctx, args: TakeArgs) -> Result<(), CliError> {
             target: Some(v1::assign_conflict_request::Target::Take(true)),
             reason: reason_of(args.reason),
             caller_workspace: scope.workspace_id(),
+            actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
             ..AssignConflictRequest::default()
         },
     )

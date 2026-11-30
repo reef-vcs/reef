@@ -5298,6 +5298,85 @@ async fn conflict_assignment_cli() {
     daemon.stop().await;
 }
 
+/// Runs `reef` in `dir` with an environment that names a coding agent
+/// (R3.44's harness table, `AI_AGENT`) and no agent name.
+async fn under_harness(daemon: &TestDaemon, dir: &Path, args: &[&str]) -> Output {
+    let mut command = reef(daemon, dir);
+    command.env("AI_AGENT", "claude-code_2-1-316_agent");
+    run(command, args).await
+}
+
+/// #458: under a harness with no agent name, `reef conflict take` and
+/// `allow` declare `agent`, so the daemon refuses them as it refuses any
+/// agent; `--actor human` declares a person; `reef conflict assign` and
+/// `reef comment add` record `agent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn conflict_and_comment_commands_declare_agent_under_a_harness() {
+    let (daemon, repo) = fixture().await;
+    daemon.handle.state().assignments.set_grace(Duration::ZERO);
+    let (_a_commit, _b_commit, rebased) = conflicted(&daemon, &repo).await;
+    let root = repo.root.clone();
+    let queue = ok(&daemon, &root, &["-o", "json", "conflict", "queue"]).await;
+    let id = queue[0]["id"].as_str().unwrap().to_owned();
+
+    for (verb, reason) in [
+        ("take", reef_api::error::TAKE_NEEDS_PERSON),
+        ("allow", reef_api::error::ALLOW_NEEDS_PERSON),
+    ] {
+        let refused = under_harness(&daemon, &root, &["-o", "json", "conflict", verb, &id]).await;
+        assert!(!refused.status.success(), "{verb}: {}", stdout(&refused));
+        let error: Value = serde_json::from_str(&stdout(&refused)).unwrap();
+        assert_eq!(error["error"]["reason"], reason, "{error}");
+    }
+
+    let taken = json(
+        &under_harness(
+            &daemon,
+            &root,
+            &["-o", "json", "conflict", "take", &id, "--actor", "human"],
+        )
+        .await,
+    );
+    assert_eq!(taken["assignment"]["state"], "taken", "{taken}");
+    json(
+        &under_harness(
+            &daemon,
+            &root,
+            &["-o", "json", "conflict", "assign", &id, "--priority", "2"],
+        )
+        .await,
+    );
+    let shown = ok(
+        &daemon,
+        &root,
+        &["-o", "json", "conflict", "assignment", &rebased],
+    )
+    .await;
+    let events = shown["events"].as_array().unwrap();
+    let actors: Vec<(&str, &str)> = events
+        .iter()
+        .map(|event| {
+            (
+                event["reason"].as_str().unwrap(),
+                event["by_actor"].as_str().unwrap_or("-"),
+            )
+        })
+        .collect();
+    assert_eq!(actors[actors.len() - 2], ("taken", "human"), "{shown}");
+    assert_eq!(actors[actors.len() - 1].1, "agent", "{shown}");
+
+    let comment = json(
+        &under_harness(
+            &daemon,
+            &root,
+            &["-o", "json", "comment", "add", &rebased, "-m", "a note"],
+        )
+        .await,
+    );
+    assert_eq!(comment["comment"]["author"]["actor"], "agent", "{comment}");
+    daemon.stop().await;
+}
+
 // R3.42 test 12: `reef identity oidc`, `session issue --keyless` and
 // `evidence add --keyless` against the fake Fulcio and Rekor, every output
 // checked against `reef schema`.

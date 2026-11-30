@@ -36,7 +36,7 @@ use super::changes::short;
 use super::conflict::clean;
 use super::input::{Fields, Input, Rules};
 use super::out::{TextRender, TextRow, block};
-use super::proposal::ActorArg;
+use super::proposal::{ActorArg, declared_actor};
 use super::scope::{self, ScopeArgs};
 use super::{CliError, Ctx, Global, Out, connect};
 
@@ -111,7 +111,7 @@ struct AnswerArgs {
     /// Read the answer from a file (`-` for stdin).
     #[arg(short = 'F', long, value_name = "FILE")]
     file: Option<PathBuf>,
-    /// Who you are, as recorded [default: agent when an agent name is set, else human].
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
     #[arg(long, value_enum)]
     actor: Option<ActorArg>,
     #[command(flatten)]
@@ -154,7 +154,7 @@ pub(crate) struct AddArgs {
     /// Refuse unless the revision still names this commit (a full id).
     #[arg(long, value_name = "ID")]
     expected_commit: Option<String>,
-    /// Who you are, as recorded [default: agent when an agent name is set, else human].
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
     #[arg(long, value_enum)]
     actor: Option<ActorArg>,
     /// With --instruction: confirm it now, if its estimate is within the ceilings.
@@ -1042,10 +1042,7 @@ async fn answer(ctx: &Ctx, args: AnswerArgs) -> Result<(), CliError> {
         reply_to: asked.id.clone(),
         kind: v1::CommentKind::Instruction.into(),
         text: answer_text,
-        actor: args
-            .actor
-            .map_or(v1::TransitionActor::Unspecified, v1::TransitionActor::from)
-            .into(),
+        actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         client_session: client_session(None),
         skip_snapshot: true,
         ..CreateCommentRequest::default()
@@ -1161,10 +1158,7 @@ async fn add(ctx: &Ctx, args: AddArgs) -> Result<(), CliError> {
         reply_to: args.reply_to.clone().unwrap_or_default(),
         kind: kind.into(),
         text: body,
-        actor: args
-            .actor
-            .map_or(v1::TransitionActor::Unspecified, v1::TransitionActor::from)
-            .into(),
+        actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         confirm: args.confirm,
         ceilings: args.confirm.then(|| v1::InstructionCeilings {
             max_check_wall_ms: millis(args.max_check_time),

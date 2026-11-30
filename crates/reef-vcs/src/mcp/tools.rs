@@ -1617,6 +1617,7 @@ tool!(ask_for_help, args::AskForHelp, |call, args| {
                 revision: at(args.revision),
                 kind: v1::CommentKind::HelpRequest.into(),
                 text: args.text,
+                actor: v1::TransitionActor::Agent.into(),
                 help: Some(v1::HelpInput {
                     reason: reason.into(),
                     tried: args.tried,
