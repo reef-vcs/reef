@@ -178,6 +178,7 @@ fn a_commuting_change_takes_the_submitted_trees_pass() {
             "{checks:#?}"
         );
     }
+    assert_eq!(evaluation.input.evidence, 1, "{evaluation:#?}");
 }
 
 // 2.

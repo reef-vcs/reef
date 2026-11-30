@@ -282,7 +282,9 @@ pub struct InputSummary {
     pub lines_added: i64,
     /// Lines removed.
     pub lines_removed: i64,
-    /// Evidence objects the policy saw.
+    /// Evidence objects the policy saw on the judged tree. Offered objects
+    /// a `[[transfer]]` rule took are in `evidence_ids` and `transferred`,
+    /// not here (R3.15).
     pub evidence: i64,
     /// Evidence objects left out: not verified, or untrusted over the cap.
     pub evidence_ignored: i64,
@@ -301,7 +303,11 @@ impl InputSummary {
             paths: len(input.change.paths.len()),
             lines_added: input.change.lines_added,
             lines_removed: input.change.lines_removed,
-            evidence: len(input.evidence.len()),
+            evidence: len(input
+                .evidence
+                .iter()
+                .filter(|e| e.transferred_from.is_empty())
+                .count()),
             evidence_ignored: input.evidence_ignored,
             provenance: len(input.provenance.len()),
             conflicted: input.change.conflicted,
