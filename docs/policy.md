@@ -243,7 +243,7 @@ A rule applies when all of these hold:
 4. The daemon compared both trees whole: a tree it could not read, a diff past 100,000 paths, or more than 1,000 relevant changed paths means nothing transfers.
 5. The rule's `when` holds.
 
-Paths compare ASCII case-insensitively, as every policy path does. The comparison is against the tested tree itself, so a later member of the batch that edits a file stops the transfer for a change that did not touch it, and a clean merge of two edits to one file is not enough: neither change's check saw the merged file.
+Paths compare ASCII case-insensitively, as every policy path does. The comparison is against the tested tree itself, so a later member that edits a path the rule's `unchanged` matches stops the transfer, and a clean merge of two edits to one file is not enough: neither change's check saw the merged file. A path no rule watches and the change does not touch stops nothing, so name every file the check reads in `unchanged`.
 
 For each `[[require]]` pair of kind and target:
 
@@ -257,7 +257,7 @@ For each `[[require]]` pair of kind and target:
 
 Trusted means the requirement's own attestor sets, read as they are on the tested tree: key status at witness time, effective presence, self exclusion, and each set's `when`. A transfer rule names kinds, not signers. A failure never transfers, so the executor checks the tested tree and the batch blames by its verdict. Sign-off kinds cannot be named: `[owners]`, a `[[signoff]]`, an `[[independent_tests]]` sign-off and `builtin:resolution` count a sign-off, and a sign-off is a person's reading of one tree. Nothing is copied or re-signed: the object stays on the submitted tree, and the record names it.
 
-Each satisfied pair records its evidence, tree and rule in the evaluation's `transferred`, and `reef landing show` prints `transferred` for a landed change. Several rules may name one kind; the first that applies, in file order, is recorded. A kind no `[[require]]` names, and a `[[transfer]]` under `checks = "proposal"`, load with a warning.
+Each satisfied pair records its evidence, tree and rule in the evaluation's `transferred`, and `reef landing show` prints `transferred` for a landed change. The evaluation's `input.evidence` counts only the objects on the judged tree: a transferred object is in the rule's `evidence_ids` and `transferred`, not in that count. Several rules may name one kind; the first that applies, in file order, is recorded. A kind no `[[require]]` names, and a `[[transfer]]` under `checks = "proposal"`, load with a warning.
 
 Do not name a type check, a build or a test suite. Their verdicts depend on other files, which the tested tree may have moved, and the change's files can be unchanged while what they depend on is not (S-309). To try a rule offline, run `reef policy check --input FILE` with a `transfer` object in the input, as `reef schema policy input` describes.
 
