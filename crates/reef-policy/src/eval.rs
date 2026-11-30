@@ -578,6 +578,27 @@ fn normalize_stack(input: &mut Input) -> Option<String> {
     problem
 }
 
+/// Which tree an evidence object in a tested evaluation is about (R3.15):
+/// the one being judged, or the submitted tree a `[[transfer]]` rule
+/// offers.
+#[derive(Clone, Copy)]
+enum Source {
+    /// On the judged tree.
+    Judged,
+    /// On the submitted tree, offered for transfer.
+    Transfer,
+}
+
+impl Source {
+    /// Whether `e` is an object of this source.
+    fn holds(self, e: &Evidence) -> bool {
+        match self {
+            Source::Judged => e.transferred_from.is_empty(),
+            Source::Transfer => !e.transferred_from.is_empty(),
+        }
+    }
+}
+
 impl Policy {
     /// The presence `key` counts as under this policy (R3.43, ADR 0085):
     /// `user_verified` only when its certificate says so and one pin of its
@@ -1163,6 +1184,32 @@ impl Policy {
         allowed
     }
 
+    /// The newest object of `kind` and `target` that counts for `require`
+    /// on `source`: a `pass` or `fail` from the rule's attestor sets, by
+    /// witness time, a failure winning a tie (review finding 12).
+    fn newest<'a>(
+        evaluator: &'a Evaluator,
+        require: &Require,
+        kind: &str,
+        target: &str,
+        source: Source,
+    ) -> Option<&'a Evidence> {
+        evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| {
+                source.holds(e)
+                    && e.kind == kind
+                    && e.target == target
+                    && (e.result == "pass" || e.result == "fail")
+                    && e.attestors
+                        .iter()
+                        .any(|set| require.attestors.contains(set))
+            })
+            .max_by_key(|e| (e.added_at, e.result == "fail"))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "each pair's newest verdict, then the message"
@@ -1201,22 +1248,7 @@ impl Policy {
             .with_paths(&covered);
         for kind in &require.kinds {
             for target in &targets {
-                // The newest by witness time; at the same millisecond, a
-                // failure wins (review finding 12).
-                let newest = evaluator
-                    .input
-                    .evidence
-                    .iter()
-                    .filter(|e| {
-                        e.transferred_from.is_empty()
-                            && e.kind == *kind
-                            && e.target == *target
-                            && (e.result == "pass" || e.result == "fail")
-                            && e.attestors
-                                .iter()
-                                .any(|set| require.attestors.contains(set))
-                    })
-                    .max_by_key(|e| (e.added_at, e.result == "fail"));
+                let judged = Self::newest(evaluator, require, kind, target, Source::Judged);
                 let need = |ids: Vec<String>| Need {
                     kind: kind.clone(),
                     target: (*target).to_owned(),
@@ -1225,23 +1257,11 @@ impl Policy {
                     rejected: Vec::new(),
                     rejected_total: 0,
                 };
-                match newest {
+                match judged {
                     None => {
                         if let Some(rule) = transfers.get(kind.as_str()) {
-                            let offered = evaluator
-                                .input
-                                .evidence
-                                .iter()
-                                .filter(|e| {
-                                    !e.transferred_from.is_empty()
-                                        && e.kind == *kind
-                                        && e.target == *target
-                                        && (e.result == "pass" || e.result == "fail")
-                                        && e.attestors
-                                            .iter()
-                                            .any(|set| require.attestors.contains(set))
-                                })
-                                .max_by_key(|e| (e.added_at, e.result == "fail"));
+                            let offered =
+                                Self::newest(evaluator, require, kind, target, Source::Transfer);
                             if let Some(e) = offered.filter(|e| e.result == "pass") {
                                 result.evidence_ids.push(e.id.clone());
                                 result.transferred.push(Transferred {
@@ -1261,9 +1281,7 @@ impl Policy {
                             .iter()
                             .rev()
                             .filter(|e| {
-                                e.transferred_from.is_empty()
-                                    && e.kind == *kind
-                                    && e.target == *target
+                                Source::Judged.holds(e) && e.kind == *kind && e.target == *target
                             })
                             .map(|e| Rejected {
                                 evidence_id: e.id.clone(),
