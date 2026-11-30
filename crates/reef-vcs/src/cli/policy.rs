@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use reef_api::v1::{self, EvaluatePolicyRequest, ReadFileRequest};
 use reef_policy::{
     Case, ConflictDecision, Decision, Diagnostic, Evaluation, InputSummary, Need, Policy, RuleKind,
-    RuleResult, SignoffNeed, Status, VerifiedSigner,
+    RuleResult, SignoffNeed, Status, Transferred, VerifiedSigner,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -341,6 +341,10 @@ fn status_word(status: Status) -> &'static str {
 }
 
 /// The rules that are not satisfied, in text.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one block per field of a rule, in a fixed order"
+)]
 pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Result<()> {
     let mut rest = 0;
     for rule in &evaluation.rules {
@@ -381,6 +385,20 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
                 "  failed: {} ({})",
                 need(failed),
                 failed.evidence_ids.join(", ")
+            )?;
+        }
+        for transferred in &rule.transferred {
+            let target = if transferred.target.is_empty() {
+                String::new()
+            } else {
+                format!(":{}", transferred.target)
+            };
+            writeln!(
+                w,
+                "  transferred: {}{target} from the submitted tree {} ({})",
+                transferred.kind,
+                short(&transferred.tree),
+                transferred.rule
             )?;
         }
         if let Some(signoff) = &rule.signoff
@@ -746,6 +764,17 @@ fn rule_of(rule: &v1::PolicyRuleResult) -> RuleResult {
             kinds: s.kinds.clone(),
         }),
         evidence_ids: rule.evidence_ids.clone(),
+        transferred: rule
+            .transferred
+            .iter()
+            .map(|t| Transferred {
+                kind: t.kind.clone(),
+                target: t.target.clone(),
+                evidence_id: t.evidence_id.clone(),
+                tree: t.tree_id.clone(),
+                rule: t.rule.clone(),
+            })
+            .collect(),
     }
 }
 

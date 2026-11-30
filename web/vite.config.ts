@@ -23,7 +23,7 @@ export default defineConfig({
     // which the CSP's 'self' allows.
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },
-    // The app is one file (R3.40).
+    // The app is one file (R3.40), within bundle_budget's 600 KiB (ADR 0100).
     chunkSizeWarningLimit: 614,
   },
   server: {

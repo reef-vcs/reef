@@ -518,6 +518,9 @@ async fn outputs_match_their_schemas() {
     script.json(&lander_dir, &["propose"]).await;
     script.json(&lander_dir, &["land"]).await;
     script.both(&lander_dir, &["landing", "list"]).await;
+    script
+        .both(&lander_dir, &["landing", "list", "--queue"])
+        .await;
     script.both(&lander_dir, &["landing", "show", "@-"]).await;
     // Stacks (R3.10): two changes on `main`, proposed and landed from the
     // upper one.

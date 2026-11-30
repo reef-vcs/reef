@@ -32,6 +32,7 @@ const REPO_PAGES: [string, RepoPage][] = [
   ["/repos/:repo/smartlog", "smartlog"],
   ["/repos/:repo/workspaces", "workspaces"],
   ["/repos/:repo/activity", "activity"],
+  ["/repos/:repo/landing", "landing"],
   ["/repos/:repo/audit", "audit"],
   ["/repos/:repo/inbox", "inbox"],
   ["/repos/:repo/proposals", "inbox"],

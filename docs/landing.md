@@ -7,11 +7,13 @@ reef propose @- -m 'ready'                 # draft -> proposed
 reef land @-                               # judged, queued, landed (waits up to 2m)
 reef land @- --no-wait                     # returns once queued, or refused
 reef landing list [--outcome OUTCOME]...   # newest first
+reef landing list --queue                   # queued, in the order they land
 reef landing show [ID|REV] [--policy]      # one landing, its evaluation in full
 reef landing batches [--open]              # batches, newest first
 reef landing batch [ID|REV]                # one batch: its members and the trees it tested
 reef proposal show [REV]                   # what the daemon is doing about a proposal
 reef policy eval --stack [-r REV]          # what landing a stack would do now
+reef ui                                     # the Landing tab: what is queued, testing and landed
 ```
 
 Nobody has to run `reef land`: the daemon asks executors for the checks a proposal lacks, and lands it once policy allows when the destination's policy says `[landing] automatic = true` ([below](#automatic-landing), [ADR 0081](adr/0081-automatic-landing.md)).
@@ -63,6 +65,8 @@ A change that touches `reef-policy.toml` or `reef-checks.toml` always lands in a
 With `checks = "batch"`, each change is judged twice at landing: its own submitted tree with every rule, as the gate did, and its `[[require]]` rules again over the evidence on the **tested tree**: the head tree, or the prefix bisection lands. Sign-offs, limits, forbidden paths and free rules are about the change and its own tree, and are not judged there.
 
 **The tested tree's evidence counts for every change at or below it.** That is a merge queue's assumption: the trees below the head were not themselves tested, and each landing says which tree was (`reef landing show`: `tested`). Set `batch_max = 1` if every landed tree must be exactly a tested one.
+
+**Evidence transfer** (R3.15, [policy](policy.md#evidence-transfer)): the destination's `[[transfer]]` rules let a member's own verdict for a named kind stand on the tested tree when the member's files, and the rule's `unchanged` files, are the same there. The executor is asked only for what is still missing, so a batch whose members all commute runs only the kinds no rule names. One member that does not commute keeps the job for that kind, and the verdict on the tested tree decides it for every member. `reef landing show` prints `transferred` for a change that took a pair from its submitted tree.
 
 The worker asks an executor only for what is missing. A tree that already has passing trusted evidence (a fast-forward batch of one lands as its own tree, which passed the gate; a tree tested before) needs no job. Otherwise it writes a **trial commit**, a new change on the destination's head whose tree is the tested tree (`reef: batch bat_… prefix 3 of 3 onto main`), and submits one job per evidence kind on it ([executor protocol](executor-protocol.md)). Trial commits show in the log while their batch is open and are abandoned when it ends; `reef op log --kind batch` lists the operations that wrote them.
 
@@ -121,7 +125,7 @@ The number is `human` when a person waits, plus every matching rule's `add`, cla
 
 **The jobs.** A landing job's priority is `4,000 + 2 × effective + stage`, where the stage is 1 for a batch's job and 0 for a proposal's. At equal priority a batch's job is claimed first, one point of priority outranks the stage, and every landing job is above a `reef job submit` at its default 0. A person's later `reef land` of a queued change updates the row's `waiting` at once; a person waiting on evidence marks the change so the automatic pass raises its open proposal jobs. A job is never lowered.
 
-**What shows.** `reef landing show` and `reef proposal show` print it: `priority 150 (a person waits: request, proposal; rules 0, 2)`, or `priority 0` when only an agent waits and no rule matched.
+**What shows.** `reef landing show` and `reef proposal show` print it: `priority 150 (a person waits: request, proposal; rules 0, 2)`, or `priority 0` when only an agent waits and no rule matched. `reef landing list --queue` lists the queue in the worker's order with each landing's `effective_priority`, the number it orders by now.
 
 ## Stacks
 
@@ -204,6 +208,18 @@ automatic = true    # default false
 ```
 
 **The agent is told.** On an automatic destination, when a change comes back for a reason its author can fix (a check failed on its tree, its batch's checks failed with it, it conflicts, it changed after it was proposed, its edits are already there), the daemon writes one instruction ([comments](comments.md)) to the session that proposed it, from a fixed template: what happened, the ids to look at, and what to run. Its author is `reef-landing`. It never quotes a check's output.
+
+## The pipeline in the web UI
+
+`reef ui` opens each repository's **Landing** tab, at `/repos/<repo>/landing`, after Activity on a computer and second on a phone. It reads live and shows three sections:
+
+- **In flight**: the open batch as one card, with its badge (`testing` or `bisecting`), the prefix under test, its checks' jobs from the `job` presence entries, the prefixes it has tested, and its members in chain order. A member is `testing` when its position is at or below the open trial's prefix, `passed` when a passing trial already covered it, and `batched` otherwise. When every job has waited a minute with no executor, the card says so and offers `reef executor run`.
+- **Queued**: the queued changes in no open batch, in the daemon's order, with each one's priority, who waits and agent. A change whose landing names a finished batch is `requeued`. At most 50 are shown, with a count of the rest. Proposals whose own checks are still being collected are counted here, with a link to the inbox.
+- **Recent**: the batches that finished in the last day, newest first, each with its outcome, how many members landed, its message, the operation that wrote it, and each member's result (`landed`, `failed checks`, `requeued`, `returned`, `left`). On a phone this section is folded.
+
+The five words the design's row names are decided from the landing and batch records: **queued** is a queued landing in no open batch, **batched** and **testing** are a member of the open batch above or within the prefix under test, **bisecting** is the open batch's state, and **landed** is a finished batch's member result. Batches are units.
+
+The order is the daemon's, from `ListLandingsRequest.queue_order` and `Landing.effective_priority`, so the page never sorts the queue ([ADR 0100](adr/0100-landing-queue-order-and-web-budget.md)). The page composes `ListLandings`, `ListBatches` and `ListChanges`, reads again on transition, land, batch and undo operations and on a job's claim or end, and polls every 10 s while something is queued or in flight. It adds no stream, so a phone counts the same three per tab ([phone](phone.md)). Every description, agent name and batch message is shown as text, never HTML.
 
 ## Outcomes and reasons
 

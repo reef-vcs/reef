@@ -171,6 +171,9 @@ struct ListArgs {
     /// Only this change, by id prefix (repeatable).
     #[arg(long = "change", value_name = "ID")]
     changes: Vec<String>,
+    /// Only queued landings, in the order they land (R3.34).
+    #[arg(long, conflicts_with = "outcomes")]
+    queue: bool,
     /// At most this many (0 for all).
     #[arg(long, default_value_t = 50)]
     limit: usize,
@@ -356,6 +359,9 @@ pub(crate) struct Landing {
     /// The `[[priority.rule]]` entries that matched, by index from 0
     /// (R3.21).
     pub(crate) priority_rules: Vec<u32>,
+    /// While queued, its priority with age now: the order it lands in
+    /// (R3.34); null otherwise.
+    pub(crate) effective_priority: Option<i32>,
     /// `blocked`, `queued`, `landed`, `dequeued` or `cancelled`; `waiting`
     /// when the change still waits for evidence the daemon asked executors
     /// for, and nothing was recorded (R3.45).
@@ -423,6 +429,10 @@ pub(crate) struct BriefLanding<'a> {
     /// The push's state, when the destination pushes (R3.17).
     #[serde(skip_serializing_if = "Option::is_none")]
     push: Option<&'a str>,
+    /// While queued, its priority with age now: the order it lands in
+    /// (R3.34).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_priority: Option<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     blocking: Vec<&'a str>,
     /// More about the reason (R3.10: which change of the stack stopped it).
@@ -454,6 +464,7 @@ impl<'a> BriefLanding<'a> {
             reason: landing.reason.as_deref(),
             destination_after: landing.destination_after.as_deref(),
             push: landing.push.as_ref().map(|push| push.state.as_str()),
+            effective_priority: landing.effective_priority,
             blocking: landing
                 .changes
                 .iter()
@@ -525,6 +536,7 @@ pub(crate) fn landing_of(message: &v1::Landing) -> Landing {
         priority: message.priority,
         waiting: reef_client::json::waiting_words(&message.waiting),
         priority_rules: message.priority_rules.clone(),
+        effective_priority: message.effective_priority,
         outcome: word(message.outcome().as_str_name(), "LANDING_OUTCOME_").unwrap_or_default(),
         reason: word(message.reason().as_str_name(), "LANDING_REASON_"),
         batch_id: some(&message.batch_id),
@@ -841,6 +853,7 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<(), CliError> {
                         .map(|outcome| v1::LandingOutcome::from(*outcome).into())
                         .collect(),
                     changes: args.changes.clone(),
+                    queue_order: args.queue,
                     ..ListLandingsRequest::default()
                 },
                 args.limit,
@@ -966,6 +979,37 @@ impl TextRender for Landing {
                 pairs.push(("tested", format!("tree {}{commit}", short(tested))));
             }
         }
+        // A stack's changes may have been tested on different trees, so
+        // group the pairs by the tree they came from; one tree prints the
+        // single line it always did.
+        let mut transferred: Vec<(String, Vec<String>)> = Vec::new();
+        for change in &self.changes {
+            let Some(evaluation) = &change.tested_evaluation else {
+                continue;
+            };
+            for t in evaluation.rules.iter().flat_map(|rule| &rule.transferred) {
+                let target = if t.target.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{}", t.target)
+                };
+                let text = format!("{}{target} ({})", t.kind, t.rule);
+                match transferred.iter_mut().find(|(tree, _)| *tree == t.tree) {
+                    Some((_, texts)) => texts.push(text),
+                    None => transferred.push((t.tree.clone(), vec![text])),
+                }
+            }
+        }
+        for (tree, texts) in transferred {
+            pairs.push((
+                "transferred",
+                format!(
+                    "{} from the submitted tree {}",
+                    texts.join(", "),
+                    short(&tree)
+                ),
+            ));
+        }
         if let Some(batch) = &self.batch_id {
             let position = self
                 .changes
@@ -1016,7 +1060,8 @@ impl TextRender for Landing {
 }
 
 impl TextRow for Landing {
-    const HEADER: &'static [&'static str] = &["LANDING", "OUTCOME", "CHANGE", "TO", "FINISHED"];
+    const HEADER: &'static [&'static str] =
+        &["LANDING", "OUTCOME", "PRIORITY", "CHANGE", "TO", "FINISHED"];
 
     fn row(&self) -> Vec<String> {
         vec![
@@ -1025,6 +1070,8 @@ impl TextRow for Landing {
                 Some(reason) => format!("{} ({reason})", self.outcome),
                 None => self.outcome.clone(),
             },
+            self.effective_priority
+                .map_or_else(|| "-".to_owned(), |priority| priority.to_string()),
             self.changes.first().map_or_else(
                 || "-".to_owned(),
                 |change| short(&change.change_id_reverse_hex),
@@ -1341,6 +1388,94 @@ impl TextRow for LandingBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transferred_pair_prints_its_tree() {
+        let tree = "24e853a656d18e6a56efc15c600e50f10a87fe66";
+        let landing = landing_of(&v1::Landing {
+            id: "lnd_0000000000000001".to_owned(),
+            destination: "main".to_owned(),
+            outcome: v1::LandingOutcome::Landed.into(),
+            changes: vec![v1::LandedChange {
+                change_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                tested_tree_id: tree.to_owned(),
+                tested_evaluation: Some(v1::PolicyEvaluation {
+                    rules: vec![v1::PolicyRuleResult {
+                        name: "checks".to_owned(),
+                        kind: v1::PolicyRuleKind::Require.into(),
+                        status: v1::PolicyRuleStatus::Satisfied.into(),
+                        transferred: vec![v1::PolicyTransferredEvidence {
+                            kind: "lint".to_owned(),
+                            tree_id: tree.to_owned(),
+                            rule: "format".to_owned(),
+                            ..v1::PolicyTransferredEvidence::default()
+                        }],
+                        ..v1::PolicyRuleResult::default()
+                    }],
+                    ..v1::PolicyEvaluation::default()
+                }),
+                ..v1::LandedChange::default()
+            }],
+            ..v1::Landing::default()
+        });
+        let mut text = Vec::new();
+        landing.render(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("transferred: lint (format) from the submitted tree 24e853a656d1"),
+            "{text}"
+        );
+        let evaluation = landing.changes[0].tested_evaluation.as_ref().unwrap();
+        let json = serde_json::to_string(evaluation).unwrap();
+        assert!(json.contains("\"transferred\""), "{json}");
+    }
+
+    #[test]
+    fn transferred_pairs_print_their_own_trees() {
+        let first = "24e853a656d18e6a56efc15c600e50f10a87fe66";
+        let second = "8f2c0b7d5e4a39182736455463728190a1b2c3d4";
+        let change = |id: &str, tree: &str| v1::LandedChange {
+            change_id: id.to_owned(),
+            tested_tree_id: tree.to_owned(),
+            tested_evaluation: Some(v1::PolicyEvaluation {
+                rules: vec![v1::PolicyRuleResult {
+                    name: "checks".to_owned(),
+                    kind: v1::PolicyRuleKind::Require.into(),
+                    status: v1::PolicyRuleStatus::Satisfied.into(),
+                    transferred: vec![v1::PolicyTransferredEvidence {
+                        kind: "lint".to_owned(),
+                        tree_id: tree.to_owned(),
+                        rule: "format".to_owned(),
+                        ..v1::PolicyTransferredEvidence::default()
+                    }],
+                    ..v1::PolicyRuleResult::default()
+                }],
+                ..v1::PolicyEvaluation::default()
+            }),
+            ..v1::LandedChange::default()
+        };
+        let landing = landing_of(&v1::Landing {
+            id: "lnd_0000000000000001".to_owned(),
+            destination: "main".to_owned(),
+            outcome: v1::LandingOutcome::Landed.into(),
+            changes: vec![
+                change("0123456789abcdef0123456789abcdef", first),
+                change("fedcba9876543210fedcba9876543210", second),
+            ],
+            ..v1::Landing::default()
+        });
+        let mut text = Vec::new();
+        landing.render(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("transferred: lint (format) from the submitted tree 24e853a656d1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("transferred: lint (format) from the submitted tree 8f2c0b7d5e4a"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn an_empty_landing_advises_withdrawing() {

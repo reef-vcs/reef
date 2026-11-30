@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 53;
+pub const API_REVISION: u32 = 55;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -231,8 +231,12 @@ pub const API_DIGESTS: &[&str] = &[
     "b31d93c5aabfa17652c8dbc0e570fb00b416dc02d3dd9cf22023e6e339e5be1d",
     // R3.21: landing and automatic priority, WaitingReason, after R3.24.
     "595f6443774fccb3cd4d9eb02118729db42e82d417ba51ab3496d836dbfaa55d",
+    // R3.15: PolicyRuleResult.transferred, PolicyTransferredEvidence.
+    "528844518a65f91eb7dc76925b55cdb29d89c186c7bb7e7462902dcf67944cd7",
+    // R3.34: ListLandingsRequest.queue_order, Landing.effective_priority.
+    "31ba6464d209539562eacad85c09d61a250789cb8b69912938980520dc034f23",
     // R3.37: ExplainLines, ExplainChanges, QueryChangesRequest.models.
-    "12e767e9661d22529e5ba8e8bb25046a9f6f272f350c26782abea27651bb4c23",
+    "e4280695d4ad0401c33ea342c5598173ebd0838bed22cfb34f1594112c6b1dff",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -941,6 +945,10 @@ pub mod error {
     /// `GetBatch` naming no batch, or a change that was in none (R3.14).
     /// Metadata: `id` or `change_id`.
     pub const BATCH_NOT_FOUND: &str = "BATCH_NOT_FOUND";
+    /// `ListLandings` with `queue_order` and an outcome other than QUEUED,
+    /// or a finish bound (R3.34). Metadata: `field` (`outcomes` or
+    /// `finished_after`).
+    pub const INVALID_QUEUE_ORDER: &str = "INVALID_QUEUE_ORDER";
     /// `GetConflict` of a revision whose tree has no conflict (R3.25).
     /// Metadata: `commit_id`.
     pub const NOT_CONFLICTED: &str = "NOT_CONFLICTED";

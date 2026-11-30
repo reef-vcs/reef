@@ -161,6 +161,28 @@ pub struct LandingFilter {
     pub finished_after: Option<Timestamp>,
 }
 
+impl LandingFilter {
+    /// Whether `landing` passes, as [`Db::landing_page`]'s SQL selects it.
+    /// A listing that filters in memory, as the queue's order does, uses this
+    /// so the two agree.
+    pub(crate) fn matches(&self, landing: &StoredLanding) -> bool {
+        let row = &landing.row;
+        let destination =
+            self.destinations.is_empty() || self.destinations.contains(&row.destination);
+        let outcome = self.outcomes.is_empty() || self.outcomes.contains(&row.outcome);
+        let change = self.changes.is_empty()
+            || landing.changes.iter().any(|change| {
+                self.changes
+                    .iter()
+                    .any(|prefix| change.change_id.starts_with(prefix.as_str()))
+            });
+        let finished = self
+            .finished_after
+            .is_none_or(|after| row.finished_at.is_some_and(|at| at > after));
+        destination && outcome && change && finished
+    }
+}
+
 const COLUMNS: &str = "repo_id, id, destination, destination_before, destination_after, outcome,
      reason, message, policy_commit, policy_blob, policy_sha256, attempts, enqueue_operation_id,
      operation_id, operation_collected, agent, actor, identity_name, remote_token,

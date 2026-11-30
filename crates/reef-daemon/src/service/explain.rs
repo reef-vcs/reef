@@ -25,7 +25,7 @@ use crate::db::StoredEvidence;
 use crate::error::status;
 use crate::history::HistoryError;
 use crate::landing::messages::landing_message;
-use crate::model::RepoId;
+use crate::model::{RepoId, Timestamp};
 use crate::provenance::summary::{change_records, commit_provenance, timestamp_millis};
 
 /// Changes one `ExplainLines` answer explains.
@@ -133,6 +133,7 @@ fn explain(
 ) -> Result<Vec<(ChangeExplanation, Vec<StoredEvidence>)>, Status> {
     let mut explanations = Vec::with_capacity(subjects.len());
     let mut declared_by_change: Vec<Vec<Declared>> = Vec::with_capacity(subjects.len());
+    let now = Timestamp::now();
     let mut all_shas: Vec<String> = Vec::new();
     for subject in subjects {
         let change = change_records(state, repo, &subject.change_id).map_err(status)?;
@@ -204,7 +205,7 @@ fn explain(
         let mut pinned: Vec<String> = Vec::new();
         let landing = match landing {
             Some(stored) => {
-                let mut message = landing_message(&stored, false);
+                let mut message = landing_message(&stored, false, now);
                 message
                     .changes
                     .retain(|change| change.change_id == subject.change_id);

@@ -15,7 +15,7 @@ pub const CACHE_ENTRIES: usize = 16;
 #[derive(Debug)]
 pub enum Loaded {
     /// It loads.
-    Policy(Box<Policy>),
+    Policy(Arc<Policy>),
     /// It does not, for these reasons.
     Invalid(Vec<Diagnostic>),
 }
@@ -101,7 +101,7 @@ impl Policies {
         }
         self.compiles.fetch_add(1, Ordering::Relaxed);
         let loaded = Arc::new(match Policy::load(bytes) {
-            Ok(policy) => Loaded::Policy(Box::new(policy)),
+            Ok(policy) => Loaded::Policy(Arc::new(policy)),
             Err(diagnostics) => Loaded::Invalid(diagnostics),
         });
         let mut cache = self

@@ -942,6 +942,7 @@ mod tests {
                 ..reef_policy::SignoffNeed::default()
             }),
             evidence_ids: Vec::new(),
+            transferred: Vec::new(),
         }
     }
 

@@ -110,4 +110,6 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0096](0096-landing-queue-priority.md) | Landing queue priority: who waits, an additive `[priority]` table, aging without preemption, and the jobs it reaches | accepted |
 | [0097](0097-independent-test-authorship.md) | Independent test authorship: code and tests from changes with no author in common | accepted |
 | [0098](0098-conflict-backpressure.md) | Conflict backpressure: a change rests on at most `[conflicts] ancestors` unresolved conflicts through Reef | accepted |
+| [0099](0099-evidence-transfer-rules.md) | Evidence transfer rules: a kind's verdict on a change's own tree stands on its batch's tree when the change's files are unchanged there | accepted |
+| [0100](0100-landing-queue-order-and-web-budget.md) | The landing queue's order from the daemon, and the web budget for the rest of Phase 3 | accepted |
 | [0101](0101-audit-and-explain.md) | Audit and explain: jj's annotation at read time, one explanation from Reef's records, and the Audit page | accepted |

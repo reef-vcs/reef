@@ -114,12 +114,15 @@ service LandingService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
-  // A repository's landings, newest first, filtered and paged. Each
+  // A repository's landings, newest first, filtered and paged; or, with
+  // `queue_order`, the queued ones in the order they land (R3.34). Each
   // change's evaluation carries only its decision and source; GetLanding
   // returns it whole.
   //
   // Errors: INVALID_PAGE_TOKEN; a negative `page_size` is INVALID_ARGUMENT;
-  // the repository reasons.
+  // INVALID_ARGUMENT with reason INVALID_QUEUE_ORDER (metadata `field`:
+  // `outcomes` or `finished_after`) when `queue_order` is set with other
+  // outcomes or a finish bound; the repository reasons.
   rpc ListLandings(ListLandingsRequest) returns (ListLandingsResponse) {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = NO_SIDE_EFFECTS;
@@ -347,6 +350,11 @@ message Landing {
   repeated WaitingReason waiting = 26;
   // The [[priority.rule]] entries that matched, by index from 0.
   repeated uint32 priority_rules = 27;
+  // While QUEUED, its priority with age as of the read (R3.21; R3.34):
+  // `priority` plus a point for each whole minute since `created_at`, at
+  // most 1,000 more; what the worker orders the queue by. Unset for every
+  // other outcome.
+  optional int32 effective_priority = 28;
 }
 
 // Whether a destination's landed history is on its git remote (R3.17).
@@ -694,10 +702,17 @@ message ListLandingsRequest {
   repeated string changes = 4;
   // Only landings that finished after this.
   google.protobuf.Timestamp finished_after = 5;
-  // At most this many per page, up to 200; 0 for 50.
+  // At most this many per page: 0 means 100, more than 1,000 means 1,000.
   int32 page_size = 6;
   // A previous response's `next_page_token`.
   string page_token = 7;
+  // Only QUEUED landings, in the order the repository's landing worker
+  // takes them now (R3.21's rule; R3.34): highest `effective_priority`
+  // first, then the oldest, then by id; instead of newest first. Every page
+  // orders at the instant the first page was read, which its token carries.
+  // `destinations` and `changes` still filter; `outcomes` must be empty or
+  // only QUEUED, and `finished_after` unset.
+  bool queue_order = 8;
 }
 
 // A page of landings.
@@ -734,7 +749,7 @@ message ListBatchesRequest {
   bool open_only = 3;
   // Only batches that finished after this (open ones are always listed).
   google.protobuf.Timestamp finished_after = 4;
-  // At most this many per page, up to 200; 0 for 50.
+  // At most this many per page: 0 means 100, more than 1,000 means 1,000.
   int32 page_size = 5;
   // A previous response's `next_page_token`.
   string page_token = 6;
