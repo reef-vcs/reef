@@ -1206,6 +1206,7 @@ impl PolicyService for PolicyHandler {
                 batch: reef_policy::Batch::default(),
                 stack,
                 transfer: reef_policy::Transfer::default(),
+                budget: reef_policy::Budget::default(),
             };
             let policy = if from_request {
                 Source::Text(&request_policy)

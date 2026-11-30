@@ -3,9 +3,9 @@
 //!
 //! - [`format`](mod@format): the file, format version 1: strict TOML tables (owners,
 //!   groups, pinned passkeys, attestor sets, required evidence, limits,
-//!   forbidden paths, sign-off areas, conflict tiers, and evidence transfer
-//!   rules) whose conditions are CEL, plus free CEL rules, loaded into a
-//!   [`Policy`] with a [`Diagnostic`] per problem.
+//!   forbidden paths, sign-off areas, conflict tiers, evidence transfer
+//!   rules and compute budgets) whose conditions are CEL, plus free CEL
+//!   rules, loaded into a [`Policy`] with a [`Diagnostic`] per problem.
 //! - [`input`]: what a policy sees about one change: its paths and files,
 //!   the evidence on its tree with each signer's identity, and its
 //!   provenance.
@@ -50,11 +50,11 @@ pub use eval::{
     Transferred, Unpinned, VerifiedSigner,
 };
 pub use format::{
-    Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER, Diagnostic, HistorySettings,
-    LandingSettings, Message, POLICY_FILES, PRIORITY, Pin, Policy, Presence, Tier, TrailerSet,
-    VERSION, valid_remote_name,
+    BUDGET_SPAN, Budgets, Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER,
+    Diagnostic, HistorySettings, LandingSettings, Message, POLICY_FILES, PRIORITY, Pin, Policy,
+    Presence, Tier, TrailerSet, VERSION, valid_remote_name,
 };
-pub use input::{Batch, Case, ConflictInput, Input, Stack, StackChange, Transfer};
+pub use input::{Batch, Budget, Case, ConflictInput, Input, Stack, StackChange, Transfer};
 pub use origin::Origin;
 pub use priority::PriorityDecision;
 
@@ -70,6 +70,14 @@ pub const BUILTIN_RULES: [&str; 6] = [
     "builtin:owners",
     "builtin:resolution",
 ];
+
+/// The built-in rule that holds a change whose `[budgets]` cap is spent
+/// (R3.20); reported only when the policy has the table.
+pub const BUDGET_RULE: &str = "builtin:budget";
+
+/// The evidence kind a person's raise of a spent compute budget has
+/// (R3.20).
+pub const BUDGET_KIND: &str = "budget";
 
 /// The most touched paths (and files) a policy judges; a larger change is
 /// `builtin:input`'s error, which blocks it.

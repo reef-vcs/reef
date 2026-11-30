@@ -1,0 +1,21 @@
+# Compute budgets (R3.20): CI's tests, and the executor time the landing
+# service may ask for per proposal, per agent and for the repository. The
+# inputs show a spent cap blocking and a person's raise lifting it.
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "checks"
+kinds = ["test"]
+attestors = ["ci"]
+
+[budgets]
+proposal = "1h"
+agent = "2h"
+repository = "4h"

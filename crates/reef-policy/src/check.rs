@@ -130,7 +130,8 @@ impl Shape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     /// A `[[require]]`, `[[forbid]]`, `[[signoff]]` or `[[rule]]`
-    /// expression: `change`, `evidence`, `provenance` and `groups`.
+    /// expression: `change`, `evidence`, `provenance`, `budget` and
+    /// `groups`.
     Change,
     /// An attestor set's `when`: `e` (one evidence object) and `groups`.
     Evidence,
@@ -146,6 +147,7 @@ pub(crate) struct Shapes {
     pub(crate) landing: Shape,
     pub(crate) batch: Shape,
     pub(crate) stack: Shape,
+    pub(crate) budget: Shape,
     pub(crate) groups: Shape,
     pub(crate) e: Shape,
     pub(crate) conflict: Shape,
@@ -166,6 +168,7 @@ pub(crate) fn shapes() -> &'static Shapes {
             landing: field("landing"),
             batch: field("batch"),
             stack: field("stack"),
+            budget: field("budget"),
             groups: Shape::Map(Box::new(Shape::List(Box::new(Shape::Scalar)))),
             e: Shape::of::<Evidence>(),
             conflict: Shape::of::<ConflictInput>(),
@@ -185,6 +188,7 @@ impl Scope {
                 ("landing", &shapes.landing, "landing"),
                 ("batch", &shapes.batch, "batch"),
                 ("stack", &shapes.stack, "stack"),
+                ("budget", &shapes.budget, "budget"),
                 ("groups", &shapes.groups, "groups"),
             ],
             Scope::Evidence => vec![
@@ -380,7 +384,7 @@ impl Checker {
             }
             (
                 Scope::Evidence,
-                "change" | "evidence" | "provenance" | "landing" | "batch" | "stack",
+                "change" | "evidence" | "provenance" | "landing" | "batch" | "stack" | "budget",
             ) => "; an attestor set's `when` sees one evidence object, `e`",
             _ => "",
         };

@@ -1,0 +1,10 @@
+{
+  "change": {"id": "b1", "commit": "c", "tree": "t", "paths": ["src/lib.rs"],
+             "files": [{"path": "src/lib.rs", "status": "modified", "lines_added": 3, "lines_removed": 1, "size": 40}],
+             "lines_added": 3, "lines_removed": 1},
+  "evidence": [
+    {"id": "ev-ci", "kind": "test", "result": "pass", "added_at": 10,
+     "key": {"status": "bound", "identity": "ci-main", "identity_id": "idn_00000000000000c1", "identity_kind": "ci", "actor": "executor"}}
+  ],
+  "budget": {"measured": true, "proposal_ms": 3600000, "agent": "beta", "agent_ms": 3900000, "repository_ms": 14400000}
+}

@@ -208,6 +208,7 @@ fn judge(
         batch: reef_policy::Batch::default(),
         stack: reef_policy::Stack::default(),
         transfer: reef_policy::Transfer::default(),
+        budget: reef_policy::Budget::default(),
     };
     let evaluation = proposed.evaluate(&input);
     // As `EvaluatePolicy` evaluates it, through the cache.

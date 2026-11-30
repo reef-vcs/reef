@@ -2,8 +2,8 @@
 //! `reef policy check --input` reads back as JSON.
 //!
 //! CEL sees [`Input::change`], [`Input::evidence`],
-//! [`Input::provenance`] and [`Input::landing`] as the variables `change`,
-//! `evidence`, `provenance` and `landing`, and the policy's own groups as `groups`. Strings for
+//! [`Input::provenance`], [`Input::landing`] and [`Input::budget`] as the variables `change`,
+//! `evidence`, `provenance`, `landing` and `budget`, and the policy's own groups as `groups`. Strings for
 //! enumerations, integers (`int`, never `uint`) for counts and times in
 //! milliseconds since the Unix epoch, and no `null`: an absent value is an
 //! empty string, zero or an empty list.
@@ -59,6 +59,10 @@ pub struct Input {
     /// not read it; the evaluator moves the evidence it offers into
     /// `evidence`.
     pub transfer: Transfer,
+    /// What the landing service has spent on executor time for this change
+    /// (R3.20): filled at the gate and by `EvaluatePolicy`; empty elsewhere,
+    /// where builtin:budget does not apply.
+    pub budget: Budget,
 }
 
 /// The stack the change lands in (R3.10, R3.24): its changes, bottom first,
@@ -212,6 +216,31 @@ pub struct Transfer {
     pub changed_total: i64,
     /// The verified evidence on `tree`.
     pub evidence: Vec<Evidence>,
+}
+
+/// What the landing service has spent on executor time (R3.20, ADR 0103):
+/// the change's own round, its agent and the repository, as the daemon
+/// measures them at the gate.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Budget")]
+pub struct Budget {
+    /// Whether the daemon measured it: the gate, the automatic service and
+    /// `reef policy eval`; false in a batch's evaluations, in simulation
+    /// and by default.
+    pub measured: bool,
+    /// Executor time charged to this change's current round, in
+    /// milliseconds.
+    pub proposal_ms: i64,
+    /// The agent it counts against: a label, `session:<id>`, or empty for
+    /// a person's proposal.
+    pub agent: String,
+    /// Time charged to that agent in the last 24 hours, in milliseconds; 0
+    /// when `agent` is empty.
+    pub agent_ms: i64,
+    /// Time charged in the repository in the last 24 hours, in
+    /// milliseconds.
+    pub repository_ms: i64,
 }
 
 /// What landing the change does (R3.13, ADR 0064): the destination it

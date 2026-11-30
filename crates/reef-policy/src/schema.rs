@@ -63,6 +63,26 @@ struct File {
     /// Evidence a batch takes from the submitted tree (R3.15).
     #[serde(default)]
     transfer: Vec<Transfer>,
+    /// Executor time the landing service may ask for (R3.20).
+    budgets: Option<Budgets>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "policy.file.Budgets")]
+struct Budgets {
+    /// One proposal, over its round; `"<n>m"` or `"<n>h"`, from `"1m"` to
+    /// `"1000h"`. Absent sets no cap.
+    proposal: Option<String>,
+    /// One agent's proposals, over the last 24 hours. Absent sets no cap.
+    agent: Option<String>,
+    /// The repository's proposals, over the last 24 hours. Absent sets no
+    /// cap.
+    repository: Option<String>,
+    /// `none` or `user_verified`: what a person's raise (kind `budget`)
+    /// needs; default `none`.
+    presence: Option<String>,
 }
 
 #[allow(dead_code)]

@@ -736,6 +736,7 @@ impl Policy {
         rules.push(policy_file(&evaluator.input));
         rules.push(self.signoff(&mut evaluator, &self.owners, RuleKind::Builtin));
         rules.push(resolution(self, &mut evaluator));
+        rules.extend(budget(self, &evaluator));
         for entry in &self.entries {
             let result = match entry {
                 Entry::Require(require) => self.require(&mut evaluator, require, &transfers),
@@ -1009,8 +1010,10 @@ impl Policy {
         // accepts, and the newest of the rest, so junk cannot push trusted
         // evidence out of view (S-94).
         let approvers = approvers();
+        let raisers = self.budgets.map(|caps| raisers(caps.presence));
         let signoffs: Vec<&Signoff> = [&self.owners, &approvers]
             .into_iter()
+            .chain(raisers.as_ref())
             .chain(self.entries.iter().filter_map(|entry| match entry {
                 Entry::Signoff(signoff) => Some(signoff),
                 Entry::IndependentTests(independent) => independent.signoff.as_ref(),
@@ -1061,6 +1064,7 @@ impl Policy {
         let landing = serde_json::to_value(&evaluator.input.landing).unwrap_or_default();
         let batch = serde_json::to_value(&evaluator.input.batch).unwrap_or_default();
         let stack = serde_json::to_value(&evaluator.input.stack).unwrap_or_default();
+        let budget = serde_json::to_value(&evaluator.input.budget).unwrap_or_default();
         let shapes = shapes();
         evaluator.sizes = Sizes::of(&[
             ("change", &change, &shapes.change),
@@ -1069,6 +1073,7 @@ impl Policy {
             ("landing", &landing, &shapes.landing),
             ("batch", &batch, &shapes.batch),
             ("stack", &stack, &shapes.stack),
+            ("budget", &budget, &shapes.budget),
             ("groups", &groups_json, &shapes.groups),
         ]);
         evaluator.context = env::context(vec![
@@ -1078,6 +1083,7 @@ impl Policy {
             ("landing", env::to_value(&evaluator.input.landing)),
             ("batch", env::to_value(&evaluator.input.batch)),
             ("stack", env::to_value(&evaluator.input.stack)),
+            ("budget", env::to_value(&evaluator.input.budget)),
             ("groups", groups_value),
         ]);
         if !problems.is_empty() {
@@ -1599,6 +1605,155 @@ fn approvers() -> Signoff {
         when: None,
         message: String::new(),
     }
+}
+
+/// Who raises a spent compute budget (R3.20, `builtin:budget`): any person,
+/// with `budget` evidence of the `[budgets] presence`.
+fn raisers(presence: Presence) -> Signoff {
+    Signoff {
+        name: crate::BUDGET_RULE.to_owned(),
+        filter: PathFilter {
+            paths: Patterns::empty(),
+            except: Patterns::empty(),
+        },
+        members: Members {
+            anyone: true,
+            ..Members::default()
+        },
+        count: 1,
+        presence,
+        kinds: vec![crate::BUDGET_KIND.to_owned()],
+        when: None,
+        message: String::new(),
+    }
+}
+
+/// `d` in the figures `builtin:budget` reports (R3.20): `45s`, `12m`, `2h`
+/// or `2h 4m`.
+fn span(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let (hours, minutes) = (secs / 3600, (secs % 3600) / 60);
+    match (hours, minutes) {
+        (0, minutes) => format!("{minutes}m"),
+        (hours, 0) => format!("{hours}h"),
+        (hours, minutes) => format!("{hours}h {minutes}m"),
+    }
+}
+
+/// The caps `budget` reaches, with their figures: `proposal 2h 4m of 2h`.
+fn cap_figures(caps: &crate::format::Budgets, budget: &crate::input::Budget) -> Vec<String> {
+    caps.spent(budget)
+        .into_iter()
+        .map(|cap| {
+            let (used, limit) = match cap {
+                "proposal" => (budget.proposal_ms, caps.proposal),
+                "agent" => (budget.agent_ms, caps.agent),
+                _ => (budget.repository_ms, caps.repository),
+            };
+            format!(
+                "{cap} {} of {}",
+                span(used),
+                span(i64::try_from(limit.map_or(0, |limit| limit.as_millis())).unwrap_or(i64::MAX))
+            )
+        })
+        .collect()
+}
+
+/// `builtin:budget` (R3.20): a change whose destination's `[budgets]` cap
+/// its executor time has spent lands only with a person's raise on its
+/// tree.
+fn budget(policy: &Policy, evaluator: &Evaluator) -> Option<RuleResult> {
+    let caps = policy.budgets?;
+    let budget = &evaluator.input.budget;
+    if !budget.measured {
+        return Some(RuleResult::new(
+            crate::BUDGET_RULE,
+            RuleKind::Builtin,
+            Status::NotApplicable,
+        ));
+    }
+    let spent = caps.spent(budget);
+    if spent.is_empty() {
+        let mut figures = Vec::new();
+        if let Some(limit) = caps.proposal {
+            figures.push(format!(
+                "proposal {} of {}",
+                span(budget.proposal_ms),
+                span(ms(limit))
+            ));
+        }
+        if !budget.agent.is_empty()
+            && let Some(limit) = caps.agent
+        {
+            figures.push(format!(
+                "agent {} {} of {}",
+                budget.agent,
+                span(budget.agent_ms),
+                span(ms(limit))
+            ));
+        }
+        if let Some(limit) = caps.repository {
+            figures.push(format!(
+                "repository {} of {}",
+                span(budget.repository_ms),
+                span(ms(limit))
+            ));
+        }
+        return Some(
+            RuleResult::new(crate::BUDGET_RULE, RuleKind::Builtin, Status::Satisfied)
+                .with_message(figures.join(", ")),
+        );
+    }
+    let figures = cap_figures(&caps, budget);
+    let mut result = signed(
+        policy,
+        evaluator,
+        &raisers(caps.presence),
+        RuleKind::Builtin,
+        &[],
+    );
+    if result.status == Status::Satisfied {
+        let who = result
+            .signoff
+            .as_ref()
+            .map(|need| need.signed_by.join(", "))
+            .unwrap_or_default();
+        result.message = format!(
+            "spent ({}); raised for this tree by {who}",
+            figures.join(", ")
+        );
+        return Some(result);
+    }
+    result.missing = spent
+        .iter()
+        .map(|cap| Need {
+            kind: crate::BUDGET_KIND.to_owned(),
+            target: (*cap).to_owned(),
+            ..Need::default()
+        })
+        .collect();
+    let change = match evaluator.input.change.id.as_str() {
+        "" => "<change>",
+        id => id,
+    };
+    let verified = if caps.presence == Presence::UserVerified {
+        " --verified"
+    } else {
+        ""
+    };
+    result.message = format!(
+        "its compute budget is spent: {}; a person raises it for this tree: reef evidence add --kind budget --result pass --actor human -r {change}{verified}",
+        figures.join(", ")
+    );
+    Some(result)
+}
+
+/// `d` in milliseconds, as the input counts time.
+fn ms(d: std::time::Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// `builtin:resolution` (R3.28): a change that resolved a conflict whose
