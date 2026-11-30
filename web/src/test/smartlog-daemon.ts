@@ -19,18 +19,32 @@ import {
   DiffService,
   FileDiffSchema,
   GetDiffResponseSchema,
+  SymbolChangeKind,
   type GetDiffRequest,
 } from "../gen/reef/api/v1/diff_pb";
 import { EvidenceService, ListEvidenceResponseSchema } from "../gen/reef/api/v1/evidence_pb";
 import { FileChangeKind, FileChangeSchema } from "../gen/reef/api/v1/files_pb";
 import {
   ChangeActivitySchema,
+  ChangeExplanationSchema,
   ChangeOutcome,
+  ExplainChangesResponseSchema,
+  ExplainLinesResponseSchema,
+  ExplainedInstructionSchema,
   HistoryChangeSchema,
   HistoryService,
+  LineSpanSchema,
   QueryChangesResponseSchema,
+  SymbolTouchSchema,
   type QueryChangesRequest,
 } from "../gen/reef/api/v1/history_pb";
+import { ConflictSideProvenanceSchema } from "../gen/reef/api/v1/conflicts_pb";
+import { CommentAuthorSchema, CommentSchema } from "../gen/reef/api/v1/comments_pb";
+import { EvidenceResult, EvidenceSchema, SignatureCheck } from "../gen/reef/api/v1/evidence_pb";
+import { LandingOutcome, LandingSchema } from "../gen/reef/api/v1/landing_pb";
+import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
+import { ProvenanceContextSchema, ProvenanceRecordSchema } from "../gen/reef/api/v1/provenance_pb";
+
 import {
   GetIdentityResponseSchema,
   IdentityKind,
@@ -67,6 +81,71 @@ export function hexId(name: string): string {
   let hex = "";
   for (let i = 0; i < name.length; i++) hex += name.charCodeAt(i).toString(16);
   return hex.padEnd(32, "0").slice(0, 32);
+}
+
+/** One explained change for the Audit page's tests. */
+function changeExplanation(changeId: string, subject: string, withRecord: boolean) {
+  return create(ChangeExplanationSchema, {
+    changeId,
+    commitId: changeId.replace(/^./, "c"),
+    subject,
+    outcome: ChangeOutcome.LANDED,
+    provenance: withRecord
+      ? create(ConflictSideProvenanceSchema, {
+          changeId,
+          latestRecord: create(ProvenanceRecordSchema, {
+            id: "r".repeat(64),
+            commitId: changeId.replace(/^./, "c"),
+            changeId,
+            agent: "agent-a",
+            kind: "explicit",
+            context: create(ProvenanceContextSchema, {
+              model: "example/model-y",
+              harness: "claude-code/2.1.332",
+              task: "T-2",
+              instructionSha256: "i".repeat(64),
+            }),
+            signature: SignatureCheck.VALID,
+          }),
+          records: 3n,
+          sessionsTotal: 1,
+        })
+      : undefined,
+    instructions: withRecord
+      ? [
+          create(ExplainedInstructionSchema, {
+            sha256: "i".repeat(64),
+            records: 3,
+            comment: create(CommentSchema, {
+              id: "cmt_0000000000000001",
+              changeId,
+              text: "also handle <b>None</b>",
+              author: create(CommentAuthorSchema, { actor: TransitionActor.HUMAN, agent: "a" }),
+            }),
+          }),
+        ]
+      : [],
+    instructionsTotal: withRecord ? 1 : 0,
+    landing: withRecord
+      ? create(LandingSchema, {
+          id: "lnd_7928c170045c03cc",
+          destination: "main",
+          outcome: LandingOutcome.LANDED,
+          operationId: "op00000000000001",
+          finishedAt: timestampFromMs(1_761_919_380_000),
+        })
+      : undefined,
+    evidence: withRecord
+      ? [
+          create(EvidenceSchema, {
+            evidenceId: "e".repeat(64),
+            kind: "signoff",
+            result: EvidenceResult.PASS,
+          }),
+        ]
+      : [],
+    evidenceTotal: withRecord ? 1 : 0,
+  });
 }
 
 /** What a test may set on a change beyond its ids and edges. */
@@ -119,6 +198,8 @@ export class FakeRepoDaemon {
   readonly statusCalls: GetStatusRequest[] = [];
   readonly diffCalls: GetDiffRequest[] = [];
   readonly historyCalls: QueryChangesRequest[] = [];
+  explainCalls = 0;
+  failExplain: Error | undefined;
   readonly operationCalls: GetOperationRequest[] = [];
   /** Holds each `ListChanges` answer until it resolves. */
   hold: Promise<void> | undefined;
@@ -188,6 +269,24 @@ export class FakeRepoDaemon {
         queryChanges: (request) => {
           this.historyCalls.push(request);
           if (this.failHistory) throw this.failHistory;
+          if (request.symbols.length > 0) {
+            return create(QueryChangesResponseSchema, {
+              changes: ["a".repeat(32), "b".repeat(32)].map((changeId) =>
+                create(HistoryChangeSchema, {
+                  changeId,
+                  outcome: ChangeOutcome.LANDED,
+                  touches: [
+                    create(SymbolTouchSchema, {
+                      symbol: "parse",
+                      name: "parse",
+                      change: SymbolChangeKind.CHANGED,
+                      path: "lib.py",
+                    }),
+                  ],
+                }),
+              ),
+            });
+          }
           return create(QueryChangesResponseSchema, {
             changes: [
               create(HistoryChangeSchema, {
@@ -205,6 +304,44 @@ export class FakeRepoDaemon {
             ],
           });
         },
+        explainLines: () => {
+          if (this.failExplain) throw this.failExplain;
+          const base = changeExplanation("a".repeat(32), "base", false);
+          const changed = changeExplanation("b".repeat(32), "strip x", true);
+          this.explainCalls += 1;
+          return create(ExplainLinesResponseSchema, {
+            commitId: "c".repeat(32),
+            path: "lib.py",
+            lineCount: 2,
+            spans: [
+              create(LineSpanSchema, {
+                startLine: 1,
+                endLine: 1,
+                commitId: "d".repeat(32),
+                changeId: base.changeId,
+                originLine: 1,
+                text: "def parse(x):\n",
+              }),
+              create(LineSpanSchema, {
+                startLine: 2,
+                endLine: 2,
+                commitId: "e".repeat(32),
+                changeId: changed.changeId,
+                originLine: 2,
+                text: "    return x.strip()\n",
+              }),
+            ],
+            changes: [base, changed],
+            changesTotal: 2,
+            atOperation: "op00000000000001",
+          });
+        },
+        explainChanges: (request) =>
+          create(ExplainChangesResponseSchema, {
+            changes: request.changeIds.map((changeId, index) =>
+              changeExplanation(changeId, index === 0 ? "touch" : "strip x", true),
+            ),
+          }),
       });
       service(IdentityService, {
         getIdentity: () =>

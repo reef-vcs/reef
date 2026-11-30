@@ -2168,3 +2168,109 @@ textarea {
     min-height: 44px;
   }
 }
+
+/* ------------------------------------------------- audit (R3.37) */
+.audit {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-4);
+}
+
+.audit-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  align-items: end;
+  grid-column: 1 / -1;
+}
+
+.audit-form label {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.audit-form input {
+  min-width: 10rem;
+  padding: var(--space-1) var(--space-2);
+}
+
+.audit-lines {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.audit-lines table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.audit-lines th,
+.audit-lines td {
+  padding: var(--space-1) var(--space-2);
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+.audit-lines tr[aria-selected="true"] {
+  background: var(--surface-raised);
+}
+
+.audit-lines tr[tabindex="0"] {
+  cursor: pointer;
+  min-height: 44px;
+}
+
+.audit-lines pre {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.audit-card header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.audit-instruction blockquote {
+  margin: var(--space-1) 0;
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--border);
+  white-space: pre-wrap;
+}
+
+.audit-evidence {
+  margin: 0;
+  padding-left: var(--space-4);
+}
+
+.audit-symbol details {
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.audit-symbol summary {
+  min-height: 44px;
+  cursor: pointer;
+}
+
+@media (min-width: 900px) {
+  .audit {
+    grid-template-columns: minmax(0, 1fr) var(--pane-w);
+    align-items: start;
+  }
+
+  .audit-form,
+  .audit .command,
+  .audit > .error {
+    grid-column: 1 / -1;
+  }
+
+  .audit-symbol {
+    grid-column: 1 / -1;
+  }
+}

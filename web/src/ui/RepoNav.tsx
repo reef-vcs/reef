@@ -4,14 +4,15 @@
 // A read at an operation keeps its `at` across the first three; the inbox
 // is read live, and first on a phone (R3.40), where the row scrolls.
 import { activityHref } from "../views/activity-route";
+import { auditHref } from "../views/audit-route";
 import { fleetHref } from "../views/fleet-route";
 import { smartlogHref } from "../views/smartlog-route";
 import { inboxHref } from "../views/inbox-route";
-import { GraphIcon, InboxIcon, LayersIcon, PulseIcon } from "./icons";
+import { GraphIcon, HistoryIcon, InboxIcon, LayersIcon, PulseIcon } from "./icons";
 import { useNarrow } from "./narrow";
 import { Link } from "./router";
 
-export type RepoPage = "smartlog" | "workspaces" | "activity" | "inbox" | "proposal";
+export type RepoPage = "smartlog" | "workspaces" | "activity" | "audit" | "inbox" | "proposal";
 
 export function RepoNav({
   repo,
@@ -67,6 +68,12 @@ export function RepoNav({
         <PulseIcon />
         Activity
       </Link>
+      {!narrow && (
+        <Link to={auditHref({ repo })} current={current === "audit" ? "page" : undefined}>
+          <HistoryIcon />
+          Audit
+        </Link>
+      )}
       {!narrow && inbox}
     </nav>
   );

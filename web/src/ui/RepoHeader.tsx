@@ -18,6 +18,7 @@ const PAGE_TITLES: Record<RepoPage, string> = {
   smartlog: "Smartlog",
   workspaces: "Workspaces",
   activity: "Activity",
+  audit: "Audit",
   inbox: "Inbox",
   proposal: "Proposal",
 };

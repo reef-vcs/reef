@@ -109,9 +109,16 @@ describe("RepoFrame", () => {
       "Smartlog",
       "Workspaces",
       "Activity",
+      "Audit",
       "Inbox 1",
     ]);
-    expect(links.map((l) => l.getAttribute("aria-current"))).toEqual([null, null, "page", null]);
+    expect(links.map((l) => l.getAttribute("aria-current"))).toEqual([
+      null,
+      null,
+      "page",
+      null,
+      null,
+    ]);
     expect(screen.getByRole("slider")).toBeTruthy();
     expect(await screen.findByRole("table", { name: "Activity" })).toBeTruthy();
   });
@@ -164,6 +171,21 @@ describe("RepoFrame", () => {
       "Workspaces",
       "Activity",
     ]);
+  });
+
+  it("opens the audit page from its tab", async () => {
+    window.history.replaceState(null, "", `/repos/${REPO}/audit`);
+    setup();
+    await flush();
+    const links = within(nav()).getAllByRole("link");
+    expect(links.map((l) => l.getAttribute("aria-current"))).toEqual([
+      null,
+      null,
+      null,
+      "page",
+      null,
+    ]);
+    expect(screen.getByLabelText("File")).toBeTruthy();
   });
 
   it("replaces the window when the repository changes", async () => {

@@ -32,6 +32,7 @@ import { clock, dateTime } from "../ui/time";
 import { Time } from "../ui/TimeLabel";
 import { operationSentence } from "../ui/words";
 import { activityHref } from "./activity-route";
+import { auditHref } from "./audit-route";
 import { fleetHref } from "./fleet-route";
 import { proposalHref } from "./proposal-route";
 import { SignOff } from "./SignOff";
@@ -257,9 +258,15 @@ function Files({
                 >
                   {FILE_KINDS[change?.kind ?? FileChangeKind.UNSPECIFIED] ?? "?"}
                 </span>{" "}
-                <span className="mono">
-                  {change?.oldPath ? `${change.oldPath} → ${path}` : path}
-                </span>{" "}
+                {change?.kind === FileChangeKind.DELETED ? (
+                  <span className="mono">
+                    {change.oldPath ? `${change.oldPath} → ${path}` : path}
+                  </span>
+                ) : (
+                  <Link className="mono" to={auditHref({ repo, path, rev: commit })}>
+                    {change?.oldPath ? `${change.oldPath} → ${path}` : path}
+                  </Link>
+                )}{" "}
                 <span className="secondary">
                   {file.binary
                     ? "binary"

@@ -11,6 +11,8 @@ import { RepoHeader } from "../ui/RepoHeader";
 import type { RepoPage } from "../ui/RepoNav";
 import { Activity } from "./Activity";
 import { activityParams } from "./activity-route";
+import { Audit } from "./Audit";
+import { auditParams } from "./audit-route";
 import { Fleet } from "./Fleet";
 import { fleetParams } from "./fleet-route";
 import { Inbox } from "./Inbox";
@@ -57,6 +59,8 @@ export function RepoFrame({
   } else if (page === "proposal") {
     // Proposals are read live: `ListProposals` has no `at_operation`.
     body = <Proposal key={change} {...shared} repo={repo} change={change} />;
+  } else if (page === "audit") {
+    body = <Audit {...shared} window={win} params={auditParams(repo, search)} />;
   } else if (page === "inbox") {
     const item = new URLSearchParams(search).get("item") ?? "";
     body = <Inbox key={item} {...shared} repo={repo} at={at} item={item} />;
