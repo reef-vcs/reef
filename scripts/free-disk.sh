@@ -55,17 +55,13 @@ for arg in "$@"; do
     esac
 done
 
-checkout=$(cd "$(dirname "$0")/.." && pwd -P)
+checkout=$(cd "$(dirname "$0")/.." && env pwd -P)
 own_target=${CARGO_TARGET_DIR:-$checkout/target}
-if [ -d "$own_target" ] && resolved=$(cd "$own_target" 2>/dev/null && pwd -P); then own_target=$resolved; fi
+if [ -d "$own_target" ] && resolved=$(cd "$own_target" 2>/dev/null && env pwd -P); then own_target=$resolved; fi
 
-# lsof escapes non-ASCII bytes in paths under the C locale, which would hide
-# the processes using them.
-if [ "$(uname -s)" = Darwin ]; then utf8=en_US.UTF-8; else utf8=C.UTF-8; fi
-# macOS volumes are case-insensitive by default and lsof prints the case on
-# disk, so paths there compare case-insensitively (which only keeps more).
-fold_case=0
-if [ "$(uname -s)" = Darwin ]; then fold_case=1; fi
+# Paths are compared as bytes. They come from the external pwd (getcwd), which
+# spells them as they are on disk, as lsof and /proc do; bash's builtin pwd
+# keeps the caller's case and Unicode normalization.
 
 # Report lines must not stop the run: on a full disk stdout may be a file there.
 # The external printf, not the builtin: a failed builtin write stays in bash's
@@ -82,7 +78,9 @@ if [ ${#roots[@]} -eq 0 ]; then
 fi
 
 free_space() {
-    say '%s\n' "$(df -h "$checkout" 2>/dev/null | awk 'NR == 2 { print "free: " $4 " of " $2 " on " $NF }' || true)"
+    local line
+    line=$(df -h "$checkout" 2>/dev/null | awk 'NR == 2 { print "free: " $4 " of " $2 " on " $NF }' || true)
+    if [ -n "$line" ]; then say '%s\n' "$line"; fi
 }
 
 is_cargo_target() {
@@ -100,11 +98,13 @@ holds_source() {
 # build), one per line: "<pid>\t<command>\t<kind>\t<path>".
 held_paths() {
     local target=$1 lock pattern
-    if command -v lsof >/dev/null; then
+    # lsof on macOS, run in a UTF-8 locale so it does not escape non-ASCII
+    # bytes; /proc elsewhere, which needs no locale.
+    if [ "$(uname -s)" = Darwin ]; then
         {
-            LC_ALL=$utf8 lsof -nP -w -d cwd,txt -F pcfn 2>/dev/null || true
+            LC_ALL=en_US.UTF-8 lsof -nP -w -d cwd,txt -F pcfn 2>/dev/null || true
             for lock in "$target"/*/.cargo-lock "$target"/*/*/.cargo-lock; do
-                if [ -e "$lock" ]; then LC_ALL=$utf8 lsof -nP -w -F pcfn -- "$lock" 2>/dev/null || true; fi
+                if [ -e "$lock" ]; then LC_ALL=en_US.UTF-8 lsof -nP -w -F pcfn -- "$lock" 2>/dev/null || true; fi
             done
         } | awk '
             /^p/ { pid = substr($0, 2) }
@@ -128,10 +128,20 @@ held_paths() {
 # uses it. Fails closed: an empty process list or a failed check counts as in
 # use. A pipe, not a here-string or temp file, so it still works on a full disk.
 in_use() {
-    local target=$1 out status=0
-    out=$(held_paths "$target" | awk -F '\t' -v t="$target/" -v c="$(dirname "$target")/" -v fold=$fold_case '
-        BEGIN { if (fold) { t = tolower(t); c = tolower(c) } }
-        { seen++; path = $4 "/"; if (fold) path = tolower(path) }
+    local target=$1 out status=0 t c
+    t=$target/ c=$(dirname "$target")/
+    case $t in
+        *[[:cntrl:]]*)
+            echo "its path has control characters, which the process list escapes"
+            return 0
+            ;;
+    esac
+    # lsof prints a backslash in a path as two.
+    if [ "$(uname -s)" = Darwin ]; then t=${t//\\/\\\\} c=${c//\\/\\\\}; fi
+    # Paths reach awk through the environment: -v would process backslashes.
+    out=$(held_paths "$target" | T=$t C=$c awk -F '\t' '
+        BEGIN { t = ENVIRON["T"]; c = ENVIRON["C"] }
+        { seen++; path = $4 "/" }
         !found && (substr(path, 1, length(t)) == t ||
             ($3 == "cwd" && $2 ~ /^(cargo|rustc|cargo-nextest|nextest)$/ &&
                 substr(path, 1, length(c)) == c)) { print $2 " pid " $1; found = 1 }
@@ -154,24 +164,16 @@ size_of() {
     du -sh "$1" 2>/dev/null | cut -f1 || true
 }
 
-same_path() {
-    if [ $fold_case = 1 ]; then
-        [ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ]
-    else
-        [ "$1" = "$2" ]
-    fi
-}
-
 targets() {
     if is_cargo_target "$own_target"; then printf '%s\n' "$own_target"; fi
     local root
     for root in "${roots[@]}"; do
         [ -d "$root" ] || continue
-        find "$(cd "$root" && pwd -P)" -xdev \
+        find "$(cd "$root" && env pwd -P)" -xdev \
             \( -name node_modules -o -name .git -o -name .jj -o -name '*.upper' -o -name '*.work' \) -prune \
             -o -type d -name target -prune -print 2>/dev/null || true
     done | while IFS= read -r t; do
-        if ! same_path "$t" "$own_target" && is_cargo_target "$t"; then printf '%s\n' "$t"; fi
+        if [ "$t" != "$own_target" ] && is_cargo_target "$t"; then printf '%s\n' "$t"; fi
     done | sort -u
 }
 
@@ -183,7 +185,8 @@ while IFS= read -r t; do
     idle=$other_idle_minutes idle_text="24 hours"
     if [ "$t" = "$own_target" ]; then idle=$own_idle_minutes idle_text="$own_idle_minutes minutes"; fi
     size=$(size_of "$t")
-    if source=$(holds_source "$t") && [ -n "$source" ]; then
+    source=$(holds_source "$t") || source=${source:-"the source check failed"}
+    if [ -n "$source" ]; then
         say 'keep          %6s  %s  (holds source: %s)\n' "$size" "$t" "$source"
     elif user=$(in_use "$t"); then
         say 'keep          %6s  %s  (in use: %s)\n' "$size" "$t" "$user"
