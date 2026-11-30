@@ -547,7 +547,7 @@ pub(super) fn change(info: &ChangeInfo) -> v1::Change {
     }
 }
 
-fn signature(signature: &SignatureInfo) -> v1::Signature {
+pub(crate) fn signature(signature: &SignatureInfo) -> v1::Signature {
     v1::Signature {
         name: signature.name.clone(),
         email: signature.email.clone(),

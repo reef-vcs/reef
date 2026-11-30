@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 54;
+pub const API_REVISION: u32 = 55;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -235,6 +235,8 @@ pub const API_DIGESTS: &[&str] = &[
     "528844518a65f91eb7dc76925b55cdb29d89c186c7bb7e7462902dcf67944cd7",
     // R3.34: ListLandingsRequest.queue_order, Landing.effective_priority.
     "31ba6464d209539562eacad85c09d61a250789cb8b69912938980520dc034f23",
+    // R3.37: ExplainLines, ExplainChanges, QueryChangesRequest.models.
+    "e4280695d4ad0401c33ea342c5598173ebd0838bed22cfb34f1594112c6b1dff",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -387,8 +389,9 @@ pub mod error {
     /// set. Metadata: `path`, `edit_index`, `occurrences`.
     pub const TEXT_NOT_UNIQUE: &str = "TEXT_NOT_UNIQUE";
     /// A file larger than a text replacement reads or writes (16 MiB), or
-    /// edits holding more than 64 MiB of content in all. Metadata: `path`,
-    /// `edit_index`, `size`.
+    /// edits holding more than 64 MiB of content in all, or a file
+    /// `ExplainLines` would annotate over 1 MiB (R3.37; metadata `path`,
+    /// `size`). Metadata: `path`, `edit_index`, `size`.
     pub const FILE_TOO_LARGE: &str = "FILE_TOO_LARGE";
     /// An edit at or under a shared store's mount in `reef.toml`. Metadata:
     /// `path`, `mount`, `edit_index`.
@@ -1176,6 +1179,9 @@ pub mod error {
     pub const FETCH_DISABLED: &str = "FETCH_DISABLED";
     /// `FetchGitRemote` through the remote listener (#259).
     pub const REMOTE_FETCH_DENIED: &str = "REMOTE_FETCH_DENIED";
+    /// An `ExplainLines` range outside the file, or ending before it starts
+    /// (R3.37). Metadata: `path`, `start_line`, `end_line`, `line_count`.
+    pub const INVALID_LINES: &str = "INVALID_LINES";
 
     /// A status with `code` and `message` whose details carry `detail`.
     pub fn status(code: tonic::Code, message: String, detail: &v1::ErrorDetail) -> tonic::Status {

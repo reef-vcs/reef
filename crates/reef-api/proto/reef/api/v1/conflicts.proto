@@ -225,9 +225,10 @@ message ConflictSource {
   google.protobuf.Timestamp committed_at = 6;
 }
 
-// Who produced a side: R3.04's records of the side's change, re-verified at
-// this read. Only a VERIFIED side carries one, and a response reads the
-// records of at most 64 changes.
+// Who produced a commit: R3.04's records of its change, re-verified at this
+// read. A conflict's VERIFIED side carries one (R3.25), as does an explained
+// change (R3.37, `ChangeExplanation`). A response reads the records of at
+// most 64 changes.
 message ConflictSideProvenance {
   // The change the records are of.
   string change_id = 1;

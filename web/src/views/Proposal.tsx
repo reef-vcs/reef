@@ -13,7 +13,7 @@ import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } fr
 import { client, type Connection } from "../api/connection";
 import { device } from "../device";
 import { CommentKind, HelpState } from "../gen/reef/api/v1/comment_event_pb";
-import { EvidenceResult, type Evidence } from "../gen/reef/api/v1/evidence_pb";
+import type { Evidence } from "../gen/reef/api/v1/evidence_pb";
 import { IdentityStatus } from "../gen/reef/api/v1/identity_pb";
 import { ChangeService, type ProposalEntry } from "../gen/reef/api/v1/changes_pb";
 import { LifecycleState, TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
@@ -36,7 +36,7 @@ import { FailureView } from "../ui/FailureView";
 import { reverseHex, shortId } from "../ui/ids";
 import { Link } from "../ui/router";
 import { Time } from "../ui/TimeLabel";
-import { plural } from "../ui/words";
+import { plural, RESULT_WORDS } from "../ui/words";
 import {
   accept,
   acceptBlocked,
@@ -79,12 +79,6 @@ function reviewedOf(entry: ProposalEntry): Reviewed {
 function subjectOf(entry: ProposalEntry | undefined): string {
   return entry?.change?.description.split("\n")[0]?.trim() ?? "";
 }
-
-const RESULT_WORDS: Partial<Record<EvidenceResult, string>> = {
-  [EvidenceResult.PASS]: "pass",
-  [EvidenceResult.FAIL]: "fail",
-  [EvidenceResult.ERROR]: "error",
-};
 
 const STATUS_WORDS: Partial<Record<IdentityStatus, string>> = {
   [IdentityStatus.EXPIRED]: "its key expired",

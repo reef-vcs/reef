@@ -2,11 +2,11 @@ Reef: a workspace per agent, snapshotted as it writes
 
 Usage: reef <command> [--help]
 
-  ws list   every agent's workspace and how many files it changed
+  ws list   every agent's workspace and its changed files
   here      where you are, and what to run next
   ws run    run a command in a new workspace, then release it
   history   who changed a file or symbol, landed or open
 
-Also: status log show diff describe rebase publish abandon undo op
+Also: status log show diff explain describe rebase publish abandon undo op
 presence file symbols evidence identity provenance guide init mcp schema
 remote repo daemon config. `--help-all` has more.

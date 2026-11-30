@@ -860,6 +860,28 @@ impl Db {
         })
     }
 
+    /// `repo`'s committed instruction comments whose text has one of
+    /// `shas`, newest first; the caller keeps the first row per hash
+    /// (R3.37).
+    pub fn instruction_comments_by_sha(
+        &self,
+        repo: RepoId,
+        shas: &[String],
+    ) -> Result<Vec<CommentRow>, DbError> {
+        let shas = serde_json::to_string(shas).unwrap_or_else(|_| "[]".to_owned());
+        self.with(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {COMMENT_COLUMNS} FROM comments
+                 WHERE repo_id = ?1 AND kind = 'instruction' AND status = 'committed'
+                 AND text_sha256 IN (SELECT value FROM json_each(?2))
+                 ORDER BY created_at DESC, id"
+            ))?;
+            statement
+                .query_map(params![repo, shas], comment_from_row)?
+                .collect::<Result<_, _>>()
+        })
+    }
+
     /// Committed unfinished instructions, of every repository, untouched
     /// since before `before`, oldest first, at most `limit`.
     pub fn stale_instructions(

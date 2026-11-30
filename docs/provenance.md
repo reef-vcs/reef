@@ -83,6 +83,7 @@ reef provenance show --envelope # with the signed envelope and statement
 reef provenance list --change @ # every record of a change, newest first
 reef provenance list --mine     # the workspace's records
 reef ws inspect <ws>            # the session: identity, actor, context, record count
+reef explain src/parser.py --lines 40  # the change behind a line, and its record
 ```
 
 `show` of a commit with no record of its own prints its change's newest record and says so. Every read checks every record again:
@@ -92,7 +93,7 @@ reef ws inspect <ws>            # the session: identity, actor, context, record 
 
 Whom to trust is the repository's [policy](policy.md)'s: a rule can require, for example, that every record of a change is signed and bound.
 
-A conflict reports each side's provenance the same way, by the side's change, with the exact commit's record when it has one ([docs/conflicts.md](conflicts.md#who-wrote-each-side)).
+A conflict reports each side's provenance the same way, by the side's change, with the exact commit's record when it has one ([docs/conflicts.md](conflicts.md#who-wrote-each-side)). `reef explain` joins a line's commit to these records, the instruction text a comment carries and the landing that landed it ([docs/explain.md](explain.md)).
 
 ## Sessions and keys
 

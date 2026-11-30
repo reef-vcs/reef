@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 /// The tools, in `tools/list`'s order.
-const TOOLS: [&str; 27] = [
+const TOOLS: [&str; 28] = [
     "list_repositories",
     "list_workspaces",
     "get_workspace",
@@ -35,6 +35,7 @@ const TOOLS: [&str; 27] = [
     "get_diff",
     "list_operations",
     "query_changes",
+    "explain",
     "get_operation",
     "read_file",
     "list_files",
@@ -228,9 +229,14 @@ async fn handshake_and_tools() {
     // `reef propose` and `reef land` in a shell at the root. R3.32's
     // `ask_for_help` took it to 25,900 (the user's decision 6), with other
     // tools' revision texts shortened to fit: without it an MCP agent that
-    // cannot settle something has no way to reach a person. Raising it
-    // again needs the same argument in that ticket's brief.
-    assert!(bytes <= 25_900, "tools/list is {bytes} bytes");
+    // cannot settle something has no way to reach a person. R3.37's
+    // `explain` took it to 27,200 (the user's decision 3): without it an MCP
+    // agent cannot ask why a line exists except through `jj file annotate`
+    // at the root, and needs six reads for what one answers. Its `until`
+    // and opt-in `text` (so the tool does not return a file's lines unless
+    // asked) took it to 27,355. Raising it again needs the same argument in
+    // that ticket's brief.
+    assert!(bytes <= 27_400, "tools/list is {bytes} bytes");
 }
 
 // 3
@@ -272,7 +278,7 @@ async fn starts_without_a_daemon() {
     command.env_remove("REEF_STATE_DIR");
     let mut mcp = Mcp::start(command).await;
     let listed = mcp.request("tools/list", json!({})).await;
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 28);
     let error = mcp.err("get_status", json!({})).await;
     assert_eq!(error["kind"], "unavailable", "{error}");
     assert_eq!(
@@ -551,6 +557,30 @@ async fn reads() {
         assert!(Instant::now() < deadline, "{history}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    // R3.37: one call explains a line, or the changes that touched a symbol.
+    let explained = mcp
+        .ok("explain", json!({"path": "src/read.txt", "lines": "1-2"}))
+        .await;
+    assert!(
+        explained["spans"]
+            .as_array()
+            .is_some_and(|spans| !spans.is_empty()),
+        "{explained}"
+    );
+    assert!(
+        !explained["changes"].as_array().unwrap().is_empty(),
+        "{explained}"
+    );
+    let by_symbol = mcp.ok("explain", json!({"symbol": "parse"})).await;
+    assert!(by_symbol["changes_total"].is_u64(), "{by_symbol}");
+    let both = mcp
+        .err(
+            "explain",
+            json!({"path": "src/read.txt", "symbol": "parse"}),
+        )
+        .await;
+    assert!(both["message"].is_string(), "{both}");
 
     let hunks = mcp.ok("get_diff", json!({})).await;
     let file = &hunks["files"][0];
@@ -1451,6 +1481,12 @@ async fn every_tool_result_matches_its_output_schema() {
     call(&mut mcp, "get_change", json!({})).await;
     call(&mut mcp, "get_diff", json!({})).await;
     call(&mut mcp, "read_file", json!({"path": "notes/a.txt"})).await;
+    call(
+        &mut mcp,
+        "explain",
+        json!({"path": "notes/a.txt", "lines": "1"}),
+    )
+    .await;
     call(&mut mcp, "list_files", json!({"path": "notes"})).await;
     let described = call(&mut mcp, "describe_change", json!({"description": "x\n"})).await;
     let op = described["operation"]["id"].as_str().unwrap().to_owned();

@@ -158,6 +158,18 @@ pub async fn landed_trunk(repo: &ReadonlyRepo) -> Result<Option<Trunk>, jj_lib::
     })
 }
 
+/// Whether `commit` is an ancestor of `trunk`, the index lookup
+/// `ExplainLines` and `ExplainChanges` make (R3.37).
+pub async fn is_ancestor(
+    repo: &ReadonlyRepo,
+    commit: &CommitIdHex,
+    trunk: &CommitIdHex,
+) -> Result<bool, jj_lib::index::IndexError> {
+    repo.index()
+        .is_ancestor(&commit.to_id(), &trunk.to_id())
+        .await
+}
+
 /// What makes a commit immutable: the head of `immutable()` it is under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImmutableHead {

@@ -578,6 +578,32 @@ impl Db {
             .next())
     }
 
+    /// The newest landing with outcome `landed` that has a `landing_changes`
+    /// row for `change`, preferring the row whose `landed_commit` is
+    /// `commit` (R3.37).
+    pub fn landed_landing_of(
+        &self,
+        repo: RepoId,
+        change: &str,
+        commit: &str,
+    ) -> Result<Option<StoredLanding>, DbError> {
+        let id: Option<String> = self.with(|conn| {
+            conn.query_row(
+                "SELECT l.id FROM landings l
+                 JOIN landing_changes c ON c.repo_id = l.repo_id AND c.landing_id = l.id
+                 WHERE l.repo_id = ?1 AND l.outcome = 'landed' AND c.change_id = ?2
+                 ORDER BY (c.landed_commit = ?3) DESC, l.finished_at DESC, l.id DESC LIMIT 1",
+                params![repo, change, commit],
+                |row| row.get(0),
+            )
+            .optional()
+        })?;
+        match id {
+            Some(id) => self.landing(repo, &id),
+            None => Ok(None),
+        }
+    }
+
     /// The queued landing of `change`, if any.
     pub fn open_landing_of(
         &self,

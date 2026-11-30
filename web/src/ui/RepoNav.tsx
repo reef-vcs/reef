@@ -1,19 +1,22 @@
 // The repository pages' tabs (R2.20; in the app bar since the design pass):
-// Smartlog, Workspaces, Activity, Landing (R3.34) and Inbox (R3.33, in place
-// of R3.31's Proposals), the current one marked; a proposal's page is under
-// the Inbox. A read at an operation keeps its `at` across the first three;
-// the Landing tab reads live after Activity, and the inbox is live and first
-// on a phone (R3.40), where the row scrolls, with Landing second.
+// Smartlog, Workspaces, Activity, Landing (R3.34), Audit (R3.37) and Inbox
+// (R3.33, in place of R3.31's Proposals), the current one marked; a
+// proposal's page is under the Inbox. A read at an operation keeps its `at`
+// across the first three; the Landing and Audit tabs read live, and the
+// inbox is live and first on a phone (R3.40), where the row scrolls, with
+// Landing second.
 import { activityHref } from "../views/activity-route";
+import { auditHref } from "../views/audit-route";
 import { fleetHref } from "../views/fleet-route";
 import { pipelineHref } from "../views/pipeline-route";
 import { smartlogHref } from "../views/smartlog-route";
 import { inboxHref } from "../views/inbox-route";
-import { GraphIcon, InboxIcon, LandingIcon, LayersIcon, PulseIcon } from "./icons";
+import { GraphIcon, HistoryIcon, InboxIcon, LandingIcon, LayersIcon, PulseIcon } from "./icons";
 import { useNarrow } from "./narrow";
 import { Link } from "./router";
 
-export type RepoPage = "smartlog" | "workspaces" | "activity" | "landing" | "inbox" | "proposal";
+export type RepoPage =
+  "smartlog" | "workspaces" | "activity" | "landing" | "audit" | "inbox" | "proposal";
 
 export function RepoNav({
   repo,
@@ -81,6 +84,12 @@ export function RepoNav({
         Activity
       </Link>
       {!narrow && landing}
+      {!narrow && (
+        <Link to={auditHref({ repo })} current={current === "audit" ? "page" : undefined}>
+          <HistoryIcon />
+          Audit
+        </Link>
+      )}
       {!narrow && inbox}
     </nav>
   );

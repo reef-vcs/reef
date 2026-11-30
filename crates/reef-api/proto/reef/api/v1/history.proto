@@ -11,7 +11,12 @@ syntax = "proto3";
 package reef.api.v1;
 
 import "google/protobuf/timestamp.proto";
+import "reef/api/v1/changes.proto";
+import "reef/api/v1/comments.proto";
+import "reef/api/v1/conflicts.proto";
 import "reef/api/v1/diff.proto";
+import "reef/api/v1/evidence.proto";
+import "reef/api/v1/landing.proto";
 import "reef/api/v1/options.proto";
 import "reef/api/v1/symbols.proto";
 
@@ -32,6 +37,43 @@ service HistoryService {
   // for a `changes` value that is not a hex or reverse-hex prefix, or
   // INVALID_PAGE_TOKEN.
   rpc QueryChanges(QueryChangesRequest) returns (QueryChangesResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Why each line of a file is there (R3.37, ADR 0101): jj's annotation of
+  // the file at `revision`, over every ancestor, names the commit that
+  // wrote each line, and each such change is explained as ExplainChanges
+  // explains it, about that commit. Read at the head or `at_operation`; a
+  // revision using `@` snapshots the workspace first unless `skip_snapshot`
+  // or `at_operation` is set. Reads no history index: works with
+  // `[history] enabled = false`.
+  //
+  // Errors: INVALID_ARGUMENT with reason INVALID_LINES (metadata `path`,
+  // `start_line`, `end_line`, `line_count`) for a range that starts at 0,
+  // ends before it starts, or ends past the file; FAILED_PRECONDITION with
+  // reason FILE_TOO_LARGE (metadata `path`, `size`) for a file over 1 MiB
+  // at `revision`; the reasons ReadFile returns for the path and the
+  // revision (INVALID_PATH, PATH_NOT_FOUND, NOT_A_FILE, the revision
+  // reasons); a failed snapshot's own error.
+  rpc ExplainLines(ExplainLinesRequest) returns (ExplainLinesResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // What Reef recorded about each of up to 100 changes (R3.37): its
+  // visible commit's subject and author, whether it landed, R3.04's
+  // provenance records, the instructions those records declared with the
+  // R3.12 comment whose text has each hash, and the R3.13 landing that put
+  // it on its destination with the evidence that landing pinned. Read at
+  // the head. A change with no visible commit is explained from Reef's
+  // records alone.
+  //
+  // Errors: INVALID_ARGUMENT with reason INVALID_CHANGE_ID (metadata
+  // `change`) for an id that is not a full change id in hex or reverse
+  // hex, or with reason INVALID_HISTORY_QUERY (metadata `field`
+  // `change_ids`) for none or more than 100.
+  rpc ExplainChanges(ExplainChangesRequest) returns (ExplainChangesResponse) {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = NO_SIDE_EFFECTS;
   }
@@ -140,6 +182,12 @@ message QueryChangesRequest {
   // token sent with different filters is INVALID_ARGUMENT, reason
   // INVALID_PAGE_TOKEN.
   string page_token = 14;
+  // Changes with a provenance record (R3.04) that declared one of these
+  // models, matched exactly; with `since` and `until`, a record recorded
+  // in that window. At most 100, none empty; one matching more than 10,000
+  // changes is INVALID_ARGUMENT (reason INVALID_HISTORY_QUERY, field
+  // `models`).
+  repeated string models = 15;
 }
 
 // A page of changes, or the counts per group.
@@ -261,4 +309,128 @@ message HistoryCoverage {
   uint32 pending = 4;
   // Symbol touches are computed: the symbol index is on.
   bool symbols = 5;
+}
+
+// ExplainLines's request.
+message ExplainLinesRequest {
+  // The repository; may be empty when `workspace` is named.
+  string repo = 1;
+  // The workspace `@` in `revision` refers to; empty for none.
+  string workspace = 2;
+  // A revision naming one commit. Required.
+  string revision = 3;
+  // The file, repository-relative.
+  string path = 4;
+  // The first line, from 1; 0, with `end_line` 0, for the whole file.
+  uint32 start_line = 5;
+  // The last line, inclusive; 0 for `start_line` alone.
+  uint32 end_line = 6;
+  // Return each span's lines in `LineSpan.text`.
+  bool include_text = 7;
+  // Read at this operation; empty for the head.
+  string at_operation = 8;
+  // Read `@` from the last recorded snapshot instead of snapshotting first.
+  bool skip_snapshot = 9;
+}
+
+// Consecutive lines one commit wrote.
+message LineSpan {
+  // The first line, from 1, in the file at the revision.
+  uint32 start_line = 1;
+  // The last line, inclusive.
+  uint32 end_line = 2;
+  // The commit that wrote them, in hex.
+  string commit_id = 3;
+  // Its change, 32 lowercase hex digits.
+  string change_id = 4;
+  // Where the first of them is in that commit's version of the file, from 1.
+  uint32 origin_line = 5;
+  // The lines with their newlines, with `include_text`; invalid UTF-8 is
+  // replaced.
+  string text = 6;
+}
+
+// ExplainLines's response.
+message ExplainLinesResponse {
+  // The revision's commit.
+  string commit_id = 1;
+  // The file, repository-relative.
+  string path = 2;
+  // How many lines the file has at the revision.
+  uint32 line_count = 3;
+  // The asked-for lines, in order, at most 1,000 spans.
+  repeated LineSpan spans = 4;
+  // More than 1,000 spans: ask again from the line after the last.
+  bool spans_truncated = 5;
+  // Each change the spans name, in order of its first span, at most 50.
+  repeated ChangeExplanation changes = 6;
+  // How many changes the spans name.
+  uint32 changes_total = 7;
+  // The operation the file was read at.
+  string at_operation = 8;
+}
+
+// ExplainChanges's request.
+message ExplainChangesRequest {
+  // The repository.
+  string repo = 1;
+  // Full change ids, hex or reverse hex; 1 to 100.
+  repeated string change_ids = 2;
+}
+
+// ExplainChanges's response.
+message ExplainChangesResponse {
+  // One per distinct id, in request order.
+  repeated ChangeExplanation changes = 1;
+}
+
+// What Reef recorded about one change, about one of its commits (R3.37).
+message ChangeExplanation {
+  // The change, 32 lowercase hex digits.
+  string change_id = 1;
+  // The commit explained: the one that wrote the lines (ExplainLines), or
+  // the change's visible commit, the first of a divergent change's
+  // (ExplainChanges); empty when the change has none.
+  string commit_id = 2;
+  // The commit's description's first line, at most 200 bytes.
+  string subject = 3;
+  // The commit's author; unset when `commit_id` is empty.
+  Signature author = 4;
+  // LANDED when the commit is in `::trunk()` (where trunk has landed);
+  // OPEN when visible otherwise; ABANDONED when the change has no visible
+  // commit (QueryChanges tells abandoned from undone).
+  ChangeOutcome outcome = 5;
+  // R3.04's records of the change, about `commit_id`, re-verified at this
+  // read; unset when the change has none.
+  ConflictSideProvenance provenance = 6;
+  // The instruction hashes the change's verified records declared, of its
+  // newest 200, newest first, at most 10.
+  repeated ExplainedInstruction instructions = 7;
+  // How many distinct hashes those records declared.
+  uint32 instructions_total = 8;
+  // The newest landing that landed the change (R3.13), with only this
+  // change in `changes` and no `push`; unset when none did.
+  Landing landing = 9;
+  // The evidence that landing pinned for the change, without envelopes, at
+  // most 20.
+  repeated Evidence evidence = 10;
+  // How many it pinned.
+  uint32 evidence_total = 11;
+}
+
+// An instruction a change's provenance records declared.
+message ExplainedInstruction {
+  // The declared SHA-256, 64 lowercase hex digits.
+  string sha256 = 1;
+  // How many of the records read declared it.
+  uint32 records = 2;
+  // The first of them.
+  google.protobuf.Timestamp first_recorded_at = 3;
+  // The last of them.
+  google.protobuf.Timestamp last_recorded_at = 4;
+  // The repository's newest instruction comment (R3.12) whose text has
+  // this hash; unset when Reef never held the text, as for a person's
+  // prompt to a harness. A match of hashes: the record's hash is declared
+  // by a client and never verified.
+  Comment comment = 5;
 }

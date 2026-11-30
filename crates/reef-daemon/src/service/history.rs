@@ -11,7 +11,8 @@ use prost::Message as _;
 use prost_types::Timestamp;
 use reef_api::v1::history_service_server::HistoryService;
 use reef_api::v1::{
-    self, ChangeActivity, ChangeGroup, HistoryChange, HistoryCoverage, QueryChangesRequest,
+    self, ChangeActivity, ChangeGroup, ExplainChangesRequest, ExplainChangesResponse,
+    ExplainLinesRequest, ExplainLinesResponse, HistoryChange, HistoryCoverage, QueryChangesRequest,
     QueryChangesResponse, SymbolTouch,
 };
 use reef_lib::jj::oplog::{self, Frontier};
@@ -89,7 +90,7 @@ fn entries(field: &'static str, entries: &[String]) -> Result<Vec<String>, Statu
 #[expect(clippy::too_many_lines, reason = "one check per field")]
 fn query_of(
     state: &AppState,
-    repo: &str,
+    repo_id: crate::model::RepoId,
     request: &QueryChangesRequest,
     page: &PageRequest,
 ) -> Result<Query, Status> {
@@ -130,7 +131,7 @@ fn query_of(
         } else if workspace.starts_with('/') {
             let record = state
                 .manager
-                .resolve_workspace(repo, &workspace)
+                .resolve_workspace(&repo_id.as_hex(), &workspace)
                 .map_err(status)?;
             workspaces.push(record.id.as_hex());
         } else {
@@ -165,6 +166,28 @@ fn query_of(
     }
     let since = request.since.as_ref().map(ms);
     let until = request.until.as_ref().map(ms);
+    let models = entries("models", &request.models)?;
+    let change_ids = if models.is_empty() {
+        None
+    } else {
+        let ids = state
+            .db
+            .changes_with_models(
+                repo_id,
+                &models,
+                since.map(crate::model::Timestamp),
+                until.map(crate::model::Timestamp),
+                10_001,
+            )
+            .map_err(status)?;
+        if ids.len() > 10_000 {
+            return Err(invalid(
+                "models",
+                "matches more than 10,000 changes; narrow it with since or until",
+            ));
+        }
+        Some(ids)
+    };
     if let (Some(since), Some(until)) = (since, until)
         && since > until
     {
@@ -200,6 +223,7 @@ fn query_of(
         agents,
         workspaces,
         changes,
+        change_ids,
         outcomes,
         since,
         until,
@@ -272,6 +296,20 @@ fn change_message(change: query::Row) -> HistoryChange {
 )]
 #[tonic::async_trait]
 impl HistoryService for HistoryHandler {
+    async fn explain_lines(
+        &self,
+        request: Request<ExplainLinesRequest>,
+    ) -> Result<Response<ExplainLinesResponse>, Status> {
+        super::explain::lines(&self.state, request).await
+    }
+
+    async fn explain_changes(
+        &self,
+        request: Request<ExplainChangesRequest>,
+    ) -> Result<Response<ExplainChangesResponse>, Status> {
+        super::explain::changes(&self.state, request).await
+    }
+
     async fn query_changes(
         &self,
         request: Request<QueryChangesRequest>,
@@ -297,7 +335,7 @@ impl HistoryService for HistoryHandler {
         )
         .map_err(status)?;
         let target = target(state, &request.repo, "")?;
-        let query = query_of(state, &target.repo.id.as_hex(), &request, &page)?;
+        let query = query_of(state, target.repo.id, &request, &page)?;
         if !query.symbols.is_empty() && !state.symbols.enabled() {
             return Err(status(SymbolError::Disabled));
         }

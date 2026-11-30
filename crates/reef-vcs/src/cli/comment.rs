@@ -426,7 +426,7 @@ pub(crate) struct Author {
     agent: Option<String>,
     /// `human` or `agent`, as declared.
     #[schemars(schema_with = "actor_schema")]
-    actor: Option<String>,
+    pub(crate) actor: Option<String>,
     /// The operator identity recorded.
     identity: Option<String>,
     /// The provenance session of the workspace the call named.
@@ -590,7 +590,7 @@ pub(crate) struct Comment {
     /// Its SHA-256.
     pub(crate) text_sha256: String,
     /// Who wrote it.
-    author: Option<Author>,
+    pub(crate) author: Option<Author>,
     /// When.
     created_at: Option<String>,
     /// The operation that recorded it.

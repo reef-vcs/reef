@@ -366,6 +366,17 @@ pub(super) const TOOLS: &[ToolDef] = &[
         call: query_changes,
     },
     ToolDef {
+        name: "explain",
+        title: "Explain lines or a symbol",
+        rpc: "/reef.api.v1.HistoryService/ExplainLines",
+        description: "Why lines of a file exist, or which changes touched a symbol: each change's agent, model, task, instruction, landing and evidence. Returns {spans, changes}.",
+        destructive: false,
+        idempotent: false,
+        schema: schema::<args::Explain>,
+        output: output::<crate::cli::explain::Explained>,
+        call: explain,
+    },
+    ToolDef {
         name: "get_operation",
         title: "Get operation",
         rpc: "/reef.api.v1.OperationService/GetOperation",
@@ -877,12 +888,16 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "declared by the harness's hooks and by the server from its environment and the client's initialize, not by a tool call",
     ),
     (
+        "/reef.api.v1.HistoryService/ExplainChanges",
+        "read by the `explain` tool for a symbol and by `reef explain --symbol`",
+    ),
+    (
         "/reef.api.v1.ProvenanceService/GetProvenance",
-        "read by `reef provenance show` and R3.37's explain; tools/list is at its budget (#116)",
+        "read by `reef provenance show`; the `explain` tool carries a change's records; tools/list is at its budget (#116)",
     ),
     (
         "/reef.api.v1.ProvenanceService/ListProvenance",
-        "read by `reef provenance list` and R3.37's explain; tools/list is at its budget (#116)",
+        "read by `reef provenance list`; the `explain` tool carries a change's records; tools/list is at its budget (#116)",
     ),
     (
         "/reef.api.v1.ExecutorService/SubmitJob",
@@ -1251,6 +1266,48 @@ tool!(query_changes, args::QueryChanges, |call, args| {
         history: History::from(&response),
         next_page_token: token(response.next_page_token),
     })
+});
+
+tool!(explain, args::Explain, |call, args| {
+    let ask = crate::cli::explain::Ask::of(args.path, args.symbol)?;
+    let scope = if ask.path.is_some() {
+        call.scope(args.repo.as_ref(), args.workspace.as_ref())
+            .await?
+    } else {
+        call.scope(args.repo.as_ref(), None).await?
+    };
+    let when = |field: &'static str, value: Option<String>| {
+        value
+            .map(|value| {
+                humantime::parse_rfc3339_weak(&value).map_err(|_| {
+                    ToolError::invalid(
+                        field,
+                        format!("{field} {value:?} is not an RFC 3339 time"),
+                        "Pass it as an RFC 3339 time, such as 2026-10-01T00:00:00Z.",
+                    )
+                })
+            })
+            .transpose()
+    };
+    let answer = crate::cli::explain::explain(
+        call.ctx,
+        &scope,
+        crate::cli::explain::Ask {
+            path: ask.path.map(|path| repo_path(&scope, path)),
+            lines: args.lines,
+            revision: args.revision,
+            text: args.text.unwrap_or(false),
+            symbol: ask.symbol,
+            agents: args.agents.unwrap_or_default(),
+            models: args.models.unwrap_or_default(),
+            since: when("since", args.since)?,
+            until: when("until", args.until)?,
+            limit: usize::try_from(page(args.page_size, 20)).unwrap_or(usize::MAX),
+            ..crate::cli::explain::Ask::default()
+        },
+    )
+    .await?;
+    to_value(&answer.explained)
 });
 
 tool!(get_operation, args::GetOperation, |call, args| {
@@ -1971,7 +2028,7 @@ mod tests {
             method(path);
         }
         let names: BTreeSet<&str> = TOOLS.iter().map(|tool| tool.name).collect();
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 28);
     }
 
     #[test]
