@@ -260,6 +260,8 @@ pub struct Caller {
     pub remote: Option<(String, String)>,
     /// The caller's workspace, in hex.
     pub workspace: Option<String>,
+    /// The web UI session the call came through (R3.35).
+    pub web: Option<String>,
 }
 
 impl Caller {
@@ -808,6 +810,7 @@ fn event_of(
         by_session_id: caller.session_id.clone(),
         by_remote_token: caller.remote.as_ref().map(|(id, _)| id.clone()),
         at,
+        by_web_session: caller.web.clone(),
     }
 }
 

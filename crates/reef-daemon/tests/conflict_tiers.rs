@@ -15,25 +15,38 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hyper_util::client::legacy::Client as HttpClient;
+use hyper_util::rt::TokioExecutor;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use reef_api::v1::conflict_service_client::ConflictServiceClient;
 use reef_api::v1::{
     self, AddEvidenceRequest, AssignConflictRequest, ChangeStep, ClaimConflictRequest,
     ClaimInstructionRequest, CommentKind, ConflictAssignment, ConflictAssignmentReason as Reason,
     ConflictAssignmentState as State, ConflictTier, CreateCommentRequest, CreateIdentityRequest,
     CreateWorkspaceRequest, EditFilesRequest, EvaluatePolicyRequest, GetCommentRequest,
-    GetConflictRequest, GetWorkspaceRequest, HelpInput, HelpReason, HelpState,
-    IdentityKind as Kind, InstructionCause, ListConflictAssignmentsRequest, ListOperationsRequest,
-    OperationFilter, OperationKind, PolicyRuleStatus as RuleStatus, SignedEvidence,
-    TransitionActor, Workspace, edit_files_request, file_edit,
+    GetConflictAssignmentRequest, GetConflictRequest, GetWorkspaceRequest, HelpInput, HelpReason,
+    HelpState, IdentityKind as Kind, InstructionCause, ListConflictAssignmentsRequest,
+    ListOperationsRequest, OperationFilter, OperationKind, PolicyRuleStatus as RuleStatus,
+    ReleaseConflictRequest, SignedEvidence, TransitionActor, Workspace, edit_files_request,
+    file_edit,
 };
 use reef_daemon::client::Client;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
+use reef_daemon::testing::{
+    SyntheticRepo, TestDaemon, WebConnector, no_automatic_snapshots, test_settings, web_connector,
+};
 use reef_evidence::session::Actor;
 use reef_evidence::{Claim, Outcome as Verdict, TreeDigest};
 use reef_testing::synth::Preset;
 use serde_json::Map;
+use tonic::body::Body;
+use tonic::codegen::http::Uri;
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
+use tonic::{Request, Status};
+use tonic_web::{GrpcWebClientLayer, GrpcWebClientService};
+use tower::Layer as _;
 
 const OWNERS: &str = "version = 1\n[owners]\nidentities = [\"alice\"]\n";
 
@@ -239,6 +252,153 @@ async fn read_workspace(client: &Client, ws: &Workspace) -> Workspace {
 
 async fn step(client: &Client, ws: &Workspace) -> ChangeStep {
     read_workspace(client, ws).await.step()
+}
+
+// The web page client, copied from `tests/web_review.rs:32-91` (R3.31),
+// which two files use; moving it would put tonic-web's client into the
+// daemon's `testing` module.
+/// Adds `authorization: Bearer <token>`.
+#[derive(Clone)]
+struct Bearer(String, Option<String>);
+
+impl Interceptor for Bearer {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.0).parse().unwrap(),
+        );
+        if let Some(agent) = &self.1 {
+            request
+                .metadata_mut()
+                .insert("reef-agent", agent.parse().unwrap());
+        }
+        Ok(request)
+    }
+}
+
+type Web = InterceptedService<
+    GrpcWebClientService<HttpClient<WebConnector, tonic_web::GrpcWebCall<Body>>>,
+    Bearer,
+>;
+
+/// A page's connection: a web UI session's origin and token.
+#[derive(Clone)]
+struct Page {
+    origin: Uri,
+    token: String,
+    /// A `reef-agent` the page's calls send, which a web call never records.
+    agent: Option<String>,
+}
+
+impl Page {
+    async fn open(client: &Client) -> Page {
+        let session = client.create_web_session(false, "").await.unwrap();
+        let (_, token) = session.session_url.split_once("#session=").unwrap();
+        Page {
+            origin: session.url.parse().unwrap(),
+            token: token.to_owned(),
+            agent: None,
+        }
+    }
+
+    fn service(&self) -> Web {
+        let client = HttpClient::builder(TokioExecutor::new()).build(web_connector());
+        InterceptedService::new(
+            GrpcWebClientLayer::new().layer(client),
+            Bearer(self.token.clone(), self.agent.clone()),
+        )
+    }
+
+    /// The session as the daemon records it: the first 16 hex digits of
+    /// its token's digest.
+    fn session_id(&self) -> String {
+        blake3::hash(self.token.as_bytes()).to_hex()[..16].to_owned()
+    }
+
+    fn conflicts(&self) -> ConflictServiceClient<Web> {
+        ConflictServiceClient::with_origin(self.service(), self.origin.clone())
+    }
+}
+
+fn reason(status: &Status) -> String {
+    reef_daemon::error::detail_of(status)
+        .map(|detail| detail.reason)
+        .unwrap_or_default()
+}
+
+fn rule(status: &Status) -> String {
+    reef_daemon::error::detail_of(status)
+        .and_then(|detail| detail.metadata.get("rule").cloned())
+        .unwrap_or_default()
+}
+
+/// The assignment's events, oldest first, every page.
+async fn events_of(
+    client: &Client,
+    repo: &str,
+    assignment: &str,
+) -> Vec<v1::ConflictAssignmentEvent> {
+    client
+        .get_conflict_assignment(GetConflictAssignmentRequest {
+            repo: repo.to_owned(),
+            assignment: assignment.to_owned(),
+            ..GetConflictAssignmentRequest::default()
+        })
+        .await
+        .unwrap()
+        .events
+}
+
+/// What a page's conflict calls carry.
+fn web_assign(
+    repo: &str,
+    assignment: &str,
+    expected: &str,
+    target: v1::assign_conflict_request::Target,
+) -> AssignConflictRequest {
+    AssignConflictRequest {
+        repo: repo.to_owned(),
+        assignment: assignment.to_owned(),
+        expected_conflict_id: expected.to_owned(),
+        target: Some(target),
+        ..AssignConflictRequest::default()
+    }
+}
+
+/// A commit on `parent` writing `files`, outside the daemon, as the jj CLI
+/// would; its id. Copied from `tests/conflict_assignments.rs:129-170`.
+fn commit_outside(root: &Path, parent: &str, files: &[(&str, &str)]) -> String {
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::repo_path::RepoPathBuf;
+    let repo = load(root);
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let parent =
+        pollster::block_on(store.get_commit_async(&CommitId::try_from_hex(parent).unwrap()))
+            .unwrap();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(parent.tree());
+    for (file, text) in files {
+        let path = RepoPathBuf::from_internal_string(*file).unwrap();
+        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        builder.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let commit = pollster::block_on(
+        tx.repo_mut()
+            .new_commit(vec![parent.id().clone()], tree)
+            .set_description("outside")
+            .write(),
+    )
+    .unwrap();
+    pollster::block_on(tx.commit("outside")).unwrap();
+    commit.id().hex()
 }
 
 fn assign(repo: &str, assignment: &str, actor: TransitionActor) -> AssignConflictRequest {
@@ -532,11 +692,11 @@ async fn policy_changes_refresh_the_tier() {
     assert_eq!(refreshed.state(), State::Assigned, "its attempt goes on");
 
     client
-        .release_conflict(v1::ReleaseConflictRequest {
+        .release_conflict(ReleaseConflictRequest {
             repo: repo.id.clone(),
             workspace: s.b.id.clone(),
             reason: "handing back".to_owned(),
-            ..v1::ReleaseConflictRequest::default()
+            ..ReleaseConflictRequest::default()
         })
         .await
         .unwrap();
@@ -919,6 +1079,7 @@ async fn reconcile_withdraws_after_an_unblock_stamped(
         by_session_id: None,
         by_remote_token: None,
         at,
+        by_web_session: None,
     };
     db.record_assignments(repo_id, vec![(next, event)]).unwrap();
     assert_eq!(
@@ -989,11 +1150,11 @@ async fn a_conflict_blocked_again_asks_again() {
         .unwrap();
     assert_eq!((allowed.state(), allowed.attempts), (State::Assigned, 1));
     client
-        .release_conflict(v1::ReleaseConflictRequest {
+        .release_conflict(ReleaseConflictRequest {
             repo: repo.id.clone(),
             workspace: s.b.id.clone(),
             reason: "could not resolve it".to_owned(),
-            ..v1::ReleaseConflictRequest::default()
+            ..ReleaseConflictRequest::default()
         })
         .await
         .unwrap();
@@ -1051,6 +1212,302 @@ async fn a_late_withdrawal_leaves_a_later_question() {
     assert_eq!(
         help_of(client, &repo.id, &asked.id).await.state(),
         HelpState::Withdrawn
+    );
+    daemon.stop().await;
+}
+
+// R3.35 test 5 (S-334, S-336): a person's takeover through the page is
+// theirs, at the conflict they saw, recorded with the page's session; the
+// page cannot name a workspace or act as an agent; the socket still takes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario in order: each refusal, the takeover, the give-back and the socket"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_takeover_is_a_persons_and_audited() {
+    let (daemon, repo) = fixture("").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    assert_eq!(open.state(), State::Assigned);
+    let page = Page::open(client).await;
+    let take = v1::assign_conflict_request::Target::Take(true);
+
+    for refused in [
+        AssignConflictRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            target: Some(take.clone()),
+            ..AssignConflictRequest::default()
+        },
+        web_assign(
+            &repo.id,
+            &open.id,
+            &open.conflict_id,
+            v1::assign_conflict_request::Target::Workspace(s.b.id.clone()),
+        ),
+        AssignConflictRequest {
+            actor: TransitionActor::Agent.into(),
+            ..web_assign(&repo.id, &open.id, &open.conflict_id, take.clone())
+        },
+    ] {
+        let status = page
+            .conflicts()
+            .assign_conflict(refused.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{refused:?}");
+        assert_eq!(reason(&status), "WEB_ACCESS_DENIED");
+        assert_eq!(rule(&status), "assign");
+    }
+
+    let stale = page
+        .conflicts()
+        .assign_conflict(web_assign(&repo.id, &open.id, "cfl_0000", take.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(reason(&stale), "CONFLICT_CHANGED");
+
+    let taken = page
+        .conflicts()
+        .assign_conflict(web_assign(
+            &repo.id,
+            &open.id,
+            &open.conflict_id,
+            take.clone(),
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!(
+        (taken.state(), taken.reason()),
+        (State::Taken, Reason::Taken)
+    );
+    let events = events_of(client, &repo.id, &open.id).await;
+    let last = events.last().unwrap();
+    assert_eq!(last.by_actor(), TransitionActor::Human, "{last:?}");
+    assert_eq!(
+        last.web.as_ref().map(|web| web.session.as_str()),
+        Some(page.session_id().as_str())
+    );
+    assert_eq!(last.by_remote_token, "");
+
+    let operations = client
+        .list_operations_page(ListOperationsRequest {
+            repo: repo.id.clone(),
+            filter: Some(OperationFilter {
+                changes: vec![open.change_id.clone()],
+                kinds: vec![OperationKind::ConflictAssignment.into()],
+                ..OperationFilter::default()
+            }),
+            page_size: 100,
+            ..ListOperationsRequest::default()
+        })
+        .await
+        .unwrap()
+        .operations;
+    let newest = operations.first().expect("the takeover's operation");
+    assert_eq!(newest.kind(), OperationKind::ConflictAssignment);
+    assert_eq!(
+        newest.web.as_ref().map(|web| web.session.as_str()),
+        Some(page.session_id().as_str())
+    );
+
+    let with_workspace = page
+        .conflicts()
+        .release_conflict(ReleaseConflictRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            workspace: s.b.id.clone(),
+            ..ReleaseConflictRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(with_workspace.code(), tonic::Code::PermissionDenied);
+    assert_eq!(reason(&with_workspace), "WEB_ACCESS_DENIED");
+    assert_eq!(rule(&with_workspace), "give_back");
+
+    let given_back = page
+        .conflicts()
+        .release_conflict(ReleaseConflictRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            ..ReleaseConflictRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!(
+        (given_back.state(), given_back.reason()),
+        (State::Queued, Reason::Released)
+    );
+    let events = events_of(client, &repo.id, &open.id).await;
+    assert_eq!(
+        events
+            .last()
+            .unwrap()
+            .web
+            .as_ref()
+            .map(|web| web.session.as_str()),
+        Some(page.session_id().as_str())
+    );
+
+    let socket_taken = client
+        .assign_conflict(AssignConflictRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            target: Some(take),
+            ..AssignConflictRequest::default()
+        })
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(socket_taken.state(), State::Taken);
+    let events = events_of(client, &repo.id, &open.id).await;
+    assert!(events.last().unwrap().web.is_none(), "{events:#?}");
+    daemon.stop().await;
+}
+
+// R3.35 test 6 (S-334): a page's go-ahead grants an `ask` conflict's first
+// attempt, recorded with the page's session, and more attempts when it is
+// out of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_go_ahead_unblocks_an_ask_conflict() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"ask\"\nattempts = 1\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let blocked = the_one(client, &repo.id).await;
+    assert_eq!(
+        (
+            blocked.state(),
+            blocked.reason(),
+            blocked.attempts,
+            blocked.attempt_limit
+        ),
+        (State::Blocked, Reason::Ask, 0, 1)
+    );
+    let page = Page::open(client).await;
+
+    let allowed = page
+        .conflicts()
+        .assign_conflict(web_assign(
+            &repo.id,
+            &blocked.id,
+            &blocked.conflict_id,
+            v1::assign_conflict_request::Target::Allow(true),
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!((allowed.state(), allowed.attempts), (State::Assigned, 1));
+    assert_eq!(allowed.owner.as_ref().unwrap().workspace_id, s.b.id);
+    let default_person = daemon
+        .handle
+        .state()
+        .identity
+        .default_id()
+        .unwrap()
+        .to_owned();
+    assert_eq!(allowed.go_ahead_identity_id, default_person);
+    let events = events_of(client, &repo.id, &blocked.id).await;
+    assert_eq!(
+        events
+            .last()
+            .unwrap()
+            .web
+            .as_ref()
+            .map(|web| web.session.as_str()),
+        Some(page.session_id().as_str())
+    );
+
+    client
+        .release_conflict(ReleaseConflictRequest {
+            repo: repo.id.clone(),
+            workspace: s.b.id.clone(),
+            ..ReleaseConflictRequest::default()
+        })
+        .await
+        .unwrap();
+    let out = the_one(client, &repo.id).await;
+    assert_eq!(
+        (out.state(), out.reason()),
+        (State::Blocked, Reason::Attempts)
+    );
+
+    let retried = page
+        .conflicts()
+        .assign_conflict(AssignConflictRequest {
+            attempts: Some(2),
+            ..web_assign(
+                &repo.id,
+                &out.id,
+                &out.conflict_id,
+                v1::assign_conflict_request::Target::Allow(true),
+            )
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!(retried.attempt_limit, 3);
+    daemon.stop().await;
+}
+
+// R3.35 test 7: queueing an unowned conflict from the page is a person's
+// go-ahead too, recorded with the page's session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_queue_of_an_unowned_conflict_is_a_go_ahead() {
+    let (daemon, repo) = fixture("").await;
+    let client = &daemon.client;
+    let base = create(client, &repo.id, "base@test", None).await;
+    let trunk = base.commit_id.clone();
+    let first = commit_outside(&repo.root, &trunk, &[("person.txt", "mine\n")]);
+    let second = commit_outside(&repo.root, &trunk, &[("person.txt", "theirs\n")]);
+    rebase(&repo.root, &second, &first);
+    let unowned = the_one(client, &repo.id).await;
+    assert_eq!(
+        (unowned.state(), unowned.reason()),
+        (State::Unowned, Reason::NoOwner)
+    );
+    assert!(unowned.owner.is_none());
+
+    let page = Page::open(client).await;
+    let queued = page
+        .conflicts()
+        .assign_conflict(web_assign(
+            &repo.id,
+            &unowned.id,
+            &unowned.conflict_id,
+            v1::assign_conflict_request::Target::Queue(true),
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!(
+        (queued.state(), queued.reason()),
+        (State::Queued, Reason::Assigned)
+    );
+    assert_ne!(queued.go_ahead_identity_id, "");
+    let events = events_of(client, &repo.id, &unowned.id).await;
+    assert_eq!(
+        events
+            .last()
+            .unwrap()
+            .web
+            .as_ref()
+            .map(|web| web.session.as_str()),
+        Some(page.session_id().as_str())
     );
     daemon.stop().await;
 }
