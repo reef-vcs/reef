@@ -2278,6 +2278,8 @@ pub struct ConflictAssignmentEvent {
     pub by_identity_id: Option<String>,
     /// The remote token the call came through.
     pub by_remote_token: Option<String>,
+    /// The web UI session the call came through (R3.35).
+    pub by_web_session: Option<String>,
     /// When.
     pub at: Option<String>,
 }
@@ -2298,6 +2300,7 @@ impl From<&v1::ConflictAssignmentEvent> for ConflictAssignmentEvent {
             by_agent: text(&event.by_agent),
             by_identity_id: text(&event.by_identity_id),
             by_remote_token: text(&event.by_remote_token),
+            by_web_session: web_caller(event.web.as_ref()),
             at: time(event.at.as_ref()),
         }
     }
