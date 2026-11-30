@@ -965,34 +965,37 @@ impl TextRender for Landing {
                     .unwrap_or_default();
                 pairs.push(("tested", format!("tree {}{commit}", short(tested))));
             }
-            if let Some(evaluation) = &change.tested_evaluation {
-                let transferred: Vec<&reef_policy::Transferred> = evaluation
-                    .rules
-                    .iter()
-                    .flat_map(|rule| &rule.transferred)
-                    .collect();
-                if let Some(first) = transferred.first() {
-                    let pairs_text = transferred
-                        .iter()
-                        .map(|t| {
-                            let target = if t.target.is_empty() {
-                                String::new()
-                            } else {
-                                format!(":{}", t.target)
-                            };
-                            format!("{}{target} ({})", t.kind, t.rule)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    pairs.push((
-                        "transferred",
-                        format!(
-                            "{pairs_text} from the submitted tree {}",
-                            short(&first.tree)
-                        ),
-                    ));
+        }
+        // A stack's changes may have been tested on different trees, so
+        // group the pairs by the tree they came from; one tree prints the
+        // single line it always did.
+        let mut transferred: Vec<(String, Vec<String>)> = Vec::new();
+        for change in &self.changes {
+            let Some(evaluation) = &change.tested_evaluation else {
+                continue;
+            };
+            for t in evaluation.rules.iter().flat_map(|rule| &rule.transferred) {
+                let target = if t.target.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{}", t.target)
+                };
+                let text = format!("{}{target} ({})", t.kind, t.rule);
+                match transferred.iter_mut().find(|(tree, _)| *tree == t.tree) {
+                    Some((_, texts)) => texts.push(text),
+                    None => transferred.push((t.tree.clone(), vec![text])),
                 }
             }
+        }
+        for (tree, texts) in transferred {
+            pairs.push((
+                "transferred",
+                format!(
+                    "{} from the submitted tree {}",
+                    texts.join(", "),
+                    short(&tree)
+                ),
+            ));
         }
         if let Some(batch) = &self.batch_id {
             let position = self
@@ -1409,6 +1412,53 @@ mod tests {
         let evaluation = landing.changes[0].tested_evaluation.as_ref().unwrap();
         let json = serde_json::to_string(evaluation).unwrap();
         assert!(json.contains("\"transferred\""), "{json}");
+    }
+
+    #[test]
+    fn transferred_pairs_print_their_own_trees() {
+        let first = "24e853a656d18e6a56efc15c600e50f10a87fe66";
+        let second = "8f2c0b7d5e4a39182736455463728190a1b2c3d4";
+        let change = |id: &str, tree: &str| v1::LandedChange {
+            change_id: id.to_owned(),
+            tested_tree_id: tree.to_owned(),
+            tested_evaluation: Some(v1::PolicyEvaluation {
+                rules: vec![v1::PolicyRuleResult {
+                    name: "checks".to_owned(),
+                    kind: v1::PolicyRuleKind::Require.into(),
+                    status: v1::PolicyRuleStatus::Satisfied.into(),
+                    transferred: vec![v1::PolicyTransferredEvidence {
+                        kind: "lint".to_owned(),
+                        tree_id: tree.to_owned(),
+                        rule: "format".to_owned(),
+                        ..v1::PolicyTransferredEvidence::default()
+                    }],
+                    ..v1::PolicyRuleResult::default()
+                }],
+                ..v1::PolicyEvaluation::default()
+            }),
+            ..v1::LandedChange::default()
+        };
+        let landing = landing_of(&v1::Landing {
+            id: "lnd_0000000000000001".to_owned(),
+            destination: "main".to_owned(),
+            outcome: v1::LandingOutcome::Landed.into(),
+            changes: vec![
+                change("0123456789abcdef0123456789abcdef", first),
+                change("fedcba9876543210fedcba9876543210", second),
+            ],
+            ..v1::Landing::default()
+        });
+        let mut text = Vec::new();
+        landing.render(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("transferred: lint (format) from the submitted tree 24e853a656d1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("transferred: lint (format) from the submitted tree 8f2c0b7d5e4a"),
+            "{text}"
+        );
     }
 
     #[test]
