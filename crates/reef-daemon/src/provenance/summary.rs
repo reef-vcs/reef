@@ -53,7 +53,7 @@ pub(crate) fn change_records(
 }
 
 /// Unix milliseconds of `time`.
-fn timestamp_millis(time: &prost_types::Timestamp) -> i64 {
+pub(crate) fn timestamp_millis(time: &prost_types::Timestamp) -> i64 {
     time.seconds
         .saturating_mul(1000)
         .saturating_add(i64::from(time.nanos.div_euclid(1_000_000)))

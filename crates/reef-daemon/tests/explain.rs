@@ -643,6 +643,57 @@ async fn an_instruction_carries_its_comment() {
     assert_eq!(metadata.get("line_count").map(String::as_str), Some("5"));
 }
 
+// 6b.
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_times_span_its_records() {
+    use reef_daemon::db::ProvenanceFilter;
+
+    let (daemon, repo) = fixture().await;
+    let scene = scene(&daemon, &repo).await;
+    let db = std::sync::Arc::clone(&daemon.handle.state().db);
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let filter = ProvenanceFilter {
+        change_ids: vec![scene.y.change_id.clone()],
+        ..ProvenanceFilter::default()
+    };
+    let rows = db.list_provenance(repo_id, &filter, None, 200).unwrap();
+    let records = reef_daemon::provenance::read::read_records(&db, rows, false).unwrap();
+    let millis = |time: &prost_types::Timestamp| {
+        time.seconds
+            .saturating_mul(1000)
+            .saturating_add(i64::from(time.nanos.div_euclid(1_000_000)))
+    };
+    let times: Vec<i64> = records
+        .iter()
+        .filter(|record| {
+            record
+                .context
+                .as_ref()
+                .is_some_and(|context| context.instruction_sha256 == sha256(INSTRUCTION))
+        })
+        .filter_map(|record| record.recorded_at.as_ref().map(millis))
+        .collect();
+    assert!(
+        times.len() >= 2,
+        "the scene writes two records with the hash"
+    );
+    let first = *times.iter().min().unwrap();
+    let last = *times.iter().max().unwrap();
+
+    let y = client_explanation(&daemon, &repo.id, &scene.y.change_id).await;
+    let instruction = &y.instructions[0];
+    assert_eq!(instruction.records, u32::try_from(times.len()).unwrap());
+    assert_eq!(
+        instruction.first_recorded_at.as_ref().map(millis),
+        Some(first)
+    );
+    assert_eq!(
+        instruction.last_recorded_at.as_ref().map(millis),
+        Some(last)
+    );
+    assert!(first <= last);
+}
+
 // 7.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_landing_pins_evidence() {

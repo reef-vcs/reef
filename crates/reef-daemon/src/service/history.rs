@@ -90,7 +90,6 @@ fn entries(field: &'static str, entries: &[String]) -> Result<Vec<String>, Statu
 #[expect(clippy::too_many_lines, reason = "one check per field")]
 fn query_of(
     state: &AppState,
-    repo: &str,
     repo_id: crate::model::RepoId,
     request: &QueryChangesRequest,
     page: &PageRequest,
@@ -132,7 +131,7 @@ fn query_of(
         } else if workspace.starts_with('/') {
             let record = state
                 .manager
-                .resolve_workspace(repo, &workspace)
+                .resolve_workspace(&repo_id.as_hex(), &workspace)
                 .map_err(status)?;
             workspaces.push(record.id.as_hex());
         } else {
@@ -336,13 +335,7 @@ impl HistoryService for HistoryHandler {
         )
         .map_err(status)?;
         let target = target(state, &request.repo, "")?;
-        let query = query_of(
-            state,
-            &target.repo.id.as_hex(),
-            target.repo.id,
-            &request,
-            &page,
-        )?;
+        let query = query_of(state, target.repo.id, &request, &page)?;
         if !query.symbols.is_empty() && !state.symbols.enabled() {
             return Err(status(SymbolError::Disabled));
         }

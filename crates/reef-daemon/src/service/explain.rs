@@ -26,7 +26,7 @@ use crate::error::status;
 use crate::history::HistoryError;
 use crate::landing::messages::landing_message;
 use crate::model::RepoId;
-use crate::provenance::summary::{change_records, commit_provenance};
+use crate::provenance::summary::{change_records, commit_provenance, timestamp_millis};
 
 /// Changes one `ExplainLines` answer explains.
 const CHANGES_EXPLAINED: usize = 50;
@@ -105,12 +105,6 @@ fn abandoned(change_id: &str) -> Subject {
     }
 }
 
-fn timestamp_millis(time: &prost_types::Timestamp) -> i64 {
-    time.seconds
-        .saturating_mul(1000)
-        .saturating_add(i64::from(time.nanos.div_euclid(1_000_000)))
-}
-
 fn to_timestamp(millis: i64) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: millis.div_euclid(1000),
@@ -179,9 +173,12 @@ fn explain(
                 .unwrap_or_default();
             all.insert(sha.to_owned());
             if let Some(&at_index) = index.get(sha) {
+                // Records are newest first, so neither the first nor the
+                // last one read is the earliest or the latest.
                 let entry = &mut declared[at_index];
                 entry.records = entry.records.saturating_add(1);
-                entry.last = at;
+                entry.first = entry.first.min(at);
+                entry.last = entry.last.max(at);
             } else {
                 index.insert(sha.to_owned(), declared.len());
                 declared.push(Declared {
@@ -283,6 +280,27 @@ fn explain(
     Ok(explanations)
 }
 
+/// Each subject's explanation with its landing's evidence attached, in
+/// subject order.
+async fn explain_all(
+    state: &Arc<AppState>,
+    repo: RepoId,
+    subjects: Vec<Subject>,
+) -> Result<Vec<ChangeExplanation>, Status> {
+    let state_clone = Arc::clone(state);
+    let explained = crate::work::blocking(move || explain(&state_clone, repo, subjects))
+        .await
+        .map_err(|error| Status::internal(error.to_string()))??;
+    let mut messages = Vec::with_capacity(explained.len());
+    for (explanation, evidence) in explained {
+        let issued = super::evidence::messages(state, repo, evidence, false, None, None).await?;
+        let mut explanation = explanation;
+        explanation.evidence = issued;
+        messages.push(explanation);
+    }
+    Ok(messages)
+}
+
 /// `ExplainLines`: a file's lines and the change each span names.
 #[expect(
     clippy::too_many_lines,
@@ -370,32 +388,7 @@ pub(super) async fn lines(
         .await
         .map_err(status)??;
 
-    let state_clone = Arc::clone(state);
-    let repo_id = target.repo.id;
-    let explained = crate::work::blocking(move || explain(&state_clone, repo_id, subjects))
-        .await
-        .map_err(|error| Status::internal(error.to_string()))??;
-    let mut messages = Vec::with_capacity(explained.len());
-    for (explanation, evidence) in explained {
-        let issued = super::evidence::messages(state, repo_id, evidence, false, None, None).await?;
-        let mut explanation = explanation;
-        explanation.evidence = issued;
-        messages.push(explanation);
-    }
-    let mut by_change: HashMap<String, ChangeExplanation> = messages
-        .into_iter()
-        .map(|explanation| (explanation.change_id.clone(), explanation))
-        .collect();
-    let changes = {
-        let mut seen = HashSet::new();
-        annotation
-            .spans
-            .iter()
-            .map(|span| span.change.to_string())
-            .filter(|change| seen.insert(change.clone()))
-            .filter_map(|change| by_change.remove(&change))
-            .collect()
-    };
+    let changes = explain_all(state, target.repo.id, subjects).await?;
     Ok(Response::new(ExplainLinesResponse {
         commit_id: commit_id.to_string(),
         path: request.path,
@@ -478,17 +471,6 @@ pub(super) async fn changes(
         })
         .await
         .map_err(status)??;
-    let state_clone = Arc::clone(state);
-    let repo_id = target.repo.id;
-    let explained = crate::work::blocking(move || explain(&state_clone, repo_id, subjects))
-        .await
-        .map_err(|error| Status::internal(error.to_string()))??;
-    let mut changes = Vec::with_capacity(explained.len());
-    for (explanation, evidence) in explained {
-        let issued = super::evidence::messages(state, repo_id, evidence, false, None, None).await?;
-        let mut explanation = explanation;
-        explanation.evidence = issued;
-        changes.push(explanation);
-    }
+    let changes = explain_all(state, target.repo.id, subjects).await?;
     Ok(Response::new(ExplainChangesResponse { changes }))
 }
