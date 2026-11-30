@@ -24,7 +24,7 @@ An agent asking "why is line 5 here" needed six reads (provenance, history, comm
 
 **Caps:** 1 MiB per file, 1,000 spans, 50 changes explained per lines answer, 100 changes per `ExplainChanges` request, 10,000 changes a model filter may match. `ExplainLines` refuses a range outside the file with `INVALID_LINES` and a file over the cap with `FILE_TOO_LARGE`.
 
-**The CLI's default revision** is `@` in a workspace and `trunk()` outside one, so the command works from the root checkout where `reef file read`'s `@` fails. `reef explain` answers in one brief-JSON call, under 1.2 KB for a line.
+**The CLI's default revision** is `@` in a workspace and `trunk()` outside one, so the command works from the root checkout where `reef file read`'s `@` fails. `reef explain` answers in one brief-JSON call, 1,258 bytes for a line in the hand check (the six reads it replaces were about 3.3 KB).
 
 **One MCP tool**, `explain`, for both modes: an agent cannot run `jj file annotate` at the root. `tools/list` rises from 25,900 to 27,200 bytes (the user's decision 3).
 
