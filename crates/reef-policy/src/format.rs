@@ -431,16 +431,7 @@ impl Policy {
     /// `[[signoff]]`'s. A stack's sign-offs reach the changes below them
     /// (R3.10, ADR 0078).
     pub fn signoff_kinds(&self) -> BTreeSet<&str> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Signoff(signoff) => Some(signoff),
-                Entry::IndependentTests(independent) => independent.signoff.as_ref(),
-                _ => None,
-            })
-            .chain(std::iter::once(&self.owners))
-            .flat_map(|signoff| signoff.kinds.iter().map(String::as_str))
-            .collect()
+        signoff_kinds(&self.owners, &self.entries)
     }
 
     /// Whether the policy has `[[transfer]]` rules (R3.15): without one, a
@@ -486,6 +477,26 @@ impl Policy {
             .flat_map(|rule| rule.kinds.iter().map(String::as_str))
             .collect()
     }
+}
+
+/// The evidence kinds that count as a sign-off under `owners` and
+/// `entries` (R3.15): `[owners]`', every `[[signoff]]`'s and every
+/// `[[independent_tests]]` sign-off's, plus `"signoff"` itself.
+fn signoff_kinds<'a>(
+    owners: &'a Signoff,
+    entries: impl IntoIterator<Item = &'a Entry>,
+) -> BTreeSet<&'a str> {
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Signoff(signoff) => Some(signoff),
+            Entry::IndependentTests(independent) => independent.signoff.as_ref(),
+            _ => None,
+        })
+        .chain(std::iter::once(owners))
+        .flat_map(|signoff| signoff.kinds.iter().map(String::as_str))
+        .chain(std::iter::once("signoff"))
+        .collect()
 }
 
 /// `[history] message`: how a landed change's description is written on
@@ -2355,22 +2366,7 @@ impl Loader<'_> {
         owners: &Signoff,
         checks: Checks,
     ) -> Vec<TransferRule> {
-        let mut signoff_kinds: BTreeSet<&str> = std::iter::once("signoff")
-            .chain(owners.kinds.iter().map(String::as_str))
-            .collect();
-        for (_, entry) in entries {
-            match entry {
-                Entry::Signoff(signoff) => {
-                    signoff_kinds.extend(signoff.kinds.iter().map(String::as_str));
-                }
-                Entry::IndependentTests(independent) => {
-                    if let Some(signoff) = &independent.signoff {
-                        signoff_kinds.extend(signoff.kinds.iter().map(String::as_str));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let signoff_kinds = signoff_kinds(owners, entries.iter().map(|(_, entry)| entry));
         let required: BTreeSet<&str> = entries
             .iter()
             .filter_map(|(_, entry)| match entry {
