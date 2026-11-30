@@ -1320,7 +1320,7 @@ async fn transfers(
     if !matches!(batch.transfer.as_deref(), Some(Loaded::Policy(_))) {
         return out;
     }
-    let mut offered: Vec<(usize, String, BTreeSet<String>)> = Vec::new();
+    let mut offered: Vec<(usize, String, Vec<String>)> = Vec::new();
     let mut wanted: Vec<String> = Vec::new();
     for index in 0..k {
         let member = &batch.members[index];
@@ -1332,14 +1332,8 @@ async fn transfers(
         else {
             continue;
         };
-        let own = member
-            .judged
-            .paths
-            .iter()
-            .map(|path| path.to_ascii_lowercase())
-            .collect();
         wanted.push(submitted.clone());
-        offered.push((index, submitted, own));
+        offered.push((index, submitted, member.judged.paths.clone()));
     }
     if wanted.is_empty() {
         return out;
@@ -1378,14 +1372,7 @@ async fn transfers(
     for ((index, submitted, own), result) in offered.into_iter().zip(results) {
         match result {
             Ok(Some(paths)) => {
-                let mut changed: Vec<String> = paths
-                    .into_iter()
-                    .filter(|path| {
-                        own.contains(&path.to_ascii_lowercase()) || policy.transfer_watches(path)
-                    })
-                    .collect();
-                let changed_total = i64::try_from(changed.len()).unwrap_or(i64::MAX);
-                changed.truncate(reef_policy::MAX_OVERLAP_PATHS);
+                let (changed, changed_total) = policy.offered_changes(&own, paths);
                 out[index] = Some(reef_policy::Transfer {
                     tree: submitted,
                     tested_tree: tree.to_owned(),

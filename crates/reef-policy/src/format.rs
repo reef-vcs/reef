@@ -458,6 +458,27 @@ impl Policy {
             .any(|rule| rule.unchanged.matches(path))
     }
 
+    /// The paths among `differing` that a landing offers for `[[transfer]]`
+    /// (R3.15): those `own` lists and those a rule's `unchanged` matches,
+    /// sorted, with the total before [`crate::MAX_OVERLAP_PATHS`] cuts the
+    /// list. Paths compare ASCII case-insensitively, as every policy path
+    /// does.
+    pub fn offered_changes(
+        &self,
+        own: &[String],
+        differing: impl IntoIterator<Item = String>,
+    ) -> (Vec<String>, i64) {
+        let own: BTreeSet<String> = own.iter().map(|path| path.to_ascii_lowercase()).collect();
+        let mut changed: Vec<String> = differing
+            .into_iter()
+            .filter(|path| own.contains(&path.to_ascii_lowercase()) || self.transfer_watches(path))
+            .collect();
+        let total = i64::try_from(changed.len()).unwrap_or(i64::MAX);
+        changed.sort();
+        changed.truncate(crate::MAX_OVERLAP_PATHS);
+        (changed, total)
+    }
+
     /// The kinds some `[[transfer]]` rule names.
     pub(crate) fn transfer_kinds(&self) -> BTreeSet<&str> {
         self.transfers
@@ -3368,6 +3389,37 @@ unchanged = ["rustfmt.toml"]
             "{:#?}",
             proposal.warnings()
         );
+    }
+
+    #[test]
+    fn offered_changes_keeps_owned_and_watched_paths() {
+        let policy = Policy::load(
+            with(
+                "[[transfer]]\nname = \"format\"\nkinds = [\"fmt\"]\nunchanged = [\"config/**\"]\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let own = vec!["src/lib.rs".to_owned(), "README.md".to_owned()];
+        let differing = ["config/lint.toml", "src/lib.rs", "docs/x.md", "README.md"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let (changed, total) = policy.offered_changes(&own, differing);
+        assert_eq!(changed, ["README.md", "config/lint.toml", "src/lib.rs"]);
+        assert_eq!(total, 3);
+
+        let (changed, total) =
+            policy.offered_changes(&["SRC/Lib.rs".to_owned()], vec!["src/lib.rs".to_owned()]);
+        assert_eq!(changed, ["src/lib.rs"]);
+        assert_eq!(total, 1);
+
+        let many: Vec<String> = (0..=crate::MAX_OVERLAP_PATHS)
+            .map(|index| format!("src/{index}.rs"))
+            .collect();
+        let (changed, total) = policy.offered_changes(&many, many.clone());
+        assert_eq!(changed.len(), crate::MAX_OVERLAP_PATHS);
+        assert_eq!(total, i64::try_from(many.len()).unwrap());
     }
 
     #[test]
