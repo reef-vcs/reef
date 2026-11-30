@@ -253,7 +253,10 @@ export class Reef {
   async writeConfig(listen: string) {
     await writeFile(
       join(this.state, "config.toml"),
-      `[ui]\nlisten = "${listen}"\n\n[watcher]\nbackend = "notify"\n\n[lease]\nheartbeat = "5s"\n`,
+      // A scratch daemon's state is in TMPDIR, and a CI disk or a laptop
+      // shared with other work can be under the 46 GiB floor; the floor is
+      // not what these tests test.
+      `[ui]\nlisten = "${listen}"\n\n[watcher]\nbackend = "notify"\n\n[lease]\nheartbeat = "5s"\n\n[disk]\nfloor = "0"\n`,
     );
   }
 
