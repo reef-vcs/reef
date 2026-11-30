@@ -63,6 +63,10 @@ struct File {
     /// Evidence a batch takes from the submitted tree (R3.15).
     #[serde(default)]
     transfer: Vec<Transfer>,
+    /// Evidence kinds checked per target (R3.19): kind to marker-file
+    /// patterns; each match's directory is a target.
+    #[serde(default)]
+    targets: BTreeMap<String, Vec<String>>,
 }
 
 #[allow(dead_code)]

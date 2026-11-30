@@ -59,6 +59,11 @@ pub struct Input {
     /// not read it; the evaluator moves the evidence it offers into
     /// `evidence`.
     pub transfer: Transfer,
+    /// The targets of each `[targets]` kind on the tree the evidence is
+    /// about (R3.19), found by the daemon. CEL does not read it; the
+    /// evaluator uses a set only when its kind and patterns are the
+    /// policy's.
+    pub targets: Vec<TargetSet>,
 }
 
 /// The stack the change lands in (R3.10, R3.24): its changes, bottom first,
@@ -212,6 +217,25 @@ pub struct Transfer {
     pub changed_total: i64,
     /// The verified evidence on `tree`.
     pub evidence: Vec<Evidence>,
+}
+
+/// The targets of one `[targets]` kind on a tree (R3.19), as the daemon
+/// read them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.TargetSet")]
+pub struct TargetSet {
+    /// The evidence kind.
+    pub kind: String,
+    /// The kind's patterns as the policy writes them, in file order.
+    pub patterns: Vec<String>,
+    /// The directories, sorted, unique, at most
+    /// [`crate::MAX_TARGETS`].
+    pub targets: Vec<String>,
+    /// True when the tree has more, a directory no evidence target can
+    /// name, more than 10,000 matching files, or the tree could not be
+    /// read.
+    pub cut: bool,
 }
 
 /// What landing the change does (R3.13, ADR 0064): the destination it
