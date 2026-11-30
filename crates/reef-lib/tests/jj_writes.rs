@@ -10,6 +10,7 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -1027,7 +1028,7 @@ async fn record_transitions() {
     );
 
     // The operation is found by its transition's id.
-    let ids = std::collections::BTreeSet::from([record.id.clone()]);
+    let ids = BTreeSet::from([record.id.clone()]);
     let found = lifecycle::find_transitions(&fx.head(), &ids, SystemTime::UNIX_EPOCH)
         .await
         .unwrap();
@@ -1197,6 +1198,44 @@ async fn preview_and_land() {
         "{conflicts:?}"
     );
     assert_eq!(fx.op(), op, "a refusal writes no operation");
+}
+
+// R3.15: two trees compared by path, the same tree with itself, and a tree
+// that does not exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn tree_changes_lists_what_differs() {
+    use jj_lib::object_id::ObjectId;
+    use reef_lib::jj::land::{self, LandError};
+
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1\n")], "base").await;
+    let one = new_commit(&mut tx, &[&base], &[("a", "2\n")], "one").await;
+    let two = new_commit(&mut tx, &[&base], &[("b", "b"), ("c", "c")], "two").await;
+    fx.commit(tx, "setup").await;
+    let tree = |commit: &Commit| commit.tree_ids().as_resolved().map(ObjectId::hex).unwrap();
+    let repo = fx.head();
+    let paths = land::tree_changes(&repo, &tree(&one), &tree(&two))
+        .await
+        .unwrap()
+        .unwrap();
+    let want: BTreeSet<String> = ["a", "b", "c"]
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect();
+    assert_eq!(paths, want);
+    assert_eq!(
+        land::tree_changes(&repo, &tree(&one), &tree(&one))
+            .await
+            .unwrap(),
+        Some(BTreeSet::new())
+    );
+    assert!(matches!(
+        land::tree_changes(&repo, &tree(&one), &"0".repeat(40))
+            .await
+            .unwrap_err(),
+        LandError::NoTree(_)
+    ));
 }
 
 // R3.14: a chain of changes previewed, a trial commit, and the chain landed

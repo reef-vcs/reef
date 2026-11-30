@@ -3,9 +3,9 @@
 //!
 //! - [`format`](mod@format): the file, format version 1: strict TOML tables (owners,
 //!   groups, pinned passkeys, attestor sets, required evidence, limits,
-//!   forbidden paths, sign-off areas, conflict tiers) whose conditions are
-//!   CEL, plus free CEL rules, loaded into a [`Policy`] with a
-//!   [`Diagnostic`] per problem.
+//!   forbidden paths, sign-off areas, conflict tiers, and evidence transfer
+//!   rules) whose conditions are CEL, plus free CEL rules, loaded into a
+//!   [`Policy`] with a [`Diagnostic`] per problem.
 //! - [`input`]: what a policy sees about one change: its paths and files,
 //!   the evidence on its tree with each signer's identity, and its
 //!   provenance.
@@ -47,14 +47,14 @@ pub mod schema;
 pub use conflict::{ConflictDecision, DEFAULT_ANCESTORS};
 pub use eval::{
     Decision, Evaluation, InputSummary, Need, Rejected, RuleKind, RuleResult, SignoffNeed, Status,
-    Unpinned, VerifiedSigner,
+    Transferred, Unpinned, VerifiedSigner,
 };
 pub use format::{
     Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER, Diagnostic, HistorySettings,
     LandingSettings, Message, POLICY_FILES, PRIORITY, Pin, Policy, Presence, Tier, TrailerSet,
     VERSION, valid_remote_name,
 };
-pub use input::{Batch, Case, ConflictInput, Input, Stack, StackChange};
+pub use input::{Batch, Case, ConflictInput, Input, Stack, StackChange, Transfer};
 pub use origin::Origin;
 pub use priority::PriorityDecision;
 

@@ -1,0 +1,26 @@
+# Evidence transfer (R3.15): a batch's tested evaluation takes lint and fmt
+# from the submitted tree when the change's files, and rustfmt.toml, are
+# unchanged there. The inputs show a carried transfer and one a moved
+# configuration stops.
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "checks"
+kinds = ["lint", "fmt", "test"]
+attestors = ["ci"]
+
+[[transfer]]
+name = "cheap"
+kinds = ["lint"]
+
+[[transfer]]
+name = "format"
+kinds = ["fmt"]
+unchanged = ["rustfmt.toml"]
