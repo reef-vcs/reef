@@ -14,6 +14,7 @@ package reef.api.v1;
 
 import "google/protobuf/timestamp.proto";
 import "reef/api/v1/lifecycle.proto";
+import "reef/api/v1/remote.proto";
 
 // Where an assignment stands.
 enum ConflictAssignmentState {
@@ -231,4 +232,7 @@ message ConflictAssignmentEvent {
   // The owner's workspace before, when the event moved the assignment away
   // from it, so that workspace's subscribers see it too; empty otherwise.
   string from_workspace_id = 18;
+  // The web UI session the call came through (R3.35); unset for any other
+  // call.
+  WebCaller web = 19;
 }

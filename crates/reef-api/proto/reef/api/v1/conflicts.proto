@@ -516,7 +516,7 @@ message ListConflictAssignmentsRequest {
   // The repository; may be empty when `workspace` is named.
   string repo = 1;
   // Only these states; empty for every open one (ASSIGNED, QUEUED, TAKEN,
-  // UNOWNED).
+  // UNOWNED, BLOCKED).
   repeated ConflictAssignmentState states = 2;
   // Only assignments this workspace's live session owns.
   string workspace = 3;
