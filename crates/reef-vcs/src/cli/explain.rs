@@ -16,7 +16,7 @@ use super::conflict::{self, ConflictSideProvenance};
 use super::history::when;
 use super::land::{self, Landing};
 use super::out::TextRender;
-use super::scope::{self, ReadArgs, ScopeArgs};
+use super::scope::{self, ReadArgs, Scope, ScopeArgs};
 use super::{CliError, Ctx};
 
 /// How many changes `--symbol` explains unless `--limit` says.
@@ -42,7 +42,11 @@ pub(crate) struct Args {
     #[command(flatten)]
     read: ReadArgs,
     /// A symbol: `Class#method()` suffix, or a name.
-    #[arg(long, value_name = "SYMBOL", conflicts_with = "path")]
+    #[arg(
+        long,
+        value_name = "SYMBOL",
+        conflicts_with_all = ["path", "at_op", "at", "no_snapshot"]
+    )]
     symbol: Option<String>,
     /// Only changes this agent wrote; repeatable.
     #[arg(long, value_name = "AGENT", conflicts_with = "path")]
@@ -66,21 +70,6 @@ pub(crate) struct Args {
     limit: usize,
     #[command(flatten)]
     scope: ScopeArgs,
-}
-
-fn timestamp(at: std::time::SystemTime) -> prost_types::Timestamp {
-    let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    prost_types::Timestamp {
-        seconds: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
-        nanos: i32::try_from(since.subsec_nanos()).unwrap_or(0),
-    }
-}
-
-fn outcome_name(outcome: v1::ChangeOutcome) -> String {
-    outcome
-        .as_str_name()
-        .trim_start_matches("CHANGE_OUTCOME_")
-        .to_ascii_lowercase()
 }
 
 fn short(change: &str) -> String {
@@ -205,7 +194,9 @@ pub(crate) fn explanation_of(
         commit_id: (!change.commit_id.is_empty()).then(|| change.commit_id.clone()),
         subject: (!change.subject.is_empty()).then(|| change.subject.clone()),
         author: change.author.as_ref().map(Signature::from),
-        outcome: outcome_name(change.outcome()),
+        outcome: json::change_outcome_name(change.outcome)
+            .unwrap_or_default()
+            .to_owned(),
         provenance: change.provenance.as_ref().map(conflict::provenance_of),
         instructions: change
             .instructions
@@ -599,77 +590,110 @@ impl TextRender for Explained {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one check, then the two modes' requests and answers"
-)]
-pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
-    let lines_mode = args.path.is_some();
-    let symbol_mode = args.symbol.is_some();
-    if lines_mode == symbol_mode {
-        return Err(CliError::Usage("give a file, or --symbol".to_owned()));
+/// What `reef explain` and the MCP `explain` tool ask for: a file's lines,
+/// or the changes that touched a symbol.
+#[derive(Debug, Default)]
+pub(crate) struct Ask {
+    /// The file, repository-relative (lines mode).
+    pub(crate) path: Option<String>,
+    /// `N` or `N-M`, 1-based; `None` for the whole file (lines mode).
+    pub(crate) lines: Option<String>,
+    /// The revision; `None` for `@` in a workspace, else `trunk()`.
+    pub(crate) revision: Option<String>,
+    /// Return each span's lines (lines mode).
+    pub(crate) text: bool,
+    /// The operation to read at; empty for the head (lines mode).
+    pub(crate) at_operation: String,
+    /// Read the last snapshot instead of snapshotting first (lines mode).
+    pub(crate) skip_snapshot: bool,
+    /// The symbol (symbol mode).
+    pub(crate) symbol: Option<String>,
+    /// Only changes these agents wrote (symbol mode).
+    pub(crate) agents: Vec<String>,
+    /// Only changes whose provenance declared these models (symbol mode).
+    pub(crate) models: Vec<String>,
+    /// Only changes written since then (symbol mode).
+    pub(crate) since: Option<std::time::SystemTime>,
+    /// Only changes written before then (symbol mode).
+    pub(crate) until: Option<std::time::SystemTime>,
+    /// Changes to explain, at most [`MAX_LIMIT`] (symbol mode).
+    pub(crate) limit: usize,
+}
+
+impl Ask {
+    /// The one mode `path` and `symbol` name: exactly one is required.
+    pub(crate) fn of(path: Option<String>, symbol: Option<String>) -> Result<Self, CliError> {
+        match (path, symbol) {
+            (Some(path), None) => Ok(Self {
+                path: Some(path),
+                ..Self::default()
+            }),
+            (None, Some(symbol)) => Ok(Self {
+                symbol: Some(symbol),
+                ..Self::default()
+            }),
+            _ => Err(CliError::Usage("give a file, or --symbol".to_owned())),
+        }
     }
-    if let Some(path) = args.path {
-        let scope = scope::resolve(ctx, &args.scope).await?;
-        let advice = AdviceCtx {
-            operation_given: args.read.at.given(),
-            snapshots_first: !args.read.no_snapshot,
-            ..AdviceCtx::new(&scope)
-        };
-        let path = scope::given_paths(&scope, &[path])?
-            .pop()
-            .unwrap_or_default();
-        let (start_line, end_line) = match &args.lines {
+}
+
+/// One `explain` answer.
+pub(crate) struct Answer {
+    /// The spans or changes, as JSON.
+    pub(crate) explained: Explained,
+    /// Symbol mode: the query named another page.
+    pub(crate) more: bool,
+}
+
+/// The one explanation the CLI and the MCP tool share: build the request,
+/// call the RPC, and shape the answer.
+pub(crate) async fn explain(ctx: &Ctx, scope: &Scope, ask: Ask) -> Result<Answer, CliError> {
+    if let Some(path) = ask.path {
+        let (start_line, end_line) = match &ask.lines {
             Some(lines) => parse_lines(lines)?,
             None => (0, 0),
         };
-        let revision = args.revision.unwrap_or_else(|| {
+        let revision = ask.revision.unwrap_or_else(|| {
             if scope.workspace.is_some() {
                 "@".to_owned()
             } else {
                 "trunk()".to_owned()
             }
         });
-        let at_operation = args.read.at_operation(ctx, &scope).await?;
+        let at_operation = ask.at_operation;
         let answer = ctx
             .call(ctx.client.explain_lines(ExplainLinesRequest {
                 repo: scope.repo_id.clone(),
                 workspace: scope.workspace_id(),
                 revision,
-                path: path.clone(),
+                path,
                 start_line,
                 end_line,
-                include_text: args.text,
+                include_text: ask.text,
                 at_operation: at_operation.clone(),
-                skip_snapshot: args.read.no_snapshot,
+                skip_snapshot: ask.skip_snapshot,
             }))
-            .await
-            .map_err(|error| advice.refine(error))?;
-        let explained = explained_lines(answer, (!at_operation.is_empty()).then_some(at_operation));
-        return ctx.out.object_with(&explained, BriefExplained::of);
+            .await?;
+        return Ok(Answer {
+            explained: explained_lines(answer, (!at_operation.is_empty()).then_some(at_operation)),
+            more: false,
+        });
     }
-
-    let symbol = args.symbol.unwrap_or_default();
-    let scope = scope::resolve_repo_only(ctx, args.scope.repo.as_deref()).await?;
-    let advice = AdviceCtx::new(&scope);
-    let limit = args.limit.clamp(1, MAX_LIMIT);
+    let symbol = ask.symbol.unwrap_or_default();
+    let limit = ask.limit.clamp(1, MAX_LIMIT);
     let page = ctx
         .call(ctx.client.query_changes(QueryChangesRequest {
             repo: scope.repo_id.clone(),
             symbols: vec![symbol.clone()],
-            agents: args.by,
-            models: args.model,
-            since: args.since.map(timestamp),
-            until: args.until.map(timestamp),
+            agents: ask.agents,
+            models: ask.models,
+            since: ask.since.map(prost_types::Timestamp::from),
+            until: ask.until.map(prost_types::Timestamp::from),
             page_size: i32::try_from(limit).unwrap_or(i32::MAX),
             ..QueryChangesRequest::default()
         }))
-        .await
-        .map_err(|error| advice.refine(error))?;
-    if !page.next_page_token.is_empty() {
-        ctx.out
-            .note("reef: more changes touched it; raise --limit or narrow with --since");
-    }
+        .await?;
+    let more = !page.next_page_token.is_empty();
     let ids: Vec<String> = page
         .changes
         .iter()
@@ -692,16 +716,71 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             repo: scope.repo_id.clone(),
             change_ids: ids.clone(),
         }))
-        .await
-        .map_err(|error| advice.refine(error))?
+        .await?
         .changes
     };
-    let explained = explained_symbol(
-        symbol,
-        changes,
-        u32::try_from(ids.len()).unwrap_or(u32::MAX),
-        page.coverage.as_ref().map(HistoryCoverage::from),
-        &touches,
-    );
-    ctx.out.object_with(&explained, BriefExplained::of)
+    Ok(Answer {
+        explained: explained_symbol(
+            symbol,
+            changes,
+            u32::try_from(ids.len()).unwrap_or(u32::MAX),
+            page.coverage.as_ref().map(HistoryCoverage::from),
+            &touches,
+        ),
+        more,
+    })
+}
+
+pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
+    let ask = Ask::of(args.path, args.symbol)?;
+    if let Some(path) = ask.path.clone() {
+        let scope = scope::resolve(ctx, &args.scope).await?;
+        let advice = AdviceCtx {
+            operation_given: args.read.at.given(),
+            snapshots_first: !args.read.no_snapshot,
+            ..AdviceCtx::new(&scope)
+        };
+        let path = scope::given_paths(&scope, &[path])?
+            .pop()
+            .unwrap_or_default();
+        let at_operation = args.read.at_operation(ctx, &scope).await?;
+        let answer = explain(
+            ctx,
+            &scope,
+            Ask {
+                path: Some(path),
+                lines: args.lines,
+                revision: args.revision,
+                text: args.text,
+                at_operation,
+                skip_snapshot: args.read.no_snapshot,
+                ..Ask::default()
+            },
+        )
+        .await
+        .map_err(|error| advice.refine(error))?;
+        return ctx.out.object_with(&answer.explained, BriefExplained::of);
+    }
+    let scope = scope::resolve_repo_only(ctx, args.scope.repo.as_deref()).await?;
+    let advice = AdviceCtx::new(&scope);
+    let answer = explain(
+        ctx,
+        &scope,
+        Ask {
+            symbol: ask.symbol,
+            agents: args.by,
+            models: args.model,
+            since: args.since,
+            until: args.until,
+            limit: args.limit,
+            ..Ask::default()
+        },
+    )
+    .await
+    .map_err(|error| advice.refine(error))?;
+    if answer.more {
+        ctx.out
+            .note("reef: more changes touched it; raise --limit or narrow with --since");
+    }
+    ctx.out.object_with(&answer.explained, BriefExplained::of)
 }

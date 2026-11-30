@@ -231,6 +231,8 @@ pub(super) struct Explain {
     pub(super) path: Option<String>,
     /// `N` or `N-M`, 1-based; default the whole file.
     pub(super) lines: Option<String>,
+    /// Return each span's lines; default false.
+    pub(super) text: Option<bool>,
     /// Default `@` in a workspace, else `trunk()`.
     pub(super) revision: Option<String>,
     /// Symbol, `Class#method()` suffix, or name.
@@ -241,6 +243,8 @@ pub(super) struct Explain {
     pub(super) models: Option<Vec<String>>,
     /// Only changes written since (RFC 3339).
     pub(super) since: Option<String>,
+    /// Only changes written before then (RFC 3339).
+    pub(super) until: Option<String>,
     /// Changes for `symbol`; default 20, at most 100.
     pub(super) page_size: Option<u32>,
 }

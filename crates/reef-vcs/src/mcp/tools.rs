@@ -14,11 +14,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reef_api::v1::{
     self, AbandonChangeRequest, CreateWorkspaceRequest, DescribeChangeRequest, EditFilesRequest,
-    ExplainChangesRequest, ExplainLinesRequest, GetChangeRequest, GetDiffRequest, GetStatusRequest,
-    GetWorkspaceRequest, ListChangesRequest, ListFilesRequest, ListOperationsRequest,
-    ListRepositoriesRequest, ListWorkspacesRequest, MoveWorkspaceRequest, OperationFilter,
-    PublishChangeRequest, QueryChangesRequest, ReadFileRequest, UndoOperationRequest,
-    create_workspace_request, edit_files_request, file_edit, move_workspace_request,
+    GetChangeRequest, GetDiffRequest, GetStatusRequest, GetWorkspaceRequest, ListChangesRequest,
+    ListFilesRequest, ListOperationsRequest, ListRepositoriesRequest, ListWorkspacesRequest,
+    MoveWorkspaceRequest, OperationFilter, PublishChangeRequest, QueryChangesRequest,
+    ReadFileRequest, UndoOperationRequest, create_workspace_request, edit_files_request, file_edit,
+    move_workspace_request,
 };
 use reef_client::brief;
 use reef_client::json::{
@@ -1269,102 +1269,45 @@ tool!(query_changes, args::QueryChanges, |call, args| {
 });
 
 tool!(explain, args::Explain, |call, args| {
-    let ctx = call.ctx;
-    let (path, symbol) = (args.path, args.symbol);
-    match (path, symbol) {
-        (Some(path), None) => {
-            let scope = call
-                .scope(args.repo.as_ref(), args.workspace.as_ref())
-                .await?;
-            let (start_line, end_line) = match &args.lines {
-                Some(lines) => crate::cli::comment::parse_lines(lines).map_err(|error| {
-                    ToolError::invalid("lines", error.to_string(), "Give N or N-M, 1-based.")
-                })?,
-                None => (0, 0),
-            };
-            let revision = args.revision.unwrap_or_else(|| {
-                if scope.workspace.is_some() {
-                    "@".to_owned()
-                } else {
-                    "trunk()".to_owned()
-                }
-            });
-            let response = ctx
-                .call(ctx.client.explain_lines(ExplainLinesRequest {
-                    repo: scope.repo_id.clone(),
-                    workspace: scope.workspace_id(),
-                    revision,
-                    path: repo_path(&scope, path),
-                    start_line,
-                    end_line,
-                    include_text: true,
-                    ..ExplainLinesRequest::default()
-                }))
-                .await?;
-            to_value(&crate::cli::explain::explained_lines(response, None))
-        }
-        (None, Some(symbol)) => {
-            let scope = call.scope(args.repo.as_ref(), None).await?;
-            let since = match args.since {
-                Some(since) => Some(humantime::parse_rfc3339_weak(&since).map_err(|_| {
+    let ask = crate::cli::explain::Ask::of(args.path, args.symbol)?;
+    let scope = if ask.path.is_some() {
+        call.scope(args.repo.as_ref(), args.workspace.as_ref())
+            .await?
+    } else {
+        call.scope(args.repo.as_ref(), None).await?
+    };
+    let when = |field: &'static str, value: Option<String>| {
+        value
+            .map(|value| {
+                humantime::parse_rfc3339_weak(&value).map_err(|_| {
                     ToolError::invalid(
-                        "since",
-                        format!("since {since:?} is not an RFC 3339 time"),
-                        "Pass since as an RFC 3339 time, such as 2026-10-01T00:00:00Z.",
-                    )
-                })?),
-                None => None,
-            };
-            let page = ctx
-                .call(ctx.client.query_changes(QueryChangesRequest {
-                    repo: scope.repo_id.clone(),
-                    symbols: vec![symbol.clone()],
-                    agents: args.agents.unwrap_or_default(),
-                    models: args.models.unwrap_or_default(),
-                    since: since.map(prost_types::Timestamp::from),
-                    page_size: page(args.page_size, 20),
-                    ..QueryChangesRequest::default()
-                }))
-                .await?;
-            let ids: Vec<String> = page
-                .changes
-                .iter()
-                .map(|change| change.change_id.clone())
-                .collect();
-            let touches: std::collections::HashMap<String, Vec<json::SymbolTouch>> = page
-                .changes
-                .iter()
-                .map(|change| {
-                    (
-                        change.change_id.clone(),
-                        change.touches.iter().map(json::SymbolTouch::from).collect(),
+                        field,
+                        format!("{field} {value:?} is not an RFC 3339 time"),
+                        "Pass it as an RFC 3339 time, such as 2026-10-01T00:00:00Z.",
                     )
                 })
-                .collect();
-            let changes = if ids.is_empty() {
-                Vec::new()
-            } else {
-                ctx.call(ctx.client.explain_changes(ExplainChangesRequest {
-                    repo: scope.repo_id.clone(),
-                    change_ids: ids.clone(),
-                }))
-                .await?
-                .changes
-            };
-            to_value(&crate::cli::explain::explained_symbol(
-                symbol,
-                changes,
-                u32::try_from(ids.len()).unwrap_or(u32::MAX),
-                page.coverage.as_ref().map(json::HistoryCoverage::from),
-                &touches,
-            ))
-        }
-        _ => Err(ToolError::invalid(
-            "path",
-            "give a file, or a symbol, not both or neither",
-            "Pass `path` with `lines`, or `symbol`.",
-        )),
-    }
+            })
+            .transpose()
+    };
+    let answer = crate::cli::explain::explain(
+        call.ctx,
+        &scope,
+        crate::cli::explain::Ask {
+            path: ask.path.map(|path| repo_path(&scope, path)),
+            lines: args.lines,
+            revision: args.revision,
+            text: args.text.unwrap_or(false),
+            symbol: ask.symbol,
+            agents: args.agents.unwrap_or_default(),
+            models: args.models.unwrap_or_default(),
+            since: when("since", args.since)?,
+            until: when("until", args.until)?,
+            limit: usize::try_from(page(args.page_size, 20)).unwrap_or(usize::MAX),
+            ..crate::cli::explain::Ask::default()
+        },
+    )
+    .await?;
+    to_value(&answer.explained)
 });
 
 tool!(get_operation, args::GetOperation, |call, args| {

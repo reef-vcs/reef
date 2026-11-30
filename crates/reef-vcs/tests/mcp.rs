@@ -232,9 +232,11 @@ async fn handshake_and_tools() {
     // cannot settle something has no way to reach a person. R3.37's
     // `explain` took it to 27,200 (the user's decision 3): without it an MCP
     // agent cannot ask why a line exists except through `jj file annotate`
-    // at the root, and needs six reads for what one answers. Raising it
-    // again needs the same argument in that ticket's brief.
-    assert!(bytes <= 27_200, "tools/list is {bytes} bytes");
+    // at the root, and needs six reads for what one answers. Its `until`
+    // and opt-in `text` (so the tool does not return a file's lines unless
+    // asked) took it to 27,355. Raising it again needs the same argument in
+    // that ticket's brief.
+    assert!(bytes <= 27_400, "tools/list is {bytes} bytes");
 }
 
 // 3
