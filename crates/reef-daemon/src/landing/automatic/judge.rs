@@ -32,13 +32,14 @@ use reef_lib::jj::land::LandTarget;
 /// The automatic status's reason while a help request holds it (R3.32).
 pub(crate) const HELP_REASON: &str = "help";
 
-/// The open jobs the service may still ask for in a repository.
-pub(super) struct Budget {
+/// The open jobs the service may still ask for in a repository (R3.45's
+/// `MAX_OPEN_JOBS`).
+pub(super) struct Slots {
     open: usize,
 }
 
-impl Budget {
-    pub(super) fn new(state: &AppState, repo: RepoId, proposals: &[LifecycleRow]) -> Budget {
+impl Slots {
+    pub(super) fn new(state: &AppState, repo: RepoId, proposals: &[LifecycleRow]) -> Slots {
         let commits: HashSet<&str> = proposals.iter().map(|row| row.commit_id.as_str()).collect();
         let open = state
             .db
@@ -54,7 +55,7 @@ impl Budget {
                         .is_some_and(|commit| commits.contains(commit))
             })
             .count();
-        Budget { open }
+        Slots { open }
     }
 }
 
@@ -118,7 +119,7 @@ impl Judging<'_> {
         &mut self,
         head: &str,
         members: &[StackMember],
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Vec<(String, Status)> {
         self.state
             .automatic
@@ -160,7 +161,7 @@ impl Judging<'_> {
             }
             Ok(Gate::Judged(judgment)) => judgment,
             Err(error) => {
-                return Box::pin(self.refused(head, &head_commit, members, &error, budget)).await;
+                return Box::pin(self.refused(head, &head_commit, members, &error, slots)).await;
             }
         };
         let mut verdicts: Vec<(String, String, Option<String>, Verdict, Priority)> = Vec::new();
@@ -250,7 +251,7 @@ impl Judging<'_> {
                 }
                 Verdict::Blocked(status) => *status,
                 Verdict::Lacks(needs) => {
-                    self.lacks(&change, &commit, tree.as_deref(), &priority, needs, budget)
+                    self.lacks(&change, &commit, tree.as_deref(), &priority, needs, slots)
                 }
             };
             status.priority = priority.base();
@@ -278,7 +279,7 @@ impl Judging<'_> {
                     Some(target) => {
                         let below: Vec<LandTarget> =
                             targets[..index].iter().flatten().cloned().collect();
-                        self.own_checks(&target, below, request.person_waits, budget)
+                        self.own_checks(&target, below, request.person_waits, slots)
                             .await
                     }
                     None => Vec::new(),
@@ -433,7 +434,7 @@ impl Judging<'_> {
         head_commit: &str,
         members: &[StackMember],
         error: &LandingError,
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Vec<(String, Status)> {
         let (named, reason) = match error {
             LandingError::Amended { change, .. } => (Some(change.clone()), "amended"),
@@ -486,7 +487,7 @@ impl Judging<'_> {
         if named.is_some() && at > 0 {
             let below = &members[..at];
             let new_head = below[at - 1].change.as_str().to_owned();
-            out.extend(Box::pin(self.judge(&new_head, below, budget)).await);
+            out.extend(Box::pin(self.judge(&new_head, below, slots)).await);
         }
         out
     }
@@ -499,7 +500,7 @@ impl Judging<'_> {
         target: &LandTarget,
         below: Vec<LandTarget>,
         person_waits: bool,
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Vec<String> {
         let context = JudgeContext {
             below,
@@ -524,7 +525,7 @@ impl Judging<'_> {
             judged.tree.as_deref(),
             &judged.priority,
             found.missing,
-            budget,
+            slots,
         )
         .jobs
     }
@@ -588,7 +589,7 @@ impl Judging<'_> {
         tree: Option<&str>,
         priority: &Priority,
         needs: Vec<Need>,
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Status {
         let mut status = Status::new(State::Waiting, commit);
         let now = Timestamp::now();
@@ -711,7 +712,7 @@ impl Judging<'_> {
                 .filter(|need| submit.contains(&need.kind))
                 .cloned()
                 .collect();
-            if budget.open + submit.len() > MAX_OPEN_JOBS {
+            if slots.open + submit.len() > MAX_OPEN_JOBS {
                 status.state = if open.is_empty() {
                     State::Pending
                 } else {
@@ -736,7 +737,7 @@ impl Judging<'_> {
                 match submitted {
                     Ok((job, created)) => {
                         if created {
-                            budget.open += 1;
+                            slots.open += 1;
                         }
                         open.push(job.id);
                     }

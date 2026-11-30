@@ -52,7 +52,7 @@ use crate::model::{RepoId, Timestamp};
 use crate::policy::Loaded;
 use crate::presence::{DaemonKey, PresenceHub, Report};
 use crate::service::policy as policy_input;
-use judge::{Budget, Judging};
+use judge::{Judging, Slots};
 
 /// The most open jobs the service keeps asked for in one repository.
 pub const MAX_OPEN_JOBS: usize = 32;
@@ -758,7 +758,7 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
     let mut statuses: HashMap<String, Status> = HashMap::new();
     let mut judged = 0usize;
     let mut more = false;
-    let mut budget = Budget::new(state, repo, &proposals);
+    let mut slots = Slots::new(state, repo, &proposals);
     // Each proposal's destination, and whether it lands automatically.
     let mut onto: HashMap<&str, (&str, bool)> = HashMap::new();
     for destination in &destinations {
@@ -872,7 +872,7 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
                 key: &key,
                 claimed,
             };
-            let found = judgment.judge(&head, &members, &mut budget).await;
+            let found = judgment.judge(&head, &members, &mut slots).await;
             for (name, status) in found {
                 statuses.insert(name, status);
             }
