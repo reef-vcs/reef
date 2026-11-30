@@ -1119,6 +1119,7 @@ impl Policy {
             || evaluator.input.batch.tree.is_empty()
             || evaluator.input.batch.tree == evaluator.input.change.tree
             || transfer.tested_tree != evaluator.input.batch.tree
+            || transfer.changed.len() > crate::MAX_OVERLAP_PATHS
             || transfer.changed_total > i64::try_from(transfer.changed.len()).unwrap_or(i64::MAX)
         {
             return allowed;

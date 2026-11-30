@@ -220,6 +220,19 @@ fn a_cut_list_transfers_nothing() {
     );
     input.transfer.changed_total = 1;
     no_transfer(&input);
+
+    let mut too_many = tested(
+        &["src/lib.rs"],
+        vec![passing("t1", "test")],
+        vec![passing("l1", "lint")],
+        &[],
+    );
+    too_many.transfer.changed = (0..=reef_policy::MAX_OVERLAP_PATHS)
+        .map(|index| format!("p{index}"))
+        .collect();
+    too_many.transfer.changed_total =
+        i64::try_from(too_many.transfer.changed.len()).unwrap_or(i64::MAX);
+    no_transfer(&too_many);
 }
 
 // 5.
