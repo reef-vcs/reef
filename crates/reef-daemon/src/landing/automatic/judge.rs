@@ -557,11 +557,9 @@ impl Judging<'_> {
                     .find(|rule| rule.name == reef_policy::BUDGET_RULE)
                     .map(|rule| rule.message.clone())
                     .unwrap_or_default();
-                if !found
-                    .budget
-                    .iter()
-                    .any(|need| need.kind == BUDGET_NEED && need.target == "proposal")
-                {
+                if !found.budget.iter().any(|need| {
+                    need.kind == BUDGET_NEED && need.target == reef_policy::Cap::Proposal.as_str()
+                }) {
                     status
                         .message
                         .push_str("; it reopens as earlier jobs leave the last 24 hours");

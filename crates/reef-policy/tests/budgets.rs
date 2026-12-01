@@ -11,7 +11,8 @@
 
 use reef_policy::input::{Evidence, Key};
 use reef_policy::{
-    BUDGET_RULE, BUILTIN_RULES, Budget, Decision, Evaluation, Input, Policy, RuleResult, Status,
+    BUDGET_RULE, BUILTIN_RULES, Budget, Cap, Decision, Evaluation, Input, Policy, RuleResult,
+    Status,
 };
 
 const ALICE_ID: &str = "idn_0000000000000001";
@@ -240,7 +241,7 @@ fn cel_reads_budget() {
     let spent = measured(minutes(60), "beta", minutes(65), minutes(240));
     assert_eq!(
         budgets().budgets().expect("the table").spent(&spent.budget),
-        ["proposal", "repository"]
+        [Cap::Proposal, Cap::Repository]
     );
 }
 

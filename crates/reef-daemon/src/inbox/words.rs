@@ -137,10 +137,10 @@ fn in_review(entry: &v1::ProposalEntry) -> String {
         v1::AutomaticState::NoExecutor => "Waiting for an executor".to_owned(),
         v1::AutomaticState::Returned => "Came back from landing".to_owned(),
         v1::AutomaticState::Budget => {
-            let agent = status
-                .missing
-                .iter()
-                .any(|need| need.kind == "budget" && need.target == "agent");
+            let agent = status.missing.iter().any(|need| {
+                need.kind == crate::landing::automatic::BUDGET_NEED
+                    && need.target == reef_policy::Cap::Agent.as_str()
+            });
             if agent {
                 "Held: its agent's compute budget is spent; it reopens by itself"
             } else {

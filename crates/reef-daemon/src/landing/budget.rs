@@ -103,7 +103,7 @@ impl Spend {
     ) -> Option<Timestamp> {
         let input = self.input(change);
         let spent = caps.spent(&input);
-        if spent.contains(&"proposal") {
+        if spent.contains(&reef_policy::Cap::Proposal) {
             return None;
         }
         let mut reopen: Option<Timestamp> = None;
@@ -113,12 +113,12 @@ impl Spend {
                 reopen = Some(reopen.map_or(at, |reopen| reopen.max(at)));
             }
         };
-        if spent.contains(&"agent")
+        if spent.contains(&reef_policy::Cap::Agent)
             && let Some((_, oldest)) = self.rows.agents.get(&input.agent)
         {
             consider(*oldest);
         }
-        if spent.contains(&"repository") {
+        if spent.contains(&reef_policy::Cap::Repository) {
             consider(self.rows.repository.1);
         }
         reopen
@@ -138,7 +138,7 @@ impl Spend {
         };
         let input = self.input(change);
         let spent = caps.spent(&input);
-        let marks: String = ["proposal", "agent", "repository"]
+        let marks: String = reef_policy::Cap::ALL
             .iter()
             .map(|cap| if spent.contains(cap) { '1' } else { '0' })
             .collect();

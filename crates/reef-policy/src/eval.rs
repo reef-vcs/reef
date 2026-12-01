@@ -17,8 +17,8 @@ use crate::check::shapes;
 use crate::cost::{self, MAX_EVALUATION_COST, MAX_EXPRESSION_COST, Sizes};
 use crate::env;
 use crate::format::{
-    Attestor, Diagnostic, Entry, Expression, IndependentTests, Members, Policy, Presence, Require,
-    Signoff,
+    Attestor, Cap, Diagnostic, Entry, Expression, IndependentTests, Members, Policy, Presence,
+    Require, Signoff,
 };
 use crate::glob::{PathFilter, Patterns};
 use crate::input::{Evidence, Input, Key};
@@ -1649,12 +1649,13 @@ fn cap_figures(caps: &crate::format::Budgets, budget: &crate::input::Budget) -> 
         .into_iter()
         .map(|cap| {
             let (used, limit) = match cap {
-                "proposal" => (budget.proposal_ms, caps.proposal),
-                "agent" => (budget.agent_ms, caps.agent),
-                _ => (budget.repository_ms, caps.repository),
+                Cap::Proposal => (budget.proposal_ms, caps.proposal),
+                Cap::Agent => (budget.agent_ms, caps.agent),
+                Cap::Repository => (budget.repository_ms, caps.repository),
             };
             format!(
-                "{cap} {} of {}",
+                "{} {} of {}",
+                cap.as_str(),
                 span(used),
                 span(i64::try_from(limit.map_or(0, |limit| limit.as_millis())).unwrap_or(i64::MAX))
             )
@@ -1731,7 +1732,7 @@ fn budget(policy: &Policy, evaluator: &Evaluator) -> Option<RuleResult> {
         .iter()
         .map(|cap| Need {
             kind: crate::BUDGET_KIND.to_owned(),
-            target: (*cap).to_owned(),
+            target: cap.as_str().to_owned(),
             ..Need::default()
         })
         .collect();

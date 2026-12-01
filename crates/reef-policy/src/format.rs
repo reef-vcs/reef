@@ -687,6 +687,32 @@ impl Default for LandingSettings {
     }
 }
 
+/// One `[budgets]` cap (R3.20, ADR 0103): what a proposal's, an agent's or
+/// the repository's spent executor time counts against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cap {
+    /// One proposal, over its round.
+    Proposal,
+    /// One agent's proposals, over the window.
+    Agent,
+    /// The repository's proposals, over the window.
+    Repository,
+}
+
+impl Cap {
+    /// Every cap, in the order the rule and the queue name them.
+    pub const ALL: [Cap; 3] = [Cap::Proposal, Cap::Agent, Cap::Repository];
+
+    /// The cap as the policy's text and a status's `missing` name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Cap::Proposal => "proposal",
+            Cap::Agent => "agent",
+            Cap::Repository => "repository",
+        }
+    }
+}
+
 /// `[budgets]` (R3.20, ADR 0103): the executor time the landing service may
 /// ask for, per proposal and per agent and repository over the last 24
 /// hours, and what a person's raise needs.
@@ -706,11 +732,10 @@ pub struct Budgets {
 }
 
 impl Budgets {
-    /// The caps `budget` has reached, in the order proposal, agent,
-    /// repository (R3.20). An empty `budget.agent` reaches no agent cap: a
-    /// person's proposal has none. A budget the daemon did not measure
-    /// reaches none.
-    pub fn spent(&self, budget: &crate::input::Budget) -> Vec<&'static str> {
+    /// The caps `budget` has reached, in [`Cap::ALL`]'s order (R3.20). An
+    /// empty `budget.agent` reaches no agent cap: a person's proposal has
+    /// none. A budget the daemon did not measure reaches none.
+    pub fn spent(&self, budget: &crate::input::Budget) -> Vec<Cap> {
         if !budget.measured {
             return Vec::new();
         }
@@ -719,13 +744,13 @@ impl Budgets {
         };
         let mut spent = Vec::new();
         if reached(budget.proposal_ms, self.proposal) {
-            spent.push("proposal");
+            spent.push(Cap::Proposal);
         }
         if !budget.agent.is_empty() && reached(budget.agent_ms, self.agent) {
-            spent.push("agent");
+            spent.push(Cap::Agent);
         }
         if reached(budget.repository_ms, self.repository) {
-            spent.push("repository");
+            spent.push(Cap::Repository);
         }
         spent
     }

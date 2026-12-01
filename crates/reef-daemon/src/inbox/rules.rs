@@ -70,7 +70,8 @@ fn proposal_budget_spent(entry: &v1::ProposalEntry) -> bool {
     automatic_state(entry) == Some(v1::AutomaticState::Budget)
         && entry.automatic.as_ref().is_some_and(|status| {
             status.missing.iter().any(|need| {
-                need.kind == crate::landing::automatic::BUDGET_NEED && need.target == "proposal"
+                need.kind == crate::landing::automatic::BUDGET_NEED
+                    && need.target == reef_policy::Cap::Proposal.as_str()
             })
         })
 }

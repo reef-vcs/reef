@@ -50,7 +50,7 @@ pub use eval::{
     Transferred, Unpinned, VerifiedSigner,
 };
 pub use format::{
-    BUDGET_SPAN, Budgets, Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER,
+    BUDGET_SPAN, Budgets, Cap, Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER,
     Diagnostic, HistorySettings, LandingSettings, Message, POLICY_FILES, PRIORITY, Pin, Policy,
     Presence, Tier, TrailerSet, VERSION, valid_remote_name,
 };
