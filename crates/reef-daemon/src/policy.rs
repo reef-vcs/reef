@@ -154,8 +154,7 @@ impl Policies {
         cache.truncate(TARGET_CACHE_ENTRIES);
     }
 
-    /// Counts one read of a tree's target sets: the walk, which a cache hit
-    /// does not run.
+    /// Counts one read of a tree's target sets.
     pub(crate) fn count_target_walk(&self) {
         self.walks.fetch_add(1, Ordering::Relaxed);
     }

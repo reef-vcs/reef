@@ -2,8 +2,6 @@
 //! judged tree, the evaluator requires each target, the gate and a batch ask
 //! executors only for the missing ones, and simulation judges each policy's
 //! targets.
-//!
-//! The helpers copy `tests/transfer.rs` so that file stays untouched.
 
 #![allow(
     clippy::unwrap_used,

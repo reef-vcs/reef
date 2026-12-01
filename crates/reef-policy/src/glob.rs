@@ -31,7 +31,7 @@ pub fn compile(pattern: &str) -> Result<globset::Glob, String> {
 /// never its last component: the directory below which it can match, `""`
 /// for the root (R3.19). `crates/*/Cargo.toml` gives `crates`.
 pub(crate) fn literal_prefix(pattern: &str) -> &str {
-    /// A component holding one of these names more than itself.
+    /// The characters that make a component more than a literal.
     const META: [char; 5] = ['*', '?', '[', '{', '\\'];
     let components = pattern.split('/').count();
     let mut bytes = 0;

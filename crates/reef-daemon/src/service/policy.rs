@@ -1176,8 +1176,6 @@ impl PolicyService for PolicyHandler {
                 invalid: Vec::new(),
             },
         };
-        // R3.19: the targets of the policy's `[targets]` kinds on the tree
-        // whose evidence is judged.
         let target_bytes = if from_request {
             Some(request.policy.as_slice())
         } else {

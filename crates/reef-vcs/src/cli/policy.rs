@@ -1540,7 +1540,6 @@ mod tests {
         assert!(text.contains("  ... 10 more missing"), "{text}");
     }
 
-    // The bug review's low: a target-scoped kind can fail a thousand pairs.
     #[test]
     fn a_long_failed_list_is_cut() {
         let evaluation = unsatisfied(Vec::new(), thirty_needs());

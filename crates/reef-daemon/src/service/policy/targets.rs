@@ -125,7 +125,7 @@ pub(crate) async fn read_targets(
     all
 }
 
-/// Every kind's set for a policy with no targets: the whole check.
+/// Every kind's set when the tree cannot be read: the whole check.
 fn cut_sets(policy: &Policy) -> Vec<TargetSet> {
     policy
         .target_patterns()

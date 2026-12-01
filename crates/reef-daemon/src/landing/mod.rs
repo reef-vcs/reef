@@ -875,8 +875,6 @@ pub(crate) async fn judge_with(
         }),
         None => read.policy,
     };
-    // R3.19: the targets of the policy's `[targets]` kinds on the tree whose
-    // evidence is judged.
     let targets = policy_input::targets_of(
         state,
         repo,
