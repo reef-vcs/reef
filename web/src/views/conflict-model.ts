@@ -197,7 +197,8 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
       error: help.error,
       fatal: null,
     });
-    return true;
+    // A help read that no answer came to is a read to run again, after the backoff.
+    return help.error === null || !isPassing(help.error);
   }
 
   /** The conflict at `at`, or null: a closed one whose commit no longer reads was collected. */

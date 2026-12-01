@@ -35,7 +35,7 @@ The web listener served READ RPCs and an allowlist of writes that did not includ
 - `ExplainChanges` explains a change's visible commit, so an instruction declared only on an older commit may say "Text not in Reef" though the comment exists. The page shows only an exact hash match, so it is never wrong, only sometimes silent.
 - A takeover the page cannot finish: the person needs a workspace on the change, and the page gives `reef ws create --change`. Creating workspaces through the web stays refused.
 - Schema grows by one migration (`0039_assignment_web_session`, one column), API revision by one, and the threat model by S-334 to S-337.
-- The bundle is 551,497 bytes, 24,810 over the 526,687 it measured before this ticket and 6,378 over the ticket's 18 KiB allowance, with 62,903 bytes of the 600 KiB hard budget left. The user kept the tab over the allowance (2026-12-01); the brief's fallback had been to drop it. The page's own modules are about 18,350 bytes, and the conflict client schema, the API field's descriptor, the tab and the route and link glue make up the rest.
+- The bundle is 551,523 bytes, 24,836 over the 526,687 it measured before this ticket and 6,404 over the ticket's 18 KiB allowance, with 62,877 bytes of the 600 KiB hard budget left. The user kept the tab over the allowance (2026-12-01); the brief's fallback had been to drop it. The page's own modules are about 18,350 bytes, and the conflict client schema, the API field's descriptor, the tab and the route and link glue make up the rest.
 
 ## Alternatives
 

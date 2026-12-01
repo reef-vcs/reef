@@ -30,6 +30,7 @@ import {
   type Operation,
 } from "../gen/reef/api/v1/operations_pb";
 import { ProvenanceContextSchema, ProvenanceRecordSchema } from "../gen/reef/api/v1/provenance_pb";
+import { Backoff } from "../live/backoff";
 import { OperationStore } from "../live/operations";
 import { MIN_SPACING_MS } from "../live/paced";
 import { PresenceStore } from "../live/presence";
@@ -360,6 +361,20 @@ describe("failures", () => {
     daemon.failComments = undefined;
     push(operation("op_2", { changes: [CHANGE] }));
     await flush(MIN_SPACING_MS);
+    expect(model.getSnapshot().error).toBeNull();
+  });
+
+  it("reads again after a help read no answer came to, with no operation", async () => {
+    const daemon = withConflict(new FakeConflictDaemon());
+    daemon.help = [helpComment("asg_1")];
+    const { push, model } = setup({ daemon });
+    await flush();
+    daemon.failComments = daemonError(Code.Unavailable, { reason: "UNAVAILABLE" });
+    push(operation("op_1", { changes: [CHANGE] }));
+    await flush(MIN_SPACING_MS);
+    expect(model.getSnapshot().error?.reason).toBe("UNAVAILABLE");
+    daemon.failComments = undefined;
+    await flush(Backoff.PAGE_MS);
     expect(model.getSnapshot().error).toBeNull();
   });
 });
