@@ -46,7 +46,7 @@ pub(crate) struct LandArgs {
     /// Return once the change is queued (or refused).
     #[arg(long)]
     no_wait: bool,
-    /// Who you are, as recorded [default: agent when an agent name is set, else human].
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
     #[arg(long, value_enum)]
     actor: Option<ActorArg>,
     #[command(flatten)]

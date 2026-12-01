@@ -143,6 +143,8 @@ struct RawFile {
     priority: Option<Spanned<RawPriority>>,
     #[serde(default)]
     transfer: Vec<Spanned<RawTransfer>>,
+    #[serde(default)]
+    targets: BTreeMap<String, Spanned<List>>,
     budgets: Option<Spanned<RawBudgets>>,
 }
 
@@ -406,6 +408,7 @@ pub struct Policy {
     pub(crate) history: HistorySettings,
     pub(crate) priority: PrioritySettings,
     pub(crate) transfers: Vec<TransferRule>,
+    pub(crate) targets: BTreeMap<String, TargetRule>,
     pub(crate) budgets: Option<Budgets>,
     pub(crate) reads_destination: bool,
     pub(crate) reads_budget: bool,
@@ -504,6 +507,46 @@ impl Policy {
             .flat_map(|rule| rule.kinds.iter().map(String::as_str))
             .collect()
     }
+
+    /// Whether the policy has a `[targets]` table (R3.19): without one,
+    /// the daemon reads no target sets.
+    pub fn has_targets(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
+    /// Each `[targets]` kind and its patterns as written, by kind.
+    pub fn target_patterns(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.targets
+            .iter()
+            .map(|(kind, rule)| (kind.as_str(), rule.patterns.as_slice()))
+    }
+
+    /// The `[targets]` kinds whose patterns match `path`, a file of a tree.
+    pub fn target_kinds_of(&self, path: &str) -> Vec<&str> {
+        self.targets
+            .iter()
+            .filter(|(_, rule)| rule.compiled.matches(path))
+            .map(|(kind, _)| kind.as_str())
+            .collect()
+    }
+
+    /// The directories, lowercased, below which a `[targets]` pattern can
+    /// match, by the glob language's own reading of it
+    /// (`glob::literal_prefix`); `[""]` (the root) when any pattern starts
+    /// there. The daemon's walk reads nothing else.
+    pub fn target_dirs(&self) -> Vec<String> {
+        let dirs: BTreeSet<String> = self
+            .targets
+            .values()
+            .flat_map(|rule| &rule.patterns)
+            .map(|pattern| crate::glob::literal_prefix(pattern).to_ascii_lowercase())
+            .collect();
+        if dirs.contains("") {
+            vec![String::new()]
+        } else {
+            dirs.into_iter().collect()
+        }
+    }
 }
 
 /// The evidence kinds that count as a sign-off under `owners` and
@@ -524,6 +567,12 @@ fn signoff_kinds<'a>(
         .flat_map(|signoff| signoff.kinds.iter().map(String::as_str))
         .chain(std::iter::once("signoff"))
         .collect()
+}
+
+/// The target a marker file names (R3.19): its directory, or `.` for a
+/// file at the root.
+pub fn target_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |(dir, _)| dir)
 }
 
 /// `[history] message`: how a landed change's description is written on
@@ -793,6 +842,14 @@ pub(crate) struct TransferRule {
     pub(crate) kinds: Vec<String>,
     pub(crate) unchanged: Patterns,
     pub(crate) when: Option<Expression>,
+}
+
+/// One `[targets]` entry (R3.19): the marker-file patterns that name a
+/// kind's targets, as written, and compiled.
+#[derive(Debug)]
+pub(crate) struct TargetRule {
+    pub(crate) patterns: Vec<String>,
+    pub(crate) compiled: Patterns,
 }
 
 /// Whether `name` can be `[landing] push`: a git remote's name, never a
@@ -2273,7 +2330,18 @@ impl Loader<'_> {
         let landing = self.landing(raw.landing.as_ref());
         let history = self.history(raw.history.as_ref());
         let priority = self.priority(raw.priority.as_ref());
-        let transfers = self.transfers(&raw.transfer, &seen, &entries, &owners, landing.checks);
+        // `[[transfer]]` and `[targets]` read the same two sets of kinds.
+        let signoffs = signoff_kinds(&owners, entries.iter().map(|(_, entry)| entry));
+        let required: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|(_, entry)| match entry {
+                Entry::Require(require) => Some(require),
+                _ => None,
+            })
+            .flat_map(|require| require.kinds.iter().map(String::as_str))
+            .collect();
+        let transfers = self.transfers(&raw.transfer, &seen, landing.checks, &signoffs, &required);
+        let targets = self.targets(&raw.targets, &signoffs, &required);
         let budgets = self.budgets(raw.budgets.as_ref(), &passkeys, landing.checks);
 
         // Pins and presence rules are only as strong as what may change
@@ -2302,6 +2370,7 @@ impl Loader<'_> {
             history,
             priority,
             transfers,
+            targets,
             budgets,
             reads_destination: self.reads_destination,
             reads_budget: self.reads_budget,
@@ -2466,19 +2535,10 @@ impl Loader<'_> {
         &mut self,
         raw: &[Spanned<RawTransfer>],
         seen: &BTreeMap<String, usize>,
-        entries: &[(usize, Entry)],
-        owners: &Signoff,
         checks: Checks,
+        signoffs: &BTreeSet<&str>,
+        required: &BTreeSet<&str>,
     ) -> Vec<TransferRule> {
-        let signoff_kinds = signoff_kinds(owners, entries.iter().map(|(_, entry)| entry));
-        let required: BTreeSet<&str> = entries
-            .iter()
-            .filter_map(|(_, entry)| match entry {
-                Entry::Require(require) => Some(require),
-                _ => None,
-            })
-            .flat_map(|require| require.kinds.iter().map(String::as_str))
-            .collect();
         let mut transfers = Vec::new();
         for (index, rule) in raw.iter().enumerate() {
             let at = rule.span().start;
@@ -2492,7 +2552,7 @@ impl Loader<'_> {
                 rule.kinds.span().start,
             );
             for kind in rule.kinds.get_ref() {
-                if signoff_kinds.contains(kind.get_ref().as_str()) {
+                if signoffs.contains(kind.get_ref().as_str()) {
                     self.at(
                         &name,
                         "kinds",
@@ -2534,6 +2594,92 @@ impl Loader<'_> {
             });
         }
         transfers
+    }
+
+    /// `[targets]` (R3.19): each evidence kind's marker-file patterns.
+    fn targets(
+        &mut self,
+        raw: &BTreeMap<String, Spanned<List>>,
+        signoffs: &BTreeSet<&str>,
+        required: &BTreeSet<&str>,
+    ) -> BTreeMap<String, TargetRule> {
+        if raw.len() > MAX_GROUPS {
+            self.at(
+                "targets",
+                "",
+                0,
+                format!("{} kinds; [targets] has at most {MAX_GROUPS}", raw.len()),
+            );
+        }
+        let mut targets = BTreeMap::new();
+        for (kind, list) in raw {
+            let rule = format!("targets.{kind}");
+            let at = list.span().start;
+            let valid = if !is_kind(kind) {
+                self.at(
+                    &rule,
+                    "",
+                    at,
+                    format!("{kind:?} is not an evidence kind: [a-z][a-z0-9_.-]{{0,63}}"),
+                );
+                false
+            } else if signoffs.contains(kind.as_str()) {
+                self.at(
+                    &rule,
+                    "",
+                    at,
+                    format!(
+                        "{kind:?} is a sign-off kind; a sign-off is a person's judgment of one tree, not of a target"
+                    ),
+                );
+                false
+            } else {
+                true
+            };
+            if list.get_ref().is_empty() {
+                self.at(&rule, "", at, "is empty; name at least one pattern");
+            }
+            for item in list.get_ref() {
+                let pattern = item.get_ref();
+                let components: Vec<&str> = pattern.split('/').collect();
+                if pattern.ends_with('/') || components.last() == Some(&"**") {
+                    self.at(
+                        &rule,
+                        "",
+                        item.span().start,
+                        format!(
+                            "{pattern:?} names no file; name a file in each target's directory, such as \"crates/*/Cargo.toml\""
+                        ),
+                    );
+                }
+            }
+            let compiled = self.patterns(&rule, "", list.get_ref());
+            if valid {
+                if !required.contains(kind.as_str()) {
+                    let warning = self.diagnostic(
+                        &rule,
+                        "",
+                        at,
+                        format!(
+                            "no [[require]] names kind {kind:?}: its targets are never required"
+                        ),
+                    );
+                    self.warnings.push(warning);
+                }
+                targets.insert(
+                    kind.clone(),
+                    TargetRule {
+                        patterns: list
+                            .get_ref()
+                            .iter()
+                            .map(|item| item.get_ref().clone())
+                            .collect(),
+                        compiled,
+                    },
+                );
+            }
+        }
+        targets
     }
 
     /// `[budgets]` (R3.20, ADR 0103): each cap's duration, and what a
@@ -2737,6 +2883,8 @@ impl Loader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     const FULL: &str = r#"
@@ -2780,6 +2928,9 @@ name = "cheap"
 kinds = ["lint"]
 unchanged = ["rustfmt.toml"]
 when = '!change.paths.exists(p, p.endsWith(".lock"))'
+
+[targets]
+test = ["crates/*/Cargo.toml"]
 
 [budgets]
 proposal = "2h"
@@ -2877,6 +3028,7 @@ message = "every commit of the change has a signed, bound provenance record"
         assert_eq!(policy.attestors.len(), 1);
         assert_eq!(policy.conflicts.rules.len(), 1);
         assert_eq!(policy.transfers.len(), 1);
+        assert_eq!(policy.targets.len(), 1);
         let budgets = policy.budgets().expect("the [budgets] table");
         assert_eq!(budgets.proposal, Some(std::time::Duration::from_hours(2)));
         assert_eq!(budgets.agent, Some(std::time::Duration::from_hours(8)));
@@ -3641,6 +3793,104 @@ unchanged = ["rustfmt.toml"]
             "{:#?}",
             proposal.warnings()
         );
+    }
+
+    #[test]
+    fn the_targets_table() {
+        let table = r#"
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "checks"
+kinds = ["test"]
+attestors = ["ci"]
+
+[targets]
+test = ["crates/*/Cargo.toml"]
+"#;
+        let loaded = Policy::load(with(table).as_bytes()).unwrap();
+        assert!(loaded.has_targets());
+        let patterns: Vec<(&str, Vec<String>)> = loaded
+            .target_patterns()
+            .map(|(kind, patterns)| (kind, patterns.to_vec()))
+            .collect();
+        assert_eq!(patterns, [("test", vec!["crates/*/Cargo.toml".to_owned()])]);
+        assert_eq!(loaded.target_kinds_of("CRATES/a/cargo.toml"), ["test"]);
+        assert_eq!(
+            loaded.target_kinds_of("crates/a/src/lib.rs"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(loaded.warnings(), []);
+
+        one(
+            &with("[targets]\nTest = [\"x/Cargo.toml\"]\n"),
+            "is not an evidence kind",
+        );
+        one(
+            &with("[targets]\ntest = []\n"),
+            "is empty; name at least one pattern",
+        );
+        one(&with("[targets]\ntest = [\"/x\"]\n"), "pattern \"/x\"");
+        one(
+            &with("[targets]\ntest = [\"crates/**\"]\n"),
+            "names no file",
+        );
+        one(&with("[targets]\ntest = [\"crates/\"]\n"), "names no file");
+        one(
+            &with("[targets]\nsignoff = [\"x/Cargo.toml\"]\n"),
+            "is a sign-off kind",
+        );
+        one(
+            &with(
+                "[[signoff]]\nname = \"review-area\"\npaths = [\"docs/**\"]\nidentities = [\"alice\"]\nkinds = [\"review\"]\n\
+                 [targets]\nreview = [\"x/Cargo.toml\"]\n",
+            ),
+            "is a sign-off kind",
+        );
+        let mut many = String::from("[targets]\n");
+        for index in 0..65 {
+            let _ = writeln!(many, "kind{index} = [\"x{index}/Cargo.toml\"]");
+        }
+        one(&with(&many), "65 kinds; [targets] has at most 64");
+
+        let unrequired =
+            Policy::load(with("[targets]\ntset = [\"x/Cargo.toml\"]\n").as_bytes()).unwrap();
+        assert!(
+            unrequired.warnings().iter().any(|warning| warning
+                .message
+                .contains("no [[require]] names kind \"tset\": its targets are never required")),
+            "{:#?}",
+            unrequired.warnings()
+        );
+    }
+
+    #[test]
+    fn target_dirs_and_target_dir() {
+        let dirs = |patterns: &[&str]| {
+            let mut table = String::from("[targets]\ntest = [");
+            table.push_str(
+                &patterns
+                    .iter()
+                    .map(|pattern| format!("{pattern:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            table.push_str("]\n");
+            Policy::load(with(&table).as_bytes()).unwrap().target_dirs()
+        };
+        assert_eq!(dirs(&["crates/*/Cargo.toml"]), ["crates"]);
+        assert_eq!(dirs(&["svc/API/**/go.mod"]), ["svc/api"]);
+        assert_eq!(dirs(&["a/b/c.toml"]), ["a/b"]);
+        assert_eq!(dirs(&["Cargo.toml"]), [""]);
+        assert_eq!(dirs(&["**/BUILD"]), [""]);
+        assert_eq!(
+            dirs(&["crates/*/Cargo.toml", "tools/*/Cargo.toml"]),
+            ["crates", "tools"]
+        );
+        assert_eq!(target_dir("crates/a/Cargo.toml"), "crates/a");
+        assert_eq!(target_dir("Cargo.toml"), ".");
     }
 
     #[test]

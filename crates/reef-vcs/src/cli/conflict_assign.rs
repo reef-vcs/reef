@@ -22,6 +22,7 @@ use serde::Serialize;
 use super::advice::AdviceCtx;
 use super::conflict::clean;
 use super::out::{TextRender, TextRow};
+use super::proposal::{ActorArg, declared_actor};
 use super::scope::{self, Scope, ScopeArgs};
 use super::{CliError, Ctx, Global, RepoArg};
 
@@ -117,6 +118,9 @@ pub(crate) struct AssignArgs {
     /// Refuse if the conflict is no longer this one (its cfl_ id).
     #[arg(long = "expect", value_name = "CONFLICT_ID")]
     expect: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -130,6 +134,9 @@ pub(crate) struct TakeArgs {
     /// Why.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -146,6 +153,9 @@ pub(crate) struct AllowArgs {
     /// Why.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -382,6 +392,10 @@ impl TextRender for AssignmentShown {
                 (Some(actor), Some(agent)) => format!("  by {actor} {}", clean(agent)),
                 (Some(actor), None) => format!("  by {actor}"),
                 _ => String::new(),
+            };
+            let by = match &event.by_web_session {
+                Some(session) if !by.is_empty() => format!("{by} (web {session})"),
+                _ => by,
             };
             writeln!(
                 w,
@@ -782,6 +796,7 @@ pub(crate) async fn assign(ctx: &Ctx, args: AssignArgs) -> Result<(), CliError> 
             priority: args.priority,
             reason: reason_of(args.reason),
             caller_workspace: scope.workspace_id(),
+            actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
             ..AssignConflictRequest::default()
         },
     )
@@ -801,6 +816,7 @@ pub(crate) async fn allow(ctx: &Ctx, args: AllowArgs) -> Result<(), CliError> {
             attempts: args.attempts,
             reason: reason_of(args.reason),
             caller_workspace: scope.workspace_id(),
+            actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
             ..AssignConflictRequest::default()
         },
     )
@@ -819,6 +835,7 @@ pub(crate) async fn take(ctx: &Ctx, args: TakeArgs) -> Result<(), CliError> {
             target: Some(v1::assign_conflict_request::Target::Take(true)),
             reason: reason_of(args.reason),
             caller_workspace: scope.workspace_id(),
+            actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
             ..AssignConflictRequest::default()
         },
     )
@@ -936,5 +953,46 @@ mod tests {
         );
         blocked.tier.as_mut().unwrap().error = Some("the policy at trunk() is invalid".into());
         assert_eq!(tier_text(&blocked), "ask: the policy at trunk() is invalid");
+    }
+
+    /// The event `render` shows of a person's takeover.
+    fn takeover(by_web_session: Option<&str>) -> ConflictAssignmentEvent {
+        ConflictAssignmentEvent {
+            id: "cae_0123456789abcdef".into(),
+            seq: 1,
+            conflict_id: "cfl_1".into(),
+            from: Some("blocked".into()),
+            to: Some("taken".into()),
+            reason: Some("taken".into()),
+            owner: None,
+            priority: 0,
+            note: None,
+            by_actor: Some("human".into()),
+            by_agent: None,
+            by_identity_id: None,
+            by_remote_token: None,
+            by_web_session: by_web_session.map(str::to_owned),
+            at: Some("2026-01-01T00:00:00Z".into()),
+        }
+    }
+
+    fn rendered(event: ConflictAssignmentEvent) -> String {
+        let mut out = Vec::new();
+        AssignmentShown {
+            assignment: row("taken"),
+            events: vec![event],
+        }
+        .render(&mut out)
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn events_name_a_web_session() {
+        let shown = rendered(takeover(Some("0123456789abcdef")));
+        assert!(shown.contains("by human (web 0123456789abcdef)"), "{shown}");
+        let shown = rendered(takeover(None));
+        assert!(shown.contains("by human"), "{shown}");
+        assert!(!shown.contains("(web"), "{shown}");
     }
 }

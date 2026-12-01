@@ -1,0 +1,128 @@
+{
+  "cost": 0,
+  "decision": "block",
+  "diagnostics": [],
+  "input": {
+    "conflicted": false,
+    "evidence": 1,
+    "evidence_ignored": 0,
+    "lines_added": 3,
+    "lines_removed": 1,
+    "paths": 1,
+    "provenance": 0,
+    "resolutions": 0
+  },
+  "rules": [
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:input",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:conflicts",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:description",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:policy-file",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:owners",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:resolution",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [
+        "ev-a"
+      ],
+      "failed": [],
+      "kind": "require",
+      "message": "needs passing test (crates/b), lint from ci",
+      "missing": [
+        {
+          "attestors": [
+            "ci"
+          ],
+          "evidence_ids": [],
+          "kind": "test",
+          "rejected": [],
+          "rejected_total": 0,
+          "target": "crates/b"
+        },
+        {
+          "attestors": [
+            "ci"
+          ],
+          "evidence_ids": [],
+          "kind": "lint",
+          "rejected": [],
+          "rejected_total": 0,
+          "target": ""
+        }
+      ],
+      "name": "checks",
+      "paths": [
+        "crates/a/lib.rs"
+      ],
+      "paths_total": 1,
+      "signoff": null,
+      "status": "unsatisfied"
+    }
+  ],
+  "sha256": "3e08207afbcef0ea5051cb747f77c5bb154cbb5e573e2dca06daa840a7b6d1cf",
+  "version": 1
+}

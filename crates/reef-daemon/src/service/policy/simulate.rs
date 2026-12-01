@@ -23,6 +23,7 @@ use super::super::page::{MAX_PAGE_BYTES, PageRequest};
 use super::super::reading::{
     bad_token, op_id, positional, repo_at, snapshot_first, target, uses_working_copy,
 };
+use super::targets::{loaded, read_targets};
 use super::{
     ChangeRead, Loaded, PolicyError, PolicyFile, PolicyHandler, Source, evaluate_source,
     evaluation_message, policy_at, proposed_policy, read_change, rule_kind, source_message, task,
@@ -186,6 +187,7 @@ fn judge(
     evidence_ignored: i64,
     provenance: Vec<reef_policy::input::Provenance>,
     provenance_ignored: i64,
+    targets: Vec<reef_policy::TargetSet>,
     proposed: &reef_policy::Policy,
     baseline: Option<Source<'_>>,
     include_evaluations: bool,
@@ -208,6 +210,7 @@ fn judge(
         batch: reef_policy::Batch::default(),
         stack: reef_policy::Stack::default(),
         transfer: reef_policy::Transfer::default(),
+        targets,
         budget: reef_policy::Budget::default(),
     };
     let evaluation = proposed.evaluate(&input);
@@ -578,6 +581,18 @@ pub(super) async fn simulate(
         .baseline
         .as_ref()
         .map(|(_, file)| Arc::new(file.clone()));
+    // R3.19: each policy's targets are read once; each evaluation picks the
+    // sets its own patterns match.
+    let mut target_policies: Vec<Arc<reef_policy::Policy>> = Vec::new();
+    if let Loaded::Policy(policy) = &*compiled {
+        target_policies.push(Arc::clone(policy));
+    }
+    if let Some(file) = baseline_file.as_deref().and_then(Option::as_ref)
+        && let Ok(bytes) = &file.bytes
+        && let Some(policy) = loaded(&state.policy, bytes).await
+    {
+        target_policies.push(policy);
+    }
 
     let mut judged: Vec<(v1::PolicySimulatedLanding, Evaluation)> = Vec::new();
     let mut bytes = 0usize;
@@ -619,6 +634,10 @@ pub(super) async fn simulate(
             None => (Vec::new(), 0),
         };
         let (provenance, provenance_ignored) = handler.provenance(repo_id, &read.change.id).await?;
+        let targets = match &read.tree_id {
+            Some(tree) => read_targets(state, repo_id, tree, &target_policies).await,
+            None => Vec::new(),
+        };
         let blocking = Arc::clone(state);
         let compiled = Arc::clone(&compiled);
         let baseline = baseline_file.clone();
@@ -639,6 +658,7 @@ pub(super) async fn simulate(
                 evidence_ignored,
                 provenance,
                 provenance_ignored,
+                targets,
                 policy,
                 baseline.as_deref().map(|file| Source::File(file.as_ref())),
                 include_evaluations,

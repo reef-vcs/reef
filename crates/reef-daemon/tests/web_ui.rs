@@ -466,10 +466,11 @@ async fn api_needs_a_session() {
 }
 
 /// The writes the web listener passes (R3.43): passkeys, approvals, and
-/// evidence a passkey approved; and (R3.31) declines, comments,
-/// instructions' confirms and cancels, and landings. Every other WRITE and
-/// every ADMIN method is refused.
-const WEB_WRITES: [&str; 11] = [
+/// evidence a passkey approved; (R3.31) declines, comments, instructions'
+/// confirms and cancels, and landings; and (R3.35) conflict takeovers,
+/// go-aheads, queueing and give-backs. Every other WRITE and every ADMIN
+/// method is refused.
+const WEB_WRITES: [&str; 13] = [
     "/reef.api.v1.IdentityService/StartPasskeyRegistration",
     "/reef.api.v1.IdentityService/RegisterPasskey",
     "/reef.api.v1.IdentityService/RemovePasskey",
@@ -481,6 +482,8 @@ const WEB_WRITES: [&str; 11] = [
     "/reef.api.v1.CommentService/UpdateInstruction",
     "/reef.api.v1.LandingService/LandChange",
     "/reef.api.v1.InboxService/MarkInboxSeen",
+    "/reef.api.v1.ConflictService/AssignConflict",
+    "/reef.api.v1.ConflictService/ReleaseConflict",
 ];
 
 // R3.43 test 10 (R2.18 test 5's `only_read_rpcs` before it): every v1
@@ -527,9 +530,16 @@ async fn web_rpcs_follow_the_table() {
             reef_daemon::error::detail_of(&status)
         });
         let passed = reef_api::access(path) == Some(v1::Access::Read) || WEB_WRITES.contains(&path);
+        // A row whose rule refuses this empty request (R3.35's two conflict
+        // writes, which need a target and a conflict id) passed the gate;
+        // its refusal names the rule instead of the method's access.
+        let by_rule = detail
+            .as_ref()
+            .is_some_and(|d| d.metadata.contains_key("rule"));
         let refused = detail
             .as_ref()
-            .is_some_and(|d| d.reason == "WEB_ACCESS_DENIED");
+            .is_some_and(|d| d.reason == "WEB_ACCESS_DENIED")
+            && !by_rule;
         assert_eq!(refused, !passed, "{path}");
         assert!(
             detail
@@ -537,6 +547,11 @@ async fn web_rpcs_follow_the_table() {
                 .is_none_or(|d| d.reason != "WEB_SESSION_INVALID"),
             "{path}"
         );
+        if by_rule {
+            let detail = detail.as_ref().unwrap();
+            assert_eq!(detail.metadata["method"], path);
+            assert!(!detail.metadata["rule"].is_empty(), "{path}");
+        }
         if refused {
             let detail = detail.unwrap();
             assert_eq!(detail.metadata["method"], path);

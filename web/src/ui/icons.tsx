@@ -82,6 +82,14 @@ export function LandingIcon() {
   );
 }
 
+export function ConflictIcon() {
+  return (
+    <Icon>
+      <path d="M4 2.5v4.5a3 3 0 0 0 3 3h2a3 3 0 0 1 3 3v.5M12 2.5v4.5a3 3 0 0 1-3 3" />
+    </Icon>
+  );
+}
+
 export function CopyIcon() {
   return (
     <Icon>

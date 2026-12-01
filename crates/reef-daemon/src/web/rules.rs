@@ -13,8 +13,8 @@
 //! never are.
 
 use reef_api::v1::{
-    CommentKind, CreateCommentRequest, LandChangeRequest, LifecycleState, TransitionActor,
-    TransitionChangeRequest, UpdateInstructionRequest,
+    AssignConflictRequest, CommentKind, CreateCommentRequest, LandChangeRequest, LifecycleState,
+    ReleaseConflictRequest, TransitionActor, TransitionChangeRequest, UpdateInstructionRequest,
 };
 
 /// A row's rule, checked by its handler.
@@ -55,6 +55,14 @@ pub(crate) enum Rule {
     /// the newest transition (`crate::db::inbox`); the request has no other
     /// field (R3.33).
     Seen,
+    /// A person's takeover, go-ahead (with attempts) or queueing, at the
+    /// conflict the page showed, naming no workspace ([`check_assign`],
+    /// R3.35); never an assignment to a workspace or a priority.
+    Assign,
+    /// A person giving back what they took, naming no workspace
+    /// ([`check_give_back`]); that the caller took it is
+    /// `crate::assign::release`'s check.
+    GiveBack,
 }
 
 impl Rule {
@@ -72,6 +80,8 @@ impl Rule {
             Rule::Comment => "comment",
             Rule::Land => "land",
             Rule::Seen => "seen",
+            Rule::Assign => "assign",
+            Rule::GiveBack => "give_back",
         }
     }
 }
@@ -110,6 +120,11 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
     ),
     ("/reef.api.v1.LandingService/LandChange", Rule::Land),
     ("/reef.api.v1.InboxService/MarkInboxSeen", Rule::Seen),
+    ("/reef.api.v1.ConflictService/AssignConflict", Rule::Assign),
+    (
+        "/reef.api.v1.ConflictService/ReleaseConflict",
+        Rule::GiveBack,
+    ),
 ];
 
 /// A web call `rule` refuses.
@@ -210,6 +225,50 @@ pub(crate) fn check_land(web: bool, request: &LandChangeRequest) -> Result<(), s
     )
 }
 
+/// [`Rule::Assign`]: through the web listener, `AssignConflict` takes a
+/// conflict over, gives the go-ahead (with `attempts` only then), or queues
+/// it, by a person, at a named conflict id, naming no workspace, with no
+/// priority, so a page cannot hand a conflict to an agent's workspace,
+/// reorder the queue, or act on a conflict nobody looked at (R3.35).
+pub(crate) fn check_assign(
+    web: bool,
+    request: &AssignConflictRequest,
+) -> Result<(), super::WebError> {
+    use reef_api::v1::assign_conflict_request::Target;
+    let target_ok = matches!(
+        request.target,
+        Some(Target::Take(true) | Target::Allow(true) | Target::Queue(true))
+    );
+    let attempts_ok =
+        request.attempts.is_none() || matches!(request.target, Some(Target::Allow(true)));
+    let refused = !target_ok
+        || !attempts_ok
+        || request.priority.is_some()
+        || request.expected_conflict_id.trim().is_empty()
+        || !request.caller_workspace.is_empty()
+        || !person(request.actor());
+    refuse(
+        web,
+        refused,
+        "/reef.api.v1.ConflictService/AssignConflict",
+        Rule::Assign,
+    )
+}
+
+/// [`Rule::GiveBack`]: through the web listener, `ReleaseConflict` names no
+/// workspace; that the caller took it is `crate::assign::release`'s check.
+pub(crate) fn check_give_back(
+    web: bool,
+    request: &ReleaseConflictRequest,
+) -> Result<(), super::WebError> {
+    refuse(
+        web,
+        !request.workspace.is_empty(),
+        "/reef.api.v1.ConflictService/ReleaseConflict",
+        Rule::GiveBack,
+    )
+}
+
 /// The rule of the write at `path`, when the web listener passes it.
 pub(crate) fn rule(path: &str) -> Option<Rule> {
     TABLE
@@ -223,6 +282,14 @@ mod tests {
     use reef_api::v1::Access;
 
     use super::*;
+
+    /// The rule a refusal names.
+    fn refused_rule(error: crate::web::WebError) -> &'static str {
+        match error {
+            crate::web::WebError::RuleDenied { rule, .. } => rule,
+            other => panic!("expected a rule denial, got {other:?}"),
+        }
+    }
 
     #[test]
     fn rows_are_writes_and_not_issuance() {
@@ -342,5 +409,88 @@ mod tests {
                 "the socket is not the web"
             );
         }
+    }
+
+    // R3.35 test 1 (S-334): a web caller may take a conflict over, give the
+    // go-ahead or queue it, as a person, at a named conflict; nothing else.
+    #[test]
+    fn web_assignments_are_a_persons_take_allow_or_queue_at_a_conflict() {
+        use reef_api::v1::assign_conflict_request::Target;
+
+        fn request(target: Option<Target>) -> AssignConflictRequest {
+            AssignConflictRequest {
+                expected_conflict_id: "cfl_1".to_owned(),
+                target,
+                ..AssignConflictRequest::default()
+            }
+        }
+
+        for target in [Target::Take(true), Target::Allow(true), Target::Queue(true)] {
+            let allowed = request(Some(target));
+            assert!(check_assign(true, &allowed).is_ok(), "{allowed:?}");
+        }
+        let with_attempts = AssignConflictRequest {
+            attempts: Some(2),
+            ..request(Some(Target::Allow(true)))
+        };
+        assert!(check_assign(true, &with_attempts).is_ok());
+
+        let refused = [
+            request(None),
+            request(Some(Target::Workspace("ws".to_owned()))),
+            request(Some(Target::Take(false))),
+            request(Some(Target::Allow(false))),
+            request(Some(Target::Queue(false))),
+            AssignConflictRequest {
+                priority: Some(5),
+                ..request(None)
+            },
+            AssignConflictRequest {
+                priority: Some(5),
+                ..request(Some(Target::Queue(true)))
+            },
+            AssignConflictRequest {
+                attempts: Some(1),
+                ..request(Some(Target::Take(true)))
+            },
+            AssignConflictRequest {
+                expected_conflict_id: " ".to_owned(),
+                ..request(Some(Target::Take(true)))
+            },
+            AssignConflictRequest {
+                caller_workspace: "ws".to_owned(),
+                ..request(Some(Target::Take(true)))
+            },
+            AssignConflictRequest {
+                actor: TransitionActor::Agent.into(),
+                ..request(Some(Target::Take(true)))
+            },
+        ];
+        for refused in &refused {
+            let error = check_assign(true, refused).unwrap_err();
+            assert_eq!(refused_rule(error), "assign", "{refused:?}");
+            assert!(
+                check_assign(false, refused).is_ok(),
+                "the socket is not the web: {refused:?}"
+            );
+        }
+    }
+
+    // R3.35 test 2: a web give-back names no workspace; only the person's
+    // own takeover is given back, which `assign::release` checks.
+    #[test]
+    fn web_give_backs_name_no_workspace() {
+        let release = ReleaseConflictRequest {
+            assignment: "asg_1".to_owned(),
+            ..ReleaseConflictRequest::default()
+        };
+        assert!(check_give_back(true, &release).is_ok());
+        let with_workspace = ReleaseConflictRequest {
+            workspace: "ws".to_owned(),
+            ..release.clone()
+        };
+        let error = check_give_back(true, &with_workspace).unwrap_err();
+        assert_eq!(refused_rule(error), "give_back");
+        assert!(check_give_back(false, &with_workspace).is_ok());
     }
 }

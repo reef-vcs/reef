@@ -6,9 +6,13 @@
 //! signer's identity at witness time, and whether a job accepted it fresh),
 //! and every provenance record of its change. `reef_policy` does the rest.
 //! `SimulatePolicy` (R3.08) evaluates a proposed policy over recent
-//! landings with the same reads, in [`simulate`].
+//! landings with the same reads, in [`simulate`]. The `targets` module reads
+//! and caches each policy's `[targets]` sets on a tree.
 
 pub mod simulate;
+mod targets;
+
+pub(crate) use targets::targets_of;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1173,6 +1177,15 @@ impl PolicyService for PolicyHandler {
                 invalid: Vec::new(),
             },
         };
+        let target_bytes = if from_request {
+            Some(request.policy.as_slice())
+        } else {
+            source
+                .as_ref()
+                .and_then(|file| file.bytes.as_ref().ok())
+                .map(Vec::as_slice)
+        };
+        let targets = targets_of(state, repo_id, read.tree_id.as_deref(), target_bytes).await;
         let (provenance, provenance_ignored) = self.provenance(repo_id, &read.change.id).await?;
         let budget = if measured {
             crate::landing::budget::measure(state, repo_id, &read.change.id)
@@ -1213,6 +1226,7 @@ impl PolicyService for PolicyHandler {
                 batch: reef_policy::Batch::default(),
                 stack,
                 transfer: reef_policy::Transfer::default(),
+                targets,
                 budget,
             };
             let policy = if from_request {

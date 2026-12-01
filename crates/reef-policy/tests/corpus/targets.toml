@@ -1,0 +1,17 @@
+# R3.19: a kind checked per target, and a whole-check kind beside it.
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[targets]
+test = ["crates/*/Cargo.toml"]
+
+[[require]]
+name = "checks"
+kinds = ["test", "lint"]
+attestors = ["ci"]

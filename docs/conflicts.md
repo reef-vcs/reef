@@ -2,7 +2,7 @@
 
 A conflict in Reef is jj's: when a merge or a rebase cannot resolve a path, jj records the commit anyway, with the conflict stored in its tree, and nothing blocks. Reef reads that stored conflict as data: every side, the commit each came from, who wrote it, and, on request, the hunks. This page says what a conflict object holds, how much of it to trust, and how to read one. The decisions are [ADR 0065](adr/0065-conflict-objects.md)'s.
 
-Nothing here resolves a conflict. A resolution is a new snapshot, as any other edit: fix the file in a workspace (with or without jj's markers) or write it with `EditFiles`. Who should resolve each conflict is an [assignment](#who-resolves-a-conflict) ([ADR 0068](adr/0068-resolver-assignment.md)); policy tiers and attempt caps, and the conflict view, are later work (R3.28, R3.35).
+Nothing here resolves a conflict. A resolution is a new snapshot, as any other edit: fix the file in a workspace (with or without jj's markers) or write it with `EditFiles`. Who should resolve each conflict is an [assignment](#who-resolves-a-conflict) ([ADR 0068](adr/0068-resolver-assignment.md)); policy tiers and attempt caps were R3.28's, and the web UI's conflict view shows all of it ([below](#in-the-web-ui)).
 
 ## What jj stores
 
@@ -129,8 +129,9 @@ A **claim** is held by the claiming workspace's provenance session, for as long 
 ### People
 
 - `reef conflict assign <id> --to <workspace>` gives it to that workspace's live session; `--queue` puts it in the queue (an `unowned` one too); `--priority N` reorders it. Any caller that can write may do this; each change records who made it.
-- `reef conflict take <id>` is a person's takeover: the assignment is `taken` by the daemon's default person identity, survives every session's end, and is resolved however that person likes. It is refused through the remote listener and for a caller that names an agent, and is the one change allowed once an assignment has 1,000 events. `reef conflict release <id>` gives it back to the queue.
+- `reef conflict take <id>` is a person's takeover: the assignment is `taken` by the daemon's default person identity, survives every session's end, and is resolved however that person likes. It is refused through the remote listener and for a caller that names or declares an agent (the CLI declares `agent` when the environment names a coding agent and no `REEF_AGENT` is set; `--actor human` overrides), and is the one change allowed once an assignment has 1,000 events. `reef conflict release <id>` gives it back to the queue.
 - An agent that assigns a conflict to a workspace is held to a claim's rules: only a queued conflict.
+- From the web UI's [conflict page](#in-the-web-ui) a person takes a conflict over, gives the go-ahead (with more attempts), queues it, or gives back what they took, without a passkey, at the conflict the page showed: a conflict that changed since is refused (`CONFLICT_CHANGED`). The web `queue` moves any open assignment to the resolver queue, as `reef conflict assign --queue` does, not only an unowned one, though the page offers that button only for an unowned conflict. The page cannot assign to a workspace or set a priority (`WEB_ACCESS_DENIED`, rules `assign` and `give_back`). Each event records the page's web UI session (`web`, `by_web_session` in JSON).
 
 ### When the conflict goes away
 
@@ -195,7 +196,7 @@ reef conflict allow <id> --attempts 2        # out of attempts: two more
 reef conflict take <id>                      # or take it over
 ```
 
-The go-ahead is once per conflict and covers its attempts up to the limit; a repository that wants to be asked before every attempt writes `attempts = 1` on its `ask` rule. A person's `reef conflict assign --to` or `--queue` is a go-ahead too, and grants one attempt when none is left. `allow` and `--attempts` are refused to a caller that names an agent and through the remote listener.
+The go-ahead is once per conflict and covers its attempts up to the limit; a repository that wants to be asked before every attempt writes `attempts = 1` on its `ask` rule. A person's `reef conflict assign --to` or `--queue` is a go-ahead too, and grants one attempt when none is left. `allow` and `--attempts` are refused to a caller that names or declares an agent, as `take` is, and through the remote listener.
 
 ### Resolutions
 
@@ -225,6 +226,25 @@ A conflicted commit is a legal parent, so without a limit agents would keep star
 **The refusal.** `FAILED_PRECONDITION`, kind `Conflict` (CLI exit 5), reason `CONFLICT_ANCESTORS`. Its metadata names the `operation` (`create`, `move`, `edit` or `rebase`), the full `commit_id` of the base, the `count` of unresolved conflicts found (at most 33), the `limit`, the `oldest_change_id`, the first five `change_ids` newest first, and the `policy` (`file`, `default` or `invalid`) and its `policy_commit`. Its hint names the oldest conflict and the `reef ws create --change <id>` that edits it, and its `next` is `reef conflict list --introduced -r <the revset counted>`, so what an agent reads is exactly what was counted. With the limit from an invalid policy, the message says the policy at `trunk()` does not load and why.
 
 A check looks at at most 10,000 commits; a count that stops there and is within the limit is allowed, and logged (S-307). A conflict another agent makes between the check and the write is not counted (S-306), and a policy that cannot decide gives 0, the strictest (S-308). A rebase whose plan fails skips the check, and the write plans again: in a colocated repository a destination ref that only the write's import makes visible is not judged, and the skip is logged at debug level.
+
+## In the web UI
+
+`/repos/<repo>/conflicts/<change>` shows one conflict, with `<change>` a change id in hex or in the reverse hex `reef log` prints. It reads live, and never at an operation: `GetConflictAssignment` has no `at_operation`. A read starts only when the shared operation stream is live, on operations about the change (its commits, its assignment events, its comments) and on undo, one in flight and at least 250 ms apart; there is no poll and nothing in a hidden tab. The page never snapshots a workspace, so its reads record no operation that would ask for another read. `?at=` shows a notice that a conflict is read live and no action buttons.
+
+The page has six parts, in this order:
+
+1. The conflicted change's first description line, its state badge, its change label, and `sides · files (introduced)`; a recorded lifecycle links its proposal.
+2. The resolved notice, when it reads a closed assignment's last conflicted commit: the commit, when, that these are the sides as they were, and whether landing the resolution needs a person's sign-off. A commit that was collected says so.
+3. Who resolves it: the status sentence, the owner and its workspace, the tier with where policy got it and any error, attempts of the limit and the go-ahead, the queue place, the priority, the action buttons, the command a person can run instead, and each open or answered help request about it, with an answer box.
+4. Sides: one card per term in jj's order, with its source, its attribution, and, for a verified side, the agent, model, harness, task, declared instruction hash with the comment's text when `ExplainChanges` matched it, and sessions. A base says it carries no provenance, and the conflicted change itself is a last card.
+5. Files: each conflicted path with its kind; a content or add-add file folds the lines every side agrees on and shows each conflicted hunk's text per term, and a file with no hunks (binary, too large, a mode or type conflict) shows each term's value and the `reef file read` for each side. Past 20 files it gives the command for the rest.
+6. History, folded: the assignment's events newest first, 20 at a time, each with its move, reason, owner, who made it, whether it came through the web UI, and its note.
+
+A resolved conflict still shows its sides, read at its last conflicted commit, which is what a reviewer of a resolution needs. A `LABEL` side or an unknown one says that nothing checked it and shows jj's label as text; nothing agent-written is rendered as HTML (S-335). A `MISSING_DEPENDENCY` assignment shows what the change waits on and the `reef rebase` that moves it, in place of the sides and files.
+
+A person takes it over, gives the go-ahead, allows more attempts, queues an unowned conflict, or gives back a takeover from here: one API call each through the web listener, a person's, at the conflict the page showed, with no passkey. A paired phone shows the page and reads it, with no buttons. A refused write shows the daemon's hint; a conflict that changed since the read says so and the page reads again.
+
+The Conflicts tab, at `/repos/<repo>/conflicts` on a computer, lists the repository's open conflicts in the order the daemon gives them, the resolver queue first, each with its state, queue place, owner, tier, attempts and files, and links each page. It reads live on assignment, undo and describe operations. On a phone the tab is not in the row; the inbox's conflict items, a conflicted change in the smartlog and a workspace whose next step is to resolve or ask each link to the page too.
 
 ## Limits
 

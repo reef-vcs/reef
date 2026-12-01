@@ -110,7 +110,8 @@ pub use lifecycle::{
 /// `0030_inbox_marks` (R3.33), `0031_inbox_raises` (R3.39),
 /// `0032_paired_devices` (R3.40), `0033_landing_priority` (R3.21),
 /// `0036_explain_indexes` (R3.37; `0034` and `0035` are the sibling tickets'
-/// slots) and `0038_compute_charges` (R3.20).
+/// slots), `0038_compute_charges` (R3.20) and `0039_assignment_web_session`
+/// (R3.35).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -230,6 +231,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0038_compute_charges",
         include_str!("migrations/0038_compute_charges.sql"),
+    ),
+    (
+        "0039_assignment_web_session",
+        include_str!("migrations/0039_assignment_web_session.sql"),
     ),
 ];
 
@@ -1022,7 +1027,8 @@ mod tests {
                 "0032_paired_devices",
                 "0033_landing_priority",
                 "0036_explain_indexes",
-                "0038_compute_charges"
+                "0038_compute_charges",
+                "0039_assignment_web_session"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1084,7 +1090,8 @@ mod tests {
                 "0032_paired_devices",
                 "0033_landing_priority",
                 "0036_explain_indexes",
-                "0038_compute_charges"
+                "0038_compute_charges",
+                "0039_assignment_web_session"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

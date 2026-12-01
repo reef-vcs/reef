@@ -34,6 +34,7 @@ import { operationSentence } from "../ui/words";
 import { activityHref } from "./activity-route";
 import { auditHref } from "./audit-route";
 import { fleetHref } from "./fleet-route";
+import { conflictHref } from "./conflict-route";
 import { proposalHref } from "./proposal-route";
 import { SignOff } from "./SignOff";
 import type { SmartlogRow } from "./smartlog-model";
@@ -425,6 +426,11 @@ export function ChangeDetail({
               ? "Review the proposal"
               : "Open the proposal"}
           </Link>
+        </p>
+      )}
+      {change.conflict && (
+        <p>
+          <Link to={conflictHref({ repo, change: change.changeId })}>Open the conflict</Link>
         </p>
       )}
       {rows.length > 1 && (

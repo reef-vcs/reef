@@ -172,6 +172,8 @@ pub struct AssignmentEventRow {
     pub by_remote_token: Option<String>,
     /// When.
     pub at: Timestamp,
+    /// The web UI session the call came through (R3.35).
+    pub by_web_session: Option<String>,
 }
 
 /// Which assignments a listing returns: the fields AND.
@@ -204,7 +206,7 @@ const EVENT_COLUMNS: &str = "repo_id, id, seq, assignment_id, change_id, conflic
      to_state, reason, owner_session_id, owner_workspace_id, owner_workspace_owner, \
      owner_identity_id, owner_actor, owner_agent, owner_client_session, owner_ended_at, \
      from_workspace_id, priority, note, by_actor, by_agent, by_identity_id, by_session_id, \
-     by_remote_token, at";
+     by_remote_token, at, by_web_session";
 
 fn time_at(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Timestamp>> {
     Ok(match row.get::<_, rusqlite::types::Value>(idx)? {
@@ -300,6 +302,7 @@ fn event_from_row(row: &Row<'_>) -> rusqlite::Result<AssignmentEventRow> {
         by_session_id: text_at(row, 23)?,
         by_remote_token: text_at(row, 24)?,
         at: Timestamp(integer_at(row, 25)?),
+        by_web_session: text_at(row, 26)?,
     })
 }
 
@@ -392,7 +395,7 @@ fn insert_event_in(tx: &Transaction<'_>, event: &AssignmentEventRow) -> rusqlite
         &format!(
             "INSERT INTO conflict_assignment_events({EVENT_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"
         ),
         params![
             event.repo_id,
@@ -421,6 +424,7 @@ fn insert_event_in(tx: &Transaction<'_>, event: &AssignmentEventRow) -> rusqlite
             event.by_session_id,
             event.by_remote_token,
             event.at,
+            event.by_web_session,
         ],
     )?;
     Ok(())
@@ -933,6 +937,7 @@ mod tests {
             by_session_id: None,
             by_remote_token: None,
             at: row.updated_at,
+            by_web_session: None,
         }
     }
 
@@ -995,5 +1000,32 @@ mod tests {
             .unwrap();
         assert_eq!(next[0].seq, 6);
         assert_eq!(db.assignment_events(repo, "asg_b", 0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn events_keep_their_web_session() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("a3dda866c7e8f343", "/r");
+        db.insert_repository(&record).unwrap();
+        let repo = record.id;
+        let taken = row(repo, "asg_a", "aa", "taken", 0, 1);
+        let mut taken_event = event(&taken);
+        taken_event.by_web_session = Some("0123456789abcdef".to_owned());
+        let queued = row(repo, "asg_b", "bb", "queued", 0, 1);
+        db.record_assignments(
+            repo,
+            vec![
+                (taken.clone(), taken_event),
+                (queued.clone(), event(&queued)),
+            ],
+        )
+        .unwrap();
+        let events = db.assignment_events(repo, "asg_a", 0, 10).unwrap();
+        assert_eq!(
+            events[0].by_web_session.as_deref(),
+            Some("0123456789abcdef")
+        );
+        let events = db.assignment_events(repo, "asg_b", 0, 10).unwrap();
+        assert_eq!(events[0].by_web_session, None);
     }
 }

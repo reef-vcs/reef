@@ -68,6 +68,8 @@ With `checks = "batch"`, each change is judged twice at landing: its own submitt
 
 **Evidence transfer** (R3.15, [policy](policy.md#evidence-transfer)): the destination's `[[transfer]]` rules let a member's own verdict for a named kind stand on the tested tree when the member's files, and the rule's `unchanged` files, are the same there. The executor is asked only for what is still missing, so a batch whose members all commute runs only the kinds no rule names. One member that does not commute keeps the job for that kind, and the verdict on the tested tree decides it for every member. `reef landing show` prints `transferred` for a change that took a pair from its submitted tree.
 
+**Per-target kinds** (R3.19, [policy](policy.md#targets)): for a kind in the destination's `[targets]`, the job for the tested tree names each target still missing there, and a target already passed on that tree, by any earlier job, is not run again.
+
 The worker asks an executor only for what is missing. A tree that already has passing trusted evidence (a fast-forward batch of one lands as its own tree, which passed the gate; a tree tested before) needs no job. Otherwise it writes a **trial commit**, a new change on the destination's head whose tree is the tested tree (`reef: batch bat_… prefix 3 of 3 onto main`), and submits one job per evidence kind on it ([executor protocol](executor-protocol.md)). Trial commits show in the log while their batch is open and are abandoned when it ends; `reef op log --kind batch` lists the operations that wrote them.
 
 With `checks = "proposal"`, only the submitted trees are judged, as before batches: for a repository whose trusted evidence comes from somewhere other than executor jobs, such as a CI system signing with its own `ci` key.
@@ -117,7 +119,7 @@ The number is `human` when a person waits, plus every matching rule's `add`, cla
 - **proposal**: a person proposed it.
 - **signoff**: a person signed it off, with a passing sign-off from a bound person key on its tree, or on a change above it in its stack.
 
-`reef land`, `reef propose` and `reef proposal` declare `agent` when the environment names a coding agent ([provenance](provenance.md), `AI_AGENT`) and no agent name is set, so a harness that sets no `REEF_AGENT` is not read as a person; `--actor human` overrides. MCP's `propose_change` and `land_change` always declare `agent`. What the record holds is declared, never verified (S-295).
+`reef land`, `reef propose` and `reef proposal` (and `reef conflict take`, `allow` and `assign`, `reef comment add` and `answer`, and `reef ask`, #458) declare `agent` when the environment names a coding agent ([provenance](provenance.md), `AI_AGENT`) and no agent name is set, so a harness that sets no `REEF_AGENT` is not read as a person; `--actor human` overrides. MCP's `propose_change` and `land_change` always declare `agent`. What the record holds is declared, never verified (S-295).
 
 **Aging, no preemption.** An agent behind a steady stream of a person's landings waits at most `human` minutes, and behind the strongest rule about 17 hours. A batch that is testing is never cancelled for a higher priority: one batch is in flight per repository, so a person's change waits at most one batch's checks.
 
