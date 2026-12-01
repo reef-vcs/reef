@@ -350,24 +350,34 @@ impl std::fmt::Debug for TreeFilter<'_> {
     }
 }
 
-/// Whether `dir`, lowercased, can hold a file below `target` or is on the
-/// way to it.
-fn under_or_above(dir: &str, target: &str) -> bool {
-    target.is_empty()
-        || dir == target
-        || dir
-            .strip_prefix(target)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || target
-            .strip_prefix(dir)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Whether `path`, lowercased, is `root` or below it, by whole components.
+fn below(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl TreeFilter<'_> {
+    /// Whether `dir`, lowercased, holds a target's files or is on the way to
+    /// one: the directories `visit` descends into.
+    fn contains(&self, dir: &str) -> bool {
+        self.dirs
+            .iter()
+            .any(|target| target.is_empty() || below(dir, target) || below(target, dir))
+    }
+
+    /// Whether the file `path`, lowercased, is below a target: what
+    /// `matches` accepts. A directory above a target is not under it.
+    fn under(&self, path: &str) -> bool {
+        self.dirs
+            .iter()
+            .any(|target| target.is_empty() || below(path, target))
+    }
 }
 
 impl Matcher for TreeFilter<'_> {
     fn matches(&self, file: &jj_lib::repo_path::RepoPath) -> bool {
         let path = file.as_internal_file_string().to_ascii_lowercase();
-        self.dirs.iter().any(|dir| under_or_above(&path, dir))
-            && (self.keep)(file.as_internal_file_string())
+        self.under(&path) && (self.keep)(file.as_internal_file_string())
     }
 
     fn visit(&self, dir: &jj_lib::repo_path::RepoPath) -> Visit {
@@ -378,7 +388,7 @@ impl Matcher for TreeFilter<'_> {
             };
         }
         let path = dir.as_internal_file_string().to_ascii_lowercase();
-        if self.dirs.iter().any(|target| under_or_above(&path, target)) {
+        if self.contains(&path) {
             Visit::Specific {
                 dirs: VisitDirs::All,
                 files: VisitFiles::All,
