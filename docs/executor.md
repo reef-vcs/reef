@@ -170,7 +170,7 @@ A cache lets one tree's run leave files that change another tree's result (a poi
 
 What the tree's code did is `pass` or `fail`; what happened to the run is `error` ([evidence.md](evidence.md): "the check reached no verdict").
 
-Each requested pair gets exactly one summary object with its kind and target, which `DONE` requires. With one matched check its result is the summary's; with several, the summary is `fail` if any failed, else `error` if any errored, else `pass`, and each check also gets a finer object whose target is `<target>#<check>` (`#<check>` for the whole check).
+Each requested pair gets exactly one summary object with its kind and target, which `DONE` requires. With one matched check its result is the summary's; with several, the summary is `fail` if any failed, else `error` if any errored, else `pass`, and each check also gets a finer object whose target is `<target>#<check>` (`#<check>` for the whole check). Policy never counts these finer objects; the summary decides its pair ([policy](policy.md#targets)).
 
 Each check's log (stdout and stderr, interleaved, at most `[run] max_log`, 16 MiB; past that the rest is counted and dropped, and the log says how much) and its declared `artifacts` (regular files in the tree, opened component by component with no symbolic link anywhere on the way, copied out of the tree before they are hashed, at most `[run] max_artifact` each, 16 per check) are uploaded by digest before the object that names them. An upload that still fails after three tries is named anyway (the artifact then reads `absent`) and the note says so.
 

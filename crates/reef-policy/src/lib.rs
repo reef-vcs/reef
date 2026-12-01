@@ -3,9 +3,10 @@
 //!
 //! - [`format`](mod@format): the file, format version 1: strict TOML tables (owners,
 //!   groups, pinned passkeys, attestor sets, required evidence, limits,
-//!   forbidden paths, sign-off areas, conflict tiers, and evidence transfer
-//!   rules) whose conditions are CEL, plus free CEL rules, loaded into a
-//!   [`Policy`] with a [`Diagnostic`] per problem.
+//!   forbidden paths, sign-off areas, conflict tiers, evidence kinds checked
+//!   per target, and evidence transfer rules) whose conditions are CEL, plus
+//!   free CEL rules, loaded into a [`Policy`] with a [`Diagnostic`] per
+//!   problem.
 //! - [`input`]: what a policy sees about one change: its paths and files,
 //!   the evidence on its tree with each signer's identity, and its
 //!   provenance.
@@ -52,9 +53,9 @@ pub use eval::{
 pub use format::{
     Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER, Diagnostic, HistorySettings,
     LandingSettings, Message, POLICY_FILES, PRIORITY, Pin, Policy, Presence, Tier, TrailerSet,
-    VERSION, valid_remote_name,
+    VERSION, target_dir, valid_remote_name,
 };
-pub use input::{Batch, Case, ConflictInput, Input, Stack, StackChange, Transfer};
+pub use input::{Batch, Case, ConflictInput, Input, Stack, StackChange, TargetSet, Transfer};
 pub use origin::Origin;
 pub use priority::PriorityDecision;
 
@@ -87,6 +88,16 @@ pub const MAX_STACK_PATHS: usize = 10_000;
 /// attestor set or a sign-off rule) one evaluation reads; more is
 /// `builtin:input`'s error.
 pub const EVIDENCE_TRUSTED_MAX: usize = 10_000;
+
+/// The most targets of one `[targets]` kind an evaluation reads (R3.19):
+/// the most pairs one job of one kind holds. A tree with more requires the
+/// whole check.
+pub const MAX_TARGETS: usize = 1_000;
+
+/// The most needs a rule's message names before counting the rest (R3.19):
+/// enough to act on, short enough to read. `missing` and `failed` keep every
+/// need.
+pub const MAX_MESSAGE_NEEDS: usize = 10;
 
 /// The most other evidence objects an evaluation keeps, newest first, so
 /// junk cannot push trusted evidence out of view (S-94).

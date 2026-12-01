@@ -61,7 +61,7 @@ name = "tests"                             # unique in the file: [a-z0-9][a-z0-9
 paths = ["crates/**"]                      # applies when a touched path matches; absent: every change
 except = ["crates/**/*.md"]
 kinds = ["test", "lint"]                   # each needs a passing object from one of `attestors`
-targets = []                               # each kind needs these targets; empty: the whole check
+targets = []                               # each kind needs these targets; empty: the kind's [targets] on the tree, else the whole check
 attestors = ["ci"]
 when = 'change.lines_added > 0'            # optional CEL over the input
 message = "crate changes need CI's tests and lint"   # optional; one is generated otherwise
@@ -71,6 +71,10 @@ name = "format"                            # unique among the named tables
 kinds = ["lint"]                           # never a sign-off kind
 unchanged = ["rustfmt.toml", ".config/lint/**"]   # the check's configuration, also unchanged
 when = '!change.paths.exists(p, p.endsWith(".lock"))'   # optional CEL over the input
+
+[targets]                                  # evidence kinds checked per target (R3.19)
+test = ["crates/*/Cargo.toml"]             # kind = marker-file patterns; each match's directory is a target
+build = ["crates/*/Cargo.toml", "tools/*/Cargo.toml"]
 
 [limits]                                   # each key optional
 max_files = 400                            # touched paths
@@ -205,7 +209,7 @@ idn_41c9e07ab2d35f18 = [
 
 These tables are evaluated by Reef itself, not compiled to CEL, so their results carry data: a landing's refusal lists the missing evidence and, for each pair, the objects on the tree that did not count and why (`rejected`); the daemon asks executors for the missing pairs of an open proposal (R3.45, by kind and target: the attestor set decides whether what comes back counts, not who is asked), and the proposal view shows who must sign. Under `[landing] checks = "batch"` (the default), the landing service judges each change's `[[require]]` rules a second time over the evidence on its batch's tested tree, and asks an executor for the pairs missing there ([landing](landing.md#batches)).
 
-- **`[[require]]`**: for each kind, and each of `targets` (or the whole check, no target, when empty), the objects of that kind and target from a named set decide, and **the newest verdict by witness time wins**: the latest `pass` or `fail` among them is the requirement's outcome. `error` objects never count: R3.01 defines `error` as no verdict. So a flaky run that failed and then passed on the same tree is satisfied, and a pass followed by a fail is not. No object is **missing**; a newest `fail` is **failed**, with its id. A per-target object never satisfies a whole-check requirement: how targets add up to a whole check is R3.19's.
+- **`[[require]]`**: for each kind, and each of `targets` (or the whole check, no target, when empty), the objects of that kind and target from a named set decide, and **the newest verdict by witness time wins**: the latest `pass` or `fail` among them is the requirement's outcome. `error` objects never count: R3.01 defines `error` as no verdict. So a flaky run that failed and then passed on the same tree is satisfied, and a pass followed by a fail is not. No object is **missing**; a newest `fail` is **failed**, with its id. A whole-check object stands for every target of its kind, and a newer object on one target overrides it there; a per-target object satisfies only its own target's pair, so for a kind not in [`[targets]`](#targets) per-target objects never make a whole check.
 - **`[limits]`**: `max_files` over the touched paths, `max_lines` over lines added plus removed, `max_file_size` over each added or modified file's new side, all after `except`. A binary file, or one too large to count (over 16 MiB), counts no lines. One rule, `limits`, reports every limit passed and the files over the size limit.
 - **`[[forbid]]`**: unsatisfied when a touched path matches, listing up to 20 and the total.
 - **`[history]`** (R3.16): how the landed history projection writes each landed change's description ([landing](landing.md#what-lands-on-the-destination)). `summary` keeps the change's description, normalized, removes `Reef-*` trailers from it (and `Reviewed-by` with `signoffs`), and appends the trailer sets `trailers` names; `keep`, or no table, lands commits as written. `trailers` with `keep` is an error, as is an unknown or repeated set. **`builtin:description`** applies under `summary`, and on a branch with `[landing] push` (R3.17): a change with no description is `unsatisfied`, since its description is its summary in the landed history, or reaches the git host as its commit message.
@@ -261,6 +265,57 @@ Each satisfied pair records its evidence, tree and rule in the evaluation's `tra
 
 Do not name a type check, a build or a test suite. Their verdicts depend on other files, which the tested tree may have moved, and the change's files can be unchanged while what they depend on is not (S-309). To try a rule offline, run `reef policy check --input FILE` with a `transfer` object in the input, as `reef schema policy input` describes.
 
+## Targets
+
+A `[targets]` table (R3.19, [ADR 0102](adr/0102-per-target-evidence.md)) scopes an evidence kind to the targets of a tree, so a passing test target on a tree is one object and results from different jobs, rounds and batches compose:
+
+```toml
+[targets]                                  # evidence kinds checked per target
+test = ["crates/*/Cargo.toml"]             # marker-file patterns; each match's directory is a target
+build = ["crates/*/Cargo.toml", "tools/*/Cargo.toml"]
+```
+
+A **target** of a kind is a directory of the tree that holds at least one file the kind's patterns match, named by its path from the root (`crates/reef-lib`), or `.` for the root. The marker file names the directory; the directory is the target. Use the name in evidence's `target` and in an executor job's `targets`; the reference executor already takes a directory (`targets = ["crates/*"]`, `run_target = [..., "{target}/Cargo.toml"]`, [executor](executor.md)). A target's name must also match the executor's `target_pattern`, the reference executor's default being `^[A-Za-z0-9._/:@+=-]{1,512}$`, which rejects spaces and most punctuation; a directory whose name an executor refuses leaves its pair missing, so a batch can end `unavailable` ([landing](landing.md)). Reef's own check is only the evidence format's, 1 to 512 bytes with no control character ([evidence](evidence.md)).
+
+- **Keys** are evidence kinds; a sign-off kind is a load error, since a sign-off is a person's judgment of one tree, not of a target. **Values** are 1 to 256 path patterns, compiled as `paths` are, and each must name a file: a pattern whose last component is `**`, or that ends in `/`, is a load error. At most 64 kinds fit, as in `[groups]`. A kind no `[[require]]` names loads with a warning: its targets are never required.
+- **The tree decides.** The daemon reads the targets from the tree whose evidence it judges: a change's own tree at the gate, in `reef policy eval`, and when a batch judges a change itself; the tested tree for a batch's tested evaluation. A change that adds a crate adds a target, and one that deletes a crate's marker removes it, so the diff shows why a target stopped being required (S-325). Owners who need more put a `[[signoff]]` on the marker paths.
+- **What a `[[require]]` needs.** For a kind in `[targets]` and a rule with no `targets` of its own, one verdict for each target of the judged tree; a rule that lists targets keeps its own list. For each pair, the newest trusted `pass` or `fail` by witness time decides, a fail winning a tie. A **whole-check object** (no target) stands for every target of its kind, and a newer object on one target overrides it there; conversely a newer whole-check object overrides earlier per-target ones. A per-target object satisfies only its own target's pair and never a different target.
+
+| The input's set for the kind | Required | Diagnostic (`targets` rule) |
+| --- | --- | --- |
+| a matching set, not `cut`, with targets | each target | none |
+| a matching set with no targets | the whole check | `no file on this tree matches [targets] <kind>: the whole check is required` |
+| a matching set that is `cut`, over 1,000 targets, or names an empty one | the whole check | `kind <kind> has more targets on this tree than Reef reads (at most 1,000), or they could not be read: the whole check is required` |
+| no matching set | the whole check | `kind <kind> is checked per target, but the input has no target set for its patterns: the whole check is required` |
+
+- **Finer objects count for nothing.** An object whose target names no pair (`crates/a#clippy`, `crates/a/parser::tests::empty`) neither satisfies nor fails a pair; it is kept and listed. An object with a whole check is its signer's verdict on every target of its kind, so an executor or CI system that runs a subset must sign per target (S-324). A set counts only under its own patterns: one computed for another policy, a stale input or a forged `--input` is inert (S-327).
+- **Each missing target is asked of an executor.** The gate and a batch build one job per kind from the pairs still missing, so a job that runs out of budget part way leaves its passed targets standing and the next request asks only for the rest.
+- **Bounds.** A kind reads at most 1,000 targets, and the walk stops past 10,000 marker files; past either, the whole check is required. Per-target objects count toward the evaluator's 10,000 trusted objects: kinds × targets × reruns must stay under it, or every evaluation of the tree blocks until R3.18 or the follow-up that counts only the newest object per pair (S-328). A pattern that starts with `**` reads the whole tree once, and the result is cached per repository, tree and policy.
+
+A Rust workspace with a crate per marker, and a JavaScript monorepo with a package per marker:
+
+```toml
+[targets]
+test = ["crates/*/Cargo.toml"]
+
+[[require]]
+name = "tests"
+kinds = ["test"]
+attestors = ["ci"]
+```
+
+```toml
+[targets]
+test = ["packages/*/package.json"]
+
+[[require]]
+name = "tests"
+kinds = ["test"]
+attestors = ["ci"]
+```
+
+To try a table offline, run `reef policy check --input FILE` with a `targets` list in the input, as `reef schema policy input` describes.
+
 ## Free rules
 
 `[[rule]]`'s `when` (optional) and `expr` are CEL over the whole input. `when` false: `not_applicable`. `expr` true: `satisfied`; false: `unsatisfied` with the rule's `message`; any other value, or any error at run time: `error`, with the error's text. The `when` of a `[[require]]`, `[[forbid]]` or `[[signoff]]` works the same way: one that errors, or yields anything but a boolean, makes its rule `error`.
@@ -286,6 +341,7 @@ A `key` is `{id, status, identity, identity_id, identity_kind, actor, agent, ses
 - **No clock.** Nothing in the input is "now", and identity status is judged at each object's witness time, so an evaluation depends only on the policy's bytes and the input.
 - **Limits**: at most 100,000 touched paths; a larger change is `builtin:input`'s error.
 - **`transfer`** (R3.15): what a landing's tested evaluation offers for `[[transfer]]`; CEL does not read it ([Evidence transfer](#evidence-transfer)).
+- **`targets`** (R3.19): each `[targets]` kind's target set on the tree the evidence is about; CEL does not read it ([Targets](#targets)).
 - **`change.state` and `landing`** (R3.13). `change.state` is the change's lifecycle state (`draft`, `proposed`, `queued`, `landed`, `declined`, `withdrawn`, `superseded`); inside a landing it is `queued`. `landing` is `{destination, destination_commit, rebased, overlap, overlap_total}`: the bookmark the change lands onto, its head, whether the change is rebased onto it (false for a fast-forward), and the paths both the change and the destination changed since the change's parents (at most 1,000, sorted). `reef policy eval` fills it from a preview onto the policy revision (`trunk()` by default, or `trunk()` for `--policy-file`); `reef policy simulate` judges each landing on its own tree (`rebased: false`).
 - **What later tickets add**, each a new field the static check learns: `budget` (R3.20). A policy that names a field this Reef does not know is `invalid_policy`, so a policy written for a later Reef fails closed on an earlier one: **upgrade daemons before policies**.
 
@@ -648,6 +704,6 @@ message = "a stack lands one area at a time"
 
 ## Upgrading
 
-The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.20's budgets) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies.
+The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's budgets) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies.
 
 CEL runs on cel-rust pinned to an exact version, since each of its minor releases has changed its API and could change what an expression evaluates to. An upgrade is its own change that runs `reef-policy`'s corpus (`crates/reef-policy/tests/corpus/`).
