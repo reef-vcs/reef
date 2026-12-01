@@ -1628,6 +1628,11 @@ fn raisers(presence: Presence) -> Signoff {
     }
 }
 
+/// `d` in milliseconds, as the input counts time.
+fn ms(d: std::time::Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
 /// `d` in the figures `builtin:budget` reports (R3.20): `45s`, `12m`, `2h`
 /// or `2h 4m`.
 fn span(ms: i64) -> String {
@@ -1643,22 +1648,41 @@ fn span(ms: i64) -> String {
     }
 }
 
-/// The caps `budget` reaches, with their figures: `proposal 2h 4m of 2h`.
-fn cap_figures(caps: &crate::format::Budgets, budget: &crate::input::Budget) -> Vec<String> {
+/// `cap`'s figure: `proposal 2h 4m of 2h`, and `agent beta 2h 4m of 2h`
+/// when the agent has a label to name.
+fn figure(cap: Cap, agent: &str, used: i64, limit: std::time::Duration) -> String {
+    let what = match (cap, agent.is_empty()) {
+        (Cap::Agent, false) => format!("agent {agent}"),
+        (cap, _) => cap.as_str().to_owned(),
+    };
+    format!("{what} {} of {}", span(used), span(ms(limit)))
+}
+
+/// What `cap` sets on its scope of `budget`, and the time that scope has
+/// spent: `None` for a cap the policy leaves unset, or the agent cap when
+/// the proposal has no agent to charge.
+fn capped(
+    cap: Cap,
+    caps: &crate::format::Budgets,
+    budget: &crate::input::Budget,
+) -> Option<(i64, std::time::Duration)> {
+    let (used, limit) = match cap {
+        Cap::Proposal => (budget.proposal_ms, caps.proposal),
+        Cap::Agent if budget.agent.is_empty() => return None,
+        Cap::Agent => (budget.agent_ms, caps.agent),
+        Cap::Repository => (budget.repository_ms, caps.repository),
+    };
+    Some((used, limit?))
+}
+
+/// The figures of the caps `budget` has reached, in [`Cap::ALL`]'s order:
+/// `proposal 2h 4m of 2h`.
+fn spent_figures(caps: &crate::format::Budgets, budget: &crate::input::Budget) -> Vec<String> {
     caps.spent(budget)
         .into_iter()
-        .map(|cap| {
-            let (used, limit) = match cap {
-                Cap::Proposal => (budget.proposal_ms, caps.proposal),
-                Cap::Agent => (budget.agent_ms, caps.agent),
-                Cap::Repository => (budget.repository_ms, caps.repository),
-            };
-            format!(
-                "{} {} of {}",
-                cap.as_str(),
-                span(used),
-                span(i64::try_from(limit.map_or(0, |limit| limit.as_millis())).unwrap_or(i64::MAX))
-            )
+        .filter_map(|cap| {
+            let (used, limit) = capped(cap, caps, budget)?;
+            Some(figure(cap, "", used, limit))
         })
         .collect()
 }
@@ -1678,37 +1702,19 @@ fn budget(policy: &Policy, evaluator: &Evaluator) -> Option<RuleResult> {
     }
     let spent = caps.spent(budget);
     if spent.is_empty() {
-        let mut figures = Vec::new();
-        if let Some(limit) = caps.proposal {
-            figures.push(format!(
-                "proposal {} of {}",
-                span(budget.proposal_ms),
-                span(ms(limit))
-            ));
-        }
-        if !budget.agent.is_empty()
-            && let Some(limit) = caps.agent
-        {
-            figures.push(format!(
-                "agent {} {} of {}",
-                budget.agent,
-                span(budget.agent_ms),
-                span(ms(limit))
-            ));
-        }
-        if let Some(limit) = caps.repository {
-            figures.push(format!(
-                "repository {} of {}",
-                span(budget.repository_ms),
-                span(ms(limit))
-            ));
-        }
+        let figures: Vec<String> = Cap::ALL
+            .into_iter()
+            .filter_map(|cap| {
+                let (used, limit) = capped(cap, &caps, budget)?;
+                Some(figure(cap, &budget.agent, used, limit))
+            })
+            .collect();
         return Some(
             RuleResult::new(crate::BUDGET_RULE, RuleKind::Builtin, Status::Satisfied)
                 .with_message(figures.join(", ")),
         );
     }
-    let figures = cap_figures(&caps, budget);
+    let figures = spent_figures(&caps, budget);
     let mut result = signed(
         policy,
         evaluator,
@@ -1750,11 +1756,6 @@ fn budget(policy: &Policy, evaluator: &Evaluator) -> Option<RuleResult> {
         figures.join(", ")
     );
     Some(result)
-}
-
-/// `d` in milliseconds, as the input counts time.
-fn ms(d: std::time::Duration) -> i64 {
-    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// `builtin:resolution` (R3.28): a change that resolved a conflict whose
