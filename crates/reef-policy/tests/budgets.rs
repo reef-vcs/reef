@@ -268,3 +268,27 @@ fn a_raise_is_kept_under_the_evidence_cap() {
     assert_eq!(budget.status, Status::Satisfied, "{budget:#?}");
     assert_eq!(budget.evidence_ids, ["ev_raise"]);
 }
+
+// The policy names the rule it reports: `builtin:budget` with the table,
+// seventh in `rule_names` as in an evaluation, and absent without it.
+#[test]
+fn rule_names_report_the_budget_rule() {
+    let capped = budgets();
+    let mut expected = BUILTIN_RULES.to_vec();
+    expected.push(BUDGET_RULE);
+    expected.push("checks");
+    assert_eq!(capped.rule_names(), expected);
+    let evaluation = capped.evaluate(&measured(minutes(30), "beta", 0, 0));
+    let evaluated: Vec<&str> = evaluation
+        .rules
+        .iter()
+        .map(|rule| rule.name.as_str())
+        .collect();
+    assert_eq!(evaluated[BUILTIN_RULES.len()], BUDGET_RULE);
+    assert!(
+        policy("")
+            .rule_names()
+            .iter()
+            .all(|name| name != BUDGET_RULE)
+    );
+}

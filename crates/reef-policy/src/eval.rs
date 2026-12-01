@@ -650,10 +650,14 @@ impl Policy {
         &self.sha256
     }
 
-    /// The names of the policy's rules, the built-in ones first, then in
-    /// file order.
+    /// The names of the policy's rules, the built-in ones first, then
+    /// `builtin:budget` when the policy has `[budgets]`, then in file order:
+    /// the order an evaluation reports.
     pub fn rule_names(&self) -> Vec<String> {
         let mut names: Vec<String> = crate::BUILTIN_RULES.iter().map(|&n| n.to_owned()).collect();
+        if self.budgets.is_some() {
+            names.push(crate::BUDGET_RULE.to_owned());
+        }
         names.extend(self.entries.iter().map(|entry| entry.name().to_owned()));
         names
     }
