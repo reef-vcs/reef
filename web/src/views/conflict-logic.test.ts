@@ -20,9 +20,11 @@ import {
   type ConflictAssignment,
 } from "../gen/reef/api/v1/conflicts_pb";
 import { ProvenanceContextSchema, ProvenanceRecordSchema } from "../gen/reef/api/v1/provenance_pb";
+import { ChangeSchema } from "../gen/reef/api/v1/changes_pb";
 import {
   assignmentStage,
   actionsFor,
+  changeHexOf,
   instructionChanges,
   lines,
   newestEvents,
@@ -64,6 +66,20 @@ function numbered(count: number) {
     create(ConflictAssignmentEventSchema, { id: `cae_${String(index)}`, seq: BigInt(index) }),
   );
 }
+
+describe("the change a conflict is about", () => {
+  it("names the assignment's change, then the conflict's, then the route's", () => {
+    const assigned = assignment({ changeId: "aa".repeat(16) });
+    const conflicted = conflict(2, {
+      change: create(ChangeSchema, { changeId: "bb".repeat(16) }),
+    });
+    expect(changeHexOf({ assignment: assigned, conflict: conflicted }, "cc")).toBe("aa".repeat(16));
+    expect(changeHexOf({ assignment: null, conflict: conflicted }, "zz")).toBe("bb".repeat(16));
+    expect(changeHexOf(null, "cc")).toBe("cc");
+    expect(changeHexOf({ assignment: null, conflict: null }, "zyxw")).toBe("0123");
+    expect(changeHexOf(null, "not an id")).toBe("not an id");
+  });
+});
 
 describe("term names", () => {
   it("names a two-sided conflict's terms", () => {

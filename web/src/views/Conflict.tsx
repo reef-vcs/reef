@@ -43,7 +43,7 @@ import { Copy } from "../ui/Copy";
 import { ErrorView } from "../ui/ErrorView";
 import { Fold } from "../ui/Fold";
 import { fleetHref } from "./fleet-route";
-import { hexFromEither, reverseHex } from "../ui/ids";
+import { reverseHex } from "../ui/ids";
 import { Link } from "../ui/router";
 import { Time } from "../ui/TimeLabel";
 import { Answer } from "./AnswerBox";
@@ -56,7 +56,14 @@ import {
   type ActionState,
   type ActionFacts,
 } from "./conflict-actions";
-import { assignmentStage, actionsFor, lines, newestEvents, termName } from "./conflict-logic";
+import {
+  assignmentStage,
+  actionsFor,
+  changeHexOf,
+  lines,
+  newestEvents,
+  termName,
+} from "./conflict-logic";
 import { ConflictModel, EVENTS_SHOWN, type ConflictRead } from "./conflict-model";
 import { moveCommand } from "./missing-dependency";
 import {
@@ -74,16 +81,6 @@ import {
 import { ACTOR_WORDS } from "./pipeline-words";
 import { changeLabel } from "./proposal-words";
 import { proposalHref } from "./proposal-route";
-
-/** A conflict's change id as the page links and commands it. */
-function changeHex(read: ConflictRead | null, change: string): string {
-  return (
-    read?.assignment?.changeId ||
-    read?.conflict?.change?.changeId ||
-    hexFromEither(change) ||
-    change
-  );
-}
 
 /** Parts joined as a row's facts are; an absent part takes no separator. */
 function joined(parts: (ReactNode | undefined)[]): ReactNode {
@@ -583,7 +580,7 @@ export function ConflictPage({
   const [all, setAll] = useState(false);
   if (snapshot.fatal) return <ErrorView error={snapshot.fatal} />;
   const read = snapshot.read;
-  const hex = changeHex(read, change);
+  const hex = changeHexOf(read, change);
   const conflict = read?.conflict ?? null;
   const assignment = read?.assignment ?? null;
   const stage = assignmentStage(assignment, conflict !== null);

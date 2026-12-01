@@ -14,8 +14,25 @@ import {
   type ConflictAssignment,
 } from "../gen/reef/api/v1/conflicts_pb";
 import type { Labelled } from "../state/states";
+import { hexFromEither } from "../ui/ids";
 import type { ActionName } from "./conflict-actions";
 import { REASON_WORDS, STATE_WORDS } from "./conflict-words";
+
+/**
+ * A conflict's change id as the page links, commands and reads it: the
+ * assignment's, else the conflict's change's, else the route's own spelling.
+ */
+export function changeHexOf(
+  read: { assignment: ConflictAssignment | null; conflict: Conflict | null } | null,
+  change: string,
+): string {
+  return (
+    read?.assignment?.changeId ||
+    read?.conflict?.change?.changeId ||
+    hexFromEither(change) ||
+    change
+  );
+}
 
 /** `Side 1`, `Base`, `Side 2`; with more than two sides, `Base 1`, `Base 2`. */
 export function termName(conflict: Conflict, index: number): string {

@@ -26,7 +26,7 @@ import type { OperationStore } from "../live/operations";
 import type { PresenceStore } from "../live/presence";
 import { RepoReader } from "../live/repo-reader";
 import { hexFromEither, reverseHex } from "../ui/ids";
-import { instructionChanges } from "./conflict-logic";
+import { changeHexOf, instructionChanges } from "./conflict-logic";
 
 /** Files a read shows with their hunks; the rest are a command. */
 export const FILES_SHOWN = 20;
@@ -162,10 +162,12 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
       assignment && assignment.kind !== ConflictKind.UNSPECIFIED
         ? assignment.kind
         : ConflictKind.TREE;
-    const hex = assignment?.changeId || hexFromEither(this.change) || "";
+    // The help requests are about the change the assignment names; the
+    // conflict's own change id is the last resort once it has read.
+    const asked = changeHexOf({ assignment, conflict: null }, this.change);
     const [conflict, help] = await Promise.all([
       this.readConflict(repo, at, kind, closed),
-      assignment && hex ? this.readHelp(repo, hex, assignment) : Promise.resolve([]),
+      assignment && asked ? this.readHelp(repo, asked, assignment) : Promise.resolve([]),
     ]);
     if (this.isStopped()) return true;
     const last = this.snapshot.read;
@@ -174,6 +176,7 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
         ? await this.readInstructions(repo, conflict.conflict)
         : (last?.instructions ?? new Map<string, string>());
     if (this.isStopped()) return true;
+    const hex = changeHexOf({ assignment, conflict: conflict.conflict }, this.change);
     this.hex = hex || undefined;
     this.update({
       read: {
