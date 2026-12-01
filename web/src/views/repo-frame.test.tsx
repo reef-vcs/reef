@@ -110,6 +110,7 @@ describe("RepoFrame", () => {
       "Workspaces",
       "Activity",
       "Landing",
+      "Conflicts",
       "Audit",
       "Inbox 1",
     ]);
@@ -117,6 +118,7 @@ describe("RepoFrame", () => {
       null,
       null,
       "page",
+      null,
       null,
       null,
       null,
@@ -165,6 +167,14 @@ describe("RepoFrame", () => {
       await settle(300);
     });
     expect(screen.queryByRole("slider")).toBeNull();
+    await act(async () => {
+      navigate(`/repos/${REPO}/conflicts`);
+      await settle(300);
+    });
+    expect(screen.queryByRole("slider")).toBeNull();
+    expect(
+      within(nav()).getByRole("link", { name: "Conflicts" }).getAttribute("aria-current"),
+    ).toBe("page");
   });
 
   it("on a phone, puts the inbox first", async () => {
@@ -187,6 +197,7 @@ describe("RepoFrame", () => {
     await flush();
     const links = within(nav()).getAllByRole("link");
     expect(links.map((l) => l.getAttribute("aria-current"))).toEqual([
+      null,
       null,
       null,
       null,

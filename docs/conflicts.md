@@ -244,7 +244,7 @@ A resolved conflict still shows its sides, read at its last conflicted commit, w
 
 A person takes it over, gives the go-ahead, allows more attempts, queues an unowned conflict, or gives back a takeover from here: one API call each through the web listener, a person's, at the conflict the page showed, with no passkey. A paired phone shows the page and reads it, with no buttons. A refused write shows the daemon's hint; a conflict that changed since the read says so and the page reads again.
 
-The inbox's conflict items, a conflicted change in the smartlog and a workspace whose next step is to resolve or ask each link to the page. There is no Conflicts tab: decision 3's alternative (a) applies, because the tab did not fit the ticket's web budget.
+The Conflicts tab, at `/repos/<repo>/conflicts` on a computer, lists the repository's open conflicts in the order the daemon gives them, the resolver queue first, each with its state, queue place, owner, tier, attempts and files, and links each page. It reads live on assignment, undo and describe operations. On a phone the tab is not in the row; the inbox's conflict items, a conflicted change in the smartlog and a workspace whose next step is to resolve or ask each link to the page too.
 
 ## Limits
 

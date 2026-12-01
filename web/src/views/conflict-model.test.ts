@@ -273,7 +273,7 @@ describe("asks", () => {
       expect(daemon.assignmentCalls, `op ${String(index)}`).toHaveLength(index + 2);
     }
     const before = daemon.assignmentCalls.length;
-    push(operation("op_other_snapshot", { kind: OperationKind.SNAPSHOT }));
+    push(operation("op_other_snapshot", { kind: OperationKind.SNAPSHOT, changes: [OTHER] }));
     await flush(MIN_SPACING_MS);
     push(operation("op_other_conflict", { conflict: OTHER }));
     await flush(MIN_SPACING_MS);
@@ -320,17 +320,17 @@ describe("failures", () => {
     const { push, model } = setup({ daemon });
     await flush();
     expect(model.getSnapshot().read?.conflict).not.toBeNull();
-    daemon.failConflict = daemonError(Code.NotFound, { reason: "NO_SUCH_REVISION" });
+    daemon.failConflict = daemonError(Code.NotFound, { reason: "REVISION_NOT_FOUND" });
     push(operation("op_1", { changes: [CHANGE] }));
     await flush(MIN_SPACING_MS);
-    expect(model.getSnapshot().error?.reason).toBe("NO_SUCH_REVISION");
+    expect(model.getSnapshot().error?.reason).toBe("REVISION_NOT_FOUND");
     expect(model.getSnapshot().read?.conflict).not.toBeNull();
     expect(model.getSnapshot().fatal).toBeNull();
   });
 
   it("is fatal on a first read that names no change", async () => {
     const daemon = new FakeConflictDaemon();
-    daemon.failAssignment = daemonError(Code.NotFound, { reason: "NO_SUCH_REVISION" });
+    daemon.failAssignment = daemonError(Code.NotFound, { reason: "REVISION_NOT_FOUND" });
     const { model } = setup({ daemon });
     await flush();
     expect(model.getSnapshot().fatal?.message).toBe(`No change ${CHANGE} in this repository.`);

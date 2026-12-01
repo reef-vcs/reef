@@ -11,7 +11,14 @@ import {
   ConflictAssignmentState,
   type ConflictAssignmentEvent,
 } from "../gen/reef/api/v1/assignments_pb";
-import { ChangeSchema } from "../gen/reef/api/v1/changes_pb";
+import {
+  ChangeSchema,
+  ChangeService,
+  ListChangesResponseSchema,
+  LogEntrySchema,
+  type Change,
+  type ListChangesRequest,
+} from "../gen/reef/api/v1/changes_pb";
 import {
   CommentService,
   ListCommentsResponseSchema,
@@ -32,6 +39,7 @@ import {
   ConflictTermSchema,
   GetConflictAssignmentResponseSchema,
   GetConflictResponseSchema,
+  ListConflictAssignmentsResponseSchema,
   ReleaseConflictResponseSchema,
   type AssignConflictRequest,
   type Conflict,
@@ -41,6 +49,7 @@ import {
   type ConflictTerm,
   type GetConflictAssignmentRequest,
   type GetConflictRequest,
+  type ListConflictAssignmentsRequest,
   type ReleaseConflictRequest,
 } from "../gen/reef/api/v1/conflicts_pb";
 import {
@@ -145,6 +154,8 @@ export class FakeConflictDaemon {
   conflicts = new Map<string, Conflict>();
   help: Comment[] = [];
   explained: ChangeExplanation[] = [];
+  assignments: ConflictAssignment[] = [];
+  changes: Change[] = [];
   /** The first `GetConflict` page's token. */
   moreFiles = "";
   failAssignment: Error | undefined;
@@ -153,6 +164,8 @@ export class FakeConflictDaemon {
   failExplain: Error | undefined;
   failAssign: Error | undefined;
   failRelease: Error | undefined;
+  failList: Error | undefined;
+  failChanges: Error | undefined;
   failRepository: Error | undefined;
   readonly assignmentCalls: GetConflictAssignmentRequest[] = [];
   readonly conflictCalls: GetConflictRequest[] = [];
@@ -160,6 +173,8 @@ export class FakeConflictDaemon {
   readonly explainCalls: ExplainChangesRequest[] = [];
   readonly assignCalls: AssignConflictRequest[] = [];
   readonly releaseCalls: ReleaseConflictRequest[] = [];
+  readonly listCalls: ListConflictAssignmentsRequest[] = [];
+  readonly changeCalls: ListChangesRequest[] = [];
 
   connection(): Connection {
     const transport = createRouterTransport(({ service }) => {
@@ -205,6 +220,11 @@ export class FakeConflictDaemon {
             assignment: this.assignment ?? undefined,
           });
         },
+        listConflictAssignments: (request) => {
+          this.listCalls.push(request);
+          if (this.failList) throw this.failList;
+          return create(ListConflictAssignmentsResponseSchema, { assignments: this.assignments });
+        },
       });
       service(CommentService, {
         listComments: (request) => {
@@ -220,6 +240,15 @@ export class FakeConflictDaemon {
           this.explainCalls.push(request);
           if (this.failExplain) throw this.failExplain;
           return create(ExplainChangesResponseSchema, { changes: this.explained });
+        },
+      });
+      service(ChangeService, {
+        listChanges: (request) => {
+          this.changeCalls.push(request);
+          if (this.failChanges) throw this.failChanges;
+          return create(ListChangesResponseSchema, {
+            entries: this.changes.map((change) => create(LogEntrySchema, { change })),
+          });
         },
       });
     });

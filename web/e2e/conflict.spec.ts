@@ -1,5 +1,5 @@
-// The conflict view (R3.35) at 1280 px and 375 px against a real daemon: a
-// blocked conflict's sides and files, a help request that arrives live, the
+// The conflict view (R3.35) at 1280 px and 375 px against a real daemon: the
+// Conflicts tab's row, a blocked conflict's sides and files, a help request that arrives live, the
 // page's go-ahead, its takeover and give-back, and the resolution it then
 // reads at its last conflicted commit. Policy gives the conflict `ask` and
 // two attempts, so it waits for a person first.
@@ -51,8 +51,23 @@ test("the conflict view: sides, go-ahead, takeover, give-back, resolution", asyn
     .toBe("blocked");
 
   const session = await reef.session();
+  const conflictUrl = `${session.url}repos/${reef.repo}/conflicts/${b.change}`;
   await page.goto(session.sessionUrl);
-  await page.goto(`${session.url}repos/${reef.repo}/conflicts/${b.change}`);
+
+  await test.step("the Conflicts tab lists it and opens its page", async () => {
+    await page.goto(`${session.url}repos/${reef.repo}/conflicts`);
+    const nav = page.getByRole("navigation", { name: "Repository" });
+    await expect(nav.getByRole("link", { name: "Conflicts" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    const row = page.getByRole("listitem").filter({ hasText: "B: change line two" });
+    await expect(row.getByText("waits for a person")).toBeVisible();
+    await row.getByRole("link", { name: "B: change line two" }).click();
+    // Links name the change in hex; the page reads either form.
+    await expect(page).toHaveURL(new RegExp(`/repos/${reef.repo}/conflicts/[0-9a-f]{32}$`));
+    await expect(page.getByText("waits for a person", { exact: true })).toBeVisible();
+  });
 
   const sides = page.getByRole("region", { name: "Sides" });
   const files = page.getByRole("region", { name: "Files" });
@@ -123,7 +138,7 @@ test("the conflict view: sides, go-ahead, takeover, give-back, resolution", asyn
     await page.getByRole("button", { name: "Take it over" }).click();
     await expect(page.getByText("You took it over.", { exact: false })).toBeVisible();
     await expect(page.getByText("taken over", { exact: true })).toBeVisible();
-    await expect(who.getByText(/reef ws create --change/)).toBeVisible();
+    await expect(who.getByText(/reef ws create --repo \S+ --change/)).toBeVisible();
     await page.getByRole("button", { name: "Give it back" }).click();
     await expect(page.getByText("queued", { exact: true })).toBeVisible();
     await expect(who.getByText("#1").first()).toBeVisible();
@@ -135,6 +150,10 @@ test("the conflict view: sides, go-ahead, takeover, give-back, resolution", asyn
     await expect(page.getByText(/needs a person's sign-off/)).toBeVisible();
     await expect(sides.getByText("Side 1 (rebase destination)")).toBeVisible();
     await expect(sides.getByText("Side 2 (rebased revision)")).toBeVisible();
+    await page.goto(`${session.url}repos/${reef.repo}/conflicts`);
+    await expect(page.getByText("No conflict is open.")).toBeVisible();
+    await page.goto(conflictUrl);
+    await expect(page.getByText(/Resolved in/)).toBeVisible();
   });
 
   await test.step("at a phone's width", async () => {

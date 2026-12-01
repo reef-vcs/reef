@@ -45,7 +45,9 @@ import { Fold } from "../ui/Fold";
 import { fleetHref } from "./fleet-route";
 import { reverseHex } from "../ui/ids";
 import { Link } from "../ui/router";
+import { shellQuote } from "../graph/revset";
 import { Time } from "../ui/TimeLabel";
+import { plural } from "../ui/words";
 import { Answer } from "./AnswerBox";
 import {
   actionReducer,
@@ -96,13 +98,15 @@ function joined(parts: (ReactNode | undefined)[]): ReactNode {
 function Status({ parts, className }: { parts: StatusPart[]; className?: string }) {
   return (
     <p className={className}>
-      {parts.map((part, index) =>
-        typeof part === "string" ? (
-          <Fragment key={index}>{part}</Fragment>
-        ) : (
-          <Time key={index} at={part.at} />
-        ),
-      )}
+      <span>
+        {parts.map((part, index) =>
+          typeof part === "string" ? (
+            <Fragment key={index}>{part}</Fragment>
+          ) : (
+            <Time key={index} at={part.at} />
+          ),
+        )}
+      </span>
     </p>
   );
 }
@@ -147,7 +151,8 @@ function ProvenanceFacts({
       )}
       <dt>Sessions</dt>
       <dd>
-        {String(provenance.sessionsTotal)} sessions, {String(provenance.records)} records
+        {plural(provenance.sessionsTotal, "session")},{" "}
+        {plural(Number(provenance.records), "record")}
         {provenance.invalidRecords > 0n && (
           <span className="secondary"> ({String(provenance.invalidRecords)} do not verify)</span>
         )}
@@ -175,10 +180,16 @@ function TermCard({
       </h3>
       {source && (
         <p>
-          {source.description || "(no description)"}{" "}
-          <span className="mono">{changeLabel(source.changeId)}</span>{" "}
-          <span className="mono">{source.commitId.slice(0, 12)}</span> {source.author?.name}{" "}
-          <Time at={source.committedAt} />
+          {source.description.split("\n")[0] || "(no description)"}
+          <br />
+          <span className="secondary">
+            {joined([
+              <span className="mono">{changeLabel(source.changeId)}</span>,
+              <span className="mono">{source.commitId.slice(0, 12)}</span>,
+              source.author?.name || undefined,
+              <Time at={source.committedAt} />,
+            ])}
+          </span>
         </p>
       )}
       {source && (
@@ -229,10 +240,12 @@ function HunkTerm({ conflict, term }: { conflict: Conflict; term: ConflictHunk["
 
 /** One file: its hunks by term, or its terms' values and how to read them whole. */
 function FileDetails({
+  repo,
   conflict,
   file,
   open,
 }: {
+  repo: string;
   conflict: Conflict;
   file: ConflictFile;
   open: boolean;
@@ -281,7 +294,8 @@ function FileDetails({
           {conflict.terms
             .filter((term) => term.role === ConflictTermRole.SIDE && term.source)
             .map((term) => {
-              const command = `reef file read -r ${term.source?.commitId ?? ""} ${file.path}`;
+              // The path is an agent's: quoted, so a pasted command runs nothing else (S-246).
+              const command = `reef file read --repo ${shellQuote(repo)} -r ${term.source?.commitId ?? ""} ${shellQuote(file.path)}`;
               return (
                 <p key={term.index}>
                   <code>{command}</code> <Copy text={command} />
@@ -317,18 +331,22 @@ function WhoResolves({
   const [state, dispatch] = useReducer(actionReducer, { kind: "idle" } as ActionState);
   const [attempts, setAttempts] = useState(1);
   const paired = device() !== null;
+  const closedNow = assignment?.state === ConflictAssignmentState.CLOSED;
+  useEffect(() => {
+    if (closedNow) dispatch({ type: "reset" });
+  }, [closedNow]);
   if (!assignment) return null;
   const row = assignment;
   const closed = assignment.state === ConflictAssignmentState.CLOSED;
   const taken = assignment.state === ConflictAssignmentState.TAKEN;
   const owner = assignment.owner;
   const outOfAttempts = assignment.reason === ConflictAssignmentReason.ATTEMPTS;
-  const buttons = at || paired ? [] : actionsFor(assignment);
+  const buttons = at || paired || !conflict ? [] : actionsFor(assignment);
   const commands = closed
     ? null
     : taken
-      ? `reef conflict release ${assignment.id}`
-      : `reef conflict take ${assignment.id}`;
+      ? `reef conflict release --repo ${shellQuote(repo)} ${assignment.id}`
+      : `reef conflict take --repo ${shellQuote(repo)} ${assignment.id}`;
   const busy = state.kind === "working";
 
   function run(write: () => Promise<string>) {
@@ -464,7 +482,7 @@ function WhoResolves({
           {state.action === "take" && (
             <>
               {" "}
-              <Copy text={resolveCommand(row)} />
+              <code>{resolveCommand(row, repo)}</code> <Copy text={resolveCommand(row, repo)} />
             </>
           )}
         </p>
@@ -477,13 +495,13 @@ function WhoResolves({
       )}
       {read.help.map((help: Comment) => (
         <div key={help.id} className="conflict-help">
-          <p>
+          <p className="secondary">
             {help.author?.agent || help.author?.identity || "an agent"} asked{" "}
             <Time at={help.createdAt} />
           </p>
-          {help.help?.tried && <p className="secondary">{help.help.tried}</p>}
-          <p>{help.help?.question || help.text}</p>
-          {help.help?.state === HelpState.OPEN && (
+          <p className="pre-wrap">{help.help?.question || help.text}</p>
+          {help.help?.tried && <p className="secondary pre-wrap">Tried: {help.help.tried}</p>}
+          {help.help?.state === HelpState.OPEN && !at && !paired && (
             <Answer
               repo={repo}
               change={hex}
@@ -615,6 +633,9 @@ export function ConflictPage({
               )}
             </>
           )}
+          {!conflict && !assignment && (
+            <p className="empty">{`${changeLabel(hex)} has no conflict.`}</p>
+          )}
           {read.before && !conflict && (
             <p className="notice">This conflict no longer reads: its commit was collected.</p>
           )}
@@ -648,7 +669,7 @@ export function ConflictPage({
                           instructions={read.instructions}
                         />
                       ))}
-                      <article className="card conflict-term">
+                      <article className="card conflict-term conflict-change">
                         <h3>The conflicted change</h3>
                         <ProvenanceFacts
                           provenance={conflict.changeProvenance}
@@ -662,6 +683,7 @@ export function ConflictPage({
                     {conflict.files.map((file) => (
                       <FileDetails
                         key={file.path}
+                        repo={repo}
                         conflict={conflict}
                         file={file}
                         open={conflict.files.length <= 3}
@@ -670,31 +692,35 @@ export function ConflictPage({
                     {read.moreFiles && (
                       <p>
                         {`${String(conflict.filesTotal - conflict.files.length)} more files. `}
-                        <code>{`reef conflict show -r ${reverseHex(hex)} --hunks`}</code>{" "}
-                        <Copy text={`reef conflict show -r ${reverseHex(hex)} --hunks`} />
+                        <code>{`reef conflict show --repo ${shellQuote(repo)} -r ${reverseHex(hex)} --hunks`}</code>{" "}
+                        <Copy
+                          text={`reef conflict show --repo ${shellQuote(repo)} -r ${reverseHex(hex)} --hunks`}
+                        />
                       </p>
                     )}
                   </section>
                 </>
               )}
-              <Fold title="History" count={read.events.length} folded>
-                <ol className="conflict-history">
-                  {events.map((event) => (
-                    <EventLine key={event.id} event={event} />
-                  ))}
-                </ol>
-                {!all && read.events.length > EVENTS_SHOWN && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAll(true);
-                    }}
-                  >
-                    {`Show all ${String(read.events.length)}`}
-                  </button>
-                )}
-              </Fold>
             </>
+          )}
+          {assignment && (
+            <Fold title="History" count={read.events.length} folded>
+              <ol className="conflict-history">
+                {events.map((event) => (
+                  <EventLine key={event.id} event={event} />
+                ))}
+              </ol>
+              {!all && read.events.length > EVENTS_SHOWN && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAll(true);
+                  }}
+                >
+                  {`Show all ${String(read.events.length)}`}
+                </button>
+              )}
+            </Fold>
           )}
         </>
       )}

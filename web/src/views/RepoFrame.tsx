@@ -1,5 +1,6 @@
 // The repository pages' frame: one operation window per repository, the
-// shared header over it, and the page. Keyed by the repository alone, so the
+// shared header over it, and the page (the conflicts list and a conflict's
+// page since R3.35). Keyed by the repository alone, so the
 // window survives moving between the pages and moving `at`.
 import { useEffect, useState } from "react";
 import type { Connection } from "../api/connection";
@@ -13,6 +14,7 @@ import { activityParams } from "./activity-route";
 import { Audit } from "./Audit";
 import { auditParams } from "./audit-route";
 import { ConflictPage } from "./Conflict";
+import { ConflictList } from "./Conflicts";
 import { Fleet } from "./Fleet";
 import { fleetParams } from "./fleet-route";
 import { Inbox } from "./Inbox";
@@ -66,6 +68,8 @@ export function RepoFrame({
   } else if (page === "conflict") {
     // A conflict is read live: `GetConflictAssignment` has no `at_operation`.
     body = <ConflictPage key={change} {...shared} repo={repo} change={change} at={at} />;
+  } else if (page === "conflicts") {
+    body = <ConflictList {...shared} repo={repo} at={at} />;
   } else if (page === "audit") {
     body = <Audit {...shared} window={win} params={auditParams(repo, search)} />;
   } else if (page === "inbox") {

@@ -60,6 +60,14 @@ export const TIER_WORDS: Record<ConflictTier, string> = {
   [ConflictTier.ASK]: "ask: a person gives the go-ahead first, and signs off the resolution",
 };
 
+/** A tier's name alone, for a row of the Conflicts tab. */
+export const TIER_NAMES: Record<ConflictTier, string> = {
+  [ConflictTier.UNSPECIFIED]: "not looked up",
+  [ConflictTier.LAND]: "land",
+  [ConflictTier.APPROVE]: "approve",
+  [ConflictTier.ASK]: "ask",
+};
+
 /** How a term's source was decided. */
 export const ATTRIBUTION_WORDS: Record<ConflictAttribution, string> = {
   [ConflictAttribution.UNSPECIFIED]: "unknown",

@@ -5,7 +5,7 @@
 // assignment as an operation, so nothing polls.
 import { Code } from "@connectrpc/connect";
 import { client, type Connection } from "../api/connection";
-import { isPassing, reefError, type ReefError } from "../api/errors";
+import { isPassing, isSessionInvalid, reefError, type ReefError } from "../api/errors";
 import {
   ConflictAssignmentState,
   type ConflictAssignmentEvent,
@@ -63,6 +63,8 @@ export interface ConflictSnapshot {
 const ASSIGNMENT_NOT_FOUND = "ASSIGNMENT_NOT_FOUND";
 /** `NOT_FOUND` from `GetConflict` for a commit that carries no conflict. */
 const NOT_CONFLICTED = "NOT_CONFLICTED";
+/** A revision that names no commit. */
+const REVISION_NOT_FOUND = "REVISION_NOT_FOUND";
 
 export class ConflictModel extends RepoReader<ConflictSnapshot> {
   /** The change's hex id, once a read learned it; `asks` compares operations to it. */
@@ -94,7 +96,10 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
     if (!error) return;
     if (this.snapshot.read === null && !isPassing(error)) {
       this.update({
-        fatal: { ...error, message: `No change ${this.change} in this repository.` },
+        fatal:
+          error.reason === REVISION_NOT_FOUND
+            ? { ...error, message: `No change ${this.change} in this repository.` }
+            : error,
       });
     } else {
       this.update({ error });
@@ -228,14 +233,20 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
     hex: string,
     assignment: ConflictAssignment,
   ): Promise<Comment[]> {
-    const page = await client(this.connection, CommentService).listComments({
-      repo,
-      changes: [hex],
-      kinds: [CommentKind.HELP_REQUEST],
-      helpStates: [HelpState.OPEN, HelpState.ANSWERED],
-      pageSize: 50,
-    });
-    return page.comments.filter((comment) => comment.help?.assignmentId === assignment.id);
+    try {
+      const page = await client(this.connection, CommentService).listComments({
+        repo,
+        changes: [hex],
+        kinds: [CommentKind.HELP_REQUEST],
+        helpStates: [HelpState.OPEN, HelpState.ANSWERED],
+        pageSize: 50,
+      });
+      return page.comments.filter((comment) => comment.help?.assignmentId === assignment.id);
+    } catch (thrown) {
+      // The conflict reads whole without its help requests; an ended session still ends the page.
+      if (isSessionInvalid(reefError(thrown))) throw thrown;
+      return [];
+    }
   }
 
   /** The comment text behind each instruction the sides declare; a failure leaves it empty. */

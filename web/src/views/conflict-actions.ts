@@ -2,6 +2,7 @@
 // through the web listener's allowlist, a person's at the conflict the page
 // showed, and the Answer box's, which is a comment. No passkey: these route
 // work and grant attempts, and landing a resolution still needs a sign-off.
+import { shellQuote } from "../graph/revset";
 import type { Client } from "@connectrpc/connect";
 import { client, type Connection } from "../api/connection";
 import type { ReefError } from "../api/errors";
@@ -66,9 +67,9 @@ export const CONFLICT_CHANGED = "CONFLICT_CHANGED";
 export const CHANGED_WORDS = "The conflict changed since this page read it. It reads again now.";
 
 /** The command a person runs to resolve a takeover's change. */
-export function resolveCommand(assignment: ConflictAssignment): string {
+export function resolveCommand(assignment: ConflictAssignment, repo: string): string {
   const change = reverseHex(assignment.changeId);
-  return `reef ws create --change ${change} --purpose "resolve ${shortId(change)}"`;
+  return `reef ws create --repo ${shellQuote(repo)} --change ${change} --purpose "resolve ${shortId(change)}"`;
 }
 
 type Conflicts = Client<typeof ConflictService>;
@@ -94,7 +95,7 @@ async function assign(
 const CALLS: Record<ActionName, (conflicts: Conflicts, facts: ActionFacts) => Promise<string>> = {
   take: async (conflicts, facts) => {
     await assign(conflicts, facts, { case: "take", value: true });
-    return `You took it over. Resolve it in a workspace on its change: ${resolveCommand(facts.assignment)}`;
+    return "You took it over. Resolve it in a workspace on its change:";
   },
   queue: async (conflicts, facts) => {
     await assign(conflicts, facts, { case: "queue", value: true });
