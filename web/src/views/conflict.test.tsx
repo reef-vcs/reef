@@ -212,7 +212,6 @@ function withSides(daemon: FakeConflictDaemon) {
   return daemon;
 }
 
-/** A file whose one conflicted hunk holds `texts`, at line 2. */
 /** The conflict the test set at the live revision. */
 function shown(daemon: FakeConflictDaemon): NonNullable<ReturnType<typeof conflict>> {
   const found = daemon.conflicts.get(REV);

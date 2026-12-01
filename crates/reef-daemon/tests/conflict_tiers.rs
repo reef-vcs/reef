@@ -358,7 +358,7 @@ fn web_assign(
 }
 
 /// A commit on `parent` writing `files`, outside the daemon, as the jj CLI
-/// would; its id. Copied from `tests/conflict_assignments.rs:129-170`.
+/// would; its id.
 fn commit_outside(root: &Path, parent: &str, files: &[(&str, &str)]) -> String {
     use jj_lib::backend::{CopyId, TreeValue};
     use jj_lib::repo_path::RepoPathBuf;

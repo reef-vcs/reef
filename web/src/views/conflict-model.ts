@@ -123,7 +123,6 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
     return false;
   }
 
-  /** The rollback to the sides of a conflict that closed before this page read it. */
   private revision(): string {
     const hex = hexFromEither(this.change);
     return hex ? reverseHex(hex) : this.change;

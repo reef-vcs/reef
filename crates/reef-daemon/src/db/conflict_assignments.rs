@@ -1002,8 +1002,6 @@ mod tests {
         assert_eq!(db.assignment_events(repo, "asg_b", 0, 10).unwrap().len(), 1);
     }
 
-    // R3.35: an event carries the web UI session its call came through, and
-    // none for any other call.
     #[test]
     fn events_keep_their_web_session() {
         let db = Db::open_in_memory().unwrap();

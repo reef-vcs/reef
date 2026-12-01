@@ -34,7 +34,6 @@ export type ActionEvent =
   | { type: "failed"; error: ReefError }
   | { type: "reset" };
 
-/** One action at a time: a start while another works is ignored. */
 export function actionReducer(state: ActionState, event: ActionEvent): ActionState {
   switch (event.type) {
     case "start":

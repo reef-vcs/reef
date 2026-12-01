@@ -10,8 +10,7 @@
 //! `IssueSessionKey` is not here: a browser gets a key only through an
 //! approval, bound to one sign-off. Publishing, fetching, pushing and
 //! creating workspaces, which run the user's git credentials or tools,
-//! never are. R3.35 adds a person's conflict takeover, go-ahead, queueing
-//! and give-back.
+//! never are.
 
 use reef_api::v1::{
     AssignConflictRequest, CommentKind, CreateCommentRequest, LandChangeRequest, LifecycleState,
@@ -257,7 +256,7 @@ pub(crate) fn check_assign(
 }
 
 /// [`Rule::GiveBack`]: through the web listener, `ReleaseConflict` names no
-/// workspace: only a person's own takeover is given back.
+/// workspace; that the caller took it is `crate::assign::release`'s check.
 pub(crate) fn check_give_back(
     web: bool,
     request: &ReleaseConflictRequest,
