@@ -33,22 +33,26 @@ pub(crate) fn agent_of(owner: &Owner) -> String {
 }
 
 /// Records that `job_id` was asked for each of `changes`, under each
-/// proposal's round and agent. A failure is logged and never fails the
-/// submit: the job runs, and its time is simply not charged.
+/// proposal's round and agent: every row in one transaction, so a job's
+/// shares are all written or none, and its time is never divided by a
+/// prefix of them. A failure is logged and never fails the submit: the job
+/// runs, and its time is simply not charged.
 pub(crate) fn charge(state: &AppState, repo: RepoId, job_id: &str, changes: &[String]) {
+    let mut rows: Vec<(String, u32, String)> = Vec::with_capacity(changes.len());
     for change in changes {
-        let owner = match state.db.proposal_owner(repo, change) {
-            Ok(Some(owner)) => owner,
-            Ok(None) => continue,
+        match state.db.proposal_owner(repo, change) {
+            Ok(Some(owner)) => rows.push((change.clone(), owner.round, agent_of(&owner))),
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(repo = %repo, job_id, error = %ErrorChain(&error), "cannot record whose job it is; its time is not charged");
-                continue;
             }
-        };
-        let row = [(change.clone(), owner.round, agent_of(&owner))];
-        if let Err(error) = state.db.charge_job(repo, job_id, &row) {
-            tracing::warn!(repo = %repo, job_id, error = %ErrorChain(&error), "cannot record whose job it is; its time is not charged");
         }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    if let Err(error) = state.db.charge_job(repo, job_id, &rows) {
+        tracing::warn!(repo = %repo, job_id, error = %ErrorChain(&error), "cannot record whose job it is; its time is not charged");
     }
 }
 
