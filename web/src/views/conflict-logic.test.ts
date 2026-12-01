@@ -134,6 +134,14 @@ describe("stages and words", () => {
         }),
       ),
     ).toEqual({ state: "ended", label: "resolved" });
+    expect(
+      assignmentStage(
+        assignment({
+          state: ConflictAssignmentState.CLOSED,
+          reason: ConflictAssignmentReason.UNSPECIFIED,
+        }),
+      ),
+    ).toEqual({ state: "ended", label: "closed" });
   });
 
   it("says where a tier came from", () => {

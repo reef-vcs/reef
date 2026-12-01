@@ -504,7 +504,7 @@ describe("text", () => {
 });
 
 describe("missing dependency", () => {
-  it("says what it waits on, and shows no sides or files", async () => {
+  it("says what it waits on, still says who resolves it, and shows no sides or files", async () => {
     const daemon = new FakeConflictDaemon();
     daemon.assignment = assignment("asg_1", { kind: ConflictKind.MISSING_DEPENDENCY });
     daemon.conflicts.set(
@@ -528,6 +528,7 @@ describe("missing dependency", () => {
     await flush();
     expect(screen.getByText(/It waits on/)).toBeTruthy();
     expect(screen.getByText(/reef rebase -r bbbb --onto aaaa/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Who resolves it" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Sides" })).toBeNull();
     expect(screen.queryByRole("region", { name: "Files" })).toBeNull();
   });

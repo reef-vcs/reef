@@ -3,6 +3,7 @@
 // hunk's lines, the history newest first, and the changes whose instruction a
 // side declares.
 import {
+  ConflictAssignmentReason,
   ConflictAssignmentState,
   type ConflictAssignmentEvent,
 } from "../gen/reef/api/v1/assignments_pb";
@@ -34,7 +35,13 @@ export function assignmentStage(
       : { state: "none", label: "unknown" };
   }
   if (assignment.state === ConflictAssignmentState.CLOSED) {
-    return { state: "ended", label: REASON_WORDS[assignment.reason] };
+    return {
+      state: "ended",
+      label:
+        assignment.reason === ConflictAssignmentReason.UNSPECIFIED
+          ? "closed"
+          : REASON_WORDS[assignment.reason],
+    };
   }
   return { state: "conflicted", label: STATE_WORDS[assignment.state] };
 }

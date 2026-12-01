@@ -643,20 +643,20 @@ export function ConflictPage({
               {assignment.approval && " Landing the resolution needs a person's sign-off."}
             </p>
           )}
+          <WhoResolves
+            repo={repo}
+            read={read}
+            assignment={assignment}
+            conflict={conflict}
+            hex={hex}
+            connection={connection}
+            model={model}
+            at={at}
+          />
           {missing ? (
             <MissingDependencyCard conflict={conflict} />
           ) : (
             <>
-              <WhoResolves
-                repo={repo}
-                read={read}
-                assignment={assignment}
-                conflict={conflict}
-                hex={hex}
-                connection={connection}
-                model={model}
-                at={at}
-              />
               {conflict && (
                 <>
                   <section aria-label="Sides">
