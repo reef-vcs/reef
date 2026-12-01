@@ -113,3 +113,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0099](0099-evidence-transfer-rules.md) | Evidence transfer rules: a kind's verdict on a change's own tree stands on its batch's tree when the change's files are unchanged there | accepted |
 | [0100](0100-landing-queue-order-and-web-budget.md) | The landing queue's order from the daemon, and the web budget for the rest of Phase 3 | accepted |
 | [0101](0101-audit-and-explain.md) | Audit and explain: jj's annotation at read time, one explanation from Reef's records, and the Audit page | accepted |
+| [0104](0104-conflict-view.md) | The conflict view: one page over R3.25's read, and a person's conflict writes through the web listener | accepted |
