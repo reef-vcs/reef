@@ -94,6 +94,11 @@ pub const EVIDENCE_TRUSTED_MAX: usize = 10_000;
 /// whole check.
 pub const MAX_TARGETS: usize = 1_000;
 
+/// The most needs a rule's message names before counting the rest (R3.19):
+/// enough to act on, short enough to read. `missing` and `failed` keep every
+/// need.
+pub const MAX_MESSAGE_NEEDS: usize = 10;
+
 /// The most other evidence objects an evaluation keeps, newest first, so
 /// junk cannot push trusted evidence out of view (S-94).
 pub const EVIDENCE_UNTRUSTED_MAX: usize = 1_000;
