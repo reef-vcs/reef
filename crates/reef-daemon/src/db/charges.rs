@@ -77,8 +77,13 @@ impl Db {
             let Some((round, label)) = row else {
                 return Ok(None);
             };
+            let sql = format!(
+                "SELECT actor, session_id FROM lifecycle_transitions
+                 WHERE repo_id = ?1 AND change_id = ?2 AND {PROPOSING}
+                 ORDER BY seq DESC LIMIT 1"
+            );
             let transition: Option<(String, Option<String>)> = conn
-                .query_row(TRANSITION, params![repo, change], |row| {
+                .query_row(&sql, params![repo, change], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })
                 .optional()?;
@@ -96,21 +101,18 @@ impl Db {
     /// The owner of every open proposal in `repo`, in one statement.
     pub fn open_owners(&self, repo: RepoId) -> Result<HashMap<String, Owner>, DbError> {
         self.with(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT l.change_id, l.round, l.proposed_by_agent,
-                        (SELECT t.actor FROM lifecycle_transitions t
-                         WHERE t.repo_id = l.repo_id AND t.change_id = l.change_id
-                           AND t.status = 'committed' AND t.to_state = 'proposed'
-                           AND t.cause = 'request'
-                         ORDER BY t.seq DESC LIMIT 1),
-                        (SELECT t.session_id FROM lifecycle_transitions t
-                         WHERE t.repo_id = l.repo_id AND t.change_id = l.change_id
-                           AND t.status = 'committed' AND t.to_state = 'proposed'
-                           AND t.cause = 'request'
-                         ORDER BY t.seq DESC LIMIT 1)
+                        (SELECT actor FROM lifecycle_transitions
+                         WHERE repo_id = l.repo_id AND change_id = l.change_id AND {PROPOSING}
+                         ORDER BY seq DESC LIMIT 1),
+                        (SELECT session_id FROM lifecycle_transitions
+                         WHERE repo_id = l.repo_id AND change_id = l.change_id AND {PROPOSING}
+                         ORDER BY seq DESC LIMIT 1)
                  FROM lifecycle l
-                 WHERE l.repo_id = ?1 AND l.state IN ('proposed', 'queued')",
-            )?;
+                 WHERE l.repo_id = ?1 AND l.state IN ('proposed', 'queued')"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![repo], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -178,12 +180,10 @@ impl Db {
     }
 }
 
-/// The newest committed `proposed` transition with cause `request`: the
-/// actor and session a proposal without a label counts against.
-const TRANSITION: &str = "SELECT actor, session_id FROM lifecycle_transitions
-     WHERE repo_id = ?1 AND change_id = ?2 AND status = 'committed'
-       AND to_state = 'proposed' AND cause = 'request'
-     ORDER BY seq DESC LIMIT 1";
+/// The transition that proposes a change: what makes a proposal its own
+/// newest one, whose actor and session a proposal without a label counts
+/// against.
+const PROPOSING: &str = "status = 'committed' AND to_state = 'proposed' AND cause = 'request'";
 
 /// Each charged job once, with its shares and its time: `elapsed_ms`, and
 /// for a running attempt the time since its claim.
