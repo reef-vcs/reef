@@ -1,0 +1,14 @@
+{
+  "change": {"id": "x1", "commit": "c", "tree": "t1", "paths": ["crates/a/lib.rs"],
+             "files": [{"path": "crates/a/lib.rs", "status": "modified", "lines_added": 3, "lines_removed": 1, "size": 40}],
+             "lines_added": 3, "lines_removed": 1},
+  "targets": [
+    {"kind": "test", "patterns": ["crates/*/Cargo.toml"], "targets": ["crates/a", "crates/b"], "cut": false}
+  ],
+  "evidence": [
+    {"id": "ev-test", "kind": "test", "result": "pass", "added_at": 10,
+     "key": {"status": "bound", "identity": "ci-main", "identity_id": "idn_00000000000000c1", "identity_kind": "ci", "actor": "executor"}},
+    {"id": "ev-lint", "kind": "lint", "result": "pass", "added_at": 20,
+     "key": {"status": "bound", "identity": "ci-main", "identity_id": "idn_00000000000000c1", "identity_kind": "ci", "actor": "executor"}}
+  ]
+}

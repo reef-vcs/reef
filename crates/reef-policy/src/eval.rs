@@ -605,6 +605,43 @@ impl Source {
     }
 }
 
+/// Whether `e` speaks for the pair's `target` (R3.19): an object of that
+/// target, or a whole-check object, which stands for every target.
+fn covers(e: &Evidence, target: &str) -> bool {
+    e.target == target || e.target.is_empty()
+}
+
+/// The names of at most [`crate::MAX_MESSAGE_NEEDS`] needs, then how many
+/// more there are (R3.19).
+fn describe(needs: &[Need]) -> String {
+    let names: Vec<String> = needs
+        .iter()
+        .take(crate::MAX_MESSAGE_NEEDS)
+        .map(|need| {
+            if need.target.is_empty() {
+                need.kind.clone()
+            } else {
+                format!("{} ({})", need.kind, need.target)
+            }
+        })
+        .collect();
+    let text = names.join(", ");
+    if needs.len() <= crate::MAX_MESSAGE_NEEDS {
+        return text;
+    }
+    let more = needs.len() - crate::MAX_MESSAGE_NEEDS;
+    format!("{text}, and {more} more")
+}
+
+/// What decides one (kind, target) pair of a `[[require]]` (R3.19): the
+/// newest object that covers it, and the `[[transfer]]` rule an object on a
+/// submitted tree passed under.
+struct Verdict<'a> {
+    kind: &'a str,
+    evidence: &'a Evidence,
+    transfer: Option<&'a str>,
+}
+
 impl Policy {
     /// The presence `key` counts as under this policy (R3.43, ADR 0085):
     /// `user_verified` only when its certificate says so and one pin of its
@@ -720,6 +757,7 @@ impl Policy {
     fn evaluate_here(&self, input: &Input) -> Evaluation {
         let mut evaluator = self.prepare(input);
         let transfers = self.transferable(&mut evaluator);
+        let targets = self.target_pairs(&mut evaluator);
         let mut rules = Vec::new();
         rules.push(match &evaluator.input_problem {
             None => RuleResult::new("builtin:input", RuleKind::Builtin, Status::Satisfied),
@@ -738,7 +776,9 @@ impl Policy {
         rules.push(resolution(self, &mut evaluator));
         for entry in &self.entries {
             let result = match entry {
-                Entry::Require(require) => self.require(&mut evaluator, require, &transfers),
+                Entry::Require(require) => {
+                    self.require(&mut evaluator, require, &transfers, &targets)
+                }
                 Entry::Limits(limits) => limits_result(&evaluator.input, limits),
                 Entry::Forbid(forbid) => {
                     let covered: Vec<String> = forbid
@@ -1190,6 +1230,64 @@ impl Policy {
         allowed
     }
 
+    /// Which targets each `[targets]` kind needs on the tree the input is
+    /// about (R3.19): the usable input set's targets, or an empty list for
+    /// the whole check, with a diagnostic saying why (the `targets` rule,
+    /// the kind as its field). A set counts only when its kind and patterns
+    /// equal the policy's.
+    fn target_pairs(&self, evaluator: &mut Evaluator) -> BTreeMap<String, Vec<String>> {
+        let mut pairs = BTreeMap::new();
+        for (kind, rule) in &self.targets {
+            let set = evaluator
+                .input
+                .targets
+                .iter()
+                .find(|set| set.kind == *kind && set.patterns == rule.patterns);
+            let mut message = None;
+            let targets = match set {
+                None => {
+                    message = Some(format!(
+                        "kind {kind:?} is checked per target, but the input has no target set for its patterns: the whole check is required"
+                    ));
+                    Vec::new()
+                }
+                Some(set)
+                    if set.cut
+                        || set.targets.len() > crate::MAX_TARGETS
+                        || set.targets.iter().any(String::is_empty) =>
+                {
+                    message = Some(format!(
+                        "kind {kind:?} has more targets on this tree than Reef reads (at most {MAX_TARGETS}), or they could not be read: the whole check is required",
+                        MAX_TARGETS = crate::MAX_TARGETS
+                    ));
+                    Vec::new()
+                }
+                Some(set) if set.targets.is_empty() => {
+                    message = Some(format!(
+                        "no file on this tree matches [targets] {kind}: the whole check is required"
+                    ));
+                    Vec::new()
+                }
+                Some(set) => {
+                    let mut targets = set.targets.clone();
+                    targets.sort();
+                    targets.dedup();
+                    targets
+                }
+            };
+            if let Some(message) = message {
+                evaluator.diagnostics.push(Diagnostic {
+                    rule: "targets".to_owned(),
+                    field: kind.clone(),
+                    message,
+                    ..Diagnostic::default()
+                });
+            }
+            pairs.insert(kind.clone(), targets);
+        }
+        pairs
+    }
+
     /// The newest object of `kind` and `target` that counts for `require`
     /// on `source`: a `pass` or `fail` from the rule's attestor sets, by
     /// witness time, a failure winning a tie (review finding 12).
@@ -1207,7 +1305,7 @@ impl Policy {
             .filter(|e| {
                 source.holds(e)
                     && e.kind == kind
-                    && e.target == target
+                    && covers(e, target)
                     && (e.result == "pass" || e.result == "fail")
                     && e.attestors
                         .iter()
@@ -1218,13 +1316,14 @@ impl Policy {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "each pair's newest verdict, then the message"
+        reason = "one pass over the pairs, then the fold and the message"
     )]
     fn require(
         &self,
         evaluator: &mut Evaluator,
         require: &Require,
         transfers: &BTreeMap<String, String>,
+        targets: &BTreeMap<String, Vec<String>>,
     ) -> RuleResult {
         let covered: Vec<String> = require
             .filter
@@ -1245,80 +1344,76 @@ impl Policy {
             }
             Ok(true) => {}
         }
-        let targets: Vec<&str> = if require.targets.is_empty() {
-            vec![""]
-        } else {
-            require.targets.iter().map(String::as_str).collect()
-        };
         let mut result = RuleResult::new(&require.name, RuleKind::Require, Status::Satisfied)
             .with_paths(&covered);
+        let mut verdicts = Vec::new();
         for kind in &require.kinds {
-            for target in &targets {
-                let judged = Self::newest(evaluator, require, kind, target, Source::Judged);
-                let need = |ids: Vec<String>| Need {
-                    kind: kind.clone(),
-                    target: (*target).to_owned(),
-                    attestors: require.attestors.clone(),
-                    evidence_ids: ids,
-                    rejected: Vec::new(),
-                    rejected_total: 0,
-                };
-                match judged {
+            let needed: Vec<&str> = if require.targets.is_empty() {
+                match targets.get(kind.as_str()) {
+                    Some(list) if !list.is_empty() => list.iter().map(String::as_str).collect(),
+                    _ => vec![""],
+                }
+            } else {
+                require.targets.iter().map(String::as_str).collect()
+            };
+            for target in &needed {
+                match Self::newest(evaluator, require, kind, target, Source::Judged) {
                     None => {
                         if let Some(rule) = transfers.get(kind.as_str()) {
                             let offered =
                                 Self::newest(evaluator, require, kind, target, Source::Transfer);
-                            if let Some(e) = offered.filter(|e| e.result == "pass") {
-                                result.evidence_ids.push(e.id.clone());
-                                result.transferred.push(Transferred {
-                                    kind: kind.clone(),
-                                    target: (*target).to_owned(),
-                                    evidence_id: e.id.clone(),
-                                    tree: e.transferred_from.clone(),
-                                    rule: rule.clone(),
+                            if let Some(evidence) = offered.filter(|e| e.result == "pass") {
+                                verdicts.push(Verdict {
+                                    kind,
+                                    evidence,
+                                    transfer: Some(rule),
                                 });
                                 continue;
                             }
                         }
-                        let mut missing = need(Vec::new());
-                        let rejected: Vec<Rejected> = evaluator
-                            .input
-                            .evidence
-                            .iter()
-                            .rev()
-                            .filter(|e| {
-                                Source::Judged.holds(e) && e.kind == *kind && e.target == *target
-                            })
-                            .map(|e| Rejected {
-                                evidence_id: e.id.clone(),
-                                why: self.rejection(require, e).to_owned(),
-                            })
-                            .collect();
-                        missing.rejected_total = i64::try_from(rejected.len()).unwrap_or(i64::MAX);
-                        missing.rejected = rejected.into_iter().take(crate::MAX_REJECTED).collect();
+                        let missing = self.missing(evaluator, require, kind, target);
                         result.missing.push(missing);
                     }
-                    Some(e) if e.result == "fail" => result.failed.push(need(vec![e.id.clone()])),
-                    Some(e) => result.evidence_ids.push(e.id.clone()),
+                    Some(evidence) => verdicts.push(Verdict {
+                        kind,
+                        evidence,
+                        transfer: None,
+                    }),
                 }
+            }
+        }
+        // One record per object: a whole-check object decides many pairs and
+        // is named once (R3.19).
+        let mut decided: BTreeSet<&str> = BTreeSet::new();
+        for verdict in verdicts {
+            let evidence = verdict.evidence;
+            if !decided.insert(evidence.id.as_str()) {
+                continue;
+            }
+            if let Some(rule) = verdict.transfer {
+                result.evidence_ids.push(evidence.id.clone());
+                result.transferred.push(Transferred {
+                    kind: verdict.kind.to_owned(),
+                    target: evidence.target.clone(),
+                    evidence_id: evidence.id.clone(),
+                    tree: evidence.transferred_from.clone(),
+                    rule: rule.to_owned(),
+                });
+            } else if evidence.result == "fail" {
+                result.failed.push(Need {
+                    kind: verdict.kind.to_owned(),
+                    target: evidence.target.clone(),
+                    evidence_ids: vec![evidence.id.clone()],
+                    attestors: require.attestors.clone(),
+                    ..Need::default()
+                });
+            } else {
+                result.evidence_ids.push(evidence.id.clone());
             }
         }
         if !result.missing.is_empty() || !result.failed.is_empty() {
             result.status = Status::Unsatisfied;
             result.message = if require.message.is_empty() {
-                let describe = |needs: &[Need]| {
-                    needs
-                        .iter()
-                        .map(|need| {
-                            if need.target.is_empty() {
-                                need.kind.clone()
-                            } else {
-                                format!("{} ({})", need.kind, need.target)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
                 let mut parts = Vec::new();
                 if !result.missing.is_empty() {
                     parts.push(format!(
@@ -1336,6 +1431,30 @@ impl Policy {
             };
         }
         result
+    }
+
+    /// The need for a pair nothing decides on the judged tree, with the
+    /// objects that were there and did not count (R3.13).
+    fn missing(&self, evaluator: &Evaluator, require: &Require, kind: &str, target: &str) -> Need {
+        let rejected: Vec<Rejected> = evaluator
+            .input
+            .evidence
+            .iter()
+            .rev()
+            .filter(|e| Source::Judged.holds(e) && e.kind == kind && covers(e, target))
+            .map(|e| Rejected {
+                evidence_id: e.id.clone(),
+                why: self.rejection(require, e).to_owned(),
+            })
+            .collect();
+        Need {
+            kind: kind.to_owned(),
+            target: target.to_owned(),
+            attestors: require.attestors.clone(),
+            rejected_total: i64::try_from(rejected.len()).unwrap_or(i64::MAX),
+            rejected: rejected.into_iter().take(crate::MAX_REJECTED).collect(),
+            ..Need::default()
+        }
     }
 
     fn signoff(&self, evaluator: &mut Evaluator, spec: &Signoff, kind: RuleKind) -> RuleResult {

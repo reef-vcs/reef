@@ -1238,6 +1238,73 @@ async fn tree_changes_lists_what_differs() {
     ));
 }
 
+// R3.19: the files of a tree below a filter's directories that its `keep`
+// accepts, and the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn tree_files_lists_what_the_filter_keeps() {
+    use jj_lib::object_id::ObjectId;
+    use reef_lib::jj::land::{self, LandError, TreeFilter};
+
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(
+        &mut tx,
+        &[],
+        &[
+            ("Cargo.toml", "root"),
+            ("crates/a/Cargo.toml", "a"),
+            ("crates/b/Cargo.toml", "b"),
+            ("crates/b/src/lib.rs", "lib"),
+            ("docs/x.md", "docs"),
+        ],
+        "base",
+    )
+    .await;
+    fx.commit(tx, "setup").await;
+    let tree = base.tree_ids().as_resolved().map(ObjectId::hex).unwrap();
+    let repo = fx.head();
+    let keep = |path: &str| path.ends_with("Cargo.toml");
+
+    let crates = ["crates".to_owned()];
+    let filter = TreeFilter {
+        dirs: &crates,
+        keep: &keep,
+    };
+    assert_eq!(
+        land::tree_files(&repo, &tree, &filter, 100).await.unwrap(),
+        Some(vec![
+            "crates/a/Cargo.toml".to_owned(),
+            "crates/b/Cargo.toml".to_owned()
+        ])
+    );
+
+    let all = [String::new()];
+    let filter = TreeFilter {
+        dirs: &all,
+        keep: &keep,
+    };
+    assert_eq!(
+        land::tree_files(&repo, &tree, &filter, 100).await.unwrap(),
+        Some(vec![
+            "Cargo.toml".to_owned(),
+            "crates/a/Cargo.toml".to_owned(),
+            "crates/b/Cargo.toml".to_owned()
+        ])
+    );
+    assert_eq!(
+        land::tree_files(&repo, &tree, &filter, 1).await.unwrap(),
+        None
+    );
+
+    let missing = "0".repeat(40);
+    assert!(matches!(
+        land::tree_files(&repo, &missing, &filter, 100)
+            .await
+            .unwrap_err(),
+        LandError::NoTree(_)
+    ));
+}
+
 // R3.14: a chain of changes previewed, a trial commit, and the chain landed
 // in one operation.
 #[tokio::test(flavor = "multi_thread")]

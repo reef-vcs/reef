@@ -340,6 +340,10 @@ fn status_word(status: Status) -> &'static str {
     }
 }
 
+/// The most `missing:` or `failed:` lines one rule prints before the rest
+/// are counted (R3.19): enough to act on, short enough to read.
+const MAX_NEED_LINES: usize = 20;
+
 /// The rules that are not satisfied, in text.
 #[expect(
     clippy::too_many_lines,
@@ -364,7 +368,7 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
             };
             format!("{}{target} from {}", need.kind, need.attestors.join(" or "))
         };
-        for missing in &rule.missing {
+        for missing in rule.missing.iter().take(MAX_NEED_LINES) {
             writeln!(w, "  missing: {}", need(missing))?;
             for rejected in &missing.rejected {
                 writeln!(
@@ -379,12 +383,26 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
                 writeln!(w, "    ... {} rejected in all", missing.rejected_total)?;
             }
         }
-        for failed in &rule.failed {
+        if rule.missing.len() > MAX_NEED_LINES {
+            writeln!(
+                w,
+                "  ... {} more missing",
+                rule.missing.len() - MAX_NEED_LINES
+            )?;
+        }
+        for failed in rule.failed.iter().take(MAX_NEED_LINES) {
             writeln!(
                 w,
                 "  failed: {} ({})",
                 need(failed),
                 failed.evidence_ids.join(", ")
+            )?;
+        }
+        if rule.failed.len() > MAX_NEED_LINES {
+            writeln!(
+                w,
+                "  ... {} more failed",
+                rule.failed.len() - MAX_NEED_LINES
             )?;
         }
         for transferred in &rule.transferred {
@@ -1462,4 +1480,78 @@ async fn simulate(ctx: &Ctx, args: SimulateArgs) -> Result<(), CliError> {
         all: args.all,
     };
     ctx.out.object_with(&simulation, BriefSimulation::of)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Thirty needs of one rule, each naming its own target.
+    fn thirty_needs() -> Vec<Need> {
+        (0..30)
+            .map(|index| Need {
+                kind: "test".to_owned(),
+                target: format!("crates/c{index:02}"),
+                attestors: vec!["ci".to_owned()],
+                ..Need::default()
+            })
+            .collect()
+    }
+
+    /// One unsatisfied rule holding `missing` and `failed`.
+    fn unsatisfied(missing: Vec<Need>, failed: Vec<Need>) -> Evaluation {
+        Evaluation {
+            decision: Decision::Block,
+            sha256: String::new(),
+            version: 1,
+            diagnostics: Vec::new(),
+            rules: vec![RuleResult {
+                name: "checks".to_owned(),
+                kind: RuleKind::Require,
+                status: Status::Unsatisfied,
+                message: "needs passing test".to_owned(),
+                paths: Vec::new(),
+                paths_total: 0,
+                missing,
+                failed,
+                signoff: None,
+                evidence_ids: Vec::new(),
+                transferred: Vec::new(),
+            }],
+            input: InputSummary::default(),
+            cost: 0,
+            verified: Vec::new(),
+        }
+    }
+
+    // 21.
+    #[test]
+    fn a_long_missing_list_is_cut() {
+        let evaluation = unsatisfied(thirty_needs(), Vec::new());
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.trim_start().starts_with("missing:"))
+                .count(),
+            20
+        );
+        assert!(text.contains("  ... 10 more missing"), "{text}");
+    }
+
+    #[test]
+    fn a_long_failed_list_is_cut() {
+        let evaluation = unsatisfied(Vec::new(), thirty_needs());
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.trim_start().starts_with("failed:"))
+                .count(),
+            20
+        );
+        assert!(text.contains("  ... 10 more failed"), "{text}");
+    }
 }
