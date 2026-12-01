@@ -222,7 +222,7 @@ reef evidence add --kind budget --result pass --actor human -r <change>
 
 Add `--verified` when the destination's `[budgets] presence` asks for a passkey. The raise lifts every cap for that tree and its queue entry, and a new revision needs a new one. A changed `[budgets]` lifts the caps it governs once it lands. `reef policy eval -r <change>` shows the numbers and why it is held.
 
-A spent proposal cap is needs-you-now in the [inbox](inbox.md), since only a person can lift it; an agent's or the repository's is watching and reopens by itself as jobs leave the window. A spent repository cap holds every proposal in the repository until then (S-333).
+A spent proposal cap is needs-you-now in the [inbox](inbox.md), since only a person can lift it; an agent's or the repository's is watching and reopens by itself as jobs leave the window. A spent repository cap holds every proposal in the repository until then (S-333). An agent can withdraw and re-propose to start a new round at zero and reset the proposal cap; the agent and repository caps still bind, and a destination that sets only a `proposal` cap is bounded by the jobs already open (S-329).
 
 ## The pipeline in the web UI
 

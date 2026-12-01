@@ -273,7 +273,7 @@ A `[budgets]` table (R3.20, [ADR 0103](adr/0103-compute-budgets.md)) caps the ex
 
 The time is the daemon's own measure: a job's `elapsed_ms`, the sum over its attempts from each claim to its end, and a running attempt's time so far, on the queue's clock. Queued time is not charged, and the executor's reported `usage` is never read: it is the executor's word (S-332). A batch's trial is charged to every member of the prefix it tested, and its time is shared equally among them, so the members' shares add up to what the repository pays.
 
-- `proposal`: one change's current round, every revision of it, and its share of each batch that tested it. A new round (proposing a withdrawn or declined change again) starts at zero.
+- `proposal`: one change's current round, every revision of it, and its share of each batch that tested it. A new round (proposing a withdrawn or declined change again) starts at zero, so an agent can withdraw and re-propose to reset the proposal cap; the agent and repository caps still bind, and a destination that sets only a `proposal` cap is bounded by the jobs already open (S-329).
 - `agent`: one agent's proposals over the last 24 hours. The agent is the proposal's agent label (`lifecycle.proposed_by_agent`); without one, `session:<id>` for a proposal whose actor is an agent; a person's proposal has none, and no agent cap applies to it. The label is declared, so an agent can change it or propose from a new session to escape its cap; the repository cap still binds (S-329).
 - `repository`: every charged job in the repository over the last 24 hours.
 - `presence`: what a person's raise needs, `none` or `user_verified`, as everywhere else.
