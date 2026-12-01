@@ -435,6 +435,24 @@ describe("help and history", () => {
 });
 
 describe("resolved and gone", () => {
+  it("says a conflict that closed keeps no commit closed, without naming one", async () => {
+    const daemon = withSides(new FakeConflictDaemon());
+    const closed = assignment("asg_1", {
+      state: ConflictAssignmentState.CLOSED,
+      reason: ConflictAssignmentReason.ABANDONED,
+      closedAt: timestampFromMs(T),
+    });
+    daemon.assignment = closed;
+    const live = shown(daemon);
+    daemon.conflicts.delete(REV);
+    daemon.conflicts.set(closed.commitId, live);
+    setup({ daemon });
+    await flush();
+    expect(screen.getByText(/It closed\. These are its sides as they were\./)).toBeTruthy();
+    expect(screen.queryByText(/Resolved in/)).toBeNull();
+    expect(screen.getByRole("region", { name: "Sides" })).toBeTruthy();
+  });
+
   it("shows a resolved conflict's sides as they were, and no buttons", async () => {
     const closed = "c0ffee".padEnd(40, "0");
     const daemon = withSides(new FakeConflictDaemon());

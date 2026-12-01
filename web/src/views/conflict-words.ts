@@ -14,6 +14,7 @@ import {
   type ConflictAssignment,
   type ConflictValue,
 } from "../gen/reef/api/v1/conflicts_pb";
+import { shortId } from "../ui/ids";
 
 /** A state's word on the page. */
 export const STATE_WORDS: Record<ConflictAssignmentState, string> = {
@@ -123,6 +124,24 @@ export function statusWords(assignment: ConflictAssignment): StatusPart[] {
     default:
       return ["It has no assignment."];
   }
+}
+
+/**
+ * The notice over a closed conflict read at its last conflicted commit: the
+ * commit and time it closed at, when the daemon recorded one (an abandoned
+ * change keeps no commit), and whether landing the resolution needs a
+ * sign-off.
+ */
+export function closedWords(assignment: ConflictAssignment): StatusPart[] {
+  const parts: StatusPart[] = assignment.closedCommitId
+    ? [
+        `Resolved in ${shortId(assignment.closedCommitId)} `,
+        { at: assignment.closedAt },
+        ". These are its sides as they were.",
+      ]
+    : ["It closed. These are its sides as they were."];
+  if (assignment.approval) parts.push(" Landing the resolution needs a person's sign-off.");
+  return parts;
 }
 
 /** The tier's words, and where they came from. */

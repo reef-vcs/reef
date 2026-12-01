@@ -43,7 +43,7 @@ import { Copy } from "../ui/Copy";
 import { ErrorView } from "../ui/ErrorView";
 import { Fold } from "../ui/Fold";
 import { fleetHref } from "./fleet-route";
-import { hexFromEither, reverseHex, shortId } from "../ui/ids";
+import { hexFromEither, reverseHex } from "../ui/ids";
 import { Link } from "../ui/router";
 import { Time } from "../ui/TimeLabel";
 import { Answer } from "./AnswerBox";
@@ -61,6 +61,7 @@ import { ConflictModel, EVENTS_SHOWN, type ConflictRead } from "./conflict-model
 import { moveCommand } from "./missing-dependency";
 import {
   ATTRIBUTION_WORDS,
+  closedWords,
   FILE_KIND_WORDS,
   REASON_WORDS,
   STATE_WORDS,
@@ -101,9 +102,9 @@ function joined(parts: (ReactNode | undefined)[]): ReactNode {
   ));
 }
 
-function Status({ parts }: { parts: StatusPart[] }) {
+function Status({ parts, className }: { parts: StatusPart[]; className?: string }) {
   return (
-    <p>
+    <p className={className}>
       {parts.map((part, index) =>
         typeof part === "string" ? (
           <Fragment key={index}>{part}</Fragment>
@@ -637,12 +638,7 @@ export function ConflictPage({
             <p className="notice">This conflict no longer reads: its commit was collected.</p>
           )}
           {read.before && conflict && assignment && (
-            <p className="notice">
-              {`Resolved in ${shortId(assignment.closedCommitId)} `}
-              <Time at={assignment.closedAt} />
-              {". These are its sides as they were."}
-              {assignment.approval && " Landing the resolution needs a person's sign-off."}
-            </p>
+            <Status className="notice" parts={closedWords(assignment)} />
           )}
           <WhoResolves
             repo={repo}
