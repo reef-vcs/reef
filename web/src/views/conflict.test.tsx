@@ -504,7 +504,8 @@ describe("text", () => {
 });
 
 describe("missing dependency", () => {
-  it("says what it waits on, still says who resolves it, and shows no sides or files", async () => {
+  /** A missing-dependency conflict whose change moves `moveOnto`. */
+  function waitingOn(moveOnto: string) {
     const daemon = new FakeConflictDaemon();
     daemon.assignment = assignment("asg_1", { kind: ConflictKind.MISSING_DEPENDENCY });
     daemon.conflicts.set(
@@ -519,17 +520,30 @@ describe("missing dependency", () => {
             recordedAt: timestampFromMs(T),
             reason: "it left review",
           },
-          moveChangeId: "bbbb",
-          moveOnto: "aaaa",
+          moveChangeId: SIDE,
+          moveOnto,
         },
       }),
     );
-    setup({ daemon });
+    return daemon;
+  }
+
+  it("says what it waits on, still says who resolves it, and shows no sides or files", async () => {
+    setup({ daemon: waitingOn("main") });
     await flush();
     expect(screen.getByText(/It waits on/)).toBeTruthy();
-    expect(screen.getByText(/reef rebase -r bbbb --onto aaaa/)).toBeTruthy();
+    expect(screen.getByText(/reef rebase/).textContent).toBe(
+      `reef rebase ${reverseHex(SIDE).slice(0, 8)} --source --onto main`,
+    );
     expect(screen.getByRole("region", { name: "Who resolves it" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Sides" })).toBeNull();
     expect(screen.queryByRole("region", { name: "Files" })).toBeNull();
+  });
+
+  it("copies no destination an agent chose that is not a plain ref", async () => {
+    setup({ daemon: waitingOn("main$(touch${IFS}/tmp/pwned)") });
+    await flush();
+    expect(screen.getByText(/reef rebase/).textContent).toContain("--source --onto <destination>");
+    expect(document.body.textContent).not.toContain("$(");
   });
 });

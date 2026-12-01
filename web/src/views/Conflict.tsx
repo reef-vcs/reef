@@ -58,6 +58,7 @@ import {
 } from "./conflict-actions";
 import { assignmentStage, actionsFor, lines, newestEvents, termName } from "./conflict-logic";
 import { ConflictModel, EVENTS_SHOWN, type ConflictRead } from "./conflict-model";
+import { moveCommand } from "./missing-dependency";
 import {
   ATTRIBUTION_WORDS,
   FILE_KIND_WORDS,
@@ -525,7 +526,7 @@ function MissingDependencyCard({ conflict }: { conflict: Conflict | null }) {
     missing.transition?.actor === TransitionActor.DAEMON
       ? "Reef"
       : missing.transition?.agent || "someone";
-  const command = `reef rebase -r ${missing.moveChangeId} --onto ${missing.moveOnto}`;
+  const command = moveCommand(missing);
   return (
     <section aria-label="Waits on" className="card">
       <p>
