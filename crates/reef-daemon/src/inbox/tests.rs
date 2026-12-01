@@ -52,6 +52,31 @@ fn proposal(
     }
 }
 
+/// A `BUDGET` status with one `budget` need per cap in `targets` (R3.20).
+fn budget(targets: &[&str]) -> v1::AutomaticStatus {
+    let mut status = v1::AutomaticStatus {
+        missing: targets
+            .iter()
+            .map(|target| v1::PolicyEvidenceNeed {
+                kind: "budget".to_owned(),
+                target: (*target).to_owned(),
+                ..v1::PolicyEvidenceNeed::default()
+            })
+            .collect(),
+        missing_total: u32::try_from(targets.len()).unwrap(),
+        next: vec![
+            "reef".to_owned(),
+            "evidence".to_owned(),
+            "add".to_owned(),
+            "--kind".to_owned(),
+            "budget".to_owned(),
+        ],
+        ..v1::AutomaticStatus::default()
+    };
+    status.set_state(v1::AutomaticState::Budget);
+    status
+}
+
 fn returned(entry: &mut v1::ProposalEntry, amended: bool) {
     let lifecycle = entry.lifecycle.as_mut().unwrap();
     lifecycle.amended = amended;
@@ -155,6 +180,28 @@ fn a_failed_check_beside_a_sign_off_is_the_agents() {
         proposal("c1", Some(status), 1)
     };
     assert_eq!(reason_of(&cut), Some(Reason::InReview));
+}
+
+// 11. R3.20: a spent proposal cap is needs-you-now, with the raise as its
+// next; an agent's or the repository's is watching and reopens by itself.
+#[test]
+fn a_spent_proposal_budget_is_needs_you_now() {
+    let entry = proposal("c1", Some(budget(&["proposal"])), 1);
+    assert_eq!(reason_of(&entry), Some(Reason::Budget));
+    assert_eq!(
+        words::proposal(Reason::Budget, &entry),
+        "Its compute budget is spent (proposal)"
+    );
+    let item = proposal_item(repo(), Reason::Budget, entry.clone());
+    assert_eq!(item.next, entry.automatic.as_ref().unwrap().next);
+
+    let watching = proposal("c2", Some(budget(&["repository"])), 1);
+    assert_eq!(reason_of(&watching), Some(Reason::InReview));
+    let words = words::proposal(Reason::InReview, &watching);
+    assert!(words.starts_with("Held: the repository's"), "{words}");
+    let agent = proposal("c3", Some(budget(&["agent"])), 1);
+    let words = words::proposal(Reason::InReview, &agent);
+    assert!(words.starts_with("Held: its agent's"), "{words}");
 }
 
 #[test]

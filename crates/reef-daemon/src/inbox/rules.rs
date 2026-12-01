@@ -24,6 +24,7 @@ pub(crate) const PROPOSAL: Rules<v1::ProposalEntry> = &[
     (Reason::Signoff, only_signoffs_missing),
     (Reason::Returned, returned_unchanged),
     (Reason::NoExecutor, no_executor),
+    (Reason::Budget, proposal_budget_spent),
     (Reason::InReview, |_| true),
 ];
 
@@ -60,6 +61,18 @@ fn only_signoffs_missing(entry: &v1::ProposalEntry) -> bool {
             .missing
             .iter()
             .all(|need| need.kind == crate::landing::automatic::SIGNOFF_NEED)
+}
+
+/// Its own compute budget is spent (R3.20): `builtin:budget` names a spent
+/// `proposal` cap, which only a person raises. An agent's or the
+/// repository's cap is watching, since it reopens by itself.
+fn proposal_budget_spent(entry: &v1::ProposalEntry) -> bool {
+    automatic_state(entry) == Some(v1::AutomaticState::Budget)
+        && entry.automatic.as_ref().is_some_and(|status| {
+            status.missing.iter().any(|need| {
+                need.kind == crate::landing::automatic::BUDGET_NEED && need.target == "proposal"
+            })
+        })
 }
 
 /// The reason of a landing the destination's moving head turned back.

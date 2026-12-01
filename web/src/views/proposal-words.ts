@@ -32,6 +32,7 @@ export function needWords(need: Pick<PolicyEvidenceNeed, "kind" | "target">): st
   // A sign-off's and a blocking rule's target is the rule's name (R3.33).
   if (need.kind === "signoff") return need.target ? `a sign-off for ${need.target}` : "a sign-off";
   if (need.kind === "rule") return `${need.target || "a rule"} to pass`;
+  if (need.kind === "budget") return need.target ? `more compute (${need.target})` : "more compute";
   return need.target ? `${need.kind} of ${need.target}` : need.kind;
 }
 
@@ -66,6 +67,8 @@ export function automaticWords(status: AutomaticStatus | undefined): string {
       return (
         status.message || `Its landing came back${status.reason ? ` (${status.reason})` : ""}.`
       );
+    case AutomaticState.BUDGET:
+      return status.message || "Held: its compute budget is spent.";
     default:
       return "";
   }

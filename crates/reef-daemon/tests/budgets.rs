@@ -514,7 +514,6 @@ async fn spent_proposal(
 // 15. A spent proposal cap asks for nothing more and does not enter the
 // queue; the inbox puts it in needs-you-now. The inbox reason arrives with
 // the inbox's own change.
-#[ignore = "the inbox reason is added in R3.20's inbox change"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spent_proposal_asks_for_nothing_more() {
     let (daemon, repo) = fixture().await;
@@ -563,10 +562,7 @@ async fn a_spent_proposal_asks_for_nothing_more() {
     let landing = response.landing.expect("a blocked landing");
     assert_eq!(landing.outcome(), Outcome::Blocked, "{landing:#?}");
     assert_eq!(landing.reason(), Reason::Policy, "{landing:#?}");
-    assert!(
-        landing.message.contains("compute budget is spent"),
-        "{landing:#?}"
-    );
+    assert!(landing.message.contains("builtin:budget"), "{landing:#?}");
     executor.stop().await;
 }
 
@@ -601,7 +597,6 @@ async fn a_persons_raise_runs_the_tree() {
 
 // 17. An agent's cap holds only its own proposals; a person's has none,
 // and another agent asks for its job.
-#[ignore = "the inbox reason is added in R3.20's inbox change"]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agents_cap_holds_only_its_proposals() {
     let (daemon, repo) = fixture().await;
@@ -619,7 +614,7 @@ async fn an_agents_cap_holds_only_its_proposals() {
     let first = commit_on(&alpha, &repo.id, &main.commit_id, &[("a1.txt", "a\n")]).await;
     propose(&alpha, &repo.id, &first).await;
     status_until(client, &repo.id, &first, AutomaticState::Waiting).await;
-    status_until(client, &repo.id, &first, AutomaticState::Ready).await;
+    settled(client, &repo.id, &first).await;
 
     let second = commit_on(&alpha, &repo.id, &main.commit_id, &[("a2.txt", "a\n")]).await;
     propose(&alpha, &repo.id, &second).await;

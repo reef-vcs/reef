@@ -28,7 +28,7 @@
 
 mod judge;
 
-pub(crate) use judge::SIGNOFF_NEED;
+pub(crate) use judge::{BUDGET_NEED, SIGNOFF_NEED};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};

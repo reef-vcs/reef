@@ -42,6 +42,7 @@ const REASON_WORDS: Record<InboxReason, string> = {
   [InboxReason.CONFLICT_BLOCKED]: "conflict",
   [InboxReason.RETURNED]: "returned",
   [InboxReason.NO_EXECUTOR]: "executor",
+  [InboxReason.BUDGET]: "budget",
   [InboxReason.ATTENTION]: "workspace",
   [InboxReason.CONFIRM]: "confirm",
   [InboxReason.IN_REVIEW]: "proposal",

@@ -63,6 +63,21 @@ pub(super) fn proposal(reason: Reason, entry: &v1::ProposalEntry) -> String {
             }
         }
         Reason::NoExecutor => "Waiting for an executor: no executor claims its checks".to_owned(),
+        Reason::Budget => {
+            let mut caps: Vec<String> = status
+                .map(|status| {
+                    status
+                        .missing
+                        .iter()
+                        .filter(|need| need.kind == crate::landing::automatic::BUDGET_NEED)
+                        .map(|need| need.target.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            caps.sort();
+            caps.dedup();
+            format!("Its compute budget is spent ({})", list(&caps))
+        }
         _ => in_review(entry),
     }
 }
