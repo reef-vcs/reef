@@ -43,6 +43,8 @@ import {
   ENDING_WORDS,
   type LeaseView,
 } from "./fleet-rows";
+import { conflictHref } from "./conflict-route";
+import { moveCommand } from "./missing-dependency";
 import { proposalHref } from "./proposal-route";
 import { smartlogHref } from "./smartlog-route";
 
@@ -63,19 +65,10 @@ const STEP_WORDS: Record<ChangeStep, string> = {
   [ChangeStep.DEPENDENCY]: "move it off a change below that was declined or withdrawn",
 };
 
-const SAFE_REF = /^[A-Za-z0-9._:/-]+$/;
-
 /** The change below that left review (R3.11, #350), and the command that moves off it. */
 function MissingDependency({ repo, missing }: { repo: string; missing: Missing }) {
   const word = missing.state === LifecycleState.WITHDRAWN ? "withdrawn" : "declined";
-  // The destination is a bookmark name an agent chose: only a plain one goes
-  // into a command to copy, as the daemon's own message does (S-246).
-  const onto = /^[0-9a-f]{32}$/.test(missing.moveOnto)
-    ? shortId(reverseHex(missing.moveOnto))
-    : SAFE_REF.test(missing.moveOnto)
-      ? missing.moveOnto
-      : "<destination>";
-  const command = `reef rebase ${shortId(reverseHex(missing.moveChangeId))} --source --onto ${onto}`;
+  const command = moveCommand(missing);
   return (
     <p>
       The change below it,{" "}
@@ -397,7 +390,18 @@ export function WorkspaceDetail({
             {String(response.snapshotCount)} in all, {String(workspace.localSnapshotCount)} local.
           </p>
           {response.workspace && response.workspace.step !== ChangeStep.UNSPECIFIED && (
-            <p>Next step: {STEP_WORDS[response.workspace.step]}.</p>
+            <p>
+              Next step: {STEP_WORDS[response.workspace.step]}.
+              {(response.workspace.step === ChangeStep.RESOLVE ||
+                response.workspace.step === ChangeStep.ASK) && (
+                <>
+                  {" "}
+                  <Link to={conflictHref({ repo, change: response.workspace.changeId })}>
+                    Open the conflict
+                  </Link>
+                </>
+              )}
+            </p>
           )}
           {response.workspace?.missingDependency && (
             <MissingDependency repo={repo} missing={response.workspace.missingDependency} />

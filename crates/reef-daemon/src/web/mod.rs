@@ -182,7 +182,7 @@ impl Advise for WebError {
                 ["reef", "ui"],
             )),
             Self::AccessDenied { .. } => Some(Advice::hint(
-                "The web UI serves read RPCs and an allowlist of writes (passkeys, approvals, evidence a passkey approved, declines, comments and landings); use the CLI for this.",
+                "The web UI serves read RPCs and an allowlist of writes (passkeys, approvals, evidence a passkey approved, declines, comments, landings and a person's conflict routing); use the CLI for this.",
             )),
             Self::RuleDenied { rule, .. } => Some(Advice::hint(match *rule {
                 "decline" => {
@@ -196,6 +196,12 @@ impl Advise for WebError {
                 }
                 "land" => {
                     "Through the web UI a landing is asked for by a person, at the commit the page showed (`expected_commit_id`), naming no workspace; use the CLI for anything else."
+                }
+                "assign" => {
+                    "Through the web UI a conflict is only taken over, given the go-ahead or queued, by a person, at the conflict the page showed (`expected_conflict_id`), naming no workspace and no priority; use the CLI for anything else."
+                }
+                "give_back" => {
+                    "Through the web UI a person gives back only their own takeover, naming no workspace; use the CLI for anything else."
                 }
                 _ => {
                     "The web UI allows this write only under its rule in web/rules.rs; use the CLI."

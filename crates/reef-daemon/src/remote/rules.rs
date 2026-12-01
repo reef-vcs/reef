@@ -130,6 +130,15 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.LandingService/LandChange",
         DeviceRule::Refused,
     ),
+    // R3.35: conflict writes stay a person's at a computer.
+    (
+        "/reef.api.v1.ConflictService/AssignConflict",
+        DeviceRule::Refused,
+    ),
+    (
+        "/reef.api.v1.ConflictService/ReleaseConflict",
+        DeviceRule::Refused,
+    ),
 ];
 
 /// Whether a device may call the write at `path`.

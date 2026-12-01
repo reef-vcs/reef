@@ -58,6 +58,10 @@ fn caller_of(
         .as_deref()
         .and_then(|marked| reef_lib::jj::oplog::unmark(marked).agent)
         .map(str::to_owned);
+    let web = agent
+        .as_deref()
+        .and_then(|marked| reef_lib::jj::oplog::unmark(marked).web)
+        .map(str::to_owned);
     let actor = if remote.is_some() {
         Actor::Agent
     } else {
@@ -76,6 +80,7 @@ fn caller_of(
         session_id,
         remote,
         workspace: workspace.map(|record| record.id.as_hex()),
+        web,
     }
 }
 
@@ -367,7 +372,9 @@ pub(super) async fn release(
     let remote = remote_caller
         .as_ref()
         .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
+    let web = super::web_of(&request).is_some();
     let request = request.into_inner();
+    crate::web::rules::check_give_back(web, &request).map_err(status)?;
     let target = target(state, &request.repo, &request.workspace)?;
     if let Some(workspace) = &target.workspace {
         crate::remote::rules::check_owned(remote_caller.as_ref(), workspace)?;
@@ -436,7 +443,9 @@ pub(super) async fn assign(
     let remote = remote_caller
         .as_ref()
         .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
+    let web = super::web_of(&request).is_some();
     let request = request.into_inner();
+    crate::web::rules::check_assign(web, &request).map_err(status)?;
     let target = target(state, &request.repo, &request.caller_workspace)?;
     // A remote caller names only its own workspace as the one it works in
     // (the event's session and the operation's workspace come from it).

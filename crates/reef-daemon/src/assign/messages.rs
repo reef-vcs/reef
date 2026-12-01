@@ -246,6 +246,7 @@ pub fn event_message(
         by_remote_token: event.by_remote_token.clone().unwrap_or_default(),
         at: Some(time(event.at)),
         from_workspace_id: event.from_workspace_id.clone().unwrap_or_default(),
+        web: crate::lifecycle::messages::web_caller(event.by_web_session.as_deref()),
         ..v1::ConflictAssignmentEvent::default()
     };
     if let Some(from) = &event.from_state {

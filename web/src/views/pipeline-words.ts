@@ -77,8 +77,12 @@ export function priorityWords(landing: Landing): string {
     : `priority ${String(priority)}`;
 }
 
-/** Who a landing's actor is, in words; `someone` when it recorded none. */
-const ACTOR_WORDS: Record<TransitionActor, string> = {
+/**
+ * Who a transition's actor is, in words; `someone` when it recorded none.
+ * The conflict page reads the same table (R3.35), so one event reads the
+ * same on both pages.
+ */
+export const ACTOR_WORDS: Record<TransitionActor, string> = {
   [TransitionActor.UNSPECIFIED]: "someone",
   [TransitionActor.HUMAN]: "a person",
   [TransitionActor.AGENT]: "an agent",
