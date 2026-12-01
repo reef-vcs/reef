@@ -459,6 +459,7 @@ pub fn automatic_message(status: &super::AutomaticStatus) -> v1::AutomaticStatus
         State::Needs => v1::AutomaticState::Needs,
         State::NoExecutor => v1::AutomaticState::NoExecutor,
         State::Returned => v1::AutomaticState::Returned,
+        State::Budget => v1::AutomaticState::Budget,
     };
     v1::AutomaticStatus {
         state: state.into(),

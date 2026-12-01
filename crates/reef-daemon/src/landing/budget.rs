@@ -6,9 +6,6 @@
 //! attempt's time since its claim on the queue's clock. The executor's
 //! `usage` is never read (S-332).
 
-// The gate, the queue's key and the inbox read these in the next change.
-#![allow(dead_code, reason = "R3.20's gate reads the spend in the next change")]
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -57,7 +54,6 @@ pub(crate) fn charge(state: &AppState, repo: RepoId, job_id: &str, changes: &[St
 
 /// What a repository has spent at one instant (R3.20).
 pub(crate) struct Spend {
-    now: Timestamp,
     rows: SpendRows,
     owners: HashMap<String, Owner>,
 }
@@ -72,7 +68,6 @@ impl Spend {
     fn at(db: &Db, now: Timestamp, repo: RepoId) -> Result<Spend, DbError> {
         let since = Timestamp(now.0.saturating_sub(duration_millis(WINDOW)));
         Ok(Spend {
-            now,
             rows: db.spend(repo, now, since)?,
             owners: db.open_owners(repo)?,
         })
@@ -158,12 +153,6 @@ impl Spend {
         }
         line
     }
-
-    /// The instant the reading used.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn now(&self) -> Timestamp {
-        self.now
-    }
 }
 
 /// `change`'s `budget` input, measured now.
@@ -192,7 +181,6 @@ mod tests {
         let mut proposals = HashMap::new();
         proposals.insert("a".to_owned(), proposal_ms);
         Spend {
-            now: Timestamp(0),
             rows: SpendRows {
                 proposals,
                 agents: HashMap::new(),

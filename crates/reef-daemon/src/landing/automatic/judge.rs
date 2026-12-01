@@ -207,6 +207,7 @@ impl Judging<'_> {
                         &reason,
                         row.message.clone().unwrap_or_default(),
                         judged.as_deref(),
+                        target.change.as_str(),
                         &commit,
                     );
                     if matches!(reason.as_str(), "conflicted" | "empty" | "destination") {
@@ -505,6 +506,7 @@ impl Judging<'_> {
         let context = JudgeContext {
             below,
             person_waits,
+            budget: true,
             ..JudgeContext::default()
         };
         let Ok(LandVerdict::Block {
@@ -516,7 +518,7 @@ impl Judging<'_> {
             return Vec::new();
         };
         let found = requirements(&judged.evaluation);
-        if !found.failed.is_empty() || found.missing.is_empty() {
+        if !found.failed.is_empty() || found.missing.is_empty() || !found.budget.is_empty() {
             return Vec::new();
         }
         self.lacks(
@@ -536,6 +538,7 @@ impl Judging<'_> {
         reason: &str,
         message: String,
         judged: Option<&Judged>,
+        change: &str,
         commit: &str,
     ) -> Verdict {
         let mut status = Status::new(State::Needs, commit);
@@ -545,6 +548,63 @@ impl Judging<'_> {
             && let Some(judged) = judged
         {
             let found = requirements(&judged.evaluation);
+            if !found.budget.is_empty() {
+                status.state = State::Budget;
+                status.message = judged
+                    .evaluation
+                    .rules
+                    .iter()
+                    .find(|rule| rule.name == reef_policy::BUDGET_RULE)
+                    .map(|rule| rule.message.clone())
+                    .unwrap_or_default();
+                if !found
+                    .budget
+                    .iter()
+                    .any(|need| need.kind == BUDGET_NEED && need.target == "proposal")
+                {
+                    status
+                        .message
+                        .push_str("; it reopens as earlier jobs leave the last 24 hours");
+                }
+                let mut next: Vec<String> = [
+                    "reef", "evidence", "add", "--kind", "budget", "--result", "pass", "--actor",
+                    "human", "-r",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect();
+                next.push(change_revision(change));
+                if self
+                    .settings
+                    .budgets
+                    .is_some_and(|caps| caps.presence == reef_policy::Presence::UserVerified)
+                {
+                    next.push("--verified".to_owned());
+                }
+                status.next = next;
+                if let Some(caps) = self.settings.budgets {
+                    match crate::landing::budget::Spend::read(self.state, self.repo) {
+                        Ok(spend) => {
+                            if let Some(at) = spend.reopens_at(&caps, change) {
+                                let now = self.state.executor.now();
+                                let wait = at.0.saturating_sub(now.0);
+                                let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0))
+                                    .max(RETRY);
+                                status.retry_at = Some(Instant::now() + wait);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(repo = %self.repo, error = %ErrorChain(&error), "cannot read compute charges; no retry time");
+                        }
+                    }
+                }
+                let mut needs = found.budget;
+                needs.extend(found.failed);
+                needs.extend(found.missing);
+                needs.extend(found.signoffs);
+                needs.extend(found.rules);
+                return Verdict::Blocked(Box::new(status.with_missing(needs)));
+            }
             if found.failed.is_empty() && !found.other && !found.missing.is_empty() {
                 return Verdict::Lacks(found.missing);
             }
@@ -855,6 +915,8 @@ struct Requirements {
     failed: Vec<Need>,
     missing: Vec<Need>,
     signoffs: Vec<Need>,
+    /// The caps `builtin:budget` finds spent, R3.20.
+    budget: Vec<Need>,
     /// Rules that block with no evidence or sign-off to ask for.
     rules: Vec<Need>,
     other: bool,
@@ -866,12 +928,16 @@ pub(crate) const SIGNOFF_NEED: &str = "signoff";
 /// asks for no evidence or sign-off (`[[forbid]]`, `[limits]`, `[[rule]]`,
 /// a built-in, or any rule that could not be evaluated), targeted at it.
 pub(crate) const RULE_NEED: &str = "rule";
+/// The kind of a spent cap's need in a status's `missing` (R3.20): targeted
+/// at the cap, `proposal`, `agent` or `repository`.
+pub(crate) const BUDGET_NEED: &str = reef_policy::BUDGET_KIND;
 
 fn requirements(evaluation: &Evaluation) -> Requirements {
     let mut found = Requirements {
         failed: Vec::new(),
         missing: Vec::new(),
         signoffs: Vec::new(),
+        budget: Vec::new(),
         rules: Vec::new(),
         other: false,
     };
@@ -888,6 +954,11 @@ fn requirements(evaluation: &Evaluation) -> Requirements {
             }
             RuleKind::Require if !rule.missing.is_empty() => {
                 found.missing.extend(rule.missing.iter().cloned());
+            }
+            // The caps a change's compute budget has spent (R3.20).
+            RuleKind::Builtin if rule.name == reef_policy::BUDGET_RULE => {
+                found.budget.extend(rule.missing.iter().cloned());
+                found.other = true;
             }
             // A sign-off a rule still needs, its own or built in (the
             // owners' on a policy file, a resolution's approval): one need

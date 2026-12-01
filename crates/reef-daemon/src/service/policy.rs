@@ -1098,6 +1098,9 @@ impl PolicyService for PolicyHandler {
             text => text.to_owned(),
         };
         let from_request = !request.policy.is_empty();
+        // R3.20: only an evaluation of the change's current tree measures
+        // its spend; one at an operation's historical tree does not.
+        let measured = request.at_operation.is_empty();
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let mut texts = vec![revision.clone()];
             if !from_request {
@@ -1173,6 +1176,14 @@ impl PolicyService for PolicyHandler {
             },
         };
         let (provenance, provenance_ignored) = self.provenance(repo_id, &read.change.id).await?;
+        // R3.20: the change's spend, measured here unless the evaluation is
+        // of an operation's tree.
+        let budget = if measured {
+            crate::landing::budget::measure(state, repo_id, &read.change.id)
+                .map_err(|error| status(PolicyError::Task(error.to_string())))?
+        } else {
+            reef_policy::Budget::default()
+        };
         let state = Arc::clone(&self.state);
         let request_policy = request.policy.clone();
         let include_input = request.include_input;
@@ -1206,7 +1217,7 @@ impl PolicyService for PolicyHandler {
                 batch: reef_policy::Batch::default(),
                 stack,
                 transfer: reef_policy::Transfer::default(),
-                budget: reef_policy::Budget::default(),
+                budget,
             };
             let policy = if from_request {
                 Source::Text(&request_policy)

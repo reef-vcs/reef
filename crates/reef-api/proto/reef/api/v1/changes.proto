@@ -621,6 +621,11 @@ enum AutomaticState {
   // A landing the service queued came back, and nothing it is judged on
   // has changed since; it is not queued again until something does.
   AUTOMATIC_STATE_RETURNED = 8;
+  // A cap of its destination's [budgets] is spent (R3.20): no new job is
+  // asked for it and it does not enter the queue; jobs already asked for
+  // still run. `missing` names each spent cap (kind `budget`, target
+  // `proposal`, `agent` or `repository`), and `next` the raise.
+  AUTOMATIC_STATE_BUDGET = 9;
 }
 
 // What the automatic service is doing about one proposal (R3.45).
@@ -632,8 +637,10 @@ message AutomaticStatus {
   // WAITING: the pairs asked for; NEEDS: the failed pairs, the missing
   // evidence, each sign-off still needed (kind `signoff`, target the rule's
   // name) and each rule that blocks with nothing to ask for (kind `rule`,
-  // target the rule's name); at most 20. Kinds `signoff` and `rule` here
-  // name a person's decision and a rule, not evidence an executor makes.
+  // target the rule's name); BUDGET: each spent cap of its budget (kind
+  // `budget`, target the cap); at most 20. Kinds `signoff`, `rule` and
+  // `budget` here name a person's decision and a rule, not evidence an
+  // executor makes.
   repeated PolicyEvidenceNeed missing = 3;
   // How many there are; more than `missing` holds when it was cut.
   uint32 missing_total = 4;

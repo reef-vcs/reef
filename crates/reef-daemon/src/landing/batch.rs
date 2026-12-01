@@ -172,6 +172,7 @@ impl Member {
             person_waits: Waiting::parse(&self.landing.row.waiting).request,
             stack: self.stack.clone(),
             transfer: None,
+            budget: false,
         }
     }
 }
