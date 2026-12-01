@@ -15,6 +15,7 @@ import {
   type ConflictValue,
 } from "../gen/reef/api/v1/conflicts_pb";
 import { shortId } from "../ui/ids";
+import type { ActionName } from "./conflict-actions";
 
 /** A state's word on the page. */
 export const STATE_WORDS: Record<ConflictAssignmentState, string> = {
@@ -142,6 +143,34 @@ export function closedWords(assignment: ConflictAssignment): StatusPart[] {
     : ["It closed. These are its sides as they were."];
   if (assignment.approval) parts.push(" Landing the resolution needs a person's sign-off.");
   return parts;
+}
+
+/** A button of the page's actions: its words, its hover help, and whether it sends a count. */
+export interface ButtonWords {
+  label: string;
+  title?: string;
+  /** The button sends a number of attempts, so the page shows its `select` beside it. */
+  attempts: boolean;
+}
+
+const GO_AHEAD_TITLE = "This is your go-ahead: an agent may attempt it.";
+
+/** `action`'s button, the one place Allow more attempts and Let an agent try differ. */
+export function buttonWords(action: ActionName, outOfAttempts: boolean): ButtonWords {
+  switch (action) {
+    case "take":
+      return { label: "Take it over", attempts: false };
+    case "queue":
+      return { label: "Queue it for a resolver", title: GO_AHEAD_TITLE, attempts: false };
+    case "allow":
+      return {
+        label: outOfAttempts ? "Allow more attempts" : "Let an agent try",
+        title: GO_AHEAD_TITLE,
+        attempts: outOfAttempts,
+      };
+    case "give-back":
+      return { label: "Give it back", attempts: false };
+  }
 }
 
 /** The tier's words, and where they came from. */

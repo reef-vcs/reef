@@ -30,6 +30,7 @@ import {
 } from "./conflict-logic";
 import {
   ATTRIBUTION_WORDS,
+  buttonWords,
   FILE_KIND_WORDS,
   REASON_WORDS,
   STATE_WORDS,
@@ -83,6 +84,27 @@ describe("term names", () => {
 });
 
 describe("actions per state", () => {
+  it("names each button, and only the go-ahead's count one", () => {
+    const goAhead = "This is your go-ahead: an agent may attempt it.";
+    expect(buttonWords("take", false)).toEqual({ label: "Take it over", attempts: false });
+    expect(buttonWords("queue", false)).toEqual({
+      label: "Queue it for a resolver",
+      title: goAhead,
+      attempts: false,
+    });
+    expect(buttonWords("allow", true)).toEqual({
+      label: "Allow more attempts",
+      title: goAhead,
+      attempts: true,
+    });
+    expect(buttonWords("allow", false)).toEqual({
+      label: "Let an agent try",
+      title: goAhead,
+      attempts: false,
+    });
+    expect(buttonWords("give-back", false)).toEqual({ label: "Give it back", attempts: false });
+  });
+
   it("offers each row's buttons in order", () => {
     const ask = { state: ConflictAssignmentState.BLOCKED, reason: ConflictAssignmentReason.ASK };
     const out = {

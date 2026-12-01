@@ -332,7 +332,9 @@ describe("who resolves it", () => {
     expect(within(who).getByText(/It waits for a person's go-ahead/)).toBeTruthy();
     expect(within(who).getByText(/ask: a person gives the go-ahead first/)).toBeTruthy();
     expect(within(who).getByText("0 of 3")).toBeTruthy();
-    expect(within(who).getByRole("button", { name: "Let an agent try" })).toBeTruthy();
+    expect(
+      within(who).getByRole("button", { name: "Let an agent try" }).getAttribute("title"),
+    ).toBe("This is your go-ahead: an agent may attempt it.");
     fireEvent.click(within(who).getByRole("button", { name: "Take it over" }));
     await flush();
     expect(daemon.assignCalls).toHaveLength(1);

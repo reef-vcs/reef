@@ -61,6 +61,7 @@ import { ConflictModel, EVENTS_SHOWN, type ConflictRead } from "./conflict-model
 import { moveCommand } from "./missing-dependency";
 import {
   ATTRIBUTION_WORDS,
+  buttonWords,
   closedWords,
   FILE_KIND_WORDS,
   REASON_WORDS,
@@ -424,49 +425,40 @@ function WhoResolves({
       {paired && <p className="secondary">{DEVICE_READS}</p>}
       {!at && !paired && buttons.length > 0 && (
         <p className="conflict-actions">
-          {buttons.map((action) => (
-            <Fragment key={action}>
-              {action === "allow" && outOfAttempts && (
-                <select
-                  aria-label="Attempts to allow"
-                  value={attempts}
-                  onChange={(event) => {
-                    setAttempts(Number(event.target.value));
+          {buttons.map((action) => {
+            const words = buttonWords(action, outOfAttempts);
+            return (
+              <Fragment key={action}>
+                {words.attempts && (
+                  <select
+                    aria-label="Attempts to allow"
+                    value={attempts}
+                    onChange={(event) => {
+                      setAttempts(Number(event.target.value));
+                    }}
+                  >
+                    {Array.from({ length: 20 }, (_, index) => index + 1).map((n) => (
+                      <option key={n} value={n}>
+                        {String(n)}
+                      </option>
+                    ))}
+                  </select>
+                )}{" "}
+                <button
+                  type="button"
+                  disabled={busy}
+                  title={words.title}
+                  onClick={() => {
+                    send(action);
                   }}
                 >
-                  {Array.from({ length: 20 }, (_, index) => index + 1).map((n) => (
-                    <option key={n} value={n}>
-                      {String(n)}
-                    </option>
-                  ))}
-                </select>
-              )}{" "}
-              <button
-                type="button"
-                disabled={busy}
-                title={
-                  action === "queue" || action === "allow"
-                    ? "This is your go-ahead: an agent may attempt it."
-                    : undefined
-                }
-                onClick={() => {
-                  send(action);
-                }}
-              >
-                {state.kind === "working" && state.action === action
-                  ? "Sending it."
-                  : action === "take"
-                    ? "Take it over"
-                    : action === "queue"
-                      ? "Queue it for a resolver"
-                      : action === "allow"
-                        ? outOfAttempts
-                          ? "Allow more attempts"
-                          : "Let an agent try"
-                        : "Give it back"}
-              </button>
-            </Fragment>
-          ))}
+                  {state.kind === "working" && state.action === action
+                    ? "Sending it."
+                    : words.label}
+                </button>
+              </Fragment>
+            );
+          })}
         </p>
       )}
       {state.kind === "done" && (
