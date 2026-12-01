@@ -20,6 +20,7 @@ use crate::daemon::AppState;
 use crate::db::{JobRow, JobState, LifecycleRow};
 use crate::error::Advise as _;
 use crate::landing::batch::{AGENT, Ask, job_groups, submit_needs};
+use crate::landing::budget::Spend;
 use crate::landing::priority::{Priority, Stage, effective, job_priority};
 use crate::landing::{
     Decided, Gate, JudgeContext, Judged, LandRequest, LandingError, Outcome, Reason,
@@ -67,6 +68,9 @@ pub(super) struct Judging<'a> {
     pub(super) settings: Settings,
     pub(super) key: &'a str,
     pub(super) claimed: Option<Timestamp>,
+    /// What the repository's caps found spent in this pass, read once for
+    /// every stack it judges (R3.20).
+    pub(super) spend: Option<&'a Spend>,
 }
 
 /// What one member's verdict asks of the service.
@@ -549,53 +553,7 @@ impl Judging<'_> {
         {
             let found = requirements(&judged.evaluation);
             if !found.budget.is_empty() {
-                status.state = State::Budget;
-                status.message = judged
-                    .evaluation
-                    .rules
-                    .iter()
-                    .find(|rule| rule.name == reef_policy::BUDGET_RULE)
-                    .map(|rule| rule.message.clone())
-                    .unwrap_or_default();
-                if !found.budget.iter().any(|need| {
-                    need.kind == BUDGET_NEED && need.target == reef_policy::Cap::Proposal.as_str()
-                }) {
-                    status
-                        .message
-                        .push_str("; it reopens as earlier jobs leave the last 24 hours");
-                }
-                let mut next: Vec<String> = [
-                    "reef", "evidence", "add", "--kind", "budget", "--result", "pass", "--actor",
-                    "human", "-r",
-                ]
-                .iter()
-                .map(|word| (*word).to_owned())
-                .collect();
-                next.push(change_revision(change));
-                if self
-                    .settings
-                    .budgets
-                    .is_some_and(|caps| caps.presence == reef_policy::Presence::UserVerified)
-                {
-                    next.push("--verified".to_owned());
-                }
-                status.next = next;
-                if let Some(caps) = self.settings.budgets {
-                    match crate::landing::budget::Spend::read(self.state, self.repo) {
-                        Ok(spend) => {
-                            if let Some(at) = spend.reopens_at(&caps, change) {
-                                let now = self.state.executor.now();
-                                let wait = at.0.saturating_sub(now.0);
-                                let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0))
-                                    .max(RETRY);
-                                status.retry_at = Some(Instant::now() + wait);
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(repo = %self.repo, error = %ErrorChain(&error), "cannot read compute charges; no retry time");
-                        }
-                    }
-                }
+                let status = self.budget_status(judged, &found, change, status);
                 let mut needs = found.budget;
                 needs.extend(found.failed);
                 needs.extend(found.missing);
@@ -630,6 +588,59 @@ impl Judging<'_> {
             _ => Vec::new(),
         };
         Verdict::Blocked(Box::new(status))
+    }
+
+    /// A member's status when a `[budgets]` cap is spent (R3.20): the
+    /// rule's message, the raise a person can run, and when the windowed
+    /// caps reopen. The pass read `Spend` once for every stack it judges,
+    /// so a held stack costs no more statements.
+    fn budget_status(
+        &self,
+        judged: &Judged,
+        found: &Requirements,
+        change: &str,
+        mut status: Status,
+    ) -> Status {
+        status.state = State::Budget;
+        status.message = judged
+            .evaluation
+            .rules
+            .iter()
+            .find(|rule| rule.name == reef_policy::BUDGET_RULE)
+            .map(|rule| rule.message.clone())
+            .unwrap_or_default();
+        let proposal_held = found.budget.iter().any(|need| {
+            need.kind == BUDGET_NEED && need.target == reef_policy::Cap::Proposal.as_str()
+        });
+        if !proposal_held {
+            status
+                .message
+                .push_str("; it reopens as earlier jobs leave the last 24 hours");
+        }
+        let mut next: Vec<String> = [
+            "reef", "evidence", "add", "--kind", "budget", "--result", "pass", "--actor", "human",
+            "-r",
+        ]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+        next.push(change_revision(change));
+        if self
+            .settings
+            .budgets
+            .is_some_and(|caps| caps.presence == reef_policy::Presence::UserVerified)
+        {
+            next.push("--verified".to_owned());
+        }
+        status.next = next;
+        if let (Some(caps), Some(spend)) = (self.settings.budgets, self.spend)
+            && let Some(at) = spend.reopens_at(&caps, change)
+        {
+            let wait = at.0.saturating_sub(self.state.executor.now().0);
+            let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0)).max(RETRY);
+            status.retry_at = Some(Instant::now() + wait);
+        }
+        status
     }
 
     /// The status of a member that lacks `[[require]]` pairs only: asked

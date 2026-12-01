@@ -913,6 +913,7 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
                 settings,
                 key: &key,
                 claimed,
+                spend: spend.as_ref(),
             };
             let found = judgment.judge(&head, &members, &mut slots).await;
             for (name, status) in found {
