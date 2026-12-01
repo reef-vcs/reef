@@ -259,7 +259,7 @@ async fn step(client: &Client, ws: &Workspace) -> ChangeStep {
 // daemon's `testing` module.
 /// Adds `authorization: Bearer <token>`.
 #[derive(Clone)]
-struct Bearer(String, Option<String>);
+struct Bearer(String);
 
 impl Interceptor for Bearer {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
@@ -267,11 +267,6 @@ impl Interceptor for Bearer {
             "authorization",
             format!("Bearer {}", self.0).parse().unwrap(),
         );
-        if let Some(agent) = &self.1 {
-            request
-                .metadata_mut()
-                .insert("reef-agent", agent.parse().unwrap());
-        }
         Ok(request)
     }
 }
@@ -286,8 +281,6 @@ type Web = InterceptedService<
 struct Page {
     origin: Uri,
     token: String,
-    /// A `reef-agent` the page's calls send, which a web call never records.
-    agent: Option<String>,
 }
 
 impl Page {
@@ -297,7 +290,6 @@ impl Page {
         Page {
             origin: session.url.parse().unwrap(),
             token: token.to_owned(),
-            agent: None,
         }
     }
 
@@ -305,7 +297,7 @@ impl Page {
         let client = HttpClient::builder(TokioExecutor::new()).build(web_connector());
         InterceptedService::new(
             GrpcWebClientLayer::new().layer(client),
-            Bearer(self.token.clone(), self.agent.clone()),
+            Bearer(self.token.clone()),
         )
     }
 
