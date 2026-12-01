@@ -12,12 +12,13 @@ The inbox is where a person running a fleet of agents sees what needs them. It i
 | A proposal that needs a sign-off | Its destination's policy asks for a person's sign-off (a `[[signoff]]` rule, the owners' on a change to the policy, a resolution's approval), and nothing else blocks it: no failed or missing check, and no other rule | Open it and **Accept** ([proposals](proposals.md#reviewing-in-the-web-ui)) |
 | A proposal a landing returned | Its landing came back (a failed check, a bisect culprit, a conflict) and it has not changed since; one the automatic service is still queueing again by itself (a busy destination, up to three times) is watched until it stops | Open it, or tell its agent |
 | A proposal with no executor | Its checks were asked for and no executor claims them | `reef executor run` ([executor](executor.md)) |
+| A proposal whose compute budget is spent | Its destination's `[budgets] proposal` cap is reached, and no person raised it for this tree ([policy](policy.md#compute-budgets), R3.20) | `reef evidence add --kind budget --result pass --actor human -r <change>`, or edit `[budgets]` |
 | A conflict nobody owns | Its owner's session ended and nobody queued it ([conflicts](conflicts.md)) | `reef conflict assign <id> --queue`, or take it |
 | A blocked conflict | Its tier asks a person first, or its attempts are spent | `reef conflict allow <id>` |
 | A workspace that needs attention | Its watch failed, its final snapshot failed, a store is missing | Open the workspace |
 | Your instruction | It waits for your Confirm after its estimate | Open the proposal and Confirm or Cancel |
 
-**Watching** holds what is in flight: every other open proposal, with where the automatic service has it (a failed check or a rule its agent fixes is here, since the daemon tells the agent), and every instruction pending, delivered or running.
+**Watching** holds what is in flight: every other open proposal, with where the automatic service has it (a failed check or a rule its agent fixes is here, since the daemon tells the agent; so is a proposal held by its agent's or the repository's spent budget, which reopens by itself), and every instruction pending, delivered or running.
 
 **Landed since you last looked** is a digest per repository: how many changes landed, who proposed them, and the newest ten. It counts from your mark, or with none, from a day ago.
 
