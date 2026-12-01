@@ -64,8 +64,7 @@ fn only_signoffs_missing(entry: &v1::ProposalEntry) -> bool {
 }
 
 /// The caps `builtin:budget` finds spent on `status` (R3.20): each `budget`
-/// need's target, in the order the rule names them. The rule reports each
-/// cap once, so there is nothing to sort or dedup here.
+/// need's target, in the order the rule names them.
 pub(super) fn budget_caps(status: &v1::AutomaticStatus) -> impl Iterator<Item = &str> {
     status
         .missing

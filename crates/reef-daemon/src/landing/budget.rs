@@ -3,8 +3,8 @@
 //! what a settled cap reads as.
 //!
 //! Time is the daemon's own measure: a job's `elapsed_ms`, and a running
-//! attempt's time since its claim on the queue's clock. The executor's
-//! `usage` is never read (S-332).
+//! attempt's time since its claim on the queue's clock. The budget never
+//! reads the executor's reported `usage` (S-332).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -35,8 +35,7 @@ pub(crate) fn agent_of(owner: &Owner) -> String {
 /// Records that `job_id` was asked for each of `changes`, under each
 /// proposal's round and agent: every row in one transaction, so a job's
 /// shares are all written or none, and its time is never divided by a
-/// prefix of them. A failure is logged and never fails the submit: the job
-/// runs, and its time is simply not charged.
+/// prefix of them. A failure is logged and never fails the submit.
 pub(crate) fn charge(state: &AppState, repo: RepoId, job_id: &str, changes: &[String]) {
     let mut rows: Vec<(String, u32, String)> = Vec::with_capacity(changes.len());
     for change in changes {

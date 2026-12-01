@@ -841,8 +841,6 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
             let previous = before.get(&head);
             let sensitive =
                 settings.reads_destination || previous.is_some_and(|status| status.sensitive);
-            // R3.20: what this destination's caps have to say about each
-            // member, read once for the repository.
             if (settings.budgets.is_some() || settings.reads_budget) && spend.is_none() {
                 match budget::Spend::read(state, repo) {
                     Ok(found) => spend = Some(found),

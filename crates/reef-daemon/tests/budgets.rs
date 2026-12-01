@@ -512,8 +512,7 @@ async fn spent_proposal(
 }
 
 // 15. A spent proposal cap asks for nothing more and does not enter the
-// queue; the inbox puts it in needs-you-now. The inbox reason arrives with
-// the inbox's own change.
+// queue; the inbox puts it in needs-you-now.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spent_proposal_asks_for_nothing_more() {
     let (daemon, repo) = fixture().await;

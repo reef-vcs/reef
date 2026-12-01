@@ -592,8 +592,7 @@ impl Judging<'_> {
 
     /// A member's status when a `[budgets]` cap is spent (R3.20): the
     /// rule's message, the raise a person can run, and when the windowed
-    /// caps reopen. The pass read `Spend` once for every stack it judges,
-    /// so a held stack costs no more statements.
+    /// caps reopen.
     fn budget_status(
         &self,
         judged: &Judged,
@@ -964,7 +963,6 @@ fn requirements(evaluation: &Evaluation) -> Requirements {
             RuleKind::Require if !rule.missing.is_empty() => {
                 found.missing.extend(rule.missing.iter().cloned());
             }
-            // The caps a change's compute budget has spent (R3.20).
             RuleKind::Builtin if rule.name == reef_policy::BUDGET_RULE => {
                 found.budget.extend(rule.missing.iter().cloned());
                 found.other = true;
