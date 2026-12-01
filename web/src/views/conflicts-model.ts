@@ -111,7 +111,7 @@ export class ConflictsModel extends RepoReader<ConflictsSnapshot> {
         if (hex) subjects.set(hex, entry.change?.description.split("\n", 1)[0] ?? "");
       }
     }
-    this.update({ assignments, subjects, error: null });
+    this.update({ assignments, subjects, error: null, fatal: null });
     return true;
   }
 }

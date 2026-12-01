@@ -14,7 +14,14 @@ import { OperationStore } from "../live/operations";
 import { MIN_SPACING_MS } from "../live/paced";
 import { PresenceStore } from "../live/presence";
 import type { Live } from "../live/share";
-import { immediateFrames, operationsFrame, presenceFrame, settle } from "../test/fakes";
+import { Code } from "@connectrpc/connect";
+import {
+  daemonError,
+  immediateFrames,
+  operationsFrame,
+  presenceFrame,
+  settle,
+} from "../test/fakes";
 import { FakeConflictDaemon, REPO, assignment } from "../test/conflict-daemon";
 import { act, cleanup, render, screen, within } from "../test/testing-library";
 import { reverseHex, shortId } from "../ui/ids";
@@ -122,6 +129,19 @@ describe("the Conflicts tab", () => {
     push(OperationKind.CONFLICT_ASSIGNMENT);
     await later();
     expect(daemon.listCalls).toHaveLength(reads + 1);
+  });
+
+  it("leaves its error when a later read succeeds", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const daemon = new FakeConflictDaemon();
+    daemon.failList = daemonError(Code.Internal, { reason: "INTERNAL" });
+    const push = setup(daemon);
+    await later();
+    expect(screen.queryByText("No conflict is open.")).toBeNull();
+    daemon.failList = undefined;
+    push(OperationKind.CONFLICT_ASSIGNMENT);
+    await later();
+    expect(screen.getByText("No conflict is open.")).toBeTruthy();
   });
 
   it("says when no conflict is open, and that it reads live", async () => {

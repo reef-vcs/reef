@@ -171,7 +171,9 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
     const asked = changeHexOf({ assignment, conflict: null }, this.change);
     const [conflict, help] = await Promise.all([
       this.readConflict(repo, at, kind, closed),
-      assignment && asked ? this.readHelp(repo, asked, assignment) : Promise.resolve([]),
+      assignment && asked
+        ? this.readHelp(repo, asked, assignment)
+        : Promise.resolve({ help: [], error: null }),
     ]);
     if (this.isStopped()) return true;
     const last = this.snapshot.read;
@@ -189,10 +191,10 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
         conflict: conflict.conflict,
         before: conflict.before,
         moreFiles: conflict.moreFiles,
-        help,
+        help: help.help,
         instructions,
       },
-      error: null,
+      error: help.error,
       fatal: null,
     });
     return true;
@@ -232,7 +234,7 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
     repo: string,
     hex: string,
     assignment: ConflictAssignment,
-  ): Promise<Comment[]> {
+  ): Promise<{ help: Comment[]; error: ReefError | null }> {
     try {
       const page = await client(this.connection, CommentService).listComments({
         repo,
@@ -241,11 +243,17 @@ export class ConflictModel extends RepoReader<ConflictSnapshot> {
         helpStates: [HelpState.OPEN, HelpState.ANSWERED],
         pageSize: 50,
       });
-      return page.comments.filter((comment) => comment.help?.assignmentId === assignment.id);
+      const help = page.comments.filter((comment) => comment.help?.assignmentId === assignment.id);
+      return { help, error: null };
     } catch (thrown) {
-      // The conflict reads whole without its help requests; an ended session still ends the page.
-      if (isSessionInvalid(reefError(thrown))) throw thrown;
-      return [];
+      // The conflict still reads; the help shown stays, so an answer being
+      // typed survives one failed read, and the error says why it is not new.
+      const error = reefError(thrown);
+      if (isSessionInvalid(error)) throw thrown;
+      const shown = (this.snapshot.read?.help ?? []).filter(
+        (comment) => comment.help?.assignmentId === assignment.id,
+      );
+      return { help: shown, error };
     }
   }
 

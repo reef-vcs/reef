@@ -6,9 +6,10 @@
 import { create } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { Code } from "@connectrpc/connect";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { device, DEVICE_READS } from "../device";
 import {
+  ConflictAssignmentEventSchema,
   ConflictAssignmentReason,
   ConflictAssignmentState,
   ConflictTier,
@@ -33,7 +34,9 @@ import { ChangeExplanationSchema } from "../gen/reef/api/v1/history_pb";
 import { SessionActor } from "../gen/reef/api/v1/identity_pb";
 import { LifecycleState, TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import { ProvenanceContextSchema, ProvenanceRecordSchema } from "../gen/reef/api/v1/provenance_pb";
+import { OperationKind, OperationSchema } from "../gen/reef/api/v1/operations_pb";
 import { OperationStore } from "../live/operations";
+import { MIN_SPACING_MS } from "../live/paced";
 import { PresenceStore } from "../live/presence";
 import type { Live } from "../live/share";
 import {
@@ -57,7 +60,10 @@ import { act, cleanup, fireEvent, render, screen, within } from "../test/testing
 import { reverseHex } from "../ui/ids";
 import { ConflictPage } from "./Conflict";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 const CHANGE = "c1".padEnd(32, "0");
 const SIDE = "c2".padEnd(32, "0");
@@ -86,6 +92,24 @@ function setup({
   presence.beginResync();
   presence.applyFrame(presenceFrame([], true));
   const live = { operations, presence } as unknown as Live;
+  let cursor = 1;
+  /** An operation about the change, which asks the page to read again. */
+  const push = () => {
+    operations.applyFrame(
+      operationsFrame({
+        operations: [
+          create(OperationSchema, {
+            id: `op_push_${String(cursor)}`,
+            repoId: REPO,
+            kind: OperationKind.CONFLICT_ASSIGNMENT,
+            conflictEvents: [create(ConflictAssignmentEventSchema, { changeId: CHANGE })],
+          }),
+        ],
+        live: true,
+        cursor: `c${String(cursor++)}`,
+      }),
+    );
+  };
   render(
     <ConflictPage
       repo={REPO}
@@ -97,7 +121,15 @@ function setup({
       onSessionInvalid={() => undefined}
     />,
   );
-  return { daemon };
+  return { daemon, push };
+}
+
+/** Past the reads' spacing (live/paced.ts), under fake timers. */
+async function later() {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(MIN_SPACING_MS + 50);
+    await settle(400);
+  });
 }
 
 /** A side or base term with a source, and provenance for a verified side. */
@@ -380,6 +412,30 @@ describe("who resolves it", () => {
     expect(daemon.releaseCalls[0]?.workspace).toBe("");
   });
 
+  it("drops the last action's words when the conflict closes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const daemon = withSides(new FakeConflictDaemon());
+    daemon.assignment = assignment("asg_1", {
+      state: ConflictAssignmentState.TAKEN,
+      reason: ConflictAssignmentReason.TAKEN,
+    });
+    const { push } = setup({ daemon });
+    await flush();
+    const who = screen.getByRole("region", { name: "Who resolves it" });
+    fireEvent.click(within(who).getByRole("button", { name: "Give it back" }));
+    await flush();
+    expect(within(who).getByText("Given back to the queue.")).toBeTruthy();
+    daemon.assignment = assignment("asg_1", {
+      state: ConflictAssignmentState.CLOSED,
+      reason: ConflictAssignmentReason.RESOLVED,
+    });
+    await later();
+    push();
+    await later();
+    expect(screen.getByText(/Closed/)).toBeTruthy();
+    expect(screen.queryByText("Given back to the queue.")).toBeNull();
+  });
+
   it("allows more attempts with the number the page chose", async () => {
     const daemon = withSides(new FakeConflictDaemon());
     daemon.assignment = assignment("asg_1", {
@@ -513,11 +569,15 @@ describe("read only where it must be", () => {
     expect(screen.queryByRole("region", { name: "History" })).toBeNull();
   });
 
-  it("says it reads live and offers no buttons at an operation", async () => {
-    setup({ daemon: withSides(new FakeConflictDaemon()), at: "op_1" });
+  it("says it reads live and offers no buttons and no answer at an operation", async () => {
+    const daemon = withSides(new FakeConflictDaemon());
+    daemon.help = [help("cmt_1", "asg_1", "Which line wins?")];
+    setup({ daemon, at: "op_1" });
     await flush();
     expect(screen.getByText(/A conflict is read live, not at an operation\./)).toBeTruthy();
+    expect(screen.getByText("Which line wins?")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Take it over" })).toBeNull();
+    expect(screen.queryByLabelText("Your answer")).toBeNull();
   });
 });
 

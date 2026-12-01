@@ -335,4 +335,31 @@ describe("failures", () => {
     await flush();
     expect(model.getSnapshot().fatal?.message).toBe(`No change ${CHANGE} in this repository.`);
   });
+
+  it("keeps the error of a first read that is not about the change", async () => {
+    const daemon = new FakeConflictDaemon();
+    daemon.failAssignment = daemonError(Code.PermissionDenied, { reason: "ACCESS_DENIED" });
+    const { model } = setup({ daemon });
+    await flush();
+    expect(model.getSnapshot().fatal?.reason).toBe("ACCESS_DENIED");
+    expect(model.getSnapshot().fatal?.message).not.toMatch(/^No change/);
+  });
+
+  it("keeps the help shown when a later help read fails, and says so", async () => {
+    const daemon = withConflict(new FakeConflictDaemon());
+    daemon.help = [helpComment("asg_1")];
+    const { push, model } = setup({ daemon });
+    await flush();
+    expect(model.getSnapshot().read?.help.map((c) => c.id)).toEqual(["cmt_help"]);
+    daemon.failComments = daemonError(Code.Unavailable, { reason: "UNAVAILABLE" });
+    push(operation("op_1", { changes: [CHANGE] }));
+    await flush(MIN_SPACING_MS);
+    expect(model.getSnapshot().read?.help.map((c) => c.id)).toEqual(["cmt_help"]);
+    expect(model.getSnapshot().read?.conflict).not.toBeNull();
+    expect(model.getSnapshot().error?.reason).toBe("UNAVAILABLE");
+    daemon.failComments = undefined;
+    push(operation("op_2", { changes: [CHANGE] }));
+    await flush(MIN_SPACING_MS);
+    expect(model.getSnapshot().error).toBeNull();
+  });
 });

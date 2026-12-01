@@ -295,7 +295,7 @@ function FileDetails({
             .filter((term) => term.role === ConflictTermRole.SIDE && term.source)
             .map((term) => {
               // The path is an agent's: quoted, so a pasted command runs nothing else (S-246).
-              const command = `reef file read --repo ${shellQuote(repo)} -r ${term.source?.commitId ?? ""} ${shellQuote(file.path)}`;
+              const command = `reef file read --repo ${shellQuote(repo)} -r ${term.source?.commitId ?? ""} -- ${shellQuote(file.path)}`;
               return (
                 <p key={term.index}>
                   <code>{command}</code> <Copy text={command} />
