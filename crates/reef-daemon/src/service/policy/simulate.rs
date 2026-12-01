@@ -23,10 +23,10 @@ use super::super::page::{MAX_PAGE_BYTES, PageRequest};
 use super::super::reading::{
     bad_token, op_id, positional, repo_at, snapshot_first, target, uses_working_copy,
 };
+use super::targets::{loaded, read_targets};
 use super::{
     ChangeRead, Loaded, PolicyError, PolicyFile, PolicyHandler, Source, evaluate_source,
-    evaluation_message, loaded, policy_at, proposed_policy, read_change, read_targets, rule_kind,
-    source_message, task,
+    evaluation_message, policy_at, proposed_policy, read_change, rule_kind, source_message, task,
 };
 use crate::error::status;
 
@@ -586,11 +586,8 @@ pub(super) async fn simulate(
     if let Loaded::Policy(policy) = &*compiled {
         target_policies.push(Arc::clone(policy));
     }
-    if let Some(bytes) = window
-        .baseline
-        .as_ref()
-        .and_then(|(_, file)| file.as_ref())
-        .and_then(|file| file.bytes.as_ref().ok())
+    if let Some(file) = baseline_file.as_deref().and_then(Option::as_ref)
+        && let Ok(bytes) = &file.bytes
         && let Some(policy) = loaded(&state.policy, bytes).await
     {
         target_policies.push(policy);

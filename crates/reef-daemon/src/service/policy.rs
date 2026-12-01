@@ -6,22 +6,24 @@
 //! signer's identity at witness time, and whether a job accepted it fresh),
 //! and every provenance record of its change. `reef_policy` does the rest.
 //! `SimulatePolicy` (R3.08) evaluates a proposed policy over recent
-//! landings with the same reads, in [`simulate`].
+//! landings with the same reads, in [`simulate`]. The `targets` module reads
+//! and caches each policy's `[targets]` sets on a tree.
 
 pub mod simulate;
+mod targets;
 
-use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use targets::targets_of;
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures::FutureExt as _;
 use reef_api::v1::policy_service_server::PolicyService;
 use reef_api::v1::{self, EvaluatePolicyRequest, EvaluatePolicyResponse};
 use reef_evidence::{Envelope, Statement};
 use reef_lib::error::{Classify, ErrorKind};
 use reef_lib::jj::diff::{self, DiffBase, DiffFormat, DiffOptions};
 use reef_lib::jj::files;
-use reef_lib::jj::land::TreeFilter;
 use reef_lib::jj::log::Describer;
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::{CommitIdHex, ReadonlyRepo};
@@ -645,143 +647,6 @@ pub(crate) async fn read_evidence(
     }
 }
 
-/// The most files matching a `[targets]` pattern the daemon reads on one
-/// tree for one policy (R3.19); past it every kind's set is `cut`.
-pub const MAX_TARGET_FILES: usize = 10_000;
-
-/// `bytes` as a loaded policy, through the cache, off the async runtime;
-/// `None` when it does not load.
-pub(crate) async fn loaded(
-    policies: &Arc<crate::policy::Policies>,
-    bytes: &[u8],
-) -> Option<Arc<reef_policy::Policy>> {
-    let policies = Arc::clone(policies);
-    let bytes = bytes.to_vec();
-    tokio::task::spawn_blocking(move || match &*policies.load(&bytes) {
-        Loaded::Policy(policy) => Some(Arc::clone(policy)),
-        Loaded::Invalid(_) => None,
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// Every kind's set for a policy with no targets: the whole check.
-fn cut_sets(policy: &reef_policy::Policy) -> Vec<reef_policy::TargetSet> {
-    policy
-        .target_patterns()
-        .map(|(kind, patterns)| reef_policy::TargetSet {
-            kind: kind.to_owned(),
-            patterns: patterns.to_vec(),
-            targets: Vec::new(),
-            cut: true,
-        })
-        .collect()
-}
-
-/// The sets `policy` defines over the files a matching pattern names.
-fn sets_from(policy: &reef_policy::Policy, files: &[String]) -> Vec<reef_policy::TargetSet> {
-    let mut sets = Vec::new();
-    for (kind, patterns) in policy.target_patterns() {
-        let mut targets = BTreeSet::new();
-        for file in files {
-            if policy.target_kinds_of(file).contains(&kind) {
-                targets.insert(reef_policy::target_dir(file).to_owned());
-            }
-        }
-        let cut = targets.len() > reef_policy::MAX_TARGETS
-            || targets
-                .iter()
-                .any(|target| reef_evidence::verify::target_problem(target).is_some());
-        sets.push(reef_policy::TargetSet {
-            kind: kind.to_owned(),
-            patterns: patterns.to_vec(),
-            targets: targets.into_iter().take(reef_policy::MAX_TARGETS).collect(),
-            cut,
-        });
-    }
-    sets
-}
-
-/// The target sets each of `policies`' `[targets]` tables defines on
-/// `tree` (R3.19), one per kind, in order: from the cache, or read on the
-/// repository's thread. Never an error: a tree that cannot be read gives
-/// each kind a `cut` set, so the evaluator requires the whole check.
-pub(crate) async fn read_targets(
-    state: &AppState,
-    repo: crate::model::RepoId,
-    tree: &str,
-    policies: &[Arc<reef_policy::Policy>],
-) -> Vec<reef_policy::TargetSet> {
-    let mut all = Vec::new();
-    for policy in policies.iter().filter(|policy| policy.has_targets()) {
-        let key = format!("{repo}\u{0}{tree}\u{0}{}", policy.sha256());
-        if let Some(cached) = state.policy.cached_targets(&key) {
-            all.extend(cached.iter().cloned());
-            continue;
-        }
-        let Ok(handle) = state.manager.handle(repo) else {
-            tracing::warn!(
-                repo = %repo,
-                tree,
-                "cannot reach a tree's repository; the whole check is required"
-            );
-            all.extend(cut_sets(policy));
-            continue;
-        };
-        let dirs = policy.target_dirs();
-        let walker = Arc::clone(policy);
-        let wanted = tree.to_owned();
-        let result = handle
-            .call_async(move |head| {
-                async move {
-                    let repo = head.refresh().await.map_err(|error| error.to_string())?;
-                    let keep = |path: &str| !walker.target_kinds_of(path).is_empty();
-                    reef_lib::jj::land::tree_files(
-                        &repo,
-                        &wanted,
-                        &TreeFilter {
-                            dirs: &dirs,
-                            keep: &keep,
-                        },
-                        MAX_TARGET_FILES,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())
-                }
-                .boxed_local()
-            })
-            .await;
-        let (sets, cache) = match result {
-            Ok(Ok(Some(files))) => (sets_from(policy, &files), true),
-            Ok(Ok(None)) => (cut_sets(policy), true),
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    repo = %repo,
-                    tree,
-                    error = %error,
-                    "cannot read a tree's targets; the whole check is required"
-                );
-                (cut_sets(policy), false)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    repo = %repo,
-                    tree,
-                    error = %error,
-                    "cannot read a tree's targets; the whole check is required"
-                );
-                (cut_sets(policy), false)
-            }
-        };
-        if cache {
-            state.policy.cache_targets(key, Arc::from(sets.clone()));
-        }
-        all.extend(sets);
-    }
-    all
-}
-
 /// Evidence messages as the policy's input, and those left out for a
 /// signature that does not verify.
 fn convert(
@@ -1321,13 +1186,7 @@ impl PolicyService for PolicyHandler {
                 .and_then(|file| file.bytes.as_ref().ok())
                 .map(Vec::as_slice)
         };
-        let targets = match (target_bytes, read.tree_id.as_deref()) {
-            (Some(bytes), Some(tree)) => match loaded(&state.policy, bytes).await {
-                Some(policy) => read_targets(state, repo_id, tree, &[policy]).await,
-                None => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
+        let targets = targets_of(state, repo_id, read.tree_id.as_deref(), target_bytes).await;
         let (provenance, provenance_ignored) = self.provenance(repo_id, &read.change.id).await?;
         let state = Arc::clone(&self.state);
         let request_policy = request.policy.clone();

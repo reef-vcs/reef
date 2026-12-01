@@ -877,18 +877,16 @@ pub(crate) async fn judge_with(
     };
     // R3.19: the targets of the policy's `[targets]` kinds on the tree whose
     // evidence is judged.
-    let targets = match (
+    let targets = policy_input::targets_of(
+        state,
+        repo,
+        evidence_tree.map(String::as_str),
         policy_file
             .as_ref()
-            .and_then(|file| file.bytes.as_ref().ok()),
-        evidence_tree,
-    ) {
-        (Some(bytes), Some(tree)) => match policy_input::loaded(&state.policy, bytes).await {
-            Some(policy) => policy_input::read_targets(state, repo, tree, &[policy]).await,
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
+            .and_then(|file| file.bytes.as_ref().ok())
+            .map(Vec::as_slice),
+    )
+    .await;
     // R3.15: the submitted tree's evidence, offered for `[[transfer]]`; the
     // evaluator decides what counts.
     let transfer = match &context.transfer {
