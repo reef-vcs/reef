@@ -138,26 +138,30 @@ fn cut_sets(policy: &Policy) -> Vec<TargetSet> {
 }
 
 /// The sets `policy` defines over the files a matching pattern names, in
-/// kind order.
+/// kind order: one pass over `files`, each file's directory added to every
+/// kind whose patterns match it.
 fn sets_from(policy: &Policy, files: &[String]) -> Vec<TargetSet> {
-    let mut sets = Vec::new();
-    for (kind, patterns) in policy.target_patterns() {
-        let mut targets = BTreeSet::new();
-        for file in files {
-            if policy.target_kinds_of(file).contains(&kind) {
-                targets.insert(reef_policy::target_dir(file).to_owned());
+    let rules: Vec<(&str, &[String])> = policy.target_patterns().collect();
+    let mut targets: Vec<BTreeSet<String>> = rules.iter().map(|_| BTreeSet::new()).collect();
+    for file in files {
+        let dir = reef_policy::target_dir(file).to_owned();
+        for kind in policy.target_kinds_of(file) {
+            if let Some(at) = rules.iter().position(|(name, _)| *name == kind) {
+                targets[at].insert(dir.clone());
             }
         }
-        let cut = targets.len() > reef_policy::MAX_TARGETS
-            || targets
-                .iter()
-                .any(|target| reef_evidence::verify::target_problem(target).is_some());
-        sets.push(TargetSet {
+    }
+    rules
+        .into_iter()
+        .zip(targets)
+        .map(|((kind, patterns), targets)| TargetSet {
             kind: kind.to_owned(),
             patterns: patterns.to_vec(),
+            cut: targets.len() > reef_policy::MAX_TARGETS
+                || targets
+                    .iter()
+                    .any(|target| reef_evidence::verify::target_problem(target).is_some()),
             targets: targets.into_iter().take(reef_policy::MAX_TARGETS).collect(),
-            cut,
-        });
-    }
-    sets
+        })
+        .collect()
 }
