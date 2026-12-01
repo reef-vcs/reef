@@ -1,5 +1,6 @@
 // The repository pages' frame (R2.21; the proposal page since R3.31, the
-// inbox since R3.33, the landing page since R3.34): one operation window per
+// inbox since R3.33, the landing page since R3.34, the conflict pages since
+// R3.35): one operation window per
 // repository, the shared header over it, and the page. Keyed by the
 // repository alone, so
 // the window survives moving between the pages and moving `at`.
@@ -14,6 +15,7 @@ import { Activity } from "./Activity";
 import { activityParams } from "./activity-route";
 import { Audit } from "./Audit";
 import { auditParams } from "./audit-route";
+import { ConflictPage } from "./Conflict";
 import { Fleet } from "./Fleet";
 import { fleetParams } from "./fleet-route";
 import { Inbox } from "./Inbox";
@@ -64,6 +66,9 @@ export function RepoFrame({
   } else if (page === "landing") {
     // The pipeline is read live too: `ListLandings` has no `at_operation`.
     body = <Pipeline {...shared} repo={repo} at={at} />;
+  } else if (page === "conflict") {
+    // A conflict is read live: `GetConflictAssignment` has no `at_operation`.
+    body = <ConflictPage key={change} {...shared} repo={repo} change={change} at={at} />;
   } else if (page === "audit") {
     body = <Audit {...shared} window={win} params={auditParams(repo, search)} />;
   } else if (page === "inbox") {

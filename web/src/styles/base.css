@@ -2295,3 +2295,36 @@ textarea {
     grid-column: 1 / -1;
   }
 }
+
+/* The conflict view (R3.35): its terms as cards, each conflicted hunk one
+   block per term, and the lines every side agrees on folded. */
+.conflict {
+  max-width: 64rem;
+  margin-bottom: var(--space-6);
+}
+
+.conflict-terms {
+  display: grid;
+  gap: var(--space-3);
+}
+
+@media (min-width: 900px) {
+  .conflict-terms {
+    grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  }
+}
+
+.conflict-term {
+  overflow-wrap: anywhere;
+}
+
+.conflict-hunk .hunk-head + .line,
+.conflict-hunk .line + .hunk-head {
+  margin-top: var(--space-1);
+}
+
+.conflict-same > summary,
+.conflict-file > summary {
+  min-height: 44px;
+  cursor: pointer;
+}

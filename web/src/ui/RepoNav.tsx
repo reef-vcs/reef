@@ -16,7 +16,15 @@ import { useNarrow } from "./narrow";
 import { Link } from "./router";
 
 export type RepoPage =
-  "smartlog" | "workspaces" | "activity" | "landing" | "audit" | "inbox" | "proposal";
+  | "smartlog"
+  | "workspaces"
+  | "activity"
+  | "landing"
+  | "conflicts"
+  | "conflict"
+  | "audit"
+  | "inbox"
+  | "proposal";
 
 export function RepoNav({
   repo,

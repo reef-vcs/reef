@@ -19,6 +19,8 @@ const PAGE_TITLES: Record<RepoPage, string> = {
   workspaces: "Workspaces",
   activity: "Activity",
   landing: "Landing",
+  conflicts: "Conflicts",
+  conflict: "Conflict",
   audit: "Audit",
   inbox: "Inbox",
   proposal: "Proposal",

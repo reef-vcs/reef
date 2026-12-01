@@ -43,6 +43,7 @@ import {
   ENDING_WORDS,
   type LeaseView,
 } from "./fleet-rows";
+import { conflictHref } from "./conflict-route";
 import { proposalHref } from "./proposal-route";
 import { smartlogHref } from "./smartlog-route";
 
@@ -397,7 +398,18 @@ export function WorkspaceDetail({
             {String(response.snapshotCount)} in all, {String(workspace.localSnapshotCount)} local.
           </p>
           {response.workspace && response.workspace.step !== ChangeStep.UNSPECIFIED && (
-            <p>Next step: {STEP_WORDS[response.workspace.step]}.</p>
+            <p>
+              Next step: {STEP_WORDS[response.workspace.step]}.
+              {(response.workspace.step === ChangeStep.RESOLVE ||
+                response.workspace.step === ChangeStep.ASK) && (
+                <>
+                  {" "}
+                  <Link to={conflictHref({ repo, change: response.workspace.changeId })}>
+                    Open the conflict
+                  </Link>
+                </>
+              )}
+            </p>
           )}
           {response.workspace?.missingDependency && (
             <MissingDependency repo={repo} missing={response.workspace.missingDependency} />
