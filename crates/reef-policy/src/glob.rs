@@ -27,6 +27,25 @@ pub fn compile(pattern: &str) -> Result<globset::Glob, String> {
         .map_err(|error| error.kind().to_string())
 }
 
+/// The leading components of `pattern` before its first meta character,
+/// never its last component: the directory below which it can match, `""`
+/// for the root (R3.19). `crates/*/Cargo.toml` gives `crates`.
+pub(crate) fn literal_prefix(pattern: &str) -> &str {
+    /// A component holding one of these names more than itself.
+    const META: [char; 5] = ['*', '?', '[', '{', '\\'];
+    let components = pattern.split('/').count();
+    let mut bytes = 0;
+    let mut kept: usize = 0;
+    for (index, component) in pattern.split('/').enumerate() {
+        if index + 1 == components || component.contains(META) {
+            break;
+        }
+        bytes += component.len();
+        kept += 1;
+    }
+    &pattern[..bytes + kept.saturating_sub(1)]
+}
+
 /// A compiled list of patterns.
 #[derive(Clone, Debug)]
 pub struct Patterns {
@@ -149,6 +168,17 @@ mod tests {
             except: Patterns::empty(),
         };
         assert!(always.applies(&Vec::new()));
+    }
+
+    #[test]
+    fn a_literal_prefix_stops_at_the_first_meta_component() {
+        assert_eq!(literal_prefix("crates/*/Cargo.toml"), "crates");
+        assert_eq!(literal_prefix("svc/API/**/go.mod"), "svc/API");
+        assert_eq!(literal_prefix("a/b/c.toml"), "a/b");
+        assert_eq!(literal_prefix("a/?/c.toml"), "a");
+        assert_eq!(literal_prefix("{a,b}/x.toml"), "");
+        assert_eq!(literal_prefix("Cargo.toml"), "");
+        assert_eq!(literal_prefix("**/BUILD"), "");
     }
 
     #[test]

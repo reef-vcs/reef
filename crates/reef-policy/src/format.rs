@@ -504,26 +504,16 @@ impl Policy {
     }
 
     /// The directories, lowercased, below which a `[targets]` pattern can
-    /// match: each pattern's leading components before the first one with
-    /// `*`, `?`, `[`, `{` or `\`, never its last component. `[""]` (the
-    /// root) when any pattern starts with one. The daemon's walk reads
-    /// nothing else.
+    /// match, by the glob language's own reading of it
+    /// (`glob::literal_prefix`); `[""]` (the root) when any pattern starts
+    /// there. The daemon's walk reads nothing else.
     pub fn target_dirs(&self) -> Vec<String> {
-        let mut dirs = BTreeSet::new();
-        for rule in self.targets.values() {
-            for pattern in &rule.patterns {
-                let components: Vec<&str> = pattern.split('/').collect();
-                let last = components.len().saturating_sub(1);
-                let mut prefix = Vec::new();
-                for component in components.iter().take(last) {
-                    if component.contains(['*', '?', '[', '{', '\\']) {
-                        break;
-                    }
-                    prefix.push(*component);
-                }
-                dirs.insert(prefix.join("/").to_ascii_lowercase());
-            }
-        }
+        let dirs: BTreeSet<String> = self
+            .targets
+            .values()
+            .flat_map(|rule| &rule.patterns)
+            .map(|pattern| crate::glob::literal_prefix(pattern).to_ascii_lowercase())
+            .collect();
         if dirs.contains("") {
             vec![String::new()]
         } else {
