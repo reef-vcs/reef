@@ -128,34 +128,56 @@ impl Spend {
     }
 
     /// What the queue's key says about `change`: `budget -` without caps,
-    /// else which caps are spent, and the three figures when the policy
-    /// reads `budget`.
+    /// else which caps are spent, and the three figures, in whole minutes,
+    /// when the policy reads `budget`, with caps or without.
     pub(crate) fn key_line(
         &self,
         caps: Option<&reef_policy::Budgets>,
         reads: bool,
         change: &str,
     ) -> String {
-        let Some(caps) = caps else {
-            return "budget -".to_owned();
-        };
         let input = self.input(change);
-        let spent = caps.spent(&input);
-        let marks: String = reef_policy::Cap::ALL
-            .iter()
-            .map(|cap| if spent.contains(cap) { '1' } else { '0' })
-            .collect();
-        let mut line = format!("budget {marks}");
+        let mut line = match caps {
+            None => "budget -".to_owned(),
+            Some(caps) => {
+                let spent = caps.spent(&input);
+                let marks: String = reef_policy::Cap::ALL
+                    .iter()
+                    .map(|cap| if spent.contains(cap) { '1' } else { '0' })
+                    .collect();
+                format!("budget {marks}")
+            }
+        };
         if reads {
+            // In whole minutes, the smallest cap: a running job moves the
+            // figures on every pass, and each move would re-judge every
+            // member. A rule whose threshold falls inside a minute can wait
+            // for the hourly refresh once the figures stop moving; the gate
+            // itself always measures.
             use std::fmt::Write as _;
+            let minutes = |ms: i64| ms / 60_000;
             let _ = write!(
                 line,
                 " {} {} {}",
-                input.proposal_ms, input.agent_ms, input.repository_ms
+                minutes(input.proposal_ms),
+                minutes(input.agent_ms),
+                minutes(input.repository_ms)
             );
         }
         line
     }
+}
+
+/// Whether `policy` has `[budgets]` or an expression that reads `budget`:
+/// the gate measures the input only then, so a repository whose policy does
+/// not use budgets pays no read per judgment and never fails on one.
+pub(crate) fn applies(state: &AppState, policy: Option<&[u8]>) -> bool {
+    policy.is_some_and(|bytes| match &*state.policy.load(bytes) {
+        crate::policy::Loaded::Policy(policy) => {
+            policy.budgets().is_some() || policy.reads_budget()
+        }
+        crate::policy::Loaded::Invalid(_) => false,
+    })
 }
 
 /// `change`'s `budget` input, measured now.
@@ -220,8 +242,9 @@ mod tests {
         assert_eq!(reading.key_line(Some(&caps), false, "a"), "budget 100");
         assert_eq!(
             reading.key_line(Some(&caps), true, "a"),
-            "budget 100 3600000 0 0"
+            "budget 100 60 0 0"
         );
+        assert_eq!(reading.key_line(None, true, "a"), "budget - 60 0 0");
         assert_eq!(reading.reopens_at(&caps, "a"), None);
     }
 

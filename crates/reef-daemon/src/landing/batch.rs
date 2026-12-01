@@ -1471,7 +1471,8 @@ pub(crate) type Submitted = Result<(crate::db::JobRow, bool), crate::executor::E
 /// Submits the jobs `missing` needs on `ask`'s tree, by revision, as the
 /// landing service (R3.14's batches, R3.45's proposals), and charges each
 /// job to `ask.charged` (R3.20). The executor returns an identical open
-/// job instead of queueing another.
+/// job instead of queueing another; one a person or agent submitted by
+/// hand is never charged (S-331).
 pub(crate) fn submit_needs(
     state: &AppState,
     ask: &Ask<'_>,
@@ -1497,7 +1498,9 @@ pub(crate) fn submit_needs(
                 token: None,
             };
             let submitted = state.executor.submit(&job);
-            if let Ok((row, _)) = &submitted {
+            if let Ok((row, _)) = &submitted
+                && row.requested_by_agent.as_deref() == Some(AGENT)
+            {
                 super::budget::charge(state, ask.repo, &row.id, ask.charged);
             }
             (kind, submitted)

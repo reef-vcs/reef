@@ -249,9 +249,10 @@ pub struct TargetSet {
 #[serde(default, deny_unknown_fields)]
 #[schemars(rename = "policy.Budget")]
 pub struct Budget {
-    /// Whether the daemon measured it: the gate, the automatic service and
-    /// `reef policy eval`; false in a batch's evaluations, in simulation
-    /// and by default.
+    /// Whether the daemon measured it: `reef policy eval`, and the gate and
+    /// the automatic service when the policy has `[budgets]` or reads
+    /// `budget`; false in a batch's evaluations, in simulation and by
+    /// default.
     pub measured: bool,
     /// Executor time charged to this change's current round, in
     /// milliseconds.
