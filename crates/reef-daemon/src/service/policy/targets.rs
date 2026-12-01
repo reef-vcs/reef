@@ -81,6 +81,7 @@ pub(crate) async fn read_targets(
         let dirs = policy.target_dirs();
         let walker = Arc::clone(policy);
         let wanted = tree.to_owned();
+        state.policy.count_target_walk();
         let result = handle
             .call_async(move |head| {
                 async move {
