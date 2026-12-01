@@ -1,5 +1,5 @@
 // The repository pages' frame (R2.21; the proposal page since R3.31, the
-// inbox since R3.33, the landing page since R3.34, the conflict pages since
+// inbox since R3.33, the landing page since R3.34, the conflict page since
 // R3.35): one operation window per
 // repository, the shared header over it, and the page. Keyed by the
 // repository alone, so
