@@ -68,6 +68,10 @@ pub const PRIORITY: std::ops::RangeInclusive<i64> = -1000..=1000;
 /// What `[priority] human` adds when a person waits on a change (R3.21).
 pub const DEFAULT_HUMAN_PRIORITY: i64 = 100;
 
+/// Each `[budgets]` cap's range (R3.20).
+pub const BUDGET_SPAN: std::ops::RangeInclusive<std::time::Duration> =
+    std::time::Duration::from_mins(1)..=std::time::Duration::from_hours(1000);
+
 /// The files whose changes `builtin:owners` covers: the policy itself and
 /// R3.06's check declarations, since a change to either changes how a tree
 /// is judged.
@@ -141,6 +145,7 @@ struct RawFile {
     transfer: Vec<Spanned<RawTransfer>>,
     #[serde(default)]
     targets: BTreeMap<String, Spanned<List>>,
+    budgets: Option<Spanned<RawBudgets>>,
 }
 
 #[derive(Deserialize)]
@@ -331,6 +336,15 @@ struct RawTransfer {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBudgets {
+    proposal: Option<Text>,
+    agent: Option<Text>,
+    repository: Option<Text>,
+    presence: Option<Text>,
+}
+
+#[derive(Deserialize)]
 struct VersionOnly {
     version: Option<Spanned<toml::Value>>,
 }
@@ -395,7 +409,9 @@ pub struct Policy {
     pub(crate) priority: PrioritySettings,
     pub(crate) transfers: Vec<TransferRule>,
     pub(crate) targets: BTreeMap<String, TargetRule>,
+    pub(crate) budgets: Option<Budgets>,
     pub(crate) reads_destination: bool,
+    pub(crate) reads_budget: bool,
     pub(crate) warnings: Vec<Diagnostic>,
 }
 
@@ -441,6 +457,17 @@ impl Policy {
     /// landing offers nothing for transfer.
     pub fn has_transfers(&self) -> bool {
         !self.transfers.is_empty()
+    }
+
+    /// The `[budgets]` table, R3.20; `None` without one.
+    pub fn budgets(&self) -> Option<&Budgets> {
+        self.budgets.as_ref()
+    }
+
+    /// Whether an expression reads the `budget` input, R3.20: a decision
+    /// under it can change as jobs run.
+    pub fn reads_budget(&self) -> bool {
+        self.reads_budget
     }
 
     /// Whether some `[[transfer]]` rule's `unchanged` matches `path`: a
@@ -709,6 +736,75 @@ impl Default for LandingSettings {
     }
 }
 
+/// One `[budgets]` cap (R3.20, ADR 0103): what a proposal's, an agent's or
+/// the repository's spent executor time counts against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cap {
+    /// One proposal, over its round.
+    Proposal,
+    /// One agent's proposals, over the window.
+    Agent,
+    /// The repository's proposals, over the window.
+    Repository,
+}
+
+impl Cap {
+    /// Every cap, in the order the rule and the queue name them.
+    pub const ALL: [Cap; 3] = [Cap::Proposal, Cap::Agent, Cap::Repository];
+
+    /// The cap as the policy's text and a status's `missing` name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Cap::Proposal => "proposal",
+            Cap::Agent => "agent",
+            Cap::Repository => "repository",
+        }
+    }
+}
+
+/// `[budgets]` (R3.20, ADR 0103): the executor time the landing service may
+/// ask for, per proposal and per agent and repository over the last 24
+/// hours, and what a person's raise needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budgets {
+    /// One proposal, over its round: every revision, and its share of each
+    /// batch that tested it. `None` sets no cap.
+    pub proposal: Option<std::time::Duration>,
+    /// One agent's proposals, over the last 24 hours. `None` sets no cap.
+    pub agent: Option<std::time::Duration>,
+    /// The repository's proposals, over the last 24 hours. `None` sets no
+    /// cap.
+    pub repository: Option<std::time::Duration>,
+    /// What a person's raise (evidence of kind `budget`) needs; `none` by
+    /// default.
+    pub presence: Presence,
+}
+
+impl Budgets {
+    /// The caps `budget` has reached, in [`Cap::ALL`]'s order (R3.20). An
+    /// empty `budget.agent` reaches no agent cap: a person's proposal has
+    /// none. A budget the daemon did not measure reaches none.
+    pub fn spent(&self, budget: &crate::input::Budget) -> Vec<Cap> {
+        if !budget.measured {
+            return Vec::new();
+        }
+        let reached = |used: i64, cap: Option<std::time::Duration>| {
+            cap.is_some_and(|cap| used >= i64::try_from(cap.as_millis()).unwrap_or(i64::MAX))
+        };
+        let mut spent = Vec::new();
+        if reached(budget.proposal_ms, self.proposal) {
+            spent.push(Cap::Proposal);
+        }
+        if !budget.agent.is_empty() && reached(budget.agent_ms, self.agent) {
+            spent.push(Cap::Agent);
+        }
+        if reached(budget.repository_ms, self.repository) {
+            spent.push(Cap::Repository);
+        }
+        spent
+    }
+}
+
 /// `[priority]` (R3.21): what a destination adds to a landing's place in
 /// the queue.
 #[derive(Debug)]
@@ -781,7 +877,7 @@ impl LandingSettings {
     }
 }
 
-/// `text` as a duration: digits then `ms`, `s` or `m`.
+/// `text` as a duration: digits then `ms`, `s`, `m` or `h`.
 fn parse_duration(text: &str) -> Option<std::time::Duration> {
     let text = text.trim();
     let digits = text.find(|c: char| !c.is_ascii_digit())?;
@@ -793,6 +889,7 @@ fn parse_duration(text: &str) -> Option<std::time::Duration> {
         "ms" => Some(std::time::Duration::from_millis(value)),
         "s" => Some(std::time::Duration::from_secs(value)),
         "m" => value.checked_mul(60).map(std::time::Duration::from_secs),
+        "h" => value.checked_mul(3600).map(std::time::Duration::from_secs),
         _ => None,
     }
 }
@@ -1143,6 +1240,8 @@ struct Loader<'a> {
     entries: usize,
     /// Whether an expression reads `landing` or `batch` (R3.45).
     reads_destination: bool,
+    /// Whether an expression reads `budget` (R3.20).
+    reads_budget: bool,
     /// Whether a requirement asks for `presence = "user_verified"` (R3.43).
     asks_verified: bool,
 }
@@ -1283,6 +1382,7 @@ impl Loader<'_> {
             .reads
             .iter()
             .any(|name| matches!(*name, "landing" | "batch"));
+        self.reads_budget |= checked.reads.iter().any(|name| *name == "budget");
         if checked.problems.is_empty() {
             env::rewrite_matches(&mut parsed.ast);
             Some(Expression {
@@ -1624,6 +1724,7 @@ impl Policy {
             warnings: Vec::new(),
             entries: 0,
             reads_destination: false,
+            reads_budget: false,
             asks_verified: false,
         };
         let mut policy = loader.load(&raw, text);
@@ -2241,6 +2342,7 @@ impl Loader<'_> {
             .collect();
         let transfers = self.transfers(&raw.transfer, &seen, landing.checks, &signoffs, &required);
         let targets = self.targets(&raw.targets, &signoffs, &required);
+        let budgets = self.budgets(raw.budgets.as_ref(), &passkeys, landing.checks);
 
         // Pins and presence rules are only as strong as what may change
         // them: the owners' sign-off on this file.
@@ -2269,7 +2371,9 @@ impl Loader<'_> {
             priority,
             transfers,
             targets,
+            budgets,
             reads_destination: self.reads_destination,
+            reads_budget: self.reads_budget,
             warnings: Vec::new(),
         }
     }
@@ -2578,6 +2682,73 @@ impl Loader<'_> {
         targets
     }
 
+    /// `[budgets]` (R3.20, ADR 0103): each cap's duration, and what a
+    /// person's raise needs.
+    fn budgets(
+        &mut self,
+        raw: Option<&Spanned<RawBudgets>>,
+        passkeys: &BTreeMap<String, BTreeSet<Pin>>,
+        checks: Checks,
+    ) -> Option<Budgets> {
+        let raw = raw?;
+        let inner = raw.get_ref();
+        let at = raw.span().start;
+        let mut cap = |key: &str, text: Option<&Text>| -> Option<std::time::Duration> {
+            let text = text?;
+            match parse_duration(text.get_ref()) {
+                Some(value) if BUDGET_SPAN.contains(&value) => Some(value),
+                _ => {
+                    self.at(
+                        "budgets",
+                        key,
+                        text.span().start,
+                        format!(
+                            "{:?} is not a duration from \"1m\" to \"1000h\" (such as \"2h\")",
+                            text.get_ref()
+                        ),
+                    );
+                    None
+                }
+            }
+        };
+        let proposal = cap("proposal", inner.proposal.as_ref());
+        let agent = cap("agent", inner.agent.as_ref());
+        let repository = cap("repository", inner.repository.as_ref());
+        let presence = self.presence(
+            "budgets",
+            inner.presence.as_ref(),
+            &Members {
+                anyone: true,
+                ..Members::default()
+            },
+            passkeys,
+        );
+        if proposal.is_none() && agent.is_none() && repository.is_none() {
+            let warning = self.diagnostic(
+                "budgets",
+                "",
+                at,
+                "[budgets] sets no cap: name proposal, agent or repository".to_owned(),
+            );
+            self.warnings.push(warning);
+        }
+        if checks == Checks::Proposal {
+            let warning = self.diagnostic(
+                "budgets",
+                "",
+                at,
+                "[budgets] caps the jobs the landing service asks executors for, which [landing] checks = \"proposal\" never does: these caps do nothing".to_owned(),
+            );
+            self.warnings.push(warning);
+        }
+        Some(Budgets {
+            proposal,
+            agent,
+            repository,
+            presence,
+        })
+    }
+
     fn landing(&mut self, raw: Option<&Spanned<RawLanding>>) -> LandingSettings {
         let mut settings = LandingSettings::default();
         let Some(raw) = raw else {
@@ -2761,6 +2932,12 @@ when = '!change.paths.exists(p, p.endsWith(".lock"))'
 [targets]
 test = ["crates/*/Cargo.toml"]
 
+[budgets]
+proposal = "2h"
+agent = "8h"
+repository = "24h"
+presence = "user_verified"
+
 [limits]
 max_files = 400
 max_lines = 4000
@@ -2852,6 +3029,14 @@ message = "every commit of the change has a signed, bound provenance record"
         assert_eq!(policy.conflicts.rules.len(), 1);
         assert_eq!(policy.transfers.len(), 1);
         assert_eq!(policy.targets.len(), 1);
+        let budgets = policy.budgets().expect("the [budgets] table");
+        assert_eq!(budgets.proposal, Some(std::time::Duration::from_hours(2)));
+        assert_eq!(budgets.agent, Some(std::time::Duration::from_hours(8)));
+        assert_eq!(
+            budgets.repository,
+            Some(std::time::Duration::from_hours(24))
+        );
+        assert_eq!(budgets.presence, Presence::UserVerified);
         assert_eq!(policy.sha256.len(), 64);
         let Entry::Limits(limits) = &policy.entries[1] else {
             panic!()
@@ -3454,6 +3639,77 @@ message = "write the tests elsewhere"
     }
 
     #[test]
+    fn the_budgets_table() {
+        let defaults = Policy::load(with("").as_bytes()).unwrap();
+        assert!(defaults.budgets().is_none());
+        let loaded = Policy::load(
+            with(
+                "[budgets]\nproposal = \"2h\"\nagent = \"8h\"\nrepository = \"24h\"\npresence = \"user_verified\"\n[passkeys]\nalice = [{ fingerprint = \"3c9e0d5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f\", origin = \"http://reef.localhost:17333\" }]\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let budgets = loaded.budgets().expect("the [budgets] table");
+        assert_eq!(budgets.proposal, Some(std::time::Duration::from_hours(2)));
+        assert_eq!(budgets.agent, Some(std::time::Duration::from_hours(8)));
+        assert_eq!(
+            budgets.repository,
+            Some(std::time::Duration::from_hours(24))
+        );
+        assert_eq!(budgets.presence, Presence::UserVerified);
+        assert!(
+            loaded
+                .warnings()
+                .iter()
+                .all(|warning| warning.rule != "budgets")
+        );
+
+        let out_of_range = one(
+            &with("[budgets]\nproposal = \"0m\"\n"),
+            "is not a duration from \"1m\" to \"1000h\"",
+        );
+        assert_eq!(
+            (out_of_range.rule.as_str(), out_of_range.field.as_str()),
+            ("budgets", "proposal")
+        );
+        assert!(out_of_range.line > 0 && out_of_range.column > 0);
+        one(
+            &with("[budgets]\nproposal = \"1001h\"\n"),
+            "is not a duration from \"1m\" to \"1000h\"",
+        );
+        one(
+            &with("[budgets]\nagent = \"soon\"\n"),
+            "is not a duration from \"1m\" to \"1000h\"",
+        );
+        one(
+            &with("[budgets]\npresence = \"maybe\"\n"),
+            "is not a presence",
+        );
+        one(&with("[budgets]\nlimit = \"1h\"\n"), "unknown field");
+        one(
+            &with("[landing]\nbatch_wait = \"1h\"\n"),
+            "is not a duration from \"0s\" to \"10m\"",
+        );
+
+        let empty = Policy::load(with("[budgets]\n").as_bytes()).unwrap();
+        assert!(empty.warnings().iter().any(|warning| {
+            warning
+                .message
+                .contains("[budgets] sets no cap: name proposal, agent or repository")
+        }));
+        let proposal_checks = Policy::load(
+            with("[budgets]\nproposal = \"2h\"\n[landing]\nchecks = \"proposal\"\n").as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            proposal_checks
+                .warnings()
+                .iter()
+                .any(|warning| warning.message.contains("these caps do nothing"))
+        );
+    }
+
+    #[test]
     fn the_transfer_table() {
         let table = r#"
 [attestors.ci]
@@ -3706,8 +3962,12 @@ test = ["crates/*/Cargo.toml"]
             parse_duration("10m"),
             Some(std::time::Duration::from_mins(10))
         );
+        assert_eq!(
+            parse_duration("2h"),
+            Some(std::time::Duration::from_hours(2))
+        );
         assert_eq!(parse_duration("s"), None);
-        assert_eq!(parse_duration("5h"), None);
+        assert_eq!(parse_duration("5d"), None);
         assert_eq!(parse_duration("-1s"), None);
     }
 }

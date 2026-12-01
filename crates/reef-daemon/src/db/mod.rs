@@ -33,6 +33,7 @@ mod artifacts;
 pub(crate) mod automatic;
 mod base_cache;
 pub(crate) mod batches;
+pub(crate) mod charges;
 pub(crate) mod comments;
 pub(crate) mod conflict_assignments;
 mod evidence;
@@ -56,6 +57,7 @@ pub use artifacts::{
     ARTIFACT_DIGEST_LEN, ARTIFACT_EVIDENCE_IDS, ArtifactRow, ArtifactState, PlannedArtifact,
     index_artifacts_in,
 };
+pub use charges::{Owner, SpendRows};
 pub use conflict_assignments::{
     AssignmentEventRow, AssignmentFilter, AssignmentRow, OPEN_ASSIGNMENT_STATES, OwnerColumns,
     TierColumns,
@@ -108,7 +110,8 @@ pub use lifecycle::{
 /// `0030_inbox_marks` (R3.33), `0031_inbox_raises` (R3.39),
 /// `0032_paired_devices` (R3.40), `0033_landing_priority` (R3.21),
 /// `0036_explain_indexes` (R3.37; `0034` and `0035` are the sibling tickets'
-/// slots) and `0039_assignment_web_session` (R3.35).
+/// slots), `0038_compute_charges` (R3.20) and `0039_assignment_web_session`
+/// (R3.35).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -224,6 +227,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0036_explain_indexes",
         include_str!("migrations/0036_explain_indexes.sql"),
+    ),
+    (
+        "0038_compute_charges",
+        include_str!("migrations/0038_compute_charges.sql"),
     ),
     (
         "0039_assignment_web_session",
@@ -1020,6 +1027,7 @@ mod tests {
                 "0032_paired_devices",
                 "0033_landing_priority",
                 "0036_explain_indexes",
+                "0038_compute_charges",
                 "0039_assignment_web_session"
             ]
         );
@@ -1082,6 +1090,7 @@ mod tests {
                 "0032_paired_devices",
                 "0033_landing_priority",
                 "0036_explain_indexes",
+                "0038_compute_charges",
                 "0039_assignment_web_session"
             ]
         );

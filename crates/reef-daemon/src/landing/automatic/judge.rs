@@ -20,6 +20,7 @@ use crate::daemon::AppState;
 use crate::db::{JobRow, JobState, LifecycleRow};
 use crate::error::Advise as _;
 use crate::landing::batch::{AGENT, Ask, job_groups, submit_needs};
+use crate::landing::budget::Spend;
 use crate::landing::priority::{Priority, Stage, effective, job_priority};
 use crate::landing::{
     Decided, Gate, JudgeContext, Judged, LandRequest, LandingError, Outcome, Reason,
@@ -32,13 +33,14 @@ use reef_lib::jj::land::LandTarget;
 /// The automatic status's reason while a help request holds it (R3.32).
 pub(crate) const HELP_REASON: &str = "help";
 
-/// The open jobs the service may still ask for in a repository.
-pub(super) struct Budget {
+/// The open jobs the service may still ask for in a repository (R3.45's
+/// `MAX_OPEN_JOBS`).
+pub(super) struct Slots {
     open: usize,
 }
 
-impl Budget {
-    pub(super) fn new(state: &AppState, repo: RepoId, proposals: &[LifecycleRow]) -> Budget {
+impl Slots {
+    pub(super) fn new(state: &AppState, repo: RepoId, proposals: &[LifecycleRow]) -> Slots {
         let commits: HashSet<&str> = proposals.iter().map(|row| row.commit_id.as_str()).collect();
         let open = state
             .db
@@ -54,7 +56,7 @@ impl Budget {
                         .is_some_and(|commit| commits.contains(commit))
             })
             .count();
-        Budget { open }
+        Slots { open }
     }
 }
 
@@ -66,6 +68,9 @@ pub(super) struct Judging<'a> {
     pub(super) settings: Settings,
     pub(super) key: &'a str,
     pub(super) claimed: Option<Timestamp>,
+    /// What the repository's caps found spent in this pass, read once for
+    /// every stack it judges (R3.20).
+    pub(super) spend: Option<&'a Spend>,
 }
 
 /// What one member's verdict asks of the service.
@@ -118,7 +123,7 @@ impl Judging<'_> {
         &mut self,
         head: &str,
         members: &[StackMember],
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Vec<(String, Status)> {
         self.state
             .automatic
@@ -160,7 +165,7 @@ impl Judging<'_> {
             }
             Ok(Gate::Judged(judgment)) => judgment,
             Err(error) => {
-                return Box::pin(self.refused(head, &head_commit, members, &error, budget)).await;
+                return Box::pin(self.refused(head, &head_commit, members, &error, slots)).await;
             }
         };
         let mut verdicts: Vec<(String, String, Option<String>, Verdict, Priority)> = Vec::new();
@@ -206,6 +211,7 @@ impl Judging<'_> {
                         &reason,
                         row.message.clone().unwrap_or_default(),
                         judged.as_deref(),
+                        target.change.as_str(),
                         &commit,
                     );
                     if matches!(reason.as_str(), "conflicted" | "empty" | "destination") {
@@ -250,7 +256,7 @@ impl Judging<'_> {
                 }
                 Verdict::Blocked(status) => *status,
                 Verdict::Lacks(needs) => {
-                    self.lacks(&change, &commit, tree.as_deref(), &priority, needs, budget)
+                    self.lacks(&change, &commit, tree.as_deref(), &priority, needs, slots)
                 }
             };
             status.priority = priority.base();
@@ -278,7 +284,7 @@ impl Judging<'_> {
                     Some(target) => {
                         let below: Vec<LandTarget> =
                             targets[..index].iter().flatten().cloned().collect();
-                        self.own_checks(&target, below, request.person_waits, budget)
+                        self.own_checks(&target, below, request.person_waits, slots)
                             .await
                     }
                     None => Vec::new(),
@@ -433,7 +439,7 @@ impl Judging<'_> {
         head_commit: &str,
         members: &[StackMember],
         error: &LandingError,
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Vec<(String, Status)> {
         let (named, reason) = match error {
             LandingError::Amended { change, .. } => (Some(change.clone()), "amended"),
@@ -486,7 +492,7 @@ impl Judging<'_> {
         if named.is_some() && at > 0 {
             let below = &members[..at];
             let new_head = below[at - 1].change.as_str().to_owned();
-            out.extend(Box::pin(self.judge(&new_head, below, budget)).await);
+            out.extend(Box::pin(self.judge(&new_head, below, slots)).await);
         }
         out
     }
@@ -499,11 +505,12 @@ impl Judging<'_> {
         target: &LandTarget,
         below: Vec<LandTarget>,
         person_waits: bool,
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Vec<String> {
         let context = JudgeContext {
             below,
             person_waits,
+            budget: true,
             ..JudgeContext::default()
         };
         let Ok(LandVerdict::Block {
@@ -515,7 +522,7 @@ impl Judging<'_> {
             return Vec::new();
         };
         let found = requirements(&judged.evaluation);
-        if !found.failed.is_empty() || found.missing.is_empty() {
+        if !found.failed.is_empty() || found.missing.is_empty() || !found.budget.is_empty() {
             return Vec::new();
         }
         self.lacks(
@@ -524,7 +531,7 @@ impl Judging<'_> {
             judged.tree.as_deref(),
             &judged.priority,
             found.missing,
-            budget,
+            slots,
         )
         .jobs
     }
@@ -535,6 +542,7 @@ impl Judging<'_> {
         reason: &str,
         message: String,
         judged: Option<&Judged>,
+        change: &str,
         commit: &str,
     ) -> Verdict {
         let mut status = Status::new(State::Needs, commit);
@@ -544,6 +552,15 @@ impl Judging<'_> {
             && let Some(judged) = judged
         {
             let found = requirements(&judged.evaluation);
+            if !found.budget.is_empty() {
+                let status = self.budget_status(judged, &found, change, status);
+                let mut needs = found.budget;
+                needs.extend(found.failed);
+                needs.extend(found.missing);
+                needs.extend(found.signoffs);
+                needs.extend(found.rules);
+                return Verdict::Blocked(Box::new(status.with_missing(needs)));
+            }
             if found.failed.is_empty() && !found.other && !found.missing.is_empty() {
                 return Verdict::Lacks(found.missing);
             }
@@ -573,6 +590,58 @@ impl Judging<'_> {
         Verdict::Blocked(Box::new(status))
     }
 
+    /// A member's status when a `[budgets]` cap is spent (R3.20): the
+    /// rule's message, the raise a person can run, and when the windowed
+    /// caps reopen.
+    fn budget_status(
+        &self,
+        judged: &Judged,
+        found: &Requirements,
+        change: &str,
+        mut status: Status,
+    ) -> Status {
+        status.state = State::Budget;
+        status.message = judged
+            .evaluation
+            .rules
+            .iter()
+            .find(|rule| rule.name == reef_policy::BUDGET_RULE)
+            .map(|rule| rule.message.clone())
+            .unwrap_or_default();
+        let proposal_held = found.budget.iter().any(|need| {
+            need.kind == BUDGET_NEED && need.target == reef_policy::Cap::Proposal.as_str()
+        });
+        if !proposal_held {
+            status
+                .message
+                .push_str("; it reopens as earlier jobs leave the last 24 hours");
+        }
+        let mut next: Vec<String> = [
+            "reef", "evidence", "add", "--kind", "budget", "--result", "pass", "--actor", "human",
+            "-r",
+        ]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+        next.push(change_revision(change));
+        if self
+            .settings
+            .budgets
+            .is_some_and(|caps| caps.presence == reef_policy::Presence::UserVerified)
+        {
+            next.push("--verified".to_owned());
+        }
+        status.next = next;
+        if let (Some(caps), Some(spend)) = (self.settings.budgets, self.spend)
+            && let Some(at) = spend.reopens_at(&caps, change)
+        {
+            let wait = at.0.saturating_sub(self.state.executor.now().0);
+            let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0)).max(RETRY);
+            status.retry_at = Some(Instant::now() + wait);
+        }
+        status
+    }
+
     /// The status of a member that lacks `[[require]]` pairs only: asked
     /// for, unless the destination does not ask, no executor answers, the
     /// repository has its share open, or the pair failed twice for want of
@@ -588,7 +657,7 @@ impl Judging<'_> {
         tree: Option<&str>,
         priority: &Priority,
         needs: Vec<Need>,
-        budget: &mut Budget,
+        slots: &mut Slots,
     ) -> Status {
         let mut status = Status::new(State::Waiting, commit);
         let now = Timestamp::now();
@@ -711,7 +780,7 @@ impl Judging<'_> {
                 .filter(|need| submit.contains(&need.kind))
                 .cloned()
                 .collect();
-            if budget.open + submit.len() > MAX_OPEN_JOBS {
+            if slots.open + submit.len() > MAX_OPEN_JOBS {
                 status.state = if open.is_empty() {
                     State::Pending
                 } else {
@@ -724,6 +793,7 @@ impl Judging<'_> {
                 status.retry_at = Some(Instant::now() + RETRY);
                 return status.with_missing(needs);
             }
+            let charged = [change.to_owned()];
             let ask = Ask {
                 repo: self.repo,
                 tree,
@@ -731,12 +801,13 @@ impl Judging<'_> {
                 change,
                 priority: job_priority,
                 queue_timeout: None,
+                charged: &charged,
             };
             for (kind, submitted) in submit_needs(self.state, &ask, &wanted) {
                 match submitted {
                     Ok((job, created)) => {
                         if created {
-                            budget.open += 1;
+                            slots.open += 1;
                         }
                         open.push(job.id);
                     }
@@ -852,6 +923,8 @@ struct Requirements {
     failed: Vec<Need>,
     missing: Vec<Need>,
     signoffs: Vec<Need>,
+    /// The caps `builtin:budget` finds spent, R3.20.
+    budget: Vec<Need>,
     /// Rules that block with no evidence or sign-off to ask for.
     rules: Vec<Need>,
     other: bool,
@@ -863,12 +936,16 @@ pub(crate) const SIGNOFF_NEED: &str = "signoff";
 /// asks for no evidence or sign-off (`[[forbid]]`, `[limits]`, `[[rule]]`,
 /// a built-in, or any rule that could not be evaluated), targeted at it.
 pub(crate) const RULE_NEED: &str = "rule";
+/// The kind of a spent cap's need in a status's `missing` (R3.20): targeted
+/// at the cap, `proposal`, `agent` or `repository`.
+pub(crate) const BUDGET_NEED: &str = reef_policy::BUDGET_KIND;
 
 fn requirements(evaluation: &Evaluation) -> Requirements {
     let mut found = Requirements {
         failed: Vec::new(),
         missing: Vec::new(),
         signoffs: Vec::new(),
+        budget: Vec::new(),
         rules: Vec::new(),
         other: false,
     };
@@ -885,6 +962,10 @@ fn requirements(evaluation: &Evaluation) -> Requirements {
             }
             RuleKind::Require if !rule.missing.is_empty() => {
                 found.missing.extend(rule.missing.iter().cloned());
+            }
+            RuleKind::Builtin if rule.name == reef_policy::BUDGET_RULE => {
+                found.budget.extend(rule.missing.iter().cloned());
+                found.other = true;
             }
             // A sign-off a rule still needs, its own or built in (the
             // owners' on a policy file, a resolution's approval): one need

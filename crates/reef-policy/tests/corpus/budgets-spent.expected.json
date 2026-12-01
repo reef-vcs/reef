@@ -1,0 +1,146 @@
+{
+  "cost": 0,
+  "decision": "block",
+  "diagnostics": [],
+  "input": {
+    "conflicted": false,
+    "evidence": 1,
+    "evidence_ignored": 0,
+    "lines_added": 3,
+    "lines_removed": 1,
+    "paths": 1,
+    "provenance": 0,
+    "resolutions": 0
+  },
+  "rules": [
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:input",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:conflicts",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:description",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:policy-file",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:owners",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:resolution",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "its compute budget is spent: proposal 1h of 1h, repository 4h of 4h; a person raises it for this tree: reef evidence add --kind budget --result pass --actor human -r b1",
+      "missing": [
+        {
+          "attestors": [],
+          "evidence_ids": [],
+          "kind": "budget",
+          "rejected": [],
+          "rejected_total": 0,
+          "target": "proposal"
+        },
+        {
+          "attestors": [],
+          "evidence_ids": [],
+          "kind": "budget",
+          "rejected": [],
+          "rejected_total": 0,
+          "target": "repository"
+        }
+      ],
+      "name": "builtin:budget",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": {
+        "count": 1,
+        "groups": [],
+        "have": 0,
+        "identities": [],
+        "kinds": [
+          "budget"
+        ],
+        "presence": "none",
+        "signed_by": []
+      },
+      "status": "unsatisfied"
+    },
+    {
+      "evidence_ids": [
+        "ev-ci"
+      ],
+      "failed": [],
+      "kind": "require",
+      "message": "",
+      "missing": [],
+      "name": "checks",
+      "paths": [
+        "src/lib.rs"
+      ],
+      "paths_total": 1,
+      "signoff": null,
+      "status": "satisfied"
+    }
+  ],
+  "sha256": "15a45436b6bdb4a7f422cf23c40f59450048198fc011aaf8b82333684271ec03",
+  "version": 1
+}

@@ -140,6 +140,12 @@ paths = ["hotfix/**"]                      # optional; with except, as [[conflic
 when = '!change.description.startsWith("wip")'   # optional: a change condition
 add = 50                                   # -1000 to 1000
 
+[budgets]                                  # executor time the landing service may ask for (R3.20, landing.md#compute-budgets)
+proposal = "2h"                            # one proposal, over its round: every revision, and its share of each batch that tested it
+agent = "8h"                               # one agent's proposals, over the last 24 hours
+repository = "24h"                         # the repository's proposals, over the last 24 hours
+presence = "none"                          # none | user_verified: what a person's raise (kind `budget`) needs; default none
+
 [[rule]]                                   # anything else, in CEL
 name = "provenance"
 when = 'change.files.size() > 0'           # optional: false makes it not apply
@@ -316,6 +322,36 @@ attestors = ["ci"]
 
 To try a table offline, run `reef policy check --input FILE` with a `targets` list in the input, as `reef schema policy input` describes.
 
+## Compute budgets
+
+A `[budgets]` table (R3.20, [ADR 0103](adr/0103-compute-budgets.md)) caps the executor time the landing service asks for. It charges only the jobs the landing service asks executors for, as `reef-landing`: a proposal's own checks (R3.45) and a batch's trial (R3.14), every retry included. A job submitted by hand (`reef job submit`, `SubmitJob`) is never charged and never refused (S-331).
+
+The time is the daemon's own measure: a job's `elapsed_ms`, the sum over its attempts from each claim to its end, and a running attempt's time so far, on the queue's clock. Queued time is not charged, and the executor's reported `usage` is never read: it is the executor's word (S-332). A batch's trial is charged to every member of the prefix it tested, and its time is shared equally among them, so the members' shares add up to what the repository pays.
+
+- `proposal`: one change's current round, every revision of it, and its share of each batch that tested it. A new round (proposing a withdrawn or declined change again) starts at zero, so an agent can withdraw and re-propose to reset the proposal cap; the agent and repository caps still bind, and a destination that sets only a `proposal` cap is bounded by the jobs already open (S-329).
+- `agent`: one agent's proposals over the last 24 hours. The agent is the proposal's agent label (`lifecycle.proposed_by_agent`); without one, `session:<id>` for a proposal whose actor is an agent; a person's proposal has none, and no agent cap applies to it. The label is declared, so an agent can change it or propose from a new session to escape its cap; the repository cap still binds (S-329).
+- `repository`: every charged job in the repository over the last 24 hours.
+- `presence`: what a person's raise needs, `none` or `user_verified`, as everywhere else.
+
+Durations are `"<n>m"` or `"<n>h"`, from `"1m"` to `"1000h"`. A key that is absent sets no cap; a table that sets none loads with a warning. Under `[landing] checks = "proposal"` the landing service asks executors for nothing, so `[budgets]` does nothing there and loads with a warning. The window is rolling: a job counts while it is open or finished less than 24 hours ago, so a held proposal reopens as old jobs age out, not at midnight. The caps are the destination's, as every gate rule: the repository's usage is compared with the destination's `repository` cap, so two destinations with different caps each judge their own proposals by their own.
+
+A cap is **spent** when the time charged reaches it. `builtin:budget` then holds the change at the gate and in its automatic status:
+
+| Where | What happens |
+| --- | --- |
+| R3.45, the proposal's own jobs | No new job is asked for; its status is `budget`. Jobs it already asked for still run. |
+| R3.45, a member below a waiting head | No new job is asked for it. |
+| The gate (`reef land`, the automatic service queueing) | Blocked, reason `policy`; `reef land` exits 5. |
+| `reef policy eval` | The same `builtin:budget` result, so an agent learns why before it asks. |
+| A batch already formed, its trials and bisection | Unchanged: work in flight finishes, and its evaluations do not measure the budget. |
+| Jobs by hand | Unchanged. |
+
+A person lifts every cap for one tree with `budget` evidence on that tree: kind `budget`, result `pass`, a bound key with actor `human` and a `person` identity, and `[budgets] presence` when it asks for one. It is not a sign-off (R3.21's `signoff_kinds` does not include it), it covers one tree, so a new revision needs a new raise, and it is the only way to reopen a spent proposal cap. Owners raise the caps for everyone by editing `[budgets]`, which lands alone.
+
+`builtin:budget` reports the figures: `proposal 12m of 2h, agent beta 1h 5m of 8h, repository 3h of 24h`, only the caps set and the agent part only when there is one. A spent cap with a raise reads `spent (proposal 2h 4m of 2h); raised for this tree by alice`; without one the rule is unsatisfied, `missing` names each spent cap as a need of kind `budget` and target `proposal`, `agent` or `repository`, and its message is the raise to run. The rule is reported only when the policy has `[budgets]`, so every policy without the table evaluates as before. `reef policy eval -r <change>` shows the numbers the daemon measured, and `reef policy eval --input-json` shows them as the input (`budget.measured` is false where no daemon measured it). To see numbers before a cap is spent, add a free rule such as `expr = 'budget.proposal_ms < 3600000'` with a message.
+
+A spent **proposal** cap is needs-you-now in the triage inbox, since only a person can lift it ([inbox](inbox.md)). A spent **agent** or **repository** cap is watching: it reopens by itself as jobs leave the window, and a spent repository cap holds every proposal in the repository (S-333).
+
 ## Free rules
 
 `[[rule]]`'s `when` (optional) and `expr` are CEL over the whole input. `when` false: `not_applicable`. `expr` true: `satisfied`; false: `unsatisfied` with the rule's `message`; any other value, or any error at run time: `error`, with the error's text. The `when` of a `[[require]]`, `[[forbid]]` or `[[signoff]]` works the same way: one that errors, or yields anything but a boolean, makes its rule `error`.
@@ -332,6 +368,7 @@ What a policy sees about one change, built by the daemon. `reef schema policy in
 | `groups` | the policy's `[groups]`, from name to members as written |
 | `batch` | at landing only (R3.14): `{id, size, position, tree, commit}`, the batch the change lands in, its position from 1, and the tested tree and the trial commit carrying it (empty when none was needed); empty at the gate, in `reef policy eval` and in simulation |
 | `stack` | the stack being judged (R3.24), bottom first: `{size, position, changes}`, each change `{id, commit, tree, position, conflicted, paths, paths_total, records, sessions, client_sessions, agents, models, actors}`. `paths` is sorted and at most 10,000, with `paths_total` counting them all; `records` is 0 when Reef recorded no author, and 0 for a stack member whose records Reef could not all read; the lists are the distinct values of those records, sorted. `EvaluatePolicy` without `stack` reports a one-change stack here; simulation leaves it empty, which the evaluator reads as a stack of one |
+| `budget` | what the landing service has spent on the change (R3.20, [Compute budgets](#compute-budgets)): `{measured, proposal_ms, agent, agent_ms, repository_ms}`, the change's round, the agent it counts against (a label, `session:<id>`, or empty for a person's proposal), and the agent's and the repository's time over the last 24 hours, in milliseconds. `measured` is true in `reef policy eval`, at the gate and in the automatic service when the policy has `[budgets]` or reads `budget`, and false in a batch's tested evaluation, in simulation and by default |
 
 A `key` is `{id, status, identity, identity_id, identity_kind, actor, agent, session, presence, passkey, passkey_origin, custody, authority, issuer_kind, oidc_issuer, oidc_subject}`: `status` one of `unbound`, `bound`, `expired`, `revoked`, `invalid`, judged at the object's witness time; `identity_kind` `person` or `ci`; `actor` `human`, `agent` or `executor`; `presence` the key's effective presence under this policy, `none` or `user_verified` ([Pinned passkeys](#pinned-passkeys)), set before any rule or CEL expression reads it; `passkey` the fingerprint of the passkey that verified a `user_verified` key and `passkey_origin` the origin its touch ran at, both empty otherwise; `issuer_kind` `reef-daemon`, or `sigstore` for a keyless key, whose `oidc_issuer` and `oidc_subject` are its Fulcio certificate's (empty otherwise).
 
@@ -343,7 +380,7 @@ A `key` is `{id, status, identity, identity_id, identity_kind, actor, agent, ses
 - **`transfer`** (R3.15): what a landing's tested evaluation offers for `[[transfer]]`; CEL does not read it ([Evidence transfer](#evidence-transfer)).
 - **`targets`** (R3.19): each `[targets]` kind's target set on the tree the evidence is about; CEL does not read it ([Targets](#targets)).
 - **`change.state` and `landing`** (R3.13). `change.state` is the change's lifecycle state (`draft`, `proposed`, `queued`, `landed`, `declined`, `withdrawn`, `superseded`); inside a landing it is `queued`. `landing` is `{destination, destination_commit, rebased, overlap, overlap_total}`: the bookmark the change lands onto, its head, whether the change is rebased onto it (false for a fast-forward), and the paths both the change and the destination changed since the change's parents (at most 1,000, sorted). `reef policy eval` fills it from a preview onto the policy revision (`trunk()` by default, or `trunk()` for `--policy-file`); `reef policy simulate` judges each landing on its own tree (`rebased: false`).
-- **What later tickets add**, each a new field the static check learns: `budget` (R3.20). A policy that names a field this Reef does not know is `invalid_policy`, so a policy written for a later Reef fails closed on an earlier one: **upgrade daemons before policies**.
+- **`budget`** (R3.20): what the landing service has spent on the change ([Compute budgets](#compute-budgets)); `measured` is false in a batch's evaluations and in simulation. A policy that names a field or table this Reef does not know is `invalid_policy`, so a policy written for a later Reef fails closed on an earlier one: **upgrade daemons before policies**.
 
 ## CEL
 
@@ -358,7 +395,7 @@ Reef adds four functions, all pure:
 | `all_glob(paths, patterns)` | every path matches some pattern |
 | `matching(paths, patterns)` | the paths that match, in order |
 
-Each expression sees some of the variables: a `[[require]]`, `[[forbid]]`, `[[signoff]]`, `[[independent_tests]]` or `[[rule]]` expression sees `change`, `evidence`, `provenance`, `landing`, `batch`, `stack` and `groups`; an attestor set's `when` sees `e` and `groups`; a `[[conflicts.rule]]`'s `when` sees `conflict` (`{change_id, paths, sides: [{change_id, identity, agent}]}`) and `groups`.
+Each expression sees some of the variables: a `[[require]]`, `[[forbid]]`, `[[signoff]]`, `[[independent_tests]]` or `[[rule]]` expression sees `change`, `evidence`, `provenance`, `landing`, `batch`, `stack`, `budget` and `groups`; an attestor set's `when` sees `e` and `groups`; a `[[conflicts.rule]]`'s `when` sees `conflict` (`{change_id, paths, sides: [{change_id, identity, agent}]}`) and `groups`.
 
 ### The static check
 
@@ -404,6 +441,8 @@ Every rule is evaluated and reported, so a blocked change sees every reason at o
 
 ### Built-in rules
 
+**`builtin:budget`** (R3.20) is reported only when the destination's policy has `[budgets]`, right after `builtin:resolution`, and every policy without the table evaluates as before. It is `not_applicable` where the daemon did not measure the budget (a batch's tested evaluation, simulation); otherwise it names the figures, or, when a cap is spent and no person raised the tree, it is unsatisfied with a need per spent cap and the raise it needs (kind `budget`) ([Compute budgets](#compute-budgets)).
+
 **`builtin:resolution`** (R3.28) applies to a change with a resolution whose landing needs approval (`change.resolutions[].approval`: an `approve` or `ask` conflict, or one resolved while it waited for a person, by anyone but a person). It is satisfied by one `signoff` evidence on the change's tree from any person: `pass`, a bound key with actor `human` certified for a `person` identity, as `[[signoff]]` counts them (an agent's sign-off never does). A repository that wants particular approvers adds its own area: `[[signoff]]` with `when = 'change.resolutions.exists(r, r.approval)'` and its `groups`. In a stack, a sign-off on a member above counts, as for every sign-off.
 
 ## Simulating a policy
@@ -435,6 +474,24 @@ reef policy simulate --no-baseline -o json            # the proposed policy's de
 - **Output.** Text lists the landings the proposed policy blocks (`--all`: every landing) with each unmet rule's reason, then a summary ("20 landings: 7 would have been blocked (3 newly, 4 also by the baseline; 5 only for missing evidence); 13 allowed") and how many landings each rule blocked. JSON has every landing with both decisions, the outcome, the unmet rules and the cost, and `truncated` when `--limit` stopped short; `--evaluations` adds each landing's full evaluations. It exits 0 whatever it reports.
 
 ## Recipes
+
+A person looks at an expensive proposal: a sign-off from a maintainer once a change's own round passes an hour of executor time.
+
+```toml policy
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[groups]
+maintainers = ["alice", "bob"]
+
+[[signoff]]
+name = "expensive"
+paths = ["**"]
+when = 'budget.measured && budget.proposal_ms > 3600000'
+groups = ["maintainers"]
+```
 
 A solo developer trusting their own machine: evidence from this daemon's executor, signing for them, certified by this daemon's authority (`reef identity authority show` prints its key id).
 
@@ -704,6 +761,6 @@ message = "a stack lands one area at a time"
 
 ## Upgrading
 
-The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's budgets) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies.
+The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's `[budgets]`) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies.
 
 CEL runs on cel-rust pinned to an exact version, since each of its minor releases has changed its API and could change what an expression evaluates to. An upgrade is its own change that runs `reef-policy`'s corpus (`crates/reef-policy/tests/corpus/`).

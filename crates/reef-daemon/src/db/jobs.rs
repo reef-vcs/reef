@@ -776,7 +776,8 @@ impl Db {
     }
 
     /// Deletes the jobs of `repo` that finished before `before`, with their
-    /// `job_evidence` rows, 1,000 per transaction. Returns how many went.
+    /// `job_evidence` and `compute_charges` rows, 1,000 per transaction.
+    /// Returns how many went.
     pub fn delete_finished_jobs(&self, repo: RepoId, before: Timestamp) -> Result<u64, DbError> {
         let mut deleted = 0u64;
         loop {
@@ -794,10 +795,14 @@ impl Db {
                 let mut evidence = tx.prepare_cached(
                     "DELETE FROM job_evidence WHERE repo_id = ?1 AND job_id = ?2",
                 )?;
+                let mut charges = tx.prepare_cached(
+                    "DELETE FROM compute_charges WHERE repo_id = ?1 AND job_id = ?2",
+                )?;
                 let mut job =
                     tx.prepare_cached("DELETE FROM jobs WHERE repo_id = ?1 AND id = ?2")?;
                 for id in &ids {
                     evidence.execute(params![repo, id])?;
+                    charges.execute(params![repo, id])?;
                     job.execute(params![repo, id])?;
                 }
                 Ok(ids.len())

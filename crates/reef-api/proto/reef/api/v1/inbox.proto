@@ -146,6 +146,9 @@ enum InboxReason {
   INBOX_REASON_IN_REVIEW = 9;
   // Watching: an instruction pending, delivered or running.
   INBOX_REASON_IN_FLIGHT = 10;
+  // Needs you now: a proposal whose own compute budget is spent (R3.20); a
+  // person raises it.
+  INBOX_REASON_BUDGET = 11;
 }
 
 // Which bucket an item is in.

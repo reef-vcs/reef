@@ -20,6 +20,7 @@
 
 pub(crate) mod automatic;
 mod batch;
+pub(crate) mod budget;
 mod history;
 pub(crate) mod instruct;
 pub mod messages;
@@ -710,6 +711,10 @@ pub(crate) struct JudgeContext {
     /// differ between them; [`judge_with`] adds the submitted tree's
     /// evidence. `None` everywhere else.
     pub(crate) transfer: Option<reef_policy::Transfer>,
+    /// Whether the input's budget is measured (R3.20): the gate's
+    /// judgments, when the policy has `[budgets]` or reads `budget`; false
+    /// in a batch's evaluations, which finish whatever was spent.
+    pub(crate) budget: bool,
 }
 
 /// What judging a change found.
@@ -911,6 +916,18 @@ pub(crate) async fn judge_with(
         policy_input::read_provenance(state, repo, &change.change.id)
             .await
             .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+    // R3.20: what the landing service has spent on the change's round, its
+    // agent and the repository, measured once before the evaluation.
+    let policy_bytes = policy_file
+        .as_ref()
+        .and_then(|file| file.bytes.as_ref().ok())
+        .map(Vec::as_slice);
+    let budget = if context.budget && budget::applies(state, policy_bytes) {
+        budget::measure(state, repo, &change.change.id)
+            .map_err(|error| LandingError::Input(ErrorChain(&error).to_string()))?
+    } else {
+        reef_policy::Budget::default()
+    };
     let tree = change.tree_id.clone();
     let landing = context
         .landing
@@ -943,6 +960,7 @@ pub(crate) async fn judge_with(
                 },
                 transfer,
                 targets,
+                budget,
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);
@@ -1675,6 +1693,7 @@ pub(crate) async fn decide(
         &who,
         &JudgeContext {
             person_waits: request.person_waits,
+            budget: true,
             ..JudgeContext::default()
         },
     )
@@ -2268,6 +2287,7 @@ pub(crate) async fn judge_stack(
     let who = requester(state, request);
     let context = JudgeContext {
         policy,
+        budget: true,
         ..JudgeContext::default()
     };
     let (decided, _) = judge_slots(state, repo, &slots, destination, &who, &context).await?;

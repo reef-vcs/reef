@@ -123,6 +123,7 @@ pub(crate) enum Reason {
     ConflictBlocked,
     Returned,
     NoExecutor,
+    Budget,
     Attention,
     Confirm,
     InReview,
@@ -131,13 +132,14 @@ pub(crate) enum Reason {
 
 impl Reason {
     #[cfg(test)]
-    pub(crate) const ALL: [Reason; 10] = [
+    pub(crate) const ALL: [Reason; 11] = [
         Reason::Help,
         Reason::Signoff,
         Reason::ConflictUnowned,
         Reason::ConflictBlocked,
         Reason::Returned,
         Reason::NoExecutor,
+        Reason::Budget,
         Reason::Attention,
         Reason::Confirm,
         Reason::InReview,
@@ -159,6 +161,7 @@ impl Reason {
             Reason::ConflictBlocked => v1::InboxReason::ConflictBlocked,
             Reason::Returned => v1::InboxReason::Returned,
             Reason::NoExecutor => v1::InboxReason::NoExecutor,
+            Reason::Budget => v1::InboxReason::Budget,
             Reason::Attention => v1::InboxReason::Attention,
             Reason::Confirm => v1::InboxReason::Confirm,
             Reason::InReview => v1::InboxReason::InReview,
@@ -341,6 +344,11 @@ fn proposal_item(repo: RepoId, reason: Reason, entry: v1::ProposalEntry) -> Item
         .unwrap_or_default();
     let next = match reason {
         Reason::NoExecutor => vec!["reef".into(), "executor".into(), "run".into()],
+        Reason::Budget => entry
+            .automatic
+            .as_ref()
+            .map(|status| status.next.clone())
+            .unwrap_or_default(),
         _ => Vec::new(),
     };
     Item {

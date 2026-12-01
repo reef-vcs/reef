@@ -1102,6 +1102,7 @@ impl PolicyService for PolicyHandler {
             text => text.to_owned(),
         };
         let from_request = !request.policy.is_empty();
+        let measured = request.at_operation.is_empty();
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let mut texts = vec![revision.clone()];
             if !from_request {
@@ -1186,6 +1187,12 @@ impl PolicyService for PolicyHandler {
         };
         let targets = targets_of(state, repo_id, read.tree_id.as_deref(), target_bytes).await;
         let (provenance, provenance_ignored) = self.provenance(repo_id, &read.change.id).await?;
+        let budget = if measured {
+            crate::landing::budget::measure(state, repo_id, &read.change.id)
+                .map_err(|error| status(PolicyError::Task(error.to_string())))?
+        } else {
+            reef_policy::Budget::default()
+        };
         let state = Arc::clone(&self.state);
         let request_policy = request.policy.clone();
         let include_input = request.include_input;
@@ -1220,6 +1227,7 @@ impl PolicyService for PolicyHandler {
                 stack,
                 transfer: reef_policy::Transfer::default(),
                 targets,
+                budget,
             };
             let policy = if from_request {
                 Source::Text(&request_policy)

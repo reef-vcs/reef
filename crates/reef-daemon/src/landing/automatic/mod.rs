@@ -28,7 +28,7 @@
 
 mod judge;
 
-pub(crate) use judge::SIGNOFF_NEED;
+pub(crate) use judge::{BUDGET_NEED, SIGNOFF_NEED};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +45,7 @@ use tokio::sync::Notify;
 
 use super::Reason;
 use super::batch::AGENT;
+use super::budget;
 use super::priority::{Waiting, effective};
 use crate::daemon::AppState;
 use crate::db::{JobState, LifecycleRow};
@@ -52,7 +53,7 @@ use crate::model::{RepoId, Timestamp};
 use crate::policy::Loaded;
 use crate::presence::{DaemonKey, PresenceHub, Report};
 use crate::service::policy as policy_input;
-use judge::{Budget, Judging};
+use judge::{Judging, Slots};
 
 /// The most open jobs the service keeps asked for in one repository.
 pub const MAX_OPEN_JOBS: usize = 32;
@@ -111,6 +112,9 @@ pub enum State {
     NoExecutor,
     /// A landing the service queued returned, and nothing changed since.
     Returned,
+    /// A cap of its destination's `[budgets]` is spent and no person raised
+    /// it for this tree (R3.20).
+    Budget,
 }
 
 impl State {
@@ -125,6 +129,7 @@ impl State {
             State::Needs => "needs",
             State::NoExecutor => "no_executor",
             State::Returned => "returned",
+            State::Budget => "budget",
         }
     }
 }
@@ -546,10 +551,18 @@ struct Destination {
 
 /// What the destination's policy says about automatic work.
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "what one destination's policy says, read once"
+)]
 struct Settings {
     requests: bool,
     automatic: bool,
     reads_destination: bool,
+    /// The destination's `[budgets]` (R3.20), when it has one.
+    budgets: Option<reef_policy::Budgets>,
+    /// Whether its expressions read `budget` (R3.20).
+    reads_budget: bool,
 }
 
 fn settings(state: &AppState, policy: Option<&policy_input::PolicyFile>) -> Option<Settings> {
@@ -559,6 +572,8 @@ fn settings(state: &AppState, policy: Option<&policy_input::PolicyFile>) -> Opti
             requests: policy.landing().checks == Checks::Batch,
             automatic: policy.landing().automatic,
             reads_destination: policy.reads_destination(),
+            budgets: policy.budgets().copied(),
+            reads_budget: policy.reads_budget(),
         }),
         Loaded::Invalid(_) => None,
     }
@@ -647,6 +662,7 @@ fn key(
     members: &[StackMember],
     policy: Option<&str>,
     destination: Option<&str>,
+    budget: &str,
 ) -> Result<String, String> {
     let mut hasher: Vec<u8> = Vec::with_capacity(4096);
     hasher.extend_from_slice(b"reef automatic key 1\n");
@@ -677,6 +693,8 @@ fn key(
             .map_err(|error| ErrorChain(&error).to_string())?;
         hasher.extend_from_slice(format!("{count} {newest}\n").as_bytes());
     }
+    hasher.extend_from_slice(budget.as_bytes());
+    hasher.extend_from_slice(b"\n");
     Ok(reef_policy::sha256_hex(&hasher))
 }
 
@@ -758,7 +776,8 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
     let mut statuses: HashMap<String, Status> = HashMap::new();
     let mut judged = 0usize;
     let mut more = false;
-    let mut budget = Budget::new(state, repo, &proposals);
+    let mut slots = Slots::new(state, repo, &proposals);
+    let mut spend: Option<budget::Spend> = None;
     // Each proposal's destination, and whether it lands automatically.
     let mut onto: HashMap<&str, (&str, bool)> = HashMap::new();
     for destination in &destinations {
@@ -822,6 +841,26 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
             let previous = before.get(&head);
             let sensitive =
                 settings.reads_destination || previous.is_some_and(|status| status.sensitive);
+            if (settings.budgets.is_some() || settings.reads_budget) && spend.is_none() {
+                match budget::Spend::read(state, repo) {
+                    Ok(found) => spend = Some(found),
+                    Err(error) => {
+                        tracing::warn!(repo = %repo, error = %ErrorChain(&error), "cannot read compute charges; judging without them");
+                    }
+                }
+            }
+            let budget_line = members
+                .iter()
+                .map(|member| match &spend {
+                    Some(spend) => spend.key_line(
+                        settings.budgets.as_ref(),
+                        settings.reads_budget,
+                        member.change.as_str(),
+                    ),
+                    None => "budget -".to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             let key = key(
                 state,
                 repo,
@@ -830,6 +869,7 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
                 sensitive
                     .then(|| destination.head.as_ref().map(CommitIdHex::as_str))
                     .flatten(),
+                &budget_line,
             )?;
             let names: Vec<&str> = members
                 .iter()
@@ -871,8 +911,9 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
                 settings,
                 key: &key,
                 claimed,
+                spend: spend.as_ref(),
             };
-            let found = judgment.judge(&head, &members, &mut budget).await;
+            let found = judgment.judge(&head, &members, &mut slots).await;
             for (name, status) in found {
                 statuses.insert(name, status);
             }
