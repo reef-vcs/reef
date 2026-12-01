@@ -2,23 +2,34 @@
 // through the web listener's allowlist, a person's at the conflict the page
 // showed, and the Answer box's, which is a comment. No passkey: these route
 // work and grant attempts, and landing a resolution still needs a sign-off.
+import type { Client } from "@connectrpc/connect";
 import { client, type Connection } from "../api/connection";
 import type { ReefError } from "../api/errors";
 import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
-import { ConflictService, type ConflictAssignment } from "../gen/reef/api/v1/conflicts_pb";
+import {
+  ConflictService,
+  type AssignConflictRequest,
+  type ConflictAssignment,
+} from "../gen/reef/api/v1/conflicts_pb";
 import { reverseHex, shortId } from "../ui/ids";
 
-/** What the page can send, and the Answer box's own write. */
-export type ActionName = "take" | "queue" | "allow" | "give-back" | "answer";
+/** The four API actions the page sends. */
+export type ActionName = "take" | "queue" | "allow" | "give-back";
+
+/**
+ * What the reducer is running. The Answer box's write is a comment, not one
+ * of the page's actions, so it gets a slot here and no `ActionName`.
+ */
+export type ActionSlot = ActionName | "answer";
 
 export type ActionState =
   | { kind: "idle" }
-  | { kind: "working"; action: ActionName }
-  | { kind: "done"; action: ActionName; words: string }
-  | { kind: "failed"; action: ActionName; error: ReefError };
+  | { kind: "working"; action: ActionSlot }
+  | { kind: "done"; action: ActionSlot; words: string }
+  | { kind: "failed"; action: ActionSlot; error: ReefError };
 
 export type ActionEvent =
-  | { type: "start"; action: ActionName }
+  | { type: "start"; action: ActionSlot }
   | { type: "done"; words: string }
   | { type: "failed"; error: ReefError }
   | { type: "reset" };
@@ -61,6 +72,47 @@ export function resolveCommand(assignment: ConflictAssignment): string {
   return `reef ws create --change ${change} --purpose "resolve ${shortId(change)}"`;
 }
 
+type Conflicts = Client<typeof ConflictService>;
+
+/** One `AssignConflict` for `facts` at `target`, carrying `attempts` only for the go-ahead. */
+async function assign(
+  conflicts: Conflicts,
+  facts: ActionFacts,
+  target: AssignConflictRequest["target"],
+  attempts?: number,
+): Promise<void> {
+  await conflicts.assignConflict({
+    repo: facts.repo,
+    assignment: facts.assignment.id,
+    expectedConflictId: facts.conflictId,
+    target,
+    actor: TransitionActor.HUMAN,
+    attempts,
+  });
+}
+
+/** The call for each action, as the page makes it; each resolves to its done words. */
+const CALLS: Record<ActionName, (conflicts: Conflicts, facts: ActionFacts) => Promise<string>> = {
+  take: async (conflicts, facts) => {
+    await assign(conflicts, facts, { case: "take", value: true });
+    return `You took it over. Resolve it in a workspace on its change: ${resolveCommand(facts.assignment)}`;
+  },
+  queue: async (conflicts, facts) => {
+    await assign(conflicts, facts, { case: "queue", value: true });
+    return "Queued for a resolver.";
+  },
+  allow: async (conflicts, facts) => {
+    await assign(conflicts, facts, { case: "allow", value: true }, facts.attempts);
+    return facts.attempts === undefined
+      ? "An agent may try it now."
+      : `Allowed ${String(facts.attempts)} more attempts.`;
+  },
+  "give-back": async (conflicts, facts) => {
+    await conflicts.releaseConflict({ repo: facts.repo, assignment: facts.assignment.id });
+    return "Given back to the queue.";
+  },
+};
+
 /**
  * The call for `action`, as the page makes it: the assignment, the conflict
  * shown, a person, and no workspace, priority or reason. Resolves to its done
@@ -71,38 +123,7 @@ export async function runAction(
   action: ActionName,
   facts: ActionFacts,
 ): Promise<string> {
-  const conflicts = client(connection, ConflictService);
-  if (action === "give-back") {
-    await conflicts.releaseConflict({
-      repo: facts.repo,
-      assignment: facts.assignment.id,
-    });
-    return "Given back to the queue.";
-  }
-  const target =
-    action === "take"
-      ? ({ case: "take", value: true } as const)
-      : action === "queue"
-        ? ({ case: "queue", value: true } as const)
-        : ({ case: "allow", value: true } as const);
-  await conflicts.assignConflict({
-    repo: facts.repo,
-    assignment: facts.assignment.id,
-    expectedConflictId: facts.conflictId,
-    target,
-    actor: TransitionActor.HUMAN,
-    attempts: action === "allow" ? facts.attempts : undefined,
-  });
-  switch (action) {
-    case "take":
-      return `You took it over. Resolve it in a workspace on its change: ${resolveCommand(facts.assignment)}`;
-    case "queue":
-      return "Queued for a resolver.";
-    default:
-      return facts.attempts === undefined
-        ? "An agent may try it now."
-        : `Allowed ${String(facts.attempts)} more attempts.`;
-  }
+  return CALLS[action](client(connection, ConflictService), facts);
 }
 
 /** A failed action's words: the daemon's hint, else its message. */
