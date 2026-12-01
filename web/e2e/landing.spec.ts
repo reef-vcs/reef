@@ -48,7 +48,11 @@ const region = (page: Page, name: string) =>
 const row = (page: Page, regionName: string, text: string) =>
   region(page, regionName).locator(".pipeline-row").filter({ hasText: text }).first();
 
-/** A workspace's change, described, proposed, with passing evidence on its tree. */
+/**
+ * A workspace's change, described, with passing evidence on its tree, then
+ * proposed. Evidence first: a proposal with none has the automatic service
+ * ask executors for it, and a land that finds that job still open waits.
+ */
 async function ready(
   reef: Reef,
   ws: Workspace,
@@ -58,9 +62,6 @@ async function ready(
 ) {
   await reef.edit(ws, { [file]: `${description}\n` });
   await reef.reef(["describe", "--workspace", ws.id, "-m", description], { agent: AGENT });
-  await reef.reef(["propose", "@", "--workspace", ws.id, "-m", "ready", "--actor", actor], {
-    agent: AGENT,
-  });
   await reef.reef(
     [
       "evidence",
@@ -76,6 +77,9 @@ async function ready(
     ],
     { agent: AGENT },
   );
+  await reef.reef(["propose", "@", "--workspace", ws.id, "-m", "ready", "--actor", actor], {
+    agent: AGENT,
+  });
 }
 
 async function land(reef: Reef, ws: Workspace, actor: "agent" | "human") {
