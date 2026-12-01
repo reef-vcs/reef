@@ -63,16 +63,24 @@ fn only_signoffs_missing(entry: &v1::ProposalEntry) -> bool {
             .all(|need| need.kind == crate::landing::automatic::SIGNOFF_NEED)
 }
 
+/// The caps `builtin:budget` finds spent on `status` (R3.20): each `budget`
+/// need's target, in the order the rule names them. The rule reports each
+/// cap once, so there is nothing to sort or dedup here.
+pub(super) fn budget_caps(status: &v1::AutomaticStatus) -> impl Iterator<Item = &str> {
+    status
+        .missing
+        .iter()
+        .filter(|need| need.kind == crate::landing::automatic::BUDGET_NEED)
+        .map(|need| need.target.as_str())
+}
+
 /// Its own compute budget is spent (R3.20): `builtin:budget` names a spent
 /// `proposal` cap, which only a person raises. An agent's or the
 /// repository's cap is watching, since it reopens by itself.
 fn proposal_budget_spent(entry: &v1::ProposalEntry) -> bool {
     automatic_state(entry) == Some(v1::AutomaticState::Budget)
         && entry.automatic.as_ref().is_some_and(|status| {
-            status.missing.iter().any(|need| {
-                need.kind == crate::landing::automatic::BUDGET_NEED
-                    && need.target == reef_policy::Cap::Proposal.as_str()
-            })
+            budget_caps(status).any(|cap| cap == reef_policy::Cap::Proposal.as_str())
         })
 }
 

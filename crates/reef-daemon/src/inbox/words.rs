@@ -64,18 +64,13 @@ pub(super) fn proposal(reason: Reason, entry: &v1::ProposalEntry) -> String {
         }
         Reason::NoExecutor => "Waiting for an executor: no executor claims its checks".to_owned(),
         Reason::Budget => {
-            let mut caps: Vec<String> = status
+            let caps: Vec<String> = status
                 .map(|status| {
-                    status
-                        .missing
-                        .iter()
-                        .filter(|need| need.kind == crate::landing::automatic::BUDGET_NEED)
-                        .map(|need| need.target.clone())
+                    super::rules::budget_caps(status)
+                        .map(str::to_owned)
                         .collect()
                 })
                 .unwrap_or_default();
-            caps.sort();
-            caps.dedup();
             format!("Its compute budget is spent ({})", list(&caps))
         }
         _ => in_review(entry),
@@ -137,10 +132,8 @@ fn in_review(entry: &v1::ProposalEntry) -> String {
         v1::AutomaticState::NoExecutor => "Waiting for an executor".to_owned(),
         v1::AutomaticState::Returned => "Came back from landing".to_owned(),
         v1::AutomaticState::Budget => {
-            let agent = status.missing.iter().any(|need| {
-                need.kind == crate::landing::automatic::BUDGET_NEED
-                    && need.target == reef_policy::Cap::Agent.as_str()
-            });
+            let agent = super::rules::budget_caps(status)
+                .any(|cap| cap == reef_policy::Cap::Agent.as_str());
             if agent {
                 "Held: its agent's compute budget is spent; it reopens by itself"
             } else {
