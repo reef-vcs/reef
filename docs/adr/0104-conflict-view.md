@@ -14,7 +14,7 @@ The web listener served READ RPCs and an allowlist of writes that did not includ
 
 **No new read RPC.** The page composes reads the web listener already serves: `GetConflictAssignment` (its events, 1,000 a request), `GetConflict` (`skip_snapshot`, 20 files with hunks), `ListComments` (help requests about the assignment) and `ExplainChanges` (instruction text, only when the conflict id changes). A composing RPC would fix the page's layout in the API, as ADR 0100 said of the pipeline. A closed conflict is read at its last conflicted commit (`assignment.commit_id`), so a resolution keeps its sides on screen for the reviewer.
 
-**Reads never snapshot.** A conflicted change is usually a live workspace's `@`, and a read that snapshotted it would record an operation that asks the page to read again. The page sets `skip_snapshot` on `GetConflict` and `ListChanges`.
+**Reads never snapshot.** A conflicted change is usually a live workspace's `@`, and a read that snapshotted it would record an operation that asks the page to read again. The page sets `skip_snapshot` on `GetConflict`.
 
 **One page, read live.** `/repos/<repo>/conflicts/<change>` reads on operations about its change (its commits, its assignment events, its comments) and on undo, one read in flight and at least 250 ms apart, with no poll and nothing in a hidden tab. It shows who resolves it (owner, queue place, tier with its source and error, attempts, go-ahead, open help requests with an answer box, history), each side and base with its source, attribution and provenance, and each conflicted file with every term's text per conflicted hunk. `?at=` shows the live-only notice, and a paired phone reads it without the buttons.
 
