@@ -2229,8 +2229,18 @@ impl Loader<'_> {
         let landing = self.landing(raw.landing.as_ref());
         let history = self.history(raw.history.as_ref());
         let priority = self.priority(raw.priority.as_ref());
-        let transfers = self.transfers(&raw.transfer, &seen, &entries, &owners, landing.checks);
-        let targets = self.targets(&raw.targets, &entries, &owners);
+        // `[[transfer]]` and `[targets]` read the same two sets of kinds.
+        let signoffs = signoff_kinds(&owners, entries.iter().map(|(_, entry)| entry));
+        let required: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|(_, entry)| match entry {
+                Entry::Require(require) => Some(require),
+                _ => None,
+            })
+            .flat_map(|require| require.kinds.iter().map(String::as_str))
+            .collect();
+        let transfers = self.transfers(&raw.transfer, &seen, landing.checks, &signoffs, &required);
+        let targets = self.targets(&raw.targets, &signoffs, &required);
 
         // Pins and presence rules are only as strong as what may change
         // them: the owners' sign-off on this file.
@@ -2421,19 +2431,10 @@ impl Loader<'_> {
         &mut self,
         raw: &[Spanned<RawTransfer>],
         seen: &BTreeMap<String, usize>,
-        entries: &[(usize, Entry)],
-        owners: &Signoff,
         checks: Checks,
+        signoffs: &BTreeSet<&str>,
+        required: &BTreeSet<&str>,
     ) -> Vec<TransferRule> {
-        let signoff_kinds = signoff_kinds(owners, entries.iter().map(|(_, entry)| entry));
-        let required: BTreeSet<&str> = entries
-            .iter()
-            .filter_map(|(_, entry)| match entry {
-                Entry::Require(require) => Some(require),
-                _ => None,
-            })
-            .flat_map(|require| require.kinds.iter().map(String::as_str))
-            .collect();
         let mut transfers = Vec::new();
         for (index, rule) in raw.iter().enumerate() {
             let at = rule.span().start;
@@ -2447,7 +2448,7 @@ impl Loader<'_> {
                 rule.kinds.span().start,
             );
             for kind in rule.kinds.get_ref() {
-                if signoff_kinds.contains(kind.get_ref().as_str()) {
+                if signoffs.contains(kind.get_ref().as_str()) {
                     self.at(
                         &name,
                         "kinds",
@@ -2495,8 +2496,8 @@ impl Loader<'_> {
     fn targets(
         &mut self,
         raw: &BTreeMap<String, Spanned<List>>,
-        entries: &[(usize, Entry)],
-        owners: &Signoff,
+        signoffs: &BTreeSet<&str>,
+        required: &BTreeSet<&str>,
     ) -> BTreeMap<String, TargetRule> {
         if raw.len() > MAX_GROUPS {
             self.at(
@@ -2506,15 +2507,6 @@ impl Loader<'_> {
                 format!("{} kinds; [targets] has at most {MAX_GROUPS}", raw.len()),
             );
         }
-        let signoff_kinds = signoff_kinds(owners, entries.iter().map(|(_, entry)| entry));
-        let required: BTreeSet<&str> = entries
-            .iter()
-            .filter_map(|(_, entry)| match entry {
-                Entry::Require(require) => Some(require),
-                _ => None,
-            })
-            .flat_map(|require| require.kinds.iter().map(String::as_str))
-            .collect();
         let mut targets = BTreeMap::new();
         for (kind, list) in raw {
             let rule = format!("targets.{kind}");
@@ -2527,7 +2519,7 @@ impl Loader<'_> {
                     format!("{kind:?} is not an evidence kind: [a-z][a-z0-9_.-]{{0,63}}"),
                 );
                 false
-            } else if signoff_kinds.contains(kind.as_str()) {
+            } else if signoffs.contains(kind.as_str()) {
                 self.at(
                     &rule,
                     "",
