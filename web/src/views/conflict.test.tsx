@@ -550,6 +550,7 @@ describe("missing dependency", () => {
     setup({ daemon: waitingOn("main") });
     await flush();
     expect(screen.getByText(/It waits on/)).toBeTruthy();
+    expect(screen.getByText(/since the daemon/)).toBeTruthy();
     expect(screen.getByText(/reef rebase/).textContent).toBe(
       `reef rebase ${reverseHex(SIDE).slice(0, 8)} --source --onto main`,
     );

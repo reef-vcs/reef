@@ -70,16 +70,9 @@ import {
   valueWords,
   type StatusPart,
 } from "./conflict-words";
+import { ACTOR_WORDS } from "./pipeline-words";
 import { changeLabel } from "./proposal-words";
 import { proposalHref } from "./proposal-route";
-
-/** Who performed an event, in words. */
-const ACTOR_WORDS: Record<number, string> = {
-  0: "someone",
-  1: "a person",
-  2: "an agent",
-  3: "Reef",
-};
 
 /** A conflict's change id as the page links and commands it. */
 function changeHex(read: ConflictRead | null, change: string): string {
@@ -524,9 +517,8 @@ function MissingDependencyCard({ conflict }: { conflict: Conflict | null }) {
   if (!missing) return null;
   const state = lifecycleState(missing.state)?.label ?? "in an unknown state";
   const who =
-    missing.transition?.actor === TransitionActor.DAEMON
-      ? "Reef"
-      : missing.transition?.agent || "someone";
+    missing.transition?.agent ||
+    ACTOR_WORDS[missing.transition?.actor ?? TransitionActor.UNSPECIFIED];
   const command = moveCommand(missing);
   return (
     <section aria-label="Waits on" className="card">
@@ -553,7 +545,7 @@ function EventLine({ event }: { event: ConflictAssignmentEvent }) {
     REASON_WORDS[event.reason],
   ];
   if (owner) parts.push(owner);
-  parts.push(`by ${ACTOR_WORDS[event.byActor] ?? "someone"}`);
+  parts.push(`by ${ACTOR_WORDS[event.byActor]}`);
   if (event.byAgent) parts.push(event.byAgent);
   if (event.web) parts.push("(web)");
   return (
