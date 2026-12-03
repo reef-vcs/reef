@@ -147,7 +147,7 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
 
   private async readNow(repo: string): Promise<boolean> {
     // A point does not move: a resumed stream does not read it again.
-    if (this.frozen && this.snapshot.read) return true;
+    if (this.isStopped() || (this.frozen && this.snapshot.read)) return true;
     if (this.params.at && !this.frozen) {
       const { operation } = await client(this.connection, OperationService).getOperation({
         repo,
@@ -203,6 +203,7 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
   private async loadOlderNow(): Promise<void> {
     const read = this.snapshot.read;
     const repo = this.repoId;
+    if (this.isStopped()) return;
     if (!read || !repo || !read.older.token || read.entries.length >= CAP) {
       this.update({ loadingOlder: false });
       return;

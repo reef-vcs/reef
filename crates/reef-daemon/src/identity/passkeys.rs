@@ -51,7 +51,7 @@ pub const CHALLENGE_LIFETIME: Duration = Duration::from_mins(5);
 /// oldest.
 const MAX_CHALLENGES: usize = 64;
 
-/// The most undo touches remembered as spent; one more forgets the oldest.
+/// The most undo approvals remembered as spent; one more forgets the oldest.
 const MAX_SPENT_TOUCHES: usize = 4_096;
 
 /// The longest label, in bytes.
@@ -77,9 +77,10 @@ pub(crate) struct Passkeys {
     spent: Mutex<Spent>,
 }
 
-/// Undo touches already used, by the SHA-256 of their signature: a passkey
-/// that keeps no sign count (a synced one) reports 0 every time, so the
-/// count alone cannot refuse its touch sent again (R3.47, S-349).
+/// Undo approvals already given by passkeys that keep no sign count (a
+/// synced one reports 0 every time, so the count cannot refuse its touch
+/// sent again), by the SHA-256 of the passkey's id and the undo's
+/// challenge (R3.47, S-349).
 #[derive(Debug, Default)]
 struct Spent {
     seen: std::collections::HashSet<[u8; 32]>,
@@ -451,9 +452,10 @@ impl Identities {
     /// A web undo's presence (R3.47): a user-verified assertion by a live
     /// passkey of the default person identity over
     /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
-    /// from the web listener's `origin`, used once: a touch sent again is
-    /// refused (`counter`) even by a passkey that keeps no sign count. The
-    /// passkey that approved it.
+    /// from the web listener's `origin`, once: a touch sent again is refused
+    /// (`counter`), by its sign count, or for a passkey that keeps none, by
+    /// the approval of this operation it already gave. The passkey that
+    /// approved it.
     pub fn verify_undo(
         &self,
         web_session: &str,
@@ -472,21 +474,32 @@ impl Identities {
         };
         let challenge = webauthn::undo_challenge(repo, operation);
         let (row, _, _) = self.verify_assertion(&identity.id, assertion, &challenge, origin)?;
-        let mut touch = [0_u8; 32];
-        touch.copy_from_slice(
-            ring::digest::digest(&ring::digest::SHA256, &assertion.signature).as_ref(),
-        );
-        let fresh = self
-            .passkeys
-            .spent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .spend(touch);
-        if !fresh {
-            return Err(IdentityError::PasskeyInvalid {
-                check: "counter",
-                message: "this touch approved an undo already; touch the passkey again".to_owned(),
-            });
+        // A passkey with no sign count signs the same bytes for every touch
+        // over one operation, and an ECDSA signature has a second valid
+        // form, so what is spent is the passkey's approval of this
+        // operation, not the signature.
+        if row.sign_count == 0 {
+            let mut approval = ring::digest::Context::new(&ring::digest::SHA256);
+            approval.update(row.id.as_bytes());
+            approval.update(&[0]);
+            approval.update(&challenge);
+            let mut spent = [0_u8; 32];
+            spent.copy_from_slice(approval.finish().as_ref());
+            let fresh = self
+                .passkeys
+                .spent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .spend(spent);
+            if !fresh {
+                return Err(IdentityError::PasskeyInvalid {
+                    check: "counter",
+                    message: format!(
+                        "passkey {} keeps no sign count and approved undoing this operation already; undo it again with `reef undo` in a terminal",
+                        row.id
+                    ),
+                });
+            }
         }
         audit::presence_used("undo", &row, web_session, operation);
         Ok(row)

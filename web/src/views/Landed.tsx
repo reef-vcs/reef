@@ -221,7 +221,7 @@ export function Landed({
   const repo = snapshot.repository?.id ?? params.repo;
   const name = repoName(snapshot.repository?.root, params.repo);
   const read = snapshot.read;
-  const rows = read ? landedRows(read.entries, read.explanations, read.label) : [];
+  const rows = read ? landedRows(read.entries, read.explanations, params.dest) : [];
   const landings = rows.filter((row) => row.kind === "landed").length;
   const outside = rows.reduce((n, row) => n + (row.kind === "outside" ? row.changes.length : 0), 0);
   const label = read?.label ?? (params.dest || "trunk");

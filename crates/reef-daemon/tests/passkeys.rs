@@ -3291,8 +3291,10 @@ async fn a_web_undo_by_an_identity_with_no_passkey_is_refused() {
 }
 
 // R3.47 test 6 (S-349): a synced passkey's count stays 0, so its touch
-// sent again passes the count; the daemon remembers it was spent, even
-// after the undo was itself undone and the operation could be undone again.
+// sent again passes the count; the daemon remembers the passkey approved
+// this operation's undo, even after the undo was itself undone. Any other
+// touch over the operation (a new one, or a signature re-encoded) is the
+// same approval, so the next undo of it is the terminal's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_synced_passkeys_touch_undoes_once() {
     let (daemon, repo) = fixture().await;
@@ -3338,7 +3340,12 @@ async fn a_synced_passkeys_touch_undoes_once() {
         &page.origin,
         &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
     );
-    replay(fresh).await.unwrap();
+    let status = replay(fresh).await.unwrap_err();
+    assert_eq!(check(&status), "counter", "{status:?}");
+    client
+        .undo_operation(web_undo(&repo.id, &op.id, None))
+        .await
+        .unwrap();
     daemon.stop().await;
 }
 

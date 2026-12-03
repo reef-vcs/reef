@@ -45,20 +45,22 @@ export type LandedRow =
   | { kind: "outside"; key: string; changes: Change[] };
 
 /**
- * The rows, in entry order: consecutive entries whose landing onto
- * `destination` shares a non-empty operation id under one `together` row;
- * consecutive entries with no landing onto it in one `outside` row.
+ * The rows, in entry order: consecutive entries whose landing onto `dest`
+ * (empty: the trunk) shares a non-empty operation id under one `together`
+ * row; consecutive entries with no landing onto it in one `outside` row.
  */
 export function landedRows(
   entries: readonly Change[],
   explanations: ReadonlyMap<string, ChangeExplanation>,
-  destination: string,
+  dest: string,
 ): LandedRow[] {
   // A change Reef landed elsewhere, on a branch this one was cut from, is
-  // not a landing here.
+  // not a landing here. The trunk is whichever local bookmark its head
+  // carries, as trunk() chose it.
+  const here = dest ? [dest] : localBookmarks(entries[0]);
   const landingOf = (change: Change) => {
     const landing = explanations.get(change.commitId)?.landing;
-    return landing?.destination === destination ? landing : undefined;
+    return landing && here.includes(landing.destination) ? landing : undefined;
   };
   const rows: LandedRow[] = [];
   let i = 0;
@@ -116,6 +118,10 @@ const TRUNK_NAMES = ["main", "master", "trunk"];
 /** The trunk's label: `dest`, else the newest entry's local bookmark `trunk()` names, else its first, else `trunk`. */
 export function destinationLabel(dest: string, entries: readonly Change[]): string {
   if (dest) return dest;
-  const local = (entries[0]?.bookmarks ?? []).filter((name) => !name.includes("@"));
+  const local = localBookmarks(entries[0]);
   return TRUNK_NAMES.find((name) => local.includes(name)) ?? local[0] ?? "trunk";
+}
+
+function localBookmarks(change: Change | undefined): string[] {
+  return (change?.bookmarks ?? []).filter((name) => !name.includes("@"));
 }
