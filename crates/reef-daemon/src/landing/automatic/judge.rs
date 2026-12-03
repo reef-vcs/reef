@@ -28,6 +28,7 @@ use crate::landing::{
 };
 use crate::lifecycle::Actor;
 use crate::model::{RepoId, Timestamp};
+use crate::service::policy as policy_input;
 use reef_lib::jj::land::LandTarget;
 
 /// The automatic status's reason while a help request holds it (R3.32).
@@ -78,8 +79,9 @@ enum Verdict {
     Passes,
     Queued(String),
     Blocked(Box<Status>),
-    /// It lacks `[[require]]` pairs only, which may be asked for.
-    Lacks(Vec<Need>),
+    /// It lacks `[[require]]` pairs only, which may be asked for; with the
+    /// change's single parent, a behavioral diff's base (R3.22).
+    Lacks(Vec<Need>, Option<policy_input::Base>),
 }
 
 impl Judging<'_> {
@@ -255,9 +257,15 @@ impl Judging<'_> {
                     status
                 }
                 Verdict::Blocked(status) => *status,
-                Verdict::Lacks(needs) => {
-                    self.lacks(&change, &commit, tree.as_deref(), &priority, needs, slots)
-                }
+                Verdict::Lacks(needs, base) => self.lacks(
+                    &change,
+                    &commit,
+                    tree.as_deref(),
+                    base.as_ref(),
+                    &priority,
+                    needs,
+                    slots,
+                ),
             };
             status.priority = priority.base();
             status.waiting = priority.waiting;
@@ -529,6 +537,7 @@ impl Judging<'_> {
             target.change.as_str(),
             target.commit.as_str(),
             judged.tree.as_deref(),
+            judged.base.as_ref(),
             &judged.priority,
             found.missing,
             slots,
@@ -562,7 +571,7 @@ impl Judging<'_> {
                 return Verdict::Blocked(Box::new(status.with_missing(needs)));
             }
             if found.failed.is_empty() && !found.other && !found.missing.is_empty() {
-                return Verdict::Lacks(found.missing);
+                return Verdict::Lacks(found.missing, judged.base.clone());
             }
             status.message = policy_message(&judged.evaluation);
             status.next = vec![
@@ -650,11 +659,16 @@ impl Judging<'_> {
         clippy::too_many_lines,
         reason = "each way a lacking pair can go, in order"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the member's change, its trees and its needs"
+    )]
     fn lacks(
         &self,
         change: &str,
         commit: &str,
         tree: Option<&str>,
+        base: Option<&policy_input::Base>,
         priority: &Priority,
         needs: Vec<Need>,
         slots: &mut Slots,
@@ -674,6 +688,25 @@ impl Judging<'_> {
         status.next = vec!["reef".into(), "land".into(), change_revision(change)];
         let kinds: BTreeSet<&str> = needs.iter().map(|need| need.kind.as_str()).collect();
         let kinds = kinds.into_iter().collect::<Vec<_>>().join(", ");
+        if base.is_none()
+            && needs
+                .iter()
+                .any(|need| need.kind == reef_evidence::BEHAVIORAL_DIFF)
+        {
+            status.state = State::Needs;
+            "it needs behavioral-diff evidence, which compares against the change's single \
+             parent, and this change has none (a merge, or a change on the root): ask for it \
+             by hand with `reef job submit --kind behavioral-diff --base <rev>`"
+                .clone_into(&mut status.message);
+            status.next = vec![
+                "reef".into(),
+                "policy".into(),
+                "eval".into(),
+                "-r".into(),
+                change_revision(change),
+            ];
+            return status.with_missing(needs);
+        }
         let Some(tree) = tree.filter(|_| self.settings.requests) else {
             status.state = State::Needs;
             status.message = format!(
@@ -696,9 +729,15 @@ impl Judging<'_> {
         let mut submit = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for (kind, targets) in job_groups(&needs) {
+            // A behavioral diff's job is ours only against our base (R3.22).
             let ours: Vec<&JobRow> = jobs
                 .iter()
-                .filter(|job| job.kinds == [kind.clone()] && job.targets == targets)
+                .filter(|job| {
+                    job.kinds == [kind.clone()]
+                        && job.targets == targets
+                        && (kind != reef_evidence::BEHAVIORAL_DIFF
+                            || job.base_tree_id.as_deref() == base.map(|b| b.tree.as_str()))
+                })
                 .collect();
             if let Some(job) = ours.iter().find(|job| job.state.is_open()) {
                 open.push(job.id.clone());
@@ -802,6 +841,7 @@ impl Judging<'_> {
                 priority: job_priority,
                 queue_timeout: None,
                 charged: &charged,
+                base,
             };
             for (kind, submitted) in submit_needs(self.state, &ask, &wanted) {
                 match submitted {

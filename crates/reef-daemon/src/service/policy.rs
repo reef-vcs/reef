@@ -234,6 +234,10 @@ pub(crate) fn change_state(
 /// The change at `commit`, its diff against its merged parents (every
 /// file, with sizes), and its own policy file when it touches one.
 /// `should_stop` ends the diff early once nobody waits for the answer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every field of the change, then its base"
+)]
 pub(crate) async fn read_change(
     repo: &ReadonlyRepo,
     scope: &RevsetScope<'_>,
