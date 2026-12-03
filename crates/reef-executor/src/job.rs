@@ -11,11 +11,12 @@ use std::time::{Duration, Instant, SystemTime};
 use reef_api::v1::{self, JobOutcome};
 use reef_client::{Client, ClientError, SessionKey};
 use reef_evidence::session::Actor;
-use reef_evidence::{Artifact, Claim, Outcome, TreeDigest};
+use reef_evidence::{Artifact, Behavior, Claim, Outcome, TreeDigest};
 use tokio::sync::{Notify, watch};
 
 use crate::Error;
-use crate::config::{Config, RepoChecks, RepositoryChecks};
+use crate::behavior::{self, BaseTree, OutcomeCache};
+use crate::config::Config;
 use crate::declare::{self, PairPlan, Planned, TreeChecks};
 use crate::materialize::{self, BlobCache, MaterializeError};
 use crate::report::{JobReport, PairReport, TreeReport};
@@ -106,6 +107,13 @@ pub async fn run_job(ctx: &Context, job: v1::Job, token: String) -> Result<JobRe
     }
     if let Err(error) = ctx.cache.evict().await {
         tracing::warn!(%error, "evicting the blob cache");
+    }
+    let outcomes = OutcomeCache::new(&ctx.config);
+    let bound = ctx.config.run.base_outcomes;
+    match tokio::task::spawn_blocking(move || outcomes.evict(bound)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "evicting the base outcomes"),
+        Err(error) => tracing::warn!(%error, "evicting the base outcomes"),
     }
     report.elapsed_ms = millis(started.elapsed());
     match outcome {
@@ -227,7 +235,7 @@ async fn work(
 }
 
 /// Where the job's steps stopped.
-enum Step {
+pub(crate) enum Step {
     /// Every pair has its summary.
     Done,
     /// The wall time or CPU time ran out.
@@ -238,6 +246,17 @@ enum Step {
     Shutdown,
     /// The claim is gone: send nothing more.
     Lost(String),
+}
+
+/// The step a job ends at when it was told to stop.
+fn stopped(stop: &watch::Receiver<Option<StopReason>>) -> Option<Step> {
+    match *stop.borrow() {
+        Some(StopReason::Shutdown) => Some(Step::Shutdown),
+        Some(_) => Some(Step::Lost(
+            "the claim was lost: cancelled, lapsed or refused".into(),
+        )),
+        None => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -251,15 +270,6 @@ async fn steps(
     stop: watch::Receiver<Option<StopReason>>,
     claimed: Instant,
 ) -> Result<Step, Error> {
-    let stopped = |stop: &watch::Receiver<Option<StopReason>>| -> Option<Step> {
-        match *stop.borrow() {
-            Some(StopReason::Shutdown) => Some(Step::Shutdown),
-            Some(_) => Some(Step::Lost(
-                "the claim was lost: cancelled, lapsed or refused".into(),
-            )),
-            None => None,
-        }
-    };
     // The key, before any work.
     let mut keys = Keys::issue(ctx, &job.repo_id).await?;
     let pairs = declare::pairs(&spec.kinds, &spec.targets);
@@ -330,17 +340,7 @@ async fn steps(
     }
 
     // The plan.
-    let tree_checks = if ctx.config.repository.checks == RepositoryChecks::Deny {
-        TreeChecks::Denied
-    } else {
-        match &tree.checks_file {
-            None => TreeChecks::Absent,
-            Some(bytes) => match RepoChecks::parse(bytes) {
-                Ok(checks) => TreeChecks::Parsed(checks),
-                Err(message) => TreeChecks::Invalid(message),
-            },
-        }
-    };
+    let tree_checks = TreeChecks::read(&ctx.config, tree.checks_file.as_deref());
     let plans = declare::plan(&ctx.config, &tree_checks, &pairs);
     report.pairs = plans
         .iter()
@@ -363,17 +363,28 @@ async fn steps(
     let tree_digest = TreeDigest::git(&spec.tree_id).map_err(|error| Error::Config {
         message: format!("the job's tree id: {error}"),
     })?;
+    let side = Side::tree(&dir, &spec.tree_id);
+    let mut runner = Runner {
+        ctx,
+        job,
+        dir: &dir,
+        uplink,
+        deadline: job_deadline,
+        stop: stop.clone(),
+        cpu_budget,
+        cpu: Duration::ZERO,
+        serial: 0,
+    };
+    let mut base = BaseTree::default();
 
     // Each pair, in the spec's order.
     let total = plans.len() as u64;
-    let mut cpu = Duration::ZERO;
-    let mut serial = 0usize;
     for (index, plan) in plans.iter().enumerate() {
         if let Some(step) = stopped(&stop) {
             return Ok(step);
         }
         if let Some(budget) = cpu_budget
-            && cpu >= budget
+            && runner.cpu >= budget
         {
             return Ok(Step::Budget(format!(
                 "CPU time ran out after {index} of {total} pairs"
@@ -385,72 +396,35 @@ async fn steps(
             )));
         }
         uplink.progress(&phase(&plan.pair), index as u64, total, "pairs");
-        let mut runs = Vec::new();
-        let mut budget_hit = false;
-        for planned in &plan.checks {
-            if let Some(budget) = cpu_budget
-                && cpu >= budget
-            {
-                // Mid-pair: no summary would cover every check, so none is
-                // sent for this pair.
-                return Ok(Step::Budget(format!(
-                    "CPU time ran out during {}",
-                    plan.pair.label()
-                )));
-            }
-            serial += 1;
-            let run = Box::pin(run_check(
-                ctx,
-                job,
+        let ran = if plan.pair.kind == reef_evidence::BEHAVIORAL_DIFF {
+            Box::pin(behavior::run_pair(
+                &mut runner,
+                &mut base,
+                &context,
                 spec,
-                &dir,
                 plan,
-                planned,
-                serial,
-                job_deadline,
-                stop.clone(),
             ))
-            .await;
-            let run = match run {
-                Ok(run) => run,
-                Err(error) => {
-                    return Ok(Step::Failed(format!(
-                        "running {}: {error}",
-                        planned.check.name
-                    )));
-                }
-            };
-            cpu += run.ran.cpu;
-            report.cpu_ms = millis(cpu);
-            let stopped_why = match run.ran.ended {
-                Ended::Stopped(why) => Some(why),
-                _ => None,
-            };
-            runs.push(run);
-            match stopped_why {
-                Some(StopReason::Budget) => {
-                    budget_hit = true;
-                    break;
-                }
-                Some(StopReason::Cancelled | StopReason::Shutdown) => {
-                    if let Some(step) = stopped(&stop) {
-                        return Ok(step);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(step) = stopped(&stop) {
-            return Ok(step);
-        }
-        let claims = result::claims(
-            &context,
-            &plan.pair,
-            &runs,
-            plan.note.as_deref(),
-            SystemTime::now(),
-        );
-        let summary = claims[0].result;
+            .await
+        } else {
+            Box::pin(runner.run_checks(&side, plan, &plan.checks))
+                .await
+                .map(|(runs, budget_hit)| {
+                    let claims = result::claims(
+                        &context,
+                        &plan.pair,
+                        &runs,
+                        plan.note.as_deref(),
+                        SystemTime::now(),
+                    );
+                    (claims.into_iter().map(|c| (c, None)).collect(), budget_hit)
+                })
+        };
+        report.cpu_ms = millis(runner.cpu);
+        let (claims, budget_hit) = match ran {
+            Ok(ran) => ran,
+            Err(end) => return Ok(end),
+        };
+        let summary = claims[0].0.result;
         report.pairs[index].result = Some(summary.as_str().to_owned());
         match summary {
             Outcome::Pass => report.pass += 1,
@@ -458,9 +432,12 @@ async fn steps(
             Outcome::Error => report.error += 1,
         }
         keys.renew_if_needed(ctx).await?;
-        for claim in claims {
+        for (claim, behavior) in claims {
             let label = claim_label(&claim);
-            uplink.push(label, sign(&claim, &tree_digest, keys.current()?)?);
+            uplink.push(
+                label,
+                sign(&claim, &tree_digest, behavior.as_ref(), keys.current()?)?,
+            );
         }
         uplink.flush();
         if budget_hit {
@@ -474,12 +451,137 @@ async fn steps(
     Ok(Step::Done)
 }
 
+/// One tree a job's checks run on (R3.22): the job's own, or a behavioral
+/// diff's base.
+pub(crate) struct Side<'a> {
+    /// Where it is laid out: the job's `tree/` or `base/`.
+    pub(crate) tree: PathBuf,
+    /// Its git tree id, `REEF_CHECK_TREE`.
+    pub(crate) tree_id: &'a str,
+    /// Whether it is the base: its logs are `NNN-base-<check>.log` and its
+    /// files `base/<path>`.
+    pub(crate) base: bool,
+}
+
+impl<'a> Side<'a> {
+    /// The job's own tree, in `dir/tree`.
+    pub(crate) fn tree(dir: &Path, tree_id: &'a str) -> Side<'a> {
+        Side {
+            tree: dir.join("tree"),
+            tree_id,
+            base: false,
+        }
+    }
+
+    /// A behavioral diff's base tree, in `dir/base`.
+    pub(crate) fn base(dir: &Path, tree_id: &'a str) -> Side<'a> {
+        Side {
+            tree: dir.join("base"),
+            tree_id,
+            base: true,
+        }
+    }
+
+    fn log_name(&self, serial: usize, check: &str) -> String {
+        let prefix = if self.base { "base-" } else { "" };
+        format!("{serial:03}-{prefix}{check}.log")
+    }
+
+    fn file_name(&self, relative: &str) -> String {
+        if self.base {
+            format!("base/{relative}")
+        } else {
+            relative.to_owned()
+        }
+    }
+}
+
+/// What running a job's checks shares: the job, its directory, its
+/// deadline and stop, and the CPU time and check count so far.
+pub(crate) struct Runner<'a> {
+    pub(crate) ctx: &'a Context,
+    pub(crate) job: &'a v1::Job,
+    pub(crate) dir: &'a Path,
+    pub(crate) uplink: &'a Uplink,
+    deadline: tokio::time::Instant,
+    stop: watch::Receiver<Option<StopReason>>,
+    cpu_budget: Option<Duration>,
+    /// CPU time of every check run so far.
+    pub(crate) cpu: Duration,
+    /// Checks run so far: the next log's number.
+    pub(crate) serial: usize,
+}
+
+impl Runner<'_> {
+    /// Runs `checks` on `side`, in order: the runs, and whether the wall
+    /// time ran out during the last. `Err` is the step the job ends at: the
+    /// CPU time ran out between checks (no summary would cover every check,
+    /// so none is sent for this pair), a check could not be run, or the job
+    /// was stopped.
+    pub(crate) async fn run_checks(
+        &mut self,
+        side: &Side<'_>,
+        plan: &PairPlan,
+        checks: &[Planned],
+    ) -> Result<(Vec<CheckRun>, bool), Step> {
+        let mut runs = Vec::new();
+        for planned in checks {
+            if let Some(budget) = self.cpu_budget
+                && self.cpu >= budget
+            {
+                return Err(Step::Budget(format!(
+                    "CPU time ran out during {}",
+                    plan.pair.label()
+                )));
+            }
+            self.serial += 1;
+            let run = Box::pin(run_check(
+                self.ctx,
+                self.job,
+                side,
+                self.dir,
+                plan,
+                planned,
+                self.serial,
+                self.deadline,
+                self.stop.clone(),
+            ))
+            .await
+            .map_err(|error| Step::Failed(format!("running {}: {error}", planned.check.name)))?;
+            self.cpu += run.ran.cpu;
+            let stopped_why = match run.ran.ended {
+                Ended::Stopped(why) => Some(why),
+                _ => None,
+            };
+            runs.push(run);
+            match stopped_why {
+                Some(StopReason::Budget) => return Ok((runs, true)),
+                Some(StopReason::Cancelled | StopReason::Shutdown) => {
+                    if let Some(step) = stopped(&self.stop) {
+                        return Err(step);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(step) = stopped(&self.stop) {
+            return Err(step);
+        }
+        Ok((runs, false))
+    }
+
+    /// Whether the job was told to stop.
+    pub(crate) fn stopped(&self) -> Option<Step> {
+        stopped(&self.stop)
+    }
+}
+
 /// Runs one planned check and uploads what it left.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_check(
     ctx: &Context,
     job: &v1::Job,
-    spec: &v1::JobSpec,
+    side: &Side<'_>,
     dir: &Path,
     plan: &PairPlan,
     planned: &Planned,
@@ -488,7 +590,7 @@ async fn run_check(
     stop: watch::Receiver<Option<StopReason>>,
 ) -> std::io::Result<CheckRun> {
     let check = &planned.check;
-    let tree = dir.join("tree");
+    let tree = side.tree.clone();
     let cache_dir = check.cache.then(|| {
         ctx.config
             .work_dir
@@ -513,7 +615,7 @@ async fn run_check(
             "REEF_CHECK_TARGET".into(),
             target.unwrap_or_default().into(),
         ),
-        ("REEF_CHECK_TREE".into(), spec.tree_id.clone().into()),
+        ("REEF_CHECK_TREE".into(), side.tree_id.into()),
         ("REEF_CHECK_NAME".into(), check.name.clone().into()),
     ];
     for name in ["LANG", "LC_ALL", "TZ"] {
@@ -559,7 +661,7 @@ async fn run_check(
         network: planned.network,
         env,
     };
-    let log_name = format!("{serial:03}-{}.log", check.name);
+    let log_name = side.log_name(serial, &check.name);
     let log = dir.join("out").join(&log_name);
     let started = SystemTime::now();
     let ran = match ctx.backend.command(&policy, &planned.argv) {
@@ -614,23 +716,50 @@ async fn run_check(
     }
     for (n, relative) in check.artifacts.iter().enumerate() {
         let copy = dir.join("out").join(format!("{serial:03}-{n}-artifact"));
+        let name = side.file_name(relative);
         match copy_declared(&tree, relative, &copy, ctx.config.run.max_artifact) {
             Ok(path) => match upload(
                 ctx,
                 &job.repo_id,
                 &path,
-                relative,
+                &name,
                 media_type(relative),
                 ctx.config.run.max_artifact,
             )
             .await
             {
                 Ok(artifact) => artifacts.push(artifact),
-                Err(why) => notes.push(format!("artifact {relative}: {why}")),
+                Err(why) => notes.push(format!("artifact {name}: {why}")),
             },
-            Err(why) => notes.push(format!("artifact {relative}: {why}")),
+            Err(why) => notes.push(format!("artifact {name}: {why}")),
         }
     }
+    // The report is copied out as an artifact is, and kept for the
+    // behavioral diff even when its upload fails.
+    let report = match &check.report {
+        None => None,
+        Some(declared) => {
+            let copy = dir.join("out").join(format!("{serial:03}-report"));
+            let name = side.file_name(&declared.path);
+            let copied = copy_declared(&tree, &declared.path, &copy, ctx.config.run.max_artifact);
+            if let Ok(path) = &copied {
+                match upload(
+                    ctx,
+                    &job.repo_id,
+                    path,
+                    &name,
+                    Some("application/xml"),
+                    ctx.config.run.max_artifact,
+                )
+                .await
+                {
+                    Ok(artifact) => artifacts.push(artifact),
+                    Err(why) => notes.push(format!("report {name}: {why}")),
+                }
+            }
+            Some(copied)
+        }
+    };
     Ok(CheckRun {
         planned: planned.clone(),
         ran,
@@ -638,6 +767,7 @@ async fn run_check(
         finished,
         artifacts,
         notes,
+        report,
     })
 }
 
@@ -703,7 +833,7 @@ fn media_type(name: &str) -> Option<&'static str> {
 }
 
 /// Uploads `path` by the digest computed here; the artifact to name.
-async fn upload(
+pub(crate) async fn upload(
     ctx: &Context,
     repo: &str,
     path: &Path,
@@ -747,13 +877,17 @@ async fn upload(
     Err(format!("not uploaded after {UPLOAD_TRIES} tries: {last}"))
 }
 
-/// A pair as a progress phase: `kind` or `kind:target`, visible ASCII of at
-/// most 64 bytes, as the daemon requires.
+/// A pair as a progress phase: `kind` or `kind:target`.
 fn phase(pair: &declare::Pair) -> String {
-    let text = match &pair.target {
+    match &pair.target {
         Some(target) => format!("{}:{target}", pair.kind),
         None => pair.kind.clone(),
-    };
+    }
+}
+
+/// `text` as the daemon takes a progress phase: visible ASCII (anything
+/// else becomes `_`), at most 64 bytes.
+fn visible_phase(text: &str) -> String {
     let visible: String = text
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { '_' })
@@ -768,10 +902,14 @@ fn claim_label(claim: &Claim) -> String {
     }
 }
 
-fn sign(claim: &Claim, tree: &TreeDigest, key: &SessionKey) -> Result<v1::SignedEvidence, Error> {
-    let envelope = claim
-        .sign(tree, &key.signing_key)
-        .map_err(|error| Error::Config {
+fn sign(
+    claim: &Claim,
+    tree: &TreeDigest,
+    behavior: Option<&Behavior>,
+    key: &SessionKey,
+) -> Result<v1::SignedEvidence, Error> {
+    let envelope =
+        behavior::sign(claim, tree, behavior, &key.signing_key).map_err(|error| Error::Config {
             message: format!("evidence the executor built is invalid: {error}"),
         })?;
     Ok(v1::SignedEvidence {
@@ -858,7 +996,7 @@ impl Keys {
 }
 
 /// Heartbeats, progress and evidence, sent in the background.
-struct Uplink {
+pub(crate) struct Uplink {
     state: Arc<Mutex<UplinkState>>,
     notify: Arc<Notify>,
     task: tokio::task::JoinHandle<Option<String>>,
@@ -900,8 +1038,8 @@ impl Uplink {
 
     /// Records progress; a new phase is sent at once (the heartbeat keeps
     /// to one call a second), a count within a phase with the next one.
-    fn progress(&self, phase: &str, done: u64, total: u64, unit: &str) {
-        let phase = result::truncate(phase, 64);
+    pub(crate) fn progress(&self, phase: &str, done: u64, total: u64, unit: &str) {
+        let phase = visible_phase(phase);
         let mut changed = false;
         if let Ok(mut state) = self.state.lock() {
             changed = state.progress.as_ref().is_none_or(|p| p.phase != phase);
@@ -1059,7 +1197,7 @@ fn cancel(stop: &watch::Sender<Option<StopReason>>) {
 }
 
 /// The claim is gone: cancelled, lapsed, finished, or the job forgotten.
-fn lost_claim(error: &ClientError) -> bool {
+pub(crate) fn lost_claim(error: &ClientError) -> bool {
     use reef_api::error as reason;
     [
         reason::JOB_NOT_CLAIMED,
@@ -1218,6 +1356,13 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    #[test]
+    fn every_phase_is_one_the_daemon_takes() {
+        assert_eq!(visible_phase("materialize base"), "materialize_base");
+        assert_eq!(visible_phase("test:crates/\u{e9}"), "test:crates/_");
+        assert_eq!(visible_phase(&"x".repeat(80)).len(), 64);
+    }
 
     #[test]
     fn removing_a_job_never_follows_a_link_out() {

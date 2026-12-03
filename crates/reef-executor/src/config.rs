@@ -18,6 +18,9 @@ use crate::Error;
 /// The most checks a repository file may declare.
 pub const MAX_REPOSITORY_CHECKS: usize = 64;
 
+/// The most base outcomes `[run] base_outcomes` may keep (R3.22).
+pub const MAX_BASE_OUTCOMES: usize = 4_096;
+
 /// The default target pattern: no spaces, quotes, `$`, `;`, backticks or
 /// control characters, 1 to 512 bytes.
 pub const DEFAULT_TARGET_PATTERN: &str = r"^[A-Za-z0-9._/:@+=-]{1,512}$";
@@ -175,7 +178,12 @@ impl Default for RepositorySection {
     fn default() -> Self {
         RepositorySection {
             checks: RepositoryChecks::Allow,
-            kinds: vec!["build".into(), "lint".into(), "test".into()],
+            kinds: vec![
+                reef_evidence::BEHAVIORAL_DIFF.into(),
+                "build".into(),
+                "lint".into(),
+                "test".into(),
+            ],
         }
     }
 }
@@ -260,6 +268,8 @@ pub struct RunSection {
     /// Between `SIGTERM` and `SIGKILL`.
     #[serde(with = "humantime_serde")]
     pub kill_grace: Duration,
+    /// Base outcomes kept for behavioral diffs (R3.22); 0 keeps none.
+    pub base_outcomes: usize,
 }
 
 impl Default for RunSection {
@@ -268,6 +278,7 @@ impl Default for RunSection {
             max_log: 16 << 20,
             max_artifact: 64 << 20,
             kill_grace: Duration::from_secs(10),
+            base_outcomes: 64,
         }
     }
 }
@@ -321,6 +332,16 @@ struct RawCheck {
     error_exit: Vec<i32>,
     #[serde(default)]
     cache: bool,
+    #[serde(default)]
+    report: Option<RawReport>,
+}
+
+/// A check's `report = { format, path }` as written (R3.22).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReport {
+    format: String,
+    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,6 +363,8 @@ struct RawRepoCheck {
     artifacts: Vec<String>,
     #[serde(default)]
     error_exit: Vec<i32>,
+    #[serde(default)]
+    report: Option<RawReport>,
 }
 
 impl From<RawRepoCheck> for RawCheck {
@@ -358,6 +381,7 @@ impl From<RawRepoCheck> for RawCheck {
             artifacts: c.artifacts,
             error_exit: c.error_exit,
             cache: false,
+            report: c.report,
         }
     }
 }
@@ -457,6 +481,24 @@ pub struct Check {
     pub source: Source,
     /// SHA-256 of its canonical declaration, in the annotations.
     pub declaration: String,
+    /// The test report it writes, which a behavioral diff reads (R3.22).
+    pub report: Option<Report>,
+}
+
+/// A check's declared test report (R3.22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// How it is written.
+    pub format: ReportFormat,
+    /// Where, relative to the tree.
+    pub path: String,
+}
+
+/// A report format this executor reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportFormat {
+    /// `JUnit` XML ([`crate::junit`]).
+    Junit,
 }
 
 impl Config {
@@ -590,6 +632,12 @@ impl Config {
         if raw.run.kill_grace > Duration::from_mins(1) {
             return Err(fail("[run] kill_grace: at most 1m".into()));
         }
+        if raw.run.base_outcomes > MAX_BASE_OUTCOMES {
+            return Err(fail(format!(
+                "[run] base_outcomes = {}: at most {MAX_BASE_OUTCOMES}",
+                raw.run.base_outcomes
+            )));
+        }
         let mut checks = Vec::new();
         for (index, raw_check) in raw.check.into_iter().enumerate() {
             let check = Check::from_raw(raw_check, Source::Executor)
@@ -655,11 +703,15 @@ impl Config {
             .collect()
     }
 
-    /// The kinds to claim: the executor's own checks', and
+    /// The kinds to claim: the executor's own checks', `behavioral-diff`
+    /// when one of them is a `test` check with a report, and
     /// `[repository] kinds` when repository checks are allowed. Sorted,
     /// without duplicates.
     pub fn kinds(&self) -> Vec<String> {
         let mut kinds: Vec<String> = self.checks.iter().map(|c| c.kind.clone()).collect();
+        if self.checks.iter().any(Check::reports_tests) {
+            kinds.push(reef_evidence::BEHAVIORAL_DIFF.to_owned());
+        }
         if self.repository.checks == RepositoryChecks::Allow {
             kinds.extend(self.repository.kinds.iter().cloned());
         }
@@ -740,9 +792,8 @@ impl Check {
                 raw.name
             ));
         }
-        if !reef_evidence::verify::is_kind(&raw.kind) {
-            return Err(format!("kind {:?} is not an evidence kind", raw.kind));
-        }
+        check_kind(&raw.kind)?;
+        let report = raw.report.as_ref().map(report_of).transpose()?;
         if raw.run.is_none() && raw.run_target.is_none() {
             return Err("neither `run` nor `run_target`: nothing to run".into());
         }
@@ -826,7 +877,13 @@ impl Check {
             cache: raw.cache,
             source,
             declaration,
+            report,
         })
+    }
+
+    /// Whether a behavioral diff reads it: a `test` check with a report.
+    pub fn reports_tests(&self) -> bool {
+        self.kind == "test" && self.report.is_some()
     }
 
     /// Whether this check runs `target` (`None` for the whole check), with
@@ -982,10 +1039,46 @@ fn template(text: &str, allowed: &[Piece]) -> Result<Template, String> {
     Ok(Template(pieces))
 }
 
+/// A check's kind: an evidence kind, and not `behavioral-diff`, which no
+/// check produces alone (R3.22).
+fn check_kind(kind: &str) -> Result<(), String> {
+    if !reef_evidence::verify::is_kind(kind) {
+        return Err(format!("kind {kind:?} is not an evidence kind"));
+    }
+    if kind == reef_evidence::BEHAVIORAL_DIFF {
+        return Err(
+            "behavioral-diff is not declared: it runs the test checks that declare a report".into(),
+        );
+    }
+    Ok(())
+}
+
+/// A declared report, checked: `format = "junit"` and a relative `path`.
+fn report_of(raw: &RawReport) -> Result<Report, String> {
+    if raw.format != "junit" {
+        return Err(format!(
+            "report: format {:?} is not one this executor reads: junit",
+            raw.format
+        ));
+    }
+    if !relative_path(&raw.path) {
+        return Err(format!(
+            "report: path {:?} is not a relative path inside the tree",
+            raw.path
+        ));
+    }
+    Ok(Report {
+        format: ReportFormat::Junit,
+        path: raw.path.clone(),
+    })
+}
+
 /// SHA-256 of the check's fields in a fixed JSON form: which declaration
-/// produced an object, without recording its argv.
+/// produced an object, without recording its argv. `report` is there only
+/// when declared, so a check without one keeps the digest it had before
+/// R3.22.
 fn declaration_digest(raw: &RawCheck) -> String {
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "name": raw.name,
         "kind": raw.kind,
         "targets": raw.targets,
@@ -998,6 +1091,12 @@ fn declaration_digest(raw: &RawCheck) -> String {
         "error_exit": raw.error_exit,
         "cache": raw.cache,
     });
+    if let (Some(report), Some(map)) = (&raw.report, canonical.as_object_mut()) {
+        map.insert(
+            "report".into(),
+            serde_json::json!({ "format": report.format, "path": report.path }),
+        );
+    }
     reef_evidence::sha256_hex(canonical.to_string().as_bytes())
 }
 
@@ -1223,9 +1322,82 @@ run_target = ["cargo", "test", "--manifest-path", "{target}/Cargo.toml"]
     #[test]
     fn defaults_claim_repository_kinds() {
         let config = Config::defaults().unwrap();
-        assert_eq!(config.kinds(), vec!["build", "lint", "test"]);
+        assert_eq!(
+            config.kinds(),
+            vec!["behavioral-diff", "build", "lint", "test"]
+        );
         assert_eq!(config.executor.lease, Duration::from_mins(1));
         assert!(config.name().starts_with("reef-executor@"));
+        assert_eq!(config.run.base_outcomes, 64);
+    }
+
+    #[test]
+    fn report_declarations() {
+        let suite = "[[check]]\nname = \"suite\"\nkind = \"test\"\nrun = [\"x\"]\n";
+        let config = Config::parse(
+            &format!(
+                "[repository]\nchecks = \"deny\"\n{suite}report = {{ format = \"junit\", path = \"target/junit.xml\" }}\n"
+            ),
+            None,
+        )
+        .unwrap();
+        let check = &config.checks[0];
+        assert_eq!(
+            check.report,
+            Some(Report {
+                format: ReportFormat::Junit,
+                path: "target/junit.xml".into()
+            })
+        );
+        assert!(check.reports_tests());
+        assert_eq!(config.kinds(), vec!["behavioral-diff", "test"]);
+        let repo = RepoChecks::parse(
+            format!("{suite}report = {{ format = \"junit\", path = \"r.xml\" }}\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(repo.checks[0].report.as_ref().unwrap().path, "r.xml");
+        let refused: &[(String, &str)] = &[
+            (
+                format!("{suite}report = {{ format = \"tap\", path = \"r\" }}\n"),
+                "report: format \"tap\" is not one this executor reads: junit",
+            ),
+            (
+                format!("{suite}report = {{ format = \"junit\", path = \"../x\" }}\n"),
+                "report: path \"../x\" is not a relative path inside the tree",
+            ),
+            (
+                format!("{suite}report = {{ format = \"junit\", path = \"r\", extra = 1 }}\n"),
+                "unknown field `extra`",
+            ),
+            (
+                "[[check]]\nname = \"d\"\nkind = \"behavioral-diff\"\nrun = [\"x\"]\n".into(),
+                "behavioral-diff is not declared: it runs the test checks that declare a report",
+            ),
+            (
+                "[run]\nbase_outcomes = 5000\n".into(),
+                "[run] base_outcomes = 5000: at most 4096",
+            ),
+        ];
+        for (text, message) in refused {
+            let error = Config::parse(text, None).unwrap_err().to_string();
+            assert!(error.contains(message), "{text}: {error}");
+        }
+        assert!(
+            RepoChecks::parse(
+                "[[check]]\nname = \"d\"\nkind = \"behavioral-diff\"\nrun = [\"x\"]\n".as_bytes()
+            )
+            .unwrap_err()
+            .contains("behavioral-diff is not declared")
+        );
+        // A check without a report keeps the digest it had before R3.22.
+        let plain = Config::parse(suite, None).unwrap();
+        assert_eq!(
+            plain.checks[0].declaration,
+            reef_evidence::sha256_hex(
+                br#"{"artifacts":[],"cache":false,"env":{},"error_exit":[],"kind":"test","name":"suite","network":"none","run":["x"],"run_target":null,"targets":[],"timeout_ms":null}"#
+            )
+        );
+        assert_ne!(check.declaration, plain.checks[0].declaration);
     }
 
     #[test]
@@ -1318,6 +1490,7 @@ run_target = ["cargo", "test", "--manifest-path", "{target}/Cargo.toml"]
                 artifacts: Vec::new(),
                 error_exit: Vec::new(),
                 cache: false,
+                report: None,
             },
             Source::Executor,
         )

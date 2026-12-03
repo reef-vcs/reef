@@ -13,6 +13,7 @@
 //! `pass`. With more than one check, each also gets a finer object whose
 //! target is `<target>#<check>` (`#<check>` for the whole check).
 
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use reef_evidence::{Artifact, Claim, Outcome};
@@ -39,6 +40,9 @@ pub struct CheckRun {
     pub artifacts: Vec<Artifact>,
     /// What went wrong with its artifacts, if anything.
     pub notes: Vec<String>,
+    /// Its declared report, copied out of the tree (R3.22): the copy, or
+    /// why there is none; `None` when it declares no report.
+    pub report: Option<Result<PathBuf, String>>,
 }
 
 impl CheckRun {
@@ -156,7 +160,13 @@ pub fn claims(
     out
 }
 
-fn annotations(context: &Context, runs: &[CheckRun], notes: &[String]) -> Map<String, Value> {
+/// The annotations every object carries: the executor, the job, the
+/// sandbox, each check that ran, and the notes.
+pub(crate) fn annotations(
+    context: &Context,
+    runs: &[CheckRun],
+    notes: &[String],
+) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert(
         "executor".into(),
@@ -265,6 +275,7 @@ mod tests {
             finished: now,
             artifacts: Vec::new(),
             notes: Vec::new(),
+            report: None,
         }
     }
 

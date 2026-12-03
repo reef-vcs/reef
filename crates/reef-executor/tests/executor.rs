@@ -1,7 +1,8 @@
 //! The reference executor against a real daemon (R3.06, ADR 0060; tests 4
 //! to 8, 11 and 12 of the brief): materialization and its checks, a job
 //! end to end over the socket and the remote listener, budgets, timeouts,
-//! cancellation, shutdown, secrets and concurrency.
+//! cancellation, shutdown, secrets and concurrency; and behavioral diffs
+//! (R3.22, tests 27 to 29 of its brief).
 //!
 //! Checks run in this platform's sandbox when it applies here, and as
 //! plain processes otherwise (a Seatbelt runner already inside a sandbox);
@@ -19,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reef_api::v1::{
-    self, CreateIdentityRequest, CreateWorkspaceRequest, IdentityKind, JobOutcome, JobState,
-    ListEvidenceRequest, RemoteScope, SubmitJobRequest, Workspace, submit_job_request,
+    self, CreateIdentityRequest, CreateWorkspaceRequest, EditFilesRequest, FileEdit, IdentityKind,
+    JobOutcome, JobState, ListEvidenceRequest, RemoteScope, SubmitJobRequest, TestOutcome,
+    Workspace, edit_files_request, file_edit, submit_job_request,
 };
 use reef_daemon::client::Client;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
@@ -1374,4 +1376,395 @@ async fn a_keyless_job() {
     let error =
         Config::parse("[executor]\nkeyless = true\nidentity = \"ci-main\"\n", None).unwrap_err();
     assert!(error.to_string().contains("keyless"), "{error}");
+}
+
+/// A new commit on `on` writing each of `files`, outside any workspace.
+async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]) -> v1::Change {
+    client
+        .edit_files(EditFilesRequest {
+            repo: repo.to_owned(),
+            target: Some(edit_files_request::Target::NewOn(on.to_owned())),
+            edits: files
+                .iter()
+                .map(|(path, text)| FileEdit {
+                    path: (*path).to_owned(),
+                    action: Some(file_edit::Action::Content(text.as_bytes().to_vec())),
+                    executable: None,
+                })
+                .collect(),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// The test check every behavioral test declares: it runs nothing, and its
+/// report is the one committed in the tree.
+const SUITE: &str = r#"
+[[check]]
+name = "suite"
+kind = "test"
+run = ["sh", "-c", "exit 0"]
+report = { format = "junit", path = "report.xml" }
+"#;
+
+/// A `JUnit` report of `cases`, each `(name, "pass" | "fail")`.
+fn junit(cases: &[(&str, &str)]) -> String {
+    let cases: String = cases
+        .iter()
+        .map(|(name, state)| match *state {
+            "fail" => {
+                format!("<testcase classname=\"suite\" name=\"{name}\"><failure/></testcase>")
+            }
+            _ => format!("<testcase classname=\"suite\" name=\"{name}\"/>"),
+        })
+        .collect();
+    format!("<testsuites><testsuite name=\"suite\">{cases}</testsuite></testsuites>")
+}
+
+/// A `behavioral-diff` job on `commit`, against its parent.
+async fn behavioral(client: &Client, repo: &str, commit: &str, targets: &[&str]) -> v1::Job {
+    client
+        .submit_job(SubmitJobRequest {
+            repo: repo.to_owned(),
+            source: Some(submit_job_request::Source::Revision(commit.to_owned())),
+            kinds: vec![reef_evidence::BEHAVIORAL_DIFF.to_owned()],
+            targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+            duplicate: true,
+            ..SubmitJobRequest::default()
+        })
+        .await
+        .unwrap()
+        .job
+        .unwrap()
+}
+
+/// A job's objects, by target.
+async fn objects_of(client: &Client, repo: &str, job: &str) -> Vec<v1::Evidence> {
+    let mut objects = client
+        .list_evidence(
+            ListEvidenceRequest {
+                repo: repo.to_owned(),
+                job_id: job.to_owned(),
+                ..ListEvidenceRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    objects.sort_by(|a, b| a.target.cmp(&b.target));
+    objects
+}
+
+/// An artifact's bytes.
+async fn artifact_bytes(client: &Client, repo: &str, sha256: &str) -> Vec<u8> {
+    let mut stream = client.read_artifact(repo, sha256, 0, 0).await.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(message) = stream.message().await.unwrap() {
+        bytes.extend(message.data);
+    }
+    bytes
+}
+
+fn changes(behavior: &v1::EvidenceBehavior) -> Vec<(String, TestOutcome, TestOutcome)> {
+    behavior
+        .changes
+        .iter()
+        .map(|c| (c.test.clone(), c.before(), c.after()))
+        .collect()
+}
+
+// R3.22 27
+#[expect(
+    clippy::too_many_lines,
+    reason = "a diff, then the same base from the cache"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_behavioral_diff_end_to_end() {
+    use TestOutcome::{Absent, Fail, Pass};
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            (
+                "report.xml",
+                &junit(&[("a", "pass"), ("b", "pass"), ("c", "pass")]),
+            ),
+        ],
+    )
+    .await;
+    let after = junit(&[("a", "pass"), ("b", "fail"), ("d", "pass")]);
+    let child = commit_on(client, &repo.id, &base.commit_id, &[("report.xml", &after)]).await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    assert_eq!(job.spec.as_ref().unwrap().base_tree_id, base.tree_id);
+
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(report.outcome, "done", "{report:?}");
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    assert_eq!(objects.len(), 1, "no finer objects");
+    let object = &objects[0];
+    assert_eq!(object.kind, reef_evidence::BEHAVIORAL_DIFF);
+    assert_eq!(object.result(), v1::EvidenceResult::Fail);
+    let behavior = object.behavior.as_ref().unwrap();
+    assert_eq!(behavior.base_tree_id, base.tree_id);
+    assert_eq!(
+        (behavior.tests, behavior.base_tests, behavior.changes_total),
+        (3, 3, 3)
+    );
+    assert_eq!(
+        (
+            behavior.newly_failing,
+            behavior.removed,
+            behavior.added,
+            behavior.unchanged
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        changes(behavior),
+        vec![
+            ("suite::b".to_owned(), Pass, Fail),
+            ("suite::c".to_owned(), Pass, Absent),
+            ("suite::d".to_owned(), Absent, Pass),
+        ]
+    );
+    let named = |name: &str| object.artifacts.iter().find(|a| a.name == name).cloned();
+    let diff = named("behavioral-diff.json").unwrap();
+    assert_eq!(diff.state(), v1::ArtifactState::Stored);
+    assert_eq!(diff.media_type, "application/vnd.reef.behavioral-diff+json");
+    let document: serde_json::Value =
+        serde_json::from_slice(&artifact_bytes(client, &repo.id, &diff.sha256).await).unwrap();
+    assert_eq!(document["format"], 1);
+    assert_eq!(document["tree"], child.tree_id.as_str());
+    assert_eq!(document["behavior"]["changes"].as_array().unwrap().len(), 3);
+    assert_eq!(document["behavior"]["baseTree"], base.tree_id.as_str());
+    let tree_report = named("report.xml").unwrap();
+    assert_eq!(
+        artifact_bytes(client, &repo.id, &tree_report.sha256).await,
+        after.as_bytes()
+    );
+    assert!(named("base/report.xml").is_some());
+    assert!(
+        object
+            .artifacts
+            .iter()
+            .any(|a| a.name.ends_with("-base-suite.log"))
+    );
+    let notes = annotations(client, &repo.id, object).await;
+    assert_eq!(notes["base"]["cached"], false);
+    assert_eq!(notes["base"]["tree"], base.tree_id.as_str());
+    assert_eq!(notes["base"]["commit"], base.commit_id.as_str());
+    assert_eq!(notes["base"]["checks"][0]["name"], "suite");
+    assert_eq!(notes["base"]["checks"][0]["source"], "repository");
+    assert_eq!(
+        notes["base"]["repository_checks"].as_str().unwrap().len(),
+        64
+    );
+    assert_eq!(notes["checks"][0]["exit"], 0);
+
+    // A sibling on the same base: its outcomes come from the cache.
+    let sibling = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[(
+            "report.xml",
+            &junit(&[("a", "pass"), ("b", "pass"), ("c", "pass"), ("e", "pass")]),
+        )],
+    )
+    .await;
+    let again = behavioral(client, &repo.id, &sibling.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (1, 0, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &again.job_id).await;
+    let object = &objects[0];
+    let behavior = object.behavior.as_ref().unwrap();
+    assert_eq!((behavior.added, behavior.unchanged), (1, 3));
+    assert!(
+        object
+            .artifacts
+            .iter()
+            .all(|a| !a.name.starts_with("base/"))
+    );
+    let notes = annotations(client, &repo.id, object).await;
+    assert_eq!(notes["base"]["cached"], true);
+    assert_eq!(notes["base"]["checks"][0]["name"], "suite");
+    assert_eq!(exec.jobs_left(), 0, "the job's directory is removed");
+    daemon.stop().await;
+}
+
+// R3.22 28
+#[tokio::test(flavor = "multi_thread")]
+async fn no_report_fails_or_errors() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let zero = |object: &v1::Evidence| {
+        let behavior = object.behavior.as_ref().unwrap();
+        (
+            behavior.tests,
+            behavior.base_tests,
+            behavior.changes_total,
+            behavior.changes.len(),
+        )
+    };
+
+    // The tree's check fails and writes no report: it does not build.
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            ("report.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let broken = SUITE
+        .replace("exit 0", "exit 3")
+        .replace("\"report.xml\"", "\"missing.xml\"");
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("reef-checks.toml", &broken)],
+    )
+    .await;
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.result(), v1::EvidenceResult::Fail);
+    assert_eq!(zero(object), (0, 0, 0, 0));
+    assert_eq!(object.behavior.as_ref().unwrap().base_tree_id, base.tree_id);
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str().unwrap().contains("check suite exited with 3"),
+        "{note}"
+    );
+
+    // The base wrote no report: no verdict.
+    let reportless = commit_on(client, &repo.id, "root()", &[("reef-checks.toml", SUITE)]).await;
+    let child = commit_on(
+        client,
+        &repo.id,
+        &reportless.commit_id,
+        &[("report.xml", &junit(&[("a", "pass")]))],
+    )
+    .await;
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 0, 1),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.result(), v1::EvidenceResult::Error);
+    assert_eq!(zero(object), (0, 0, 0, 0));
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str()
+            .unwrap()
+            .contains("the base tree's check suite exited with 0"),
+        "{note}"
+    );
+
+    // A report the parser refuses after exit 0: no verdict.
+    let hostile = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[(
+            "report.xml",
+            "<!DOCTYPE x [<!ENTITY a \"b\">]><testsuites/>",
+        )],
+    )
+    .await;
+    let job = behavioral(client, &repo.id, &hostile.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 0, 1),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(note.as_str().unwrap().contains("DOCTYPE"), "{note}");
+    daemon.stop().await;
+}
+
+// R3.22 29
+#[tokio::test(flavor = "multi_thread")]
+async fn a_behavioral_pair_per_target() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "cp \"r-$1.xml\" report.xml", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", checks),
+            ("r-x.xml", &junit(&[("a", "pass")])),
+            ("r-y.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("r-x.xml", &junit(&[("a", "fail")])),
+            ("r-y.xml", &junit(&[("a", "pass"), ("b", "pass")])),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &["x", "y"]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    let targets: Vec<&str> = objects.iter().map(|o| o.target.as_str()).collect();
+    assert_eq!(targets, ["x", "y"]);
+    let x = objects[0].behavior.as_ref().unwrap();
+    assert_eq!(objects[0].result(), v1::EvidenceResult::Fail);
+    assert_eq!((x.newly_failing, x.added, x.unchanged), (1, 0, 0));
+    let y = objects[1].behavior.as_ref().unwrap();
+    assert_eq!(objects[1].result(), v1::EvidenceResult::Pass);
+    assert_eq!((y.newly_failing, y.added, y.unchanged), (0, 1, 1));
+    daemon.stop().await;
 }
