@@ -260,6 +260,7 @@ pub(crate) async fn undo(ctx: &Ctx, args: UndoArgs) -> Result<(), CliError> {
             repo: scope.repo_id.clone(),
             workspace: scope.workspace_id(),
             operation_id: operation,
+            presence: None,
         }))
         .await
         .map_err(|error| advice.refine(error))?;

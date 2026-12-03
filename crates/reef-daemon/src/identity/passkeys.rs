@@ -419,6 +419,32 @@ impl Identities {
         Ok(removed)
     }
 
+    /// A web undo's presence (R3.47): a user-verified assertion by a live
+    /// passkey of the default person identity over
+    /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
+    /// from the web listener's `origin`. The passkey that approved it.
+    pub fn verify_undo(
+        &self,
+        web_session: &str,
+        origin: &str,
+        repo: &str,
+        operation: &str,
+        assertion: Option<&v1::PasskeyAssertion>,
+    ) -> Result<PasskeyRow, IdentityError> {
+        let identity = self.person("")?;
+        let has_passkey = !self.db.passkeys(Some(&identity.id), false)?.is_empty();
+        let Some(assertion) = assertion.filter(|_| has_passkey) else {
+            return Err(IdentityError::PresenceRequired {
+                identity: identity.name,
+                has_passkey,
+            });
+        };
+        let challenge = webauthn::undo_challenge(repo, operation);
+        let (row, _, _) = self.verify_assertion(&identity.id, assertion, &challenge, origin)?;
+        audit::presence_used("undo", &row, web_session, operation);
+        Ok(row)
+    }
+
     /// `ResetPasskeys`: every live passkey of `named` removed, and every
     /// unexpired key any of its passkeys certified, removed ones included,
     /// revoked from now, in one transaction.

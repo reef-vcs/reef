@@ -102,6 +102,27 @@ async fn comment_operation(target: &super::reading::Target, text: &str) -> Optio
         .flatten()
 }
 
+/// The full id of the operation `text` names, as the undo will resolve it
+/// (R3.47): what a web undo's passkey touch must approve.
+async fn full_operation_id(target: &super::reading::Target, text: &str) -> Result<String, Status> {
+    use futures::FutureExt as _;
+    let text = text.to_owned();
+    target
+        .handle
+        .call_async(move |head| {
+            async move {
+                let repo = head.refresh().await.map_err(status)?;
+                let operation = oplog::resolve_operation(&repo, &text)
+                    .await
+                    .map_err(status)?;
+                Ok::<_, Status>(oplog::entry(&operation).id.to_string())
+            }
+            .boxed_local()
+        })
+        .await
+        .map_err(status)?
+}
+
 /// The operation `text` names when it records lifecycle transitions
 /// (R3.09), which the daemon undoes in its own records, with whether it also
 /// changed the view (R3.11); `None` otherwise, including when it does not
@@ -568,9 +589,34 @@ impl OperationService for OperationsHandler {
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request)
             .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
-        let request = request.into_inner();
+        // R3.47: an undo through the web listener names no workspace and
+        // carries a passkey touch; `presence` is the web UI's alone.
+        let channel = super::identity::channel_of(&self.state, &request);
+        crate::web::rules::check_undo(super::web_of(&request).is_some(), request.get_ref())
+            .map_err(status)?;
+        if request.get_ref().presence.is_some() {
+            crate::identity::passkeys::web_only(&channel, "UndoOperation").map_err(status)?;
+        }
+        let mut request = request.into_inner();
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
+        if let crate::identity::issue::Channel::Web { session } = &channel {
+            // The touch approves one operation by its full id, and the undo
+            // undoes that id, never a prefix resolved again later.
+            let operation = full_operation_id(&target, &request.operation_id).await?;
+            let origin = state.web.origin().unwrap_or_default();
+            state
+                .identity
+                .verify_undo(
+                    session,
+                    origin,
+                    &target.repo.id.as_hex(),
+                    &operation,
+                    request.presence.as_ref(),
+                )
+                .map_err(status)?;
+            request.operation_id = operation;
+        }
         if let Some(entry) = comment_operation(&target, &request.operation_id).await {
             // A delivered instruction cannot be unsent, nor a note unsaid
             // (R3.12).
