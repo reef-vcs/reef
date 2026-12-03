@@ -21,6 +21,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use reef_evidence::session::{Actor, ProofFor, sign_proof, verify_proof};
 use reef_evidence::webauthn::{
     ApprovalFor, Approves, PasskeyChange, approval_challenge, passkey_change_challenge,
+    undo_challenge,
 };
 use reef_evidence::{
     Claim, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, TreeDigest, Verified,
@@ -35,6 +36,9 @@ const SESSION: &str = "ses_41c9e07ab2d35f18";
 const TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const CHANGE: &str = "8d1f0e7c6b5a49382716f5e4d3c2b1a0";
 const PASSKEY: &str = "pk_0123456789abcdef";
+const REPO: &str = "a3dda866c7e8f343";
+/// An operation's full id: 128 hex digits.
+const OPERATION: &str = "39d46466dfed7972e2606e3c484d640889129191cf3649f1439b4eba83bce13aa5ff67e1aeac9b7e19e705e6d1a209546dfcf18d4a2e0f0bed6492044393f8bf";
 /// 2026-11-19T19:07:46.105Z, a time with milliseconds.
 const STARTED_MS: u64 = 1_795_115_266_105;
 
@@ -111,6 +115,7 @@ fn fixture() -> Value {
         approves: &approves(&first),
     });
     let removal = passkey_change_challenge(PasskeyChange::Remove { passkey: PASSKEY });
+    let undo = undo_challenge(REPO, OPERATION);
     json!({
         "inputs": {
             "seed": STANDARD.encode(SEED),
@@ -125,6 +130,8 @@ fn fixture() -> Value {
             "finishedMs": STARTED_MS + 1,
             "change": CHANGE,
             "passkey": PASSKEY,
+            "repo": REPO,
+            "operation": OPERATION,
         },
         "publicKey": STANDARD.encode(key.public_key().spki()),
         "keyId": key.public_key().id().as_str(),
@@ -132,6 +139,7 @@ fn fixture() -> Value {
         "statements": statements,
         "approvalChallenge": URL_SAFE_NO_PAD.encode(challenge),
         "removalChallenge": URL_SAFE_NO_PAD.encode(removal),
+        "undoChallenge": URL_SAFE_NO_PAD.encode(undo),
     })
 }
 
@@ -233,4 +241,15 @@ fn challenges_are_the_derived_ones() {
             .unwrap(),
         removal
     );
+    let undo = undo_challenge(REPO, OPERATION);
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(text(&stored, "undoChallenge"))
+            .unwrap(),
+        undo
+    );
+    // Another payload type: an undo's touch is never a passkey change's,
+    // even over the same text.
+    assert_ne!(undo_challenge(PASSKEY, ""), removal);
+    assert_ne!(undo, undo_challenge(REPO, &OPERATION[..16]));
 }
