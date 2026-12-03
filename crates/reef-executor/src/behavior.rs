@@ -161,8 +161,8 @@ pub fn verdict(full: &Behavior) -> Outcome {
 }
 
 /// `claim` with `behavior`, signed by `key`. When the envelope would be
-/// over [`reef_evidence::MAX_ENVELOPE_BYTES`], fewer changes are listed
-/// until it fits: a long list never costs a pair its evidence.
+/// over [`reef_evidence::MAX_ENVELOPE_BYTES`], the last listed change is
+/// dropped until it fits: a long list never costs a pair its evidence.
 pub fn sign(
     claim: &Claim,
     tree: &TreeDigest,
@@ -177,8 +177,7 @@ pub fn sign(
                 if !listed.changes.is_empty()
                     && envelope.to_bytes().len() > reef_evidence::MAX_ENVELOPE_BYTES =>
             {
-                let keep = listed.changes.len() / 2;
-                listed.changes.truncate(keep);
+                listed.changes.pop();
             }
             _ => return Ok(envelope),
         }
@@ -189,8 +188,9 @@ pub fn sign(
 /// them besides the base tree's own files. The executor's version, the
 /// repository, the base tree (which fixes its `reef-checks.toml`), the
 /// pair's target, the declarations of the executor's own `test` checks
-/// with a report, whether repository checks are read and how much network
-/// they get, the target pattern, and the sandbox.
+/// with a report, whether repository checks are read, the target pattern,
+/// the sandbox's kind, and the `[sandbox]` section (the network cap, the
+/// variables and paths a check gets).
 pub fn cache_key(
     config: &Config,
     sandbox: &str,
@@ -211,9 +211,9 @@ pub fn cache_key(
         "target": target,
         "declarations": declarations,
         "repository_checks": config.repository.checks,
-        "max_repository_network": config.sandbox.max_repository_network.as_str(),
         "target_pattern": config.target_pattern.as_str(),
         "sandbox": sandbox,
+        "sandbox_section": config.sandbox,
     });
     reef_evidence::sha256_hex(canonical.to_string().as_bytes())
 }
@@ -233,6 +233,7 @@ pub struct BaseRun {
 
 /// Base outcomes kept in `<work>/outcomes/<key>.json`, which no check can
 /// read. `[run] base_outcomes = 0` turns it off.
+#[derive(Clone)]
 pub struct OutcomeCache {
     dir: PathBuf,
     on: bool,
@@ -295,8 +296,27 @@ impl OutcomeCache {
         Ok(())
     }
 
+    /// [`OutcomeCache::get`] off the async workers.
+    async fn get_async(&self, key: &str) -> Option<BaseRun> {
+        let cache = self.clone();
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || cache.get(&key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`OutcomeCache::put`] off the async workers.
+    async fn put_async(&self, key: &str, run: &BaseRun) -> std::io::Result<()> {
+        let (cache, key, run) = (self.clone(), key.to_owned(), run.clone());
+        tokio::task::spawn_blocking(move || cache.put(&key, &run))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
     /// Removes the least recently used entries past `bound`; how many it
-    /// removed.
+    /// removed. Only `<key>.json` files count: a file another job is still
+    /// writing does not.
     pub fn evict(&self, bound: usize) -> std::io::Result<usize> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -307,8 +327,9 @@ impl OutcomeCache {
         for entry in entries {
             let entry = entry?;
             let meta = entry.metadata()?;
-            if meta.is_file() {
-                kept.push((meta.modified()?, entry.path()));
+            let path = entry.path();
+            if meta.is_file() && path.extension().is_some_and(|e| e == "json") {
+                kept.push((meta.modified()?, path));
             }
         }
         if kept.len() <= bound {
@@ -326,6 +347,11 @@ impl OutcomeCache {
     }
 }
 
+/// The most bytes of test ids one tree's reports may hold together: past
+/// it the tree gives no verdict, so many reports within their own bounds
+/// never add up to gigabytes (S-340).
+pub const MAX_TREE_ID_BYTES: usize = 64 << 20;
+
 /// The job's base tree, laid out in its `base/` the first time a pair
 /// misses the cache, and its declarations.
 #[derive(Default)]
@@ -335,55 +361,68 @@ pub(crate) struct BaseTree {
 
 impl BaseTree {
     /// The base tree's declarations and the hash checks its layout ran,
-    /// laying it out if no pair has yet; why it could not be, or the step
-    /// the job ends at when its claim is lost.
+    /// laying it out (with its own `HOME` and `TMPDIR`) if no pair has yet;
+    /// why it could not be, or the step the job ends at when its claim is
+    /// lost.
     async fn read(
         &mut self,
         runner: &Runner<'_>,
         spec: &v1::JobSpec,
     ) -> Result<&Result<(TreeChecks, &'static str), String>, Step> {
-        if self.laid_out.is_none() {
-            let ctx = runner.ctx;
-            let base = v1::JobSpec {
-                tree_id: spec.base_tree_id.clone(),
-                commit_id: spec.base_commit_id.clone(),
-                ..spec.clone()
-            };
-            let progress = |done: u64, total: u64| {
-                runner
-                    .uplink
-                    .progress("materialize-base", done, total, "blobs");
-            };
-            let laid_out = match materialize::materialize(
-                &ctx.client,
-                &runner.job.repo_id,
-                &base,
-                &runner.dir.join("base"),
-                &ctx.cache,
-                ctx.config.materialize.verify,
-                &progress,
-            )
-            .await
-            {
-                Ok(tree) => Ok((
-                    TreeChecks::read(&ctx.config, tree.checks_file.as_deref()),
-                    tree.verify.as_str(),
-                )),
-                Err(MaterializeError::Daemon(error)) if lost_claim(&error) => {
-                    return Err(Step::Lost(error.to_string()));
-                }
-                Err(error) => {
-                    if let Some(step) = runner.stopped() {
-                        return Err(step);
-                    }
-                    Err(format!("the base tree {}: {error}", spec.base_tree_id))
-                }
-            };
-            self.laid_out = Some(laid_out);
+        let laid_out = match self.laid_out.take() {
+            Some(laid_out) => laid_out,
+            None => lay_out(runner, spec).await?,
+        };
+        Ok(self.laid_out.insert(laid_out))
+    }
+}
+
+/// Lays out the base tree in the job's `base/`, with its own `HOME` and
+/// `TMPDIR`: its declarations and the hash checks the layout ran, or why it
+/// could not be.
+async fn lay_out(
+    runner: &Runner<'_>,
+    spec: &v1::JobSpec,
+) -> Result<Result<(TreeChecks, &'static str), String>, Step> {
+    let ctx = runner.ctx;
+    let base = v1::JobSpec {
+        tree_id: spec.base_tree_id.clone(),
+        commit_id: spec.base_commit_id.clone(),
+        ..spec.clone()
+    };
+    let side = Side::base(runner.dir, &spec.base_tree_id);
+    let progress = |done: u64, total: u64| {
+        runner
+            .uplink
+            .progress("materialize-base", done, total, "blobs");
+    };
+    if let Err(error) =
+        std::fs::create_dir(&side.home).and_then(|()| std::fs::create_dir(&side.tmp))
+    {
+        return Ok(Err(format!("the base tree's directories: {error}")));
+    }
+    match materialize::materialize(
+        &ctx.client,
+        &runner.job.repo_id,
+        &base,
+        &side.tree,
+        &ctx.cache,
+        ctx.config.materialize.verify,
+        &progress,
+    )
+    .await
+    {
+        Ok(tree) => Ok(Ok((
+            TreeChecks::read(&ctx.config, tree.checks_file.as_deref()),
+            tree.verify.as_str(),
+        ))),
+        Err(MaterializeError::Daemon(error)) if lost_claim(&error) => {
+            Err(Step::Lost(error.to_string()))
         }
-        Ok(self
-            .laid_out
-            .get_or_insert_with(|| Err("the base tree was not laid out".into())))
+        Err(error) => match runner.stopped() {
+            Some(step) => Err(step),
+            None => Ok(Err(format!("the base tree {}: {error}", spec.base_tree_id))),
+        },
     }
 }
 
@@ -394,8 +433,9 @@ enum Tests {
     Outcomes(Outcomes),
     /// A check failed and left no usable report: the tree does not build.
     NoBuild(String),
-    /// No verdict: a check stopped or never started, or ended without a
-    /// failure and without a usable report.
+    /// No verdict: a check stopped, never started, or ended with an
+    /// `error_exit` code; or ended without a failure and without a usable
+    /// report; or the reports hold too much.
     NoVerdict(String),
 }
 
@@ -403,6 +443,7 @@ enum Tests {
 /// (`"the base tree's "` or empty).
 async fn tests_of(runs: &[CheckRun], whose: &str) -> Tests {
     let mut merged = Outcomes::new();
+    let mut id_bytes = 0usize;
     let mut no_build = None;
     for run in runs {
         let name = &run.planned.check.name;
@@ -419,6 +460,12 @@ async fn tests_of(runs: &[CheckRun], whose: &str) -> Tests {
             Ended::Exited(code) => format!("exited with {code}"),
             Ended::Signaled(signal) => format!("was killed by signal {signal}"),
         };
+        let result = run.result();
+        if result == Outcome::Error {
+            return Tests::NoVerdict(format!(
+                "{whose}check {name} {ended}, which its declaration says is no verdict"
+            ));
+        }
         let parsed = match &run.report {
             Some(Ok(path)) => read_report(path.clone()).await,
             Some(Err(why)) => Err(why.clone()),
@@ -427,13 +474,25 @@ async fn tests_of(runs: &[CheckRun], whose: &str) -> Tests {
         match parsed {
             Ok(tests) => {
                 for (id, state) in tests {
+                    if !merged.contains_key(&id) {
+                        id_bytes += id.len();
+                    }
                     merged
                         .entry(id)
                         .and_modify(|seen| *seen = junit::worse(*seen, state))
                         .or_insert(state);
                 }
+                if id_bytes > MAX_TREE_ID_BYTES
+                    || merged.len() > reef_evidence::MAX_BEHAVIOR_COUNT as usize
+                {
+                    return Tests::NoVerdict(format!(
+                        "{whose}reports hold {} tests and {id_bytes} bytes of ids; at most {} and {MAX_TREE_ID_BYTES}",
+                        merged.len(),
+                        reef_evidence::MAX_BEHAVIOR_COUNT
+                    ));
+                }
             }
-            Err(why) if run.result() == Outcome::Fail => {
+            Err(why) if result == Outcome::Fail => {
                 no_build.get_or_insert_with(|| {
                     format!("{whose}check {name} {ended} and left no usable report ({why})")
                 });
@@ -458,11 +517,103 @@ async fn read_report(path: PathBuf) -> Result<Outcomes, String> {
     .map_err(|error| error.to_string())?
 }
 
+/// What a behavioral pair has gathered as it runs: the runs on each side,
+/// the notes, the annotations' `base`, and whether the wall time ran out.
+struct Gathered {
+    base_runs: Vec<CheckRun>,
+    tree_runs: Vec<CheckRun>,
+    notes: Vec<String>,
+    base_note: Value,
+    budget_hit: bool,
+}
+
+/// The base tree's outcomes for `plan`'s pair: kept, or run on the base
+/// tree and kept when the run is complete. `None` when there are none
+/// (the notes say why); `Err` is the step the job ends at.
+async fn base_outcomes(
+    runner: &mut Runner<'_>,
+    base: &mut BaseTree,
+    context: &result::Context,
+    spec: &v1::JobSpec,
+    plan: &PairPlan,
+    gathered: &mut Gathered,
+) -> Result<Option<BaseRun>, Step> {
+    let ctx = runner.ctx;
+    let cache = OutcomeCache::new(&ctx.config);
+    let key = cache_key(
+        &ctx.config,
+        ctx.backend.kind(),
+        &runner.job.repo_id,
+        &spec.base_tree_id,
+        plan.pair.target.as_deref(),
+    );
+    if let Some(kept) = cache.get_async(&key).await {
+        gathered.base_note["cached"] = json!(true);
+        return Ok(Some(kept));
+    }
+    let (checks, verify) = match base.read(runner, spec).await? {
+        Ok((checks, verify)) => (checks, *verify),
+        Err(why) => {
+            gathered.notes.push(why.clone());
+            return Ok(None);
+        }
+    };
+    let Some(base_plan) =
+        declare::plan(&ctx.config, checks, std::slice::from_ref(&plan.pair)).pop()
+    else {
+        return Ok(None);
+    };
+    gathered
+        .notes
+        .extend(base_plan.note.iter().map(|n| format!("the base tree: {n}")));
+    if base_plan.checks.is_empty() {
+        return Ok(None);
+    }
+    let side = Side::base(runner.dir, &spec.base_tree_id);
+    let (runs, hit) = runner
+        .run_checks(&side, &base_plan, &base_plan.checks)
+        .await?;
+    gathered.base_runs = runs;
+    gathered.budget_hit |= hit;
+    let outcomes = match tests_of(&gathered.base_runs, "the base tree's ").await {
+        Tests::Outcomes(outcomes) => outcomes,
+        Tests::NoBuild(why) | Tests::NoVerdict(why) => {
+            gathered.notes.push(why);
+            return Ok(None);
+        }
+    };
+    let base_context = result::Context {
+        verify,
+        repository_checks: checks.digest().map(str::to_owned),
+        ..context.clone()
+    };
+    let annotated = result::annotations(&base_context, &gathered.base_runs, &[]);
+    let run = BaseRun {
+        outcomes,
+        checks: annotated
+            .get("checks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        repository_checks: annotated
+            .get("repository_checks")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
+    // A check with a cache shares it with earlier trees' code, so its run
+    // is not kept for other jobs (S-341).
+    if gathered.base_runs.iter().all(|r| !r.planned.check.cache)
+        && let Err(error) = cache.put_async(&key, &run).await
+    {
+        tracing::warn!(%error, "keeping a base tree's outcomes");
+    }
+    Ok(Some(run))
+}
+
 /// The objects of one behavioral pair, each with its `behavior`, and
 /// whether the wall time ran out during it: the base's outcomes (kept, or
 /// run on the base tree), then the tree's run, judged by the table above.
 /// `Err` is the step the job ends at.
-#[allow(clippy::too_many_lines, reason = "the result table, case by case")]
 pub(crate) async fn run_pair(
     runner: &mut Runner<'_>,
     base: &mut BaseTree,
@@ -470,124 +621,56 @@ pub(crate) async fn run_pair(
     spec: &v1::JobSpec,
     plan: &PairPlan,
 ) -> Result<(Vec<(Claim, Option<Behavior>)>, bool), Step> {
-    let ctx = runner.ctx;
-    let pair = &plan.pair;
     let base_tree = (!spec.base_tree_id.is_empty()).then_some(spec.base_tree_id.as_str());
-    let mut notes: Vec<String> = plan.note.iter().cloned().collect();
-    let mut base_runs = Vec::new();
-    let mut tree_runs = Vec::new();
-    let mut budget_hit = false;
-    let mut base_note = json!({
-        "tree": spec.base_tree_id,
-        "commit": spec.base_commit_id,
-        "cached": false,
-    });
-    let (verdict, full) = 'judged: {
-        if plan.checks.is_empty() {
-            break 'judged (Outcome::Error, None);
+    let mut gathered = Gathered {
+        base_runs: Vec::new(),
+        tree_runs: Vec::new(),
+        notes: plan.note.iter().cloned().collect(),
+        base_note: json!({
+            "tree": spec.base_tree_id,
+            "commit": spec.base_commit_id,
+            "cached": false,
+        }),
+        budget_hit: false,
+    };
+    let (verdict, full) = match base_tree {
+        _ if plan.checks.is_empty() => (Outcome::Error, None),
+        None => {
+            gathered
+                .notes
+                .push("the job names no base tree to compare against".into());
+            (Outcome::Error, None)
         }
-        let Some(base_tree) = base_tree else {
-            notes.push("the job names no base tree to compare against".into());
-            break 'judged (Outcome::Error, None);
-        };
-        let cache = OutcomeCache::new(&ctx.config);
-        let key = cache_key(
-            &ctx.config,
-            ctx.backend.kind(),
-            &runner.job.repo_id,
-            base_tree,
-            pair.target.as_deref(),
-        );
-        let kept = if let Some(kept) = cache.get(&key) {
-            base_note["cached"] = json!(true);
-            kept
-        } else {
-            let (checks, verify) = match base.read(runner, spec).await? {
-                Ok((checks, verify)) => (checks, *verify),
-                Err(why) => {
-                    notes.push(why.clone());
-                    break 'judged (Outcome::Error, None);
-                }
-            };
-            let Some(base_plan) =
-                declare::plan(&ctx.config, checks, std::slice::from_ref(pair)).pop()
-            else {
-                break 'judged (Outcome::Error, None);
-            };
-            notes.extend(base_plan.note.iter().map(|n| format!("the base tree: {n}")));
-            if base_plan.checks.is_empty() {
-                break 'judged (Outcome::Error, None);
-            }
-            let side = Side::base(runner.dir, base_tree);
-            let (runs, hit) = runner
-                .run_checks(&side, &base_plan, &base_plan.checks)
-                .await?;
-            base_runs = runs;
-            budget_hit |= hit;
-            match tests_of(&base_runs, "the base tree's ").await {
-                Tests::Outcomes(outcomes) => {
-                    let base_context = result::Context {
-                        verify,
-                        repository_checks: checks.digest().map(str::to_owned),
-                        ..context.clone()
-                    };
-                    let annotated = result::annotations(&base_context, &base_runs, &[]);
-                    let run = BaseRun {
-                        outcomes,
-                        checks: annotated
-                            .get("checks")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default(),
-                        repository_checks: annotated
-                            .get("repository_checks")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    };
-                    if let Err(error) = cache.put(&key, &run) {
-                        tracing::warn!(%error, "keeping a base tree's outcomes");
+        Some(base_tree) => {
+            match base_outcomes(runner, base, context, spec, plan, &mut gathered).await? {
+                None => (Outcome::Error, None),
+                Some(kept) => {
+                    gathered.base_note["checks"] = json!(kept.checks);
+                    if let Some(digest) = &kept.repository_checks {
+                        gathered.base_note["repository_checks"] = json!(digest);
                     }
-                    run
+                    let side = Side::tree(runner.dir, &spec.tree_id);
+                    let (runs, hit) = runner.run_checks(&side, plan, &plan.checks).await?;
+                    gathered.tree_runs = runs;
+                    gathered.budget_hit |= hit;
+                    judge(
+                        &kept.outcomes,
+                        &gathered.tree_runs,
+                        base_tree,
+                        &mut gathered.notes,
+                    )
+                    .await
                 }
-                Tests::NoBuild(why) | Tests::NoVerdict(why) => {
-                    notes.push(why);
-                    break 'judged (Outcome::Error, None);
-                }
-            }
-        };
-        base_note["checks"] = json!(kept.checks);
-        if let Some(digest) = &kept.repository_checks {
-            base_note["repository_checks"] = json!(digest);
-        }
-        let side = Side::tree(runner.dir, &spec.tree_id);
-        let (runs, hit) = runner.run_checks(&side, plan, &plan.checks).await?;
-        tree_runs = runs;
-        budget_hit |= hit;
-        match tests_of(&tree_runs, "").await {
-            Tests::Outcomes(tests) => {
-                let mut full = diff(&kept.outcomes, &tests);
-                base_tree.clone_into(&mut full.base_tree);
-                let most = full.tests.max(full.base_tests).max(full.changes_total);
-                if most > reef_evidence::MAX_BEHAVIOR_COUNT {
-                    notes.push(format!(
-                        "{most} tests to count; a behavior counts at most {}",
-                        reef_evidence::MAX_BEHAVIOR_COUNT
-                    ));
-                    break 'judged (Outcome::Error, None);
-                }
-                (verdict(&full), Some(full))
-            }
-            Tests::NoBuild(why) => {
-                notes.push(why);
-                (Outcome::Fail, None)
-            }
-            Tests::NoVerdict(why) => {
-                notes.push(why);
-                (Outcome::Error, None)
             }
         }
     };
-
+    let Gathered {
+        base_runs,
+        tree_runs,
+        mut notes,
+        base_note,
+        budget_hit,
+    } = gathered;
     let mut artifacts = Vec::new();
     if let Some(full) = &full {
         match upload_diff(runner, spec, plan, full).await {
@@ -616,15 +699,48 @@ pub(crate) async fn run_pair(
         behavior
     });
     let claim = Claim {
-        kind: pair.kind.clone(),
+        kind: plan.pair.kind.clone(),
         result: verdict,
-        target: pair.target.clone(),
+        target: plan.pair.target.clone(),
         started_on: started,
         finished_on: finished.max(started),
         artifacts,
         annotations,
     };
     Ok((vec![(claim, behavior)], budget_hit))
+}
+
+/// The tree's runs judged against the base's outcomes: the result, and the
+/// full diff when both trees gave outcomes. Why, when not, goes in `notes`.
+async fn judge(
+    base: &Outcomes,
+    tree_runs: &[CheckRun],
+    base_tree: &str,
+    notes: &mut Vec<String>,
+) -> (Outcome, Option<Behavior>) {
+    match tests_of(tree_runs, "").await {
+        Tests::Outcomes(tests) => {
+            let mut full = diff(base, &tests);
+            base_tree.clone_into(&mut full.base_tree);
+            if full.changes_total > reef_evidence::MAX_BEHAVIOR_COUNT {
+                notes.push(format!(
+                    "{} tests changed; a behavior counts at most {}",
+                    full.changes_total,
+                    reef_evidence::MAX_BEHAVIOR_COUNT
+                ));
+                return (Outcome::Error, None);
+            }
+            (verdict(&full), Some(full))
+        }
+        Tests::NoBuild(why) => {
+            notes.push(why);
+            (Outcome::Fail, None)
+        }
+        Tests::NoVerdict(why) => {
+            notes.push(why);
+            (Outcome::Error, None)
+        }
+    }
 }
 
 /// Writes the full diff to the job's `out/` and uploads it as

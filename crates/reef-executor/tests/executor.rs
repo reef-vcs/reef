@@ -1768,3 +1768,156 @@ report = { format = "junit", path = "report.xml" }
     assert_eq!((y.newly_failing, y.added, y.unchanged), (0, 1, 1));
     daemon.stop().await;
 }
+
+/// A report an earlier target's run left is never read as a later one's:
+/// target y does not build, and its object says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_is_never_inherited() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "test -s \"r-$1.xml\" && cp \"r-$1.xml\" report.xml", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", checks),
+            ("r-x.xml", &junit(&[("a", "pass")])),
+            ("r-y.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let child = commit_on(client, &repo.id, &base.commit_id, &[("r-y.xml", "")]).await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &["x", "y"]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    assert_eq!(objects[1].target, "y");
+    assert_eq!(objects[1].result(), v1::EvidenceResult::Fail);
+    assert_eq!(objects[1].behavior.as_ref().unwrap().tests, 0);
+    let note = annotations(client, &repo.id, &objects[1]).await["note"].clone();
+    assert!(
+        note.as_str().unwrap().contains("check suite exited with 1"),
+        "{note}"
+    );
+    daemon.stop().await;
+}
+
+/// The tree's code never reaches a base run: each side has its own `HOME`,
+/// so a file the tree plants for target x is not there when the base runs
+/// for target y, and no poisoned base outcome is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tree_never_reaches_the_base() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base_checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "if [ -f \"$HOME/poison\" ]; then cp \"$HOME/poison\" report.xml; else cp \"r-$1.xml\" report.xml; fi", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let child_checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "cp evil.xml \"$HOME/poison\"; cp \"r-$1.xml\" report.xml", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", base_checks),
+            ("r-x.xml", &junit(&[("a", "pass")])),
+            ("r-y.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let failing = junit(&[("a", "fail")]);
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("reef-checks.toml", child_checks),
+            ("r-x.xml", &failing),
+            ("r-y.xml", &failing),
+            ("evil.xml", &failing),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &["x", "y"]).await;
+    exec.once(Duration::from_secs(5)).await.unwrap();
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    for object in &objects {
+        assert_eq!(
+            object.result(),
+            v1::EvidenceResult::Fail,
+            "{}",
+            object.target
+        );
+        assert_eq!(object.behavior.as_ref().unwrap().newly_failing, 1);
+    }
+    daemon.stop().await;
+}
+
+/// An exit code the declaration calls "no verdict" gives none, even with
+/// a report that parses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_exit_is_no_verdict() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            ("report.xml", &junit(&[("a", "pass"), ("b", "pass")])),
+        ],
+    )
+    .await;
+    let interrupted = SUITE
+        .replace("exit 0", "exit 75")
+        .replace("report = ", "error_exit = [75]\nreport = ");
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("reef-checks.toml", &interrupted),
+            ("report.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 0, 1),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.behavior.as_ref().unwrap().removed, 0);
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(note.as_str().unwrap().contains("no verdict"), "{note}");
+    daemon.stop().await;
+}

@@ -1,7 +1,7 @@
 //! One claimed job, end to end: a session key, the tree, the plan, each
 //! check in its sandbox, the evidence, and the completion.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -374,6 +374,7 @@ async fn steps(
         cpu_budget,
         cpu: Duration::ZERO,
         serial: 0,
+        reported: HashSet::new(),
     };
     let mut base = BaseTree::default();
 
@@ -456,6 +457,10 @@ async fn steps(
 pub(crate) struct Side<'a> {
     /// Where it is laid out: the job's `tree/` or `base/`.
     pub(crate) tree: PathBuf,
+    /// The checks' `HOME` and `TMPDIR`: each side has its own, so the
+    /// tree's code never leaves files a base run reads (S-341).
+    pub(crate) home: PathBuf,
+    pub(crate) tmp: PathBuf,
     /// Its git tree id, `REEF_CHECK_TREE`.
     pub(crate) tree_id: &'a str,
     /// Whether it is the base: its logs are `NNN-base-<check>.log` and its
@@ -468,6 +473,8 @@ impl<'a> Side<'a> {
     pub(crate) fn tree(dir: &Path, tree_id: &'a str) -> Side<'a> {
         Side {
             tree: dir.join("tree"),
+            home: dir.join("home"),
+            tmp: dir.join("tmp"),
             tree_id,
             base: false,
         }
@@ -477,6 +484,8 @@ impl<'a> Side<'a> {
     pub(crate) fn base(dir: &Path, tree_id: &'a str) -> Side<'a> {
         Side {
             tree: dir.join("base"),
+            home: dir.join("base-home"),
+            tmp: dir.join("base-tmp"),
             tree_id,
             base: true,
         }
@@ -510,6 +519,10 @@ pub(crate) struct Runner<'a> {
     pub(crate) cpu: Duration,
     /// Checks run so far: the next log's number.
     pub(crate) serial: usize,
+    /// Each report path a check of this job declared, by side (`true` for
+    /// the base): a later check that declares it finds it removed first, so
+    /// no check is judged by another's report.
+    reported: HashSet<(bool, String)>,
 }
 
 impl Runner<'_> {
@@ -533,6 +546,11 @@ impl Runner<'_> {
                     "CPU time ran out during {}",
                     plan.pair.label()
                 )));
+            }
+            if let Some(report) = &planned.check.report
+                && !self.reported.insert((side.base, report.path.clone()))
+            {
+                remove_declared(&side.tree, &report.path);
             }
             self.serial += 1;
             let run = Box::pin(run_check(
@@ -607,8 +625,8 @@ async fn run_check(
     let mut env: Vec<(OsString, OsString)> = vec![
         ("PATH".into(), path_var.clone()),
         ("TERM".into(), "dumb".into()),
-        ("HOME".into(), dir.join("home").into()),
-        ("TMPDIR".into(), dir.join("tmp").into()),
+        ("HOME".into(), side.home.clone().into()),
+        ("TMPDIR".into(), side.tmp.clone().into()),
         ("REEF_CHECK_JOB".into(), job.job_id.clone().into()),
         ("REEF_CHECK_KIND".into(), plan.pair.kind.clone().into()),
         (
@@ -642,7 +660,7 @@ async fn run_check(
             value.render(target, cache_dir.as_deref()).into(),
         ));
     }
-    let mut writable = vec![tree.clone(), dir.join("home"), dir.join("tmp")];
+    let mut writable = vec![tree.clone(), side.home.clone(), side.tmp.clone()];
     writable.extend(cache_dir.iter().cloned());
     let mut hidden: Vec<PathBuf> = ctx.hidden.homes.clone();
     hidden.push(crate::sandbox::real_path(&ctx.config.work_dir));
@@ -819,6 +837,31 @@ fn copy_declared(tree: &Path, relative: &str, copy: &Path, max: u64) -> Result<P
         return Err(format!("over [run] max_artifact ({max}) while it was read"));
     }
     Ok(copy.to_owned())
+}
+
+/// Removes `relative` from `tree` if a regular file or link is there,
+/// walking with `O_NOFOLLOW` as [`copy_declared`] does, so nothing outside
+/// the tree is ever removed.
+fn remove_declared(tree: &Path, relative: &str) {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    let components: Vec<&str> = relative.split('/').collect();
+    let Some((last, parents)) = components.split_last() else {
+        return;
+    };
+    let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let Ok(file) = std::fs::File::open(tree) else {
+        return;
+    };
+    let mut dir: std::os::fd::OwnedFd = file.into();
+    for component in parents {
+        match openat(&dir, *component, directory, Mode::empty()) {
+            Ok(next) => dir = next,
+            Err(_) => return,
+        }
+    }
+    let _ = unlinkat(&dir, *last, UnlinkatFlags::NoRemoveDir);
 }
 
 fn media_type(name: &str) -> Option<&'static str> {

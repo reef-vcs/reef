@@ -102,6 +102,14 @@ impl Report {
     /// An element opens at byte `at`: the root, a testcase, or a mark on the
     /// open testcase.
     fn open(&mut self, element: &BytesStart<'_>, at: u64) -> Result<(), String> {
+        // Every attribute is checked, read or not: no repeated one, and no
+        // entity beyond XML's five.
+        for attribute in element.attributes() {
+            attribute
+                .map_err(|error| format!("at byte {at}: {error}"))?
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|error| format!("at byte {at}: {error}"))?;
+        }
         let name = element.name();
         if self.depth == 0 {
             if self.rooted {
@@ -260,6 +268,10 @@ mod tests {
         assert!(parse(bomb.as_bytes()).unwrap_err().contains("DOCTYPE"));
         let unknown = r#"<testsuites><testcase name="a&x;b"/></testsuites>"#;
         assert!(parse(unknown.as_bytes()).is_err());
+        let unread = r#"<testsuites name="&x;"><testcase name="a"><failure message="&y;"/></testcase></testsuites>"#;
+        assert!(parse(unread.as_bytes()).is_err());
+        let twice = r#"<testsuites><testcase name="a" name="b"/></testsuites>"#;
+        assert!(parse(twice.as_bytes()).is_err());
         let in_text =
             r"<testsuites><testcase name='a'><system-out>&x;</system-out></testcase></testsuites>";
         assert!(
