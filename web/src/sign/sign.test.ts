@@ -4,7 +4,14 @@
 import { describe, expect, it } from "vitest";
 import stored from "../../../crates/reef-evidence/tests/fixtures/web-signer.json";
 import { base64, base64url, concat, hex, sha256 } from "./bytes";
-import { approvalChallenge, removalChallenge, sessionKeyOf, signProof, signStatement } from "./key";
+import {
+  approvalChallenge,
+  removalChallenge,
+  sessionKeyOf,
+  signProof,
+  signStatement,
+  undoChallenge,
+} from "./key";
 import { statementPayload, type Outcome } from "./statement";
 
 interface Fixture {
@@ -21,6 +28,8 @@ interface Fixture {
     finishedMs: number;
     change: string;
     passkey: string;
+    repo: string;
+    operation: string;
   };
   publicKey: string;
   keyId: string;
@@ -28,6 +37,7 @@ interface Fixture {
   statements: { target: string | null; payload: string; sha256: string; envelope: string }[];
   approvalChallenge: string;
   removalChallenge: string;
+  undoChallenge: string;
 }
 
 const fixture = stored as Fixture;
@@ -101,7 +111,7 @@ describe("the signer", () => {
     }
   });
 
-  it("derives the approval and removal challenges", async () => {
+  it("derives the approval, removal and undo challenges", async () => {
     const key = await fixtureKey();
     const challenge = await approvalChallenge({
       authority: inputs.authority,
@@ -113,5 +123,8 @@ describe("the signer", () => {
     });
     expect(base64url(challenge)).toBe(fixture.approvalChallenge);
     expect(base64url(await removalChallenge(inputs.passkey))).toBe(fixture.removalChallenge);
+    expect(base64url(await undoChallenge(inputs.repo, inputs.operation))).toBe(
+      fixture.undoChallenge,
+    );
   });
 });

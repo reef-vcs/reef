@@ -84,3 +84,8 @@ export function approvalChallenge(approval: ApprovalFor): Promise<Uint8Array<Arr
 export function removalChallenge(passkey: string): Promise<Uint8Array<ArrayBuffer>> {
   return sha256(pae("application/vnd.reef-vcs.passkey-change", utf8(`remove\n${passkey}\n`)));
 }
+
+/** The WebAuthn challenge of an assertion that approves undoing `operation` in `repo` (R3.47). */
+export function undoChallenge(repo: string, operation: string): Promise<Uint8Array<ArrayBuffer>> {
+  return sha256(pae("application/vnd.reef-vcs.undo", utf8(`undo\n${repo}\n${operation}\n`)));
+}
