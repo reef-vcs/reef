@@ -297,6 +297,55 @@
     {
       "check": "predicate",
       "field": "behavior",
+      "file": "behavior-base-tests.json",
+      "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "signature_invalid": false
+    },
+    {
+      "check": "predicate",
+      "field": "behavior",
+      "file": "behavior-over-total.json",
+      "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "signature_invalid": false
+    },
+    {
+      "check": "predicate",
+      "field": "behavior",
+      "file": "behavior-count-max.json",
+      "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "signature_invalid": false
+    },
+    {
+      "check": "predicate",
+      "field": "behavior",
+      "file": "behavior-name-control.json",
+      "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "signature_invalid": false
+    },
+    {
+      "check": "predicate",
+      "field": "behavior",
+      "file": "behavior-null.json",
+      "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "signature_invalid": false
+    },
+    {
+      "check": "predicate",
+      "field": "behavior",
+      "file": "behavior-listed.json",
+      "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "signature_invalid": false
+    },
+    {
+      "check": "predicate",
+      "field": "behavior",
+      "file": "behavior-twice.json",
+      "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "signature_invalid": false
+    },
+    {
+      "check": "predicate",
+      "field": "behavior",
       "file": "behavior-float.json",
       "public_key": "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
       "signature_invalid": false

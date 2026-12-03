@@ -442,6 +442,57 @@ pub fn refusals() -> Vec<Fixture> {
             Check("predicate", Some("behavior")),
         ),
         (
+            "behavior-base-tests",
+            behavioral(|b| b["baseTests"] = json!(413)),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-over-total",
+            behavioral(|b| {
+                *b = json!({
+                    "baseTree": TREE,
+                    "tests": 1, "baseTests": 1,
+                    "newlyFailing": 1, "newlyPassing": 0, "newlySkipped": 0,
+                    "added": 0, "removed": 0, "unchanged": 0,
+                    "changes": [
+                        {"test": "a", "before": "pass", "after": "fail"},
+                        {"test": "b", "before": "pass", "after": "fail"}
+                    ],
+                    "changesTotal": 1
+                });
+            }),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-count-max",
+            behavioral(|b| {
+                b["unchanged"] = json!(1_000_000);
+                b["tests"] = json!(1_000_005);
+                b["baseTests"] = json!(1_000_003);
+            }),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-name-control",
+            behavioral(|b| b["changes"][0]["test"] = json!("a\u{7}b")),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-null",
+            behavioral(|b| *b = Value::Null),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-listed",
+            behavioral(|b| b["changes"][0]["after"] = json!("skip")),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-twice",
+            behavioral(|b| b["changes"][1] = b["changes"][0].clone()),
+            Check("predicate", Some("behavior")),
+        ),
+        (
             "behavior-float",
             behavioral(|b| b["newlyFailing"] = json!(1.5)),
             Check("predicate", Some("behavior")),

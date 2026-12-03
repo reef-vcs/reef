@@ -18,7 +18,7 @@ Evidence binds to one tree (ADR 0055); a diff is about two. Nothing carried a ba
 
 **What the result means.** `fail` when a test fails on the tree that did not fail on the base (newly failing, or added and failing), or when the tree does not build; `pass` otherwise, with removed and newly skipped tests counted rather than failed; `error` when there is nothing to compare. A repository decides about removed and skipped tests in policy.
 
-**Policy counts a diff only against the evaluation's base.** The input gains `behavior_base`, which the daemon fills: the change's single parent's tree at the gate, in `reef policy eval` and in simulation (one lookup in `read_change`, so they cannot differ), and the destination head's tree in a batch's tested evaluation, whose trial tree is the batch's combined effect on that head. The evaluator considers a `behavioral-diff` object only when its `behavior.base_tree` equals a non-empty `behavior_base`, and rejects any other as `other_base`. A merge or a change on the root has no base: a `[[require]]` naming the kind gets a diagnostic, and the automatic service reports `needs` instead of asking. CEL reads the counts as `evidence[].behavior`, so a `[[signoff]]` can ask a person whenever a test is removed or skipped (S-342).
+**Policy counts a diff only against the evaluation's base.** The input gains `behavior_base`, which the daemon fills: the change's single parent's tree at the gate, in `reef policy eval` and in simulation (one lookup in `read_change`, so they cannot differ), and the destination head's tree in a batch's tested evaluation, whose trial tree is the batch's combined effect on that head. The evaluator considers a `behavioral-diff` object only when its `behavior.base_tree` equals a non-empty `behavior_base`, and rejects any other as `other_base`. A merge, a change on the root, or a change whose parent's tree is conflicted has no base: no behavioral diff counts for it, a `[[require]]` naming the kind gets a diagnostic, and the automatic service reports `needs` instead of asking. CEL reads the counts as `evidence[].behavior`, so a `[[signoff]]` can ask a person whenever a test is removed or skipped (S-342); CEL's `evidence` holds a behavioral diff only when it is on the evaluation's base, so no expression can be met by a diff against a base the requester chose (S-338 again, found in review).
 
 **The landing asks with the right base.** A proposal's job is against the change's parent; a batch's trial job against the head the batch builds on.
 
@@ -28,8 +28,8 @@ Evidence binds to one tree (ADR 0055); a diff is about two. Nothing carried a ba
 
 - A behavioral diff runs the suite twice; the executor's cache of base outcomes makes it once per base in the common case, at the cost that a flaky base result stands until the base moves.
 - A CI system that signs diffs by hand must sign against the change's parent; one that diffs against the trunk is rejected `other_base`, and the rejection says so.
-- A merge gets no automatic diff; a person asks for one with `--base`.
-- `[[transfer]]` of `behavioral-diff` never applies: a member's diff is against its parent, the tested evaluation expects the destination's head.
+- A merge gets no diff that counts. A repository that requires the kind scopes the rule (`when = 'size(change.parents) == 1'`) if merges must land; `reef job submit --base` still runs one for a person to read.
+- `[[transfer]]` of `behavioral-diff` applies only when a member's parent is the destination's head; then the member's own diff stands for the combined tree, as any transferred verdict does.
 - Policies that read `e.behavior` are `invalid_policy` to an older daemon, as every new input field is.
 
 ## Alternatives

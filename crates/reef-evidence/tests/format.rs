@@ -427,3 +427,31 @@ fn a_behavior_round_trips() {
     let verified = Verified::check(&envelope.to_bytes(), &spki()).unwrap();
     assert_eq!(verified.statement.predicate.behavior, Some(later));
 }
+
+// R3.22: each behavior refusal is refused for its own reason.
+#[test]
+fn behavior_refusals_say_why() {
+    let why = [
+        ("behavior-on-test", "only behavioral-diff evidence"),
+        ("behavior-base", "baseTree"),
+        ("behavior-sum", "not tests (415)"),
+        ("behavior-base-tests", "not baseTests (413)"),
+        ("behavior-total", "not changesTotal (7)"),
+        ("behavior-51", "51 changes; at most 50"),
+        ("behavior-over-total", "2 changes listed; changesTotal is 1"),
+        ("behavior-count-max", "tests is not a whole number"),
+        ("behavior-name-257", "257 bytes"),
+        ("behavior-name-control", "control characters"),
+        ("behavior-same-state", "both pass"),
+        ("behavior-null", "not a JSON object"),
+        ("behavior-listed", "listed as newlySkipped"),
+        ("behavior-twice", "listed twice"),
+        ("behavior-float", "newlyFailing is not a whole number"),
+    ];
+    let fixtures = refusals();
+    for (file, message) in why {
+        let fixture = fixtures.iter().find(|f| f.file == file).unwrap();
+        let error = Verified::check(&fixture.envelope, &fixture.public_key).unwrap_err();
+        assert!(error.to_string().contains(message), "{file}: {error}");
+    }
+}

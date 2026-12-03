@@ -501,16 +501,32 @@ fn check_behavior(kind: &str, behavior: &Value) -> Result<(), Invalid> {
     }
     match behavior.get("changes") {
         None => Ok(()),
-        Some(Value::Array(listed)) => check_changes(listed, changes_total),
+        Some(Value::Array(listed)) => check_changes(
+            listed,
+            changes_total,
+            [
+                ("newlyFailing", newly_failing),
+                ("removed", removed),
+                ("newlySkipped", newly_skipped),
+                ("newlyPassing", newly_passing),
+                ("added", added),
+            ],
+        ),
         Some(_) => bad("changes is not an array".into()),
     }
 }
 
 /// A `behavior`'s listed `changes`: at most [`MAX_LISTED_CHANGES`] and at
-/// most `changesTotal`, each a named test whose state changed.
+/// most `changesTotal`, each a test named once whose state changed, and no
+/// more of a category than its count says (`counts`, in the order of
+/// [`category`]), so a list never contradicts the counts policy reads.
 ///
 /// [`MAX_LISTED_CHANGES`]: crate::MAX_LISTED_CHANGES
-fn check_changes(listed: &[Value], changes_total: u64) -> Result<(), Invalid> {
+fn check_changes(
+    listed: &[Value],
+    changes_total: u64,
+    counts: [(&str, u64); 5],
+) -> Result<(), Invalid> {
     let bad = |message: String| Err(predicate_error("behavior", message));
     if listed.len() > crate::MAX_LISTED_CHANGES {
         return bad(format!(
@@ -525,6 +541,8 @@ fn check_changes(listed: &[Value], changes_total: u64) -> Result<(), Invalid> {
             listed.len()
         ));
     }
+    let mut names = HashSet::new();
+    let mut listed_in = [0_u64; 5];
     for (index, change) in listed.iter().enumerate() {
         let Value::Object(change) = change else {
             return bad(format!("change {index} is not an object"));
@@ -559,8 +577,32 @@ fn check_changes(listed: &[Value], changes_total: u64) -> Result<(), Invalid> {
                 "change {index}'s before and after are both {before}"
             ));
         }
+        if !names.insert(test.as_str()) {
+            return bad(format!("change {index}'s test is listed twice"));
+        }
+        listed_in[category(before, after)] += 1;
+    }
+    for ((field, count), listed) in counts.iter().zip(listed_in) {
+        if listed > *count {
+            return bad(format!(
+                "{listed} changes listed as {field}; {field} is {count}"
+            ));
+        }
     }
     Ok(())
+}
+
+/// Which count a changed test falls in, as an index into newly failing,
+/// removed, newly skipped, newly passing and added: absent before is added,
+/// absent after removed, otherwise the state after decides.
+fn category(before: &str, after: &str) -> usize {
+    match (before, after) {
+        (_, "absent") => 1,
+        ("absent", _) => 4,
+        (_, "fail") => 0,
+        (_, "skip") => 2,
+        _ => 3,
+    }
 }
 
 /// The index fields of a statement, as [`Verified::check`] reads them;

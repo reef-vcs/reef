@@ -627,6 +627,21 @@ async fn evidence_reads_carry_the_behavior() {
     );
 }
 
+/// Moves `main` forward to a child of `main` writing `ahead.txt`, so a
+/// change on the old `main` has a parent other than the destination's head.
+async fn advance(client: &Client, repo: &SyntheticRepo, main: &v1::Change) -> v1::Change {
+    let head = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("ahead.txt", "ahead\n")],
+    )
+    .await;
+    bookmark(repo, "main", &head.commit_id).await;
+    assert_ne!(head.tree_id, main.tree_id);
+    head
+}
+
 /// `revision` evaluated under the destination's policy, with its input.
 async fn evaluated(client: &Client, repo: &str, revision: &str) -> v1::PolicyEvaluation {
     client
@@ -658,38 +673,32 @@ async fn the_gate_counts_only_a_diff_against_the_parent() {
     let main = setup(&daemon, &repo, POLICY).await;
     let key = trusted_key(client).await;
     let c = commit_on(client, &repo.id, &main.commit_id, &[("c.txt", "c\n")]).await;
+    let head = advance(client, &repo, &main).await;
 
-    let own = pass_against(
-        client,
-        &repo.id,
-        &c.tree_id,
-        &c.tree_id,
-        Counts::default(),
-        &key,
-    )
-    .await;
+    let against = |base: String| {
+        let (repo, tree, key) = (repo.id.clone(), c.tree_id.clone(), &key);
+        async move { pass_against(client, &repo, &tree, &base, Counts::default(), key).await }
+    };
+    let own = against(c.tree_id.clone()).await;
+    let ahead = against(head.tree_id.clone()).await;
     let block = evaluated(client, &repo.id, &c.commit_id).await;
     let seen: reef_policy::Input = serde_json::from_str(&block.input_json).unwrap();
-    assert_eq!(seen.behavior_base, main.tree_id);
-    assert_eq!(seen.evidence[0].behavior.base_tree, c.tree_id);
+    assert_eq!(seen.behavior_base, main.tree_id, "the parent, not the head");
     assert_eq!(block.decision(), v1::PolicyDecision::Block, "{block:#?}");
     let behavior = rule(&block, "behavior");
     assert_eq!(behavior.missing.len(), 1, "{behavior:#?}");
     assert_eq!(behavior.missing[0].kind, KIND);
-    let rejected = &behavior.missing[0].rejected;
-    assert_eq!(rejected.len(), 1, "{rejected:#?}");
-    assert_eq!(rejected[0].evidence_id, own);
-    assert_eq!(rejected[0].why, "other_base");
+    let mut rejected: Vec<(&str, &str)> = behavior.missing[0]
+        .rejected
+        .iter()
+        .map(|r| (r.evidence_id.as_str(), r.why.as_str()))
+        .collect();
+    rejected.sort_unstable();
+    let mut want = vec![(own.as_str(), "other_base"), (ahead.as_str(), "other_base")];
+    want.sort_unstable();
+    assert_eq!(rejected, want);
 
-    let right = pass_against(
-        client,
-        &repo.id,
-        &c.tree_id,
-        &main.tree_id,
-        Counts::default(),
-        &key,
-    )
-    .await;
+    let right = against(main.tree_id.clone()).await;
     let allow = evaluated(client, &repo.id, &c.commit_id).await;
     assert_eq!(allow.decision(), v1::PolicyDecision::Allow, "{allow:#?}");
     assert_eq!(rule(&allow, "behavior").evidence_ids, [right]);
@@ -881,7 +890,10 @@ async fn a_merge_is_not_asked_for() {
     let m = merge_of(client, &repo, &main.commit_id, &old.commit_id).await;
     propose(client, &repo.id, &m).await;
     let needs = status_until(client, &repo.id, &m, v1::AutomaticState::Needs).await;
-    assert!(needs.message.contains("--base"), "{needs:#?}");
+    assert!(
+        needs.message.contains("size(change.parents) == 1"),
+        "{needs:#?}"
+    );
     assert_eq!(needs.missing[0].kind, KIND, "{needs:#?}");
     let found = jobs(client, &repo.id).await;
     assert!(found.is_empty(), "{found:#?}");
@@ -899,6 +911,7 @@ async fn a_proposal_asks_against_its_parent() {
     )
     .await;
     let c = commit_on(client, &repo.id, &main.commit_id, &[("c.txt", "c\n")]).await;
+    advance(client, &repo, &main).await;
     propose(client, &repo.id, &c).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let found = loop {
@@ -1021,26 +1034,25 @@ async fn finished(client: &Client, repo: &str, change: &str) -> v1::Landing {
     }
 }
 
-/// A change on `main` with a pass on its own tree against `main`'s,
+/// `change`, on `parent`, with a pass on its own tree against `parent`'s,
 /// proposed and queued.
 async fn queue(
     client: &Client,
     repo: &str,
-    main: &v1::Change,
-    file: &str,
+    change: &v1::Change,
+    parent: &v1::Change,
     key: &SigningKey,
-) -> v1::Change {
-    let change = commit_on(client, repo, &main.commit_id, &[(file, "x\n")]).await;
+) {
     pass_against(
         client,
         repo,
         &change.tree_id,
-        &main.tree_id,
+        &parent.tree_id,
         Counts::default(),
         key,
     )
     .await;
-    propose(client, repo, &change).await;
+    propose(client, repo, change).await;
     let response = client
         .land_change(LandChangeRequest {
             repo: repo.to_owned(),
@@ -1056,7 +1068,6 @@ async fn queue(
         Outcome::Queued,
         "{response:#?}"
     );
-    change
 }
 
 // 11.
@@ -1072,8 +1083,12 @@ async fn a_batch_asks_against_the_destination() {
     .await;
     let key = trusted_key(client).await;
     let executor = Executor::start(client, trusted_key(client).await);
-    let a = queue(client, &repo.id, &main, "x.txt", &key).await;
-    let b = queue(client, &repo.id, &main, "y.txt", &key).await;
+    let a = commit_on(client, &repo.id, &main.commit_id, &[("x.txt", "x\n")]).await;
+    let b = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
+    let head = advance(client, &repo, &main).await;
+    for change in [&a, &b] {
+        queue(client, &repo.id, change, &main, &key).await;
+    }
     let first = finished(client, &repo.id, &a.change_id).await;
     let second = finished(client, &repo.id, &b.change_id).await;
     assert_eq!(first.outcome(), Outcome::Landed, "{first:#?}");
@@ -1083,7 +1098,7 @@ async fn a_batch_asks_against_the_destination() {
     for (tree, base) in &seen {
         assert_ne!(tree, &a.tree_id, "{seen:#?}");
         assert_ne!(tree, &b.tree_id, "{seen:#?}");
-        assert_eq!(base, &main.tree_id, "{seen:#?}");
+        assert_eq!(base, &head.tree_id, "the destination's head: {seen:#?}");
     }
     executor.stop().await;
 }

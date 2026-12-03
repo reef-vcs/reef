@@ -184,3 +184,40 @@ fn the_static_check_knows_behavior() {
         "{errors:#?}"
     );
 }
+
+// Review finding 3: CEL sees a behavioral diff only against the
+// evaluation's base, so a rule over the counts cannot be met by a diff
+// against a base the requester chose.
+#[test]
+fn cel_sees_only_a_diff_against_the_base() {
+    let body = format!(
+        "{POLICY}\n[[rule]]\nname = \"kept\"\nexpr = 'evidence.exists(e, e.kind == \"behavioral-diff\" && e.behavior.removed == 0)'\n"
+    );
+    let kept = |input: &Input| rule(&policy(&body).evaluate(input), "kept").status;
+    let elsewhere = input("b1", vec![pass("other", KIND, 1_000, "b2")]);
+    assert_eq!(kept(&elsewhere), Status::Unsatisfied);
+    let here = input("b1", vec![pass("right", KIND, 1_000, "b1")]);
+    assert_eq!(kept(&here), Status::Satisfied);
+    let no_base = input("", vec![pass("any", KIND, 1_000, "b1")]);
+    assert_eq!(kept(&no_base), Status::Unsatisfied);
+}
+
+// Review finding 1: a merge has no base, so nothing counts for it; the
+// diagnostic's advice, a `when` over the parents, lets it land.
+#[test]
+fn a_when_over_the_parents_exempts_a_merge() {
+    let scoped = POLICY.replace(
+        "attestors = [\"ci\"]\n",
+        "attestors = [\"ci\"]\nwhen = 'size(change.parents) == 1'\n",
+    );
+    let mut merge = input("", vec![pass("t", "test", 1_000, "")]);
+    merge.change.parents = vec!["p1".to_owned(), "p2".to_owned()];
+    let evaluation = policy(&scoped).evaluate(&merge);
+    assert_eq!(evaluation.decision, Decision::Allow, "{evaluation:#?}");
+    assert_eq!(rule(&evaluation, "behavior").status, Status::NotApplicable);
+    assert!(
+        evaluation.diagnostics.is_empty(),
+        "{:#?}",
+        evaluation.diagnostics
+    );
+}

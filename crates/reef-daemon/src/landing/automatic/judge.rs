@@ -694,9 +694,10 @@ impl Judging<'_> {
                 .any(|need| need.kind == reef_evidence::BEHAVIORAL_DIFF)
         {
             status.state = State::Needs;
-            "it needs behavioral-diff evidence, which compares against the change's single \
-             parent, and this change has none (a merge, or a change on the root): ask for it \
-             by hand with `reef job submit --kind behavioral-diff --base <rev>`"
+            "it needs behavioral-diff evidence, which counts only against the change's single \
+             parent, and this change has none with a resolved tree (a merge, a change on the \
+             root, or a conflicted parent), so none can count: the destination's policy must \
+             scope that rule, such as with `when = 'size(change.parents) == 1'`"
                 .clone_into(&mut status.message);
             status.next = vec![
                 "reef".into(),

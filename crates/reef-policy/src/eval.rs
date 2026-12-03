@@ -1108,9 +1108,17 @@ impl Policy {
         });
         evaluator.input.evidence_ignored = evaluator.input.evidence_ignored.saturating_add(dropped);
 
-        // The CEL variables and their sizes.
+        // The CEL variables and their sizes. CEL sees a behavioral diff only
+        // against the evaluation's base, so no expression reads a diff its
+        // requester aimed at another base (R3.22, S-338).
+        let visible: Vec<&Evidence> = evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| on_base(e, &evaluator.input))
+            .collect();
         let change = serde_json::to_value(&evaluator.input.change).unwrap_or_default();
-        let evidence = serde_json::to_value(&evaluator.input.evidence).unwrap_or_default();
+        let evidence = serde_json::to_value(&visible).unwrap_or_default();
         let provenance = serde_json::to_value(&evaluator.input.provenance).unwrap_or_default();
         let landing = serde_json::to_value(&evaluator.input.landing).unwrap_or_default();
         let batch = serde_json::to_value(&evaluator.input.batch).unwrap_or_default();
@@ -1129,7 +1137,7 @@ impl Policy {
         ]);
         evaluator.context = env::context(vec![
             ("change", env::to_value(&evaluator.input.change)),
-            ("evidence", env::to_value(&evaluator.input.evidence)),
+            ("evidence", env::to_value(&visible)),
             ("provenance", env::to_value(&evaluator.input.provenance)),
             ("landing", env::to_value(&evaluator.input.landing)),
             ("batch", env::to_value(&evaluator.input.batch)),
@@ -1377,8 +1385,9 @@ impl Policy {
                 rule: require.name.clone(),
                 field: crate::BEHAVIORAL_DIFF.to_owned(),
                 message: "behavioral-diff compares against a single parent; this change has \
-                          none (a merge or a change on the root), so no behavioral-diff \
-                          evidence counts for it"
+                          none with a resolved tree (a merge, a change on the root, or a \
+                          conflicted parent), so no behavioral-diff evidence counts for it: \
+                          scope the rule with a `when` such as 'size(change.parents) == 1'"
                     .to_owned(),
                 ..Diagnostic::default()
             });
