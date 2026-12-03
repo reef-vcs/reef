@@ -38,7 +38,7 @@ The app's storage is its own, so pair inside the app, not in Safari. **Pair this
 
 | | |
 | --- | --- |
-| Read | Every registered repository: the inbox, proposals with their evidence and diffs, the landing pipeline, conflicts, the smartlog, workspaces, activity |
+| Read | Every registered repository: the inbox, proposals with their evidence and diffs, the landing pipeline, conflicts, the smartlog, workspaces, activity and the landed history |
 | Write | Your own "landed since you last looked" mark, and the snapshots a read may take: a read that names a workspace's change (`@`) first records what its agent has written, as any such read does, in an operation that names the phone |
 | Where | Only at the `origin` it was paired at. When `origin` changes, pair again |
 | Until | 90 days (`--expires`, 1 minute to 366 days), or until you end it |
