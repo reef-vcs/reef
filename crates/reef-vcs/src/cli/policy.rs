@@ -791,6 +791,8 @@ fn rule_of(rule: &v1::PolicyRuleResult) -> RuleResult {
                 evidence_id: t.evidence_id.clone(),
                 tree: t.tree_id.clone(),
                 rule: t.rule.clone(),
+                commit: String::new(),
+                edit: String::new(),
             })
             .collect(),
     }
@@ -830,6 +832,7 @@ pub(crate) fn evaluation_of(message: &v1::PolicyEvaluation) -> Evaluation {
                 unpinned: signer.unpinned.clone(),
             })
             .collect(),
+        earlier: Vec::new(),
     }
 }
 
@@ -1521,6 +1524,7 @@ mod tests {
             input: InputSummary::default(),
             cost: 0,
             verified: Vec::new(),
+            earlier: Vec::new(),
         }
     }
 

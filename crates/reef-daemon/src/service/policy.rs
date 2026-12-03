@@ -1226,6 +1226,7 @@ impl PolicyService for PolicyHandler {
                 batch: reef_policy::Batch::default(),
                 stack,
                 transfer: reef_policy::Transfer::default(),
+                earlier: Vec::new(),
                 targets,
                 budget,
             };

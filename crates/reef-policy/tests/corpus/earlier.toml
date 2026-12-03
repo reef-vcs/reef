@@ -1,0 +1,32 @@
+# A change's earlier versions (R3.48): a rebase keeps bob's review and the
+# lint, and an edit to Markdown keeps the tests; an amend keeps no sign-off.
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "checks"
+kinds = ["lint", "test"]
+attestors = ["ci"]
+
+[[signoff]]
+name = "review"
+paths = ["**"]
+identities = ["bob", "dave"]
+
+[[transfer]]
+name = "reviewed"
+from = "earlier"
+kinds = ["signoff", "lint"]
+unchanged = ["CODEOWNERS"]
+
+[[transfer]]
+name = "docs-only"
+from = "earlier"
+kinds = ["test"]
+ignore = ["**/*.md"]

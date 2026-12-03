@@ -959,6 +959,7 @@ pub(crate) async fn judge_with(
                     ..reef_policy::input::Stack::default()
                 },
                 transfer,
+                earlier: Vec::new(),
                 targets,
                 budget,
             };

@@ -210,6 +210,7 @@ fn judge(
         batch: reef_policy::Batch::default(),
         stack: reef_policy::Stack::default(),
         transfer: reef_policy::Transfer::default(),
+        earlier: Vec::new(),
         targets,
         budget: reef_policy::Budget::default(),
     };
