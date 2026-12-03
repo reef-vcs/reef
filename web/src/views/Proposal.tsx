@@ -57,6 +57,9 @@ import {
   heldWords,
   needWords,
   RULE_WORDS,
+  carriedKinds,
+  EARLIER_EDIT_WORDS,
+  earlierWords,
   transitionWords,
 } from "./proposal-words";
 import { ProposalComments, type RunAction } from "./ProposalComments";
@@ -196,6 +199,11 @@ function Intent({ repo, read }: { repo: string; read: ProposalRead }) {
 
 function Rule({ rule }: { rule: PolicyRuleResult }) {
   const signoff = rule.signoff;
+  // R3.48: what the rule took from an earlier version of the change.
+  const fromEarlier = rule.transferred.find((transferred) => transferred.commitId);
+  const carried = fromEarlier
+    ? ` · carried from an earlier version: ${carriedKinds([rule], fromEarlier.commitId).join(", ")} (${(EARLIER_EDIT_WORDS[fromEarlier.edit] ?? fromEarlier.edit).split(" ")[0] ?? ""})`
+    : "";
   return (
     <li className={`rule ${rule.status === PolicyRuleStatus.SATISFIED ? "met" : "unmet"}`}>
       <span className="mono">{rule.name}</span>{" "}
@@ -215,6 +223,7 @@ function Rule({ rule }: { rule: PolicyRuleResult }) {
       {rule.failed.length > 0 && (
         <span className="secondary"> · failed {rule.failed.map(needWords).join(", ")}</span>
       )}
+      {carried && <span className="secondary">{carried}</span>}
     </li>
   );
 }
@@ -294,6 +303,11 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
           ))}
         </ul>
       )}
+      {(evaluation?.earlier ?? []).map((version) => (
+        <p key={version.commitId} className="secondary">
+          {earlierWords(version, evaluation?.rules ?? [])}
+        </p>
+      ))}
       {earlier.length > 0 && (
         <details>
           <summary>{plural(earlier.length, "object")} on earlier trees</summary>

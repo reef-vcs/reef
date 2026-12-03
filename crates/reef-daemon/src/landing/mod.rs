@@ -904,6 +904,26 @@ pub(crate) async fn judge_with(
         }
         _ => reef_policy::Transfer::default(),
     };
+    // R3.48: the change's earlier versions, offered where its own tree is
+    // judged; the evaluator decides what counts.
+    let earlier = if context.evidence_tree.is_none() && context.transfer.is_none() {
+        policy_input::earlier::offer(
+            state,
+            repo,
+            policy_file
+                .as_ref()
+                .and_then(|file| file.bytes.as_ref().ok())
+                .map(Vec::as_slice),
+            &change.change.id,
+            &change.change.commit,
+            change.tree_id.as_deref(),
+            Some(&target.bookmark),
+        )
+        .await
+        .map_err(|status| LandingError::Input(status.message().to_owned()))?
+    } else {
+        Vec::new()
+    };
     if !context.above.is_empty() {
         let signoffs = signoffs_above(state, repo, policy_file.as_ref(), &context.above).await?;
         for found in signoffs {
@@ -959,7 +979,7 @@ pub(crate) async fn judge_with(
                     ..reef_policy::input::Stack::default()
                 },
                 transfer,
-                earlier: Vec::new(),
+                earlier,
                 targets,
                 budget,
             };

@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use reef_api::v1::{self, EvaluatePolicyRequest, ReadFileRequest};
 use reef_policy::{
-    Case, ConflictDecision, Decision, Diagnostic, Evaluation, InputSummary, Need, Policy, RuleKind,
-    RuleResult, SignoffNeed, Status, Transferred, VerifiedSigner,
+    Case, ConflictDecision, Decision, Diagnostic, EarlierRule, EarlierVersion, Evaluation,
+    InputSummary, Need, Policy, RuleKind, RuleResult, SignoffNeed, Status, Transferred,
+    VerifiedSigner,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -411,13 +412,24 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
             } else {
                 format!(":{}", transferred.target)
             };
-            writeln!(
-                w,
-                "  transferred: {}{target} from the submitted tree {} ({})",
-                transferred.kind,
-                short(&transferred.tree),
-                transferred.rule
-            )?;
+            if transferred.commit.is_empty() {
+                writeln!(
+                    w,
+                    "  transferred: {}{target} from the submitted tree {} ({})",
+                    transferred.kind,
+                    short(&transferred.tree),
+                    transferred.rule
+                )?;
+            } else {
+                writeln!(
+                    w,
+                    "  transferred: {}{target} from earlier {}, {} ({})",
+                    transferred.kind,
+                    short(&transferred.commit),
+                    transferred.edit,
+                    transferred.rule
+                )?;
+            }
         }
         if let Some(signoff) = &rule.signoff
             && signoff.have < signoff.count
@@ -463,10 +475,68 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
             }
         )?;
     }
+    for version in &evaluation.earlier {
+        writeln!(w, "{}", earlier_line(evaluation, version))?;
+    }
     for diagnostic in &evaluation.diagnostics {
         writeln!(w, "warning: {diagnostic}")?;
     }
     Ok(())
+}
+
+/// One earlier version of the change and what each `from = "earlier"` rule
+/// made of it (R3.48): `earlier 1a2b3c4d5e6f (rebased): reviewed carried
+/// signoff, lint; docs-only carried nothing`.
+fn earlier_line(evaluation: &Evaluation, version: &EarlierVersion) -> String {
+    let edit = match (version.edit.as_str(), version.edited.first()) {
+        ("amended", Some(first)) if version.edited_total > 1 => {
+            format!("amended at {first} and {} more", version.edited_total - 1)
+        }
+        ("amended", Some(first)) => format!("amended at {first}"),
+        (edit, _) => edit.to_owned(),
+    };
+    let verdicts: Vec<String> = version
+        .rules
+        .iter()
+        .map(|rule| {
+            if !rule.applies {
+                let path = if rule.path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", rule.path)
+                };
+                return format!("{} does not apply ({}{path})", rule.rule, rule.why);
+            }
+            let mut pairs: Vec<String> = Vec::new();
+            for transferred in evaluation
+                .rules
+                .iter()
+                .flat_map(|result| &result.transferred)
+            {
+                if transferred.commit != version.commit || transferred.rule != rule.rule {
+                    continue;
+                }
+                let pair = if transferred.target.is_empty() {
+                    transferred.kind.clone()
+                } else {
+                    format!("{}:{}", transferred.kind, transferred.target)
+                };
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+            if pairs.is_empty() {
+                format!("{} carried nothing", rule.rule)
+            } else {
+                format!("{} carried {}", rule.rule, pairs.join(", "))
+            }
+        })
+        .collect();
+    format!(
+        "earlier {} ({edit}): {}",
+        short(&version.commit),
+        verdicts.join("; ")
+    )
 }
 
 impl TextRender for PolicyCheck {
@@ -791,8 +861,8 @@ fn rule_of(rule: &v1::PolicyRuleResult) -> RuleResult {
                 evidence_id: t.evidence_id.clone(),
                 tree: t.tree_id.clone(),
                 rule: t.rule.clone(),
-                commit: String::new(),
-                edit: String::new(),
+                commit: t.commit_id.clone(),
+                edit: t.edit.clone(),
             })
             .collect(),
     }
@@ -832,7 +902,27 @@ pub(crate) fn evaluation_of(message: &v1::PolicyEvaluation) -> Evaluation {
                 unpinned: signer.unpinned.clone(),
             })
             .collect(),
-        earlier: Vec::new(),
+        earlier: message
+            .earlier
+            .iter()
+            .map(|version| EarlierVersion {
+                commit: version.commit_id.clone(),
+                tree: version.tree_id.clone(),
+                edit: version.edit.clone(),
+                edited: version.edited_paths.clone(),
+                edited_total: i64::from(version.edited_total),
+                rules: version
+                    .rules
+                    .iter()
+                    .map(|rule| EarlierRule {
+                        rule: rule.rule.clone(),
+                        applies: rule.applies,
+                        why: rule.why.clone(),
+                        path: rule.path.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
     }
 }
 
@@ -1557,5 +1647,87 @@ mod tests {
             20
         );
         assert!(text.contains("  ... 10 more failed"), "{text}");
+    }
+
+    // R3.48's 18.
+    #[test]
+    fn an_earlier_version_prints_what_it_carried() {
+        let rebased = "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d";
+        let amended = "9f8e7d6c5b4a3f2e1d0c9f8e7d6c5b4a3f2e1d0c";
+        let message = v1::PolicyEvaluation {
+            decision: v1::PolicyDecision::Block.into(),
+            rules: vec![v1::PolicyRuleResult {
+                name: "checks".to_owned(),
+                kind: v1::PolicyRuleKind::Require.into(),
+                status: v1::PolicyRuleStatus::Unsatisfied.into(),
+                message: "needs passing test from ci".to_owned(),
+                evidence_ids: vec!["l1".to_owned()],
+                transferred: vec![v1::PolicyTransferredEvidence {
+                    kind: "lint".to_owned(),
+                    evidence_id: "l1".to_owned(),
+                    tree_id: "c1".to_owned(),
+                    rule: "reviewed".to_owned(),
+                    commit_id: rebased.to_owned(),
+                    edit: "rebased".to_owned(),
+                    ..v1::PolicyTransferredEvidence::default()
+                }],
+                ..v1::PolicyRuleResult::default()
+            }],
+            earlier: vec![
+                v1::PolicyEarlierVersion {
+                    commit_id: rebased.to_owned(),
+                    tree_id: "c1".to_owned(),
+                    edit: "rebased".to_owned(),
+                    rules: vec![v1::PolicyEarlierRule {
+                        rule: "reviewed".to_owned(),
+                        applies: true,
+                        ..v1::PolicyEarlierRule::default()
+                    }],
+                    ..v1::PolicyEarlierVersion::default()
+                },
+                v1::PolicyEarlierVersion {
+                    commit_id: amended.to_owned(),
+                    tree_id: "c0".to_owned(),
+                    edit: "amended".to_owned(),
+                    edited_paths: vec!["src/auth.rs".to_owned()],
+                    edited_total: 3,
+                    rules: vec![v1::PolicyEarlierRule {
+                        rule: "reviewed".to_owned(),
+                        applies: false,
+                        why: "edited".to_owned(),
+                        path: "src/auth.rs".to_owned(),
+                    }],
+                },
+            ],
+            ..v1::PolicyEvaluation::default()
+        };
+        let evaluation = evaluation_of(&message);
+        assert_eq!(
+            evaluation.rules[0].transferred,
+            [Transferred {
+                kind: "lint".to_owned(),
+                target: String::new(),
+                evidence_id: "l1".to_owned(),
+                tree: "c1".to_owned(),
+                rule: "reviewed".to_owned(),
+                commit: rebased.to_owned(),
+                edit: "rebased".to_owned(),
+            }]
+        );
+        assert_eq!(evaluation.earlier.len(), 2);
+        assert_eq!(evaluation.earlier[1].edited, ["src/auth.rs"]);
+        assert_eq!(evaluation.earlier[1].edited_total, 3);
+        assert_eq!(evaluation.earlier[1].rules[0].why, "edited");
+        assert!(evaluation.earlier[0].rules[0].applies);
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for line in [
+            "  transferred: lint from earlier 1a2b3c4d5e6f, rebased (reviewed)",
+            "earlier 1a2b3c4d5e6f (rebased): reviewed carried lint",
+            "earlier 9f8e7d6c5b4a (amended at src/auth.rs and 2 more): reviewed does not apply (edited src/auth.rs)",
+        ] {
+            assert!(text.lines().any(|got| got == line), "{line:?} in\n{text}");
+        }
     }
 }

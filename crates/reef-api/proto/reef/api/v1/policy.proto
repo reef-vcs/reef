@@ -187,19 +187,59 @@ message PolicyRejectedEvidence {
   string why = 2;
 }
 
-// A `[[require]]` pair a landing's tested evaluation took from the change's
-// submitted tree under a `[[transfer]]` rule (R3.15).
+// Evidence a rule took from another tree than the judged one under a
+// `[[transfer]]` rule: a `[[require]]` pair a landing's tested evaluation
+// took from the change's submitted tree (R3.15), or a pair or a sign-off
+// carried from an earlier version of the change (R3.48).
 message PolicyTransferredEvidence {
   // The evidence kind.
   string kind = 1;
-  // The target; empty for the whole check.
+  // The target; empty for the whole check and for a sign-off.
   string target = 2;
   // The evidence object that satisfied it, on `tree_id`.
   string evidence_id = 3;
-  // The submitted tree the object is about.
+  // The tree the object is about: the submitted tree, or the earlier
+  // version's.
   string tree_id = 4;
   // The `[[transfer]]` rule that took it.
   string rule = 5;
+  // The earlier version's commit, for a pair or sign-off carried across the
+  // change's own edit (R3.48); empty for a landing's submitted tree.
+  string commit_id = 6;
+  // How the change got from that version to the judged one: `rebased`,
+  // `carried` (an R3.11 carry) or `amended`; empty for a submitted tree.
+  string edit = 7;
+}
+
+// An earlier version of the change an evaluation was offered, and what each
+// `[[transfer]]` rule with `from = "earlier"` made of it (R3.48).
+message PolicyEarlierVersion {
+  // The commit Reef recorded for the change in this proposal round.
+  string commit_id = 1;
+  // Its tree; empty when it was not read.
+  string tree_id = 2;
+  // `rebased`, `carried`, `amended`, or `unread` (not compared whole).
+  string edit = 3;
+  // Paths the change touches at either version whose entry before or after
+  // differs, at most 20.
+  repeated string edited_paths = 4;
+  // How many there are.
+  uint32 edited_total = 5;
+  // Each `from = "earlier"` rule, in file order.
+  repeated PolicyEarlierRule rules = 6;
+}
+
+// One `from = "earlier"` rule's verdict on an earlier version (R3.48).
+message PolicyEarlierRule {
+  // The `[[transfer]]` rule.
+  string rule = 1;
+  // Whether it applies: its kinds' objects on the version count.
+  bool applies = 2;
+  // Why not: `unread`, `edited`, `moved`, `condition`, `error` or `input`;
+  // empty when it applies.
+  string why = 3;
+  // For `edited` and `moved`, the first such path.
+  string path = 4;
 }
 
 // A sign-off a rule needs, and what it has.
@@ -243,8 +283,9 @@ message PolicyRuleResult {
   // The evidence that satisfied it.
   repeated string evidence_ids = 10;
   // The pairs taken from the submitted tree, in a landing's tested
-  // evaluation (R3.15); their objects are in evidence_ids too. Empty
-  // everywhere else.
+  // evaluation (R3.15), and the pairs and sign-offs carried from an earlier
+  // version of the change where its own tree is judged (R3.48); their
+  // objects are in evidence_ids too.
   repeated PolicyTransferredEvidence transferred = 11;
 }
 
@@ -295,6 +336,9 @@ message PolicyEvaluation {
   // Every evidence object whose key's certificate says `user_verified`, and
   // whether this policy pins its passkey (R3.43).
   repeated PolicyVerifiedSigner verified = 12;
+  // The change's earlier versions this evaluation was offered, newest first
+  // (R3.48). Empty where none were offered.
+  repeated PolicyEarlierVersion earlier = 13;
 }
 
 // An evidence object signed by a `user_verified` key (R3.43).

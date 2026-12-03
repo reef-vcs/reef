@@ -1,0 +1,544 @@
+//! Evidence and sign-offs across an edit (R3.48, the brief's tests 20 to
+//! 24): a person's sign-off and a lint on a proposed change's earlier
+//! version count at the gate and at landing after a rebase or an R3.11
+//! carry that leaves its diff unchanged, under a `[[transfer]]` rule with
+//! `from = "earlier"`; never after an amend, past a decline, or without the
+//! rule.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside #[test] fns; a panic is the failure report"
+)]
+
+use std::future::Future;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use reef_api::v1::{
+    self, AddEvidenceRequest, CreateIdentityRequest, EditFilesRequest, EvaluatePolicyRequest,
+    FileEdit, GetLandingRequest, IdentityKind as Kind, LandChangeRequest,
+    LandingOutcome as Outcome, LandingReason as Reason, LifecycleState as State,
+    RebaseChangeRequest, SignedEvidence, TransitionCause, TransitionChangeRequest,
+    edit_files_request, file_edit,
+};
+use reef_daemon::client::Client;
+use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
+use reef_evidence::session::Actor;
+use reef_evidence::{Claim, Outcome as Verdict, SigningKey, TreeDigest};
+use reef_testing::synth::Preset;
+use serde_json::Map;
+
+/// `lint` from alice's executor keys and alice's sign-off on every change,
+/// judged on submitted trees, with `extra` after it.
+fn policy(extra: &str) -> String {
+    format!(
+        r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[landing]
+checks = "proposal"
+
+[attestors.local]
+identities = ["alice"]
+actors = ["executor"]
+
+[[require]]
+name = "checks"
+kinds = ["lint"]
+attestors = ["local"]
+
+[[signoff]]
+name = "review"
+paths = ["**"]
+identities = ["alice"]
+{extra}
+"#
+    )
+}
+
+/// The rule that carries the review and the lint across an unchanged diff.
+const REVIEWED: &str = r#"
+[[transfer]]
+name = "reviewed"
+from = "earlier"
+kinds = ["signoff", "lint"]
+"#;
+
+async fn fixture() -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+        no_automatic_snapshots(config);
+        config.file.history.enabled = false;
+    })
+    .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    (daemon, repo)
+}
+
+async fn eventually<F, Fut>(what: &str, mut ready: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready().await {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn edits(files: &[(&str, &str)]) -> Vec<FileEdit> {
+    files
+        .iter()
+        .map(|(path, text)| FileEdit {
+            path: (*path).to_owned(),
+            action: Some(file_edit::Action::Content(text.as_bytes().to_vec())),
+            executable: None,
+        })
+        .collect()
+}
+
+/// A new commit on `on` writing each of `files`, outside any workspace.
+async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]) -> v1::Change {
+    client
+        .edit_files(EditFilesRequest {
+            repo: repo.to_owned(),
+            target: Some(edit_files_request::Target::NewOn(on.to_owned())),
+            edits: edits(files),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// `revision` rewritten in place with `files`, keeping its change id.
+async fn amend(client: &Client, repo: &str, revision: &str, files: &[(&str, &str)]) -> v1::Change {
+    client
+        .edit_files(EditFilesRequest {
+            repo: repo.to_owned(),
+            target: Some(edit_files_request::Target::Revision(revision.to_owned())),
+            edits: edits(files),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// Sets a local bookmark from outside the daemon, as `jj bookmark set`
+/// would.
+async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
+    let (root, name, commit) = (repo.root.clone(), name.to_owned(), commit.to_owned());
+    tokio::task::spawn_blocking(move || {
+        use jj_lib::backend::CommitId;
+        use jj_lib::default_backend_factories::{
+            default_backend_factories, default_working_copy_factories,
+        };
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        let settings = test_settings();
+        let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&root)
+            .unwrap()
+            .load(
+                &settings,
+                &default_backend_factories(),
+                &default_working_copy_factories(),
+            )
+            .unwrap();
+        let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
+        let mut tx = repo.start_transaction();
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new(&name),
+            RefTarget::normal(CommitId::try_from_hex(&commit).unwrap()),
+        );
+        pollster::block_on(tx.commit("bookmark set")).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// `main` with `policy`, `a.txt` and `b.txt`; alice exists.
+async fn setup(client: &Client, repo: &SyntheticRepo, policy: &str) -> v1::Change {
+    client
+        .create_identity(CreateIdentityRequest {
+            name: "alice".to_owned(),
+            kind: Kind::Person.into(),
+            ..CreateIdentityRequest::default()
+        })
+        .await
+        .unwrap();
+    let main = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("a.txt", "a\n"),
+            ("b.txt", "b\n"),
+            ("reef-policy.toml", policy),
+        ],
+    )
+    .await;
+    bookmark(repo, "main", &main.commit_id).await;
+    main
+}
+
+/// Moves `main` outside Reef, with a commit that edits `b.txt`.
+async fn move_main(client: &Client, repo: &SyntheticRepo, main: &v1::Change) -> v1::Change {
+    let moved = commit_on(client, &repo.id, &main.commit_id, &[("b.txt", "b2\n")]).await;
+    bookmark(repo, "main", &moved.commit_id).await;
+    moved
+}
+
+async fn transition(client: &Client, repo: &str, revision: &str, to: State, stack: bool) {
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            to: to.into(),
+            destination: if to == State::Proposed {
+                "main".to_owned()
+            } else {
+                String::new()
+            },
+            stack,
+            actor: v1::TransitionActor::Agent.into(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+}
+
+async fn propose(client: &Client, repo: &str, revision: &str) {
+    transition(client, repo, revision, State::Proposed, false).await;
+}
+
+async fn rebase(client: &Client, repo: &str, revision: &str) -> v1::Change {
+    client
+        .rebase_change(RebaseChangeRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            onto: "main".to_owned(),
+            skip_fetch: true,
+            ..RebaseChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+async fn land(client: &Client, repo: &str, revision: &str) -> v1::LandChangeResponse {
+    client
+        .land_change(LandChangeRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            wait_ms: 60_000,
+            actor: v1::TransitionActor::Agent.into(),
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap()
+}
+
+fn signed(kind: &str, tree: &str, key: &SigningKey) -> SignedEvidence {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let started = UNIX_EPOCH + Duration::from_secs(secs);
+    let claim = Claim {
+        kind: kind.to_owned(),
+        result: Verdict::Pass,
+        target: None,
+        started_on: started,
+        finished_on: started + Duration::from_secs(1),
+        artifacts: Vec::new(),
+        annotations: Map::new(),
+    };
+    SignedEvidence {
+        envelope: claim
+            .sign(&TreeDigest::git(tree).unwrap(), key)
+            .unwrap()
+            .to_bytes(),
+        public_key: key.public_key().spki().to_vec(),
+    }
+}
+
+async fn add(client: &Client, repo: &str, evidence: SignedEvidence) {
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope: evidence.envelope,
+            public_key: evidence.public_key,
+            revision: String::new(),
+        })
+        .await
+        .unwrap();
+}
+
+/// Alice's sign-off as a person and a passing lint from her executor key,
+/// on `tree`.
+async fn review(client: &Client, repo: &str, tree: &str) {
+    let person = client
+        .issue_session_key("alice", Actor::Human, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    add(client, repo, signed("signoff", tree, &person)).await;
+    let executor = client
+        .issue_session_key("alice", Actor::Executor, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    add(client, repo, signed("lint", tree, &executor)).await;
+}
+
+async fn evaluate(client: &Client, repo: &str, revision: &str) -> v1::PolicyEvaluation {
+    client
+        .evaluate_policy(EvaluatePolicyRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            skip_snapshot: true,
+            ..EvaluatePolicyRequest::default()
+        })
+        .await
+        .unwrap()
+        .evaluation
+        .unwrap()
+}
+
+fn rule<'a>(evaluation: &'a v1::PolicyEvaluation, name: &str) -> &'a v1::PolicyRuleResult {
+    evaluation
+        .rules
+        .iter()
+        .find(|rule| rule.name == name)
+        .unwrap_or_else(|| panic!("no rule {name} in {evaluation:#?}"))
+}
+
+/// Each `(kind, commit, edit, rule)` a rule carried.
+fn carried(result: &v1::PolicyRuleResult) -> Vec<(&str, &str, &str, &str)> {
+    result
+        .transferred
+        .iter()
+        .map(|t| {
+            (
+                t.kind.as_str(),
+                t.commit_id.as_str(),
+                t.edit.as_str(),
+                t.rule.as_str(),
+            )
+        })
+        .collect()
+}
+
+/// X: `a.txt` edited on `main`, proposed, reviewed on its tree; then `main`
+/// moves and X is rebased and proposed again. Returns X as first proposed.
+async fn rebased_after_review(
+    client: &Client,
+    repo: &SyntheticRepo,
+    main: &v1::Change,
+) -> v1::Change {
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x.tree_id).await;
+    move_main(client, repo, main).await;
+    let now = rebase(client, &repo.id, &x.change_id).await;
+    assert_ne!(now.commit_id, x.commit_id);
+    propose(client, &repo.id, &x.change_id).await;
+    x
+}
+
+// 20.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_survives_a_rebase_and_lands() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = rebased_after_review(client, &repo, &main).await;
+
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+
+    let landed = client
+        .get_landing(GetLandingRequest {
+            repo: repo.id.clone(),
+            change: x.change_id.clone(),
+            ..GetLandingRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    let evaluation = landed.changes[0].evaluation.as_ref().unwrap();
+    assert_eq!(
+        carried(rule(evaluation, "review")),
+        [("signoff", x.commit_id.as_str(), "rebased", "reviewed")]
+    );
+    assert_eq!(
+        carried(rule(evaluation, "checks")),
+        [("lint", x.commit_id.as_str(), "rebased", "reviewed")]
+    );
+    assert_eq!(evaluation.earlier.len(), 1, "{evaluation:#?}");
+    assert_eq!(evaluation.earlier[0].commit_id, x.commit_id);
+    assert_eq!(evaluation.earlier[0].tree_id, x.tree_id);
+    assert_eq!(evaluation.earlier[0].edit, "rebased");
+    assert!(evaluation.earlier[0].rules[0].applies);
+    daemon.stop().await;
+}
+
+// 21.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_amend_needs_a_new_signoff() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x.tree_id).await;
+    let amended = amend(client, &repo.id, &x.change_id, &[("a.txt", "x2\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(
+        (landing.outcome(), landing.reason()),
+        (Outcome::Blocked, Reason::Policy),
+        "{landing:#?}"
+    );
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        rule(&evaluation, "review").status(),
+        v1::PolicyRuleStatus::Unsatisfied
+    );
+    let earlier = &evaluation.earlier[0];
+    assert_eq!(earlier.commit_id, x.commit_id);
+    assert_eq!(earlier.edit, "amended");
+    assert_eq!(earlier.edited_paths, ["a.txt"]);
+    assert_eq!(
+        (
+            earlier.rules[0].applies,
+            earlier.rules[0].why.as_str(),
+            earlier.rules[0].path.as_str()
+        ),
+        (false, "edited", "a.txt")
+    );
+
+    review(client, &repo.id, &amended.tree_id).await;
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let evaluation = landing.changes[0].evaluation.as_ref().unwrap();
+    assert!(
+        evaluation
+            .rules
+            .iter()
+            .all(|rule| rule.transferred.is_empty()),
+        "{evaluation:#?}"
+    );
+    daemon.stop().await;
+}
+
+// 22.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_carried_dependent_keeps_its_signoff() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("x.txt", "x\n")]).await;
+    let y = commit_on(client, &repo.id, &x.commit_id, &[("y.txt", "y\n")]).await;
+    transition(client, &repo.id, &y.change_id, State::Proposed, true).await;
+    review(client, &repo.id, &y.tree_id).await;
+    amend(client, &repo.id, &x.change_id, &[("x.txt", "x2\n")]).await;
+    eventually("Y is carried", || async {
+        client
+            .get_change(v1::GetChangeRequest {
+                repo: repo.id.clone(),
+                revision: y.change_id.clone(),
+                skip_snapshot: true,
+                ..v1::GetChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .change
+            .unwrap()
+            .lifecycle
+            .and_then(|lifecycle| lifecycle.last)
+            .is_some_and(|last| last.cause() == TransitionCause::Dependency)
+    })
+    .await;
+
+    let evaluation = evaluate(client, &repo.id, &y.change_id).await;
+    let review = rule(&evaluation, "review");
+    assert_eq!(
+        review.status(),
+        v1::PolicyRuleStatus::Satisfied,
+        "{evaluation:#?}"
+    );
+    assert_eq!(
+        carried(review),
+        [("signoff", y.commit_id.as_str(), "carried", "reviewed")]
+    );
+    assert_eq!(
+        carried(rule(&evaluation, "checks")),
+        [("lint", y.commit_id.as_str(), "carried", "reviewed")]
+    );
+    assert_eq!(evaluation.earlier[0].edit, "carried");
+    daemon.stop().await;
+}
+
+// 23.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_round_carries_nothing() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x.tree_id).await;
+    transition(client, &repo.id, &x.change_id, State::Declined, false).await;
+    move_main(client, &repo, &main).await;
+    rebase(client, &repo.id, &x.change_id).await;
+    propose(client, &repo.id, &x.change_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        rule(&evaluation, "review").status(),
+        v1::PolicyRuleStatus::Unsatisfied
+    );
+    assert!(evaluation.earlier.is_empty(), "{evaluation:#?}");
+    daemon.stop().await;
+}
+
+// 24.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_rule_nothing_carries() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let x = rebased_after_review(client, &repo, &main).await;
+
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(
+        (landing.outcome(), landing.reason()),
+        (Outcome::Blocked, Reason::Policy),
+        "{landing:#?}"
+    );
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert!(evaluation.earlier.is_empty(), "{evaluation:#?}");
+    assert!(
+        evaluation
+            .rules
+            .iter()
+            .all(|rule| rule.transferred.is_empty())
+    );
+    daemon.stop().await;
+}

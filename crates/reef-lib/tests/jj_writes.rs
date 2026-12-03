@@ -1335,7 +1335,7 @@ async fn version_diff_compares_the_changes_own_paths() {
     assert_eq!(diff(x.clone(), merged, false).await.edited, paths(&["f"]));
     assert_eq!(diff(reverted, x.clone(), false).await.edited, paths(&["a"]));
     assert_eq!(diff(x.clone(), kept, false).await.edited, paths(&["f"]));
-    let missing: reef_lib::jj::CommitIdHex = "1".repeat(40).parse().unwrap();
+    let missing: CommitIdHex = "1".repeat(40).parse().unwrap();
     assert!(
         land::version_diff(&repo, &missing, &hex(&x), false)
             .await

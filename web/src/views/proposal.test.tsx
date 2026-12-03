@@ -24,6 +24,7 @@ import {
 import { LifecycleState, TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import {
   PolicyDecision,
+  PolicyEarlierVersionSchema,
   PolicyRuleKind,
   PolicyRuleResultSchema,
   PolicyRuleStatus,
@@ -592,5 +593,63 @@ describe("the proposal page", () => {
       `/repos/${REPO}/proposals/${below}`,
     );
     expect(button(/^Accept with the 1 change below$/)).toBeTruthy();
+  });
+
+  it("an earlier version says what counts here", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const rebased = "1a2b3c4d".repeat(5);
+    const amended = "9f8e7d6c".repeat(5);
+    daemon.evaluation.decision = PolicyDecision.ALLOW;
+    daemon.evaluation.rules = [
+      create(PolicyRuleResultSchema, {
+        name: "review",
+        kind: PolicyRuleKind.SIGNOFF,
+        status: PolicyRuleStatus.SATISFIED,
+        signoff: { identities: ["arsood"], count: 1, have: 1, signedBy: ["arsood"] },
+        transferred: [
+          {
+            kind: "signoff",
+            evidenceId: "e1",
+            treeId: "c1",
+            rule: "reviewed",
+            commitId: rebased,
+            edit: "rebased",
+          },
+        ],
+      }),
+    ];
+    daemon.evaluation.earlier = [
+      create(PolicyEarlierVersionSchema, {
+        commitId: rebased,
+        treeId: "c1",
+        edit: "rebased",
+        rules: [{ rule: "reviewed", applies: true }],
+      }),
+      create(PolicyEarlierVersionSchema, {
+        commitId: amended,
+        treeId: "c0",
+        edit: "amended",
+        editedPaths: ["src/auth.rs"],
+        editedTotal: 3,
+        rules: [{ rule: "reviewed", why: "edited", path: "src/auth.rs" }],
+      }),
+    ];
+    await open(daemon);
+    expect(
+      screen.getByText(
+        "Earlier version 1a2b3c4d: rebased since, with the same diff. Counts here: signoff.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Earlier version 9f8e7d6c: amended since, at src/auth.rs and 2 more files. Its sign-offs and checks do not count here.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(" · carried from an earlier version: signoff (rebased)", {
+        normalizer: (text) => text,
+      }),
+    ).toBeTruthy();
   });
 });
