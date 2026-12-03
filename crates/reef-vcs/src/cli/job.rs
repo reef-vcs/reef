@@ -194,6 +194,7 @@ async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), CliError> {
             priority: args.priority,
             queue_timeout: proto(args.queue_timeout),
             duplicate: args.duplicate,
+            base_revision: String::new(),
         }))
         .await
         .map_err(|error| advice.refine(error))?;

@@ -1486,6 +1486,8 @@ pub(crate) fn submit_needs(
                 tree_id: ask.tree.to_owned(),
                 commit_id: Some(ask.commit.to_owned()),
                 change_id: Some(ask.change.to_owned()),
+                base_tree_id: None,
+                base_commit_id: None,
                 kinds: vec![kind.clone()],
                 targets,
                 requirements: Vec::new(),

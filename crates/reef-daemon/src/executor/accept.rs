@@ -76,7 +76,9 @@ pub struct Incoming {
 }
 
 /// Checks that each of `verified` is about `job`'s tree and of one of its
-/// kinds: `JOB_EVIDENCE_MISMATCH` with the first that is not.
+/// kinds, and that a `behavioral-diff` object of a job with a base names
+/// that base as `behavior.baseTree` (R3.22, S-338): `JOB_EVIDENCE_MISMATCH`
+/// with the first that is not.
 pub fn bind(job: &JobRow, verified: &[Verified]) -> Result<(), ExecutorError> {
     for (index, object) in verified.iter().enumerate() {
         if object.index.tree_id != job.tree_id {
@@ -96,6 +98,25 @@ pub fn bind(job: &JobRow, verified: &[Verified]) -> Result<(), ExecutorError> {
                 actual: object.index.kind.clone(),
                 expected: job.kinds.join(", "),
             });
+        }
+        if let Some(base) = &job.base_tree_id
+            && object.index.kind == reef_evidence::BEHAVIORAL_DIFF
+        {
+            let named = object
+                .statement
+                .predicate
+                .behavior
+                .as_ref()
+                .map(|behavior| behavior.base_tree.as_str());
+            if named != Some(base.as_str()) {
+                return Err(ExecutorError::Mismatch {
+                    index,
+                    field: "base",
+                    evidence_id: object.id.clone(),
+                    actual: named.unwrap_or("none").to_owned(),
+                    expected: base.clone(),
+                });
+            }
         }
     }
     Ok(())

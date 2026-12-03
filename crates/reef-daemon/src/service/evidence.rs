@@ -382,6 +382,40 @@ fn unchecked_statement(envelope: &[u8]) -> Option<Statement> {
     serde_json::from_slice(&envelope.payload_bytes()?).ok()
 }
 
+/// A behavioral diff's `behavior` as the API's message (R3.22).
+fn behavior_message(behavior: &reef_evidence::Behavior) -> v1::EvidenceBehavior {
+    let outcome = |state: reef_evidence::TestState| -> i32 {
+        match state {
+            reef_evidence::TestState::Pass => v1::TestOutcome::Pass,
+            reef_evidence::TestState::Fail => v1::TestOutcome::Fail,
+            reef_evidence::TestState::Skip => v1::TestOutcome::Skip,
+            reef_evidence::TestState::Absent => v1::TestOutcome::Absent,
+        }
+        .into()
+    };
+    v1::EvidenceBehavior {
+        base_tree_id: behavior.base_tree.clone(),
+        tests: behavior.tests,
+        base_tests: behavior.base_tests,
+        newly_failing: behavior.newly_failing,
+        newly_passing: behavior.newly_passing,
+        newly_skipped: behavior.newly_skipped,
+        added: behavior.added,
+        removed: behavior.removed,
+        unchanged: behavior.unchanged,
+        changes: behavior
+            .changes
+            .iter()
+            .map(|change| v1::EvidenceTestChange {
+                test: change.test.clone(),
+                before: outcome(change.before),
+                after: outcome(change.after),
+            })
+            .collect(),
+        changes_total: behavior.changes_total,
+    }
+}
+
 /// What a read reports of `stored`, its signature checked again, the index
 /// its payload gives (`None` when the envelope does not decode), the key id
 /// it reports, and that key id again only when the signature is valid: the
@@ -444,6 +478,10 @@ fn evidence_message(
                 .collect()
         })
         .unwrap_or_default();
+    let behavior = statement
+        .as_ref()
+        .and_then(|statement| statement.predicate.behavior.as_ref())
+        .map(behavior_message);
     let predicate_type = statement
         .map(|statement| statement.predicate_type)
         .unwrap_or_default();
@@ -498,6 +536,7 @@ fn evidence_message(
             .web_session
             .clone()
             .map(|session| v1::WebCaller { session }),
+        behavior,
     };
     let verified_key = valid.then(|| key_id.clone());
     (message, index, key_id, verified_key)
