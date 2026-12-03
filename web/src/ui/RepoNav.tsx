@@ -2,7 +2,7 @@
 // Smartlog, Workspaces, Activity, Landing (R3.34), Conflicts (R3.35), Audit
 // (R3.37) and Inbox (R3.33, in place of R3.31's Proposals), the current one
 // marked; a proposal's page is under the Inbox, a conflict's under
-// Conflicts. A read at an operation keeps its `at` across the first three;
+// Conflicts, and a landed history is under Activity (R3.47). A read at an operation keeps its `at` across the first three;
 // the Landing, Conflicts and Audit tabs read live, and the inbox is live and
 // first on a phone (R3.40), where the row scrolls, with Landing second.
 // Conflicts and Audit are on a computer only.
@@ -29,6 +29,7 @@ export type RepoPage =
   | "smartlog"
   | "workspaces"
   | "activity"
+  | "landed"
   | "landing"
   | "conflicts"
   | "conflict"
@@ -96,7 +97,7 @@ export function RepoNav({
       </Link>
       <Link
         to={activityHref({ repo, at: at ?? "" })}
-        current={current === "activity" ? "page" : undefined}
+        current={current === "activity" || current === "landed" ? "page" : undefined}
       >
         <PulseIcon />
         Activity

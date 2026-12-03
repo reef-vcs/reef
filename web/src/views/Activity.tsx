@@ -33,6 +33,7 @@ import { Copy } from "../ui/Copy";
 import { useDevMode } from "../ui/dev-mode";
 import { count } from "../ui/count";
 import { ErrorView } from "../ui/ErrorView";
+import { HistoryViews } from "../ui/HistoryViews";
 import { shortId } from "../ui/ids";
 import { operationLabel } from "../ui/operation";
 import { Link } from "../ui/router";
@@ -387,6 +388,7 @@ export function Activity({
       <h1 className="visually-hidden">
         <span title={root}>{name}</span> · Activity
       </h1>
+      <HistoryViews repo={repo} current="activity" at={params.at} />
       {params.at && (
         <AtBanner
           repo={repo}
