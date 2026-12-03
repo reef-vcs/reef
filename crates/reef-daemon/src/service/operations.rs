@@ -202,6 +202,61 @@ async fn undo_transitions(
     }))
 }
 
+/// `UndoOperation` of `operation_id`, a full id once a web undo's touch
+/// was checked over it: comments refused, transitions undone in the
+/// daemon's records, anything else reverted in the view.
+async fn undo_now(
+    state: &Arc<AppState>,
+    target: &super::reading::Target,
+    agent: Option<String>,
+    remote: Option<(String, String)>,
+    operation_id: String,
+) -> Result<Response<UndoOperationResponse>, Status> {
+    if let Some(entry) = comment_operation(target, &operation_id).await {
+        // A delivered instruction cannot be unsent, nor a note unsaid
+        // (R3.12).
+        return Err(status(reef_lib::jj::undo::UndoError::NotUndoable {
+            op: entry.id,
+            why: "it records comments; cancel an instruction with `reef comment cancel` instead",
+        }));
+    }
+    if let Some((entry, view)) = lifecycle_operation(target, &operation_id).await {
+        return undo_transitions(state, target, agent, remote, (&entry, view)).await;
+    }
+    let write = crate::workspace::Write::Undo {
+        operation: operation_id,
+        transitions: Vec::new(),
+    };
+    let (rewritten, operation) =
+        super::changes::write_change(state, target, agent.clone(), write, v1::OperationKind::Undo)
+            .await?;
+    let workspace_id = target.workspace.as_ref().map(|record| record.id.as_hex());
+    let owner = target
+        .workspace
+        .as_ref()
+        .map(|record| record.owner.as_str());
+    let snapshot = super::written_operation(
+        state,
+        target.repo.id,
+        rewritten.snapshot_op_id.as_deref(),
+        convert::Written {
+            kind: v1::OperationKind::Snapshot,
+            snapshot: Some(crate::snapshot::SnapshotKind::Explicit),
+            workspace: workspace_id.as_deref(),
+            agent: agent.as_deref().or(owner).unwrap_or_default(),
+        },
+    )
+    .await?;
+    Ok(Response::new(UndoOperationResponse {
+        operation,
+        snapshot,
+        undone_operation_id: rewritten
+            .undone
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+    }))
+}
+
 /// A change id prefix in hex: hex as given, reverse hex (`z` to `k`)
 /// converted; `None` for anything else.
 pub(crate) fn change_prefix(text: &str) -> Option<String> {
@@ -600,12 +655,13 @@ impl OperationService for OperationsHandler {
         let mut request = request.into_inner();
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
+        let mut spent = None;
         if let crate::identity::issue::Channel::Web { session } = &channel {
             // The touch approves one operation by its full id, and the undo
             // undoes that id, never a prefix resolved again later.
             let operation = full_operation_id(&target, &request.operation_id).await?;
             let origin = state.web.origin().unwrap_or_default();
-            state
+            spent = state
                 .identity
                 .verify_undo(
                     session,
@@ -617,54 +673,14 @@ impl OperationService for OperationsHandler {
                 .map_err(status)?;
             request.operation_id = operation;
         }
-        if let Some(entry) = comment_operation(&target, &request.operation_id).await {
-            // A delivered instruction cannot be unsent, nor a note unsaid
-            // (R3.12).
-            return Err(status(reef_lib::jj::undo::UndoError::NotUndoable {
-                op: entry.id,
-                why: "it records comments; cancel an instruction with `reef comment cancel` instead",
-            }));
+        let result = undo_now(state, &target, agent, remote, request.operation_id).await;
+        if result.is_err()
+            && let Some(spent) = spent
+        {
+            // Nothing was undone: the approval stays the person's to use.
+            state.identity.unspend_undo(spent);
         }
-        if let Some((entry, view)) = lifecycle_operation(&target, &request.operation_id).await {
-            return undo_transitions(state, &target, agent, remote, (&entry, view)).await;
-        }
-        let write = crate::workspace::Write::Undo {
-            operation: request.operation_id,
-            transitions: Vec::new(),
-        };
-        let (rewritten, operation) = super::changes::write_change(
-            state,
-            &target,
-            agent.clone(),
-            write,
-            v1::OperationKind::Undo,
-        )
-        .await?;
-        let workspace_id = target.workspace.as_ref().map(|record| record.id.as_hex());
-        let owner = target
-            .workspace
-            .as_ref()
-            .map(|record| record.owner.as_str());
-        let snapshot = super::written_operation(
-            state,
-            target.repo.id,
-            rewritten.snapshot_op_id.as_deref(),
-            convert::Written {
-                kind: v1::OperationKind::Snapshot,
-                snapshot: Some(crate::snapshot::SnapshotKind::Explicit),
-                workspace: workspace_id.as_deref(),
-                agent: agent.as_deref().or(owner).unwrap_or_default(),
-            },
-        )
-        .await?;
-        Ok(Response::new(UndoOperationResponse {
-            operation,
-            snapshot,
-            undone_operation_id: rewritten
-                .undone
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        }))
+        result
     }
 
     #[tracing::instrument(skip_all)]

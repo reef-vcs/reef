@@ -295,7 +295,7 @@ pub enum IdentityError {
     #[error("the passkey's {check} check failed: {message}")]
     PasskeyInvalid {
         /// `type`, `challenge`, `origin`, `rp`, `flags`, `signature`,
-        /// `counter` or `passkey`.
+        /// `counter`, `spent` (R3.47) or `passkey`.
         check: &'static str,
         /// What was found.
         message: String,
@@ -569,6 +569,9 @@ impl Advise for IdentityError {
                 }
                 "counter" => {
                     "The passkey's sign count did not go up, as a cloned authenticator's would not: check the passkey, and remove it if it is not yours alone."
+                }
+                "spent" => {
+                    "This passkey keeps no sign count, as synced passkeys do, and has approved undoing this operation already; run `reef undo <op>` in a terminal to undo it again."
                 }
                 "passkey" => {
                     "Use a live passkey of the identity: `reef identity passkey list` lists them."

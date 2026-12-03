@@ -101,6 +101,13 @@ impl Spent {
         }
         true
     }
+
+    /// Forgets `approval`, spent by an undo that then wrote nothing.
+    fn unspend(&mut self, approval: &[u8; 32]) {
+        if self.seen.remove(approval) {
+            self.order.retain(|kept| kept != approval);
+        }
+    }
 }
 
 impl Passkeys {
@@ -463,7 +470,7 @@ impl Identities {
         repo: &str,
         operation: &str,
         assertion: Option<&v1::PasskeyAssertion>,
-    ) -> Result<PasskeyRow, IdentityError> {
+    ) -> Result<Option<[u8; 32]>, IdentityError> {
         let identity = self.person("")?;
         let has_passkey = !self.db.passkeys(Some(&identity.id), false)?.is_empty();
         let Some(assertion) = assertion.filter(|_| has_passkey) else {
@@ -478,31 +485,43 @@ impl Identities {
         // over one operation, and an ECDSA signature has a second valid
         // form, so what is spent is the passkey's approval of this
         // operation, not the signature.
+        let mut spent = None;
         if row.sign_count == 0 {
             let mut approval = ring::digest::Context::new(&ring::digest::SHA256);
             approval.update(row.id.as_bytes());
             approval.update(&[0]);
             approval.update(&challenge);
-            let mut spent = [0_u8; 32];
-            spent.copy_from_slice(approval.finish().as_ref());
+            let mut key = [0_u8; 32];
+            key.copy_from_slice(approval.finish().as_ref());
             let fresh = self
                 .passkeys
                 .spent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .spend(spent);
+                .spend(key);
             if !fresh {
                 return Err(IdentityError::PasskeyInvalid {
-                    check: "counter",
+                    check: "spent",
                     message: format!(
                         "passkey {} keeps no sign count and approved undoing this operation already; undo it again with `reef undo` in a terminal",
                         row.id
                     ),
                 });
             }
+            spent = Some(key);
         }
         audit::presence_used("undo", &row, web_session, operation);
-        Ok(row)
+        Ok(spent)
+    }
+
+    /// Gives back an undo approval [`Identities::verify_undo`] spent, when
+    /// the undo it approved wrote nothing (R3.47).
+    pub(crate) fn unspend_undo(&self, approval: [u8; 32]) {
+        self.passkeys
+            .spent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unspend(&approval);
     }
 
     /// `ResetPasskeys`: every live passkey of `named` removed, and every

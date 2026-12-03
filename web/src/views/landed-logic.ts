@@ -45,22 +45,20 @@ export type LandedRow =
   | { kind: "outside"; key: string; changes: Change[] };
 
 /**
- * The rows, in entry order: consecutive entries whose landing onto `dest`
- * (empty: the trunk) shares a non-empty operation id under one `together`
- * row; consecutive entries with no landing onto it in one `outside` row.
+ * The rows, in entry order: consecutive entries whose landing onto
+ * `destination` shares a non-empty operation id under one `together` row;
+ * consecutive entries with no landing onto it in one `outside` row.
  */
 export function landedRows(
   entries: readonly Change[],
   explanations: ReadonlyMap<string, ChangeExplanation>,
-  dest: string,
+  destination: string,
 ): LandedRow[] {
   // A change Reef landed elsewhere, on a branch this one was cut from, is
-  // not a landing here. The trunk is whichever local bookmark its head
-  // carries, as trunk() chose it.
-  const here = dest ? [dest] : localBookmarks(entries[0]);
+  // not a landing here.
   const landingOf = (change: Change) => {
     const landing = explanations.get(change.commitId)?.landing;
-    return landing && here.includes(landing.destination) ? landing : undefined;
+    return landing?.destination === destination ? landing : undefined;
   };
   const rows: LandedRow[] = [];
   let i = 0;
@@ -112,14 +110,21 @@ export function askedBy(landing: Landing): string {
   return landing.actor === TransitionActor.HUMAN ? "a person" : "an agent";
 }
 
-/** The names `trunk()` resolves, in its order. */
-const TRUNK_NAMES = ["main", "master", "trunk"];
-
-/** The trunk's label: `dest`, else the newest entry's local bookmark `trunk()` names, else its first, else `trunk`. */
-export function destinationLabel(dest: string, entries: readonly Change[]): string {
+/**
+ * The destination's name: `dest`, else the local bookmark on the newest
+ * entry that `trunk()` would choose, in its order: `main`, then one Reef
+ * lands onto (`landedOnto`, standing in for the remote's HEAD), then
+ * `master`, `trunk`, else the first; `trunk` when it has none.
+ */
+export function destinationLabel(
+  dest: string,
+  entries: readonly Change[],
+  landedOnto: readonly string[] = [],
+): string {
   if (dest) return dest;
   const local = localBookmarks(entries[0]);
-  return TRUNK_NAMES.find((name) => local.includes(name)) ?? local[0] ?? "trunk";
+  const order = ["main", ...landedOnto, "master", "trunk"];
+  return order.find((name) => local.includes(name)) ?? local[0] ?? "trunk";
 }
 
 function localBookmarks(change: Change | undefined): string[] {

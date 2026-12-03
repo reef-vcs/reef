@@ -3324,28 +3324,71 @@ async fn a_synced_passkeys_touch_undoes_once() {
     };
     let status = replay(touch.clone()).await.unwrap_err();
     assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID", "{status:?}");
-    assert_eq!(check(&status), "counter");
+    assert_eq!(check(&status), "spent");
     client
         .undo_operation(web_undo(&repo.id, &undone.id, None))
         .await
         .unwrap();
     let status = replay(touch).await.unwrap_err();
-    assert_eq!(
-        check(&status),
-        "counter",
-        "a redo does not revive the touch"
-    );
+    assert_eq!(check(&status), "spent", "a redo does not revive the touch");
     let fresh = assertion(
         &mut passkey,
         &page.origin,
         &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
     );
     let status = replay(fresh).await.unwrap_err();
-    assert_eq!(check(&status), "counter", "{status:?}");
+    assert_eq!(check(&status), "spent", "{status:?}");
     client
         .undo_operation(web_undo(&repo.id, &op.id, None))
         .await
         .unwrap();
+    daemon.stop().await;
+}
+
+// R3.47 (S-349): an undo the daemon refuses spends no approval, so a
+// synced passkey undoes the operation once its later work is undone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_undo_leaves_a_synced_passkeys_approval() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (change, first) = described(client, &repo.id, "second words").await;
+    let later = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.change_id.clone(),
+            description: "third words".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let touch = |passkey: &mut Authenticator| {
+        assertion(
+            passkey,
+            &page.origin,
+            &reef_evidence::webauthn::undo_challenge(&repo.id, &first.id),
+        )
+    };
+    let send = |presence: PasskeyAssertion| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, &first.id, Some(presence));
+        async move { operations.undo_operation(request).await }
+    };
+    let status = send(touch(&mut passkey)).await.unwrap_err();
+    assert_eq!(reason(&status), "OPERATION_SUPERSEDED", "{status:?}");
+    client
+        .undo_operation(web_undo(&repo.id, &later.id, None))
+        .await
+        .unwrap();
+    let approved = touch(&mut passkey);
+    send(approved.clone()).await.unwrap();
+    let status = send(approved).await.unwrap_err();
+    assert_eq!(check(&status), "spent");
     daemon.stop().await;
 }
 

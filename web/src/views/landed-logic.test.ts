@@ -68,9 +68,6 @@ describe("rows", () => {
       [l0.commitId, explanation(l0, landing("Z"))],
     ]);
     const rows = landedRows([l5, l4, l3, o2, o1, l0], explained, "main");
-    expect(rowsOf(landedRows([l5, l4, l3, o2, o1, l0], explained, ""))).toEqual([
-      "outside [L5, L4, L3, O2, O1, L0]",
-    ]);
     expect(rowsOf(rows)).toEqual([
       "together(2)",
       "landed L5",
@@ -101,12 +98,6 @@ describe("rows", () => {
     const one = change(1);
     const explained = new Map([[one.commitId, explanation(one, landing("X"))]]);
     expect(rowsOf(landedRows([one], explained, "release"))).toEqual(["outside [Change 1]"]);
-    // The trunk is the bookmark its head carries, whatever the label says.
-    const head = change(2, { bookmarks: ["agent-fix", "develop", "develop@origin"] });
-    const onDevelop = new Map([
-      [head.commitId, explanation(head, landing("Y", { destination: "develop" }))],
-    ]);
-    expect(rowsOf(landedRows([head], onDevelop, ""))).toEqual(["landed Change 2"]);
   });
 });
 
@@ -126,6 +117,9 @@ describe("who asked and the label", () => {
     expect(destinationLabel("", [change(1)])).toBe("trunk");
     expect(destinationLabel("", [change(1, { bookmarks: ["agent-fix", "main"] })])).toBe("main");
     expect(destinationLabel("", [change(1, { bookmarks: ["agent-fix"] })])).toBe("agent-fix");
+    // A trunk named by the remote's HEAD: the name Reef lands onto.
+    const develop = change(2, { bookmarks: ["agent-fix", "develop", "develop@origin"] });
+    expect(destinationLabel("", [develop], ["develop"])).toBe("develop");
     expect(destinationLabel("", [])).toBe("trunk");
     expect(destinationLabel("release", [head])).toBe("release");
   });
