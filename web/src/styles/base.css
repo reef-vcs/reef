@@ -2457,9 +2457,7 @@ textarea {
 }
 
 .landed-outside summary {
-  display: flex;
-  align-items: center;
-  min-height: 44px;
+  padding: var(--space-3) 0;
   cursor: pointer;
 }
 
