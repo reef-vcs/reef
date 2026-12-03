@@ -654,7 +654,6 @@ enum Source<'a> {
     Judged,
     /// On this submitted tree, offered for transfer.
     Transfer(&'a str),
-    /// On one of these earlier versions' trees (the keys).
     Earlier(&'a BTreeMap<String, String>),
 }
 
@@ -669,16 +668,11 @@ impl Source<'_> {
     }
 }
 
-/// How a change got from an earlier version to the judged one (R3.48).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Edit {
-    /// Its diff is unchanged; it was rebased and proposed again.
     Rebased,
-    /// Its diff is unchanged, and every move since was an R3.11 carry.
     Carried,
-    /// Its diff differs at some path it touches, before or after.
     Amended,
-    /// The version was not compared whole.
     Unread,
 }
 
@@ -693,22 +687,14 @@ impl Edit {
     }
 }
 
-/// What a change's earlier versions allow in one evaluation (R3.48).
 #[derive(Default)]
 struct Versions {
-    /// Per evidence kind, the version trees whose objects count for it,
-    /// each with the first `from = "earlier"` rule that allows it.
     allowed: BTreeMap<String, BTreeMap<String, String>>,
-    /// Per version tree, its commit and edit.
     of_tree: BTreeMap<String, (String, Edit)>,
-    /// The evaluation's `earlier`.
     report: Vec<EarlierVersion>,
 }
 
 impl Versions {
-    /// The record of `evidence`, of `kind`, counted under `rule` (R3.15 or
-    /// R3.48): `commit` and `edit` from `of_tree`, empty for a submitted
-    /// tree. The one place a [`Transferred`] is built.
     fn record(&self, kind: &str, evidence: &Evidence, rule: &str) -> Transferred {
         let (commit, edit) = self
             .of_tree
@@ -728,9 +714,6 @@ impl Versions {
     }
 }
 
-/// Why `rule` does not apply to an earlier version, before its `when` runs
-/// (R3.48): the version was not read, the change's diff differs at a path
-/// the rule does not ignore, or a path its `unchanged` names moved.
 fn stopped(
     rule: &crate::format::TransferRule,
     edit: Edit,
@@ -760,9 +743,6 @@ fn stopped(
     None
 }
 
-/// The entries of `input.earlier` an evaluation reads (R3.48): among the
-/// first [`crate::MAX_EARLIER`], those that are not the judged commit or
-/// tree, the first per tree.
 fn earlier_versions(input: &Input) -> Vec<usize> {
     let mut trees = BTreeSet::new();
     input
@@ -952,8 +932,6 @@ impl Policy {
         });
         rules.push(self.description(&evaluator.input));
         rules.push(policy_file(&evaluator.input));
-        // Built-in sign-off rules are handed no versions, so a sign-off on
-        // an earlier version never counts for them (R3.48).
         rules.push(self.signoff(
             &mut evaluator,
             &self.owners,
@@ -1102,9 +1080,6 @@ impl Policy {
                 }
             }
         } else if self.has_earlier() {
-            // R3.48: a version's objects of a kind a `from = "earlier"` rule
-            // names join, marked with its tree, when it was compared whole;
-            // `versions` decides which rules they count for.
             let kinds = self.earlier_kinds();
             let mut known: BTreeSet<String> = input.evidence.iter().map(|e| e.id.clone()).collect();
             for at in earlier_versions(&input) {
@@ -1448,11 +1423,6 @@ impl Policy {
         allowed
     }
 
-    /// What the change's earlier versions allow (R3.48): for each version
-    /// the evaluation reads, how the change got from it to the judged one,
-    /// and, for each `from = "earlier"` rule in file order, whether it
-    /// applies or why not. Empty without such a rule, and in a tested
-    /// evaluation, which reads the submitted tree's offer instead.
     fn versions(&self, evaluator: &mut Evaluator) -> Versions {
         let mut versions = Versions::default();
         if !self.has_earlier() || !evaluator.input.transfer.tree.is_empty() {
@@ -1460,7 +1430,6 @@ impl Policy {
         }
         let rules: Vec<&crate::format::TransferRule> =
             self.rules_from(TransferFrom::Earlier).collect();
-        // Each rule's `when`, run once, and only when some version reaches it.
         let mut whens: Vec<Option<Result<bool, String>>> = vec![None; rules.len()];
         let problem = evaluator.input_problem.is_some();
         for at in earlier_versions(&evaluator.input) {
@@ -1691,8 +1660,6 @@ impl Policy {
                                 continue;
                             }
                         }
-                        // R3.48: the newest trusted verdict across the
-                        // allowed earlier versions; a failure never carries.
                         if let Some(trees) = versions.allowed.get(kind.as_str()) {
                             let offered = Self::newest(
                                 evaluator,
@@ -2005,8 +1972,6 @@ fn signed(
             signers.entry(key).or_insert((shown, e.id.clone()));
         }
     }
-    // Newest first, so a person who signed several versions is recorded
-    // with the latest.
     let mut carried: Vec<(&Evidence, &str)> = Vec::new();
     for e in evaluator.input.evidence.iter().rev() {
         let Some(rule) = versions

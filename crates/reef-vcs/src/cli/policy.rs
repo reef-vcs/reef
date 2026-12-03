@@ -484,9 +484,6 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
     Ok(())
 }
 
-/// One earlier version of the change and what each `from = "earlier"` rule
-/// made of it (R3.48): `earlier 1a2b3c4d5e6f (rebased): reviewed carried
-/// signoff, lint; docs-only carried nothing`.
 fn earlier_line(evaluation: &Evaluation, version: &EarlierVersion) -> String {
     let edit = match (version.edit.as_str(), version.edited.first()) {
         ("amended", Some(first)) if version.edited_total > 1 => {
@@ -1649,7 +1646,6 @@ mod tests {
         assert!(text.contains("  ... 10 more failed"), "{text}");
     }
 
-    // R3.48's 18.
     #[test]
     fn an_earlier_version_prints_what_it_carried() {
         let rebased = "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d";

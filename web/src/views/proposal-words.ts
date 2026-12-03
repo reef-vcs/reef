@@ -163,7 +163,6 @@ export function heldWords(
   return `Held: ${changeLabel(first.changeId)}${others}, below it, was ${word}${why}. It cannot land until the change below is proposed again or it moves off it.`;
 }
 
-/** How the change got from an earlier version to this one (R3.48). */
 export const EARLIER_EDIT_WORDS: Record<string, string> = {
   rebased: "rebased since, with the same diff",
   carried: "carried when a change below it moved, with the same diff",
@@ -171,7 +170,6 @@ export const EARLIER_EDIT_WORDS: Record<string, string> = {
   unread: "could not be compared",
 };
 
-/** The kinds the rules carried from the earlier version `commitId`, once each. */
 export function carriedKinds(rules: PolicyRuleResult[], commitId: string): string[] {
   const kinds = rules
     .flatMap((rule) => rule.transferred)
@@ -180,11 +178,6 @@ export function carriedKinds(rules: PolicyRuleResult[], commitId: string): strin
   return [...new Set(kinds)];
 }
 
-/**
- * Whether an earlier version's sign-offs and checks count here (R3.48):
- * "Earlier version 1a2b3c4d: rebased since, with the same diff. Counts here:
- * signoff, lint."
- */
 export function earlierWords(version: PolicyEarlierVersion, rules: PolicyRuleResult[]): string {
   let edit = EARLIER_EDIT_WORDS[version.edit] ?? version.edit;
   const first = version.editedPaths[0];

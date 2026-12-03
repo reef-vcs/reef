@@ -717,6 +717,14 @@ pub(crate) struct JudgeContext {
     pub(crate) budget: bool,
 }
 
+impl JudgeContext {
+    /// Whether the judgment reads the change's own tree: not a batch's
+    /// tested tree, nor a submitted tree's transfer offer (R3.15, R3.48).
+    fn judges_own_tree(&self) -> bool {
+        self.evidence_tree.is_none() && self.transfer.is_none()
+    }
+}
+
 /// What judging a change found.
 #[derive(Debug)]
 pub(crate) enum Verdict {
@@ -904,9 +912,7 @@ pub(crate) async fn judge_with(
         }
         _ => reef_policy::Transfer::default(),
     };
-    // R3.48: the change's earlier versions, offered where its own tree is
-    // judged; the evaluator decides what counts.
-    let earlier = if context.evidence_tree.is_none() && context.transfer.is_none() {
+    let earlier = if context.judges_own_tree() {
         policy_input::earlier::offer(
             state,
             repo,

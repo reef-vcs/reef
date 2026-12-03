@@ -874,7 +874,6 @@ mod tests {
         }))
     }
 
-    // R3.48: one round's committed transitions, oldest first.
     #[test]
     fn a_rounds_transitions_are_its_committed_rows_in_order() {
         let db = Db::open_in_memory().unwrap();

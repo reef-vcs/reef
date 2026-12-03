@@ -511,8 +511,6 @@ impl Policy {
         (cut(edited.into_iter().collect()), cut(moved))
     }
 
-    /// The `[[transfer]]` rules that take evidence `from` one source, in
-    /// file order.
     pub(crate) fn rules_from(&self, from: TransferFrom) -> impl Iterator<Item = &TransferRule> {
         self.transfers.iter().filter(move |rule| rule.from == from)
     }
@@ -889,12 +887,9 @@ pub(crate) struct PriorityRule {
     pub(crate) add: i64,
 }
 
-/// Where a `[[transfer]]` rule takes evidence from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TransferFrom {
-    /// A change's submitted tree, for its batch's tested tree (R3.15).
     Submitted,
-    /// A change's earlier versions, wherever its own tree is judged (R3.48).
     Earlier,
 }
 
@@ -909,7 +904,6 @@ pub(crate) struct TransferRule {
     pub(crate) from: TransferFrom,
     pub(crate) kinds: Vec<String>,
     pub(crate) unchanged: Patterns,
-    /// With `from = "earlier"`: paths whose edits do not stop the rule.
     pub(crate) ignore: Patterns,
     pub(crate) when: Option<Expression>,
 }
@@ -3926,7 +3920,7 @@ ignore = ["**/*.md"]
         let plain = Policy::load(with("").as_bytes()).unwrap();
         assert!(!plain.has_earlier());
         assert!(!plain.earlier_watches_any());
-        assert!(plain.earlier_kinds().is_empty());
+        assert_eq!(plain.earlier_kinds(), Vec::<String>::new());
 
         one(
             &with("[[transfer]]\nname = \"cheap\"\nfrom = \"later\"\nkinds = [\"lint\"]\n"),

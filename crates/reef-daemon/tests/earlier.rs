@@ -1,9 +1,5 @@
-//! Evidence and sign-offs across an edit (R3.48, the brief's tests 20 to
-//! 24): a person's sign-off and a lint on a proposed change's earlier
-//! version count at the gate and at landing after a rebase or an R3.11
-//! carry that leaves its diff unchanged, under a `[[transfer]]` rule with
-//! `from = "earlier"`; never after an amend, past a decline, or without the
-//! rule.
+//! Evidence and sign-offs across an edit (R3.48): earlier versions at the
+//! gate, at landing and in `EvaluatePolicy`.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,8 +24,6 @@ use reef_evidence::{Claim, Outcome as Verdict, SigningKey, TreeDigest};
 use reef_testing::synth::Preset;
 use serde_json::Map;
 
-/// `lint` from alice's executor keys and alice's sign-off on every change,
-/// judged on submitted trees, with `extra` after it.
 fn policy(extra: &str) -> String {
     format!(
         r#"
@@ -59,7 +53,6 @@ identities = ["alice"]
     )
 }
 
-/// The rule that carries the review and the lint across an unchanged diff.
 const REVIEWED: &str = r#"
 [[transfer]]
 name = "reviewed"
@@ -100,7 +93,6 @@ fn edits(files: &[(&str, &str)]) -> Vec<FileEdit> {
         .collect()
 }
 
-/// A new commit on `on` writing each of `files`, outside any workspace.
 async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]) -> v1::Change {
     client
         .edit_files(EditFilesRequest {
@@ -115,7 +107,6 @@ async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]
         .unwrap()
 }
 
-/// `revision` rewritten in place with `files`, keeping its change id.
 async fn amend(client: &Client, repo: &str, revision: &str, files: &[(&str, &str)]) -> v1::Change {
     client
         .edit_files(EditFilesRequest {
@@ -130,8 +121,6 @@ async fn amend(client: &Client, repo: &str, revision: &str, files: &[(&str, &str
         .unwrap()
 }
 
-/// Sets a local bookmark from outside the daemon, as `jj bookmark set`
-/// would.
 async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
     let (root, name, commit) = (repo.root.clone(), name.to_owned(), commit.to_owned());
     tokio::task::spawn_blocking(move || {
@@ -163,7 +152,6 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
     .unwrap();
 }
 
-/// `main` with `policy`, `a.txt` and `b.txt`; alice exists.
 async fn setup(client: &Client, repo: &SyntheticRepo, policy: &str) -> v1::Change {
     client
         .create_identity(CreateIdentityRequest {
@@ -188,7 +176,6 @@ async fn setup(client: &Client, repo: &SyntheticRepo, policy: &str) -> v1::Chang
     main
 }
 
-/// Moves `main` outside Reef, with a commit that edits `b.txt`.
 async fn move_main(client: &Client, repo: &SyntheticRepo, main: &v1::Change) -> v1::Change {
     let moved = commit_on(client, &repo.id, &main.commit_id, &[("b.txt", "b2\n")]).await;
     bookmark(repo, "main", &moved.commit_id).await;
@@ -283,8 +270,6 @@ async fn add(client: &Client, repo: &str, evidence: SignedEvidence) {
         .unwrap();
 }
 
-/// Alice's sign-off as a person and a passing lint from her executor key,
-/// on `tree`.
 async fn review(client: &Client, repo: &str, tree: &str) {
     let person = client
         .issue_session_key("alice", Actor::Human, None, "")
@@ -322,7 +307,6 @@ fn rule<'a>(evaluation: &'a v1::PolicyEvaluation, name: &str) -> &'a v1::PolicyR
         .unwrap_or_else(|| panic!("no rule {name} in {evaluation:#?}"))
 }
 
-/// Each `(kind, commit, edit, rule)` a rule carried.
 fn carried(result: &v1::PolicyRuleResult) -> Vec<(&str, &str, &str, &str)> {
     result
         .transferred
@@ -338,8 +322,6 @@ fn carried(result: &v1::PolicyRuleResult) -> Vec<(&str, &str, &str, &str)> {
         .collect()
 }
 
-/// X: `a.txt` edited on `main`, proposed, reviewed on its tree; then `main`
-/// moves and X is rebased and proposed again. Returns X as first proposed.
 async fn rebased_after_review(
     client: &Client,
     repo: &SyntheticRepo,
@@ -355,7 +337,6 @@ async fn rebased_after_review(
     x
 }
 
-// 20.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signoff_survives_a_rebase_and_lands() {
     let (daemon, repo) = fixture().await;
@@ -394,7 +375,6 @@ async fn a_signoff_survives_a_rebase_and_lands() {
     daemon.stop().await;
 }
 
-// 21.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_amend_needs_a_new_signoff() {
     let (daemon, repo) = fixture().await;
@@ -446,7 +426,6 @@ async fn an_amend_needs_a_new_signoff() {
     daemon.stop().await;
 }
 
-// 22.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_carried_dependent_keeps_its_signoff() {
     let (daemon, repo) = fixture().await;
@@ -494,7 +473,6 @@ async fn a_carried_dependent_keeps_its_signoff() {
     daemon.stop().await;
 }
 
-// 23.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_declined_round_carries_nothing() {
     let (daemon, repo) = fixture().await;
@@ -517,7 +495,6 @@ async fn a_declined_round_carries_nothing() {
     daemon.stop().await;
 }
 
-// 24.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_rule_nothing_carries() {
     let (daemon, repo) = fixture().await;
@@ -540,5 +517,89 @@ async fn without_a_rule_nothing_carries() {
             .iter()
             .all(|rule| rule.transferred.is_empty())
     );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand"]
+async fn earlier_versions_cost() {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Medium, |config| {
+        no_automatic_snapshots(config);
+        config.file.history.enabled = false;
+    })
+    .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let client = &daemon.client;
+    let with = policy(REVIEWED);
+    let without = policy("");
+    client
+        .create_identity(CreateIdentityRequest {
+            name: "alice".to_owned(),
+            kind: Kind::Person.into(),
+            ..CreateIdentityRequest::default()
+        })
+        .await
+        .unwrap();
+    let base = commit_on(client, &repo.id, "root()+", &[("reef-policy.toml", &with)]).await;
+    bookmark(&repo, "main", &base.commit_id).await;
+    let own: Vec<(String, String)> = (0..50)
+        .map(|n| (format!("change/f{n:02}.txt"), format!("{n}\n")))
+        .collect();
+    let own: Vec<(&str, &str)> = own.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let x = commit_on(client, &repo.id, &base.commit_id, &own).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x.tree_id).await;
+    let mut main = base;
+    let time = |policy: String| {
+        let id = repo.id.clone();
+        let change = x.change_id.clone();
+        async move {
+            let started = Instant::now();
+            let evaluation = client
+                .evaluate_policy(EvaluatePolicyRequest {
+                    repo: id,
+                    revision: change,
+                    policy: policy.into_bytes(),
+                    skip_snapshot: true,
+                    ..EvaluatePolicyRequest::default()
+                })
+                .await
+                .unwrap()
+                .evaluation
+                .unwrap();
+            (started.elapsed(), evaluation.earlier.len())
+        }
+    };
+    for versions in 1..=8 {
+        let moved: Vec<(String, String)> = (0..500)
+            .map(|n| (format!("trunk{versions}/t{n:03}.txt"), format!("{n}\n")))
+            .collect();
+        let moved: Vec<(&str, &str)> = moved
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        main = commit_on(client, &repo.id, &main.commit_id, &moved).await;
+        bookmark(&repo, "main", &main.commit_id).await;
+        rebase(client, &repo.id, &x.change_id).await;
+        propose(client, &repo.id, &x.change_id).await;
+        if versions != 1 && versions != 8 {
+            continue;
+        }
+        let (mut on, mut off) = (Vec::new(), Vec::new());
+        for _ in 0..9 {
+            let (took, offered) = time(with.clone()).await;
+            assert_eq!(offered, versions);
+            on.push(took);
+            let (took, offered) = time(without.clone()).await;
+            assert_eq!(offered, 0);
+            off.push(took);
+        }
+        on.sort();
+        off.sort();
+        println!(
+            "{versions} version(s): with the rule median {:?} (range {:?} to {:?}), without {:?} (range {:?} to {:?})",
+            on[4], on[0], on[8], off[4], off[0], off[8]
+        );
+    }
     daemon.stop().await;
 }

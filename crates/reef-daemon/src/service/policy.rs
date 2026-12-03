@@ -606,8 +606,6 @@ pub(crate) async fn read_evidence(
     .await
 }
 
-/// The evidence `filter` selects whose signature verifies, as
-/// [`read_evidence`] reads it.
 pub(crate) async fn read_evidence_filtered(
     state: &AppState,
     repo: crate::model::RepoId,
@@ -1144,7 +1142,7 @@ impl PolicyService for PolicyHandler {
             text => text.to_owned(),
         };
         let from_request = !request.policy.is_empty();
-        let measured = request.at_operation.is_empty();
+        let at_head = request.at_operation.is_empty();
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let mut texts = vec![revision.clone()];
             if !from_request {
@@ -1229,15 +1227,13 @@ impl PolicyService for PolicyHandler {
         };
         let targets = targets_of(state, repo_id, read.tree_id.as_deref(), target_bytes).await;
         let (provenance, provenance_ignored) = self.provenance(repo_id, &read.change.id).await?;
-        let budget = if measured {
+        let budget = if at_head {
             crate::landing::budget::measure(state, repo_id, &read.change.id)
                 .map_err(|error| status(PolicyError::Task(error.to_string())))?
         } else {
             reef_policy::Budget::default()
         };
-        // R3.48: a past read reports the tree's own evidence, as it measures
-        // no budget.
-        let earlier = if measured {
+        let earlier = if at_head {
             earlier::offer(
                 state,
                 repo_id,

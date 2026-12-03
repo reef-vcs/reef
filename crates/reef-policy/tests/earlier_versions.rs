@@ -1,8 +1,4 @@
-//! R3.48's tests 1 to 13: where a change's own tree is judged, a
-//! `[[transfer]]` rule with `from = "earlier"` lets a named kind's trusted
-//! pass, or a named sign-off kind's sign-off, on an earlier version count
-//! when the change's diff is unchanged since, and records why each version
-//! did or did not count.
+//! R3.48: `[[transfer]]` rules with `from = "earlier"` in the evaluator.
 
 #![allow(missing_docs)]
 #![allow(
@@ -137,8 +133,6 @@ fn change(paths: &[&str]) -> Change {
     }
 }
 
-/// An earlier version `k1` on tree `c1`, compared whole, offering
-/// `evidence`, with `edited` as its edited paths.
 fn version(edited: &[&str], evidence: Vec<Evidence>) -> Earlier {
     Earlier {
         commit: "k1".to_owned(),
@@ -151,8 +145,6 @@ fn version(edited: &[&str], evidence: Vec<Evidence>) -> Earlier {
     }
 }
 
-/// The gate's input: the change at `k2` (tree `c2`) touching `paths`,
-/// `judged` on its tree, and `version` offered.
 fn gate(paths: &[&str], judged: Vec<Evidence>, version: Earlier) -> Input {
     Input {
         change: change(paths),
@@ -162,8 +154,6 @@ fn gate(paths: &[&str], judged: Vec<Evidence>, version: Earlier) -> Input {
     }
 }
 
-/// bob's sign-off and passes of `lint` and `test`, as an earlier version
-/// offers them.
 fn reviewed() -> Vec<Evidence> {
     vec![
         signoff("s1", "bob"),
@@ -184,7 +174,6 @@ fn rule<'a>(evaluation: &'a Evaluation, name: &str) -> &'a RuleResult {
         .unwrap_or_else(|| panic!("no rule {name} in {evaluation:#?}"))
 }
 
-/// Each `(kind, rule, commit, edit)` a result carried.
 fn carried(result: &RuleResult) -> Vec<(&str, &str, &str, &str)> {
     result
         .transferred
@@ -223,7 +212,6 @@ fn verdicts(evaluation: &Evaluation) -> Vec<(&str, bool, &str, &str)> {
         .collect()
 }
 
-// 1.
 #[test]
 fn a_rebased_version_carries_its_signoff_and_lint() {
     let evaluation = evaluate(&gate(&["src/lib.rs"], Vec::new(), version(&[], reviewed())));
@@ -254,7 +242,6 @@ fn a_rebased_version_carries_its_signoff_and_lint() {
     );
 }
 
-// 2.
 #[test]
 fn a_carried_version_is_named() {
     let mut carry = version(&[], reviewed());
@@ -272,7 +259,6 @@ fn a_carried_version_is_named() {
     }
 }
 
-// 3.
 #[test]
 fn an_amend_keeps_no_signoff() {
     let evaluation = evaluate(&gate(
@@ -302,7 +288,6 @@ fn an_amend_keeps_no_signoff() {
     );
 }
 
-// 4.
 #[test]
 fn an_ignored_amend_keeps_only_the_named_evidence() {
     for path in ["README.md", "Docs/X.MD"] {
@@ -325,7 +310,6 @@ fn an_ignored_amend_keeps_only_the_named_evidence() {
     }
 }
 
-// 5.
 #[test]
 fn a_moved_unchanged_path_stops_its_rule() {
     let mut moved = version(&[], reviewed());
@@ -345,7 +329,6 @@ fn a_moved_unchanged_path_stops_its_rule() {
     assert_eq!(missing(checks), ["lint"]);
 }
 
-// 6.
 #[test]
 fn an_unread_or_cut_version_carries_nothing() {
     let nothing = |version: Earlier, edit: &str, why: &str| {
@@ -370,7 +353,6 @@ fn an_unread_or_cut_version_carries_nothing() {
     nothing(treeless, "unread", "unread");
 }
 
-// 7.
 #[test]
 fn the_judged_trees_verdict_wins_and_a_fail_never_carries() {
     let evaluation = evaluate(&gate(
@@ -400,7 +382,6 @@ fn the_judged_trees_verdict_wins_and_a_fail_never_carries() {
     assert!(checks.failed.is_empty(), "{checks:#?}");
 }
 
-// 8.
 #[test]
 fn built_in_signoff_rules_take_only_the_judged_tree() {
     let evaluation = evaluate(&gate(
@@ -448,7 +429,6 @@ fn built_in_signoff_rules_take_only_the_judged_tree() {
     assert_eq!(carried(core), [("signoff", "reviewed", "k1", "rebased")]);
 }
 
-// 9.
 #[test]
 fn only_trusted_signers_carry() {
     let mut revoked = signoff("s2", "dave");
@@ -480,13 +460,12 @@ fn only_trusted_signers_carry() {
     assert_eq!(review.transferred, Vec::new());
 }
 
-// 10.
 #[test]
 fn nothing_carries_without_a_rule_or_beside_a_transfer() {
     let without = policy(POLICY.split("[[transfer]]").next().unwrap());
     let evaluation = without.evaluate(&gate(&["src/lib.rs"], Vec::new(), version(&[], reviewed())));
     assert_eq!(evaluation.decision, Decision::Block);
-    assert!(evaluation.earlier.is_empty());
+    assert_eq!(evaluation.earlier, []);
     assert!(
         evaluation
             .rules
@@ -526,7 +505,6 @@ fn nothing_carries_without_a_rule_or_beside_a_transfer() {
     }
 }
 
-// 11.
 #[test]
 fn a_when_that_is_false_or_errors_carries_nothing() {
     let with_when = |when: &str| {
@@ -561,7 +539,6 @@ fn a_when_that_is_false_or_errors_carries_nothing() {
     assert_eq!(reported, 1, "{:#?}", evaluation.diagnostics);
 }
 
-// 12.
 #[test]
 fn one_signer_counts_once() {
     let evaluation = evaluate(&gate(
@@ -591,7 +568,6 @@ fn one_signer_counts_once() {
     assert_eq!(review.transferred[0].evidence_id, "s1");
 }
 
-// 13.
 #[test]
 fn earlier_objects_are_marked() {
     let marked = policy(&format!(

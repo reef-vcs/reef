@@ -1,12 +1,3 @@
-//! The earlier versions of a change offered where its own tree is judged,
-//! for `[[transfer]]` rules with `from = "earlier"` (R3.48, ADR 0106).
-//!
-//! A version is a commit Reef recorded for the change in its current
-//! proposal round, toward the destination judged, after the round's last
-//! decline, withdrawal, supersede or return to draft. Each is compared with
-//! the judged commit directly ([`land::version_diff`]); the evaluator
-//! decides which rules it satisfies.
-
 use futures::FutureExt as _;
 use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::land::{self, VersionDiff};
@@ -19,19 +10,38 @@ use crate::db::{EvidenceFilter, LifecycleRow, TransitionRow};
 use crate::error::status;
 use crate::model::RepoId;
 
-/// An earlier version: a commit Reef recorded for the change in its round.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Version {
     pub(crate) commit: String,
-    /// Every later move to another commit was an R3.11 carry.
     pub(crate) carried: bool,
 }
 
-/// The versions of a change judged at `commit` for `destination` (`None`:
-/// its lifecycle row's), from its lifecycle row and its round's
-/// transitions (oldest first), newest first, at most
-/// [`reef_policy::MAX_EARLIER`]. A change that is not proposed or queued
-/// toward that destination has none.
+/// A move of the change to another commit within its round: the window's
+/// index of the transition that recorded it (the window's length for the
+/// judged commit, when the round did not record it), and whether it was an
+/// R3.11 carry.
+struct Move {
+    at: usize,
+    carry: bool,
+}
+
+/// The transitions after the round's last decline, withdrawal, supersede or
+/// return to draft: a person's "no" is never carried past, even when an
+/// undo brought the change back.
+fn since_last_end(transitions: &[TransitionRow]) -> &[TransitionRow] {
+    let ended = [
+        LifecycleState::Declined,
+        LifecycleState::Withdrawn,
+        LifecycleState::Superseded,
+        LifecycleState::Draft,
+    ];
+    let start = transitions
+        .iter()
+        .rposition(|t| ended.iter().any(|state| t.to_state == state.as_str()))
+        .map_or(0, |at| at + 1);
+    &transitions[start..]
+}
+
 pub(crate) fn versions(
     row: Option<&LifecycleRow>,
     transitions: &[TransitionRow],
@@ -49,37 +59,21 @@ pub(crate) fn versions(
     if destination.is_some_and(|asked| toward != Some(asked)) {
         return Vec::new();
     }
-    // A person's "no" is never carried past: only the transitions after the
-    // round's last end (an undo brought the change back since).
-    let ended = [
-        LifecycleState::Declined,
-        LifecycleState::Withdrawn,
-        LifecycleState::Superseded,
-        LifecycleState::Draft,
-    ];
-    let start = transitions
-        .iter()
-        .rposition(|t| ended.iter().any(|state| t.to_state == state.as_str()))
-        .map_or(0, |at| at + 1);
-    let window = transitions
-        .get(start..)
-        .unwrap_or_default()
-        .iter()
-        .filter(|t| t.round == row.round)
-        .collect::<Vec<_>>();
-    // Each move to another commit, in order, with whether it was a carry;
-    // the judged commit, when the round did not record it, is a move too.
-    let mut moves: Vec<(usize, bool)> = Vec::new();
+    let window = since_last_end(transitions);
+    let mut moves: Vec<Move> = Vec::new();
     for (at, pair) in window.windows(2).enumerate() {
         if pair[1].commit_id != pair[0].commit_id {
-            moves.push((
-                at + 1,
-                pair[1].cause == TransitionCause::Dependency.as_str(),
-            ));
+            moves.push(Move {
+                at: at + 1,
+                carry: pair[1].cause == TransitionCause::Dependency.as_str(),
+            });
         }
     }
     if window.last().is_some_and(|last| last.commit_id != commit) {
-        moves.push((window.len(), false));
+        moves.push(Move {
+            at: window.len(),
+            carry: false,
+        });
     }
     let mut found: Vec<Version> = Vec::new();
     for (at, t) in window.iter().enumerate().rev() {
@@ -91,8 +85,8 @@ pub(crate) fn versions(
         }
         let carried = moves
             .iter()
-            .filter(|(moved_at, _)| *moved_at > at)
-            .all(|(_, carry)| *carry);
+            .filter(|moved| moved.at > at)
+            .all(|moved| moved.carry);
         found.push(Version {
             commit: t.commit_id.clone(),
             carried,
@@ -104,10 +98,6 @@ pub(crate) fn versions(
     found
 }
 
-/// What a judgment of `change` at `commit` (tree `tree`) offers under the
-/// policy file `policy`: nothing unless it loads with `from = "earlier"`
-/// rules. Reads the round, compares each version on the repository
-/// thread, and reads each compared version's evidence of the rules' kinds.
 pub(crate) async fn offer(
     state: &AppState,
     repo: RepoId,
@@ -120,7 +110,6 @@ pub(crate) async fn offer(
     let Some(bytes) = policy else {
         return Ok(Vec::new());
     };
-    // No database read for a policy without the rules.
     let Some(policy) = super::targets::loaded(&state.policy, bytes).await else {
         return Ok(Vec::new());
     };
@@ -150,7 +139,6 @@ pub(crate) async fn offer(
         match diff {
             Ok(Some(diff)) => {
                 if Some(diff.tree.as_str()) == tree {
-                    // The judged tree's evidence already counts.
                     continue;
                 }
                 let ((edited, edited_total), (moved, moved_total)) =
@@ -192,8 +180,6 @@ pub(crate) async fn offer(
     Ok(offered)
 }
 
-/// Each of `versions` compared with `commit`, in order, on the repository
-/// thread; a version that cannot be read is an error.
 async fn compare(
     state: &AppState,
     repo: RepoId,
@@ -299,7 +285,6 @@ mod tests {
             .collect()
     }
 
-    // R3.48's 19.
     #[test]
     fn versions_are_the_rounds_recorded_commits() {
         let proposed = row("proposed", 1, "main");
@@ -318,7 +303,6 @@ mod tests {
             [("b", false), ("a", false)]
         );
 
-        // A carry marks only the versions every later move carried.
         let carried = [
             moved("proposed", "a", "request"),
             moved("proposed", "b", "dependency"),
@@ -338,13 +322,11 @@ mod tests {
             of(&versions(Some(&proposed), &mixed, "c", None)),
             [("b", true), ("a", false)]
         );
-        // The judged commit not yet recorded: the move to it is no carry.
         assert_eq!(
             of(&versions(Some(&proposed), &carried, "d", None)),
             [("c", false), ("b", false), ("a", false)]
         );
 
-        // A row for another destination is skipped.
         let mut elsewhere = moved("proposed", "x", "request");
         elsewhere.destination = Some("release".to_owned());
         let mut unnamed = moved("proposed", "y", "request");
@@ -359,7 +341,6 @@ mod tests {
             [("y", false)]
         );
 
-        // Rows before an undone decline are cut.
         let undone = [
             moved("proposed", "a", "request"),
             moved("declined", "a", "request"),
@@ -380,8 +361,6 @@ mod tests {
             [("b", false)]
         );
 
-        // A draft or landed change, or another destination than asked,
-        // has none.
         for state in ["draft", "landed", "declined"] {
             assert_eq!(
                 of(&versions(Some(&row(state, 1, "main")), &three, "d", None)),
@@ -394,7 +373,6 @@ mod tests {
         );
         assert_eq!(of(&versions(None, &three, "d", None)), []);
 
-        // Nine commits give eight.
         let nine: Vec<TransitionRow> = (0..9)
             .map(|n| moved("proposed", &format!("c{n}"), "request"))
             .collect();

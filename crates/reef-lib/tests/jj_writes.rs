@@ -1238,10 +1238,6 @@ async fn tree_changes_lists_what_differs() {
     ));
 }
 
-// R3.48: an earlier version of a change against its commit now, path by
-// path, before and after: a rebase that leaves the change's files alone is
-// unchanged; an amend, a base edit merged into one of its files, and a
-// version that did not touch a path the change now touches are edits.
 #[tokio::test(flavor = "multi_thread")]
 async fn version_diff_compares_the_changes_own_paths() {
     use jj_lib::object_id::ObjectId;
@@ -1290,8 +1286,6 @@ async fn version_diff_compares_the_changes_own_paths() {
         "x",
     )
     .await;
-    // A conflict resolved by keeping the change's own file: the file is
-    // as before, but the destination's edit to it is gone (S-346).
     let kept = new_commit(
         &mut tx,
         &[&b3],

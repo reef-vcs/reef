@@ -199,7 +199,6 @@ function Intent({ repo, read }: { repo: string; read: ProposalRead }) {
 
 function Rule({ rule }: { rule: PolicyRuleResult }) {
   const signoff = rule.signoff;
-  // R3.48: what the rule took from an earlier version of the change.
   const fromEarlier = rule.transferred.find((transferred) => transferred.commitId);
   const carried = fromEarlier
     ? ` · carried from an earlier version: ${carriedKinds([rule], fromEarlier.commitId).join(", ")} (${(EARLIER_EDIT_WORDS[fromEarlier.edit] ?? fromEarlier.edit).split(" ")[0] ?? ""})`
