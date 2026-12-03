@@ -444,7 +444,10 @@ fn behavior_refusals_say_why() {
         ("behavior-name-control", "control characters"),
         ("behavior-same-state", "both pass"),
         ("behavior-null", "not a JSON object"),
-        ("behavior-listed", "newlySkipped is 0, but 1 listed changes"),
+        (
+            "behavior-listed",
+            "newlySkipped is 0, but the changes list 1 as newlySkipped",
+        ),
         ("behavior-twice", "listed twice"),
         ("behavior-float", "newlyFailing is not a whole number"),
     ];

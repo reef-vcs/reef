@@ -229,4 +229,40 @@ fn a_merge_under_the_recipe_needs_a_person() {
         rule(&evaluation, "no-behavior-base").status,
         Status::NotApplicable
     );
+
+    // A person's sign-off lands the merge.
+    let alice = Key {
+        id: "key-alice-human".to_owned(),
+        identity: "alice".to_owned(),
+        identity_id: "idn_00000000000000a1".to_owned(),
+        identity_kind: "person".to_owned(),
+        actor: "human".to_owned(),
+        session: "ses_alice".to_owned(),
+        ..ci()
+    };
+    let signed = Evidence {
+        id: "s1".to_owned(),
+        kind: "signoff".to_owned(),
+        key: alice,
+        ..pass("s1", "signoff", 2_000, "")
+    };
+    merge.evidence.push(signed);
+    let evaluation = policy(&recipe).evaluate(&merge);
+    assert_eq!(evaluation.decision, Decision::Allow, "{evaluation:#?}");
+
+    // A change on the root, or on a conflicted parent, has one parent and no
+    // base: the rule applies and nothing counts, so it stays blocked.
+    let mut rootless = input("", vec![pass("d", KIND, 1_000, "b1")]);
+    rootless.change.parents = vec!["root".to_owned()];
+    let evaluation = policy(&recipe).evaluate(&rootless);
+    assert_eq!(evaluation.decision, Decision::Block, "{evaluation:#?}");
+    assert_eq!(rule(&evaluation, "behavior").status, Status::Unsatisfied);
+    assert!(
+        evaluation
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "behavior" && d.field == KIND),
+        "{:#?}",
+        evaluation.diagnostics
+    );
 }

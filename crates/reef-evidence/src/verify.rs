@@ -585,7 +585,7 @@ fn check_changes(
     for ((field, count), listed) in counts.iter().zip(listed_in) {
         if listed > *count {
             return bad(format!(
-                "{field} is {count}, but {listed} listed changes are {field}"
+                "{field} is {count}, but the changes list {listed} as {field}"
             ));
         }
     }

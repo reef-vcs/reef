@@ -696,9 +696,9 @@ impl Judging<'_> {
             status.state = State::Needs;
             "it needs behavioral-diff evidence, which counts only against the change's single \
              parent, and this change has none with a resolved tree (a merge, a change on the \
-             root, or a conflicted parent), so none can count: rebase it onto one parent or \
-             resolve its parent's conflict; a destination that lets merges land without one \
-             asks a person's sign-off instead"
+             root, or a conflicted parent), so none can count: rebase it onto the destination \
+             or resolve its parent's conflict; a destination that lets merges land without a \
+             diff asks a person's sign-off instead"
                 .clone_into(&mut status.message);
             status.next = vec![
                 "reef".into(),
