@@ -195,7 +195,6 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
       const entries = [...read.entries, ...changesOf(page.entries)].slice(0, CAP);
       const explanations = await this.explain(repo, entries, read.explanations, 0);
       if (this.isStopped()) return;
-      // A live read that replaced what was held meanwhile wins.
       if (this.snapshot.read?.older.token !== read.older.token) {
         this.update({ loadingOlder: false });
         return;

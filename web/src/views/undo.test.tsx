@@ -132,7 +132,6 @@ describe("Undo", () => {
       });
     });
     expect(within(pane()).getByText(/^Undo reverts what this operation did, now/)).toBeTruthy();
-    // The touch waits until the test lets it go, so the page's words show.
     let release: (value: undefined) => void = () => undefined;
     const held = new Promise<undefined>((resolve) => {
       release = resolve;

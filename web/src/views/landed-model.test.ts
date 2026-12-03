@@ -155,7 +155,6 @@ describe("LandedModel", () => {
     t.push(operation("op4", REPO, T, { kind: OperationKind.LAND }));
     await flush(MIN_SPACING_MS);
     expect(commits(t.model)).toEqual([landed.commitId, ...before]);
-    // The new commit, and the first page's outside commit, which has no landing to keep.
     expect(t.daemon.explainCalls.at(-1)?.changeIds).toEqual([landed.changeId, change(1).changeId]);
   });
 
@@ -175,7 +174,6 @@ describe("LandedModel", () => {
     await flush(5 * SETTLE_MS);
     expect(t.daemon.listCalls, "at most three in a row").toHaveLength(after + 3);
 
-    // One whose landing shows stops them.
     landNew(daemon, 5, false);
     t.push(operation("op5", REPO, T + 10_000, { kind: OperationKind.LAND }));
     await flush(MIN_SPACING_MS);

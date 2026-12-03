@@ -3084,8 +3084,6 @@ async fn a_policy_that_does_not_load_pins_nothing() {
     daemon.stop().await;
 }
 
-// ---- undo from the web UI (R3.47) ----
-
 /// A web undo of `operation` in `repo`, with `presence`.
 fn web_undo(
     repo: &str,
@@ -3135,6 +3133,10 @@ async fn hidden(client: &Client, repo: &str, commit: &str) -> bool {
 // with a touch over that operation in that repository, from the web UI's
 // origin, once; the socket undoes as before and refuses a touch.
 #[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one undo, every refusal of its touch"
+)]
 async fn a_web_undo_takes_a_passkey_touch() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
@@ -3146,7 +3148,6 @@ async fn a_web_undo_takes_a_passkey_touch() {
     let (_, other) = described(client, &repo.id, "other words").await;
     let challenge = |operation: &str| reef_evidence::webauthn::undo_challenge(&repo.id, operation);
 
-    // No touch, or a workspace: the allowlist's rule.
     for refused in [
         web_undo(&repo.id, &op.id, None),
         UndoOperationRequest {
@@ -3165,8 +3166,6 @@ async fn a_web_undo_takes_a_passkey_touch() {
         assert_eq!(metadata.get("rule").map(String::as_str), Some("undo"));
     }
 
-    // A touch over another operation, another repository, or from another
-    // origin.
     for (presence, want) in [
         (
             assertion(&mut passkey, &page.origin, &challenge(&other.id)),
@@ -3203,7 +3202,6 @@ async fn a_web_undo_takes_a_passkey_touch() {
         "nothing was undone"
     );
 
-    // The touch over the operation's full id undoes it, named by a prefix.
     let touch = assertion(&mut passkey, &page.origin, &challenge(&op.id));
     let undone = page
         .operations()
@@ -3229,7 +3227,6 @@ async fn a_web_undo_takes_a_passkey_touch() {
     assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
     assert_eq!(check(&status), "counter");
 
-    // The socket refuses a touch, and undoes without one as before.
     let socket = client
         .undo_operation(web_undo(
             &repo.id,

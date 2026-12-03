@@ -248,8 +248,6 @@ fn challenges_are_the_derived_ones() {
             .unwrap(),
         undo
     );
-    // Another payload type: an undo's touch is never a passkey change's,
-    // even over the same text.
     assert_ne!(undo_challenge(PASSKEY, ""), removal);
     assert_ne!(undo, undo_challenge(REPO, &OPERATION[..16]));
 }

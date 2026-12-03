@@ -2,7 +2,7 @@
 // the selected operation, then one UndoOperation naming no workspace. An
 // operation the daemon never undoes says why instead of offering a button;
 // one that later work changed again lists that work, to undo first.
-import { useEffect, useReducer, useState } from "react";
+import { useEffect, useState } from "react";
 import { client, type Connection } from "../api/connection";
 import { isSessionInvalid, reefError, type ReefError } from "../api/errors";
 import { device, DEVICE_READS } from "../device";
@@ -36,14 +36,6 @@ type State =
   | { kind: "busy"; step: UndoStep }
   | { kind: "done"; response: UndoOperationResponse }
   | { kind: "failed"; failure: Failure };
-
-type Action = State;
-
-function reduce(state: State, action: Action): State {
-  // A click while a touch or the call is under way is ignored.
-  if (state.kind === "busy" && action.kind === "busy" && action.step === "touching") return state;
-  return action;
-}
 
 const STEP_WORDS: Record<UndoStep, string> = {
   touching: "Touch your passkey to undo it.",
@@ -126,7 +118,7 @@ export function UndoSection({
 }) {
   const dev = useDevMode();
   const signer = useSigner(connection, onSessionInvalid);
-  const [state, dispatch] = useReducer(reduce, { kind: "idle" });
+  const [state, setState] = useState<State>({ kind: "idle" });
   const refusal = undoRefusal(operation);
   const command = `reef undo ${operation.id.slice(0, 16)} --repo ${repo}`;
   const commandLine = (
@@ -163,13 +155,13 @@ export function UndoSection({
       if (busy) return;
       try {
         const response = await runUndo(connection, { operation, identity }, (step) => {
-          dispatch({ kind: "busy", step });
+          setState({ kind: "busy", step });
         });
-        dispatch({ kind: "done", response });
+        setState({ kind: "done", response });
       } catch (thrown) {
         const failed = failure(thrown);
         if (failed.kind === "daemon" && isSessionInvalid(failed.error)) onSessionInvalid();
-        else dispatch({ kind: "failed", failure: failed });
+        else setState({ kind: "failed", failure: failed });
       }
     };
     const button = (
