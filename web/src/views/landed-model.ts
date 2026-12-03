@@ -177,7 +177,12 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
     if (this.isStopped()) return true;
     this.update({
       read: {
-        label: destinationLabel(this.params.dest, entries, this.destinations),
+        label: destinationLabel(this.params.dest, entries, [
+          ...entries.flatMap(
+            (entry) => explanations.get(entry.commitId)?.landing?.destination ?? [],
+          ),
+          ...this.destinations,
+        ]),
         entries,
         older,
         explanations,

@@ -252,6 +252,20 @@ describe("LandedModel", () => {
     expect(held).toHaveLength(101);
   });
 
+  it("names the trunk by the bookmark Reef landed onto", async () => {
+    const daemon = new FakeLandedDaemon();
+    const head = change(2, { bookmarks: ["agent-fix", "develop", "develop@origin"] });
+    daemon.history = [head, change(1)];
+    daemon.explained.set(
+      head.changeId,
+      explanation(head, landing("op2", { destination: "develop" })),
+    );
+    daemon.failLandings = daemonError(Code.Internal, { reason: "INTERNAL" });
+    const t = setup({ daemon });
+    await flush();
+    expect(t.model.getSnapshot().read?.label).toBe("develop");
+  });
+
   it("a failed read keeps the last one", async () => {
     const daemon = withThree();
     const t = setup({ daemon });

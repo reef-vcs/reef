@@ -704,7 +704,7 @@ pub mod error {
     pub const PASSKEY_REQUIRED: &str = "PASSKEY_REQUIRED";
     /// A passkey ceremony that failed a check (R3.43). Metadata: `check`
     /// (`type`, `challenge`, `origin`, `rp`, `flags`, `signature`,
-    /// `counter` or `passkey`).
+    /// `counter`, `spent` (R3.47) or `passkey`).
     pub const PASSKEY_ASSERTION_INVALID: &str = "PASSKEY_ASSERTION_INVALID";
     /// A registration of a credential id or a public key any passkey had,
     /// removed or not (R3.43). Metadata: `id`.

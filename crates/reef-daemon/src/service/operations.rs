@@ -202,6 +202,21 @@ async fn undo_transitions(
     }))
 }
 
+/// Whether an undo's error is one of its refusals, all made before it
+/// writes anything; any other error may come after its operation.
+fn refused_before_writing(error: &Status) -> bool {
+    use reef_api::error as reason;
+    crate::error::detail_of(error).is_some_and(|detail| {
+        [
+            reason::OPERATION_SUPERSEDED,
+            reason::OPERATION_NOT_UNDOABLE,
+            reason::OPERATION_NOT_IN_HISTORY,
+            reason::SNAPSHOT_FAILED,
+        ]
+        .contains(&detail.reason.as_str())
+    })
+}
+
 /// `UndoOperation` of `operation_id`, a full id once a web undo's touch
 /// was checked over it: comments refused, transitions undone in the
 /// daemon's records, anything else reverted in the view.
@@ -674,8 +689,8 @@ impl OperationService for OperationsHandler {
             request.operation_id = operation;
         }
         let result = undo_now(state, &target, agent, remote, request.operation_id).await;
-        if result.is_err()
-            && let Some(spent) = spent
+        if let (Err(refused), Some(spent)) = (&result, spent)
+            && refused_before_writing(refused)
         {
             // Nothing was undone: the approval stays the person's to use.
             state.identity.unspend_undo(spent);

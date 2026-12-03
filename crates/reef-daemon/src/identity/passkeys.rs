@@ -460,9 +460,10 @@ impl Identities {
     /// passkey of the default person identity over
     /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
     /// from the web listener's `origin`, once: a touch sent again is refused
-    /// (`counter`), by its sign count, or for a passkey that keeps none, by
-    /// the approval of this operation it already gave. The passkey that
-    /// approved it.
+    /// by its sign count (`counter`), or, for a passkey that keeps none, by
+    /// the approval of this operation it already gave (`spent`). For such a
+    /// passkey, the approval spent, which `unspend_undo` gives
+    /// back when the undo is refused before it writes.
     pub fn verify_undo(
         &self,
         web_session: &str,
@@ -515,7 +516,7 @@ impl Identities {
     }
 
     /// Gives back an undo approval [`Identities::verify_undo`] spent, when
-    /// the undo it approved wrote nothing (R3.47).
+    /// the undo it approved was refused before it wrote (R3.47).
     pub(crate) fn unspend_undo(&self, approval: [u8; 32]) {
         self.passkeys
             .spent
