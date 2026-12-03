@@ -1395,6 +1395,7 @@ impl TextRender for Shown {
         for artifact in &e.artifacts {
             pairs.push(("artifact", artifact_line(artifact)));
         }
+        pairs.extend(behavior_pairs(e));
         pairs.push(("signature", or_dash(e.signature.as_deref())));
         pairs.push(("identity", identity_line(e, self.1)));
         block(w, &pairs)?;
@@ -1409,6 +1410,63 @@ impl TextRender for Shown {
             "A valid signature says this key signed the claim, and identity says whom the key answers to; policy decides whom to trust."
         )
     }
+}
+
+/// The media type of a behavioral diff's full report (R3.22).
+const BEHAVIORAL_DIFF_MEDIA: &str = "application/vnd.reef.behavioral-diff+json";
+
+/// A behavioral diff's lines in `show` (R3.22): the counts against its
+/// base, each listed change, and where the rest are.
+fn behavior_pairs(e: &Evidence) -> Vec<(&'static str, String)> {
+    let Some(b) = &e.behavior else {
+        return Vec::new();
+    };
+    let mut pairs = vec![(
+        "behavior",
+        format!(
+            "against tree {}: {} newly failing, {} newly passing, {} newly skipped, {} added, {} removed, {} unchanged",
+            short(&b.base_tree_id),
+            b.newly_failing,
+            b.newly_passing,
+            b.newly_skipped,
+            b.added,
+            b.removed,
+            b.unchanged
+        ),
+    )];
+    let state = |s: &Option<String>| s.clone().unwrap_or_else(|| "-".to_owned());
+    for change in &b.changes {
+        pairs.push((
+            "changed",
+            format!(
+                "{} -> {}  {}",
+                state(&change.before),
+                state(&change.after),
+                change.test
+            ),
+        ));
+    }
+    let listed = u32::try_from(b.changes.len()).unwrap_or(u32::MAX);
+    if b.changes_total > listed {
+        let more = b.changes_total - listed;
+        let report = e
+            .artifacts
+            .iter()
+            .find(|a| a.media_type.as_deref() == Some(BEHAVIORAL_DIFF_MEDIA));
+        pairs.push((
+            "changed",
+            match report {
+                Some(report) => {
+                    format!(
+                        "… {more} more: reef evidence artifact read {}",
+                        report.sha256
+                    )
+                }
+                None => format!("… {more} more"),
+            },
+        ));
+    }
+    pairs
 }
 
 /// An evidence artifact as `show` prints it: `<name> sha256:<12> stored
@@ -1538,6 +1596,8 @@ impl TextRender for GeneratedKey {
 
 #[cfg(test)]
 mod tests {
+    use reef_api::v1;
+
     use super::*;
 
     #[test]
@@ -1563,6 +1623,59 @@ mod tests {
         write_pair(&private, &dir.path().join("k2.pub"), "private", "public").unwrap_err();
         assert_eq!(std::fs::read_to_string(&private).unwrap(), "theirs");
         assert!(!dir.path().join("k2.pub").exists());
+    }
+
+    // R3.22: the counts, each listed change, and the report's command.
+    #[test]
+    fn evidence_show_prints_the_behavior() {
+        let change = |test: &str, before, after| v1::EvidenceTestChange {
+            test: test.to_owned(),
+            before: before as i32,
+            after: after as i32,
+        };
+        let report = "f".repeat(64);
+        let evidence = Evidence::from(&v1::Evidence {
+            kind: "behavioral-diff".to_owned(),
+            artifacts: vec![v1::EvidenceArtifact {
+                name: "behavioral-diff.json".to_owned(),
+                sha256: report.clone(),
+                media_type: BEHAVIORAL_DIFF_MEDIA.to_owned(),
+                ..v1::EvidenceArtifact::default()
+            }],
+            behavior: Some(v1::EvidenceBehavior {
+                base_tree_id: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
+                tests: 414,
+                base_tests: 412,
+                newly_failing: 1,
+                newly_passing: 1,
+                added: 3,
+                removed: 1,
+                unchanged: 409,
+                changes: vec![
+                    change("a::fails", v1::TestOutcome::Pass, v1::TestOutcome::Fail),
+                    change("a::gone", v1::TestOutcome::Pass, v1::TestOutcome::Absent),
+                ],
+                changes_total: 6,
+                ..v1::EvidenceBehavior::default()
+            }),
+            ..v1::Evidence::default()
+        });
+        let pairs = behavior_pairs(&evidence);
+        let lines: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+        assert_eq!(
+            lines,
+            [
+                format!(
+                    "behavior: against tree {}: 1 newly failing, 1 newly passing, 0 newly skipped, 3 added, 1 removed, 409 unchanged",
+                    short("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+                ),
+                "changed: pass -> fail  a::fails".to_owned(),
+                "changed: pass -> absent  a::gone".to_owned(),
+                format!("changed: … 4 more: reef evidence artifact read {report}"),
+            ]
+        );
+        let other = Evidence::from(&v1::Evidence::default());
+        assert_eq!(behavior_pairs(&other), []);
     }
 
     #[test]
