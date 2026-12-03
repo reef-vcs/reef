@@ -363,7 +363,7 @@ What a policy sees about one change, built by the daemon. `reef schema policy in
 | Variable | What |
 | --- | --- |
 | `change` | `id`, `commit`, `tree`, `parents`, `description`, `author.name`, `author.email`, `empty`, `conflicted`; `paths`, every touched path, sorted (a rename contributes both); `files`, each `{path, old_path, status, binary, too_large, lines_added, lines_removed, size}` with `status` one of `added`, `modified`, `deleted`, `renamed`, `copied`; `lines_added`, `lines_removed`; `resolutions`, the conflicts the change resolved (R3.28), each `{assignment, tier, attempts, limit, approval, resolver_actor, conflicted_commit}` |
-| `evidence` | the evidence on `change.tree` whose signature verifies, by witness time then id: `id`, `kind`, `result` (`pass`, `fail`, `error`), `target`, `started_at`, `finished_at`, `added_at` (the witness time), `added_by_agent`, `artifacts` (`{name, sha256, media_type, state, size}`, `state` one of `stored`, `collected`, `absent`), `annotations`, `key` (below), `fresh` and `job` (whether an executor job accepted it fresh, R3.05), `self`, `attestors`, `transferred_from` (the submitted tree a landing took it from, R3.15; empty on the judged tree) |
+| `evidence` | the evidence on `change.tree` whose signature verifies, by witness time then id: `id`, `kind`, `result` (`pass`, `fail`, `error`), `target`, `started_at`, `finished_at`, `added_at` (the witness time), `added_by_agent`, `artifacts` (`{name, sha256, media_type, state, size}`, `state` one of `stored`, `collected`, `absent`), `annotations`, `key` (below), `fresh` and `job` (whether an executor job accepted it fresh, R3.05), `self`, `attestors`, `transferred_from` (the submitted tree a landing took it from, R3.15; empty on the judged tree), `behavior` (a `behavioral-diff` object's counts, R3.22: `{base_tree, tests, base_tests, newly_failing, newly_passing, newly_skipped, added, removed, unchanged}`; zero and empty for any other kind) |
 | `provenance` | every provenance record of `change.id`: `id`, `commit`, `tree`, `workspace`, `session`, `sequence`, `kind`, `agent`, `recorded_at`, `model`, `harness`, `task`, `instruction_sha256`, `client_session`, `signature` (`valid`, `invalid`), `key` |
 | `groups` | the policy's `[groups]`, from name to members as written |
 | `batch` | at landing only (R3.14): `{id, size, position, tree, commit}`, the batch the change lands in, its position from 1, and the tested tree and the trial commit carrying it (empty when none was needed); empty at the gate, in `reef policy eval` and in simulation |
@@ -380,6 +380,7 @@ A `key` is `{id, status, identity, identity_id, identity_kind, actor, agent, ses
 - **`transfer`** (R3.15): what a landing's tested evaluation offers for `[[transfer]]`; CEL does not read it ([Evidence transfer](#evidence-transfer)).
 - **`targets`** (R3.19): each `[targets]` kind's target set on the tree the evidence is about; CEL does not read it ([Targets](#targets)).
 - **`change.state` and `landing`** (R3.13). `change.state` is the change's lifecycle state (`draft`, `proposed`, `queued`, `landed`, `declined`, `withdrawn`, `superseded`); inside a landing it is `queued`. `landing` is `{destination, destination_commit, rebased, overlap, overlap_total}`: the bookmark the change lands onto, its head, whether the change is rebased onto it (false for a fast-forward), and the paths both the change and the destination changed since the change's parents (at most 1,000, sorted). `reef policy eval` fills it from a preview onto the policy revision (`trunk()` by default, or `trunk()` for `--policy-file`); `reef policy simulate` judges each landing on its own tree (`rebased: false`).
+- **`behavior_base`** (R3.22): the tree a `behavioral-diff` object must be against in this evaluation: the change's single parent's at the gate, in `reef policy eval` and in simulation, and the destination head's in a batch's tested evaluation ([landing](landing.md#what-is-checked-on-the-batchs-tree)); empty for a merge or a change on the root. CEL does not read it. A `behavioral-diff` object counts toward a `[[require]]` only when its `behavior.base_tree` equals it; any other is rejected as `other_base`. A `[[require]]` naming `behavioral-diff` with no base gets a diagnostic, and nothing counts for it: ask for one by hand with `reef job submit --kind behavioral-diff --base REV`. A CI system signing behavioral diffs must sign them against the change's parent. A `[[transfer]]` of `behavioral-diff` never applies, since a submitted tree's diff is against its parent and the tested evaluation expects the destination's head.
 - **`budget`** (R3.20): what the landing service has spent on the change ([Compute budgets](#compute-budgets)); `measured` is false in a batch's evaluations and in simulation. A policy that names a field or table this Reef does not know is `invalid_policy`, so a policy written for a later Reef fails closed on an earlier one: **upgrade daemons before policies**.
 
 ## CEL
@@ -759,8 +760,35 @@ expr = 'stack.changes.all(c, !any_glob(c.paths, ["web/**"])) || stack.changes.al
 message = "a stack lands one area at a time"
 ```
 
+A person signs off a change that removes or skips tests (R3.22).
+
+```toml policy
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[groups]
+maintainers = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+actors = ["executor"]
+
+[[require]]
+name = "behavior"
+kinds = ["behavioral-diff"]
+attestors = ["ci"]
+
+[[signoff]]
+name = "tests-removed"
+paths = ["**"]
+when = 'evidence.exists(e, e.kind == "behavioral-diff" && "ci" in e.attestors && e.behavior.removed + e.behavior.newly_skipped > 0)'
+groups = ["maintainers"]
+```
+
 ## Upgrading
 
-The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's `[budgets]`) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies.
+The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's `[budgets]`) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies. R3.22's `behavior` is an input field, so a policy that reads `e.behavior` is `invalid_policy` to an older daemon.
 
 CEL runs on cel-rust pinned to an exact version, since each of its minor releases has changed its API and could change what an expression evaluates to. An upgrade is its own change that runs `reef-policy`'s corpus (`crates/reef-policy/tests/corpus/`).

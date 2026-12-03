@@ -70,6 +70,8 @@ With `checks = "batch"`, each change is judged twice at landing: its own submitt
 
 **Per-target kinds** (R3.19, [policy](policy.md#targets)): for a kind in the destination's `[targets]`, the job for the tested tree names each target still missing there, and a target already passed on that tree, by any earlier job, is not run again.
 
+**Behavioral diffs** (R3.22, [policy](policy.md#the-input)): a `behavioral-diff` job for a proposal's own tree compares it with the change's single parent, and one for the tested tree with the destination's head; each counts only against that base, so a member's own diff never transfers to the tested tree. A merge, or a change on the root, has no parent to compare with: the service does not ask for it, and its status is `needs`, naming `reef job submit --base`.
+
 The worker asks an executor only for what is missing. A tree that already has passing trusted evidence (a fast-forward batch of one lands as its own tree, which passed the gate; a tree tested before) needs no job. Otherwise it writes a **trial commit**, a new change on the destination's head whose tree is the tested tree (`reef: batch bat_… prefix 3 of 3 onto main`), and submits one job per evidence kind on it ([executor protocol](executor-protocol.md)). Trial commits show in the log while their batch is open and are abandoned when it ends; `reef op log --kind batch` lists the operations that wrote them.
 
 With `checks = "proposal"`, only the submitted trees are judged, as before batches: for a repository whose trusted evidence comes from somewhere other than executor jobs, such as a CI system signing with its own `ci` key.
@@ -278,6 +280,7 @@ The policy evaluation is the structured refusal. For every evidence pair a `[[re
 | `presence` | The key's effective presence is below the attestor set's: a `user_verified` key whose passkey the policy does not pin, at the origin of its touch, counts as `none` ([policy](policy.md#pinned-passkeys)). |
 | `condition` | An attestor set's `when` was false for it. |
 | `untrusted` | No attestor set of the rule accepts its signer. |
+| `other_base` | A behavioral diff against another base than the evaluation's: the change's parent at the gate, the destination's head on a batch's tree (R3.22). |
 
 ## Pushing landed history
 
