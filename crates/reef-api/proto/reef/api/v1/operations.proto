@@ -19,6 +19,7 @@ package reef.api.v1;
 import "google/protobuf/timestamp.proto";
 import "reef/api/v1/assignments.proto";
 import "reef/api/v1/comment_event.proto";
+import "reef/api/v1/identity.proto";
 import "reef/api/v1/lifecycle.proto";
 import "reef/api/v1/options.proto";
 import "reef/api/v1/remote.proto";
@@ -84,6 +85,12 @@ service OperationService {
   // Through the remote listener, only the token that recorded a transition
   // undoes it (PERMISSION_DENIED, reason REMOTE_PROPOSAL_NOT_OWNED).
   //
+  // Through the web UI's listener (R3.47), an undo names no `workspace` and
+  // carries `presence`, checked as RemovePasskey checks its assertion;
+  // without either it is PERMISSION_DENIED with reason WEB_ACCESS_DENIED
+  // (metadata `rule` `undo`). `presence` through the socket is
+  // PASSKEY_NEEDS_WEB, and through the remote listener PASSKEY_OVER_REMOTE.
+  //
   // Never undone (INVALID_ARGUMENT, reason OPERATION_NOT_UNDOABLE): the
   // root operation, a merge of concurrent operations, one that adds or
   // forgets a workspace (create, release), a workspace move (move it back
@@ -97,7 +104,10 @@ service OperationService {
   // OPERATION_SUPERSEDED (metadata `operation_id` for these and
   // OPERATION_NOT_UNDOABLE), for a `workspace` that is not active, or with
   // reason SNAPSHOT_FAILED (metadata `workspace_id`) when a workspace could
-  // not be snapshotted first (nothing is written).
+  // not be snapshotted first (nothing is written); FAILED_PRECONDITION with
+  // reason PASSKEY_REQUIRED (metadata `identity`, `has_passkey`) when the
+  // default person identity has no live passkey; INVALID_ARGUMENT with
+  // reason PASSKEY_ASSERTION_INVALID (metadata `check`).
   rpc UndoOperation(UndoOperationRequest) returns (UndoOperationResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }
@@ -444,6 +454,12 @@ message UndoOperationRequest {
   string workspace = 2;
   // The operation to undo, as an id or unique prefix. Required.
   string operation_id = 3;
+  // A user-verified passkey assertion over
+  // SHA-256(PAE("application/vnd.reef-vcs.undo", "undo\n" + repository id +
+  // "\n" + the operation's full id + "\n")), by a live passkey of the daemon's
+  // default person identity (R3.47). Required through the web UI's listener;
+  // refused elsewhere.
+  PasskeyAssertion presence = 4;
 }
 
 // What an undo recorded.
