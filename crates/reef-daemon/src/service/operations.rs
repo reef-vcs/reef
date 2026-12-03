@@ -915,6 +915,11 @@ mod tests {
                     what: "bookmark main".into(),
                 },
             )),
+            status(crate::workspace::ManagerError::Undo(UndoError::Landed {
+                op: op.clone(),
+                commit: "ab".repeat(20).parse().unwrap(),
+                bookmark: "main".into(),
+            })),
         ] {
             assert!(refused_before_writing(&refused), "{refused:?}");
         }

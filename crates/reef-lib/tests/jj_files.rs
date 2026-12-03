@@ -1083,7 +1083,7 @@ async fn edits_are_undoable() {
         .unwrap()
         .unwrap();
     fx.repo
-        .revert_operation(&edited.op_id, &undo)
+        .revert_operation(&edited.op_id, &undo, &[])
         .await
         .unwrap();
     let view = fx.head();
@@ -1095,7 +1095,10 @@ async fn edits_are_undoable() {
         .new_change_on(&hex(&trunk), &[content("n", "n\n")], None, &meta())
         .await
         .unwrap();
-    fx.repo.revert_operation(&made.op_id, &undo).await.unwrap();
+    fx.repo
+        .revert_operation(&made.op_id, &undo, &[])
+        .await
+        .unwrap();
     assert!(
         !fx.head()
             .view()
@@ -1118,7 +1121,7 @@ async fn edits_are_undoable() {
         .unwrap();
     let error = fx
         .repo
-        .revert_operation(&first.op_id, &undo)
+        .revert_operation(&first.op_id, &undo, &[])
         .await
         .unwrap_err();
     assert!(matches!(error, UndoError::Superseded { .. }), "{error:?}");

@@ -141,7 +141,9 @@ impl Fixture {
     }
 
     async fn revert(&mut self, op: &OperationIdHex) -> Result<Option<OperationIdHex>, UndoError> {
-        self.repo.revert_operation(op, &meta(OpKind::Undo)).await
+        self.repo
+            .revert_operation(op, &meta(OpKind::Undo), &[])
+            .await
     }
 
     fn attributes(&self) -> std::collections::BTreeMap<String, String> {
@@ -872,10 +874,76 @@ async fn revert_refusals() {
     let on = fx.wc("reef-2").unwrap();
     let on = fx.get(&on.hex().parse().unwrap()).await;
     let described = fx.describe(&on, "renamed").await.unwrap();
-    let plan = undo::plan_revert(&fx.head(), &described.op_id, false)
+    let plan = undo::plan_revert(&fx.head(), &described.op_id, false, &[])
         .await
         .unwrap();
     assert!(plan.workspaces.contains(&"reef-2".to_owned()), "{plan:?}");
+}
+
+// R3.47 (S-348): an operation whose commit is on `trunk()`'s history, or a
+// landing destination's, is never reverted; a review branch's is.
+#[tokio::test]
+async fn revert_never_moves_a_landed_history() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    bookmark(&mut tx, "main", &base);
+    bookmark(&mut tx, "release", &base);
+    fx.commit(tx, "setup").await;
+    let make = async |fx: &mut Fixture, on: &Commit, name: &str| {
+        let mut tx = fx.tx();
+        let made = new_commit(&mut tx, &[on], &[("a", "1"), (name, "1")], name).await;
+        let op = fx.commit(tx, name).await;
+        (made, op)
+    };
+    let set = async |fx: &mut Fixture, name: &str, commit: &Commit| {
+        let mut tx = fx.tx();
+        bookmark(&mut tx, name, commit);
+        fx.commit(tx, "bookmark set").await;
+    };
+
+    let (landed, landed_op) = make(&mut fx, &base, "landed").await;
+    let (on_top, on_top_op) = make(&mut fx, &landed, "on_top").await;
+    set(&mut fx, "main", &on_top).await;
+    for op in [&landed_op, &on_top_op] {
+        let error = undo::plan_revert(&fx.head(), op, false, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, UndoError::Landed { bookmark, .. } if bookmark == "main"),
+            "{error:?}"
+        );
+        let error = fx.revert(op).await.unwrap_err();
+        assert!(matches!(error, UndoError::Landed { .. }), "{error:?}");
+    }
+    assert_eq!(
+        fx.local_bookmark("main"),
+        RefTarget::normal(on_top.id().clone())
+    );
+
+    let (fix, fix_op) = make(&mut fx, &base, "fix").await;
+    set(&mut fx, "release", &fix).await;
+    let error = fx
+        .repo
+        .revert_operation(&fix_op, &meta(OpKind::Undo), &["release".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, UndoError::Landed { bookmark, .. } if bookmark == "release"),
+        "{error:?}"
+    );
+
+    // Not a destination: a review branch's commit is reverted.
+    fx.revert(&fix_op).await.unwrap().unwrap();
+    assert!(!fx.visible(fix.id()));
+    let (next, next_op) = make(&mut fx, &on_top, "next").await;
+    set(&mut fx, "review", &next).await;
+    fx.revert(&next_op).await.unwrap().unwrap();
+    assert!(!fx.visible(next.id()));
+    assert_eq!(
+        fx.local_bookmark("main"),
+        RefTarget::normal(on_top.id().clone())
+    );
 }
 
 // 6, colocated: git refs and git's HEAD are never touched, and their
@@ -917,7 +985,7 @@ async fn revert_keeps_git_refs() {
     );
     let init_op = repo.op_id();
     let error = repo
-        .revert_operation(&init_op, &meta(OpKind::Undo))
+        .revert_operation(&init_op, &meta(OpKind::Undo), &[])
         .await
         .unwrap_err();
     assert!(matches!(error, UndoError::NotUndoable { .. }), "{error:?}");
@@ -929,7 +997,7 @@ async fn revert_keeps_git_refs() {
         .unwrap();
     let import_op = imported.op_id.unwrap();
     let error = repo
-        .revert_operation(&import_op, &meta(OpKind::Undo))
+        .revert_operation(&import_op, &meta(OpKind::Undo), &[])
         .await
         .unwrap_err();
     assert!(matches!(error, UndoError::NotUndoable { .. }), "{error:?}");
@@ -949,7 +1017,7 @@ async fn revert_keeps_git_refs() {
         .unwrap()
         .unwrap();
     let before = repo.readonly().view().store_view().clone();
-    repo.revert_operation(&described.op_id, &meta(OpKind::Undo))
+    repo.revert_operation(&described.op_id, &meta(OpKind::Undo), &[])
         .await
         .unwrap()
         .unwrap();

@@ -1856,7 +1856,7 @@ async fn undone_beside_a_stale_describe(
 async fn reefs_undo(fx: &mut Fixture, op: &reef_lib::jj::OperationIdHex) {
     let undo = OpMeta::new(OpKind::Undo, format!("reef: undo operation {op}"));
     fx.main
-        .revert_operation(op, &undo)
+        .revert_operation(op, &undo, &[])
         .await
         .unwrap()
         .expect("the undo changed the view");

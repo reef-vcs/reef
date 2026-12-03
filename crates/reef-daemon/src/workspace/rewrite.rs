@@ -304,6 +304,7 @@ impl Manager {
         tokio::spawn(task.instrument(tracing::Span::current())).await?
     }
 
+    #[expect(clippy::too_many_lines, reason = "the write's steps, in order")]
     async fn rewrite_detached(
         &self,
         request: WriteRequest,
@@ -318,6 +319,13 @@ impl Manager {
         } = request;
         // 0.
         check(&write)?;
+        // An undo never takes a landing back (S-348): the bookmarks
+        // landings named, beside `trunk()`.
+        let destinations = if matches!(write, Write::Undo { .. }) {
+            self.db().landed_destinations(repo)?
+        } else {
+            Vec::new()
+        };
         let named = workspace.map(|id| self.active_entry(id)).transpose()?;
         // The write's own operation falls back to the named workspace's
         // owner; each snapshot falls back to its own workspace's.
@@ -329,10 +337,19 @@ impl Manager {
         // 1.
         let planned = {
             let (write, op_agent) = (write.clone(), op_agent.clone());
+            let destinations = destinations.clone();
             handle
                 .call_async(move |head| {
-                    async move { plan(head, &write, workspace, op_agent.as_deref()).await }
-                        .boxed_local()
+                    async move {
+                        plan(
+                            head,
+                            &write,
+                            (workspace, op_agent.as_deref()),
+                            &destinations,
+                        )
+                        .await
+                    }
+                    .boxed_local()
                 })
                 .await??
         };
@@ -390,6 +407,7 @@ impl Manager {
             agent: op_agent,
             rewritten: snapshotted.rewritten,
             undone: planned.undone.clone(),
+            destinations,
         };
         let written = write_on(&handle, write.clone(), target).await?;
 
@@ -638,6 +656,9 @@ struct Target {
     rewritten: HashMap<CommitIdHex, CommitIdHex>,
     /// For an undo, the operation in full, as step 1 resolved it.
     undone: Option<OperationIdHex>,
+    /// For an undo, the bookmarks landings named, whose history it never
+    /// moves.
+    destinations: Vec<String>,
 }
 
 /// Step 0: what a write can be refused for before it reads anything.
@@ -691,8 +712,8 @@ fn scope<'a>(head: &'a RepoHead, workspace: Option<&'a str>) -> RevsetScope<'a> 
 async fn plan(
     head: &mut RepoHead,
     write: &Write,
-    workspace: Option<WorkspaceId>,
-    agent: Option<&str>,
+    (workspace, agent): (Option<WorkspaceId>, Option<&str>),
+    destinations: &[String],
 ) -> Result<Planned, ManagerError> {
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let jj_name = jj_name.as_deref();
@@ -753,9 +774,10 @@ async fn plan(
             let repo = head.refresh().await?;
             let op = oplog::resolve_operation(&repo, operation).await?;
             let op_id = oplog::entry(&op).id;
-            let mut workspaces = undo::plan_revert(&repo, &op_id, !transitions.is_empty())
-                .await?
-                .workspaces;
+            let mut workspaces =
+                undo::plan_revert(&repo, &op_id, !transitions.is_empty(), destinations)
+                    .await?
+                    .workspaces;
             if let Some(name) = jj_name
                 && !workspaces.iter().any(|known| known == name)
             {
@@ -1030,7 +1052,10 @@ async fn commit(
             };
             meta.description = format!("{}{undone}", oplog::REVERT_PREFIX);
             meta.transitions.clone_from(transitions);
-            written.op_id = head.repo.revert_operation(&undone, &meta).await?;
+            written.op_id = head
+                .repo
+                .revert_operation(&undone, &meta, &target.destinations)
+                .await?;
         }
         Write::Land {
             plan,

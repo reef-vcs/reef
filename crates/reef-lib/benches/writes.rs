@@ -179,9 +179,9 @@ fn write_benches(c: &mut Criterion) {
                     .op_id
             },
             |op| {
-                rt.block_on(repo.borrow_mut().revert_operation(&op, &meta(OpKind::Undo)))
-                    .expect("revert")
-                    .expect("an operation");
+                let mut repo = repo.borrow_mut();
+                let reverted = rt.block_on(repo.revert_operation(&op, &meta(OpKind::Undo), &[]));
+                reverted.expect("revert").expect("an operation");
             },
             BatchSize::PerIteration,
         );

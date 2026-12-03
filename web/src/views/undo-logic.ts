@@ -5,6 +5,7 @@
 // daemon stays the judge of every case.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { client, type Connection } from "../api/connection";
+import type { ReefError } from "../api/errors";
 import { IdentityService, type Identity } from "../gen/reef/api/v1/identity_pb";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import {
@@ -19,6 +20,8 @@ import { assert, Refused } from "../sign/passkey";
 
 /** The daemon's reason for an operation later work changed again. */
 export const OPERATION_SUPERSEDED = "OPERATION_SUPERSEDED";
+/** The daemon's reason for an operation it never undoes. */
+const OPERATION_NOT_UNDOABLE = "OPERATION_NOT_UNDOABLE";
 
 /** Later operations listed for a refused undo. */
 const LATER_LISTED = 20;
@@ -67,6 +70,17 @@ export function undoRefusal(operation: Operation): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Why the daemon refused an undo because a landing holds what the operation
+ * made, in words; null for any other answer. Only the daemon knows the
+ * landing destinations, so the pane learns this from its refusal (S-348).
+ */
+export function landedRefusal(error: ReefError): string | null {
+  const bookmark = error.metadata["bookmark"];
+  if (error.reason !== OPERATION_NOT_UNDOABLE || !bookmark) return null;
+  return `A landing on ${bookmark} holds what it made, and a landing is never undone. Land a change that reverses it instead.`;
 }
 
 /** The ListOperations request for later work on `operation`'s changes; null without effects. */

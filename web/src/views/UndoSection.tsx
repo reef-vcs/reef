@@ -1,7 +1,8 @@
 // The activity pane's Undo (R3.47): one passkey touch over the repository and
 // the selected operation, then one UndoOperation naming no workspace. An
 // operation the daemon never undoes says why instead of offering a button;
-// one that later work changed again lists that work, to undo first.
+// one that later work changed again lists that work, to undo first; one a
+// landing holds says so once the daemon refuses it, and the button goes.
 import { useEffect, useState } from "react";
 import { client, type Connection } from "../api/connection";
 import { isSessionInvalid, reefError, type ReefError } from "../api/errors";
@@ -24,6 +25,7 @@ import { activityHref } from "./activity-route";
 import { NoPasskeysHere } from "./Handoff";
 import { useSigner } from "./SignOff";
 import {
+  landedRefusal,
   laterRequest,
   OPERATION_SUPERSEDED,
   runUndo,
@@ -120,6 +122,10 @@ export function UndoSection({
   const signer = useSigner(connection, onSessionInvalid);
   const [state, setState] = useState<State>({ kind: "idle" });
   const refusal = undoRefusal(operation);
+  const landed =
+    state.kind === "failed" && state.failure.kind === "daemon"
+      ? landedRefusal(state.failure.error)
+      : null;
   const command = `reef undo ${operation.id.slice(0, 16)} --repo ${repo}`;
   const commandLine = (
     <p className="command">
@@ -179,6 +185,8 @@ export function UndoSection({
       ) : (
         <p role="status">Nothing to undo: it is already reverted.</p>
       );
+    } else if (landed) {
+      body = <p className="error">Not undone: {landed}</p>;
     } else {
       const failed = state.kind === "failed" ? state.failure : null;
       const superseded = failed?.kind === "daemon" && failed.error.reason === OPERATION_SUPERSEDED;

@@ -12,13 +12,15 @@ use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_store::{OpStoreError, RefTarget, View};
 use jj_lib::op_walk::closest_common_ancestors;
 use jj_lib::operation::Operation;
+use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoaderError};
 use jj_lib::transaction::TransactionCommitError;
 use jj_lib::working_copy::CheckoutError;
 
 use super::effects::{bookmarks_of, visible_difference};
 use super::oplog::{OpKind, OpLogError, OpMeta, classify, entry};
-use super::repo::{OperationIdHex, ReadError, Repo};
+use super::repo::{CommitIdHex, OperationIdHex, ReadError, Repo};
+use super::revset;
 use super::snapshot::SnapshotError;
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -80,6 +82,21 @@ pub enum UndoError {
         /// Why, as a phrase.
         why: &'static str,
     },
+    /// A commit the operation made visible is on a landed history:
+    /// reverting it would abandon or rewrite that commit, moving the
+    /// bookmark off what landed (R3.47, S-348).
+    #[error(
+        "operation {op} cannot be undone: commit {commit} it made is on {bookmark}, and a landing is never undone"
+    )]
+    Landed {
+        /// The operation.
+        op: OperationIdHex,
+        /// The commit it made visible.
+        commit: CommitIdHex,
+        /// The bookmark whose history holds it: `trunk()`'s, or a landing
+        /// destination's.
+        bookmark: String,
+    },
     /// The operation is not an ancestor of the head.
     #[error("operation {0} is not in the history of the head operation")]
     NotInHistory(OperationIdHex),
@@ -108,7 +125,7 @@ impl Classify for UndoError {
             | Self::NotInHistory(_)
             | Self::Superseded { .. }
             | Self::Checkout(CheckoutError::ConcurrentCheckout) => ErrorKind::Conflict,
-            Self::NotUndoable { .. } => ErrorKind::InvalidArgument,
+            Self::NotUndoable { .. } | Self::Landed { .. } => ErrorKind::InvalidArgument,
             Self::Load(error) => classify_by_source(error),
             Self::OpLog(error) => error.kind(),
             Self::Snapshot(error) => error.kind(),
@@ -406,18 +423,74 @@ async fn moved_since(head: &ReadonlyRepo, changed: &Changed) -> Result<Option<St
     Ok(None)
 }
 
+/// Refuses reverting `changed` when a commit it made visible is on a
+/// landed history at `head`: an ancestor of, or, the head of `trunk()`
+/// (and of its `origin` bookmark when that is ahead, as
+/// [`revset::landed_trunk`] reads it) or of a local bookmark in
+/// `destinations`, the bookmarks landings named. The revert would abandon
+/// or rewrite the commit and move the bookmark off what landed (S-348).
+/// Other bookmarks, a published review branch's, do not count.
+async fn refuse_landed(
+    head: &ReadonlyRepo,
+    changed: &Changed,
+    destinations: &[String],
+) -> Result<(), UndoError> {
+    if changed.added.is_empty() {
+        return Ok(());
+    }
+    let index_error =
+        |error: jj_lib::index::IndexError| UndoError::Backend(BackendError::Other(error.into()));
+    let mut heads: Vec<(String, CommitId)> = Vec::new();
+    if let Some(trunk) = revset::trunk(head) {
+        heads.push((trunk.bookmark, trunk.commit_id.to_id()));
+    }
+    if let Some(ahead) = revset::trunk_ahead(head).await.map_err(index_error)? {
+        heads.push((ahead.bookmark, ahead.commit_id.to_id()));
+    }
+    for name in destinations {
+        if let Some(id) = head
+            .view()
+            .get_local_bookmark(RefName::new(name))
+            .as_normal()
+            && !heads.iter().any(|(_, known)| known == id)
+        {
+            heads.push((name.clone(), id.clone()));
+        }
+    }
+    for commit in &changed.added {
+        for (bookmark, id) in &heads {
+            if head
+                .index()
+                .is_ancestor(commit, id)
+                .await
+                .map_err(index_error)?
+            {
+                return Err(UndoError::Landed {
+                    op: OperationIdHex::of(changed.op.id()),
+                    commit: CommitIdHex::of(commit),
+                    bookmark: bookmark.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Plans reverting `op_id` at `head`: refuses an operation that is not
-/// [`undoable`] (`with_transitions`) or not in the head's history, and
-/// lists the workspaces the revert would move. Whether it is superseded is
-/// checked when it is written, after the caller has snapshotted those
-/// workspaces.
+/// [`undoable`] (`with_transitions`), not in the head's history, or that
+/// made a commit on a landed history ([`UndoError::Landed`]; `destinations`
+/// are the bookmarks landings named), and lists the workspaces the revert
+/// would move. Whether it is superseded is checked when it is written,
+/// after the caller has snapshotted those workspaces.
 pub async fn plan_revert(
     head: &Arc<ReadonlyRepo>,
     op_id: &OperationIdHex,
     with_transitions: bool,
+    destinations: &[String],
 ) -> Result<RevertPlan, UndoError> {
     let op = load_revertible(head, op_id, with_transitions).await?;
     let changed = changed(head, op).await?;
+    refuse_landed(head, &changed, destinations).await?;
     let mut workspaces: BTreeSet<String> = changed
         .working_copies
         .iter()
@@ -454,7 +527,9 @@ impl Repo {
     ///
     /// Refuses an operation that is not [`undoable`] (with transitions when
     /// `meta` records some), not in the head's
-    /// history ([`UndoError::NotInHistory`]), or superseded: something it
+    /// history ([`UndoError::NotInHistory`]), one that made a commit on a
+    /// landed history ([`UndoError::Landed`], as [`plan_revert`] with
+    /// `destinations`), or superseded: something it
     /// changed has changed again since ([`UndoError::Superseded`]), where
     /// `jj op revert` would merge, usually leaving changes divergent.
     #[tracing::instrument(skip_all, fields(repo = %self.workspace_root().display(), op_id = %op_id))]
@@ -462,9 +537,11 @@ impl Repo {
         &mut self,
         op_id: &OperationIdHex,
         meta: &OpMeta,
+        destinations: &[String],
     ) -> Result<Option<OperationIdHex>, UndoError> {
         let op = load_revertible(&self.repo, op_id, !meta.transitions.is_empty()).await?;
         let changed = changed(&self.repo, op).await?;
+        refuse_landed(&self.repo, &changed, destinations).await?;
         if let Some(what) = moved_since(&self.repo, &changed).await? {
             return Err(UndoError::Superseded {
                 op: op_id.clone(),

@@ -1,7 +1,7 @@
 // R3.47 tests 30 to 36: Undo in the activity pane over an in-memory log and
 // a fake authenticator: no passkey, one touch and one call, nothing to undo,
-// later work listed, operations never undone, a cancelled prompt, and the
-// places that only read.
+// later work listed, operations never undone, one a landing holds, a
+// cancelled prompt, and the places that only read.
 import { create } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -231,6 +231,25 @@ describe("Undo", () => {
     });
     expect(
       within(pane()).getByText(/^Not undone from here: It records a landing seen/),
+    ).toBeTruthy();
+    expect(undoButton()).toBeNull();
+  });
+
+  it("a landing holds what it made", async () => {
+    installAuthenticator();
+    const { oplog } = await setup((oplog) => {
+      withPasskey(oplog);
+      oplog.undo = daemonError(Code.InvalidArgument, {
+        reason: "OPERATION_NOT_UNDOABLE",
+        metadata: { bookmark: "release" },
+      });
+    });
+    await clickUndo();
+    expect(oplog.undoCalls).toHaveLength(1);
+    expect(
+      within(pane()).getByText(
+        "Not undone: A landing on release holds what it made, and a landing is never undone. Land a change that reverses it instead.",
+      ),
     ).toBeTruthy();
     expect(undoButton()).toBeNull();
   });

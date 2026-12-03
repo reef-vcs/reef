@@ -642,6 +642,19 @@ impl Db {
         )
     }
 
+    /// The bookmarks something in `repo` landed on, in name order.
+    pub fn landed_destinations(&self, repo: RepoId) -> Result<Vec<String>, DbError> {
+        self.with(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT destination FROM landings
+                 WHERE repo_id = ?1 AND outcome = 'landed' ORDER BY destination",
+            )?;
+            statement
+                .query_map([repo], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+    }
+
     /// How many landings of `repo` are queued.
     pub fn queued_landing_count(&self, repo: RepoId) -> Result<u64, DbError> {
         self.with(|conn| {
