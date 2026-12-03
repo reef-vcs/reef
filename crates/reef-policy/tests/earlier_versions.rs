@@ -592,3 +592,99 @@ fn earlier_objects_are_marked() {
     );
     assert_eq!(evaluation.input.evidence, 1);
 }
+
+// Review round: an amended version's objects never join `evidence`, so CEL
+// cannot read them and they cannot crowd out the judged tree's.
+#[test]
+fn a_version_no_rule_allows_offers_nothing() {
+    let reviewing = policy(&format!(
+        "{POLICY}\n[[rule]]\nname = \"cel-review\"\nexpr = 'evidence.exists(e, e.kind == \"signoff\" && e.result == \"pass\")'\n"
+    ));
+    let evaluation = reviewing.evaluate(&gate(
+        &["src/auth.rs"],
+        Vec::new(),
+        version(&["src/auth.rs"], reviewed()),
+    ));
+    assert_eq!(rule(&evaluation, "cel-review").status, Status::Unsatisfied);
+
+    let flood: Vec<Evidence> = (0..10_000)
+        .map(|n| check(&format!("l{n}"), "lint", "pass", 1_000 + n))
+        .collect();
+    let judged = vec![
+        passing("j1", "lint"),
+        passing("j2", "test"),
+        signoff("s9", "dave"),
+    ];
+    let evaluation = evaluate(&gate(
+        &["src/lib.rs"],
+        judged.clone(),
+        version(&["src/lib.rs"], flood.clone()),
+    ));
+    assert_eq!(
+        evaluation.decision,
+        Decision::Allow,
+        "{:#?}",
+        evaluation.rules
+    );
+
+    let mut over = flood;
+    over.push(check("l-last", "lint", "pass", 50_000));
+    let evaluation = evaluate(&gate(&["src/lib.rs"], judged, version(&[], over)));
+    assert_eq!(
+        evaluation.decision,
+        Decision::Allow,
+        "{:#?}",
+        evaluation.rules
+    );
+    assert_eq!(rule(&evaluation, "checks").transferred, []);
+    assert!(
+        evaluation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("none is read")),
+        "{:#?}",
+        evaluation.diagnostics
+    );
+}
+
+// Review round: a person's own verdict on the judged tree decides for them,
+// and their newest verdict across the versions must pass to carry.
+#[test]
+fn a_persons_newer_fail_stops_their_carry() {
+    let mut fail = signoff("s2", "bob");
+    "fail".clone_into(&mut fail.result);
+    fail.added_at = 5_000;
+    let evaluation = evaluate(&gate(
+        &["src/lib.rs"],
+        vec![fail.clone()],
+        version(&[], vec![signoff("s1", "bob")]),
+    ));
+    let review = rule(&evaluation, "review");
+    assert_eq!(review.status, Status::Unsatisfied, "{review:#?}");
+    assert_eq!(review.transferred, Vec::new());
+
+    let mut input = gate(&["src/lib.rs"], Vec::new(), version(&[], vec![fail]));
+    let mut older = version(&[], vec![signoff("s1", "bob")]);
+    "k0".clone_into(&mut older.commit);
+    "c0".clone_into(&mut older.tree);
+    input.earlier.push(older);
+    let review = rule(&evaluate(&input), "review").clone();
+    assert_eq!(review.status, Status::Unsatisfied, "{review:#?}");
+    assert_eq!(review.transferred, Vec::new());
+}
+
+// Review round: two versions on one tree are read once, as the newest.
+#[test]
+fn one_version_per_tree() {
+    let mut input = gate(&["src/lib.rs"], Vec::new(), version(&[], reviewed()));
+    let mut same = version(&[], Vec::new());
+    "k0".clone_into(&mut same.commit);
+    same.carried = true;
+    input.earlier.push(same);
+    let evaluation = evaluate(&input);
+    assert_eq!(evaluation.earlier.len(), 1);
+    assert_eq!(
+        carried(rule(&evaluation, "review")),
+        [("signoff", "reviewed", "k1", "rebased")]
+    );
+}

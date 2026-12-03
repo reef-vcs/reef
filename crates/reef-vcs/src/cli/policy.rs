@@ -475,11 +475,18 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
             }
         )?;
     }
-    for version in &evaluation.earlier {
-        writeln!(w, "{}", earlier_line(evaluation, version))?;
-    }
+    render_earlier(w, evaluation)?;
     for diagnostic in &evaluation.diagnostics {
         writeln!(w, "warning: {diagnostic}")?;
+    }
+    Ok(())
+}
+
+/// One line per earlier version of the change (R3.48), and what each
+/// `from = "earlier"` rule made of it.
+pub(crate) fn render_earlier(w: &mut dyn Write, evaluation: &Evaluation) -> io::Result<()> {
+    for version in &evaluation.earlier {
+        writeln!(w, "{}", earlier_line(evaluation, version))?;
     }
     Ok(())
 }

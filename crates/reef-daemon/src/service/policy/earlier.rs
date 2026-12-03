@@ -128,7 +128,6 @@ pub(crate) async fn offer(
         return Ok(Vec::new());
     }
     let compared = compare(state, repo, &versions, commit, policy.earlier_watches_any()).await;
-    let kinds = policy.earlier_kinds();
     let mut offered = Vec::with_capacity(versions.len());
     for (version, diff) in versions.into_iter().zip(compared) {
         let mut earlier = Earlier {
@@ -143,16 +142,6 @@ pub(crate) async fn offer(
                 }
                 let ((edited, edited_total), (moved, moved_total)) =
                     policy.earlier_offer(diff.edited, diff.differing);
-                let read = super::read_evidence_filtered(
-                    state,
-                    repo,
-                    EvidenceFilter {
-                        tree_id: Some(diff.tree.clone()),
-                        kinds: kinds.clone(),
-                        ..EvidenceFilter::default()
-                    },
-                )
-                .await?;
                 earlier = Earlier {
                     tree: diff.tree,
                     complete: true,
@@ -160,9 +149,23 @@ pub(crate) async fn offer(
                     edited_total,
                     moved,
                     moved_total,
-                    evidence: read.evidence,
                     ..earlier
                 };
+                // Only the kinds of the rules this version's paths allow.
+                let kinds = policy.earlier_kinds_for(&earlier);
+                if !kinds.is_empty() {
+                    earlier.evidence = super::read_evidence_filtered(
+                        state,
+                        repo,
+                        EvidenceFilter {
+                            tree_id: Some(earlier.tree.clone()),
+                            kinds,
+                            ..EvidenceFilter::default()
+                        },
+                    )
+                    .await?
+                    .evidence;
+                }
             }
             Ok(None) => {}
             Err(error) => {

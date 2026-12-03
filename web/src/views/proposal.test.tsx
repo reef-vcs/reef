@@ -634,6 +634,12 @@ describe("the proposal page", () => {
         editedTotal: 3,
         rules: [{ rule: "reviewed", why: "edited", path: "src/auth.rs" }],
       }),
+      create(PolicyEarlierVersionSchema, {
+        commitId: "5e5e5e5e".repeat(5),
+        treeId: "c9",
+        edit: "rebased",
+        rules: [{ rule: "reviewed", why: "moved", path: "CODEOWNERS" }],
+      }),
     ];
     await open(daemon);
     expect(
@@ -644,6 +650,11 @@ describe("the proposal page", () => {
     expect(
       screen.getByText(
         "Earlier version 9f8e7d6c: amended since, at src/auth.rs and 2 more files. Its sign-offs and checks do not count here.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Earlier version 5e5e5e5e: rebased since, with the same diff. Its sign-offs and checks do not count here: CODEOWNERS changed.",
       ),
     ).toBeTruthy();
     expect(

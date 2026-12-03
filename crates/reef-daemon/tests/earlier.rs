@@ -402,6 +402,7 @@ async fn an_amend_needs_a_new_signoff() {
     assert_eq!(earlier.commit_id, x.commit_id);
     assert_eq!(earlier.edit, "amended");
     assert_eq!(earlier.edited_paths, ["a.txt"]);
+    assert_eq!(earlier.edited_total, 1);
     assert_eq!(
         (
             earlier.rules[0].applies,

@@ -57,9 +57,8 @@ import {
   heldWords,
   needWords,
   RULE_WORDS,
-  carriedKinds,
-  EARLIER_EDIT_WORDS,
   earlierWords,
+  ruleCarriedWords,
   transitionWords,
 } from "./proposal-words";
 import { ProposalComments, type RunAction } from "./ProposalComments";
@@ -199,10 +198,7 @@ function Intent({ repo, read }: { repo: string; read: ProposalRead }) {
 
 function Rule({ rule }: { rule: PolicyRuleResult }) {
   const signoff = rule.signoff;
-  const fromEarlier = rule.transferred.find((transferred) => transferred.commitId);
-  const carried = fromEarlier
-    ? ` · carried from an earlier version: ${carriedKinds([rule], fromEarlier.commitId).join(", ")} (${(EARLIER_EDIT_WORDS[fromEarlier.edit] ?? fromEarlier.edit).split(" ")[0] ?? ""})`
-    : "";
+  const carried = ruleCarriedWords(rule);
   return (
     <li className={`rule ${rule.status === PolicyRuleStatus.SATISFIED ? "met" : "unmet"}`}>
       <span className="mono">{rule.name}</span>{" "}

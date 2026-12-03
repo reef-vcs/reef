@@ -23,7 +23,7 @@ use serde::Serialize;
 use super::advice::AdviceCtx;
 use super::changes::short;
 use super::out::{TextRender, TextRow, block};
-use super::policy::{PolicySource, evaluation_of, render_rules};
+use super::policy::{PolicySource, evaluation_of, render_earlier, render_rules};
 use super::proposal::{ActorArg, declared_actor};
 use super::scope::{self, ScopeArgs};
 use super::{CliError, Ctx};
@@ -1033,12 +1033,14 @@ impl TextRender for Landing {
         }
         block(w, &pairs)?;
         for change in &self.changes {
-            if let Some(evaluation) = &change.evaluation
-                && evaluation.decision != Decision::Allow
-                && !evaluation.rules.is_empty()
-            {
-                writeln!(w)?;
-                render_rules(w, evaluation)?;
+            if let Some(evaluation) = &change.evaluation {
+                if evaluation.decision != Decision::Allow && !evaluation.rules.is_empty() {
+                    writeln!(w)?;
+                    render_rules(w, evaluation)?;
+                } else if !evaluation.earlier.is_empty() {
+                    writeln!(w)?;
+                    render_earlier(w, evaluation)?;
+                }
             }
             if matches!(self.reason.as_deref(), Some("checks" | "unavailable"))
                 && let Some(evaluation) = &change.tested_evaluation

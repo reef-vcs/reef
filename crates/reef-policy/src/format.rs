@@ -476,16 +476,6 @@ impl Policy {
             .any(|rule| !rule.unchanged.is_empty())
     }
 
-    /// The evidence kinds `from = "earlier"` rules name, sorted: the only
-    /// kinds the daemon reads from an earlier version.
-    pub fn earlier_kinds(&self) -> Vec<String> {
-        let kinds: BTreeSet<&str> = self
-            .rules_from(TransferFrom::Earlier)
-            .flat_map(|rule| rule.kinds.iter().map(String::as_str))
-            .collect();
-        kinds.into_iter().map(str::to_owned).collect()
-    }
-
     /// An earlier version's paths as the input carries them (R3.48):
     /// `edited` sorted and cut to [`crate::MAX_OVERLAP_PATHS`] with its
     /// total, and the paths of `differing` a `from = "earlier"` rule's
@@ -2404,7 +2394,24 @@ impl Loader<'_> {
             })
             .flat_map(|require| require.kinds.iter().map(String::as_str))
             .collect();
-        let transfers = self.transfers(&raw.transfer, &seen, landing.checks, &signoffs, &required);
+        // The sign-off kinds an earlier version can carry: `[owners]` and the
+        // built-ins take only the judged tree.
+        let carried_signoffs: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|(_, entry)| match entry {
+                Entry::Signoff(signoff) => Some(signoff),
+                Entry::IndependentTests(independent) => independent.signoff.as_ref(),
+                _ => None,
+            })
+            .flat_map(|signoff| signoff.kinds.iter().map(String::as_str))
+            .collect();
+        let transfers = self.transfers(
+            &raw.transfer,
+            &seen,
+            landing.checks,
+            (&signoffs, &carried_signoffs),
+            &required,
+        );
         let targets = self.targets(&raw.targets, &signoffs, &required);
         let budgets = self.budgets(raw.budgets.as_ref(), &passkeys, landing.checks);
 
@@ -2605,7 +2612,7 @@ impl Loader<'_> {
         raw: &[Spanned<RawTransfer>],
         seen: &BTreeMap<String, usize>,
         checks: Checks,
-        signoffs: &BTreeSet<&str>,
+        (signoffs, carried_signoffs): (&BTreeSet<&str>, &BTreeSet<&str>),
         required: &BTreeSet<&str>,
     ) -> Vec<TransferRule> {
         let mut transfers = Vec::new();
@@ -2651,7 +2658,9 @@ impl Loader<'_> {
                                 kind.get_ref()
                             ),
                         );
-                    } else if !signoff && !required.contains(kind.get_ref().as_str()) {
+                    } else if !required.contains(kind.get_ref().as_str())
+                        && !carried_signoffs.contains(kind.get_ref().as_str())
+                    {
                         let warning = self.diagnostic(
                             &name,
                             "kinds",
@@ -3885,7 +3894,26 @@ ignore = ["**/*.md"]
         assert!(loaded.has_earlier());
         assert!(!loaded.has_transfers());
         assert!(!loaded.transfer_watches("CODEOWNERS"));
-        assert_eq!(loaded.earlier_kinds(), ["lint", "signoff", "test"]);
+        let rebased = crate::input::Earlier {
+            tree: "c1".to_owned(),
+            complete: true,
+            ..crate::input::Earlier::default()
+        };
+        assert_eq!(
+            loaded.earlier_kinds_for(&rebased),
+            ["lint", "signoff", "test"]
+        );
+        let docs = crate::input::Earlier {
+            edited: vec!["README.md".to_owned()],
+            edited_total: 1,
+            ..rebased.clone()
+        };
+        assert_eq!(loaded.earlier_kinds_for(&docs), ["test"]);
+        let unread = crate::input::Earlier {
+            complete: false,
+            ..rebased.clone()
+        };
+        assert_eq!(loaded.earlier_kinds_for(&unread), Vec::<String>::new());
         assert!(loaded.earlier_watches_any());
         let ((edited, edited_total), (moved, moved_total)) = loaded.earlier_offer(
             ["b".to_owned(), "a".to_owned()],
@@ -3920,7 +3948,6 @@ ignore = ["**/*.md"]
         let plain = Policy::load(with("").as_bytes()).unwrap();
         assert!(!plain.has_earlier());
         assert!(!plain.earlier_watches_any());
-        assert_eq!(plain.earlier_kinds(), Vec::<String>::new());
 
         one(
             &with("[[transfer]]\nname = \"cheap\"\nfrom = \"later\"\nkinds = [\"lint\"]\n"),
@@ -3955,10 +3982,13 @@ ignore = ["**/*.md"]
                 .iter()
                 .map(|warning| warning.message.as_str())
                 .collect::<Vec<_>>(),
-            ["no [[require]] or sign-off rule counts kind \"lnit\": this rule carries nothing"]
+            [
+                "no [[require]] or sign-off rule counts kind \"lnit\": this rule carries nothing",
+                "no [[require]] or sign-off rule counts kind \"signoff\": this rule carries nothing"
+            ]
         );
         let proposal = Policy::load(
-            with("[landing]\nchecks = \"proposal\"\n[[transfer]]\nname = \"cheap\"\nfrom = \"earlier\"\nkinds = [\"signoff\"]\n")
+            with("[landing]\nchecks = \"proposal\"\n[[signoff]]\nname = \"review\"\npaths = [\"**\"]\nidentities = [\"bob\"]\n[[transfer]]\nname = \"cheap\"\nfrom = \"earlier\"\nkinds = [\"signoff\"]\n")
                 .as_bytes(),
         )
         .unwrap();

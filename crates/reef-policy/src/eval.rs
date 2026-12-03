@@ -21,7 +21,7 @@ use crate::format::{
     Require, Signoff, TransferFrom,
 };
 use crate::glob::{PathFilter, Patterns};
-use crate::input::{Evidence, Input, Key};
+use crate::input::{Earlier, Evidence, Input, Key};
 
 /// What a policy decides about a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -542,10 +542,10 @@ fn declared_match(policy: &Policy, set: &Attestor, e: &Evidence) -> bool {
         && (set.allow_self || !e.from_self)
 }
 
-/// Whether `e` is a sign-off `spec` counts.
-fn is_signoff(policy: &Policy, spec: &Signoff, e: &Evidence) -> bool {
+/// Whether `e` is of a kind `spec` counts, from a signer `spec` accepts,
+/// whatever its result: a person's verdict on the tree it is about.
+fn is_signer(policy: &Policy, spec: &Signoff, e: &Evidence) -> bool {
     spec.kinds.contains(&e.kind)
-        && e.result == "pass"
         && e.key.status == "bound"
         && e.key.actor == "human"
         && e.key.identity_kind == "person"
@@ -714,33 +714,71 @@ impl Versions {
     }
 }
 
-fn stopped(
-    rule: &crate::format::TransferRule,
+/// What an earlier version's input says about it (R3.48), normalized: how
+/// the change got from it to the judged one, and its paths, sorted, with
+/// whether each list was cut.
+struct Facts {
     edit: Edit,
-    edited: &[String],
+    edited: Vec<String>,
+    edited_total: i64,
     edited_cut: bool,
-    moved: &[String],
+    moved: Vec<String>,
     moved_cut: bool,
-) -> Option<(&'static str, String)> {
-    let first = |paths: &[String]| paths.first().cloned().unwrap_or_default();
-    if edit == Edit::Unread {
-        return Some(("unread", String::new()));
-    }
-    if edited_cut {
-        return Some(("edited", first(edited)));
-    }
-    if let Some(path) = edited.iter().find(|path| !rule.ignore.matches(path)) {
-        return Some(("edited", path.clone()));
-    }
-    if !rule.unchanged.is_empty() {
-        if moved_cut {
-            return Some(("moved", first(moved)));
+}
+
+impl Facts {
+    fn of(version: &Earlier) -> Facts {
+        let sorted = |paths: &[String]| {
+            let mut paths = paths.to_vec();
+            paths.sort();
+            paths.dedup();
+            paths
+        };
+        let edited = sorted(&version.edited);
+        let moved = sorted(&version.moved);
+        let edited_total = version.edited_total.max(len(edited.len()));
+        let edit = if !version.complete || version.tree.is_empty() {
+            Edit::Unread
+        } else if edited_total > 0 {
+            Edit::Amended
+        } else if version.carried {
+            Edit::Carried
+        } else {
+            Edit::Rebased
+        };
+        Facts {
+            edit,
+            edited_cut: edited_total > len(edited.len()) || edited.len() > crate::MAX_OVERLAP_PATHS,
+            moved_cut: version.moved_total > len(moved.len())
+                || moved.len() > crate::MAX_OVERLAP_PATHS,
+            edited,
+            edited_total,
+            moved,
         }
-        if let Some(path) = moved.iter().find(|path| rule.unchanged.matches(path)) {
-            return Some(("moved", path.clone()));
-        }
     }
-    None
+
+    /// Why `rule` does not apply to the version, before its `when` runs.
+    fn stops(&self, rule: &crate::format::TransferRule) -> Option<(&'static str, String)> {
+        let first = |paths: &[String]| paths.first().cloned().unwrap_or_default();
+        if self.edit == Edit::Unread {
+            return Some(("unread", String::new()));
+        }
+        if self.edited_cut {
+            return Some(("edited", first(&self.edited)));
+        }
+        if let Some(path) = self.edited.iter().find(|path| !rule.ignore.matches(path)) {
+            return Some(("edited", path.clone()));
+        }
+        if !rule.unchanged.is_empty() {
+            if self.moved_cut {
+                return Some(("moved", first(&self.moved)));
+            }
+            if let Some(path) = self.moved.iter().find(|path| rule.unchanged.matches(path)) {
+                return Some(("moved", path.clone()));
+            }
+        }
+        None
+    }
 }
 
 fn earlier_versions(input: &Input) -> Vec<usize> {
@@ -1080,13 +1118,10 @@ impl Policy {
                 }
             }
         } else if self.has_earlier() {
-            let kinds = self.earlier_kinds();
             let mut known: BTreeSet<String> = input.evidence.iter().map(|e| e.id.clone()).collect();
             for at in earlier_versions(&input) {
+                let kinds = self.earlier_kinds_for(&input.earlier[at]);
                 let version = &mut input.earlier[at];
-                if !version.complete || version.tree.is_empty() {
-                    continue;
-                }
                 let tree = version.tree.clone();
                 for mut e in std::mem::take(&mut version.evidence) {
                     if kinds.binary_search(&e.kind).is_ok() && known.insert(e.id.clone()) {
@@ -1248,13 +1283,46 @@ impl Policy {
             }))
             .collect();
         let counts = |e: &Evidence| {
-            !e.attestors.is_empty() || signoffs.iter().any(|spec| is_signoff(self, spec, e))
+            !e.attestors.is_empty() || signoffs.iter().any(|spec| is_signer(self, spec, e))
         };
+        // R3.48: an earlier version's objects have a budget of their own, so
+        // they never push the judged tree's out of view; past it, none is
+        // read, since keeping some could hide a newer failure.
+        let tested = !evaluator.input.transfer.tree.is_empty();
+        let earlier = |e: &Evidence| !tested && !e.transferred_from.is_empty();
+        let earlier_trusted = evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| earlier(e) && counts(e))
+            .count();
+        let keep_earlier = earlier_trusted <= crate::EVIDENCE_TRUSTED_MAX;
+        if !keep_earlier {
+            evaluator.diagnostics.push(Diagnostic {
+                rule: "transfer".to_owned(),
+                field: "from".to_owned(),
+                message: format!(
+                    "earlier versions offer {earlier_trusted} evidence objects that count under this policy; over {}, none is read",
+                    crate::EVIDENCE_TRUSTED_MAX
+                ),
+                ..Diagnostic::default()
+            });
+        }
+        evaluator
+            .input
+            .evidence
+            .retain(|e| !earlier(e) || (keep_earlier && counts(e)));
+        let judged = evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| !earlier(e))
+            .count();
         let trusted = evaluator
             .input
             .evidence
             .iter()
-            .filter(|e| counts(e))
+            .filter(|e| !earlier(e) && counts(e))
             .count();
         if trusted > crate::EVIDENCE_TRUSTED_MAX {
             problems.push(format!(
@@ -1262,14 +1330,16 @@ impl Policy {
                 crate::EVIDENCE_TRUSTED_MAX
             ));
         }
-        let untrusted = evaluator.input.evidence.len() - trusted;
+        let untrusted = judged - trusted;
         let mut drop = untrusted.saturating_sub(crate::EVIDENCE_UNTRUSTED_MAX);
         let mut trusted_left = crate::EVIDENCE_TRUSTED_MAX;
         let dropped = i64::try_from(drop).unwrap_or(i64::MAX)
             + i64::try_from(trusted.saturating_sub(crate::EVIDENCE_TRUSTED_MAX)).unwrap_or(0);
         // Oldest first: drop the oldest untrusted, and trusted past the cap.
         evaluator.input.evidence.retain(|e| {
-            if counts(e) {
+            if earlier(e) {
+                true
+            } else if counts(e) {
                 if trusted_left == 0 {
                     return false;
                 }
@@ -1423,6 +1493,21 @@ impl Policy {
         allowed
     }
 
+    /// The kinds an earlier version's objects may count for (R3.48),
+    /// sorted: those of the `from = "earlier"` rules its paths do not stop,
+    /// before any rule's `when`. Empty for a version not compared whole.
+    /// The daemon reads only these kinds from the version, and the
+    /// evaluator takes only these.
+    pub fn earlier_kinds_for(&self, version: &Earlier) -> Vec<String> {
+        let facts = Facts::of(version);
+        let kinds: BTreeSet<&str> = self
+            .rules_from(TransferFrom::Earlier)
+            .filter(|rule| facts.stops(rule).is_none())
+            .flat_map(|rule| rule.kinds.iter().map(String::as_str))
+            .collect();
+        kinds.into_iter().map(str::to_owned).collect()
+    }
+
     fn versions(&self, evaluator: &mut Evaluator) -> Versions {
         let mut versions = Versions::default();
         if !self.has_earlier() || !evaluator.input.transfer.tree.is_empty() {
@@ -1436,32 +1521,14 @@ impl Policy {
             let version = &evaluator.input.earlier[at];
             let commit = version.commit.clone();
             let tree = version.tree.clone();
-            let mut edited = version.edited.clone();
-            edited.sort();
-            edited.dedup();
-            let edited_total = version.edited_total.max(len(edited.len()));
-            let edited_cut =
-                edited_total > len(edited.len()) || edited.len() > crate::MAX_OVERLAP_PATHS;
-            let mut moved = version.moved.clone();
-            moved.sort();
-            moved.dedup();
-            let moved_cut =
-                version.moved_total > len(moved.len()) || moved.len() > crate::MAX_OVERLAP_PATHS;
-            let edit = if !version.complete || tree.is_empty() {
-                Edit::Unread
-            } else if edited_total > 0 {
-                Edit::Amended
-            } else if version.carried {
-                Edit::Carried
-            } else {
-                Edit::Rebased
-            };
+            let facts = Facts::of(version);
+            let edit = facts.edit;
             let mut verdicts = Vec::with_capacity(rules.len());
             for (index, rule) in rules.iter().enumerate() {
                 let why = if problem {
                     Some(("input", String::new()))
                 } else {
-                    stopped(rule, edit, &edited, edited_cut, &moved, moved_cut)
+                    facts.stops(rule)
                 };
                 let why = why.or_else(|| {
                     let when = whens[index].get_or_insert_with(|| {
@@ -1505,13 +1572,16 @@ impl Policy {
                     .of_tree
                     .insert(tree.clone(), (commit.clone(), edit));
             }
-            edited.truncate(crate::MAX_REPORTED_PATHS);
             versions.report.push(EarlierVersion {
                 commit,
                 tree,
                 edit: edit.as_str().to_owned(),
-                edited,
-                edited_total,
+                edited: facts
+                    .edited
+                    .into_iter()
+                    .take(crate::MAX_REPORTED_PATHS)
+                    .collect(),
+                edited_total: facts.edited_total,
                 rules: verdicts,
             });
         }
@@ -1966,10 +2036,17 @@ fn signed(
         (key, shown)
     };
     let mut signers: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // R3.48: a person with a verdict of their own on the judged tree, pass
+    // or fail, is judged there; an earlier version counts only for the rest,
+    // and only when their newest verdict across the allowed versions passes.
+    let mut decided: BTreeSet<String> = BTreeSet::new();
     for e in &evaluator.input.evidence {
-        if Source::Judged.holds(e) && is_signoff(policy, spec, e) {
+        if Source::Judged.holds(e) && is_signer(policy, spec, e) {
             let (key, shown) = identity(e);
-            signers.entry(key).or_insert((shown, e.id.clone()));
+            decided.insert(key.clone());
+            if e.result == "pass" {
+                signers.entry(key).or_insert((shown, e.id.clone()));
+            }
         }
     }
     let mut carried: Vec<(&Evidence, &str)> = Vec::new();
@@ -1981,12 +2058,12 @@ fn signed(
         else {
             continue;
         };
-        if !is_signoff(policy, spec, e) {
+        if !is_signer(policy, spec, e) {
             continue;
         }
         let (key, shown) = identity(e);
-        if let std::collections::btree_map::Entry::Vacant(vacant) = signers.entry(key) {
-            vacant.insert((shown, e.id.clone()));
+        if decided.insert(key.clone()) && e.result == "pass" {
+            signers.insert(key, (shown, e.id.clone()));
             carried.push((e, rule));
         }
     }
