@@ -203,7 +203,7 @@ async fn undo_transitions(
 }
 
 /// Whether an undo's error is one of its refusals, all made before it
-/// writes anything; any other error may come after its operation.
+/// writes its undo operation; any other error may come after it.
 fn refused_before_writing(error: &Status) -> bool {
     use reef_api::error as reason;
     crate::error::detail_of(error).is_some_and(|detail| {
@@ -892,6 +892,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // R3.47: a synced passkey's approval comes back only for the undo's
+    // refusals, never for an error that may follow its write.
+    #[test]
+    fn only_refusals_give_an_approval_back() {
+        use reef_lib::jj::undo::UndoError;
+        let op: OperationIdHex = "ef".repeat(64).parse().unwrap();
+        for refused in [
+            status(crate::workspace::ManagerError::Undo(
+                UndoError::NotUndoable {
+                    op: op.clone(),
+                    why: "it is the root operation",
+                },
+            )),
+            status(crate::workspace::ManagerError::Undo(
+                UndoError::NotInHistory(op.clone()),
+            )),
+            status(crate::workspace::ManagerError::Undo(
+                UndoError::Superseded {
+                    op: op.clone(),
+                    what: "bookmark main".into(),
+                },
+            )),
+        ] {
+            assert!(refused_before_writing(&refused), "{refused:?}");
+        }
+        for failed in [
+            status(crate::workspace::ManagerError::Undo(
+                UndoError::RootOperation,
+            )),
+            Status::internal("database or disk is full"),
+            Status::failed_precondition("no detail"),
+        ] {
+            assert!(!refused_before_writing(&failed), "{failed:?}");
+        }
+    }
 
     #[test]
     fn change_prefixes_take_both_alphabets() {
