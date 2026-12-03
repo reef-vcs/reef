@@ -1,0 +1,46 @@
+{
+  "change": {
+    "id": "x1",
+    "commit": "c",
+    "tree": "t1",
+    "paths": [
+      "src/lib.rs"
+    ],
+    "files": [
+      {
+        "path": "src/lib.rs",
+        "status": "modified",
+        "lines_added": 3,
+        "lines_removed": 1,
+        "size": 40
+      }
+    ],
+    "lines_added": 3,
+    "lines_removed": 1
+  },
+  "behavior_base": "b1",
+  "evidence": [
+    {
+      "id": "ev-diff",
+      "kind": "behavioral-diff",
+      "result": "pass",
+      "added_at": 10,
+      "key": {
+        "status": "bound",
+        "identity": "ci-main",
+        "identity_id": "idn_00000000000000c1",
+        "identity_kind": "ci",
+        "actor": "executor"
+      },
+      "behavior": {
+        "base_tree": "b2",
+        "tests": 12,
+        "base_tests": 12,
+        "newly_passing": 1,
+        "added": 0,
+        "removed": 0,
+        "unchanged": 11
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+# R3.22: a behavioral diff required from CI, and a person's sign-off when tests disappear.
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[groups]
+maintainers = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+actors = ["executor"]
+
+[[require]]
+name = "behavior"
+kinds = ["behavioral-diff"]
+attestors = ["ci"]
+
+[[signoff]]
+name = "tests-removed"
+paths = ["**"]
+when = 'evidence.exists(e, e.kind == "behavioral-diff" && "ci" in e.attestors && e.behavior.removed + e.behavior.newly_skipped > 0)'
+groups = ["maintainers"]

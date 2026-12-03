@@ -678,6 +678,9 @@ pub(crate) struct Judged {
     pub(crate) paths: Vec<String>,
     /// What its last judgment found about its place in the queue (R3.21).
     pub(crate) priority: Priority,
+    /// The change's single parent: the base the landing asks a behavioral
+    /// diff of its own tree against (R3.22).
+    pub(crate) base: Option<policy_input::Base>,
 }
 
 /// What a judgment sees beyond the change itself (R3.14): the `landing`
@@ -753,6 +756,9 @@ struct Read {
     preview: Result<Preview, LandError>,
     change: Option<policy_input::ChangeRead>,
     policy: Option<policy_input::PolicyFile>,
+    /// The destination head's git tree: a batch's tested evaluation's base
+    /// (R3.22).
+    destination_tree: Option<String>,
 }
 
 /// Judges `target`: the preview at the destination's head, then the policy
@@ -779,6 +785,7 @@ pub(crate) async fn judge_with(
                             preview,
                             change: None,
                             policy: None,
+                            destination_tree: None,
                         });
                     };
                     let scope = RevsetScope {
@@ -796,10 +803,14 @@ pub(crate) async fn judge_with(
                     let policy = policy_input::policy_file(&tree)
                         .await
                         .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+                    let (_, destination_tree) = files::commit_tree_id(&repo, &found.destination)
+                        .await
+                        .map_err(|error| LandingError::Input(ErrorChain(&error).to_string()))?;
                     Ok(Read {
                         preview,
                         change: Some(change),
                         policy,
+                        destination_tree,
                     })
                 }
                 .boxed_local()
@@ -862,6 +873,15 @@ pub(crate) async fn judge_with(
     )
     .map_err(|error| LandingError::Input(ErrorChain(&error).to_string()))?;
     let paths = change.change.paths.clone();
+    let base = change.base.clone();
+    // R3.22: a batch's tested tree is compared with the destination's head;
+    // a change's own tree with its parent.
+    let behavior_base = if context.evidence_tree.is_some() {
+        read.destination_tree.clone()
+    } else {
+        base.as_ref().map(|base| base.tree.clone())
+    }
+    .unwrap_or_default();
     let evidence_tree = context.evidence_tree.as_ref().or(change.tree_id.as_ref());
     let mut evidence = match evidence_tree {
         Some(tree) => policy_input::read_evidence(state, repo, tree)
@@ -961,6 +981,7 @@ pub(crate) async fn judge_with(
                 transfer,
                 targets,
                 budget,
+                behavior_base,
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);
@@ -997,6 +1018,7 @@ pub(crate) async fn judge_with(
         policy,
         paths,
         priority,
+        base,
     });
     if judged.evaluation.decision == Decision::Allow {
         return Ok(Verdict::Allow(judged));

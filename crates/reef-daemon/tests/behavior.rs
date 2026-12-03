@@ -623,3 +623,168 @@ async fn evidence_reads_carry_the_behavior() {
         "{refused:?}"
     );
 }
+
+/// `revision` evaluated under the destination's policy, with its input.
+async fn evaluated(client: &Client, repo: &str, revision: &str) -> v1::PolicyEvaluation {
+    client
+        .evaluate_policy(v1::EvaluatePolicyRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            include_input: true,
+            ..v1::EvaluatePolicyRequest::default()
+        })
+        .await
+        .unwrap()
+        .evaluation
+        .unwrap()
+}
+
+fn rule<'a>(evaluation: &'a v1::PolicyEvaluation, name: &str) -> &'a v1::PolicyRuleResult {
+    evaluation
+        .rules
+        .iter()
+        .find(|rule| rule.name == name)
+        .unwrap_or_else(|| panic!("no rule {name}: {evaluation:#?}"))
+}
+
+// 7.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_counts_only_a_diff_against_the_parent() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, POLICY).await;
+    let key = trusted_key(client).await;
+    let c = commit_on(client, &repo.id, &main.commit_id, &[("c.txt", "c\n")]).await;
+
+    let own = pass_against(
+        client,
+        &repo.id,
+        &c.tree_id,
+        &c.tree_id,
+        Counts::default(),
+        &key,
+    )
+    .await;
+    let block = evaluated(client, &repo.id, &c.commit_id).await;
+    let seen: reef_policy::Input = serde_json::from_str(&block.input_json).unwrap();
+    assert_eq!(seen.behavior_base, main.tree_id);
+    assert_eq!(seen.evidence[0].behavior.base_tree, c.tree_id);
+    assert_eq!(block.decision(), v1::PolicyDecision::Block, "{block:#?}");
+    let behavior = rule(&block, "behavior");
+    assert_eq!(behavior.missing.len(), 1, "{behavior:#?}");
+    assert_eq!(behavior.missing[0].kind, KIND);
+    let rejected = &behavior.missing[0].rejected;
+    assert_eq!(rejected.len(), 1, "{rejected:#?}");
+    assert_eq!(rejected[0].evidence_id, own);
+    assert_eq!(rejected[0].why, "other_base");
+
+    let right = pass_against(
+        client,
+        &repo.id,
+        &c.tree_id,
+        &main.tree_id,
+        Counts::default(),
+        &key,
+    )
+    .await;
+    let allow = evaluated(client, &repo.id, &c.commit_id).await;
+    assert_eq!(allow.decision(), v1::PolicyDecision::Allow, "{allow:#?}");
+    assert_eq!(rule(&allow, "behavior").evidence_ids, [right]);
+}
+
+// 8.
+#[tokio::test(flavor = "multi_thread")]
+async fn cel_reads_the_counts() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let policy = format!(
+        "{POLICY}
+[[signoff]]
+name = \"tests-removed\"
+paths = [\"**\"]
+when = 'evidence.exists(e, e.kind == \"behavioral-diff\" && \"local\" in e.attestors && e.behavior.removed + e.behavior.newly_skipped > 0)'
+groups = [\"maintainers\"]
+"
+    );
+    let main = setup(&daemon, &repo, &policy).await;
+    let key = trusted_key(client).await;
+
+    let removing = commit_on(client, &repo.id, &main.commit_id, &[("r.txt", "r\n")]).await;
+    let counts = Counts {
+        removed: 1,
+        newly_skipped: 0,
+    };
+    pass_against(
+        client,
+        &repo.id,
+        &removing.tree_id,
+        &main.tree_id,
+        counts,
+        &key,
+    )
+    .await;
+    let evaluation = evaluated(client, &repo.id, &removing.commit_id).await;
+    assert_eq!(
+        rule(&evaluation, "tests-removed").status(),
+        v1::PolicyRuleStatus::Unsatisfied,
+        "{evaluation:#?}"
+    );
+
+    let keeping = commit_on(client, &repo.id, &main.commit_id, &[("k.txt", "k\n")]).await;
+    pass_against(
+        client,
+        &repo.id,
+        &keeping.tree_id,
+        &main.tree_id,
+        Counts::default(),
+        &key,
+    )
+    .await;
+    let evaluation = evaluated(client, &repo.id, &keeping.commit_id).await;
+    assert_eq!(
+        rule(&evaluation, "tests-removed").status(),
+        v1::PolicyRuleStatus::NotApplicable,
+        "{evaluation:#?}"
+    );
+    assert_eq!(
+        evaluation.decision(),
+        v1::PolicyDecision::Allow,
+        "{evaluation:#?}"
+    );
+}
+
+// 9, the evaluation: a merge has no base, so nothing counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_has_no_base() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, POLICY).await;
+    let key = trusted_key(client).await;
+    let c = commit_on(client, &repo.id, &main.commit_id, &[("c.txt", "c\n")]).await;
+    let sibling = commit_on(client, &repo.id, &main.commit_id, &[("s.txt", "s\n")]).await;
+    let m = merge_of(client, &repo, &c.commit_id, &sibling.commit_id).await;
+    pass_against(
+        client,
+        &repo.id,
+        &m.tree_id,
+        &main.tree_id,
+        Counts::default(),
+        &key,
+    )
+    .await;
+
+    let evaluation = evaluated(client, &repo.id, &m.commit_id).await;
+    assert_eq!(
+        evaluation.decision(),
+        v1::PolicyDecision::Block,
+        "{evaluation:#?}"
+    );
+    assert!(
+        evaluation
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "behavior" && d.field == KIND),
+        "{evaluation:#?}"
+    );
+    assert_eq!(rule(&evaluation, "behavior").missing[0].kind, KIND);
+}
