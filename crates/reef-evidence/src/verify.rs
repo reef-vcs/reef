@@ -323,15 +323,15 @@ fn check_predicate(predicate: &Map<String, Value>) -> Result<(), Invalid> {
             .get(field)
             .ok_or_else(|| predicate_error(field, "required"))
     };
-    match required("kind")? {
-        Value::String(kind) if is_kind(kind) => {}
+    let kind = match required("kind")? {
+        Value::String(kind) if is_kind(kind) => kind,
         _ => {
             return Err(predicate_error(
                 "kind",
                 "lowercase letters, digits and '-', starting with a letter, at most 63",
             ));
         }
-    }
+    };
     match required("result")? {
         Value::String(result) if Outcome::parse(result).is_some() => {}
         _ => return Err(predicate_error("result", "pass, fail or error")),
@@ -366,6 +366,9 @@ fn check_predicate(predicate: &Map<String, Value>) -> Result<(), Invalid> {
     match predicate.get("annotations") {
         None | Some(Value::Object(_)) => {}
         Some(_) => return Err(predicate_error("annotations", "not a JSON object")),
+    }
+    if let Some(behavior) = predicate.get("behavior") {
+        check_behavior(kind, behavior)?;
     }
     Ok(())
 }
@@ -419,6 +422,187 @@ fn check_artifacts(artifacts: &Value) -> Result<(), Invalid> {
         }
     }
     Ok(())
+}
+
+/// The counts of a `behavior`, in the order the format lists them.
+const BEHAVIOR_COUNTS: [&str; 9] = [
+    "tests",
+    "baseTests",
+    "newlyFailing",
+    "newlyPassing",
+    "newlySkipped",
+    "added",
+    "removed",
+    "unchanged",
+    "changesTotal",
+];
+
+/// A behavioral diff's `behavior` (R3.22): on kind `behavioral-diff` only,
+/// a `baseTree`, counts that partition both trees' tests, and at most
+/// [`MAX_LISTED_CHANGES`] listed changes, each a real change of state.
+///
+/// [`MAX_LISTED_CHANGES`]: crate::MAX_LISTED_CHANGES
+fn check_behavior(kind: &str, behavior: &Value) -> Result<(), Invalid> {
+    let bad = |message: String| Err(predicate_error("behavior", message));
+    if kind != crate::BEHAVIORAL_DIFF {
+        return bad("only behavioral-diff evidence has a behavior".into());
+    }
+    let Value::Object(behavior) = behavior else {
+        return bad("not a JSON object".into());
+    };
+    match behavior.get("baseTree") {
+        Some(Value::String(tree))
+            if crate::is_lower_hex(tree, 40) || crate::is_lower_hex(tree, 64) => {}
+        _ => return bad("baseTree is not 40 or 64 lowercase hex digits".into()),
+    }
+    let mut counts = [0_u64; BEHAVIOR_COUNTS.len()];
+    for (count, field) in counts.iter_mut().zip(BEHAVIOR_COUNTS) {
+        let value = behavior.get(field).and_then(Value::as_u64);
+        match value.filter(|n| *n <= u64::from(crate::MAX_BEHAVIOR_COUNT)) {
+            Some(n) => *count = n,
+            None => {
+                return bad(format!(
+                    "{field} is not a whole number from 0 to {}",
+                    crate::MAX_BEHAVIOR_COUNT
+                ));
+            }
+        }
+    }
+    let [
+        tests,
+        base_tests,
+        newly_failing,
+        newly_passing,
+        newly_skipped,
+        added,
+        removed,
+        unchanged,
+        changes_total,
+    ] = counts;
+    let kept = newly_failing + newly_passing + newly_skipped + unchanged;
+    for (only, n, total, of) in [
+        ("added", added, "tests", tests),
+        ("removed", removed, "baseTests", base_tests),
+    ] {
+        if kept + n != of {
+            return bad(format!(
+                "newlyFailing + newlyPassing + newlySkipped + unchanged + {only} is {}, \
+                 not {total} ({of})",
+                kept + n
+            ));
+        }
+    }
+    let changed = newly_failing + newly_passing + newly_skipped + added + removed;
+    if changed != changes_total {
+        return bad(format!(
+            "newlyFailing + newlyPassing + newlySkipped + added + removed is {changed}, \
+             not changesTotal ({changes_total})"
+        ));
+    }
+    match behavior.get("changes") {
+        None => Ok(()),
+        Some(Value::Array(listed)) => check_changes(
+            listed,
+            changes_total,
+            [
+                ("newlyFailing", newly_failing),
+                ("removed", removed),
+                ("newlySkipped", newly_skipped),
+                ("newlyPassing", newly_passing),
+                ("added", added),
+            ],
+        ),
+        Some(_) => bad("changes is not an array".into()),
+    }
+}
+
+/// A `behavior`'s listed `changes`: at most [`MAX_LISTED_CHANGES`] and at
+/// most `changesTotal`, each a test named once whose state changed, and no
+/// more of a category than its count says (`counts`, in the order of
+/// [`category`]), so a list never contradicts the counts policy reads.
+///
+/// [`MAX_LISTED_CHANGES`]: crate::MAX_LISTED_CHANGES
+fn check_changes(
+    listed: &[Value],
+    changes_total: u64,
+    counts: [(&str, u64); 5],
+) -> Result<(), Invalid> {
+    let bad = |message: String| Err(predicate_error("behavior", message));
+    if listed.len() > crate::MAX_LISTED_CHANGES {
+        return bad(format!(
+            "{} changes; at most {}",
+            listed.len(),
+            crate::MAX_LISTED_CHANGES
+        ));
+    }
+    if listed.len() as u64 > changes_total {
+        return bad(format!(
+            "{} changes listed; changesTotal is {changes_total}",
+            listed.len()
+        ));
+    }
+    let mut names = HashSet::new();
+    let mut listed_in = [0_u64; 5];
+    for (index, change) in listed.iter().enumerate() {
+        let Value::Object(change) = change else {
+            return bad(format!("change {index} is not an object"));
+        };
+        let Some(Value::String(test)) = change.get("test") else {
+            return bad(format!("change {index} has no test name"));
+        };
+        if test.len() > crate::MAX_TEST_NAME_BYTES {
+            return bad(format!(
+                "change {index}'s test is {} bytes; at most {}",
+                test.len(),
+                crate::MAX_TEST_NAME_BYTES
+            ));
+        }
+        if let Some(problem) = target_problem(test) {
+            return bad(format!("change {index}'s test: {problem}"));
+        }
+        let state = |field: &str| match change.get(field) {
+            Some(Value::String(state))
+                if matches!(state.as_str(), "pass" | "fail" | "skip" | "absent") =>
+            {
+                Ok(state.as_str())
+            }
+            _ => Err(predicate_error(
+                "behavior",
+                format!("change {index}'s {field} is not pass, fail, skip or absent"),
+            )),
+        };
+        let (before, after) = (state("before")?, state("after")?);
+        if before == after {
+            return bad(format!(
+                "change {index}'s before and after are both {before}"
+            ));
+        }
+        if !names.insert(test.as_str()) {
+            return bad(format!("change {index}'s test is listed twice"));
+        }
+        listed_in[category(before, after)] += 1;
+    }
+    for ((field, count), listed) in counts.iter().zip(listed_in) {
+        if listed > *count {
+            return bad(format!(
+                "{field} is {count}, but the changes list {listed} as {field}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Which count a changed test falls in, as an index into newly failing,
+/// removed, newly skipped, newly passing and added: absent before is added,
+/// absent after removed, otherwise the state after decides.
+fn category(before: &str, after: &str) -> usize {
+    match (before, after) {
+        (_, "absent") => 1,
+        ("absent", _) => 4,
+        (_, "fail") => 0,
+        (_, "skip") => 2,
+        _ => 3,
+    }
 }
 
 /// The index fields of a statement, as [`Verified::check`] reads them;

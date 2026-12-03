@@ -1,0 +1,141 @@
+{
+  "cost": 13,
+  "decision": "block",
+  "diagnostics": [],
+  "input": {
+    "conflicted": false,
+    "evidence": 1,
+    "evidence_ignored": 0,
+    "lines_added": 3,
+    "lines_removed": 1,
+    "paths": 1,
+    "provenance": 0,
+    "resolutions": 0
+  },
+  "rules": [
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:input",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:conflicts",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:description",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:policy-file",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:owners",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:resolution",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "require",
+      "message": "",
+      "missing": [],
+      "name": "behavior",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "signoff",
+      "message": "",
+      "missing": [],
+      "name": "tests-removed",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "signoff",
+      "message": "needs 1 sign-off from maintainers (0 so far)",
+      "missing": [],
+      "name": "no-behavior-base",
+      "paths": [
+        "src/lib.rs"
+      ],
+      "paths_total": 1,
+      "signoff": {
+        "count": 1,
+        "groups": [
+          "maintainers"
+        ],
+        "have": 0,
+        "identities": [],
+        "kinds": [
+          "signoff"
+        ],
+        "presence": "none",
+        "signed_by": []
+      },
+      "status": "unsatisfied"
+    }
+  ],
+  "sha256": "986d03e96dcbc68a9012337323bc633cc840dc4b1eab03ebb660c60526dd2bca",
+  "version": 1
+}

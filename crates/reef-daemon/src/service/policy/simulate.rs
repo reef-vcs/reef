@@ -197,6 +197,7 @@ fn judge(
         tree_id,
         proposed: own_file,
         committed_at,
+        base,
     } = read;
     let input = reef_policy::Input {
         change,
@@ -212,6 +213,7 @@ fn judge(
         transfer: reef_policy::Transfer::default(),
         targets,
         budget: reef_policy::Budget::default(),
+        behavior_base: base.map(|base| base.tree).unwrap_or_default(),
     };
     let evaluation = proposed.evaluate(&input);
     // As `EvaluatePolicy` evaluates it, through the cache.
