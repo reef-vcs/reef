@@ -188,6 +188,8 @@ Each verified sign-off is its own approval: one fresh key, one touch, one statem
 
 In the web UI, **Sign off** on a change's detail panel in the smartlog signs off the change as the page shows it: kind `signoff`, result `pass`, on its tree. It asks for your passkey, then adds the sign-off and lists it with `user_verified` and whether the repository's policy pins your passkey. It is disabled, with the reason, while your identity has no passkey.
 
+A sign-off a destination's `from = "earlier"` rule carries to a later version of the change (R3.48, [policy](policy.md#across-an-edit)) still needs the presence its rule asks for, read under the destination's `[passkeys]` now, and landing from the web UI still needs a touch on the exact tree it lands.
+
 From the CLI:
 
 ```sh

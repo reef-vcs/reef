@@ -72,6 +72,13 @@ kinds = ["lint"]                           # never a sign-off kind
 unchanged = ["rustfmt.toml", ".config/lint/**"]   # the check's configuration, also unchanged
 when = '!change.paths.exists(p, p.endsWith(".lock"))'   # optional CEL over the input
 
+[[transfer]]                               # a change's earlier versions, where its own tree is judged (R3.48)
+name = "reviewed"
+from = "earlier"                           # "submitted" (the default) is the rule above
+kinds = ["signoff", "lint"]                # sign-off kinds too; they follow only an unchanged diff
+unchanged = ["CODEOWNERS"]                 # optional: paths that must also be the same in both trees
+when = '!change.paths.exists(p, p.startsWith("src/auth/"))'   # optional CEL over the input
+
 [targets]                                  # evidence kinds checked per target (R3.19)
 test = ["crates/*/Cargo.toml"]             # kind = marker-file patterns; each match's directory is a target
 build = ["crates/*/Cargo.toml", "tools/*/Cargo.toml"]
@@ -222,11 +229,11 @@ These tables are evaluated by Reef itself, not compiled to CEL, so their results
 
 - **`[landing] automatic`** (R3.45): `true` lands a proposal onto this branch as soon as the gate allows it, with nobody running `reef land` ([landing](landing.md#automatic-landing)). It is read at the destination's head, so the owners' sign-off on a policy change is what turns it on. A policy whose rules read `landing` or `batch` makes the daemon judge open proposals again each time the branch moves; one that does not, only when the policy itself changes.
 - **`[landing] push`** (R3.17): the git remote, by name (letters, digits, `.`, `_`, `-`; never a URL, never `git`), that each landing onto this branch is pushed to, fast forward onto the branch of the same name ([landing](landing.md#pushing-landed-history)). It is read at the head being pushed, so the landing that adds it is pushed, and the landing that removes it is the last.
-- **`[[signoff]]`** and **`builtin:owners`**: a sign-off is evidence on the change's tree of one of `kinds` (default `signoff`), `pass`, from a bound key with actor `human` certified for a `person` identity in `groups` or `identities`, with at least `presence`; `count` distinct identities are needed. Self-exclusion does not apply: a person signs off their own agents' work. Sign with `reef evidence add --kind signoff --result pass --actor human`, adding `--verified` for a sign-off your passkey approves ([identity.md](identity.md#approving-a-sign-off)), or with **Sign off** on a change in the web UI's smartlog or **Accept** on its proposal page ([proposals](proposals.md#reviewing-in-the-web-ui)), which always ask for your passkey. A sign-off is on one exact tree and never transfers ([Evidence transfer](#evidence-transfer)); carrying one across a later edit is R3.48's.
+- **`[[signoff]]`** and **`builtin:owners`**: a sign-off is evidence on the change's tree of one of `kinds` (default `signoff`), `pass`, from a bound key with actor `human` certified for a `person` identity in `groups` or `identities`, with at least `presence`; `count` distinct identities are needed. Self-exclusion does not apply: a person signs off their own agents' work. Sign with `reef evidence add --kind signoff --result pass --actor human`, adding `--verified` for a sign-off your passkey approves ([identity.md](identity.md#approving-a-sign-off)), or with **Sign off** on a change in the web UI's smartlog or **Accept** on its proposal page ([proposals](proposals.md#reviewing-in-the-web-ui)), which always ask for your passkey. A sign-off is on one exact tree. It never transfers to a batch's tree, and counts on a later version of the change only when a `[[transfer]]` rule with `from = "earlier"` names its kind and the change's diff is unchanged since ([Across an edit](#across-an-edit)).
 
 ### Sign-offs on a stack
 
-When a stack lands (R3.10, [landing](landing.md#stacks)), the sign-offs on the submitted tree of a change count for every change below it in the stack being landed: the kinds `[owners]` and each `[[signoff]]` name, verified as any evidence is, added to the lower change's `evidence`. A reviewer reads a stack as one diff from the destination to its top, so signing off the top accepts the stack, and signing off a change in the middle accepts the prefix up to it: the gate lands that prefix and blocks the rest. Only sign-offs reach down. A `[[require]]` rule's evidence stays on each change's own tree (and a batch's tested tree), since a stack whose top passes says nothing about a prefix that does not build. A change below that is amended rebases the changes above it, which takes their sign-offs away.
+When a stack lands (R3.10, [landing](landing.md#stacks)), the sign-offs on the submitted tree of a change count for every change below it in the stack being landed: the kinds `[owners]` and each `[[signoff]]` name, verified as any evidence is, added to the lower change's `evidence`. A reviewer reads a stack as one diff from the destination to its top, so signing off the top accepts the stack, and signing off a change in the middle accepts the prefix up to it: the gate lands that prefix and blocks the rest. Only sign-offs reach down. A `[[require]]` rule's evidence stays on each change's own tree (and a batch's tested tree), since a stack whose top passes says nothing about a prefix that does not build. A change below that is amended rebases the changes above it, which takes their sign-offs away unless a `from = "earlier"` rule carries them ([Across an edit](#across-an-edit)).
 
 ## Independent tests
 
@@ -270,6 +277,49 @@ Trusted means the requirement's own attestor sets, read as they are on the teste
 Each satisfied pair records its evidence, tree and rule in the evaluation's `transferred`, and `reef landing show` prints `transferred` for a landed change. The evaluation's `input.evidence` counts only the objects on the judged tree: a transferred object is in the rule's `evidence_ids` and `transferred`, not in that count. Several rules may name one kind; the first that applies, in file order, is recorded. A kind no `[[require]]` names, and a `[[transfer]]` under `checks = "proposal"`, load with a warning.
 
 Do not name a type check, a build or a test suite. Their verdicts depend on other files, which the tested tree may have moved, and the change's files can be unchanged while what they depend on is not (S-309). To try a rule offline, run `reef policy check --input FILE` with a `transfer` object in the input, as `reef schema policy input` describes.
+
+### Across an edit
+
+A `[[transfer]]` rule with `from = "earlier"` (R3.48, [ADR 0106](adr/0106-evidence-across-edits.md)) lets a person's sign-off, or a check's pass, on an earlier version of a proposed change count after the change is rebased onto a moved destination, or carried when a change below it moved ([proposals](proposals.md#dependents), R3.11). Without it, every edit gives the change a new tree, and everything on the old tree stops counting. With `ignore`, it can also keep a check across an edit the check cannot depend on, such as a test suite and an edit to Markdown.
+
+```toml
+[[transfer]]
+name = "reviewed"
+from = "earlier"
+kinds = ["signoff", "lint"]                # sign-off kinds and evidence kinds
+unchanged = ["CODEOWNERS"]                 # optional: also the same in both trees
+when = '!change.paths.exists(p, p.startsWith("src/auth/"))'   # optional
+
+[[transfer]]
+name = "docs-only"
+from = "earlier"
+kinds = ["test"]
+ignore = ["**/*.md"]                       # optional, never with a sign-off kind
+```
+
+**The versions.** A change judged at a commit is offered the other commits Reef recorded for it in its current proposal round, toward the same destination, after the round's last decline, withdrawal, supersede or return to draft: each `reef propose` and each R3.11 carry records one. The newest 8, one per commit, each compared directly with the judged commit, never through the versions between. A draft, a landed or a declined change has none, and a version a person declined is never carried past.
+
+**The comparison.** For every path either version's own diff touches (its parents' tree against its tree), the entry before (in the parents' tree) and after (in its tree) must be the same in both versions; an entry is the file's content id, executable bit, a symlink's target, or absence. Paths compare ASCII case-insensitively. A version whose every such path is the same is **rebased**, or **carried** when every move since was an R3.11 carry; one that differs somewhere is **amended**. Comparing the entry before as well as after is what makes this a test of the diff a person read: a destination edit merged cleanly into one of the change's files, or a rebase conflict resolved by keeping the change's own file, changes what lands, so it counts as an edit (S-346). A version Reef cannot read, that is conflicted, or whose diffs pass 10,000 touched paths together (100,000 with `unchanged`), is **unread** and carries nothing.
+
+A rule **applies** to a version when the version was compared whole, every path the change's diff differs at matches the rule's `ignore`, no path the rule's `unchanged` matches differs between the two trees, and its `when` holds. Then, for each `[[require]]` pair and each sign-off rule:
+
+| On the judged tree | On an allowed earlier version | Result |
+| --- | --- | --- |
+| a trusted verdict | anything | the judged tree decides |
+| none | newest trusted verdict across the allowed versions `pass` | carried |
+| none | that newest verdict `fail` | missing |
+| a person's sign-off | the same person's sign-off | counted once, from the judged tree |
+| fewer sign-offs than `count` | another person's sign-off the rule accepts | carried, toward `count` |
+
+Trusted means what it means on the judged tree: the requirement's attestor sets (key status at witness time, presence under the destination's `[passkeys]` now, self exclusion, each set's `when`), or a sign-off rule's members and presence (S-347). Nothing is copied or re-signed: the object stays on its tree, and the record names the version.
+
+- **`ignore`** names paths whose edits do not stop the rule, for evidence only. A rule that names a sign-off kind cannot have it, since a person did not read the new lines: a sign-off follows only an unchanged diff (S-343).
+- **Built-in sign-off rules** read only the judged tree: `builtin:owners` (a change to the policy file itself), `builtin:resolution` and `builtin:budget` are each a person's act on one exact tree.
+- **Where it applies**: wherever the change's own tree is judged, so the gate, a batch's judgment of each member's submitted tree, the automatic service and `reef policy eval` agree. Never in a batch's tested evaluation, which takes only the submitted tree's own objects ([Evidence transfer](#evidence-transfer)), nor in simulation. Landing from the web UI still needs a sign-off with a touch on the exact tree it lands ([identity](identity.md#approving-a-sign-off)).
+- **The record.** Each carried pair or sign-off is in its rule's `transferred` with the version's `commit` and its `edit` (`rebased`, `carried`, `amended`), and the evaluation's `earlier` lists every version offered with each `from = "earlier"` rule's verdict and why not: `unread`, `edited` (the diff differs at `path`), `moved` (`path`, which `unchanged` matches, differs), `condition`, `error` or `input`. `reef policy eval` and `reef land` print one line per version, such as `earlier 1a2b3c4d5e6f (rebased): reviewed carried signoff, lint`, and the proposal view says, for each version, whether its sign-offs and checks count here and why.
+- **Several rules** may name a kind; for each version, the first that applies, in file order, is recorded. A kind no `[[require]]` or sign-off rule counts loads with a warning.
+
+The comparison covers the change's own files, not what they call (S-344). Name only per-file checks, and sign-offs where the owners accept a review of the diff alone. Do not name a build, a test suite, a type check, or R3.22's behavioral diff: their verdicts depend on the base, which a rebase moves. Leave a sign-off kind out where the owners want a person to look again after any rebase.
 
 ## Targets
 
@@ -363,7 +413,7 @@ What a policy sees about one change, built by the daemon. `reef schema policy in
 | Variable | What |
 | --- | --- |
 | `change` | `id`, `commit`, `tree`, `parents`, `description`, `author.name`, `author.email`, `empty`, `conflicted`; `paths`, every touched path, sorted (a rename contributes both); `files`, each `{path, old_path, status, binary, too_large, lines_added, lines_removed, size}` with `status` one of `added`, `modified`, `deleted`, `renamed`, `copied`; `lines_added`, `lines_removed`; `resolutions`, the conflicts the change resolved (R3.28), each `{assignment, tier, attempts, limit, approval, resolver_actor, conflicted_commit}` |
-| `evidence` | the evidence on `change.tree` whose signature verifies, by witness time then id: `id`, `kind`, `result` (`pass`, `fail`, `error`), `target`, `started_at`, `finished_at`, `added_at` (the witness time), `added_by_agent`, `artifacts` (`{name, sha256, media_type, state, size}`, `state` one of `stored`, `collected`, `absent`), `annotations`, `key` (below), `fresh` and `job` (whether an executor job accepted it fresh, R3.05), `self`, `attestors`, `transferred_from` (the submitted tree a landing took it from, R3.15; empty on the judged tree) |
+| `evidence` | the evidence on `change.tree` whose signature verifies, by witness time then id: `id`, `kind`, `result` (`pass`, `fail`, `error`), `target`, `started_at`, `finished_at`, `added_at` (the witness time), `added_by_agent`, `artifacts` (`{name, sha256, media_type, state, size}`, `state` one of `stored`, `collected`, `absent`), `annotations`, `key` (below), `fresh` and `job` (whether an executor job accepted it fresh, R3.05), `self`, `attestors`, `transferred_from` (the submitted tree a landing took it from, R3.15, or an earlier version's tree, R3.48; empty on the judged tree) |
 | `provenance` | every provenance record of `change.id`: `id`, `commit`, `tree`, `workspace`, `session`, `sequence`, `kind`, `agent`, `recorded_at`, `model`, `harness`, `task`, `instruction_sha256`, `client_session`, `signature` (`valid`, `invalid`), `key` |
 | `groups` | the policy's `[groups]`, from name to members as written |
 | `batch` | at landing only (R3.14): `{id, size, position, tree, commit}`, the batch the change lands in, its position from 1, and the tested tree and the trial commit carrying it (empty when none was needed); empty at the gate, in `reef policy eval` and in simulation |
@@ -378,6 +428,7 @@ A `key` is `{id, status, identity, identity_id, identity_kind, actor, agent, ses
 - **No clock.** Nothing in the input is "now", and identity status is judged at each object's witness time, so an evaluation depends only on the policy's bytes and the input.
 - **Limits**: at most 100,000 touched paths; a larger change is `builtin:input`'s error.
 - **`transfer`** (R3.15): what a landing's tested evaluation offers for `[[transfer]]`; CEL does not read it ([Evidence transfer](#evidence-transfer)).
+- **`earlier`** (R3.48): the change's earlier versions, offered where its own tree is judged; CEL does not read it ([Across an edit](#across-an-edit)).
 - **`targets`** (R3.19): each `[targets]` kind's target set on the tree the evidence is about; CEL does not read it ([Targets](#targets)).
 - **`change.state` and `landing`** (R3.13). `change.state` is the change's lifecycle state (`draft`, `proposed`, `queued`, `landed`, `declined`, `withdrawn`, `superseded`); inside a landing it is `queued`. `landing` is `{destination, destination_commit, rebased, overlap, overlap_total}`: the bookmark the change lands onto, its head, whether the change is rebased onto it (false for a fast-forward), and the paths both the change and the destination changed since the change's parents (at most 1,000, sorted). `reef policy eval` fills it from a preview onto the policy revision (`trunk()` by default, or `trunk()` for `--policy-file`); `reef policy simulate` judges each landing on its own tree (`rebased: false`).
 - **`budget`** (R3.20): what the landing service has spent on the change ([Compute budgets](#compute-budgets)); `measured` is false in a batch's evaluations and in simulation. A policy that names a field or table this Reef does not know is `invalid_policy`, so a policy written for a later Reef fails closed on an earlier one: **upgrade daemons before policies**.
@@ -429,7 +480,7 @@ An evaluation waits its turn behind at most three others in one daemon. An expre
 | `no_policy` | the policy revision has no `reef-policy.toml` |
 | `invalid_policy` | the file does not load; `diagnostics` has every problem |
 
-Every rule is evaluated and reported, so a blocked change sees every reason at once: the built-in rules first (`builtin:input`, the input was within its limits; `builtin:conflicts`, the change's tree has no conflict; `builtin:description`, a change landing on a summarized or pushed branch has a description; `builtin:policy-file`; `builtin:owners`; `builtin:resolution`, below), then the file's in file order. A rule result has its `status` (`satisfied`, `unsatisfied`, `not_applicable`, `error`), a `message`, the touched `paths` it is about (at most 20, and `paths_total`), the `missing` and `failed` evidence (each `{kind, target, attestors, evidence_ids}`), the `signoff` it needs and has, the `evidence_ids` that satisfied it, and `transferred`, the pairs a landing's tested evaluation took from the submitted tree. **Everything fails closed**: a rule that errors blocks, and nothing means "allow because the policy could not tell". `reef schema policy evaluation` prints the shape.
+Every rule is evaluated and reported, so a blocked change sees every reason at once: the built-in rules first (`builtin:input`, the input was within its limits; `builtin:conflicts`, the change's tree has no conflict; `builtin:description`, a change landing on a summarized or pushed branch has a description; `builtin:policy-file`; `builtin:owners`; `builtin:resolution`, below), then the file's in file order. A rule result has its `status` (`satisfied`, `unsatisfied`, `not_applicable`, `error`), a `message`, the touched `paths` it is about (at most 20, and `paths_total`), the `missing` and `failed` evidence (each `{kind, target, attestors, evidence_ids}`), the `signoff` it needs and has, the `evidence_ids` that satisfied it, and `transferred`, the pairs a landing's tested evaluation took from the submitted tree, and the pairs and sign-offs carried from an earlier version, with its `commit` and `edit`. The evaluation's `earlier` lists each earlier version offered, with each `from = "earlier"` rule's verdict ([Across an edit](#across-an-edit)). **Everything fails closed**: a rule that errors blocks, and nothing means "allow because the policy could not tell". `reef schema policy evaluation` prints the shape.
 
 ### Conflict tiers
 
@@ -761,6 +812,6 @@ message = "a stack lands one area at a time"
 
 ## Upgrading
 
-The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's `[budgets]`) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies.
+The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's `[budgets]`, R3.48's `from` and `ignore` in `[[transfer]]`) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies.
 
 CEL runs on cel-rust pinned to an exact version, since each of its minor releases has changed its API and could change what an expression evaluates to. An upgrade is its own change that runs `reef-policy`'s corpus (`crates/reef-policy/tests/corpus/`).
