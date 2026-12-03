@@ -3392,6 +3392,77 @@ async fn a_refused_undo_leaves_a_synced_passkeys_approval() {
     daemon.stop().await;
 }
 
+// R3.47 (S-348): a touch never takes a landing back. The operation that
+// made a commit later fast-forwarded onto `main` is refused before
+// anything is written, `main` stays on the landed commit, and a synced
+// passkey's approval comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_undo_never_takes_a_landing_back() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("README.md", "main\n"), ("reef-policy.toml", NO_SIGNOFF)],
+    )
+    .await;
+    set_main(&repo, &base.commit_id).await;
+    let edited = client
+        .edit_files(EditFilesRequest {
+            repo: repo.id.clone(),
+            target: Some(edit_files_request::Target::NewOn(base.commit_id.clone())),
+            edits: vec![FileEdit {
+                path: "a.txt".to_owned(),
+                action: Some(file_edit::Action::Content(b"a\n".to_vec())),
+                executable: None,
+            }],
+            description: Some("agent work".to_owned()),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap();
+    let (change, made) = (edited.change.unwrap(), edited.operation.unwrap());
+    let landing = propose_and_land(client, &repo.id, &change).await;
+    assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+    let touch = assertion(
+        &mut passkey,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &made.id),
+    );
+    for _ in 0..2 {
+        let status = page
+            .operations()
+            .undo_operation(web_undo(&repo.id, &made.id, Some(touch.clone())))
+            .await
+            .unwrap_err();
+        let (code, reason, metadata) = refusal(&status);
+        assert_eq!(
+            (code, reason.as_str()),
+            (Code::InvalidArgument, "OPERATION_NOT_UNDOABLE"),
+            "{status:?}"
+        );
+        assert_eq!(metadata.get("bookmark").map(String::as_str), Some("main"));
+    }
+    let main = client
+        .get_change(GetChangeRequest {
+            repo: repo.id.clone(),
+            revision: "main".to_owned(),
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(main.commit_id, change.commit_id);
+    assert!(!hidden(client, &repo.id, &change.commit_id).await);
+    daemon.stop().await;
+}
+
 // R3.47 test 7: a web undo of a proposal returns the change to DRAFT, and
 // the inverse transition names the page's session.
 #[tokio::test(flavor = "multi_thread")]
