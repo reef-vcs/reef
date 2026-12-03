@@ -100,9 +100,12 @@ run_target = ["cargo", "test", "--offline", "--manifest-path", "{target}/Cargo.t
 timeout = "20m"                   # at most the job's remaining wall time, the default
 network = "none"                  # none | loopback | full
 env = { RUST_BACKTRACE = "1" }    # literal values
-artifacts = ["target/nextest/default/junit.xml"]   # tree-relative files uploaded after the run
+artifacts = ["target/llvm-cov/lcov.info"]   # tree-relative files uploaded after the run
 error_exit = [75]                 # exit codes that mean "no verdict"
+report = { format = "junit", path = "target/nextest/default/junit.xml" }   # its test report
 ```
+
+`report` names the file in which the check writes its test report: `format` is `"junit"`, the only format this executor reads, and `path` is a relative path inside the tree. After every run the report is copied out and uploaded as declared `artifacts` are. A `test` check with a report is what a [behavioral diff](#behavioral-diffs) runs. No check declares `kind = "behavioral-diff"`: that kind runs the `test` checks with a report.
 
 Checks come from two places:
 
@@ -113,7 +116,7 @@ For each pair, the executor's own checks of that kind are tried first (with a ta
 
 Why a repository may declare at all: whatever runs on a tree is the tree's code. `cargo test` runs the tree's build scripts and tests; `just test` runs its `justfile`. A declaration in the tree changes which entry point runs, not whose code runs. A change to `reef-checks.toml` still changes how a tree is judged, so it shows in the proposal's diff, and every object it produced records the file's SHA-256 (`repository_checks`) and each check's declaration digest. [Policy](policy.md) treats the file as sign-off material: a change to it needs the policy's owners (`builtin:owners`).
 
-The kinds an executor claims are its own checks' kinds, plus `[repository] kinds` (default `build`, `lint`, `test`) when repository checks are allowed. It can't see a tree's declarations before it claims a job on it, so a claimed kind the tree turns out not to declare gets `error` evidence.
+The kinds an executor claims are its own checks' kinds (and `behavioral-diff` when one of them is a `test` check with a report), plus `[repository] kinds` (default `behavioral-diff`, `build`, `lint`, `test`) when repository checks are allowed. It can't see a tree's declarations before it claims a job on it, so a claimed kind the tree turns out not to declare gets `error` evidence.
 
 ### Targets are data
 
@@ -196,6 +199,52 @@ A stopped check has `"stopped": "timeout"` (or `budget`, `cancelled`, `shutdown`
 A job completes `DONE` once every pair has its summary, whatever the results. When its wall time runs out mid-check (the job's `budget.wall_time`, less a reserve of 30 seconds or a quarter of the time, whichever is less), the check is killed, its pair is `error` with `stopped: budget`, no further check starts, and the job completes `BUDGET_EXHAUSTED`. CPU time (`budget.cpu_time`) is checked between checks against what `wait4` reports; a check is not stopped mid-run for CPU. A job that can't be run at all completes `FAILED` with the step named: no commit, a listing or blob that did not match, a layout that failed, a disk check that failed.
 
 A check never outlives its job. It runs in its own session; stopping it sends `SIGTERM` to its group, then `SIGKILL` after `[run] kill_grace` (10 seconds). Afterwards every process of the user whose working directory is inside the job's directory is killed (on Linux, bubblewrap's PID namespace has already taken them).
+
+## Behavioral diffs
+
+A `behavioral-diff` job (R3.22, [ADR 0105](adr/0105-behavioral-diff-evidence.md)) names a base tree beside its tree: the change's parent at the gate, the destination's head on a batch's tree ([landing.md](landing.md)). For each pair the executor runs the `test` checks that declare a `report` and accept the pair's target, chosen as for any kind (its own first), on the base tree and then on the job's tree. Each tree runs its own declarations: the base tree's `reef-checks.toml` on the base, the job tree's on the job tree, so a change to the test command shows up as changed outcomes. The base is laid out in the job's `base/` from `base_commit_id`, checked against `base_tree_id` as the tree is. Its checks see `REEF_CHECK_TREE` set to the base tree; their logs are `NNN-base-<check>.log` and their files are uploaded as `base/<path>`. Both trees share the job's wall time and CPU time.
+
+Each report is read as JUnit XML. The root is `<testsuites>` or `<testsuite>`. Every `<testcase>` under it is a test with the id `classname::name`, or `name` when `classname` is absent or empty. A `<failure>` or `<error>` inside it makes the test `fail`; otherwise a `<skipped>` makes it `skip`; otherwise it is `pass`. So nextest's `<flakyFailure>` under a passing retry is `pass`, and a `<rerunFailure>` beside a `<failure>` is `fail`. A test reported twice, by one check or by two, takes the worse state: `fail` over `pass` over `skip`. The report is refused when it has a `DOCTYPE`, an entity other than XML's five, a byte that is not UTF-8, a `testcase` with no `name`, an id over 1,024 bytes, more than 100,000 tests, or no `testsuites` or `testsuite` root. The report is the tree's own word on its tests, as its exit code is on a whole check (S-339).
+
+One object per pair, about the job's tree, carries the diff in its predicate's `behavior` ([evidence.md](evidence.md)): the base tree, the count of each category, and the first 50 changed tests. Its result:
+
+| Case | Result | `behavior` counts |
+| --- | --- | --- |
+| Both trees gave outcomes, and a test fails on the job's tree that did not fail on the base (newly failing, or added and failing) | `fail` | the diff |
+| Both trees gave outcomes, and no such test | `pass`: removed and newly skipped tests are counted, not failed | the diff |
+| The job's tree's check failed (an exit code outside `error_exit`, or a signal) and left no report that parses: the tree does not build | `fail` | zero |
+| The job names no base; no `test` check with a report matched; the base tree gave no outcomes; a check stopped or never started; a report missing or refused after exit 0 or an `error_exit` code | `error` | zero |
+
+The note says which. A pair gets no finer objects. A test name that a reader would refuse in the predicate (over 256 bytes, or with a control character) is listed cut, with its control characters replaced, and ends in `…` and 16 hex digits of the full name's SHA-256, so two tests are never listed alike. When the 50 names would make the envelope larger than 64 KiB, fewer are listed. Neither case changes a count.
+
+The full list is the object's `behavioral-diff.json` artifact (media type `application/vnd.reef.behavioral-diff+json`), whose digest the object signs, with every name in full:
+
+```json
+{
+  "format": 1,
+  "tree": "<the job's tree>",
+  "target": "crates/reef-lib",
+  "behavior": { "baseTree": "…", "tests": 414, "baseTests": 412, "newlyFailing": 1, "…": "…",
+                "changes": [{ "test": "reef-lib::jj_writes::…", "before": "pass", "after": "fail" }] }
+}
+```
+
+`reef evidence show` prints the command that reads it.
+
+The base tree's outcomes are kept in `<work>/outcomes/`, one file per base tree, target and configuration: the key is the SHA-256 of the executor's version, the repository, the base tree, the pair's target, the declaration digests of the executor's own `test` checks with a report, `[repository] checks`, `max_repository_network`, the target pattern and the sandbox kind. The base tree's own `reef-checks.toml` is fixed by its tree id. A kept run skips the base's layout and checks, so every proposal on the same parent, and every batch on the same destination head, runs the base once. Only a complete run is kept: every check ended on its own and every report parsed, at most 8 MiB. `[run] base_outcomes` (default 64, at most 4,096) bounds the files, and the least recently used are removed after each job; `0` keeps none. A flaky base test's result stands until the base moves (S-341); set `base_outcomes = 0` where that matters.
+
+Each object's annotations add `base`:
+
+```json
+"base": {
+  "tree": "<base_tree_id>", "commit": "<base_commit_id>",
+  "cached": false,
+  "checks": [{ "name": "crate", "source": "repository", "declaration": "<SHA-256>", "exit": 0, "…": "…" }],
+  "repository_checks": "<SHA-256 of the base tree's reef-checks.toml, when a check came from it>"
+}
+```
+
+With `cached: true` the `checks` are those of the run that was kept.
 
 ## Getting the tree
 
@@ -293,8 +342,10 @@ A key the executor can't get (no linked identity, a revoked identity, a refused 
   lock                      held for as long as the executor runs: two executors never share a work directory
   blobs/                    the verified blob cache
   caches/<repo>/<check>/    caches of cache = true checks
+  outcomes/<key>.json       base trees' outcomes, kept for behavioral diffs
   jobs/<job>-<attempt>/     mode 0700, removed when the job ends (unless --keep-work)
     tree/                   the checked tree; the check's working directory
+    base/                   a behavioral diff's base tree, when its outcomes were not kept
     home/  tmp/             the check's HOME and TMPDIR
     out/                    logs, never visible to a check
 ```
@@ -316,7 +367,7 @@ lease = "60s"                       # 15s to 10m
 
 [repository]
 checks = "allow"                    # allow | deny: read reef-checks.toml at the job's tree
-kinds = ["build", "lint", "test"]   # kinds claimed for repository-declared checks
+kinds = ["behavioral-diff", "build", "lint", "test"]   # kinds claimed for repository-declared checks
 
 [declarations]
 target_pattern = '^[A-Za-z0-9._/:@+=-]{1,512}$'
@@ -341,6 +392,7 @@ max_repository_network = "none"     # none | loopback | full
 max_log = "16MiB"
 max_artifact = "64MiB"
 kill_grace = "10s"
+base_outcomes = 64                  # base outcomes kept for behavioral diffs; 0 keeps none
 
 [[check]]                           # the executor's own checks, as above, plus cache = true
 ```
