@@ -89,6 +89,33 @@ pub fn claim() -> Claim {
     }
 }
 
+/// The format's example `behavior` (R3.22): 414 tests against 412, one
+/// newly failing, one newly passing, three added, one removed.
+pub fn behavior_value() -> Value {
+    json!({
+        "baseTree": TREE,
+        "tests": 414, "baseTests": 412,
+        "newlyFailing": 1, "newlyPassing": 1, "newlySkipped": 0,
+        "added": 3, "removed": 1, "unchanged": 409,
+        "changes": [
+            {"test": "reef-lib::jj_writes::tree_files_lists_what_the_filter_keeps", "before": "pass", "after": "fail"},
+            {"test": "reef-lib::jj_writes::old_listing", "before": "pass", "after": "absent"}
+        ],
+        "changesTotal": 6
+    })
+}
+
+/// A `behavioral-diff` statement with [`behavior_value`] after `change`,
+/// signed.
+fn behavioral(change: impl FnOnce(&mut Value)) -> Vec<u8> {
+    signed_with(|statement| {
+        statement["predicate"]["kind"] = json!("behavioral-diff");
+        let mut behavior = behavior_value();
+        change(&mut behavior);
+        statement["predicate"]["behavior"] = behavior;
+    })
+}
+
 /// The claim's statement as a JSON value, to change before signing.
 pub fn statement_value() -> Value {
     serde_json::to_value(claim().statement(&tree()).unwrap()).unwrap()
@@ -367,6 +394,57 @@ pub fn refusals() -> Vec<Fixture> {
             "annotations-not-object",
             signed_with(predicate("annotations", json!(["ci-7"]))),
             Check("predicate", Some("annotations")),
+        ),
+        (
+            "behavior-on-test",
+            signed_with(predicate("behavior", behavior_value())),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-base",
+            behavioral(|b| b["baseTree"] = json!(&TREE[..39])),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-sum",
+            behavioral(|b| b["tests"] = json!(415)),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-total",
+            behavioral(|b| b["changesTotal"] = json!(7)),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-51",
+            behavioral(|b| {
+                *b = json!({
+                    "baseTree": TREE,
+                    "tests": 51, "baseTests": 51,
+                    "newlyFailing": 51, "newlyPassing": 0, "newlySkipped": 0,
+                    "added": 0, "removed": 0, "unchanged": 0,
+                    "changes": (0..51)
+                        .map(|n| json!({"test": format!("t{n:02}"), "before": "pass", "after": "fail"}))
+                        .collect::<Vec<_>>(),
+                    "changesTotal": 51
+                });
+            }),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-name-257",
+            behavioral(|b| b["changes"][0]["test"] = json!("t".repeat(257))),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-same-state",
+            behavioral(|b| b["changes"][0]["after"] = json!("pass")),
+            Check("predicate", Some("behavior")),
+        ),
+        (
+            "behavior-float",
+            behavioral(|b| b["newlyFailing"] = json!(1.5)),
+            Check("predicate", Some("behavior")),
         ),
     ]
     .into_iter()

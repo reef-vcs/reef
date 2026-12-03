@@ -150,10 +150,96 @@ pub struct Predicate {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 64))]
     pub artifacts: Vec<ResourceDescriptor>,
+    /// A behavioral diff's outcome changes (R3.22); only on kind
+    /// `behavioral-diff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<Behavior>,
     /// The producer's own data. Reef never reads it and never defines a
     /// field in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Map<String, Value>>,
+    /// Fields a later Reef added that this one does not know.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+/// A test's state in one tree's report (R3.22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(rename = "evidence.TestState")]
+pub enum TestState {
+    /// It ran and passed.
+    Pass,
+    /// It failed: a `JUnit` `<failure>` or `<error>`.
+    Fail,
+    /// It was skipped.
+    Skip,
+    /// It is not in that tree's report.
+    Absent,
+}
+
+impl TestState {
+    /// The predicate's value: `pass`, `fail`, `skip` or `absent`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TestState::Pass => "pass",
+            TestState::Fail => "fail",
+            TestState::Skip => "skip",
+            TestState::Absent => "absent",
+        }
+    }
+}
+
+/// One test whose state differs between the base tree and the tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "evidence.TestChange")]
+pub struct TestChange {
+    /// The test's id in its report, 1 to 256 bytes with no control
+    /// characters.
+    #[schemars(length(min = 1, max = 256))]
+    pub test: String,
+    /// Its state on the base tree.
+    pub before: TestState,
+    /// Its state on the tree; never `before`, and not `absent` when
+    /// `before` is.
+    pub after: TestState,
+}
+
+/// A behavioral diff's outcome changes (R3.22): every test in either
+/// tree's report falls in exactly one of `newlyFailing`, `newlyPassing`,
+/// `newlySkipped`, `unchanged`, `added` and `removed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "evidence.Behavior")]
+pub struct Behavior {
+    /// The tree the outcomes are compared against: 40 or 64 lowercase hex
+    /// digits.
+    #[schemars(regex(pattern = r"^([0-9a-f]{40}|[0-9a-f]{64})$"))]
+    pub base_tree: String,
+    /// The tests in the tree's report.
+    pub tests: u32,
+    /// The tests in the base tree's report.
+    pub base_tests: u32,
+    /// Tests that fail on the tree and did not on the base.
+    pub newly_failing: u32,
+    /// Tests that pass on the tree and did not on the base.
+    pub newly_passing: u32,
+    /// Tests skipped on the tree and not on the base.
+    pub newly_skipped: u32,
+    /// Tests absent from the base's report.
+    pub added: u32,
+    /// Tests absent from the tree's report.
+    pub removed: u32,
+    /// Tests in the same state on both.
+    pub unchanged: u32,
+    /// The first changed tests, most important first: newly failing,
+    /// removed, newly skipped, newly passing, added; by name within each.
+    /// At most 50; the full list is the object's artifact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 50))]
+    pub changes: Vec<TestChange>,
+    /// How many tests changed: every category but `unchanged`.
+    pub changes_total: u32,
     /// Fields a later Reef added that this one does not know.
     #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
@@ -293,13 +379,27 @@ impl Claim {
     /// kind or target the checker would refuse), so a claim never signs
     /// what [`crate::Verified::check`] refuses.
     pub fn statement(&self, tree: &TreeDigest) -> Result<Statement, Invalid> {
-        let statement = self.unchecked_statement(tree)?;
+        self.statement_with(tree, None)
+    }
+
+    /// [`Claim::statement`] with a behavioral diff's `behavior` (R3.22),
+    /// checked as every reader checks it.
+    pub fn statement_with(
+        &self,
+        tree: &TreeDigest,
+        behavior: Option<&Behavior>,
+    ) -> Result<Statement, Invalid> {
+        let statement = self.unchecked_statement(tree, behavior)?;
         let payload = serde_json::to_vec(&statement).unwrap_or_default();
         crate::verify::parse_statement(&payload)?;
         Ok(statement)
     }
 
-    fn unchecked_statement(&self, tree: &TreeDigest) -> Result<Statement, Invalid> {
+    fn unchecked_statement(
+        &self,
+        tree: &TreeDigest,
+        behavior: Option<&Behavior>,
+    ) -> Result<Statement, Invalid> {
         Ok(Statement {
             type_: STATEMENT_TYPE.to_owned(),
             subject: vec![ResourceDescriptor {
@@ -327,6 +427,7 @@ impl Claim {
                         annotations: None,
                     })
                     .collect(),
+                behavior: behavior.cloned(),
                 annotations: (!self.annotations.is_empty()).then(|| self.annotations.clone()),
                 unknown: BTreeMap::new(),
             },
@@ -336,13 +437,32 @@ impl Claim {
     /// The payload: the statement as compact JSON, keys in the order of the
     /// format's example, with no trailing newline.
     pub fn payload(&self, tree: &TreeDigest) -> Result<Vec<u8>, Invalid> {
+        self.payload_with(tree, None)
+    }
+
+    /// [`Claim::payload`] with a behavioral diff's `behavior` (R3.22).
+    pub fn payload_with(
+        &self,
+        tree: &TreeDigest,
+        behavior: Option<&Behavior>,
+    ) -> Result<Vec<u8>, Invalid> {
         // A struct of strings, maps of strings and JSON values always
         // serializes.
-        Ok(serde_json::to_vec(&self.statement(tree)?).unwrap_or_default())
+        Ok(serde_json::to_vec(&self.statement_with(tree, behavior)?).unwrap_or_default())
     }
 
     /// The claim about `tree`, signed by `key`.
     pub fn sign(&self, tree: &TreeDigest, key: &SigningKey) -> Result<Envelope, Invalid> {
-        Ok(key.sign(PAYLOAD_TYPE, &self.payload(tree)?))
+        self.sign_with(tree, None, key)
+    }
+
+    /// [`Claim::sign`] with a behavioral diff's `behavior` (R3.22).
+    pub fn sign_with(
+        &self,
+        tree: &TreeDigest,
+        behavior: Option<&Behavior>,
+        key: &SigningKey,
+    ) -> Result<Envelope, Invalid> {
+        Ok(key.sign(PAYLOAD_TYPE, &self.payload_with(tree, behavior)?))
     }
 }

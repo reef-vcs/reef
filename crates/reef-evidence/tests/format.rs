@@ -15,7 +15,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::{Expect, KEY_ID, PKCS8_V1_PEM, TREE, claim, key, refusals, signed, spki, tree};
 use reef_evidence::keys::{PKCS8_V1_PREFIX, SMALL_ORDER, SPKI_PREFIX};
 use reef_evidence::{
-    Invalid, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, Statement, Verified, pae,
+    Behavior, Claim, Invalid, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, Statement,
+    TestState, Verified, pae,
 };
 use serde_json::{Value, json};
 
@@ -379,4 +380,50 @@ fn schema_matches_the_types() {
             Some("predicate")
         );
     }
+}
+
+#[test]
+fn a_behavior_round_trips() {
+    let behavior: Behavior = serde_json::from_value(common::behavior_value()).unwrap();
+    let claim = Claim {
+        kind: reef_evidence::BEHAVIORAL_DIFF.into(),
+        ..claim()
+    };
+    let envelope = claim.sign_with(&tree(), Some(&behavior), &key()).unwrap();
+    let verified = Verified::check(&envelope.to_bytes(), &spki()).unwrap();
+    assert_eq!(
+        verified.statement.predicate.behavior.as_ref(),
+        Some(&behavior)
+    );
+    assert_eq!(
+        verified
+            .statement
+            .predicate
+            .behavior
+            .as_ref()
+            .unwrap()
+            .changes[0]
+            .after,
+        TestState::Fail
+    );
+
+    // Without a behavior, the payload is the one every claim had before.
+    assert_eq!(
+        claim.payload(&tree()).unwrap(),
+        claim.payload_with(&tree(), None).unwrap()
+    );
+    assert!(
+        !String::from_utf8(claim.payload(&tree()).unwrap())
+            .unwrap()
+            .contains("\"behavior\"")
+    );
+
+    // A field a later Reef adds inside behavior is kept.
+    let mut later = common::behavior_value();
+    later["flaky"] = json!(2);
+    let later: Behavior = serde_json::from_value(later).unwrap();
+    assert_eq!(later.unknown.get("flaky"), Some(&json!(2)));
+    let envelope = claim.sign_with(&tree(), Some(&later), &key()).unwrap();
+    let verified = Verified::check(&envelope.to_bytes(), &spki()).unwrap();
+    assert_eq!(verified.statement.predicate.behavior, Some(later));
 }
