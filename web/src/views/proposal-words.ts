@@ -198,8 +198,7 @@ export function earlierWords(version: PolicyEarlierVersion, rules: PolicyRuleRes
   if (kinds.length > 0) {
     counts = `Counts here: ${kinds.join(", ")}.`;
   } else if (version.rules.some((rule) => rule.applies)) {
-    counts =
-      "Its sign-offs and checks could count here; this tree already decides what they would.";
+    counts = "Its rules apply, but nothing from it counts here.";
   } else if (stopped?.why === "moved") {
     counts = `Its sign-offs and checks do not count here: ${stopped.path} changed.`;
   } else if (stopped && EARLIER_WHY_WORDS[stopped.why]) {

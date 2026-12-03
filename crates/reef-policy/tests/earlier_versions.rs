@@ -688,3 +688,72 @@ fn one_version_per_tree() {
         [("signoff", "reviewed", "k1", "rebased")]
     );
 }
+
+// Review round: presence gates only a pass, so a person's fail without a
+// touch still decides for them.
+#[test]
+fn a_fail_without_presence_still_decides() {
+    let verified = policy(&format!(
+        "{}\n[passkeys]\nbob = [{{ fingerprint = \"{}\", origin = \"http://reef.localhost:17333\" }}]\n",
+        POLICY.replace(
+            "identities = [\"bob\", \"dave\"]",
+            "identities = [\"bob\", \"dave\"]\npresence = \"user_verified\"",
+        ),
+        "0".repeat(64)
+    ));
+    let mut touched = signoff("s1", "bob");
+    touched.key.presence = "user_verified".to_owned();
+    touched.key.passkey = "0".repeat(64);
+    touched.key.passkey_origin = "http://0123456789abcdef.reef.localhost:17333".to_owned();
+    let alone = verified.evaluate(&gate(
+        &["src/lib.rs"],
+        Vec::new(),
+        version(&[], vec![touched.clone()]),
+    ));
+    assert_eq!(
+        rule(&alone, "review").status,
+        Status::Satisfied,
+        "{alone:#?}"
+    );
+
+    let mut fail = signoff("s2", "bob");
+    "fail".clone_into(&mut fail.result);
+    fail.added_at = 5_000;
+    let evaluation = verified.evaluate(&gate(
+        &["src/lib.rs"],
+        vec![fail],
+        version(&[], vec![touched.clone()]),
+    ));
+    let review = rule(&evaluation, "review");
+    assert_eq!(review.status, Status::Unsatisfied, "{review:#?}");
+    assert_eq!(review.transferred, Vec::new());
+
+    // Across versions too: a newer pass without the presence does not stop
+    // the touched one, and a newer fail without it does.
+    for (result, status) in [("pass", Status::Satisfied), ("fail", Status::Unsatisfied)] {
+        let mut newer = signoff("s4", "bob");
+        result.clone_into(&mut newer.result);
+        newer.added_at = 5_000;
+        let mut input = gate(&["src/lib.rs"], Vec::new(), version(&[], vec![newer]));
+        let mut older = version(&[], vec![touched.clone()]);
+        "k0".clone_into(&mut older.commit);
+        "c0".clone_into(&mut older.tree);
+        input.earlier.push(older);
+        let evaluation = verified.evaluate(&input);
+        assert_eq!(rule(&evaluation, "review").status, status, "{result}");
+    }
+
+    // A pass without the presence neither counts nor decides.
+    let mut untouched = signoff("s3", "bob");
+    untouched.added_at = 5_000;
+    let evaluation = verified.evaluate(&gate(
+        &["src/lib.rs"],
+        vec![untouched],
+        version(&[], vec![touched]),
+    ));
+    assert_eq!(
+        rule(&evaluation, "review").status,
+        Status::Satisfied,
+        "{evaluation:#?}"
+    );
+}

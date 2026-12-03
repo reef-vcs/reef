@@ -542,14 +542,22 @@ fn declared_match(policy: &Policy, set: &Attestor, e: &Evidence) -> bool {
         && (set.allow_self || !e.from_self)
 }
 
-/// Whether `e` is of a kind `spec` counts, from a signer `spec` accepts,
-/// whatever its result: a person's verdict on the tree it is about.
-fn is_signer(policy: &Policy, spec: &Signoff, e: &Evidence) -> bool {
+/// Whether `e` is of a kind `spec` counts, from a person among its
+/// members, whatever its result or presence: that person's verdict on the
+/// tree it is about.
+fn is_signer(spec: &Signoff, e: &Evidence) -> bool {
     spec.kinds.contains(&e.kind)
         && e.key.status == "bound"
         && e.key.actor == "human"
         && e.key.identity_kind == "person"
         && spec.members.contains(&e.key.identity_id, &e.key.identity)
+}
+
+/// Whether `e`, a signer's verdict, is a sign-off `spec` counts: a pass,
+/// with the presence it asks for. Presence gates only a pass: a fail can
+/// only take approval away.
+fn is_signoff(policy: &Policy, spec: &Signoff, e: &Evidence) -> bool {
+    e.result == "pass"
         && policy
             .presence(&e.key)
             .is_some_and(|presence| presence >= spec.presence)
@@ -1283,7 +1291,10 @@ impl Policy {
             }))
             .collect();
         let counts = |e: &Evidence| {
-            !e.attestors.is_empty() || signoffs.iter().any(|spec| is_signer(self, spec, e))
+            !e.attestors.is_empty()
+                || signoffs.iter().any(|spec| {
+                    is_signer(spec, e) && (e.result != "pass" || is_signoff(self, spec, e))
+                })
         };
         // R3.48: an earlier version's objects have a budget of their own, so
         // they never push the judged tree's out of view; past it, none is
@@ -2036,15 +2047,19 @@ fn signed(
         (key, shown)
     };
     let mut signers: BTreeMap<String, (String, String)> = BTreeMap::new();
-    // R3.48: a person with a verdict of their own on the judged tree, pass
-    // or fail, is judged there; an earlier version counts only for the rest,
-    // and only when their newest verdict across the allowed versions passes.
+    // R3.48: a person with a verdict of their own on the judged tree (a fail,
+    // or a pass the rule counts) is judged there; an earlier version counts
+    // only for the rest, and only when their newest such verdict across the
+    // allowed versions is a counted pass.
     let mut decided: BTreeSet<String> = BTreeSet::new();
     for e in &evaluator.input.evidence {
-        if Source::Judged.holds(e) && is_signer(policy, spec, e) {
+        if Source::Judged.holds(e) && is_signer(spec, e) {
             let (key, shown) = identity(e);
-            decided.insert(key.clone());
-            if e.result == "pass" {
+            let counted = is_signoff(policy, spec, e);
+            if counted || e.result != "pass" {
+                decided.insert(key.clone());
+            }
+            if counted {
                 signers.entry(key).or_insert((shown, e.id.clone()));
             }
         }
@@ -2058,11 +2073,15 @@ fn signed(
         else {
             continue;
         };
-        if !is_signer(policy, spec, e) {
+        if !is_signer(spec, e) {
             continue;
         }
         let (key, shown) = identity(e);
-        if decided.insert(key.clone()) && e.result == "pass" {
+        let counted = is_signoff(policy, spec, e);
+        if !counted && e.result == "pass" {
+            continue;
+        }
+        if decided.insert(key.clone()) && counted {
             signers.insert(key, (shown, e.id.clone()));
             carried.push((e, rule));
         }
