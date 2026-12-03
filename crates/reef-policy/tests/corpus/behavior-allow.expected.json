@@ -1,5 +1,5 @@
 {
-  "cost": 38,
+  "cost": 48,
   "decision": "allow",
   "diagnostics": [],
   "input": {
@@ -112,8 +112,20 @@
       "paths_total": 0,
       "signoff": null,
       "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "signoff",
+      "message": "",
+      "missing": [],
+      "name": "no-behavior-base",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
     }
   ],
-  "sha256": "0fb1db863cac94a371783c5a4c0eb2be29f59b2e81607e18e9f987a770b29509",
+  "sha256": "986d03e96dcbc68a9012337323bc633cc840dc4b1eab03ebb660c60526dd2bca",
   "version": 1
 }

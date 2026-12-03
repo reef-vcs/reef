@@ -15,9 +15,16 @@ actors = ["executor"]
 name = "behavior"
 kinds = ["behavioral-diff"]
 attestors = ["ci"]
+when = 'size(change.parents) == 1'
 
 [[signoff]]
 name = "tests-removed"
 paths = ["**"]
 when = 'evidence.exists(e, e.kind == "behavioral-diff" && "ci" in e.attestors && e.behavior.removed + e.behavior.newly_skipped > 0)'
+groups = ["maintainers"]
+
+[[signoff]]
+name = "no-behavior-base"
+paths = ["**"]
+when = 'size(change.parents) != 1'
 groups = ["maintainers"]

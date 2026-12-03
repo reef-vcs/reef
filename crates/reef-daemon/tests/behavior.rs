@@ -890,10 +890,7 @@ async fn a_merge_is_not_asked_for() {
     let m = merge_of(client, &repo, &main.commit_id, &old.commit_id).await;
     propose(client, &repo.id, &m).await;
     let needs = status_until(client, &repo.id, &m, v1::AutomaticState::Needs).await;
-    assert!(
-        needs.message.contains("size(change.parents) == 1"),
-        "{needs:#?}"
-    );
+    assert!(needs.message.contains("sign-off instead"), "{needs:#?}");
     assert_eq!(needs.missing[0].kind, KIND, "{needs:#?}");
     let found = jobs(client, &repo.id).await;
     assert!(found.is_empty(), "{found:#?}");

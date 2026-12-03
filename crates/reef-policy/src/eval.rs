@@ -1387,7 +1387,9 @@ impl Policy {
                 message: "behavioral-diff compares against a single parent; this change has \
                           none with a resolved tree (a merge, a change on the root, or a \
                           conflicted parent), so no behavioral-diff evidence counts for it: \
-                          scope the rule with a `when` such as 'size(change.parents) == 1'"
+                          rebase it onto one parent or resolve its parent's conflict; a policy \
+                          that lets merges land without one must ask a person's sign-off \
+                          instead (docs/policy.md)"
                     .to_owned(),
                 ..Diagnostic::default()
             });

@@ -16,7 +16,10 @@
       }
     ],
     "lines_added": 3,
-    "lines_removed": 1
+    "lines_removed": 1,
+    "parents": [
+      "p1"
+    ]
   },
   "behavior_base": "b1",
   "evidence": [

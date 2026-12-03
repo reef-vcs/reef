@@ -444,10 +444,20 @@ fn behavior_refusals_say_why() {
         ("behavior-name-control", "control characters"),
         ("behavior-same-state", "both pass"),
         ("behavior-null", "not a JSON object"),
-        ("behavior-listed", "listed as newlySkipped"),
+        ("behavior-listed", "newlySkipped is 0, but 1 listed changes"),
         ("behavior-twice", "listed twice"),
         ("behavior-float", "newlyFailing is not a whole number"),
     ];
+    // The largest count is accepted.
+    let most = common::signed_with(|s| {
+        s["predicate"]["kind"] = json!("behavioral-diff");
+        let mut b = common::behavior_value();
+        b["unchanged"] = json!(reef_evidence::MAX_BEHAVIOR_COUNT - 5);
+        b["tests"] = json!(reef_evidence::MAX_BEHAVIOR_COUNT);
+        b["baseTests"] = json!(reef_evidence::MAX_BEHAVIOR_COUNT - 2);
+        s["predicate"]["behavior"] = b;
+    });
+    Verified::check(&most, &spki()).expect("a count of exactly the cap verifies");
     let fixtures = refusals();
     for (file, message) in why {
         let fixture = fixtures.iter().find(|f| f.file == file).unwrap();

@@ -28,8 +28,8 @@ Evidence binds to one tree (ADR 0055); a diff is about two. Nothing carried a ba
 
 - A behavioral diff runs the suite twice; the executor's cache of base outcomes makes it once per base in the common case, at the cost that a flaky base result stands until the base moves.
 - A CI system that signs diffs by hand must sign against the change's parent; one that diffs against the trunk is rejected `other_base`, and the rejection says so.
-- A merge gets no diff that counts. A repository that requires the kind scopes the rule (`when = 'size(change.parents) == 1'`) if merges must land; `reef job submit --base` still runs one for a person to read.
-- `[[transfer]]` of `behavioral-diff` applies only when a member's parent is the destination's head; then the member's own diff stands for the combined tree, as any transferred verdict does.
+- A merge gets no diff that counts. A repository that requires the kind and must land merges scopes the rule to single-parent changes and asks a person's sign-off for the rest (`docs/policy.md`'s recipe); scoping the rule alone would let an agent skip the diff by making its change a merge (found in review). `reef job submit --base` still runs a diff for a person to read.
+- `[[transfer]]` of `behavioral-diff` applies only to a member's diff against the destination head's tree; it then stands for the combined tree, as any transferred verdict does.
 - Policies that read `e.behavior` are `invalid_policy` to an older daemon, as every new input field is.
 
 ## Alternatives

@@ -202,22 +202,31 @@ fn cel_sees_only_a_diff_against_the_base() {
     assert_eq!(kept(&no_base), Status::Unsatisfied);
 }
 
-// Review finding 1: a merge has no base, so nothing counts for it; the
-// diagnostic's advice, a `when` over the parents, lets it land.
+// Review finding 1: a merge has no base, so nothing counts for it. The
+// docs' merge recipe scopes the rule and asks a person instead, so a change
+// shaped as a merge never lands on nobody's word.
 #[test]
-fn a_when_over_the_parents_exempts_a_merge() {
-    let scoped = POLICY.replace(
+fn a_merge_under_the_recipe_needs_a_person() {
+    let recipe = POLICY.replace(
         "attestors = [\"ci\"]\n",
         "attestors = [\"ci\"]\nwhen = 'size(change.parents) == 1'\n",
-    );
+    ) + "\n[[signoff]]\nname = \"no-behavior-base\"\npaths = [\"**\"]\nwhen = 'size(change.parents) != 1'\nidentities = [\"alice\"]\n";
     let mut merge = input("", vec![pass("t", "test", 1_000, "")]);
     merge.change.parents = vec!["p1".to_owned(), "p2".to_owned()];
-    let evaluation = policy(&scoped).evaluate(&merge);
-    assert_eq!(evaluation.decision, Decision::Allow, "{evaluation:#?}");
+    let evaluation = policy(&recipe).evaluate(&merge);
+    assert_eq!(evaluation.decision, Decision::Block, "{evaluation:#?}");
     assert_eq!(rule(&evaluation, "behavior").status, Status::NotApplicable);
-    assert!(
-        evaluation.diagnostics.is_empty(),
-        "{:#?}",
-        evaluation.diagnostics
+    assert_eq!(
+        rule(&evaluation, "no-behavior-base").status,
+        Status::Unsatisfied
+    );
+
+    let mut single = input("b1", vec![pass("t", "test", 1_000, "")]);
+    single.change.parents = vec!["p1".to_owned()];
+    let evaluation = policy(&recipe).evaluate(&single);
+    assert_eq!(kinds_missing(rule(&evaluation, "behavior")), [KIND]);
+    assert_eq!(
+        rule(&evaluation, "no-behavior-base").status,
+        Status::NotApplicable
     );
 }
