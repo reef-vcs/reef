@@ -480,6 +480,9 @@ pub(crate) fn scientific(n: u64) -> String {
 
 pub(crate) struct Evaluator {
     pub(crate) input: Input,
+    /// Each earlier object taken into `input.evidence`, by id: the index in
+    /// `input.earlier` of the version that offered it (R3.48).
+    earlier_of: BTreeMap<String, usize>,
     sizes: Sizes,
     context: Context<'static, 'static>,
     total: u64,
@@ -662,7 +665,8 @@ enum Source<'a> {
     Judged,
     /// On this submitted tree, offered for transfer.
     Transfer(&'a str),
-    Earlier(&'a BTreeMap<String, String>),
+    /// On an earlier version, an object a `from = "earlier"` rule carries.
+    Earlier(&'a BTreeMap<String, Carry>),
 }
 
 impl Source<'_> {
@@ -671,7 +675,7 @@ impl Source<'_> {
         match self {
             Source::Judged => e.transferred_from.is_empty(),
             Source::Transfer(tree) => !tree.is_empty() && e.transferred_from == tree,
-            Source::Earlier(trees) => trees.contains_key(&e.transferred_from),
+            Source::Earlier(allowed) => allowed.contains_key(&e.id),
         }
     }
 }
@@ -695,20 +699,29 @@ impl Edit {
     }
 }
 
+/// What the `from = "earlier"` rules made of the versions (R3.48).
 #[derive(Default)]
 struct Versions {
-    allowed: BTreeMap<String, BTreeMap<String, String>>,
-    of_tree: BTreeMap<String, (String, Edit)>,
+    /// Each earlier object a rule carries, by evidence id.
+    allowed: BTreeMap<String, Carry>,
     report: Vec<EarlierVersion>,
+}
+
+/// The rule that carries an earlier object, and the version that offered
+/// it: the one it was given on.
+struct Carry {
+    rule: String,
+    commit: String,
+    edit: Edit,
 }
 
 impl Versions {
     fn record(&self, kind: &str, evidence: &Evidence, rule: &str) -> Transferred {
         let (commit, edit) = self
-            .of_tree
-            .get(&evidence.transferred_from)
-            .map_or((String::new(), ""), |(commit, edit)| {
-                (commit.clone(), edit.as_str())
+            .allowed
+            .get(&evidence.id)
+            .map_or((String::new(), ""), |carry| {
+                (carry.commit.clone(), carry.edit.as_str())
             });
         Transferred {
             kind: kind.to_owned(),
@@ -789,8 +802,12 @@ impl Facts {
     }
 }
 
+/// The versions an evaluation reads, by index: the first
+/// [`crate::MAX_EARLIER`], one per commit, none at the judged commit or
+/// tree. Two versions may share a tree with different diffs, so each keeps
+/// its own objects and verdicts.
 fn earlier_versions(input: &Input) -> Vec<usize> {
-    let mut trees = BTreeSet::new();
+    let mut commits = BTreeSet::new();
     input
         .earlier
         .iter()
@@ -798,8 +815,8 @@ fn earlier_versions(input: &Input) -> Vec<usize> {
         .take(crate::MAX_EARLIER)
         .filter(|(_, version)| {
             version.commit != input.change.commit
-                && (version.tree.is_empty()
-                    || (version.tree != input.change.tree && trees.insert(version.tree.as_str())))
+                && (version.tree.is_empty() || version.tree != input.change.tree)
+                && commits.insert(version.commit.as_str())
         })
         .map(|(at, _)| at)
         .collect()
@@ -1116,6 +1133,7 @@ impl Policy {
             e.transferred_from.clear();
         }
         let offered = std::mem::take(&mut input.transfer.evidence);
+        let mut earlier_of = BTreeMap::new();
         if !input.transfer.tree.is_empty() {
             let kinds = self.transfer_kinds();
             let known: BTreeSet<String> = input.evidence.iter().map(|e| e.id.clone()).collect();
@@ -1134,6 +1152,7 @@ impl Policy {
                 for mut e in std::mem::take(&mut version.evidence) {
                     if kinds.binary_search(&e.kind).is_ok() && known.insert(e.id.clone()) {
                         e.transferred_from.clone_from(&tree);
+                        earlier_of.insert(e.id.clone(), at);
                         input.evidence.push(e);
                     }
                 }
@@ -1209,6 +1228,7 @@ impl Policy {
             diagnostics: Vec::new(),
             input_problem: None,
             input,
+            earlier_of,
         };
 
         // Attestor sets: the declared keys first, then each set's `when`,
@@ -1528,6 +1548,9 @@ impl Policy {
             self.rules_from(TransferFrom::Earlier).collect();
         let mut whens: Vec<Option<Result<bool, String>>> = vec![None; rules.len()];
         let problem = evaluator.input_problem.is_some();
+        // Per version read: each kind's first rule that applies to it.
+        let mut carries: BTreeMap<usize, BTreeMap<&str, &str>> = BTreeMap::new();
+        let mut read: BTreeMap<usize, (String, Edit)> = BTreeMap::new();
         for at in earlier_versions(&evaluator.input) {
             let version = &evaluator.input.earlier[at];
             let commit = version.commit.clone();
@@ -1561,13 +1584,9 @@ impl Policy {
                     }
                 });
                 if why.is_none() {
+                    let kinds = carries.entry(at).or_default();
                     for kind in &rule.kinds {
-                        versions
-                            .allowed
-                            .entry(kind.clone())
-                            .or_default()
-                            .entry(tree.clone())
-                            .or_insert_with(|| rule.name.clone());
+                        kinds.entry(kind.as_str()).or_insert(rule.name.as_str());
                     }
                 }
                 let (why, path) = why.unwrap_or_default();
@@ -1578,11 +1597,7 @@ impl Policy {
                     path,
                 });
             }
-            if edit != Edit::Unread {
-                versions
-                    .of_tree
-                    .insert(tree.clone(), (commit.clone(), edit));
-            }
+            read.insert(at, (commit.clone(), edit));
             versions.report.push(EarlierVersion {
                 commit,
                 tree,
@@ -1595,6 +1610,23 @@ impl Policy {
                 edited_total: facts.edited_total,
                 rules: verdicts,
             });
+        }
+        for e in &evaluator.input.evidence {
+            let Some(at) = evaluator.earlier_of.get(&e.id) else {
+                continue;
+            };
+            let Some(rule) = carries.get(at).and_then(|kinds| kinds.get(e.kind.as_str())) else {
+                continue;
+            };
+            let (commit, edit) = &read[at];
+            versions.allowed.insert(
+                e.id.clone(),
+                Carry {
+                    rule: (*rule).to_owned(),
+                    commit: commit.clone(),
+                    edit: *edit,
+                },
+            );
         }
         versions
     }
@@ -1741,22 +1773,15 @@ impl Policy {
                                 continue;
                             }
                         }
-                        if let Some(trees) = versions.allowed.get(kind.as_str()) {
-                            let offered = Self::newest(
-                                evaluator,
-                                require,
+                        let source = Source::Earlier(&versions.allowed);
+                        let offered = Self::newest(evaluator, require, kind, target, source);
+                        if let Some(evidence) = offered.filter(|e| e.result == "pass") {
+                            verdicts.push(Verdict {
                                 kind,
-                                target,
-                                Source::Earlier(trees),
-                            );
-                            if let Some(evidence) = offered.filter(|e| e.result == "pass") {
-                                verdicts.push(Verdict {
-                                    kind,
-                                    evidence,
-                                    transfer: Some(&trees[&evidence.transferred_from]),
-                                });
-                                continue;
-                            }
+                                evidence,
+                                transfer: Some(&versions.allowed[&evidence.id].rule),
+                            });
+                            continue;
                         }
                         let missing = self.missing(evaluator, require, kind, target);
                         result.missing.push(missing);
@@ -2066,11 +2091,7 @@ fn signed(
     }
     let mut carried: Vec<(&Evidence, &str)> = Vec::new();
     for e in evaluator.input.evidence.iter().rev() {
-        let Some(rule) = versions
-            .allowed
-            .get(e.kind.as_str())
-            .and_then(|trees| trees.get(&e.transferred_from))
-        else {
+        let Some(rule) = versions.allowed.get(&e.id).map(|carry| carry.rule.as_str()) else {
             continue;
         };
         if !is_signer(spec, e) {

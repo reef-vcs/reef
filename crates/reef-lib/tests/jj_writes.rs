@@ -1337,6 +1337,38 @@ async fn version_diff_compares_the_changes_own_paths() {
     );
 }
 
+// Review of #471 (N1): past the cap on differing paths, the version is
+// still compared, and only the differing list says it was cut.
+#[tokio::test]
+async fn version_diff_cuts_the_differing_paths_past_the_cap() {
+    use reef_lib::jj::land;
+
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let names: Vec<String> = (0..=land::MAX_COMPARED_PATHS)
+        .map(|n| format!("d{}/f{n}", n / 1000))
+        .collect();
+    let many: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "1")).collect();
+    let big = new_commit(&mut tx, &[], &many, "big").await;
+    let mut with_a = many.clone();
+    with_a.push(("a", "x"));
+    let old = new_commit(&mut tx, &[&big], &with_a, "x").await;
+    let new = new_commit(&mut tx, &[], &[("a", "x")], "x").await;
+    fx.commit(tx, "setup").await;
+    let diff = land::version_diff(&fx.head(), &hex(&old), &hex(&new), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(diff.edited.is_empty(), "{:?}", diff.edited);
+    assert!(diff.differing_cut);
+    assert_eq!(diff.differing.len(), land::MAX_COMPARED_PATHS);
+    let unasked = land::version_diff(&fx.head(), &hex(&old), &hex(&new), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!unasked.differing_cut);
+}
+
 // R3.19: the files of a tree below a filter's directories that its `keep`
 // accepts, and the cap.
 #[tokio::test(flavor = "multi_thread")]

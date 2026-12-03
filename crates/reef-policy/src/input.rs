@@ -260,7 +260,8 @@ pub struct Earlier {
     /// How many there are; more than `moved` holds when it was cut.
     pub moved_total: i64,
     /// The verified evidence on `tree` of the kinds `from = "earlier"`
-    /// rules name.
+    /// rules name that the daemon stored while this version was the
+    /// change's proposed commit.
     pub evidence: Vec<Evidence>,
 }
 

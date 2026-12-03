@@ -349,14 +349,16 @@ pub struct VersionDiff {
     /// The paths whose entry differs between the two trees; empty unless
     /// asked for.
     pub differing: BTreeSet<String>,
+    /// `differing` stopped at [`MAX_COMPARED_PATHS`]: more differ.
+    pub differing_cut: bool,
 }
 
 /// Compares `earlier`, a commit a change was proposed at, with `current`,
 /// its commit now (R3.48). `None` when `earlier` has no single tree (a
-/// conflict), when a diff passes [`MAX_COMPARED_PATHS`], or when the paths
-/// both diffs touch pass [`MAX_VERSION_PATHS`]. `differing` asks for the
-/// paths that differ between the two trees as well. A commit or tree that
-/// cannot be read is an error, never "unchanged".
+/// conflict), or when the paths both diffs touch pass
+/// [`MAX_VERSION_PATHS`]. `differing` asks for the paths that differ
+/// between the two trees as well, at most [`MAX_COMPARED_PATHS`]. A commit
+/// or tree that cannot be read is an error, never "unchanged".
 pub async fn version_diff(
     repo: &ReadonlyRepo,
     earlier: &CommitIdHex,
@@ -392,12 +394,14 @@ pub async fn version_diff(
         }
     }
     let mut changed = BTreeSet::new();
+    let mut differing_cut = false;
     if differing {
         let mut stream = old_tree.diff(&new_tree, &EverythingMatcher);
         while let Some(entry) = stream.next().await {
             entry.values?;
             if changed.len() >= MAX_COMPARED_PATHS {
-                return Ok(None);
+                differing_cut = true;
+                break;
             }
             changed.insert(entry.path.as_internal_file_string().to_owned());
         }
@@ -406,6 +410,7 @@ pub async fn version_diff(
         tree,
         edited,
         differing: changed,
+        differing_cut,
     }))
 }
 

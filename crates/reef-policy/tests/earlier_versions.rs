@@ -674,18 +674,81 @@ fn a_persons_newer_fail_stops_their_carry() {
 }
 
 // Review round: two versions on one tree are read once, as the newest.
+// Review of #471: two versions may share a tree with different diffs, so
+// each is read on its own, its objects count only through it, and the
+// record names the one that offered them.
 #[test]
-fn one_version_per_tree() {
-    let mut input = gate(&["src/lib.rs"], Vec::new(), version(&[], reviewed()));
-    let mut same = version(&[], Vec::new());
-    "k0".clone_into(&mut same.commit);
-    same.carried = true;
-    input.earlier.push(same);
+fn versions_at_one_tree_keep_their_own_objects() {
+    let at = |commit: &str, edited: &[&str], evidence: Vec<Evidence>| Earlier {
+        commit: commit.to_owned(),
+        ..version(edited, evidence)
+    };
+    let older_carried = |mut version: Earlier| {
+        version.carried = true;
+        version
+    };
+    let edits = |evaluation: &Evaluation| -> Vec<(String, String)> {
+        evaluation
+            .earlier
+            .iter()
+            .map(|v| (v.commit.clone(), v.edit.clone()))
+            .collect()
+    };
+
+    // The newer version at the reviewed tree reverted a base edit; the
+    // sign-off was given on the older one.
+    let mut input = gate(&["src/lib.rs"], Vec::new(), at("k1b", &[], Vec::new()));
+    input.earlier.push(at("k1a", &["b.txt"], reviewed()));
     let evaluation = evaluate(&input);
-    assert_eq!(evaluation.earlier.len(), 1);
+    assert_eq!(
+        rule(&evaluation, "review").status,
+        Status::Unsatisfied,
+        "{evaluation:#?}"
+    );
+    assert_eq!(carried(rule(&evaluation, "review")), []);
+    assert_eq!(carried(rule(&evaluation, "checks")), []);
+    assert_eq!(
+        edits(&evaluation),
+        [
+            ("k1b".to_owned(), "rebased".to_owned()),
+            ("k1a".to_owned(), "amended".to_owned())
+        ]
+    );
+
+    // Swapped: the older version is the unchanged one, and its objects
+    // carry under its own name.
+    let mut input = gate(
+        &["src/lib.rs"],
+        Vec::new(),
+        at("k1b", &["b.txt"], Vec::new()),
+    );
+    input
+        .earlier
+        .push(older_carried(at("k1a", &[], reviewed())));
+    let evaluation = evaluate(&input);
     assert_eq!(
         carried(rule(&evaluation, "review")),
-        [("signoff", "reviewed", "k1", "rebased")]
+        [("signoff", "reviewed", "k1a", "carried")]
+    );
+
+    // An object two versions offer belongs to the first that takes it.
+    let mut input = gate(&["src/lib.rs"], Vec::new(), at("k1b", &[], reviewed()));
+    input
+        .earlier
+        .push(older_carried(at("k1a", &[], reviewed())));
+    let evaluation = evaluate(&input);
+    assert_eq!(
+        carried(rule(&evaluation, "review")),
+        [("signoff", "reviewed", "k1b", "rebased")]
+    );
+
+    // One version per commit.
+    let mut input = gate(&["src/lib.rs"], Vec::new(), version(&[], reviewed()));
+    input.earlier.push(version(&["b.txt"], Vec::new()));
+    let evaluation = evaluate(&input);
+    assert_eq!(
+        edits(&evaluation),
+        [("k1".to_owned(), "rebased".to_owned())]
     );
 }
 

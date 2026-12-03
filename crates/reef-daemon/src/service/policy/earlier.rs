@@ -14,6 +14,25 @@ use crate::model::RepoId;
 pub(crate) struct Version {
     pub(crate) commit: String,
     pub(crate) carried: bool,
+    /// When it was the change's proposed commit toward the destination.
+    pub(crate) proposed: Vec<Period>,
+}
+
+/// From a transition's record until the next one's (`None`: still), in
+/// the daemon's milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Period {
+    from: i64,
+    until: Option<i64>,
+}
+
+impl Period {
+    /// Whether an object the daemon stored at `at` was given while this
+    /// period's version was the proposed one. An object stored in the same
+    /// millisecond as a record is after it.
+    fn holds(self, at: i64) -> bool {
+        at >= self.from && self.until.is_none_or(|until| at < until)
+    }
 }
 
 /// A move of the change to another commit within its round: the window's
@@ -75,12 +94,14 @@ pub(crate) fn versions(
             carry: false,
         });
     }
+    let named = |t: &TransitionRow| {
+        open.iter().any(|state| t.to_state == state.as_str())
+            && t.destination.as_deref().or(toward) == toward
+            && t.commit_id != commit
+    };
     let mut found: Vec<Version> = Vec::new();
     for (at, t) in window.iter().enumerate().rev() {
-        let named = open.iter().any(|state| t.to_state == state.as_str())
-            && t.destination.as_deref().or(toward) == toward
-            && t.commit_id != commit;
-        if !named || found.iter().any(|version| version.commit == t.commit_id) {
+        if !named(t) || found.iter().any(|version| version.commit == t.commit_id) {
             continue;
         }
         let carried = moves
@@ -90,9 +111,19 @@ pub(crate) fn versions(
         found.push(Version {
             commit: t.commit_id.clone(),
             carried,
+            proposed: Vec::new(),
         });
         if found.len() == reef_policy::MAX_EARLIER {
             break;
+        }
+    }
+    let recorded = |t: &TransitionRow| t.recorded_at.unwrap_or(t.created_at).0;
+    for (at, t) in window.iter().enumerate().filter(|(_, t)| named(t)) {
+        if let Some(version) = found.iter_mut().find(|v| v.commit == t.commit_id) {
+            version.proposed.push(Period {
+                from: recorded(t),
+                until: window.get(at + 1).map(recorded),
+            });
         }
     }
     found
@@ -131,7 +162,7 @@ pub(crate) async fn offer(
     let mut offered = Vec::with_capacity(versions.len());
     for (version, diff) in versions.into_iter().zip(compared) {
         let mut earlier = Earlier {
-            commit: version.commit,
+            commit: version.commit.clone(),
             carried: version.carried,
             ..Earlier::default()
         };
@@ -140,8 +171,12 @@ pub(crate) async fn offer(
                 if Some(diff.tree.as_str()) == tree {
                     continue;
                 }
-                let ((edited, edited_total), (moved, moved_total)) =
+                let ((edited, edited_total), (moved, mut moved_total)) =
                     policy.earlier_offer(diff.edited, diff.differing);
+                if diff.differing_cut {
+                    // Past the cap, any rule with `unchanged` is stopped.
+                    moved_total = i64::MAX;
+                }
                 earlier = Earlier {
                     tree: diff.tree,
                     complete: true,
@@ -165,6 +200,14 @@ pub(crate) async fn offer(
                     )
                     .await?
                     .evidence;
+                    // Only what was given on this version: another version
+                    // at the same tree may have had another diff.
+                    earlier.evidence.retain(|e| {
+                        version
+                            .proposed
+                            .iter()
+                            .any(|period| period.holds(e.added_at))
+                    });
                 }
             }
             Ok(None) => {}
@@ -382,5 +425,57 @@ mod tests {
         let found = versions(Some(&proposed), &nine, "judged", None);
         assert_eq!(found.len(), reef_policy::MAX_EARLIER);
         assert_eq!(found[0].commit, "c8");
+    }
+
+    #[test]
+    fn a_version_was_proposed_from_its_record_until_the_next() {
+        let at = |to: &str, commit: &str, ms: i64| {
+            let mut t = moved(to, commit, "request");
+            t.recorded_at = Some(Timestamp(ms));
+            t
+        };
+        let mut elsewhere = at("proposed", "a", 500);
+        elsewhere.destination = Some("release".to_owned());
+        let window = [
+            at("proposed", "a", 100),
+            at("proposed", "b", 200),
+            at("queued", "b", 250),
+            at("proposed", "a", 300),
+            at("proposed", "c", 400),
+            elsewhere,
+            at("proposed", "a", 600),
+        ];
+        let found = versions(Some(&row("proposed", 1, "main")), &window, "d", None);
+        let periods = |commit: &str| -> Vec<(i64, Option<i64>)> {
+            found
+                .iter()
+                .find(|version| version.commit == commit)
+                .unwrap()
+                .proposed
+                .iter()
+                .map(|period| (period.from, period.until))
+                .collect()
+        };
+        assert_eq!(
+            periods("a"),
+            [(100, Some(200)), (300, Some(400)), (600, None)]
+        );
+        assert_eq!(periods("b"), [(200, Some(250)), (250, Some(300))]);
+        assert_eq!(periods("c"), [(400, Some(500))]);
+
+        let given = |ms: i64| -> Vec<&str> {
+            found
+                .iter()
+                .filter(|version| version.proposed.iter().any(|p| p.holds(ms)))
+                .map(|version| version.commit.as_str())
+                .collect()
+        };
+        assert_eq!(given(99), Vec::<&str>::new());
+        assert_eq!(given(100), ["a"]);
+        assert_eq!(given(199), ["a"]);
+        assert_eq!(given(200), ["b"]);
+        assert_eq!(given(450), ["c"]);
+        assert_eq!(given(550), Vec::<&str>::new());
+        assert_eq!(given(10_000), ["a"]);
     }
 }

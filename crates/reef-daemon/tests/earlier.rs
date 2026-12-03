@@ -553,7 +553,10 @@ async fn reverted_on_main(
     let fixed = move_main(client, repo, main).await;
     rebase(client, &repo.id, &x.change_id).await;
     let reverted = amend(client, &repo.id, &x.change_id, &[("b.txt", "b\n")]).await;
-    assert_eq!(reverted.tree_id, x.tree_id, "the revert is at the reviewed tree");
+    assert_eq!(
+        reverted.tree_id, x.tree_id,
+        "the revert is at the reviewed tree"
+    );
     propose(client, &repo.id, &x.change_id).await;
     (fixed, reverted)
 }
@@ -634,7 +637,12 @@ async fn a_signoff_on_the_version_it_was_given_on_carries() {
     );
     assert_eq!(
         carried(review),
-        [("signoff", reverted.commit_id.as_str(), "rebased", "reviewed")]
+        [(
+            "signoff",
+            reverted.commit_id.as_str(),
+            "rebased",
+            "reviewed"
+        )]
     );
     assert_eq!(
         carried(rule(&evaluation, "checks")),
