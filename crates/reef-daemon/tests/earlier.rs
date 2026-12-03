@@ -521,6 +521,138 @@ async fn without_a_rule_nothing_carries() {
     daemon.stop().await;
 }
 
+async fn read_at(client: &Client, repo: &str, revision: &str, path: &str) -> String {
+    let response = client
+        .read_file(v1::ReadFileRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            path: path.to_owned(),
+            ..v1::ReadFileRequest::default()
+        })
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&response.content).into_owned()
+}
+
+fn versions(evaluation: &v1::PolicyEvaluation) -> Vec<(&str, &str)> {
+    evaluation
+        .earlier
+        .iter()
+        .map(|version| (version.commit_id.as_str(), version.edit.as_str()))
+        .collect()
+}
+
+/// The change at `x`'s tree again, on a newer `main`: a version whose own
+/// diff sets b.txt back to b, reverting `main`'s fix (review of #471).
+async fn reverted_on_main(
+    client: &Client,
+    repo: &SyntheticRepo,
+    main: &v1::Change,
+    x: &v1::Change,
+) -> (v1::Change, v1::Change) {
+    let fixed = move_main(client, repo, main).await;
+    rebase(client, &repo.id, &x.change_id).await;
+    let reverted = amend(client, &repo.id, &x.change_id, &[("b.txt", "b\n")]).await;
+    assert_eq!(reverted.tree_id, x.tree_id, "the revert is at the reviewed tree");
+    propose(client, &repo.id, &x.change_id).await;
+    (fixed, reverted)
+}
+
+/// The destination moves again, outside the change, and the change is
+/// rebased and proposed.
+async fn rebased_again(
+    client: &Client,
+    repo: &SyntheticRepo,
+    fixed: &v1::Change,
+    x: &v1::Change,
+) -> v1::Change {
+    let moved = commit_on(client, &repo.id, &fixed.commit_id, &[("c.txt", "c\n")]).await;
+    bookmark(repo, "main", &moved.commit_id).await;
+    let now = rebase(client, &repo.id, &x.change_id).await;
+    propose(client, &repo.id, &x.change_id).await;
+    now
+}
+
+// Review of #471: a later version at the reviewed tree, whose own diff
+// reverts the destination's fix, does not carry the sign-off given while
+// the first version was proposed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_at_the_reviewed_tree_does_not_launder_its_signoff() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x.tree_id).await;
+    let (fixed, reverted) = reverted_on_main(client, &repo, &main, &x).await;
+    rebased_again(client, &repo, &fixed, &x).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    for name in ["review", "checks"] {
+        let result = rule(&evaluation, name);
+        assert_eq!(
+            (result.status(), carried(result)),
+            (v1::PolicyRuleStatus::Unsatisfied, Vec::new()),
+            "{evaluation:#?}"
+        );
+    }
+    assert_eq!(
+        versions(&evaluation),
+        [
+            (reverted.commit_id.as_str(), "rebased"),
+            (x.commit_id.as_str(), "amended")
+        ]
+    );
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(
+        (landing.outcome(), landing.reason()),
+        (Outcome::Blocked, Reason::Policy),
+        "{landing:#?}"
+    );
+    assert_eq!(read_at(client, &repo.id, "main", "b.txt").await, "b2\n");
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_on_the_version_it_was_given_on_carries() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    let (fixed, reverted) = reverted_on_main(client, &repo, &main, &x).await;
+    review(client, &repo.id, &reverted.tree_id).await;
+    rebased_again(client, &repo, &fixed, &x).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    let review = rule(&evaluation, "review");
+    assert_eq!(
+        review.status(),
+        v1::PolicyRuleStatus::Satisfied,
+        "{evaluation:#?}"
+    );
+    assert_eq!(
+        carried(review),
+        [("signoff", reverted.commit_id.as_str(), "rebased", "reviewed")]
+    );
+    assert_eq!(
+        carried(rule(&evaluation, "checks")),
+        [("lint", reverted.commit_id.as_str(), "rebased", "reviewed")]
+    );
+    assert_eq!(
+        versions(&evaluation),
+        [
+            (reverted.commit_id.as_str(), "rebased"),
+            (x.commit_id.as_str(), "amended")
+        ]
+    );
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement, run by hand"]
 async fn earlier_versions_cost() {
