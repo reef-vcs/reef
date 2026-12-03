@@ -128,6 +128,7 @@ describe("LandedModel", () => {
     for (const kind of [
       OperationKind.LAND,
       OperationKind.UNDO,
+      OperationKind.FETCH,
       OperationKind.EXTERNAL,
       OperationKind.IMPORT_REFS,
     ]) {
@@ -203,6 +204,9 @@ describe("LandedModel", () => {
     t.push(operation("op9", REPO, T, { kind: OperationKind.LAND }));
     await flush(4 * MIN_SPACING_MS);
     expect(t.daemon.listCalls).toHaveLength(1);
+    t.model.refreshNow();
+    await flush(4 * MIN_SPACING_MS);
+    expect(t.daemon.listCalls, "a resumed stream does not read a point again").toHaveLength(1);
   });
 
   it("older pages", async () => {
@@ -224,6 +228,28 @@ describe("LandedModel", () => {
     const calls = t.daemon.listCalls.length;
     await t.model.loadOlder();
     expect(t.daemon.listCalls).toHaveLength(calls);
+  });
+
+  it("a landing during an older page keeps both", async () => {
+    const daemon = new FakeLandedDaemon();
+    daemon.history = Array.from({ length: 120 }, (_, i) => change(120 - i));
+    const t = setup({ daemon });
+    await flush();
+    let release: (value: undefined) => void = () => undefined;
+    daemon.holdOlder = new Promise<undefined>((resolve) => {
+      release = resolve;
+    });
+    const older = t.model.loadOlder();
+    await flush();
+    const landed = landNew(daemon, 200, true);
+    t.push(operation("op200", REPO, T, { kind: OperationKind.LAND }));
+    await flush(MIN_SPACING_MS);
+    release(undefined);
+    await older;
+    await flush(MIN_SPACING_MS);
+    const held = commits(t.model)!;
+    expect(held[0]).toBe(landed.commitId);
+    expect(held).toHaveLength(101);
   });
 
   it("a failed read keeps the last one", async () => {

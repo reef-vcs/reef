@@ -67,7 +67,7 @@ describe("rows", () => {
       [o1.commitId, explanation(o1)],
       [l0.commitId, explanation(l0, landing("Z"))],
     ]);
-    const rows = landedRows([l5, l4, l3, o2, o1, l0], explained);
+    const rows = landedRows([l5, l4, l3, o2, o1, l0], explained, "main");
     expect(rowsOf(rows)).toEqual([
       "together(2)",
       "landed L5",
@@ -87,8 +87,17 @@ describe("rows", () => {
   });
   it("gives a single change of an operation no group", () => {
     const one = change(1);
-    const rows = landedRows([one], new Map([[one.commitId, explanation(one, landing("X"))]]));
+    const rows = landedRows(
+      [one],
+      new Map([[one.commitId, explanation(one, landing("X"))]]),
+      "main",
+    );
     expect(rowsOf(rows)).toEqual(["landed Change 1"]);
+  });
+  it("counts only landings onto this destination", () => {
+    const one = change(1);
+    const explained = new Map([[one.commitId, explanation(one, landing("X"))]]);
+    expect(rowsOf(landedRows([one], explained, "release"))).toEqual(["outside [Change 1]"]);
   });
 });
 
@@ -106,6 +115,8 @@ describe("who asked and the label", () => {
     const head = change(1, { bookmarks: ["main@origin", "main"] });
     expect(destinationLabel("", [head])).toBe("main");
     expect(destinationLabel("", [change(1)])).toBe("trunk");
+    expect(destinationLabel("", [change(1, { bookmarks: ["agent-fix", "main"] })])).toBe("main");
+    expect(destinationLabel("", [change(1, { bookmarks: ["agent-fix"] })])).toBe("agent-fix");
     expect(destinationLabel("", [])).toBe("trunk");
     expect(destinationLabel("release", [head])).toBe("release");
   });

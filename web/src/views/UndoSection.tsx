@@ -80,7 +80,7 @@ function Later({
   if (!laterRequest(operation.repoId, operation)) {
     return <p className="secondary">None found; read the operation log from here.</p>;
   }
-  if (later === null) return null;
+  if (later === null) return <p className="secondary">Reading the later operations.</p>;
   if (!("operations" in later)) {
     return (
       <p className="secondary">Reef could not list them.{later.hint ? ` ${later.hint}` : ""}</p>
@@ -173,7 +173,7 @@ export function UndoSection({
       const undone = state.response.operation;
       body = undone ? (
         <p role="status">
-          Undone. <Link to={activityHref({ repo, op: undone.id, at })}>Open the undo</Link>
+          Undone. <Link to={activityHref({ repo, op: undone.id })}>Open the undo</Link>.
           {at && " It is in the live feed."}
         </p>
       ) : (

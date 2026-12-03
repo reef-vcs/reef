@@ -705,6 +705,11 @@ async fn passkey_writes_need_the_web_ui() {
             })
             .await
             .unwrap_err(),
+        // R3.47: a touch on an undo is the web UI's alone.
+        remote
+            .undo_operation(web_undo(&repo.id, "ab", Some(PasskeyAssertion::default())))
+            .await
+            .unwrap_err(),
     ] {
         assert_eq!(error.reason(), "PASSKEY_OVER_REMOTE", "{error:?}");
     }
@@ -3285,11 +3290,11 @@ async fn a_web_undo_by_an_identity_with_no_passkey_is_refused() {
     daemon.stop().await;
 }
 
-// R3.47 test 6 (S-349): a synced passkey's count stays 0, so a replayed
-// touch passes the passkey's checks and reaches the undo, which refuses an
-// operation it already reverted.
+// R3.47 test 6 (S-349): a synced passkey's count stays 0, so its touch
+// sent again passes the count; the daemon remembers it was spent, even
+// after the undo was itself undone and the operation could be undone again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replayed_touch_finds_the_operation_already_undone() {
+async fn a_synced_passkeys_touch_undoes_once() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
     let page = ui(client).await;
@@ -3302,17 +3307,38 @@ async fn a_replayed_touch_finds_the_operation_already_undone() {
         &page.origin,
         &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
     );
-    page.operations()
+    let undone = page
+        .operations()
         .undo_operation(web_undo(&repo.id, &op.id, Some(touch.clone())))
         .await
+        .unwrap()
+        .into_inner()
+        .operation
         .unwrap();
-    let status = page
-        .operations()
-        .undo_operation(web_undo(&repo.id, &op.id, Some(touch)))
+    let replay = |presence: PasskeyAssertion| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, &op.id, Some(presence));
+        async move { operations.undo_operation(request).await }
+    };
+    let status = replay(touch.clone()).await.unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID", "{status:?}");
+    assert_eq!(check(&status), "counter");
+    client
+        .undo_operation(web_undo(&repo.id, &undone.id, None))
         .await
-        .unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
-    assert_eq!(reason(&status), "OPERATION_SUPERSEDED");
+        .unwrap();
+    let status = replay(touch).await.unwrap_err();
+    assert_eq!(
+        check(&status),
+        "counter",
+        "a redo does not revive the touch"
+    );
+    let fresh = assertion(
+        &mut passkey,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
+    );
+    replay(fresh).await.unwrap();
     daemon.stop().await;
 }
 

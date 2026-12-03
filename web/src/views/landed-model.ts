@@ -69,6 +69,8 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
   private landSeenAt = Number.NEGATIVE_INFINITY;
   private settleTries = 0;
   private settle: Cancel | undefined;
+  /** The read or older page under way; the next waits for it, so neither drops the other's commits. */
+  private busy: Promise<unknown> = Promise.resolve();
 
   constructor(
     connection: Connection,
@@ -108,7 +110,7 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
     else this.update({ error });
   }
 
-  /** What moves a destination: a landing, an undo, another jj client or git. A point is read once. */
+  /** What moves a destination: a landing, an undo, a fetch, another jj client or git. A point is read once. */
   protected override asks(operation: Operation): boolean {
     if (this.params.at) return false;
     if (operation.kind === OperationKind.LAND) {
@@ -118,6 +120,7 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
     }
     return (
       operation.kind === OperationKind.UNDO ||
+      operation.kind === OperationKind.FETCH ||
       operation.kind === OperationKind.EXTERNAL ||
       operation.kind === OperationKind.IMPORT_REFS
     );
@@ -131,7 +134,20 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
     return "";
   }
 
-  protected async read(repo: string): Promise<boolean> {
+  /** Runs `run` after the read or older page under way. */
+  private exclusive<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.busy.then(run, run);
+    this.busy = next.catch(() => undefined);
+    return next;
+  }
+
+  protected read(repo: string): Promise<boolean> {
+    return this.exclusive(() => this.readNow(repo));
+  }
+
+  private async readNow(repo: string): Promise<boolean> {
+    // A point does not move: a resumed stream does not read it again.
+    if (this.frozen && this.snapshot.read) return true;
     if (this.params.at && !this.frozen) {
       const { operation } = await client(this.connection, OperationService).getOperation({
         repo,
@@ -175,13 +191,22 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
     return true;
   }
 
-  /** The next 50 older commits, appended and explained; one at a time, up to CAP. */
+  /** The next page of older commits, appended and explained; one at a time, up to CAP. */
   async loadOlder(): Promise<void> {
+    const held = this.snapshot.read;
+    if (!held || !this.repoId || this.snapshot.loadingOlder) return;
+    if (!held.older.token || held.entries.length >= CAP) return;
+    this.update({ loadingOlder: true });
+    await this.exclusive(() => this.loadOlderNow());
+  }
+
+  private async loadOlderNow(): Promise<void> {
     const read = this.snapshot.read;
     const repo = this.repoId;
-    if (!read || !repo || this.snapshot.loadingOlder) return;
-    if (!read.older.token || read.entries.length >= CAP) return;
-    this.update({ loadingOlder: true });
+    if (!read || !repo || !read.older.token || read.entries.length >= CAP) {
+      this.update({ loadingOlder: false });
+      return;
+    }
     try {
       const page = await client(this.connection, ChangeService).listChanges({
         repo,
@@ -195,10 +220,6 @@ export class LandedModel extends RepoReader<LandedSnapshot> {
       const entries = [...read.entries, ...changesOf(page.entries)].slice(0, CAP);
       const explanations = await this.explain(repo, entries, read.explanations, 0);
       if (this.isStopped()) return;
-      if (this.snapshot.read?.older.token !== read.older.token) {
-        this.update({ loadingOlder: false });
-        return;
-      }
       this.update({
         read: {
           ...read,

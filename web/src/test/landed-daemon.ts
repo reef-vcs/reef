@@ -122,6 +122,8 @@ export class FakeLandedDaemon {
   readonly operations = new Map<string, Operation>();
   failList: Error | undefined;
   failLandings: Error | undefined;
+  /** Holds each later page's answer, read when the request arrived, until it resolves. */
+  holdOlder: Promise<void> | undefined;
   readonly listCalls: ListChangesRequest[] = [];
   readonly explainCalls: ExplainChangesRequest[] = [];
   readonly landingCalls: ListLandingsRequest[] = [];
@@ -136,7 +138,7 @@ export class FakeLandedDaemon {
           }),
       });
       service(ChangeService, {
-        listChanges: (request) => {
+        listChanges: async (request) => {
           this.listCalls.push(request);
           if (this.failList) throw this.failList;
           const token: Token = request.pageToken
@@ -147,6 +149,7 @@ export class FakeLandedDaemon {
           const size = request.pageSize || 50;
           const page = history.slice(token.skip, token.skip + size);
           const next = token.skip + page.length;
+          if (request.pageToken) await this.holdOlder;
           return create(ListChangesResponseSchema, {
             entries: page.map((change) => create(LogEntrySchema, { change })),
             atOperation: token.at,

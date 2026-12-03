@@ -99,7 +99,7 @@ describe("Landed", () => {
 
   it("landed together and the outside run", async () => {
     const daemon = new FakeLandedDaemon();
-    const a = change(100, { description: "First of two" });
+    const a = change(100, { description: "First of two", bookmarks: ["main"] });
     const b = change(99, { description: "Second of two" });
     const outside = Array.from({ length: 25 }, (_, i) =>
       change(98 - i, { description: `Outside ${String(i)}` }),

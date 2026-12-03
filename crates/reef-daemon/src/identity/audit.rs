@@ -176,7 +176,7 @@ pub(crate) fn presence_used(
         label = %row.label,
         web_session,
         subject,
-        "passkey approved a write"
+        "passkey approved a write request"
     );
 }
 

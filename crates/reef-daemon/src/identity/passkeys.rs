@@ -51,6 +51,9 @@ pub const CHALLENGE_LIFETIME: Duration = Duration::from_mins(5);
 /// oldest.
 const MAX_CHALLENGES: usize = 64;
 
+/// The most undo touches remembered as spent; one more forgets the oldest.
+const MAX_SPENT_TOUCHES: usize = 4_096;
+
 /// The longest label, in bytes.
 const MAX_LABEL_BYTES: usize = 64;
 
@@ -65,12 +68,38 @@ struct Started {
     expires: Instant,
 }
 
-/// The passkey state `Identities` holds: registration challenges, and the
-/// lock every change to the passkeys takes.
+/// The passkey state `Identities` holds: registration challenges, the lock
+/// every change to the passkeys takes, and the undo touches spent.
 #[derive(Debug, Default)]
 pub(crate) struct Passkeys {
     challenges: Mutex<HashMap<[u8; 32], Started>>,
     changes: Mutex<()>,
+    spent: Mutex<Spent>,
+}
+
+/// Undo touches already used, by the SHA-256 of their signature: a passkey
+/// that keeps no sign count (a synced one) reports 0 every time, so the
+/// count alone cannot refuse its touch sent again (R3.47, S-349).
+#[derive(Debug, Default)]
+struct Spent {
+    seen: std::collections::HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl Spent {
+    /// Records `touch`; false when it was spent already.
+    fn spend(&mut self, touch: [u8; 32]) -> bool {
+        if !self.seen.insert(touch) {
+            return false;
+        }
+        self.order.push_back(touch);
+        while self.order.len() > MAX_SPENT_TOUCHES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
 }
 
 impl Passkeys {
@@ -422,7 +451,9 @@ impl Identities {
     /// A web undo's presence (R3.47): a user-verified assertion by a live
     /// passkey of the default person identity over
     /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
-    /// from the web listener's `origin`. The passkey that approved it.
+    /// from the web listener's `origin`, used once: a touch sent again is
+    /// refused (`counter`) even by a passkey that keeps no sign count. The
+    /// passkey that approved it.
     pub fn verify_undo(
         &self,
         web_session: &str,
@@ -441,6 +472,22 @@ impl Identities {
         };
         let challenge = webauthn::undo_challenge(repo, operation);
         let (row, _, _) = self.verify_assertion(&identity.id, assertion, &challenge, origin)?;
+        let mut touch = [0_u8; 32];
+        touch.copy_from_slice(
+            ring::digest::digest(&ring::digest::SHA256, &assertion.signature).as_ref(),
+        );
+        let fresh = self
+            .passkeys
+            .spent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spend(touch);
+        if !fresh {
+            return Err(IdentityError::PasskeyInvalid {
+                check: "counter",
+                message: "this touch approved an undo already; touch the passkey again".to_owned(),
+            });
+        }
         audit::presence_used("undo", &row, web_session, operation);
         Ok(row)
     }

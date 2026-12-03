@@ -2457,6 +2457,7 @@ textarea {
 }
 
 .landed-outside summary {
+  min-height: 44px;
   padding: var(--space-3) 0;
   cursor: pointer;
 }
