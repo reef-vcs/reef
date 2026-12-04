@@ -376,8 +376,8 @@ pub mod error {
     /// landed or is queued to land on (any side, local or on a git remote),
     /// or under a destination head a landing recorded, or it created such a
     /// bookmark or moved it onto a commit not under where it was. Metadata:
-    /// `operation_id`; for the last, `commit_id` and `bookmark` (`main`,
-    /// `main@origin`) too.
+    /// `operation_id`; for one that takes a landing back, `commit_id` and
+    /// `bookmark` (`main`, `main@origin`) too.
     pub const OPERATION_NOT_UNDOABLE: &str = "OPERATION_NOT_UNDOABLE";
     /// An operation that is not an ancestor of the head. Metadata:
     /// `operation_id`.

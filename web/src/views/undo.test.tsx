@@ -248,7 +248,7 @@ describe("Undo", () => {
     expect(oplog.undoCalls).toHaveLength(1);
     expect(
       within(pane()).getByText(
-        "Not undone: Undoing it would take back what landed on release, and a landing is never undone. Land a change that reverses it instead.",
+        "Not undone: It would take back what landed on release, and a landing is never undone. Land a change that reverses it instead.",
       ),
     ).toBeTruthy();
     expect(undoButton()).toBeNull();

@@ -86,8 +86,9 @@ pub enum UndoError {
     },
     /// Reverting the operation would take a landing back (R3.47, S-348): a
     /// commit it made visible is on a landed history, so the revert would
-    /// abandon or rewrite it, or it moved a protected bookmark onto a
-    /// commit, so the revert would move the bookmark off it.
+    /// abandon or rewrite it, or it created a protected bookmark or moved it
+    /// onto a commit not under where it was, so the revert would move the
+    /// bookmark off it.
     #[error(
         "operation {op} cannot be undone: it would take back commit {commit}, which landed on {bookmark}, and a landing is never undone"
     )]

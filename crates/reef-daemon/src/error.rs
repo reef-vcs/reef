@@ -986,7 +986,7 @@ fn undo_advice(error: &UndoError) -> Option<Advice> {
             "Later operations changed what it did; undo them first, newest first (ListOperations with a change filter lists them).",
         )),
         UndoError::Landed { bookmark, .. } => Some(Advice::hint(format!(
-            "Undoing it would take back what landed on {bookmark}, and a landing is never undone; land a change that reverses it instead."
+            "Land a change that reverses what landed on {bookmark} instead."
         ))),
         _ => None,
     }

@@ -94,13 +94,14 @@ service OperationService {
   // Never undone (INVALID_ARGUMENT, reason OPERATION_NOT_UNDOABLE): the
   // root operation, a merge of concurrent operations, one that adds or
   // forgets a workspace (create, release), a workspace move (move it back
-  // instead), one that changed git refs or git's HEAD, and one that made a
-  // commit now on a landed history: an ancestor of the head of `trunk()`
-  // (or of its `origin` bookmark when that is ahead) or of a bookmark
-  // something landed or is queued to land on (R3.47), with metadata
-  // `bookmark` and `commit_id`; a review branch's commits still undo. An
-  // operation
-  // something later changed again (FAILED_PRECONDITION, reason
+  // instead), one that changed git refs or git's HEAD, and one that would
+  // take a landing back (R3.47), with metadata `bookmark` and `commit_id`:
+  // it made a commit now in the history of `trunk()`'s bookmark or of a
+  // bookmark something landed or is queued to land on (any side, local or
+  // on a git remote, whether or not ahead), or under a destination head a
+  // landing recorded, or it created such a bookmark or moved it onto a
+  // commit not under where it was. A review branch's commits still undo.
+  // An operation something later changed again (FAILED_PRECONDITION, reason
   // OPERATION_SUPERSEDED) is refused rather than merged, so an undo never
   // leaves a change divergent; undo the later ones first, newest first.
   //
