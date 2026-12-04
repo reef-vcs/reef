@@ -13,6 +13,8 @@ A client of the daemon like `reef-vcs`: it reaches the daemon only through `reef
 | `sandbox` | `Policy` and `Backend`: Seatbelt profiles, bubblewrap arguments, or none; no job knowledge, so `reef ws run --sandbox` (#62) can use it |
 | `run` | one check as a process: its session, its capped log, `wait4`'s CPU time, kills and the sweep |
 | `result` | exit statuses to results, summaries and finer objects, annotations |
+| `junit` | a check's JUnit XML report to per-test outcomes, read as hostile input (R3.22) |
+| `behavior` | behavioral diffs: the base tree's and the tree's outcomes compared, the listed changes, the kept base outcomes (R3.22) |
 | `job` | one job end to end: the key, the tree, the plan, the checks, heartbeats, the completion |
 | `serve` | the claim loop, the work directory's lock, signals, process hardening |
 | `probe` | the escape probes `reef executor check` runs |

@@ -4,6 +4,7 @@
 //! run. The work is [`reef_executor`]'s; this is its command line.
 //! `docs/executor.md` is the operator's guide.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -140,6 +141,37 @@ fn refused(error: reef_executor::Error) -> CliError {
     }
 }
 
+/// The kinds an executor claims here and those it does not, with why;
+/// refused when it would claim none.
+fn claimable(
+    config: &Config,
+    backend: &Backend,
+) -> Result<(Vec<String>, BTreeMap<String, String>), CliError> {
+    let (kinds, not_claimed) = serve::kinds(config, backend);
+    if kinds.is_empty() {
+        let why: Vec<String> = not_claimed
+            .iter()
+            .map(|(kind, why)| format!("{kind}: {why}"))
+            .collect();
+        let hint = if not_claimed.is_empty() {
+            "Add a [[check]] to executor.toml, or set [repository] checks = \"allow\" and list the kinds to claim in [repository] kinds."
+        } else {
+            "Add another kind to executor.toml, or run behavioral-diff on Linux with bubblewrap."
+        };
+        return Err(CliError::Refused {
+            kind: ErrorKind::Unavailable,
+            message: if why.is_empty() {
+                "this executor claims no kind: no [[check]] and no [repository] kinds it reads"
+                    .into()
+            } else {
+                format!("this executor claims no kind here ({})", why.join("; "))
+            },
+            advice: Some(reef_error::Advice::hint(hint)),
+        });
+    }
+    Ok((kinds, not_claimed))
+}
+
 async fn serve_jobs(global: &Global, out: &Out, args: RunArgs) -> Result<(), CliError> {
     let state_dir = global.state_dir()?;
     let config = Config::locate(args.config.as_deref(), &state_dir).map_err(refused)?;
@@ -165,6 +197,7 @@ async fn serve_jobs(global: &Global, out: &Out, args: RunArgs) -> Result<(), Cli
     } else {
         backend.self_test().map_err(refused)?;
     }
+    let (kinds, not_claimed) = claimable(&config, &backend)?;
     let token = match &args.token_file {
         Some(path) => Some(read_token(path)?),
         None => None,
@@ -193,12 +226,16 @@ async fn serve_jobs(global: &Global, out: &Out, args: RunArgs) -> Result<(), Cli
         keep_work: args.keep_work,
         shutdown,
         stop,
+        claim_uncontained_behavioral_diffs: false,
     });
     out.note(&format!(
         "reef executor: {name} claiming {} in sandbox {}",
-        context.config.kinds().join(", "),
+        kinds.join(", "),
         context.backend.kind()
     ));
+    for (kind, why) in not_claimed {
+        out.note(&format!("reef executor: not claiming {kind}: {why}"));
+    }
     let printer = out.clone();
     let on_report: Arc<dyn Fn(&JobReport) + Send + Sync> = Arc::new(move |report: &JobReport| {
         if printer.is_json() {
@@ -482,8 +519,12 @@ async fn check_config(global: &Global, out: &Out, args: CheckArgs) -> Result<(),
         };
         probes = reef_executor::probe::run_all(backend, &exe, &surround).map_err(refused)?;
     }
+    let (kinds, not_claimed) = match &backend {
+        Some(backend) => serve::kinds(&config, backend),
+        None => (config.kinds(), BTreeMap::new()),
+    };
     let plan = match &args.revision {
-        Some(revision) => Some(plan_at(global, out, &config, &args, revision).await?),
+        Some(revision) => Some(plan_at(global, out, &config, &kinds, &args, revision).await?),
         None => None,
     };
     let kind = backend.as_ref().map_or("none", Backend::kind);
@@ -491,7 +532,8 @@ async fn check_config(global: &Global, out: &Out, args: CheckArgs) -> Result<(),
     let report = CheckReport {
         config: config.path.as_ref().map(|p| p.display().to_string()),
         name: config.name(),
-        kinds: config.kinds(),
+        kinds,
+        not_claimed,
         labels: {
             let mut labels = vec![
                 format!("os={}", std::env::consts::OS),
@@ -554,6 +596,7 @@ async fn plan_at(
     global: &Global,
     out: &Out,
     config: &Config,
+    claimed: &[String],
     args: &CheckArgs,
     revision: &str,
 ) -> Result<Vec<PlanReport>, CliError> {
@@ -583,7 +626,7 @@ async fn plan_at(
         }
     };
     let kinds = if args.kinds.is_empty() {
-        config.kinds()
+        claimed.to_vec()
     } else {
         args.kinds.clone()
     };
@@ -624,6 +667,18 @@ impl TextRender for Report {
                 ),
                 ("name", r.name.clone()),
                 ("kinds", r.kinds.join(", ")),
+                (
+                    "not claimed",
+                    if r.not_claimed.is_empty() {
+                        "(none)".into()
+                    } else {
+                        r.not_claimed
+                            .iter()
+                            .map(|(kind, why)| format!("{kind} ({why})"))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    },
+                ),
                 ("labels", r.labels.join(", ")),
                 ("repository checks", r.repository_checks.clone()),
                 ("repository network", r.max_repository_network.clone()),

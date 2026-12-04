@@ -41,6 +41,7 @@ zeroize.workspace = true         # the remote token read from a file
 libc.workspace = true            # wait4, setsid, rlimits, and macOS's proc_* calls
 nix = { workspace = true, features = ["signal", "process", "fs", "hostname", "user"] }
 tempfile.workspace = true        # blobs written beside the cache, then renamed
+quick-xml.workspace = true       # JUnit test reports (R3.22)
 
 [dev-dependencies]
 reef-daemon = { workspace = true, features = ["testing"] }

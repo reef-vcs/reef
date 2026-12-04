@@ -175,6 +175,9 @@ prost-build = "0.14"
 sha1dc = "0.1"
 globset = "0.4"
 regex = "1"
+# JUnit test reports (R3.22, ADR 0105): a pull parser, no DTD processing, one dependency (memchr).
+# Pinned to the minor: 0.42 deprecated `unescape_value` for `normalized_value`.
+quick-xml = { version = "0.42", default-features = false }
 
 # Repository policy (R3.07, ADR 0061): CEL through cel-rust's `cel`. Pinned exactly: each minor
 # release has broken its API and could change what an expression evaluates to, so an upgrade is

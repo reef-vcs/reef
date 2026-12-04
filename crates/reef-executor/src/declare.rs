@@ -3,7 +3,8 @@
 //! For each requested pair (a kind, and a target or the whole check), the
 //! executor's own checks of that kind are tried first; only when none
 //! matches, and `[repository] checks = "allow"`, the tree's. A pair nothing
-//! matches is planned as `error` with a note.
+//! matches is planned as `error` with a note. A `behavioral-diff` pair
+//! (R3.22) matches the `test` checks that declare a report.
 
 use std::sync::Arc;
 
@@ -93,6 +94,21 @@ pub enum TreeChecks {
 }
 
 impl TreeChecks {
+    /// A tree's declarations: its `reef-checks.toml`'s bytes (`file`), read
+    /// unless `[repository] checks = "deny"`.
+    pub fn read(config: &Config, file: Option<&[u8]>) -> TreeChecks {
+        if config.repository.checks == RepositoryChecks::Deny {
+            return TreeChecks::Denied;
+        }
+        match file {
+            None => TreeChecks::Absent,
+            Some(bytes) => match RepoChecks::parse(bytes) {
+                Ok(checks) => TreeChecks::Parsed(checks),
+                Err(message) => TreeChecks::Invalid(message),
+            },
+        }
+    }
+
     /// The file's digest, when it parsed.
     pub fn digest(&self) -> Option<&str> {
         match self {
@@ -123,10 +139,18 @@ fn plan_pair(
     pair: &Pair,
 ) -> PairPlan {
     let target = pair.target.as_deref();
+    let behavioral = pair.kind == reef_evidence::BEHAVIORAL_DIFF;
+    let kind_matches = |c: &Check| {
+        if behavioral {
+            c.reports_tests()
+        } else {
+            c.kind == pair.kind
+        }
+    };
     let matching = |checks: &[Arc<Check>]| -> Vec<Arc<Check>> {
         checks
             .iter()
-            .filter(|c| c.kind == pair.kind && c.accepts(target, &config.target_pattern))
+            .filter(|c| kind_matches(c) && c.accepts(target, &config.target_pattern))
             .cloned()
             .collect()
     };
@@ -151,9 +175,14 @@ fn plan_pair(
         chosen = matching(repository);
     }
     if chosen.is_empty() {
+        let checks = if behavioral {
+            "test check with a report for"
+        } else {
+            "check for kind"
+        };
         let what = match target {
-            Some(target) => format!("kind {} and target {target}", pair.kind),
-            None => format!("kind {} as a whole (a check with `run`)", pair.kind),
+            Some(target) => format!("{} and target {target}", pair.kind),
+            None => format!("{} as a whole (a check with `run`)", pair.kind),
         };
         let wheres = match (config.repository.checks, tree) {
             (RepositoryChecks::Deny, _) | (_, TreeChecks::Denied) => {
@@ -164,7 +193,7 @@ fn plan_pair(
             }
             _ => "this executor's configuration or the tree's reef-checks.toml",
         };
-        return error(format!("no check for {what} in {wheres}"));
+        return error(format!("no {checks} {what} in {wheres}"));
     }
     let mut notes = Vec::new();
     let checks = chosen
@@ -316,6 +345,39 @@ run = ["clippy"]
         let loose = config("[sandbox]\nmax_repository_network = \"full\"\n");
         let plans = plan(&loose, &tree(REPO), &[pair("test", Some("web"))]);
         assert_eq!(plans[0].checks[0].network, Network::Full);
+    }
+
+    #[test]
+    fn a_behavioral_pair_plans_the_test_checks_with_a_report() {
+        let repo = tree(&format!(
+            "{REPO}\n[[check]]\nname = \"suite\"\nkind = \"test\"\ntargets = [\"web\"]\nrun_target = [\"suite\", \"{{target}}\"]\nreport = {{ format = \"junit\", path = \"r.xml\" }}\n"
+        ));
+        let plans = plan(
+            &config(EXECUTOR),
+            &repo,
+            &[
+                pair("behavioral-diff", Some("web")),
+                pair("behavioral-diff", Some("crates/a")),
+                pair("test", Some("web")),
+            ],
+        );
+        let names = |n: usize| -> Vec<&str> {
+            plans[n]
+                .checks
+                .iter()
+                .map(|p| p.check.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(0), vec!["suite"]);
+        assert_eq!(names(1), Vec::<&str>::new());
+        assert!(
+            plans[1]
+                .note
+                .as_deref()
+                .unwrap()
+                .starts_with("no test check with a report for behavioral-diff and target crates/a")
+        );
+        assert_eq!(names(2), vec!["repo-test", "suite"]);
     }
 
     #[test]

@@ -11,11 +11,12 @@ use std::time::{Duration, Instant, SystemTime};
 use reef_api::v1::{self, JobOutcome};
 use reef_client::{Client, ClientError, SessionKey};
 use reef_evidence::session::Actor;
-use reef_evidence::{Artifact, Claim, Outcome, TreeDigest};
+use reef_evidence::{Artifact, Behavior, Claim, Outcome, TreeDigest};
 use tokio::sync::{Notify, watch};
 
 use crate::Error;
-use crate::config::{Config, RepoChecks, RepositoryChecks};
+use crate::behavior::{self, BaseTree, OutcomeCache};
+use crate::config::Config;
 use crate::declare::{self, PairPlan, Planned, TreeChecks};
 use crate::materialize::{self, BlobCache, MaterializeError};
 use crate::report::{JobReport, PairReport, TreeReport};
@@ -65,9 +66,24 @@ pub struct Context {
     pub shutdown: watch::Receiver<bool>,
     /// Shuts the executor down: a signal, or a claim loop's fatal error.
     pub stop: Arc<watch::Sender<bool>>,
+    /// Tests only: claim `behavioral-diff` in a sandbox that cannot contain
+    /// a check's processes, which [`behavior::not_claimed`] otherwise
+    /// refuses; base outcomes are still not kept. No file or variable sets
+    /// it, and `reef executor run` leaves it false.
+    pub claim_uncontained_behavioral_diffs: bool,
 }
 
 impl Context {
+    /// The kinds this executor claims: [`crate::serve::kinds`], with
+    /// `behavioral-diff` kept by the tests' hatch.
+    pub fn kinds(&self) -> Vec<String> {
+        if self.claim_uncontained_behavioral_diffs {
+            self.config.kinds()
+        } else {
+            crate::serve::kinds(&self.config, &self.backend).0
+        }
+    }
+
     /// `<work>/jobs`.
     pub fn jobs_dir(&self) -> PathBuf {
         self.config.work_dir.join("jobs")
@@ -106,6 +122,12 @@ pub async fn run_job(ctx: &Context, job: v1::Job, token: String) -> Result<JobRe
     }
     if let Err(error) = ctx.cache.evict().await {
         tracing::warn!(%error, "evicting the blob cache");
+    }
+    let outcomes = OutcomeCache::new(&ctx.config, &ctx.backend);
+    match tokio::task::spawn_blocking(move || outcomes.evict()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "evicting the base outcomes"),
+        Err(error) => tracing::warn!(%error, "evicting the base outcomes"),
     }
     report.elapsed_ms = millis(started.elapsed());
     match outcome {
@@ -227,7 +249,7 @@ async fn work(
 }
 
 /// Where the job's steps stopped.
-enum Step {
+pub(crate) enum Step {
     /// Every pair has its summary.
     Done,
     /// The wall time or CPU time ran out.
@@ -238,6 +260,17 @@ enum Step {
     Shutdown,
     /// The claim is gone: send nothing more.
     Lost(String),
+}
+
+/// The step a job ends at when it was told to stop.
+fn stopped(stop: &watch::Receiver<Option<StopReason>>) -> Option<Step> {
+    match *stop.borrow() {
+        Some(StopReason::Shutdown) => Some(Step::Shutdown),
+        Some(_) => Some(Step::Lost(
+            "the claim was lost: cancelled, lapsed or refused".into(),
+        )),
+        None => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -251,15 +284,6 @@ async fn steps(
     stop: watch::Receiver<Option<StopReason>>,
     claimed: Instant,
 ) -> Result<Step, Error> {
-    let stopped = |stop: &watch::Receiver<Option<StopReason>>| -> Option<Step> {
-        match *stop.borrow() {
-            Some(StopReason::Shutdown) => Some(Step::Shutdown),
-            Some(_) => Some(Step::Lost(
-                "the claim was lost: cancelled, lapsed or refused".into(),
-            )),
-            None => None,
-        }
-    };
     // The key, before any work.
     let mut keys = Keys::issue(ctx, &job.repo_id).await?;
     let pairs = declare::pairs(&spec.kinds, &spec.targets);
@@ -330,17 +354,7 @@ async fn steps(
     }
 
     // The plan.
-    let tree_checks = if ctx.config.repository.checks == RepositoryChecks::Deny {
-        TreeChecks::Denied
-    } else {
-        match &tree.checks_file {
-            None => TreeChecks::Absent,
-            Some(bytes) => match RepoChecks::parse(bytes) {
-                Ok(checks) => TreeChecks::Parsed(checks),
-                Err(message) => TreeChecks::Invalid(message),
-            },
-        }
-    };
+    let tree_checks = TreeChecks::read(&ctx.config, tree.checks_file.as_deref());
     let plans = declare::plan(&ctx.config, &tree_checks, &pairs);
     report.pairs = plans
         .iter()
@@ -363,17 +377,28 @@ async fn steps(
     let tree_digest = TreeDigest::git(&spec.tree_id).map_err(|error| Error::Config {
         message: format!("the job's tree id: {error}"),
     })?;
+    let side = Side::tree(&dir, &spec.tree_id);
+    let mut runner = Runner {
+        ctx,
+        job,
+        dir: &dir,
+        uplink,
+        deadline: job_deadline,
+        stop: stop.clone(),
+        cpu_budget,
+        cpu: Duration::ZERO,
+        serial: 0,
+    };
+    let mut base = BaseTree::default();
 
     // Each pair, in the spec's order.
     let total = plans.len() as u64;
-    let mut cpu = Duration::ZERO;
-    let mut serial = 0usize;
     for (index, plan) in plans.iter().enumerate() {
         if let Some(step) = stopped(&stop) {
             return Ok(step);
         }
         if let Some(budget) = cpu_budget
-            && cpu >= budget
+            && runner.cpu >= budget
         {
             return Ok(Step::Budget(format!(
                 "CPU time ran out after {index} of {total} pairs"
@@ -385,72 +410,35 @@ async fn steps(
             )));
         }
         uplink.progress(&phase(&plan.pair), index as u64, total, "pairs");
-        let mut runs = Vec::new();
-        let mut budget_hit = false;
-        for planned in &plan.checks {
-            if let Some(budget) = cpu_budget
-                && cpu >= budget
-            {
-                // Mid-pair: no summary would cover every check, so none is
-                // sent for this pair.
-                return Ok(Step::Budget(format!(
-                    "CPU time ran out during {}",
-                    plan.pair.label()
-                )));
-            }
-            serial += 1;
-            let run = Box::pin(run_check(
-                ctx,
-                job,
+        let ran = if plan.pair.kind == reef_evidence::BEHAVIORAL_DIFF {
+            Box::pin(behavior::run_pair(
+                &mut runner,
+                &mut base,
+                &context,
                 spec,
-                &dir,
                 plan,
-                planned,
-                serial,
-                job_deadline,
-                stop.clone(),
             ))
-            .await;
-            let run = match run {
-                Ok(run) => run,
-                Err(error) => {
-                    return Ok(Step::Failed(format!(
-                        "running {}: {error}",
-                        planned.check.name
-                    )));
-                }
-            };
-            cpu += run.ran.cpu;
-            report.cpu_ms = millis(cpu);
-            let stopped_why = match run.ran.ended {
-                Ended::Stopped(why) => Some(why),
-                _ => None,
-            };
-            runs.push(run);
-            match stopped_why {
-                Some(StopReason::Budget) => {
-                    budget_hit = true;
-                    break;
-                }
-                Some(StopReason::Cancelled | StopReason::Shutdown) => {
-                    if let Some(step) = stopped(&stop) {
-                        return Ok(step);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(step) = stopped(&stop) {
-            return Ok(step);
-        }
-        let claims = result::claims(
-            &context,
-            &plan.pair,
-            &runs,
-            plan.note.as_deref(),
-            SystemTime::now(),
-        );
-        let summary = claims[0].result;
+            .await
+        } else {
+            Box::pin(runner.run_checks(&side, plan, &plan.checks))
+                .await
+                .map(|(runs, budget_hit)| {
+                    let claims = result::claims(
+                        &context,
+                        &plan.pair,
+                        &runs,
+                        plan.note.as_deref(),
+                        SystemTime::now(),
+                    );
+                    (claims.into_iter().map(|c| (c, None)).collect(), budget_hit)
+                })
+        };
+        report.cpu_ms = millis(runner.cpu);
+        let (claims, budget_hit) = match ran {
+            Ok(ran) => ran,
+            Err(end) => return Ok(end),
+        };
+        let summary = claims[0].0.result;
         report.pairs[index].result = Some(summary.as_str().to_owned());
         match summary {
             Outcome::Pass => report.pass += 1,
@@ -458,9 +446,12 @@ async fn steps(
             Outcome::Error => report.error += 1,
         }
         keys.renew_if_needed(ctx).await?;
-        for claim in claims {
+        for (claim, behavior) in claims {
             let label = claim_label(&claim);
-            uplink.push(label, sign(&claim, &tree_digest, keys.current()?)?);
+            uplink.push(
+                label,
+                sign(&claim, &tree_digest, behavior.as_ref(), keys.current()?)?,
+            );
         }
         uplink.flush();
         if budget_hit {
@@ -474,12 +465,191 @@ async fn steps(
     Ok(Step::Done)
 }
 
+/// One tree a job's checks run on (R3.22): the job's own, or a behavioral
+/// diff's base.
+pub(crate) struct Side<'a> {
+    /// Where it is laid out: the job's `tree/` or `base/`.
+    pub(crate) tree: PathBuf,
+    /// The checks' `HOME` and `TMPDIR`: each side has its own, so the
+    /// tree's code never leaves files a base run reads (S-341).
+    pub(crate) home: PathBuf,
+    pub(crate) tmp: PathBuf,
+    /// Its git tree id, `REEF_CHECK_TREE`.
+    pub(crate) tree_id: &'a str,
+    /// Whether it is the base: its logs are `base/NNN-<check>.log` and its
+    /// files `base/<path>`.
+    pub(crate) base: bool,
+}
+
+impl<'a> Side<'a> {
+    /// The job's own tree, in `dir/tree`.
+    pub(crate) fn tree(dir: &Path, tree_id: &'a str) -> Side<'a> {
+        Side {
+            tree: dir.join("tree"),
+            home: dir.join("home"),
+            tmp: dir.join("tmp"),
+            tree_id,
+            base: false,
+        }
+    }
+
+    /// A behavioral diff's base tree, in `dir/base`.
+    pub(crate) fn base(dir: &Path, tree_id: &'a str) -> Side<'a> {
+        Side {
+            tree: dir.join("base"),
+            home: dir.join("base-home"),
+            tmp: dir.join("base-tmp"),
+            tree_id,
+            base: true,
+        }
+    }
+
+    /// The name a check's log is uploaded under: `base/NNN-<check>.log` on
+    /// the base, so no file of the tree's can take it.
+    fn log_name(&self, serial: usize, check: &str) -> String {
+        let prefix = if self.base { "base/" } else { "" };
+        format!("{prefix}{serial:03}-{check}.log")
+    }
+
+    /// The name a file at `relative` is uploaded under, in a pair of
+    /// `kind`: `base/<path>` on the base, but not one shaped like a log
+    /// there. On the job's tree in a behavioral pair, a name the executor
+    /// gives its own files ([`behavior::ARTIFACT`] or one under `base/`) is
+    /// refused, so no tree file stands beside them.
+    fn file_name(&self, kind: &str, relative: &str) -> Result<String, String> {
+        if self.base {
+            if log_shaped(relative) {
+                return Err("not uploaded: the executor names the base run's logs so".into());
+            }
+            Ok(format!("base/{relative}"))
+        } else if kind == reef_evidence::BEHAVIORAL_DIFF
+            && (relative == behavior::ARTIFACT || relative.starts_with("base/"))
+        {
+            Err("not uploaded: the executor names its own files so on a behavioral diff".into())
+        } else {
+            Ok(relative.to_owned())
+        }
+    }
+}
+
+/// Whether `relative` could be a log's name: `<digits>-<check>.log`.
+fn log_shaped(relative: &str) -> bool {
+    relative.strip_suffix(".log").is_some_and(|stem| {
+        stem.split_once('-').is_some_and(|(serial, check)| {
+            serial.len() >= 3 && serial.bytes().all(|b| b.is_ascii_digit()) && !check.contains('/')
+        })
+    })
+}
+
+/// What running a job's checks shares: the job, its directory, its
+/// deadline and stop, and the CPU time and check count so far.
+pub(crate) struct Runner<'a> {
+    pub(crate) ctx: &'a Context,
+    pub(crate) job: &'a v1::Job,
+    pub(crate) dir: &'a Path,
+    pub(crate) uplink: &'a Uplink,
+    deadline: tokio::time::Instant,
+    stop: watch::Receiver<Option<StopReason>>,
+    cpu_budget: Option<Duration>,
+    /// CPU time of every check run so far.
+    pub(crate) cpu: Duration,
+    /// Checks run so far: the next log's number.
+    pub(crate) serial: usize,
+}
+
+impl Runner<'_> {
+    /// Runs `checks` on `side`, in order: the runs, and whether the wall
+    /// time ran out during the last. `Err` is the step the job ends at: the
+    /// CPU time ran out between checks (no summary would cover every check,
+    /// so none is sent for this pair), a check could not be run, or the job
+    /// was stopped.
+    pub(crate) async fn run_checks(
+        &mut self,
+        side: &Side<'_>,
+        plan: &PairPlan,
+        checks: &[Planned],
+    ) -> Result<(Vec<CheckRun>, bool), Step> {
+        let mut runs = Vec::new();
+        for planned in checks {
+            if let Some(budget) = self.cpu_budget
+                && self.cpu >= budget
+            {
+                return Err(Step::Budget(format!(
+                    "CPU time ran out during {}",
+                    plan.pair.label()
+                )));
+            }
+            // A check is judged only by a report it wrote: not one the tree
+            // commits, nor one an earlier check left.
+            let stale = planned
+                .check
+                .report
+                .as_ref()
+                .and_then(|report| remove_declared(&side.tree, &report.path).err());
+            self.serial += 1;
+            let run = Box::pin(run_check(
+                self.ctx,
+                self.job,
+                side,
+                self.dir,
+                plan,
+                planned,
+                self.serial,
+                self.deadline,
+                self.stop.clone(),
+            ))
+            .await
+            .map_err(|error| Step::Failed(format!("running {}: {error}", planned.check.name)))?;
+            let run = match stale {
+                Some(why) => {
+                    let why = format!("the file at its report path could not be removed: {why}");
+                    let mut notes = run.notes.clone();
+                    notes.push(format!(
+                        "check {}'s uploaded report is not its own: {why}",
+                        planned.check.name
+                    ));
+                    CheckRun {
+                        report: Some(Err(why)),
+                        notes,
+                        ..run
+                    }
+                }
+                None => run,
+            };
+            self.cpu += run.ran.cpu;
+            let stopped_why = match run.ran.ended {
+                Ended::Stopped(why) => Some(why),
+                _ => None,
+            };
+            runs.push(run);
+            match stopped_why {
+                Some(StopReason::Budget) => return Ok((runs, true)),
+                Some(StopReason::Cancelled | StopReason::Shutdown) => {
+                    if let Some(step) = stopped(&self.stop) {
+                        return Err(step);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(step) = stopped(&self.stop) {
+            return Err(step);
+        }
+        Ok((runs, false))
+    }
+
+    /// Whether the job was told to stop.
+    pub(crate) fn stopped(&self) -> Option<Step> {
+        stopped(&self.stop)
+    }
+}
+
 /// Runs one planned check and uploads what it left.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_check(
     ctx: &Context,
     job: &v1::Job,
-    spec: &v1::JobSpec,
+    side: &Side<'_>,
     dir: &Path,
     plan: &PairPlan,
     planned: &Planned,
@@ -488,7 +658,7 @@ async fn run_check(
     stop: watch::Receiver<Option<StopReason>>,
 ) -> std::io::Result<CheckRun> {
     let check = &planned.check;
-    let tree = dir.join("tree");
+    let tree = side.tree.clone();
     let cache_dir = check.cache.then(|| {
         ctx.config
             .work_dir
@@ -505,15 +675,15 @@ async fn run_check(
     let mut env: Vec<(OsString, OsString)> = vec![
         ("PATH".into(), path_var.clone()),
         ("TERM".into(), "dumb".into()),
-        ("HOME".into(), dir.join("home").into()),
-        ("TMPDIR".into(), dir.join("tmp").into()),
+        ("HOME".into(), side.home.clone().into()),
+        ("TMPDIR".into(), side.tmp.clone().into()),
         ("REEF_CHECK_JOB".into(), job.job_id.clone().into()),
         ("REEF_CHECK_KIND".into(), plan.pair.kind.clone().into()),
         (
             "REEF_CHECK_TARGET".into(),
             target.unwrap_or_default().into(),
         ),
-        ("REEF_CHECK_TREE".into(), spec.tree_id.clone().into()),
+        ("REEF_CHECK_TREE".into(), side.tree_id.into()),
         ("REEF_CHECK_NAME".into(), check.name.clone().into()),
     ];
     for name in ["LANG", "LC_ALL", "TZ"] {
@@ -540,7 +710,7 @@ async fn run_check(
             value.render(target, cache_dir.as_deref()).into(),
         ));
     }
-    let mut writable = vec![tree.clone(), dir.join("home"), dir.join("tmp")];
+    let mut writable = vec![tree.clone(), side.home.clone(), side.tmp.clone()];
     writable.extend(cache_dir.iter().cloned());
     let mut hidden: Vec<PathBuf> = ctx.hidden.homes.clone();
     hidden.push(crate::sandbox::real_path(&ctx.config.work_dir));
@@ -559,8 +729,8 @@ async fn run_check(
         network: planned.network,
         env,
     };
-    let log_name = format!("{serial:03}-{}.log", check.name);
-    let log = dir.join("out").join(&log_name);
+    let log_name = side.log_name(serial, &check.name);
+    let log = dir.join("out").join(log_name.replace('/', "-"));
     let started = SystemTime::now();
     let ran = match ctx.backend.command(&policy, &planned.argv) {
         Ok(command) => {
@@ -614,23 +784,57 @@ async fn run_check(
     }
     for (n, relative) in check.artifacts.iter().enumerate() {
         let copy = dir.join("out").join(format!("{serial:03}-{n}-artifact"));
+        let name = match side.file_name(&plan.pair.kind, relative) {
+            Ok(name) => name,
+            Err(why) => {
+                notes.push(format!("artifact {relative}: {why}"));
+                continue;
+            }
+        };
         match copy_declared(&tree, relative, &copy, ctx.config.run.max_artifact) {
             Ok(path) => match upload(
                 ctx,
                 &job.repo_id,
                 &path,
-                relative,
+                &name,
                 media_type(relative),
                 ctx.config.run.max_artifact,
             )
             .await
             {
                 Ok(artifact) => artifacts.push(artifact),
-                Err(why) => notes.push(format!("artifact {relative}: {why}")),
+                Err(why) => notes.push(format!("artifact {name}: {why}")),
             },
-            Err(why) => notes.push(format!("artifact {relative}: {why}")),
+            Err(why) => notes.push(format!("artifact {name}: {why}")),
         }
     }
+    // The report is copied out as an artifact is, and kept for the
+    // behavioral diff even when its upload fails.
+    let report = match &check.report {
+        None => None,
+        Some(declared) => {
+            let copy = dir.join("out").join(format!("{serial:03}-report"));
+            let copied = copy_declared(&tree, &declared.path, &copy, ctx.config.run.max_artifact);
+            match (&copied, side.file_name(&plan.pair.kind, &declared.path)) {
+                (Ok(path), Ok(name)) => match upload(
+                    ctx,
+                    &job.repo_id,
+                    path,
+                    &name,
+                    Some("application/xml"),
+                    ctx.config.run.max_artifact,
+                )
+                .await
+                {
+                    Ok(artifact) => artifacts.push(artifact),
+                    Err(why) => notes.push(format!("report {name}: {why}")),
+                },
+                (Ok(_), Err(why)) => notes.push(format!("report {}: {why}", declared.path)),
+                (Err(_), _) => {}
+            }
+            Some(copied)
+        }
+    };
     Ok(CheckRun {
         planned: planned.clone(),
         ran,
@@ -638,6 +842,7 @@ async fn run_check(
         finished,
         artifacts,
         notes,
+        report,
     })
 }
 
@@ -691,6 +896,36 @@ fn copy_declared(tree: &Path, relative: &str, copy: &Path, max: u64) -> Result<P
     Ok(copy.to_owned())
 }
 
+/// Removes `relative` from `tree` if a file or link is there, walking with
+/// `O_NOFOLLOW` as [`copy_declared`] does, so nothing outside the tree is
+/// ever removed. `Ok` when nothing is left to read there: removed, absent,
+/// or behind a link [`copy_declared`] refuses; `Err` when a file stays.
+fn remove_declared(tree: &Path, relative: &str) -> Result<(), String> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    let gone = |result: nix::Result<()>| match result {
+        Ok(()) | Err(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    };
+    let components: Vec<&str> = relative.split('/').collect();
+    let (last, parents) = components
+        .split_last()
+        .ok_or_else(|| "an empty path".to_owned())?;
+    let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut dir: std::os::fd::OwnedFd = std::fs::File::open(tree)
+        .map_err(|error| error.to_string())?
+        .into();
+    for component in parents {
+        match openat(&dir, *component, directory, Mode::empty()) {
+            Ok(next) => dir = next,
+            Err(error) => return gone(Err(error)),
+        }
+    }
+    gone(unlinkat(&dir, *last, UnlinkatFlags::NoRemoveDir))
+}
+
 fn media_type(name: &str) -> Option<&'static str> {
     let extension = name.rsplit('.').next()?;
     Some(match extension {
@@ -703,7 +938,7 @@ fn media_type(name: &str) -> Option<&'static str> {
 }
 
 /// Uploads `path` by the digest computed here; the artifact to name.
-async fn upload(
+pub(crate) async fn upload(
     ctx: &Context,
     repo: &str,
     path: &Path,
@@ -747,13 +982,17 @@ async fn upload(
     Err(format!("not uploaded after {UPLOAD_TRIES} tries: {last}"))
 }
 
-/// A pair as a progress phase: `kind` or `kind:target`, visible ASCII of at
-/// most 64 bytes, as the daemon requires.
+/// A pair as a progress phase: `kind` or `kind:target`.
 fn phase(pair: &declare::Pair) -> String {
-    let text = match &pair.target {
+    match &pair.target {
         Some(target) => format!("{}:{target}", pair.kind),
         None => pair.kind.clone(),
-    };
+    }
+}
+
+/// `text` as the daemon takes a progress phase: visible ASCII (anything
+/// else becomes `_`), at most 64 bytes.
+fn visible_phase(text: &str) -> String {
     let visible: String = text
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { '_' })
@@ -768,10 +1007,14 @@ fn claim_label(claim: &Claim) -> String {
     }
 }
 
-fn sign(claim: &Claim, tree: &TreeDigest, key: &SessionKey) -> Result<v1::SignedEvidence, Error> {
-    let envelope = claim
-        .sign(tree, &key.signing_key)
-        .map_err(|error| Error::Config {
+fn sign(
+    claim: &Claim,
+    tree: &TreeDigest,
+    behavior: Option<&Behavior>,
+    key: &SessionKey,
+) -> Result<v1::SignedEvidence, Error> {
+    let envelope =
+        behavior::sign(claim, tree, behavior, &key.signing_key).map_err(|error| Error::Config {
             message: format!("evidence the executor built is invalid: {error}"),
         })?;
     Ok(v1::SignedEvidence {
@@ -858,7 +1101,7 @@ impl Keys {
 }
 
 /// Heartbeats, progress and evidence, sent in the background.
-struct Uplink {
+pub(crate) struct Uplink {
     state: Arc<Mutex<UplinkState>>,
     notify: Arc<Notify>,
     task: tokio::task::JoinHandle<Option<String>>,
@@ -900,8 +1143,8 @@ impl Uplink {
 
     /// Records progress; a new phase is sent at once (the heartbeat keeps
     /// to one call a second), a count within a phase with the next one.
-    fn progress(&self, phase: &str, done: u64, total: u64, unit: &str) {
-        let phase = result::truncate(phase, 64);
+    pub(crate) fn progress(&self, phase: &str, done: u64, total: u64, unit: &str) {
+        let phase = visible_phase(phase);
         let mut changed = false;
         if let Ok(mut state) = self.state.lock() {
             changed = state.progress.as_ref().is_none_or(|p| p.phase != phase);
@@ -1059,7 +1302,7 @@ fn cancel(stop: &watch::Sender<Option<StopReason>>) {
 }
 
 /// The claim is gone: cancelled, lapsed, finished, or the job forgotten.
-fn lost_claim(error: &ClientError) -> bool {
+pub(crate) fn lost_claim(error: &ClientError) -> bool {
     use reef_api::error as reason;
     [
         reason::JOB_NOT_CLAIMED,
@@ -1218,6 +1461,62 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    #[test]
+    fn every_phase_is_one_the_daemon_takes() {
+        assert_eq!(visible_phase("materialize base"), "materialize_base");
+        assert_eq!(visible_phase("test:crates/\u{e9}"), "test:crates/_");
+        assert_eq!(visible_phase(&"x".repeat(80)).len(), 64);
+    }
+
+    #[test]
+    fn base_files_never_take_a_log_s_name() {
+        let base = Side::base(Path::new("/job"), "t");
+        let kind = reef_evidence::BEHAVIORAL_DIFF;
+        assert_eq!(base.log_name(1, "suite"), "base/001-suite.log");
+        assert!(base.file_name(kind, "001-suite.log").is_err());
+        assert!(base.file_name(kind, "1234-x.log").is_err());
+        assert_eq!(base.file_name(kind, "01-x.log").unwrap(), "base/01-x.log");
+        assert_eq!(
+            base.file_name(kind, "out/001-x.log").unwrap(),
+            "base/out/001-x.log"
+        );
+        assert_eq!(
+            base.file_name(kind, "report.xml").unwrap(),
+            "base/report.xml"
+        );
+        let tree = Side::tree(Path::new("/job"), "t");
+        assert!(tree.file_name(kind, "base/x").is_err());
+        assert!(tree.file_name(kind, "behavioral-diff.json").is_err());
+        assert_eq!(tree.file_name("test", "base/x").unwrap(), "base/x");
+    }
+
+    #[test]
+    fn a_report_path_is_cleared_inside_the_tree_only() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("report.xml"), "x").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let tree = tree.path();
+        std::fs::create_dir(tree.join("out")).unwrap();
+        std::fs::write(tree.join("out/report.xml"), "x").unwrap();
+        assert_eq!(remove_declared(tree, "out/report.xml"), Ok(()));
+        assert!(!tree.join("out/report.xml").exists());
+        assert_eq!(remove_declared(tree, "out/report.xml"), Ok(()), "absent");
+        std::os::unix::fs::symlink(outside.path(), tree.join("link")).unwrap();
+        assert_eq!(remove_declared(tree, "link/report.xml"), Ok(()));
+        assert!(outside.path().join("report.xml").exists(), "never followed");
+        std::fs::create_dir(tree.join("out/report.xml")).unwrap();
+        assert!(remove_declared(tree, "out/report.xml").is_err());
+        assert!(tree.join("out/report.xml").is_dir(), "a directory stays");
+        std::fs::remove_dir(tree.join("out/report.xml")).unwrap();
+        std::fs::write(tree.join("out/report.xml"), "x").unwrap();
+        std::fs::set_permissions(tree.join("out"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root writes through a read-only directory.
+        if !nix::unistd::geteuid().is_root() {
+            assert!(remove_declared(tree, "out/report.xml").is_err(), "it stays");
+        }
+        std::fs::set_permissions(tree.join("out"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     #[test]
     fn removing_a_job_never_follows_a_link_out() {
