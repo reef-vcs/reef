@@ -733,8 +733,23 @@ describe("the proposal page", () => {
       "reef-lib::jj_writes::tree_files_lists_what_the_filter_keeps now fails",
       "reef-lib::jj_writes::old_listing removed",
     ]);
+    expect([...changes.querySelectorAll("bdi")].map((name) => name.textContent)).toEqual([
+      "reef-lib::jj_writes::tree_files_lists_what_the_filter_keeps",
+      "reef-lib::jj_writes::old_listing",
+    ]);
     expect(within(row).getByText(/^and 4 more in its report/)).toBeTruthy();
     expect(within(row).getByText(`reef evidence artifact read ${"a".repeat(64)}`)).toBeTruthy();
+  });
+
+  it("counts a behavioral diff's changes in its report when it lists none", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const evidence = behavioralDiff();
+    if (evidence.behavior) evidence.behavior.changes = [];
+    daemon.evidence = [evidence];
+    await open(daemon);
+    expect(screen.queryByRole("list", { name: "Test outcome changes" })).toBeNull();
+    expect(screen.getByText("6 changed tests in its report")).toBeTruthy();
   });
 
   it("says which earlier version a behavioral diff on an earlier tree is about", async () => {

@@ -1,7 +1,7 @@
 // A behavioral diff's outcome changes under its evidence row (R3.22): the
 // counts against its base tree, the tests the object lists, and how many
-// more its report holds. Test names render as text, each isolated so a
-// name's direction marks cannot reorder the words beside it.
+// more its report holds. Each test name is isolated so its direction marks
+// cannot reorder the words beside it.
 import type { Evidence } from "../gen/reef/api/v1/evidence_pb";
 import { Copy } from "../ui/Copy";
 import { useDevMode } from "../ui/dev-mode";

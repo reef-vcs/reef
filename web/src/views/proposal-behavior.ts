@@ -1,7 +1,6 @@
 // A behavioral diff's words on the proposal page (R3.22): its counts as one
 // sentence, each listed test's change, and the artifact that holds the full
-// list. Plain text: the page renders every string as text. Test names come
-// from the tree's own report, through a signed object the daemon checked.
+// list. Plain text: the page renders every string as text.
 import type {
   Evidence,
   EvidenceBehavior,
@@ -11,17 +10,16 @@ import { TestOutcome } from "../gen/reef/api/v1/evidence_pb";
 import type { PolicyEarlierVersion, PolicyRuleResult } from "../gen/reef/api/v1/policy_pb";
 import { shortId } from "../ui/ids";
 
-/** The media type of `behavioral-diff.json`, which only the executor gives. */
+/** The media type of `behavioral-diff.json`. */
 export const BEHAVIORAL_DIFF_MEDIA = "application/vnd.reef.behavioral-diff+json";
 
 /** The most changes an object lists (`MAX_LISTED_CHANGES` in reef-evidence). */
 export const MAX_LISTED = 50;
 
 /**
- * "Against tree 4b825dc6: 1 newly failing, 1 removed, 409 unchanged." Only
- * the categories that are not zero, most important first; `unchanged`
- * always. `from` names the earlier version an object is about, when it is
- * not the reviewed tree.
+ * "Against tree 4b825dc6: 1 newly failing, 1 removed, 409 unchanged." `from`
+ * names the earlier version an object is about, when it is not the reviewed
+ * tree.
  */
 export function behaviorSentence(b: EvidenceBehavior, from?: string): string {
   if (b.tests === 0 && b.baseTests === 0) {
@@ -64,8 +62,8 @@ export function changeWords(change: EvidenceTestChange): string {
 }
 
 /**
- * The digest of the object's `behavioral-diff.json`, picked by media type:
- * a check's own files may take any name, never this type.
+ * The digest of the object's `behavioral-diff.json`, picked by media type
+ * because the tree's checks choose their own files' names.
  */
 export function reportDigest(evidence: Evidence): string | undefined {
   return evidence.artifacts.find((a) => a.mediaType === BEHAVIORAL_DIFF_MEDIA)?.sha256;

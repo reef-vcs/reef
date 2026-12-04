@@ -58,10 +58,32 @@ describe("behaviorSentence", () => {
     expect(behaviorSentence(b)).toBe("Against tree 4b825dc6: 1 removed, 1,200 unchanged.");
   });
 
+  it("puts removed before newly skipped, and newly skipped before newly passing", () => {
+    const b = create(EvidenceBehaviorSchema, {
+      baseTreeId: BASE,
+      tests: 14,
+      baseTests: 16,
+      removed: 2,
+      newlySkipped: 3,
+      newlyPassing: 1,
+      unchanged: 10,
+      changesTotal: 6,
+    });
+    expect(behaviorSentence(b)).toBe(
+      "Against tree 4b825dc6: 2 removed, 3 newly skipped, 1 newly passing, 10 unchanged.",
+    );
+  });
+
   it("names the earlier version an object is about", () => {
     expect(behaviorSentence(example, "earlier version 1a2b3c4d")).toMatch(
       /^On earlier version 1a2b3c4d, against tree 4b825dc6: 1 newly failing,/,
     );
+    expect(
+      behaviorSentence(
+        create(EvidenceBehaviorSchema, { baseTreeId: BASE }),
+        "earlier tree c1c1c1c1",
+      ),
+    ).toBe("On earlier tree c1c1c1c1, no test outcomes: the run gave none.");
   });
 });
 
