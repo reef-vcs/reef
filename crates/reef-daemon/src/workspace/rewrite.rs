@@ -1192,10 +1192,11 @@ async fn commit(
             transitions,
         } => {
             let plan = revert::plan(&repo, destination, expected, commits, Some(change_id)).await?;
+            let count = plan.commits.len();
             meta.description = format!(
-                "{}{} commits onto {destination}",
+                "{}{count} {} onto {destination}",
                 oplog::REVERT_COMMITS_PREFIX,
-                plan.commits.len()
+                if count == 1 { "commit" } else { "commits" }
             );
             meta.transitions.clone_from(transitions);
             let reverted = head.repo.revert_on(&plan, description, &meta).await?;

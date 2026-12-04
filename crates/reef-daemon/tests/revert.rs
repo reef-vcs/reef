@@ -427,8 +427,8 @@ async fn a_revert_lands_only_through_the_gate() {
         landing.id,
         "{explained:#?}"
     );
-    // Once landed, the revert's own operation is not undone: that would
-    // take the landing back (S-348).
+    // Once landed (summarized, so the proposed commit was rewritten), the
+    // revert's own operation is not undone (S-348).
     let undo = client
         .undo_operation(UndoOperationRequest {
             repo: repo.id.clone(),
@@ -437,7 +437,10 @@ async fn a_revert_lands_only_through_the_gate() {
         })
         .await
         .unwrap_err();
-    assert_eq!(reason(&undo), "OPERATION_NOT_UNDOABLE", "{undo:?}");
+    assert!(
+        ["OPERATION_NOT_UNDOABLE", "OPERATION_SUPERSEDED"].contains(&reason(&undo).as_str()),
+        "{undo:?}"
+    );
     assert_eq!(head_of(client, &repo.id, "main").await, landed);
     daemon.stop().await;
 }
@@ -823,5 +826,46 @@ async fn a_crash_after_the_revert_is_finished_at_start() {
     assert_eq!(committed.commit_id, commit.as_str());
     let read = change_at(&daemon.client, &repo.id, commit.as_str()).await;
     assert_eq!(read.lifecycle.unwrap().state(), State::Proposed);
+    daemon.stop().await;
+}
+
+// S-355: the write checks the destination's head again, so a landing
+// between the handler's read and the write refuses the revert, writes
+// nothing and leaves no pending row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_that_moves_before_the_write_is_refused() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    setup(client, &repo, POLICY, &[]).await;
+    let a = land_one(client, &repo.id, &[("a.txt", "a\n")], "A").await;
+    land_one(client, &repo.id, &[("b.txt", "b\n")], "B").await;
+    let before = head_operation(client, &repo.id).await;
+    let state = daemon.handle.state();
+    let refused = reef_daemon::lifecycle::revert::revert(
+        state,
+        reef_daemon::lifecycle::revert::RevertRequest {
+            repo: repo.id.parse().unwrap(),
+            destination: "main".to_owned(),
+            expected: a.clone(),
+            commits: vec![a.clone()],
+            change_id: "0123456789abcdef0123456789abcdef".parse().unwrap(),
+            description: "Revert \"A\"\n".to_owned(),
+            agent: None,
+            propose: Some(reef_daemon::lifecycle::revert::Proposal {
+                reason: String::new(),
+                actor: None,
+                remote: None,
+                scope: ("reef-test@example.com".to_owned(), repo.root.clone()),
+            }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("Moved"),
+        "the destination moved: {refused:?}"
+    );
+    assert_eq!(head_operation(client, &repo.id).await, before);
+    assert!(state.db.pending_transitions().unwrap().is_empty());
     daemon.stop().await;
 }

@@ -126,6 +126,24 @@ describe("Revert", () => {
     expect(button("Revert this change")).toBeNull();
   });
 
+  it("the terminal command quotes a destination name", async () => {
+    installAuthenticator();
+    const daemon = history();
+    const name = "m;touch${IFS}pwned";
+    daemon.history[0] = change(4, { description: "Retry the fetch", bookmarks: [name] });
+    daemon.explained.set(
+      daemon.history[0].changeId,
+      explanation(daemon.history[0], landing("op4", { destination: name })),
+    );
+    await setup(daemon, 0, `dest=${encodeURIComponent(name)}`);
+    const commit = daemon.history[0].commitId;
+    expect(
+      within(section()).getByText(
+        `reef revert ${commit} --to 'm;touch\${IFS}pwned' --propose --repo ${REPO}`,
+      ),
+    ).toBeTruthy();
+  });
+
   it("revert with a touch", async () => {
     const authenticator = installAuthenticator();
     const daemon = withPasskey(history());
@@ -206,7 +224,7 @@ describe("Revert", () => {
     const paths = Array.from({ length: 20 }, (_, i) => `src/file-${String(i)}.rs`);
     daemon.revert = daemonError(Code.FailedPrecondition, {
       reason: "REVERT_CONFLICTED",
-      metadata: { paths: paths.join(","), path_count: "23" },
+      metadata: { paths: paths.join("\n"), path_count: "23" },
     });
     await setup(daemon, 0);
     await click("Revert this change");

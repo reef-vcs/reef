@@ -83,7 +83,10 @@ export function revertOffers(read: LandedRead, params: LandedParams): RevertOffe
   const before = rows[start - 1];
   if (before?.kind === "together") {
     const members = rows.slice(start, start + before.count);
-    if (members.some((member) => member === row)) {
+    // A group whose oldest loaded commit is the page's last, with older
+    // pages unread, may have more members than the page holds.
+    const cut = Boolean(read.older.token) && members.at(-1) === rows.at(-1);
+    if (!cut && members.some((member) => member === row)) {
       offers.push({
         words: `Revert the ${before.count} changes landed together`,
         commits: members.flatMap((member) =>
@@ -113,7 +116,7 @@ export function revertRequest(
 
 /** A conflicted revert's paths, as the daemon names them, and how many more there are. */
 export function conflictedPaths(error: ReefError): { paths: string[]; more: number } {
-  const paths = (error.metadata["paths"] ?? "").split(",").filter(Boolean);
+  const paths = (error.metadata["paths"] ?? "").split("\n").filter(Boolean);
   const total = Number(error.metadata["path_count"] ?? paths.length);
   return { paths, more: Math.max(0, total - paths.length) };
 }

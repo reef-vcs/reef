@@ -8,6 +8,7 @@ import type { Connection } from "../api/connection";
 import { isSessionInvalid } from "../api/errors";
 import { device, DEVICE_READS } from "../device";
 import type { RevertChangeResponse } from "../gen/reef/api/v1/changes_pb";
+import { shellQuote } from "../graph/revset";
 import { failure, hasPasskeySupport, type Failure } from "../sign/passkey";
 import { Copy } from "../ui/Copy";
 import { ErrorView } from "../ui/ErrorView";
@@ -86,7 +87,7 @@ export function RevertSection({
     body = <ErrorView error={signer.error} />;
   } else if (signer.passkeys === 0) {
     const first = offered.offers[0]?.commits.join(" ") ?? "";
-    const command = `reef revert ${first} --to ${offered.destination} --propose --repo ${repo}`;
+    const command = `reef revert ${first} --to ${shellQuote(offered.destination)} --propose --repo ${shellQuote(repo)}`;
     body = (
       <>
         <p>

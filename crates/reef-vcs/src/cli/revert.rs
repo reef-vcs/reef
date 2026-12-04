@@ -19,8 +19,9 @@ use super::{CliError, Ctx};
 /// `reef revert`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct RevertArgs {
-    /// The commits to take out, by full id, as `reef log` prints them: 1 to
-    /// 32 on the destination's first-parent history, reverted newest first.
+    /// The commits to take out, by revision (a commit id or prefix, a
+    /// change id, `main~1`): 1 to 32 on the destination's first-parent
+    /// history, reverted newest first.
     #[arg(value_name = "COMMIT", required = true)]
     commits: Vec<String>,
     /// The local bookmark they landed on [default: trunk's].
@@ -54,14 +55,7 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     let scope = scope::resolve(ctx, &args.scope).await?;
     let advice = AdviceCtx::new(&scope);
     let destination = args.to.clone().unwrap_or_default();
-    let head = if let Some(head) = args.expected_head {
-        head
-    } else {
-        let revision = if destination.is_empty() {
-            "trunk()".to_owned()
-        } else {
-            destination.clone()
-        };
+    let commit_of = |revision: String| async {
         ctx.call(ctx.client.get_change(GetChangeRequest {
             repo: scope.repo_id.clone(),
             revision,
@@ -69,23 +63,34 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
             ..GetChangeRequest::default()
         }))
         .await
-        .map_err(|error| advice.refine(error))?
-        .change
-        .map(|change| change.commit_id)
-        .unwrap_or_default()
+        .map_err(|error| advice.refine(error))
+        .map(|read| {
+            read.change
+                .map(|change| change.commit_id)
+                .unwrap_or_default()
+        })
     };
+    let head = match args.expected_head {
+        Some(head) => head,
+        None if destination.is_empty() => commit_of("trunk()".to_owned()).await?,
+        None => commit_of(destination.clone()).await?,
+    };
+    let mut commits = Vec::with_capacity(args.commits.len());
+    for revision in &args.commits {
+        commits.push(Box::pin(commit_of(revision.clone())).await?);
+    }
     let response = Box::pin(ctx.call(ctx.client.revert_change(RevertChangeRequest {
         repo: scope.repo_id.clone(),
         destination: destination.clone(),
         expected_destination_commit: head,
-        commits: args.commits.clone(),
+        commits: commits.clone(),
         propose: args.propose,
         actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         reason: args.reason.unwrap_or_default(),
         presence: None,
     })))
     .await
-    .map_err(|error| conflicted(&advice, error, &destination, &args.commits))?;
+    .map_err(|error| conflicted(&advice, error, &destination, &commits))?;
     let reverted = Reverted::from(&response);
     ctx.out.done(&reverted, &line(&reverted))
 }

@@ -2457,7 +2457,7 @@ async fn a_commit_off_the_first_parent_path_is_refused() {
 }
 
 #[tokio::test]
-async fn a_merge_reverts_against_its_parents() {
+async fn a_merge_reverts_what_it_brought_onto_the_destination() {
     use reef_lib::jj::revert::RevertError;
     let mut fx = Fixture::new().await;
     let mut tx = fx.tx();
@@ -2487,8 +2487,10 @@ async fn a_merge_reverts_against_its_parents() {
     bookmark(&mut tx, "main", &merge);
     fx.commit(tx, "setup").await;
 
+    // Against its first parent, as `git revert -m 1`: the side branch's
+    // s.txt goes with the merge's own m.txt.
     let plan = revert_plan(&fx, &merge, &[&merge]).await.unwrap();
-    let expected = tree_of(&fx, &[("a.txt", "a1\n"), ("s.txt", "s\n")]).await;
+    let expected = tree_of(&fx, &[("a.txt", "a1\n")]).await;
     assert_eq!(plan.tree.tree_ids(), expected.tree_ids());
 
     let mut tx = fx.tx();
@@ -2545,6 +2547,20 @@ async fn revert_requests_are_checked_first() {
             "{expected:?}: {error:?}"
         );
     }
+    let unknown = "ab".repeat(20);
+    let error = plan(
+        &head,
+        "main",
+        hex(&a).as_str(),
+        std::slice::from_ref(&unknown),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, RevertError::NotOnDestination { walked_out: false, .. }),
+        "an id the repository lacks is refused without a walk: {error:?}"
+    );
     assert_eq!(
         reef_lib::jj::revert::destination(&head, "").unwrap(),
         "main"

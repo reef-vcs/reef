@@ -121,7 +121,7 @@ pub(crate) fn reason(error: &RevertError) -> Option<(&'static str, Vec<(&'static
         RevertError::Conflicted { paths, total } => (
             reason::REVERT_CONFLICTED,
             vec![
-                ("paths", paths.join(",")),
+                ("paths", paths.join("\n")),
                 ("path_count", total.to_string()),
             ],
         ),
@@ -134,7 +134,7 @@ impl Advise for RevertError {
     fn advice(&self) -> Option<Advice> {
         match self {
             Self::NoCommits | Self::InvalidCommit(_) => Some(Advice::hint(
-                "Name each commit to revert once, by its full id, as `reef log` prints it.",
+                "Name each commit to revert once, by its full id: `reef show <rev> -o json` prints it, and `reef revert` resolves a revision to one.",
             )),
             Self::TooMany(_) => Some(Advice::hint(
                 "A revert takes at most 32 commits; revert the rest in another one.",

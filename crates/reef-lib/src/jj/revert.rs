@@ -252,13 +252,24 @@ fn full_commit_id(repo: &ReadonlyRepo, text: &str) -> Result<CommitId, RevertErr
 /// The commits of `wanted` ordered newest first by their place on `head`'s
 /// first-parent history, walking at most [`MAX_WALK`] commits; the first
 /// one not found is [`RevertError::NotOnDestination`]. A merge commit on
-/// the path is allowed: its parents' merged tree is its base, as jj's
-/// revert takes it.
+/// the path is allowed ([`reversed_tree`] takes its first parent as its
+/// base).
 pub async fn on_destination(
     repo: &ReadonlyRepo,
     head: &Commit,
     wanted: &[CommitId],
 ) -> Result<Vec<Commit>, RevertError> {
+    // An id the repository lacks, or one off the head's history, is refused
+    // without walking: only an ancestor can be on the first-parent path.
+    let index = repo.index();
+    for id in wanted {
+        if !index.has_id(id).await? || !index.is_ancestor(id, head.id()).await? {
+            return Err(RevertError::NotOnDestination {
+                commit: CommitIdHex::of(id),
+                walked_out: false,
+            });
+        }
+    }
     let mut left: HashSet<&CommitId> = wanted.iter().collect();
     let mut found = Vec::with_capacity(wanted.len());
     let root = repo.store().root_commit_id().clone();
@@ -293,9 +304,12 @@ pub async fn on_destination(
 }
 
 /// `head`'s tree with each of `commits` (newest first) taken out: the tree
-/// so far merged with each commit's parents' tree over the commit's own,
-/// as jj's revert does. [`RevertError::Conflicted`] names the conflicted
-/// paths; a tree equal to the head's is [`RevertError::Empty`].
+/// so far merged with the commit's first parent's tree over the commit's
+/// own, as jj's revert does for a commit with one parent. For a merge on
+/// the first-parent path, the base is its first parent's tree, as `git
+/// revert -m 1` takes it: what the merge brought onto the destination, its
+/// side branch with it, comes out. [`RevertError::Conflicted`] names the
+/// conflicted paths; a tree equal to the head's is [`RevertError::Empty`].
 pub async fn reversed_tree(
     repo: &ReadonlyRepo,
     head: &Commit,
@@ -303,14 +317,17 @@ pub async fn reversed_tree(
 ) -> Result<MergedTree, RevertError> {
     let mut tree = head.tree();
     for commit in commits {
-        let base = commit.parent_tree(repo.index()).await?;
+        let base = match commit.parent_ids().first() {
+            Some(parent) => repo.store().get_commit_async(parent).await?.tree(),
+            None => repo.store().empty_merged_tree(),
+        };
         tree = MergedTree::merge(Merge::from_vec(vec![
             (tree, format!("{} (destination)", head.conflict_label())),
             (
                 commit.tree(),
                 format!("{} (reverted)", commit.conflict_label()),
             ),
-            (base, format!("parents of {}", commit.conflict_label())),
+            (base, format!("first parent of {}", commit.conflict_label())),
         ]))
         .await?;
     }

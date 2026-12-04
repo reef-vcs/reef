@@ -710,7 +710,7 @@ const WRITES: [(&str, OpKind); 32] = [
 /// `reef: rebase change <id> onto <destination>`.
 pub const REBASE_PREFIX: &str = "reef: rebase change ";
 /// The description of a revert of a destination's commits (R3.47), before
-/// the count: `reef: revert <n> commits onto <destination>`.
+/// the count: `reef: revert <n> commit(s) onto <destination>`.
 pub const REVERT_COMMITS_PREFIX: &str = "reef: revert ";
 /// The description of a fetch (#259), before the branches:
 /// `reef: fetch <branches> from <remote>`.

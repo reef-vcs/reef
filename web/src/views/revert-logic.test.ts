@@ -70,6 +70,20 @@ describe("revertOffers", () => {
     }
   });
 
+  it("a group cut at the page's end offers no group revert", () => {
+    const cut: LandedRead = {
+      ...held,
+      entries: [alone, upper],
+      older: { token: "more", at: "" },
+    };
+    expect(revertOffers(cut, params(upper))).toEqual({
+      kind: "offers",
+      destination: "main",
+      head: alone.commitId,
+      offers: [{ words: "Revert this change", commits: [upper.commitId] }],
+    });
+  });
+
   it("a commit from outside Reef offers the commit", () => {
     expect(revertOffers(held, params(outside))).toEqual({
       kind: "offers",
@@ -136,8 +150,8 @@ describe("conflictedPaths", () => {
   it("names the paths and how many more", () => {
     const error = {
       reason: "REVERT_CONFLICTED",
-      metadata: { paths: "a.txt,b.txt", path_count: "23" },
+      metadata: { paths: "a,b.txt\nc.txt", path_count: "23" },
     };
-    expect(conflictedPaths(error as never)).toEqual({ paths: ["a.txt", "b.txt"], more: 21 });
+    expect(conflictedPaths(error as never)).toEqual({ paths: ["a,b.txt", "c.txt"], more: 21 });
   });
 });

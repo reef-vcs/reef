@@ -371,7 +371,7 @@ pub mod error {
     pub const NOT_ON_DESTINATION: &str = "NOT_ON_DESTINATION";
     /// A revert whose reversing tree conflicts with the destination's head:
     /// later changes edited the same lines (R3.47). Metadata: `paths` (the
-    /// first 20, comma-separated), `path_count`.
+    /// first 20, one per line), `path_count`.
     pub const REVERT_CONFLICTED: &str = "REVERT_CONFLICTED";
     /// A revert whose reversing tree is the destination head's: the head no
     /// longer has those edits (R3.47).
