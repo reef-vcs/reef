@@ -212,8 +212,11 @@ impl Advise for EvidenceError {
                 ["reef", "evidence", "list"],
             )),
             Self::PresenceMismatch { field } => Some(Advice::hint(match *field {
-                "statement" | "change" | "commit" => {
+                "statement" | "change" => {
                     "Sign the approved statement and add it with the approved commit, or request a new approval for this one (`reef evidence add --verified`)."
+                }
+                "commit" => {
+                    "Add it with the commit the approval named (`GetApproval` names it) right after the touch; after a daemon restart, request a new approval (`reef evidence add --verified`)."
                 }
                 _ => {
                     "Request an approval for the sign-off and sign with the key it certifies; other evidence is added with the CLI."
