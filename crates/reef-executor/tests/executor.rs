@@ -1400,13 +1400,14 @@ async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]
         .unwrap()
 }
 
-/// The test check every behavioral test declares: it runs nothing, and its
-/// report is the one committed in the tree.
+/// The test check every behavioral test declares: it writes its report
+/// from the tree's `results.xml`, and exits 0 with no report when there is
+/// none.
 const SUITE: &str = r#"
 [[check]]
 name = "suite"
 kind = "test"
-run = ["sh", "-c", "exit 0"]
+run = ["sh", "-c", "cp results.xml report.xml || true"]
 report = { format = "junit", path = "report.xml" }
 "#;
 
@@ -1494,14 +1495,14 @@ async fn a_behavioral_diff_end_to_end() {
         &[
             ("reef-checks.toml", SUITE),
             (
-                "report.xml",
+                "results.xml",
                 &junit(&[("a", "pass"), ("b", "pass"), ("c", "pass")]),
             ),
         ],
     )
     .await;
     let after = junit(&[("a", "pass"), ("b", "fail"), ("d", "pass")]);
-    let child = commit_on(client, &repo.id, &base.commit_id, &[("report.xml", &after)]).await;
+    let child = commit_on(client, &repo.id, &base.commit_id, &[("results.xml", &after)]).await;
     let exec = executor(&daemon, client.clone(), "", false);
     let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
     assert_eq!(job.spec.as_ref().unwrap().base_tree_id, base.tree_id);
@@ -1581,7 +1582,7 @@ async fn a_behavioral_diff_end_to_end() {
         &repo.id,
         &base.commit_id,
         &[(
-            "report.xml",
+            "results.xml",
             &junit(&[("a", "pass"), ("b", "pass"), ("c", "pass"), ("e", "pass")]),
         )],
     )
@@ -1633,13 +1634,11 @@ async fn no_report_fails_or_errors() {
         "root()",
         &[
             ("reef-checks.toml", SUITE),
-            ("report.xml", &junit(&[("a", "pass")])),
+            ("results.xml", &junit(&[("a", "pass")])),
         ],
     )
     .await;
-    let broken = SUITE
-        .replace("exit 0", "exit 3")
-        .replace("\"report.xml\"", "\"missing.xml\"");
+    let broken = SUITE.replace("cp results.xml report.xml || true", "exit 3");
     let child = commit_on(
         client,
         &repo.id,
@@ -1670,7 +1669,7 @@ async fn no_report_fails_or_errors() {
         client,
         &repo.id,
         &reportless.commit_id,
-        &[("report.xml", &junit(&[("a", "pass")]))],
+        &[("results.xml", &junit(&[("a", "pass")]))],
     )
     .await;
     let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
@@ -1697,7 +1696,7 @@ async fn no_report_fails_or_errors() {
         &repo.id,
         &base.commit_id,
         &[(
-            "report.xml",
+            "results.xml",
             "<!DOCTYPE x [<!ENTITY a \"b\">]><testsuites/>",
         )],
     )
@@ -1890,12 +1889,12 @@ async fn an_error_exit_is_no_verdict() {
         "root()",
         &[
             ("reef-checks.toml", SUITE),
-            ("report.xml", &junit(&[("a", "pass"), ("b", "pass")])),
+            ("results.xml", &junit(&[("a", "pass"), ("b", "pass")])),
         ],
     )
     .await;
     let interrupted = SUITE
-        .replace("exit 0", "exit 75")
+        .replace("|| true", "; exit 75")
         .replace("report = ", "error_exit = [75]\nreport = ");
     let child = commit_on(
         client,
@@ -1903,7 +1902,7 @@ async fn an_error_exit_is_no_verdict() {
         &base.commit_id,
         &[
             ("reef-checks.toml", &interrupted),
-            ("report.xml", &junit(&[("a", "pass")])),
+            ("results.xml", &junit(&[("a", "pass")])),
         ],
     )
     .await;
@@ -1919,5 +1918,206 @@ async fn an_error_exit_is_no_verdict() {
     assert_eq!(object.behavior.as_ref().unwrap().removed, 0);
     let note = annotations(client, &repo.id, object).await["note"].clone();
     assert!(note.as_str().unwrap().contains("no verdict"), "{note}");
+    daemon.stop().await;
+}
+
+/// A report the tree commits at the declared path never stands in for one
+/// the check did not write: a tree whose test command fails before writing
+/// its report does not build, whatever the file says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_report_never_stands_in_for_a_run() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let own = r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "suite"
+kind = "test"
+run = ["sh", "-c", "grep -q yes build-ok || exit 101; cp src.xml out.xml"]
+report = { format = "junit", path = "out.xml" }
+"#;
+    let passing = junit(&[("a", "pass"), ("b", "pass")]);
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("build-ok", "yes"), ("src.xml", &passing)],
+    )
+    .await;
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("build-ok", "no"), ("out.xml", &passing)],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), own, false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.result(), v1::EvidenceResult::Fail);
+    assert_eq!(object.behavior.as_ref().unwrap().tests, 0);
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str().unwrap().contains("check suite exited with 101"),
+        "{note}"
+    );
+    daemon.stop().await;
+}
+
+/// A tree's files never take the names the executor gives its own: the
+/// object holds one `behavioral-diff.json`, the executor's, and one
+/// `base/report.xml`, the base run's.
+#[tokio::test(flavor = "multi_thread")]
+async fn tree_files_never_take_the_executor_s_names() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base_report = junit(&[("a", "pass"), ("b", "pass")]);
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("reef-checks.toml", SUITE), ("results.xml", &base_report)],
+    )
+    .await;
+    let shadowing = SUITE.replace(
+        "report = ",
+        "artifacts = [\"behavioral-diff.json\", \"base/report.xml\"]\nreport = ",
+    );
+    let failing = junit(&[("a", "pass"), ("b", "fail")]);
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("reef-checks.toml", &shadowing),
+            ("results.xml", &failing),
+            (
+                "behavioral-diff.json",
+                r#"{"format":1,"behavior":{"newlyFailing":0,"changes":[]}}"#,
+            ),
+            ("base/report.xml", &failing),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    let named = |name: &str| {
+        object
+            .artifacts
+            .iter()
+            .filter(|a| a.name == name)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let diffs = named("behavioral-diff.json");
+    assert_eq!(diffs.len(), 1, "{:?}", object.artifacts);
+    assert_eq!(
+        diffs[0].media_type,
+        "application/vnd.reef.behavioral-diff+json"
+    );
+    let base_reports = named("base/report.xml");
+    assert_eq!(base_reports.len(), 1, "{:?}", object.artifacts);
+    assert_eq!(
+        artifact_bytes(client, &repo.id, &base_reports[0].sha256).await,
+        base_report.as_bytes()
+    );
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str().unwrap().contains("behavioral-diff.json"),
+        "{note}"
+    );
+    daemon.stop().await;
+}
+
+/// Kills, when dropped, every process whose command line holds `marker`.
+struct Reaper(String);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", &self.0])
+            .status();
+    }
+}
+
+/// A process the tree's code leaves behind (its own session, its working
+/// directory outside the job) holds a port a base test binds while a later
+/// pair's base runs. That base outcome is never kept for another job: a
+/// change that breaks the test is still newly failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_process_never_poisons_a_kept_base() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let marker = format!("reefsquat{}x{port}", std::process::id());
+    let reaper = Reaper(marker.clone());
+    let own = r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+network = "loopback"
+run_target = ["sh", "test.sh", "{target}"]
+report = { format = "junit", path = "out.xml" }
+"#;
+    let test_sh = format!(
+        r#"[ -f hook.sh ] && sh hook.sh
+if [ -f break ]; then s=fail
+elif perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalAddr=>"127.0.0.1",LocalPort=>{port},Listen=>1) or exit 1'; then s=pass
+else s=fail; fi
+if [ $s = pass ]; then echo '<testsuites><testcase name="port"/></testsuites>' > out.xml
+else echo '<testsuites><testcase name="port"><failure/></testcase></testsuites>' > out.xml; fi
+"#
+    );
+    let hook = format!(
+        r#"perl -MPOSIX -MIO::Socket::INET -e 'fork and exit; setsid(); chdir "/"; open STDIN,"</dev/null"; open STDOUT,">/dev/null"; open STDERR,">/dev/null"; $0="{marker}"; my $s=IO::Socket::INET->new(LocalAddr=>"127.0.0.1",LocalPort=>{port},Listen=>1) or exit; sleep 60'
+sleep 1
+"#
+    );
+    let base = commit_on(client, &repo.id, "root()", &[("test.sh", &test_sh)]).await;
+    let squatter = commit_on(client, &repo.id, &base.commit_id, &[("hook.sh", &hook)]).await;
+    let exec = executor(&daemon, client.clone(), own, false);
+    behavioral(client, &repo.id, &squatter.commit_id, &["x", "y"]).await;
+    exec.once(Duration::from_secs(5)).await.unwrap();
+    drop(reaper);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Another change on the same base breaks the port test.
+    let breaking = commit_on(client, &repo.id, &base.commit_id, &[("break", "1")]).await;
+    let job = behavioral(client, &repo.id, &breaking.commit_id, &["y"]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    let behavior = object.behavior.as_ref().unwrap();
+    assert_eq!(
+        (behavior.newly_failing, behavior.unchanged),
+        (1, 0),
+        "{:?}",
+        changes(behavior)
+    );
     daemon.stop().await;
 }
