@@ -154,7 +154,7 @@ fn claimable(
             .map(|(kind, why)| format!("{kind}: {why}"))
             .collect();
         let hint = if not_claimed.is_empty() {
-            "Add a [[check]] to executor.toml, or allow repository checks with [repository] kinds."
+            "Add a [[check]] to executor.toml, or set [repository] checks = \"allow\" and list the kinds to claim in [repository] kinds."
         } else {
             "Add another kind to executor.toml, or run behavioral-diff on Linux with bubblewrap."
         };
