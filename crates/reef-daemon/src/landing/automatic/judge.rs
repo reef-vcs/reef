@@ -431,10 +431,10 @@ impl Judging<'_> {
     }
 
     /// A stack with a revert in it (R3.47) is never queued by the
-    /// service: a person lands it. Each member's status says so with
-    /// reason `revert`, which also takes it out of what lands unasked; a
-    /// member that needs something keeps what it needs. True when held. A
-    /// member whose row cannot be read counts as a revert.
+    /// service: a person lands it. Each member's status is `held`, which
+    /// takes it out of what lands unasked whatever its state; a ready one
+    /// says so with reason `revert`, and the others keep their reason. True
+    /// when held. A member whose row cannot be read counts as a revert.
     fn held_for_revert(&self, members: &[StackMember], out: &mut [(String, Status)]) -> bool {
         let reverts: Vec<&str> = members
             .iter()
@@ -453,13 +453,14 @@ impl Judging<'_> {
             return false;
         };
         for (change, status) in out.iter_mut() {
-            if status.reason.is_some() || status.state == State::Queued {
+            if status.state == State::Queued {
                 continue;
             }
-            status.reason = Some(Reason::Revert.as_str().to_owned());
+            status.held = true;
             if status.state != State::Ready {
                 continue;
             }
+            status.reason = Some(Reason::Revert.as_str().to_owned());
             status.message = if reverts.contains(&change.as_str()) {
                 format!(
                     "the gate allows it onto {}; a revert never lands automatically: a person lands it",

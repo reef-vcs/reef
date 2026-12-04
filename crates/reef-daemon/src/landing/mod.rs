@@ -1547,7 +1547,7 @@ pub async fn land_change(
     .await
         // A revert's stack is never landed unasked once its checks are in
         // (R3.47): the gate answers now, with what it lacks.
-        && status.reason.as_deref() != Some(Reason::Revert.as_str())
+        && !status.held
     {
         return Ok(Landed::Waiting {
             status: Box::new(status),

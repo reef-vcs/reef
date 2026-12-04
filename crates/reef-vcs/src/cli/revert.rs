@@ -89,15 +89,22 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
         let named = Box::pin(commit_of(revision.clone())).await?;
         // A bookmark or tag named like a commit prefix wins over it as a
         // revision: refuse rather than revert what the name points at.
-        if is_hex(revision)
-            && let Ok(prefixed) = Box::pin(read(format!("commit_id({revision})"))).await
-            && prefixed.commit_id != named
-        {
-            return Err(CliError::Usage(ambiguous(
-                revision,
-                &named,
-                &prefixed.commit_id,
-            )));
+        // jj reads a commit prefix in either case.
+        if is_hex(revision) {
+            let lower = revision.to_ascii_lowercase();
+            match Box::pin(read(format!("commit_id({lower})"))).await {
+                Ok(prefixed) if prefixed.commit_id != named => {
+                    return Err(CliError::Usage(ambiguous(
+                        revision,
+                        &named,
+                        &prefixed.commit_id,
+                    )));
+                }
+                Err(CliError::Daemon(daemon)) if daemon.reason() == reason::AMBIGUOUS_ID_PREFIX => {
+                    return Err(CliError::Usage(several(revision, &named)));
+                }
+                _ => {}
+            }
         }
         commits.push(named);
     }
@@ -127,12 +134,9 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     ctx.out.done(&reverted, &text)
 }
 
-/// Lowercase hex digits only: text a commit id prefix may be.
+/// Hex digits only, in either case: text a commit id prefix may be.
 fn is_hex(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The refusal for a revision that names one commit as a bookmark or tag
@@ -142,6 +146,15 @@ fn ambiguous(revision: &str, named: &str, prefixed: &str) -> String {
         "{revision} names two commits: a bookmark or tag of that name points at {}, and it is a prefix of commit {}; name the commit to revert by its full id",
         short(named),
         short(prefixed)
+    )
+}
+
+/// The refusal for a revision that names a commit as a bookmark or tag
+/// and is also a prefix of several commits.
+fn several(revision: &str, named: &str) -> String {
+    format!(
+        "{revision} names two commits or more: a bookmark or tag of that name points at {}, and it is a prefix of several commits; name the commit to revert by its full id",
+        short(named)
     )
 }
 
@@ -155,7 +168,10 @@ fn subject_of(description: &str) -> &str {
 
 /// A full commit id in lowercase hex: SHA-1's 40 digits or SHA-256's 64.
 fn is_full_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && is_hex(text)
+    matches!(text.len(), 40 | 64)
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// A revert that conflicts: the daemon's hint, and `next` a workspace on
@@ -271,7 +287,13 @@ mod tests {
         assert!(is_hex("336e08"));
         assert!(!is_hex("main"));
         assert!(!is_hex(""));
-        assert!(!is_hex("336E08"));
+        assert!(is_hex("336E08"), "jj reads either case");
+        assert!(!is_full_id(&"AB".repeat(20)));
+        assert!(
+            several("336e", &"ab".repeat(20)).starts_with("336e names two commits or more"),
+            "{}",
+            several("336e", &"ab".repeat(20))
+        );
         assert_eq!(subject_of("Fix the parser\n\nBody"), "Fix the parser");
         assert_eq!(subject_of(""), "(no description)");
     }

@@ -216,6 +216,7 @@ impl Db {
             tx.execute("DELETE FROM jobs WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM lifecycle_transitions WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM lifecycle WHERE repo_id = ?1", [id])?;
+            tx.execute("DELETE FROM reverts WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_evidence WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_changes WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_policies WHERE repo_id = ?1", [id])?;

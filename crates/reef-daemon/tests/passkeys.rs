@@ -4447,3 +4447,95 @@ async fn a_revert_needs_a_touch_on_its_own_commit() {
     assert_eq!(main_of(client, &repo.id).await, head.commit_id);
     daemon.stop().await;
 }
+
+/// [`AUTOMATIC_TESTS`] with its checks asked of executors (`checks =
+/// "batch"`, the default), pinning alice's passkey `fingerprint` at
+/// `origin`.
+fn automatic_batch_pinning(fingerprint: &str, origin: &str) -> String {
+    format!(
+        "{}\n[passkeys]\nalice = [{{ fingerprint = \"{fingerprint}\", origin = \"{origin}\" }}]\n",
+        AUTOMATIC_TESTS.replace("checks = \"proposal\"\n", "")
+    )
+}
+
+// Review of #475, round 4 (R4-1): a revert of an older landing has a tree
+// no check ran on. While its checks run it is not reported as landing
+// unasked, and Accept's request answers with the gate's refusal, not
+// "lands once its checks are in". Once they pass it waits for a person's
+// request, which lands it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_waiting_for_its_checks_is_not_landed_unasked() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    let registered = register(&page, &mut passkey, "alice", None).await.unwrap();
+    let policy = automatic_batch_pinning(&registered.fingerprint, &page.site());
+    let base = commit_on(client, &repo.id, "root()", &[("reef-policy.toml", &policy)]).await;
+    set_main(&repo, &base.commit_id).await;
+    let mut head = base.commit_id.clone();
+    let mut landed = Vec::new();
+    for (path, text) in [("a.txt", "a\n"), ("b.txt", "b\n")] {
+        let change = commit_on(client, &repo.id, &head, &[(path, text)]).await;
+        add_test(client, &repo.id, &change.tree_id).await;
+        propose(client, &repo.id, &change).await;
+        head = main_moves(client, &repo.id, &head).await;
+        landed.push(head.clone());
+    }
+    let change = client
+        .revert_change(RevertChangeRequest {
+            repo: repo.id.clone(),
+            expected_destination_commit: head.clone(),
+            commits: vec![landed[0].clone()],
+            propose: true,
+            ..RevertChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    status_until(client, &repo.id, &change, v1::AutomaticState::Waiting).await;
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let status = daemon
+        .handle
+        .state()
+        .automatic
+        .status(repo_id, &change.change_id)
+        .unwrap();
+    assert!(
+        !status.lands_unasked("main", &change.commit_id),
+        "{status:#?}"
+    );
+
+    accept_signoff(client, &page, &repo.id, &change, &mut passkey).await;
+    let answer = page
+        .landing()
+        .land_change(LandChangeRequest {
+            wait_ms: 0,
+            ..web_land(&repo.id, &change)
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(answer.waiting.is_none(), "{answer:#?}");
+    let blocked = answer.landing.unwrap();
+    assert_eq!(blocked.outcome(), LandingOutcome::Blocked, "{blocked:#?}");
+    assert_eq!(blocked.reason(), LandingReason::Policy);
+
+    add_test(client, &repo.id, &change.tree_id).await;
+    let status = status_until(client, &repo.id, &change, v1::AutomaticState::Ready).await;
+    assert_eq!(status.reason, "revert", "{status:#?}");
+    assert_eq!(main_of(client, &repo.id).await, head);
+    let landing = land_from_page(&page, &repo.id, &change).await.unwrap();
+    assert!(
+        matches!(
+            landing.outcome(),
+            LandingOutcome::Landed | LandingOutcome::Queued
+        ),
+        "{landing:#?}"
+    );
+    main_moves(client, &repo.id, &head).await;
+    assert_eq!(file_on_main(client, &repo.id, "a.txt").await, None);
+    daemon.stop().await;
+}
