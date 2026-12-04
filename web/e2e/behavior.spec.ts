@@ -193,7 +193,7 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
       { test: "reef-lib::parser::tests::empty_input", before: "pass", after: "fail" },
       { test: "reef-lib::parser::tests::nested", before: "pass", after: "absent" },
       { test: below, before: "absent", after: "pass" },
-      // One grapheme no line can break, unless its marks are escaped.
+      // One grapheme no line can break, unless its tail is escaped.
       { test: `reef-lib::parser::tests::z${"\u0903".repeat(74)}`, before: "absent", after: "pass" },
     ],
     changesTotal: 6,
@@ -245,8 +245,8 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   // and hidden: no mark paints over the counts or the line below them. The
   // shot covers the whole row, since WebKit draws a name's overflowing marks
   // only when the area it paints holds the name. The viewport holds the
-  // whole page, so no scroll bar appears or goes between the shots to change
-  // how the names wrap.
+  // whole page, so a shot stays inside it and the browser does not resize
+  // the page between measuring the row and shooting it.
   const sentence = page.getByText(/^Against the change's parent: 1 newly failing, 1 removed,/);
   const row = page.getByRole("listitem").filter({ has: sentence });
   // By its tag: a hidden list leaves the accessibility tree.

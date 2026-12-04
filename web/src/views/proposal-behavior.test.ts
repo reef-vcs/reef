@@ -147,16 +147,29 @@ describe("shownName", () => {
     expect(shownName("parser tests unicode")).toBe("parser tests unicode");
   });
 
-  it("shows nonspacing marks after the second in a run, and spacing marks after the fourth, as escapes", () => {
+  it("shows nonspacing marks after the second in a run as escapes, and musical stems always", () => {
     expect(shownName("helper\u030D\u0352\u0346\u030D")).toBe("helper\u030D\u0352\\u{346}\\u{30D}");
     for (const name of ["e\u0323\u0302::kiểm_tra", "กิ่ง", "नमस्ते", "العَرَبِيَّة", "ကြို"]) {
       expect(shownName(name)).toBe(name);
     }
     expect(shownName("ကြို့")).toBe("ကြို\\u{1037}");
     expect(shownName("helper\u030D\u1CF7\u030D\u1CF7\u030D\u1CF7")).toBe(
-      "helper\u030D\u1CF7\u030D\u1CF7\\u{30D}\\u{1CF7}",
+      "helper\u030D\u1CF7\u030D\u1CF7\\u{30D}\u1CF7",
     );
-    expect(shownName(`a${"\u0903".repeat(6)}`)).toBe(`a${"\u0903".repeat(4)}\\u{903}\\u{903}`);
+    expect(shownName("x\u{1D165}\u{1D165}")).toBe("x\\u{1D165}\\u{1D165}");
+  });
+
+  it("shows the code points of a grapheme past the tenth as escapes, keeping real clusters", () => {
+    expect(shownName(`a${"\u0903".repeat(12)}`)).toBe(
+      `a${"\u0903".repeat(9)}\\u{903}\\u{903}\\u{903}`,
+    );
+    expect(shownName("\u1100".repeat(12))).toBe(`${"\u1100".repeat(10)}\\u{1100}\\u{1100}`);
+    expect(shownName(`a${"\u{1F3FB}".repeat(11)}`)).toBe(
+      `a${"\u{1F3FB}".repeat(9)}\\u{1F3FB}\\u{1F3FB}`,
+    );
+    for (const name of ["न्त्र्य", "ကျော်", "\u1112\u1161\u11AB\u1100\u1173\u11AF", "👍🏽"]) {
+      expect(shownName(name)).toBe(name);
+    }
   });
 });
 
