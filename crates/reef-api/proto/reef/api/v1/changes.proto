@@ -35,6 +35,7 @@ package reef.api.v1;
 
 import "google/protobuf/timestamp.proto";
 import "reef/api/v1/assignments.proto";
+import "reef/api/v1/identity.proto";
 import "reef/api/v1/lifecycle.proto";
 import "reef/api/v1/operations.proto";
 import "reef/api/v1/options.proto";
@@ -241,6 +242,46 @@ service ChangeService {
   // rest on more than `[conflicts] ancestors` in the policy at `trunk()`
   // allows.
   rpc RebaseChange(RebaseChangeRequest) returns (RebaseChangeResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+  }
+  // Makes one new change on a destination's head whose tree reverses
+  // `commits`, as jj's revert does (R3.47): from the head's tree, each
+  // commit's edits taken out by a three-way merge against its parents,
+  // newest commit first. The change's description is a revert naming each
+  // commit, its change and the landing that landed it. With `propose`, the
+  // change is proposed for the destination in the same operation, a
+  // PROPOSED transition with cause REQUEST. One operation of kind REVERT,
+  // undoable as one. It lands only as any change does: LandChange, the
+  // automatic service, or a person's Accept, under the destination's
+  // policy. Moves no workspace and snapshots nothing. Not idempotent.
+  //
+  // Through the web UI's listener, `propose` is set, `actor` is a person's,
+  // and `presence` is a user-verified assertion by a live passkey of the
+  // default person identity over SHA-256(PAE("application/vnd.reef-vcs.revert",
+  // "revert\n" + repository id + "\n" + destination + "\n" +
+  // expected_destination_commit + "\n" + each commit id + "\n")), the
+  // destination as resolved, once per passkey that keeps no sign count;
+  // otherwise PERMISSION_DENIED with reason WEB_ACCESS_DENIED (metadata
+  // `rule` `revert`). `presence` through the socket is PASSKEY_NEEDS_WEB,
+  // through the remote listener PASSKEY_OVER_REMOTE.
+  //
+  // Errors: INVALID_ARGUMENT with reason REVISION_REQUIRED (no commits),
+  // INVALID_COMMIT_ID (metadata `commit_id`; not a full id, or named
+  // twice, or an empty or malformed `expected_destination_commit`),
+  // INVALID_DESTINATION (metadata `destination`; not a local bookmark) or
+  // INVALID_REASON; FAILED_PRECONDITION with reason NO_DESTINATION,
+  // EXPECTED_COMMIT_MISMATCH (metadata `expected_commit_id`, `commit_id`)
+  // when the destination moved, NOT_ON_DESTINATION (metadata `commit_id`)
+  // for a commit outside the destination's first-parent history (the walk
+  // stops after 10,000 commits), REVERT_CONFLICTED (metadata `paths`, the
+  // first 20 comma-separated, and `path_count`) when the reversing tree
+  // conflicts, REVERT_EMPTY when it is the head's tree, and
+  // PASSKEY_REQUIRED (metadata `identity`, `has_passkey`); INVALID_ARGUMENT
+  // with reason PASSKEY_ASSERTION_INVALID (metadata `check`);
+  // RANGE_TOO_LARGE (metadata `count`, `max`) for more than 32 commits; and
+  // PROPOSED's refusals from TransitionChange. Nothing is written on any
+  // error.
+  rpc RevertChange(RevertChangeRequest) returns (RevertChangeResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }
 }
@@ -841,4 +882,37 @@ message RebaseChangeResponse {
   repeated string notes = 14;
   // The fetch's operation; unset when no fetch ran or nothing changed.
   Operation fetch_operation = 15;
+}
+
+// Revert commits of a destination with a new change (R3.47).
+message RevertChangeRequest {
+  // The repository.
+  string repo = 1;
+  // A local bookmark; empty for trunk()'s, which must then be local.
+  string destination = 2;
+  // The destination's head as the caller saw it, a full commit id. Required.
+  string expected_destination_commit = 3;
+  // Full commit ids on the destination's first-parent history, 1 to 32, in
+  // any order; reverted newest first.
+  repeated string commits = 4;
+  // Propose the change for the destination in the same operation.
+  bool propose = 5;
+  // Who asks, as declared; through the web UI, a person's.
+  TransitionActor actor = 6;
+  // The proposal's reason, as TransitionChange takes it; empty for none.
+  string reason = 7;
+  // Through the web UI only: the passkey touch (see RevertChange).
+  PasskeyAssertion presence = 8;
+}
+
+// What a revert made.
+message RevertChangeResponse {
+  // The new change, on the destination's head.
+  Change change = 1;
+  // The operation that made it, of kind REVERT.
+  Operation operation = 2;
+  // Its PROPOSED transition, with `propose`; unset otherwise.
+  ChangeTransition transition = 3;
+  // The commits reverted, newest first.
+  repeated string reverted_commit_ids = 4;
 }
