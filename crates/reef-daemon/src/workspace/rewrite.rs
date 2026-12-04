@@ -323,7 +323,7 @@ impl Manager {
         // An undo never takes a landing back (S-348): the bookmarks
         // landings named, beside `trunk()`.
         let destinations = if matches!(write, Write::Undo { .. }) {
-            self.db().landed_destinations(repo)?
+            self.db().landing_destinations(repo)?
         } else {
             Vec::new()
         };
@@ -1055,7 +1055,7 @@ async fn commit(
             meta.description = format!("{}{undone}", oplog::REVERT_PREFIX);
             meta.transitions.clone_from(transitions);
             let destinations = match &target.landings {
-                Some((db, repo)) => db.landed_destinations(*repo)?,
+                Some((db, repo)) => db.landing_destinations(*repo)?,
                 None => Vec::new(),
             };
             written.op_id = head

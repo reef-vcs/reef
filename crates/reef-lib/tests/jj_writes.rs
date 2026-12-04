@@ -940,7 +940,8 @@ async fn revert_never_moves_a_landed_history() {
         "{error:?}"
     );
 
-    // Not a destination: a review branch's commit is reverted.
+    // With no destinations, the revert moves the side; a review branch's
+    // commit is reverted.
     fx.revert(&fix_op).await.unwrap().unwrap();
     assert!(!fx.visible(fix.id()));
     let (next, next_op) = make(&mut fx, &on_top, "next").await;

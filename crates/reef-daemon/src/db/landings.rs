@@ -642,10 +642,10 @@ impl Db {
         )
     }
 
-    /// The bookmarks something in `repo` landed on, or is queued to land
-    /// on (a landing's row is queued before its land operation is written,
-    /// and landed after), in name order.
-    pub fn landed_destinations(&self, repo: RepoId) -> Result<Vec<String>, DbError> {
+    /// The bookmarks a landing of `repo` landed on, or is queued to land on
+    /// (a landing's row is queued before its land operation is written, and
+    /// landed after), in name order.
+    pub fn landing_destinations(&self, repo: RepoId) -> Result<Vec<String>, DbError> {
         self.with(|conn| {
             let mut statement = conn.prepare(
                 "SELECT DISTINCT destination FROM landings
@@ -826,5 +826,43 @@ impl Db {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // R3.47 (S-348): an undo keeps the history of a bookmark something
+    // landed on, or is queued to land on, since a landing's row turns
+    // `landed` only after its operation.
+    #[test]
+    fn landing_destinations_are_landed_or_queued() {
+        let db = Db::open_in_memory().unwrap();
+        let repo: RepoId = "00000000000000aa".parse().unwrap();
+        let other: RepoId = "00000000000000bb".parse().unwrap();
+        db.with(|conn| {
+            for (n, (repo_id, destination, outcome)) in [
+                (repo, "main", "landed"),
+                (repo, "main", "landed"),
+                (repo, "release", "queued"),
+                (repo, "blocked", "blocked"),
+                (repo, "dequeued", "dequeued"),
+                (repo, "cancelled", "cancelled"),
+                (other, "elsewhere", "landed"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO landings(repo_id, id, destination, outcome, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 0)",
+                    params![repo_id, format!("lnd_{n:016x}"), destination, outcome],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.landing_destinations(repo).unwrap(), ["main", "release"]);
     }
 }
