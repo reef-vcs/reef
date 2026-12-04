@@ -1011,15 +1011,16 @@ fn remote_target(fx: &Fixture, name: &str, remote: &str) -> RefTarget {
 // review branch does not.
 #[tokio::test]
 async fn revert_keeps_trunks_remote_history() {
+    // Trunk's remotes count with no landing recorded.
     let refused = async |fx: &mut Fixture, op: &OperationIdHex, bookmark: &str| {
-        let plan = undo::plan_revert(&fx.head(), op, false, &destinations(&["main"])).await;
+        let plan = undo::plan_revert(&fx.head(), op, false, &Landings::default()).await;
         assert!(
             matches!(&plan, Err(UndoError::Landed { bookmark: b, .. }) if b == bookmark),
             "{plan:?}"
         );
         let error = fx
             .repo
-            .revert_operation(op, &meta(OpKind::Undo), &destinations(&["main"]))
+            .revert_operation(op, &meta(OpKind::Undo), &Landings::default())
             .await
             .unwrap_err();
         assert!(
@@ -1086,6 +1087,63 @@ async fn revert_keeps_trunks_remote_history() {
         .unwrap()
         .unwrap();
     assert!(!fx.visible(review.id()));
+
+    // So does a destination's remote, with no local bookmark.
+    let (mut fx, _, c, c_op) = diverged_trunk().await;
+    let mut tx = fx.tx();
+    set_remote(
+        &mut tx,
+        "release",
+        "origin",
+        RefTarget::normal(c.id().clone()),
+    );
+    fx.commit(tx, "fetch release").await;
+    let error = fx
+        .repo
+        .revert_operation(&c_op, &meta(OpKind::Undo), &destinations(&["release"]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, UndoError::Landed { bookmark, .. } if bookmark == "release@origin"),
+        "{error:?}"
+    );
+}
+
+// R3.47 (S-348), review of #470 round 2 F1: an operation that only moved
+// trunk forward, a landing made outside Reef, is never reverted; one that
+// moved it back, or moved a review branch, is.
+#[tokio::test]
+async fn revert_keeps_a_bookmark_moved_onto_trunk() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    bookmark(&mut tx, "main", &base);
+    fx.commit(tx, "setup").await;
+    let mut tx = fx.tx();
+    let c = new_commit(&mut tx, &[&base], &[("a", "1"), ("c", "1")], "c").await;
+    fx.commit(tx, "agent makes c").await;
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &c);
+    let forward = fx.commit(tx, "jj bookmark set main -r c").await;
+    let error = fx.revert(&forward).await.unwrap_err();
+    assert!(
+        matches!(&error, UndoError::Landed { bookmark, commit, .. }
+            if bookmark == "main" && commit.as_str() == c.id().hex()),
+        "{error:?}"
+    );
+    assert_eq!(fx.local_bookmark("main"), RefTarget::normal(c.id().clone()));
+
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &base);
+    let back = fx.commit(tx, "main moved back").await;
+    fx.revert(&back).await.unwrap().unwrap();
+    assert_eq!(fx.local_bookmark("main"), RefTarget::normal(c.id().clone()));
+
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "review", &c);
+    let review = fx.commit(tx, "review set").await;
+    fx.revert(&review).await.unwrap().unwrap();
+    assert_eq!(fx.local_bookmark("review"), RefTarget::absent());
 }
 
 // R3.47 (S-348), review of #470 N2: a landing's recorded head keeps its
