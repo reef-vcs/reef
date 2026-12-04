@@ -90,10 +90,11 @@ export function changeWords(change: EvidenceTestChange): string {
 // unassigned and private-use code points, line and paragraph separators,
 // every space but U+0020, the default-ignorable code points (fillers,
 // variation selectors, U+034F), U+2800 and U+FFFC, which draw blank, the
-// musical stems and flags (U+1D165 to U+1D172), which stack, and every
-// nonspacing or enclosing mark after the second in a run of marks.
+// musical stems and flags (U+1D165 to U+1D172), which stack, every
+// nonspacing or enclosing mark after the second in a run of marks, and the
+// backslash, so a name that spells out an escape differs from the escape.
 const HIDDEN =
-  /[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\uFFFC]|[\u{1D165}-\u{1D172}]|(?! )\p{Zs}|(?<=[\p{Mn}\p{Me}]\p{Mc}*[\p{Mn}\p{Me}]\p{Mc}*)[\p{Mn}\p{Me}]/gu;
+  /[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\uFFFC\\]|[\u{1D165}-\u{1D172}]|(?! )\p{Zs}|(?<=[\p{Mn}\p{Me}]\p{Mc}*[\p{Mn}\p{Me}]\p{Mc}*)[\p{Mn}\p{Me}]/gu;
 
 /** The most code points a grapheme draws before the rest show as escapes. */
 const MAX_GRAPHEME = 10;
@@ -106,10 +107,15 @@ function escaped(c: string): string {
 
 /**
  * A test name with what a reader could not see, or what draws outside its
- * line, written as `\u{200B}`-style escapes, so a removed test and an added
- * one never look like the same name. `<bdi>` alone is not enough: a stray
- * U+2069 closes the isolate early, and a U+202E after it reverses the words
- * that follow, such as "now fails". WebKit breaks the line at U+2028, which
+ * line, written as `\u{200B}`-style escapes, so a name that differs from
+ * another only there never looks like it. A backslash is an escape too
+ * (`\u{5C}`), so a name that spells out `\u{A0}` differs from one with a
+ * real U+00A0. Letters that look alike across scripts (a Cyrillic о for a
+ * Latin o) are not escaped and can look like another name.
+ *
+ * `<bdi>` alone is not enough: a stray U+2069 closes the isolate early, and
+ * a U+202E after it reverses the words that follow, such as "now fails".
+ * WebKit breaks the line at U+2028, which
  * lets a name draw a second result of its own. A no-break or ideographic
  * space looks like U+0020, so only U+0020 stays a space. A stack of
  * combining marks paints over the counts and the rows around it, and a

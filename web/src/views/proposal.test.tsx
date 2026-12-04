@@ -825,6 +825,20 @@ describe("the proposal page", () => {
     ).toBeTruthy();
   });
 
+  it("counts a behavioral diff against its tree when the parent cannot be read", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.parents = [];
+    daemon.evidence = [behavioralDiff()];
+    await open(daemon);
+    expect(screen.getByRole("list", { name: "Evidence on this tree" })).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Against tree 5e1f5e1f: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("shows outcome counts only on behavioral-diff evidence", async () => {
     installAuthenticator();
     const daemon = daemonWithDiff();

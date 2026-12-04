@@ -15,7 +15,8 @@
 // (`EvaluatePolicy`, over the stack when it has one), the evidence, the
 // change's parent (`GetChange`, the base a behavioral diff counts against),
 // the comments, the transitions and the declared provenance. A failed policy read
-// is shown in its section and does not fail the page.
+// is shown in its section and a failed parent read leaves the base unread;
+// neither fails the page.
 import { Code } from "@connectrpc/connect";
 import { client, type Connection } from "../api/connection";
 import { isPassing, type ReefError } from "../api/errors";
@@ -169,19 +170,18 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
    * The tree of the change's single parent, which policy counts a
    * behavioral diff against (`single_parent` in reef-lib): none for a
    * merge, a change on the root (whose parent has no parents) or a
-   * conflicted parent (whose tree has no id).
+   * conflicted parent (whose tree has no id). A failed read leaves it
+   * unread, and the rest of the page stands.
    */
   private async base(repo: string, change: Change | undefined): Promise<DiffBase> {
     if (!change) return { kind: "unread" };
     const [parent, ...others] = change.parentCommitIds;
     if (parent === undefined || others.length > 0) return { kind: "none" };
     // `commit_id()`: a bare id would name a bookmark or tag called after it first.
-    const read = await client(this.connection, ChangeService).getChange({
-      repo,
-      revision: `commit_id(${parent})`,
-      skipSnapshot: true,
-    });
-    if (!read.change) return { kind: "unread" };
+    const read = await client(this.connection, ChangeService)
+      .getChange({ repo, revision: `commit_id(${parent})`, skipSnapshot: true })
+      .catch(() => null);
+    if (!read?.change) return { kind: "unread" };
     const { parentCommitIds, treeId } = read.change;
     return parentCommitIds.length > 0 && treeId
       ? { kind: "parent", tree: treeId }

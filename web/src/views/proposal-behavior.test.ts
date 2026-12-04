@@ -147,6 +147,11 @@ describe("shownName", () => {
     expect(shownName("parser tests unicode")).toBe("parser tests unicode");
   });
 
+  it("shows a backslash as an escape, so a spelled-out escape differs from the character", () => {
+    expect(shownName("a\\u{A0}b")).toBe("a\\u{5C}u{A0}b");
+    expect(shownName("a\\u{A0}b")).not.toBe(shownName("a\u00A0b"));
+  });
+
   it("shows nonspacing marks after the second in a run as escapes, and musical stems always", () => {
     expect(shownName("helper\u030D\u0352\u0346\u030D")).toBe("helper\u030D\u0352\\u{346}\\u{30D}");
     for (const name of ["e\u0323\u0302::kiểm_tra", "กิ่ง", "नमस्ते", "العَرَبِيَّة", "ကြို"]) {
