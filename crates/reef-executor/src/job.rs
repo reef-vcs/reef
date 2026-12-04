@@ -495,11 +495,19 @@ impl<'a> Side<'a> {
         format!("{serial:03}-{prefix}{check}.log")
     }
 
-    fn file_name(&self, relative: &str) -> String {
+    /// The name a file at `relative` is uploaded under, in a pair of
+    /// `kind`: `base/<path>` on the base. On the job's tree in a behavioral
+    /// pair, a name the executor gives its own files ([`behavior::ARTIFACT`]
+    /// or one under `base/`) is refused, so no tree file stands beside them.
+    fn file_name(&self, kind: &str, relative: &str) -> Result<String, String> {
         if self.base {
-            format!("base/{relative}")
+            Ok(format!("base/{relative}"))
+        } else if kind == reef_evidence::BEHAVIORAL_DIFF
+            && (relative == behavior::ARTIFACT || relative.starts_with("base/"))
+        {
+            Err("not uploaded: the executor names its own files so on a behavioral diff".into())
         } else {
-            relative.to_owned()
+            Ok(relative.to_owned())
         }
     }
 }
@@ -747,7 +755,13 @@ async fn run_check(
     }
     for (n, relative) in check.artifacts.iter().enumerate() {
         let copy = dir.join("out").join(format!("{serial:03}-{n}-artifact"));
-        let name = side.file_name(relative);
+        let name = match side.file_name(&plan.pair.kind, relative) {
+            Ok(name) => name,
+            Err(why) => {
+                notes.push(format!("artifact {relative}: {why}"));
+                continue;
+            }
+        };
         match copy_declared(&tree, relative, &copy, ctx.config.run.max_artifact) {
             Ok(path) => match upload(
                 ctx,
@@ -771,10 +785,9 @@ async fn run_check(
         None => None,
         Some(declared) => {
             let copy = dir.join("out").join(format!("{serial:03}-report"));
-            let name = side.file_name(&declared.path);
             let copied = copy_declared(&tree, &declared.path, &copy, ctx.config.run.max_artifact);
-            if let Ok(path) = &copied {
-                match upload(
+            match (&copied, side.file_name(&plan.pair.kind, &declared.path)) {
+                (Ok(path), Ok(name)) => match upload(
                     ctx,
                     &job.repo_id,
                     path,
@@ -786,7 +799,9 @@ async fn run_check(
                 {
                     Ok(artifact) => artifacts.push(artifact),
                     Err(why) => notes.push(format!("report {name}: {why}")),
-                }
+                },
+                (Ok(_), Err(why)) => notes.push(format!("report {}: {why}", declared.path)),
+                (Err(_), _) => {}
             }
             Some(copied)
         }
