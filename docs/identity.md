@@ -204,7 +204,7 @@ The approval page names, before its buttons, the identity you sign as, the kind,
 Over the API, the CLI's steps are:
 
 1. `IdentityService.RequestApproval`, on the socket or through the web UI, with the key's DER `SubjectPublicKeyInfo`, its proof of possession (as for `IssueSessionKey`, with actor `human` and an empty session), the in-toto statement it will sign, and the revision. The daemon parses the statement as `AddEvidence` does, checks that its subject is the revision's tree, and chooses a new session for the key. The approval waits 2 minutes in the daemon's memory. An identity has at most 8 pending and the daemon holds at most 256 (`TOO_MANY_APPROVALS`).
-2. `IdentityService.GetApproval` with `wait` returns when the approval is approved, with the key's certificate, or declined, or expired. An ended approval stays readable for 2 minutes after its expiry; after that, or after a restart, it is `APPROVAL_NOT_FOUND`.
+2. `IdentityService.GetApproval` with `wait` returns when the approval is approved, with the key's certificate, or declined, or expired. An ended approval stays readable at least 2 minutes after its expiry; after that, or after a restart, it is `APPROVAL_NOT_FOUND`.
 3. `IdentityService.ResolveApproval` approves with a passkey's assertion, through the web UI only (`APPROVAL_NEEDS_WEB` on the socket), or declines, through the web UI or the socket. While an approve is being checked, every other resolution of that approval is refused with `APPROVAL_BUSY`; retry it a moment later, once the approve ends approved or pending again.
 4. `EvidenceService.AddEvidence` with the envelope the key signed and the approved revision.
 

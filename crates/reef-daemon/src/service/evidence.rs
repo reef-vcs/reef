@@ -145,7 +145,7 @@ pub enum EvidenceError {
     #[error("{}", match *field {
         "statement" => "this key's passkey approved another statement: a passkey-approved key signs exactly the statement it was approved for",
         "change" => "this key's passkey approved its sign-off for another change, or none was named: add it with the revision it was approved for",
-        "commit" => "this key's passkey approved its sign-off at another commit, or the daemon no longer holds the approval: add it with the commit the approval named",
+        "commit" => "this key's passkey approved its sign-off at another commit, or the daemon no longer holds the approval: add it with the commit the approval named while the daemon holds the approval, or request a new one",
         _ => "through the web UI, evidence is added only with a key a passkey approved for it",
     })]
     PresenceMismatch {
@@ -216,7 +216,7 @@ impl Advise for EvidenceError {
                     "Sign the approved statement and add it with the approved commit, or request a new approval for this one (`reef evidence add --verified`)."
                 }
                 "commit" => {
-                    "Add it with the commit the approval named (`GetApproval` names it) right after the touch; after a daemon restart, request a new approval (`reef evidence add --verified`)."
+                    "Add it with the commit the approval named (`GetApproval` names it) while the daemon holds the approval; once it is gone (a restart, or a few minutes after it expired), request a new approval (`reef evidence add --verified`). A sign-off already stored needs nothing more."
                 }
                 _ => {
                     "Request an approval for the sign-off and sign with the key it certifies; other evidence is added with the CLI."
