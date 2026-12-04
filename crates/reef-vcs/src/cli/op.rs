@@ -153,6 +153,7 @@ enum KindArg {
     Publish,
     Rebase,
     Fetch,
+    Revert,
     External,
     Other,
 }
@@ -177,6 +178,7 @@ impl From<KindArg> for v1::OperationKind {
             KindArg::Publish => Self::Publish,
             KindArg::Rebase => Self::Rebase,
             KindArg::Fetch => Self::Fetch,
+            KindArg::Revert => Self::Revert,
             KindArg::External => Self::External,
             KindArg::Other => Self::Other,
         }

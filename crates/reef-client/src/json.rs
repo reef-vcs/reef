@@ -1793,6 +1793,7 @@ pub fn operation_kind_name(kind: i32) -> Option<&'static str> {
         Ok(v1::OperationKind::Publish) => "publish",
         Ok(v1::OperationKind::Rebase) => "rebase",
         Ok(v1::OperationKind::Fetch) => "fetch",
+        Ok(v1::OperationKind::Revert) => "revert",
         Ok(v1::OperationKind::External) => "external",
         Ok(v1::OperationKind::Other) => "other",
         Err(_) => UNKNOWN,

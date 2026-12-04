@@ -37,6 +37,7 @@ pub mod push;
 pub mod rebase;
 pub mod repo;
 pub mod restore;
+pub mod revert;
 pub mod revset;
 pub mod rewrite;
 pub mod settings;

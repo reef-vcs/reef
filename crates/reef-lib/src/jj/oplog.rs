@@ -444,6 +444,9 @@ pub enum OpKind {
     Rebase,
     /// Branches were fetched from a git remote (#259).
     Fetch,
+    /// A change reversing commits of a destination was made on its head
+    /// (R3.47).
+    Revert,
     /// Written by another jj client.
     External,
     /// Written by Reef, and none of the above.
@@ -452,7 +455,7 @@ pub enum OpKind {
 
 impl OpKind {
     /// Every kind Reef writes in [`ATTR_KIND`] (all but `External`).
-    pub const WRITTEN: [OpKind; 18] = [
+    pub const WRITTEN: [OpKind; 19] = [
         OpKind::Snapshot,
         OpKind::CreateWorkspace,
         OpKind::ReleaseWorkspace,
@@ -470,6 +473,7 @@ impl OpKind {
         OpKind::Publish,
         OpKind::Rebase,
         OpKind::Fetch,
+        OpKind::Revert,
         OpKind::Other,
     ];
 
@@ -493,6 +497,7 @@ impl OpKind {
             OpKind::Publish => "publish",
             OpKind::Rebase => "rebase",
             OpKind::Fetch => "fetch",
+            OpKind::Revert => "revert",
             OpKind::External => "external",
             OpKind::Other => "other",
         }
@@ -667,7 +672,7 @@ const DESCRIBED: [(&str, OpKind); 4] = [
 const IMPORT_REFS: &str = "reef: import git refs";
 /// The descriptions of the write RPCs (R2.03), each followed by a full
 /// commit or operation id.
-const WRITES: [(&str, OpKind); 31] = [
+const WRITES: [(&str, OpKind); 32] = [
     (DESCRIBE_PREFIX, OpKind::Describe),
     (ABANDON_PREFIX, OpKind::Abandon),
     (REVERT_PREFIX, OpKind::Undo),
@@ -699,10 +704,14 @@ const WRITES: [(&str, OpKind); 31] = [
     (PUSH_LANDED_PREFIX, OpKind::Publish),
     (REBASE_PREFIX, OpKind::Rebase),
     (FETCH_PREFIX, OpKind::Fetch),
+    (REVERT_COMMITS_PREFIX, OpKind::Revert),
 ];
 /// The description of a rebase (#259), before the change id:
 /// `reef: rebase change <id> onto <destination>`.
 pub const REBASE_PREFIX: &str = "reef: rebase change ";
+/// The description of a revert of a destination's commits (R3.47), before
+/// the count: `reef: revert <n> commits onto <destination>`.
+pub const REVERT_COMMITS_PREFIX: &str = "reef: revert ";
 /// The description of a fetch (#259), before the branches:
 /// `reef: fetch <branches> from <remote>`.
 pub const FETCH_PREFIX: &str = "reef: fetch ";
