@@ -268,7 +268,8 @@ pub struct Earlier {
     /// The verified evidence on `tree` of the kinds `from = "earlier"`
     /// rules name: every verdict that is not a pass, a sign-off kind's
     /// pass only when the add that first stored it linked it to this
-    /// commit after the round's last decline, and any other pass only when
+    /// commit, and stored at or after the proposal that opened the round or the
+    /// undo that reopened it after its last decline; any other pass only when
     /// the daemon stored it while this version was the change's proposed
     /// commit.
     pub evidence: Vec<Evidence>,
