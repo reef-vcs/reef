@@ -760,8 +760,9 @@ pub mod error {
     /// Metadata: `limit`.
     pub const TOO_MANY_APPROVALS: &str = "TOO_MANY_APPROVALS";
     /// Evidence signed by a passkey-approved key that is not the statement
-    /// or the change it approves, or through the web UI evidence signed by
-    /// any other key (R3.43). Metadata: `field` (`statement`, `change` or
+    /// or the change it approves, or not added with the commit its approval
+    /// named, or through the web UI evidence signed by any other key
+    /// (R3.43). Metadata: `field` (`statement`, `change`, `commit` or
     /// `presence`).
     pub const PRESENCE_STATEMENT_MISMATCH: &str = "PRESENCE_STATEMENT_MISMATCH";
     /// `reef evidence add --verified` whose approval is still pending when

@@ -1392,7 +1392,37 @@ async fn a_presence_key_links_only_to_the_approved_commit() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(linked, [change.commit_id.clone()]);
+    assert_eq!(linked, std::slice::from_ref(&change.commit_id));
+    daemon.stop().await;
+}
+
+// The approved commit is the daemon's record of the approval, which a
+// restart drops: the add is refused then, not linked to the adder's word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_presence_key_adds_nothing_once_its_approval_is_dropped() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    register(&page, &mut passkey, "alice", None).await.unwrap();
+    let change = commit_on(client, &repo.id, "root()", &[("a.txt", "a\n")]).await;
+    let (key, statement, _) =
+        signed_off(client, &page, &repo.id, "alice", &change, &mut passkey).await;
+
+    let daemon = daemon.restart().await;
+    let error = daemon
+        .client
+        .add_evidence(add_request(
+            &repo.id,
+            &change.commit_id,
+            sign(&statement, &key),
+            &key,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), "PRESENCE_STATEMENT_MISMATCH");
+    assert_eq!(error.metadata()["field"], "commit");
     daemon.stop().await;
 }
 

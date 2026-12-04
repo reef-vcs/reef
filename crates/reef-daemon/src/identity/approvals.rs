@@ -423,6 +423,17 @@ impl Identities {
         Ok((entry.approval.clone(), entry.changed.subscribe()))
     }
 
+    /// The revision approval `id` was for, when it certified the key
+    /// `key_id`. `None` once the daemon no longer holds it: a restart drops
+    /// approvals, and an ended one is kept [`KEEP_ENDED`] past its expiry,
+    /// about as long as the key it certified lives.
+    pub fn approved_revision(&self, id: &str, key_id: &KeyId) -> Option<Resolved> {
+        let held = self.approvals.lock();
+        let approval = &held.get(id)?.approval;
+        (matches!(approval.state, State::Approved { .. }) && approval.public_key.id() == key_id)
+            .then(|| approval.resolved.clone())
+    }
+
     /// `GetApproval`: approval `id`, once it is not pending or `wait` (at
     /// most until its expiry) has passed.
     pub async fn get_approval(&self, id: &str, wait: Duration) -> Result<Approval, IdentityError> {

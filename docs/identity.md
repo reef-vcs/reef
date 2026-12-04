@@ -208,7 +208,7 @@ Over the API, the CLI's steps are:
 3. `IdentityService.ResolveApproval` approves with a passkey's assertion, through the web UI only (`APPROVAL_NEEDS_WEB` on the socket), or declines, through the web UI or the socket. While an approve is being checked, every other resolution of that approval is refused with `APPROVAL_BUSY`; retry it a moment later, once the approve ends approved or pending again.
 4. `EvidenceService.AddEvidence` with the envelope the key signed and the approved revision.
 
-The approved key is certified for 2 minutes with presence `user_verified`, and its session is never renewed. It signs exactly the approved statement, added with a revision of the approved change: any other statement or change is `PRESENCE_STATEMENT_MISMATCH`. Its first evidence object spends it, and adding that object again changes nothing. Through the web UI, `AddEvidence` accepts only evidence signed by such a key.
+The approved key is certified for 2 minutes with presence `user_verified`, and its session is never renewed. It signs exactly the approved statement, added with the commit the approval named, the one the approval page showed: any other statement, change or commit is `PRESENCE_STATEMENT_MISMATCH`. The daemon holds the approval's record of that commit while the key lives and drops it on a restart, which refuses the add. Its first evidence object spends it, and adding that object again changes nothing. Through the web UI, `AddEvidence` accepts only evidence signed by such a key.
 
 The WebAuthn challenge is derived, not stored, so any verifier recomputes it from the certificate:
 

@@ -139,15 +139,17 @@ pub enum EvidenceError {
         evidence_id: String,
     },
     /// Evidence signed by a passkey-approved key that is not the statement
-    /// or the change it approves, or through the web UI evidence signed by
-    /// any other key: `PRESENCE_STATEMENT_MISMATCH` (R3.43).
+    /// or the change it approves, or not linked to the commit its approval
+    /// named, or through the web UI evidence signed by any other key:
+    /// `PRESENCE_STATEMENT_MISMATCH` (R3.43).
     #[error("{}", match *field {
         "statement" => "this key's passkey approved another statement: a passkey-approved key signs exactly the statement it was approved for",
         "change" => "this key's passkey approved its sign-off for another change, or none was named: add it with the revision it was approved for",
+        "commit" => "this key's passkey approved its sign-off at another commit, or the daemon no longer holds the approval: add it with the commit the approval named",
         _ => "through the web UI, evidence is added only with a key a passkey approved for it",
     })]
     PresenceMismatch {
-        /// `statement`, `change` or `presence`.
+        /// `statement`, `change`, `commit` or `presence`.
         field: &'static str,
     },
     /// A second evidence object signed by a passkey-approved key:
@@ -183,7 +185,7 @@ impl Classify for EvidenceError {
             | Self::Conflicted { .. }
             | Self::KeySpent { .. }
             | Self::PresenceMismatch {
-                field: "statement" | "change",
+                field: "statement" | "change" | "commit",
             } => ErrorKind::Conflict,
             Self::PresenceMismatch { .. } => ErrorKind::PermissionDenied,
             Self::Task(_) => ErrorKind::Internal,
@@ -210,8 +212,8 @@ impl Advise for EvidenceError {
                 ["reef", "evidence", "list"],
             )),
             Self::PresenceMismatch { field } => Some(Advice::hint(match *field {
-                "statement" | "change" => {
-                    "Sign the approved statement and add it with the approved revision, or request a new approval for this one (`reef evidence add --verified`)."
+                "statement" | "change" | "commit" => {
+                    "Sign the approved statement and add it with the approved commit, or request a new approval for this one (`reef evidence add --verified`)."
                 }
                 _ => {
                     "Request an approval for the sign-off and sign with the key it certifies; other evidence is added with the CLI."
@@ -850,12 +852,14 @@ fn approved_here(
 
 /// The presence rules of an add (R3.43): a key a passkey approved signs
 /// only the statement it approves (its payload's SHA-256), for the change
-/// it approves (`link`'s), else `PRESENCE_STATEMENT_MISMATCH`; and through
-/// the web UI (`web`), only such a key signs at all. Whether the add spends
-/// the key: true for a `user_verified` key.
+/// it approves, linked to the commit its approval named and the page
+/// showed (`link`'s, in `repo`), else `PRESENCE_STATEMENT_MISMATCH`; and
+/// through the web UI (`web`), only such a key signs at all. Whether the
+/// add spends the key: true for a `user_verified` key.
 async fn presence_key(
     state: &AppState,
     verified: &Verified,
+    repo: crate::model::RepoId,
     link: Option<&(String, String)>,
     web: bool,
 ) -> Result<bool, Status> {
@@ -863,6 +867,7 @@ async fn presence_key(
         .db
         .session_keys_by_id(&[verified.key_id().as_str()])
         .map_err(status)?;
+    let approval_id = rows.first().and_then(|row| row.approval_id.clone());
     let read = state.identity.read(rows).await.map_err(status)?;
     let Some(approves) = read.first().and_then(approves_of) else {
         if web {
@@ -877,8 +882,17 @@ async fn presence_key(
             field: "statement",
         }));
     }
-    if link.is_none_or(|(change, _)| *change != approves.change) {
+    let Some((_, commit)) = link.filter(|(change, _)| *change == approves.change) else {
         return Err(status(EvidenceError::PresenceMismatch { field: "change" }));
+    };
+    // The certificate names the change, not the commit: the daemon's own
+    // record of the approval does, while it holds it.
+    let resolved =
+        approval_id.and_then(|id| state.identity.approved_revision(&id, verified.key_id()));
+    if resolved.is_none_or(|resolved| {
+        resolved.repo_id != repo.to_string() || resolved.commit_id != *commit
+    }) {
+        return Err(status(EvidenceError::PresenceMismatch { field: "commit" }));
     }
     Ok(true)
 }
@@ -908,7 +922,14 @@ impl EvidenceService for EvidenceHandler {
             .map_err(|error| task(&error))?
             .map_err(|invalid| status(EvidenceError::from(invalid)))?;
         let link = link_of(state, &target, verified.index.tree_id.clone(), revision).await?;
-        let presence = presence_key(state, &verified, link.as_ref(), web.is_some()).await?;
+        let presence = presence_key(
+            state,
+            &verified,
+            target.repo.id,
+            link.as_ref(),
+            web.is_some(),
+        )
+        .await?;
         let now = Timestamp::now();
         let repo_id = target.repo.id;
         let (key, row, digests) =
