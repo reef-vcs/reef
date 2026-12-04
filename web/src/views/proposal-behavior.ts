@@ -61,6 +61,20 @@ export function changeWords(change: EvidenceTestChange): string {
   return words[change.after] ?? "changed";
 }
 
+const DIRECTION_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+/**
+ * A test name with its direction controls shown as `\u{2069}`-style escapes.
+ * `<bdi>` alone is not enough: a stray U+2069 closes the isolate early, and a
+ * U+202E after it reverses the words that follow, such as "now fails".
+ */
+export function shownName(name: string): string {
+  return name.replace(
+    DIRECTION_CONTROLS,
+    (c) => `\\u{${c.charCodeAt(0).toString(16).toUpperCase()}}`,
+  );
+}
+
 /**
  * The digest of the object's `behavioral-diff.json`, picked by media type
  * because the tree's checks choose their own files' names.

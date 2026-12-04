@@ -741,6 +741,20 @@ describe("the proposal page", () => {
     expect(within(row).getByText(`reef evidence artifact read ${"a".repeat(64)}`)).toBeTruthy();
   });
 
+  it("keeps a test name's direction controls from reversing the words after it", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const evidence = behavioralDiff();
+    const first = evidence.behavior?.changes[0];
+    if (first) first.test = "evil\u2069\u202Etset";
+    daemon.evidence = [evidence];
+    await open(daemon);
+    const changes = screen.getByRole("list", { name: "Test outcome changes" });
+    expect(within(changes).getAllByRole("listitem")[0]?.textContent).toBe(
+      "evil\\u{2069}\\u{202E}tset now fails",
+    );
+  });
+
   it("counts a behavioral diff's changes in its report when it lists none", async () => {
     installAuthenticator();
     const daemon = daemonWithDiff();

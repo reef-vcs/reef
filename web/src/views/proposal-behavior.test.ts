@@ -16,6 +16,7 @@ import {
   changeWords,
   earlierFrom,
   reportDigest,
+  shownName,
 } from "./proposal-behavior";
 
 const BASE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -99,6 +100,14 @@ describe("changeWords", () => {
     [ABSENT, SKIP, "added, skipped"],
   ])("%s to %s reads %s", (before, after, words) => {
     expect(changeWords(create(EvidenceTestChangeSchema, { test: "t", before, after }))).toBe(words);
+  });
+});
+
+describe("shownName", () => {
+  it("shows direction controls as escapes and leaves other text alone", () => {
+    expect(shownName("evil\u2069\u202Etset")).toBe("evil\\u{2069}\\u{202E}tset");
+    expect(shownName("a\u061Cb\u200Fc\u2066d")).toBe("a\\u{61C}b\\u{200F}c\\u{2066}d");
+    expect(shownName("اختبار::<b>x</b>")).toBe("اختبار::<b>x</b>");
   });
 });
 
