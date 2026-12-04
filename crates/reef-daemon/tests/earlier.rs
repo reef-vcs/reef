@@ -234,6 +234,10 @@ async fn land(client: &Client, repo: &str, revision: &str) -> v1::LandChangeResp
 }
 
 fn signed(kind: &str, tree: &str, key: &SigningKey) -> SignedEvidence {
+    signed_as(kind, tree, key, Verdict::Pass)
+}
+
+fn signed_as(kind: &str, tree: &str, key: &SigningKey, result: Verdict) -> SignedEvidence {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -241,7 +245,7 @@ fn signed(kind: &str, tree: &str, key: &SigningKey) -> SignedEvidence {
     let started = UNIX_EPOCH + Duration::from_secs(secs);
     let claim = Claim {
         kind: kind.to_owned(),
-        result: Verdict::Pass,
+        result,
         target: None,
         started_on: started,
         finished_on: started + Duration::from_secs(1),
@@ -658,6 +662,40 @@ async fn a_signoff_on_the_version_it_was_given_on_carries() {
     let response = land(client, &repo.id, &x.change_id).await;
     let landing = response.landing.unwrap();
     assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    daemon.stop().await;
+}
+
+// Re-review of #471: a fail stored on an earlier version's tree after the
+// change moved on still stops that version's older pass from carrying.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_fail_on_an_earlier_tree_stops_its_carry() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = rebased_after_review(client, &repo, &main).await;
+    for (actor, kind) in [(Actor::Human, "signoff"), (Actor::Executor, "lint")] {
+        let key = client
+            .issue_session_key("alice", actor, None, "")
+            .await
+            .unwrap()
+            .signing_key;
+        add(
+            client,
+            &repo.id,
+            signed_as(kind, &x.tree_id, &key, Verdict::Fail),
+        )
+        .await;
+    }
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    for name in ["review", "checks"] {
+        let result = rule(&evaluation, name);
+        assert_eq!(
+            (result.status(), carried(result)),
+            (v1::PolicyRuleStatus::Unsatisfied, Vec::new()),
+            "{evaluation:#?}"
+        );
+    }
     daemon.stop().await;
 }
 

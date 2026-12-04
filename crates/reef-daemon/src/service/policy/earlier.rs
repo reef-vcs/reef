@@ -200,13 +200,15 @@ pub(crate) async fn offer(
                     )
                     .await?
                     .evidence;
-                    // Only what was given on this version: another version
-                    // at the same tree may have had another diff.
+                    // A pass only if given on this version: another version
+                    // at the same tree may have had another diff. Every
+                    // other verdict stays, since it can only stop a carry.
                     earlier.evidence.retain(|e| {
-                        version
-                            .proposed
-                            .iter()
-                            .any(|period| period.holds(e.added_at))
+                        e.result != "pass"
+                            || version
+                                .proposed
+                                .iter()
+                                .any(|period| period.holds(e.added_at))
                     });
                 }
             }
