@@ -15,6 +15,9 @@ use std::fmt::Write as _;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension as _, Row, Transaction, params, params_from_iter};
 
+use reef_lib::jj::CommitIdHex;
+use reef_lib::jj::undo::Landings;
+
 use super::{Db, DbError};
 use crate::model::{RepoId, Timestamp};
 
@@ -642,18 +645,35 @@ impl Db {
         )
     }
 
-    /// The bookmarks a landing of `repo` landed on, or is queued to land on
-    /// (a landing's row is queued before its land operation is written, and
-    /// landed after), in name order.
-    pub fn landing_destinations(&self, repo: RepoId) -> Result<Vec<String>, DbError> {
-        self.with(|conn| {
+    /// What `repo`'s landings say an undo never moves (S-348): the
+    /// bookmarks a landing landed on, or is queued to land on (a landing's
+    /// row is queued before its land operation is written, and landed
+    /// after), in name order; and each landed landing's destination head
+    /// after it, which keeps its history once the bookmark is renamed or
+    /// deleted. One read of the repository's landed and queued rows.
+    pub fn undo_landings(&self, repo: RepoId) -> Result<Landings, DbError> {
+        let rows: Vec<(String, Option<String>)> = self.with(|conn| {
             let mut statement = conn.prepare(
-                "SELECT DISTINCT destination FROM landings
-                 WHERE repo_id = ?1 AND outcome IN ('landed', 'queued') ORDER BY destination",
+                "SELECT DISTINCT destination,
+                        CASE outcome WHEN 'landed' THEN destination_after END
+                 FROM landings
+                 WHERE repo_id = ?1 AND outcome IN ('landed', 'queued') ORDER BY 1, 2",
             )?;
             statement
-                .query_map([repo], |row| row.get(0))?
+                .query_map([repo], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<_, _>>()
+        })?;
+        let mut destinations = std::collections::BTreeSet::new();
+        let mut landed = Vec::new();
+        for (destination, after) in rows {
+            if let Some(after) = after.and_then(|after| after.parse::<CommitIdHex>().ok()) {
+                landed.push((destination.clone(), after));
+            }
+            destinations.insert(destination);
+        }
+        Ok(Landings {
+            destinations: destinations.into_iter().collect(),
+            landed,
         })
     }
 
@@ -835,34 +855,51 @@ mod tests {
 
     // R3.47 (S-348): an undo keeps the history of a bookmark something
     // landed on, or is queued to land on, since a landing's row turns
-    // `landed` only after its operation.
+    // `landed` only after its operation; and each landed head, which
+    // outlives its bookmark's name.
     #[test]
-    fn landing_destinations_are_landed_or_queued() {
+    fn undo_landings_are_landed_or_queued() {
         let db = Db::open_in_memory().unwrap();
         let repo: RepoId = "00000000000000aa".parse().unwrap();
         let other: RepoId = "00000000000000bb".parse().unwrap();
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
         db.with(|conn| {
-            for (n, (repo_id, destination, outcome)) in [
-                (repo, "main", "landed"),
-                (repo, "main", "landed"),
-                (repo, "release", "queued"),
-                (repo, "blocked", "blocked"),
-                (repo, "dequeued", "dequeued"),
-                (repo, "cancelled", "cancelled"),
-                (other, "elsewhere", "landed"),
+            for (n, (repo_id, destination, outcome, after)) in [
+                (repo, "main", "landed", Some(&b)),
+                (repo, "main", "landed", Some(&a)),
+                (repo, "main", "landed", Some(&a)),
+                (repo, "release", "queued", Some(&c)),
+                (repo, "blocked", "blocked", Some(&c)),
+                (repo, "dequeued", "dequeued", None),
+                (repo, "cancelled", "cancelled", None),
+                (other, "elsewhere", "landed", Some(&c)),
             ]
             .into_iter()
             .enumerate()
             {
                 conn.execute(
-                    "INSERT INTO landings(repo_id, id, destination, outcome, created_at)
-                     VALUES (?1, ?2, ?3, ?4, 0)",
-                    params![repo_id, format!("lnd_{n:016x}"), destination, outcome],
+                    "INSERT INTO landings(repo_id, id, destination, outcome, destination_after,
+                                          created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    params![
+                        repo_id,
+                        format!("lnd_{n:016x}"),
+                        destination,
+                        outcome,
+                        after
+                    ],
                 )?;
             }
             Ok(())
         })
         .unwrap();
-        assert_eq!(db.landing_destinations(repo).unwrap(), ["main", "release"]);
+        let hex = |text: &String| text.parse::<CommitIdHex>().unwrap();
+        assert_eq!(
+            db.undo_landings(repo).unwrap(),
+            Landings {
+                destinations: vec!["main".to_owned(), "release".to_owned()],
+                landed: vec![("main".to_owned(), hex(&a)), ("main".to_owned(), hex(&b))],
+            }
+        );
     }
 }

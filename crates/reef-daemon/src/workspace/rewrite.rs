@@ -320,12 +320,12 @@ impl Manager {
         } = request;
         // 0.
         check(&write)?;
-        // An undo never takes a landing back (S-348): the bookmarks
-        // landings named, beside `trunk()`.
-        let destinations = if matches!(write, Write::Undo { .. }) {
-            self.db().landing_destinations(repo)?
+        // An undo never takes a landing back (S-348): what landings
+        // recorded, beside `trunk()`.
+        let landings = if matches!(write, Write::Undo { .. }) {
+            self.db().undo_landings(repo)?
         } else {
-            Vec::new()
+            undo::Landings::default()
         };
         let named = workspace.map(|id| self.active_entry(id)).transpose()?;
         // The write's own operation falls back to the named workspace's
@@ -338,17 +338,11 @@ impl Manager {
         // 1.
         let planned = {
             let (write, op_agent) = (write.clone(), op_agent.clone());
-            let destinations = destinations.clone();
+            let landings = landings.clone();
             handle
                 .call_async(move |head| {
                     async move {
-                        plan(
-                            head,
-                            &write,
-                            (workspace, op_agent.as_deref()),
-                            &destinations,
-                        )
-                        .await
+                        plan(head, &write, (workspace, op_agent.as_deref()), &landings).await
                     }
                     .boxed_local()
                 })
@@ -657,7 +651,7 @@ struct Target {
     rewritten: HashMap<CommitIdHex, CommitIdHex>,
     /// For an undo, the operation in full, as step 1 resolved it.
     undone: Option<OperationIdHex>,
-    /// For an undo, where step 4 reads the bookmarks landings named, whose
+    /// For an undo, where step 4 reads what landings recorded, whose
     /// history it never moves: read again on the repository thread, where
     /// a land operation is written after its landing's row (S-348).
     landings: Option<(Arc<Db>, RepoId)>,
@@ -715,7 +709,7 @@ async fn plan(
     head: &mut RepoHead,
     write: &Write,
     (workspace, agent): (Option<WorkspaceId>, Option<&str>),
-    destinations: &[String],
+    landings: &undo::Landings,
 ) -> Result<Planned, ManagerError> {
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let jj_name = jj_name.as_deref();
@@ -777,7 +771,7 @@ async fn plan(
             let op = oplog::resolve_operation(&repo, operation).await?;
             let op_id = oplog::entry(&op).id;
             let mut workspaces =
-                undo::plan_revert(&repo, &op_id, !transitions.is_empty(), destinations)
+                undo::plan_revert(&repo, &op_id, !transitions.is_empty(), landings)
                     .await?
                     .workspaces;
             if let Some(name) = jj_name
@@ -1054,13 +1048,13 @@ async fn commit(
             };
             meta.description = format!("{}{undone}", oplog::REVERT_PREFIX);
             meta.transitions.clone_from(transitions);
-            let destinations = match &target.landings {
-                Some((db, repo)) => db.landing_destinations(*repo)?,
-                None => Vec::new(),
+            let landings = match &target.landings {
+                Some((db, repo)) => db.undo_landings(*repo)?,
+                None => undo::Landings::default(),
             };
             written.op_id = head
                 .repo
-                .revert_operation(&undone, &meta, &destinations)
+                .revert_operation(&undone, &meta, &landings)
                 .await?;
         }
         Write::Land {

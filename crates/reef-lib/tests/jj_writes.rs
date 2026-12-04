@@ -29,7 +29,7 @@ use reef_lib::jj::oplog::{self, ATTR_AGENT, ATTR_KIND, ATTR_SNAPSHOT_KIND, ATTR_
 use reef_lib::jj::revset::RevsetScope;
 use reef_lib::jj::rewrite::{self, RewriteError};
 use reef_lib::jj::settings::{Identity, user_settings};
-use reef_lib::jj::undo::{self, UndoError};
+use reef_lib::jj::undo::{self, Landings, UndoError};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, Repo, StartPoint};
 use tempfile::TempDir;
 
@@ -142,7 +142,7 @@ impl Fixture {
 
     async fn revert(&mut self, op: &OperationIdHex) -> Result<Option<OperationIdHex>, UndoError> {
         self.repo
-            .revert_operation(op, &meta(OpKind::Undo), &[])
+            .revert_operation(op, &meta(OpKind::Undo), &Landings::default())
             .await
     }
 
@@ -252,6 +252,13 @@ fn set_wc(tx: &mut Transaction, name: &str, commit: &Commit) {
     tx.repo_mut()
         .set_wc_commit(name.into(), commit.id().clone())
         .unwrap();
+}
+
+fn destinations(names: &[&str]) -> Landings {
+    Landings {
+        destinations: names.iter().map(|name| (*name).to_owned()).collect(),
+        landed: Vec::new(),
+    }
 }
 
 fn hex(commit: &Commit) -> CommitIdHex {
@@ -874,7 +881,7 @@ async fn revert_refusals() {
     let on = fx.wc("reef-2").unwrap();
     let on = fx.get(&on.hex().parse().unwrap()).await;
     let described = fx.describe(&on, "renamed").await.unwrap();
-    let plan = undo::plan_revert(&fx.head(), &described.op_id, false, &[])
+    let plan = undo::plan_revert(&fx.head(), &described.op_id, false, &Landings::default())
         .await
         .unwrap();
     assert!(plan.workspaces.contains(&"reef-2".to_owned()), "{plan:?}");
@@ -906,7 +913,7 @@ async fn revert_never_moves_a_landed_history() {
     let (on_top, on_top_op) = make(&mut fx, &landed, "on_top").await;
     set(&mut fx, "main", &on_top).await;
     for op in [&landed_op, &on_top_op] {
-        let error = undo::plan_revert(&fx.head(), op, false, &[])
+        let error = undo::plan_revert(&fx.head(), op, false, &Landings::default())
             .await
             .unwrap_err();
         assert!(
@@ -932,7 +939,7 @@ async fn revert_never_moves_a_landed_history() {
     fx.commit(tx, "conflicted release").await;
     let error = fx
         .repo
-        .revert_operation(&fix_op, &meta(OpKind::Undo), &["release".to_owned()])
+        .revert_operation(&fix_op, &meta(OpKind::Undo), &destinations(&["release"]))
         .await
         .unwrap_err();
     assert!(
@@ -972,7 +979,12 @@ async fn diverged_trunk() -> (Fixture, Commit, Commit, OperationIdHex) {
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "main", &base);
-    set_remote(&mut tx, "main", "origin", RefTarget::normal(base.id().clone()));
+    set_remote(
+        &mut tx,
+        "main",
+        "origin",
+        RefTarget::normal(base.id().clone()),
+    );
     fx.commit(tx, "setup").await;
     let mut tx = fx.tx();
     let c = new_commit(&mut tx, &[&base], &[("a", "1"), ("c", "1")], "c").await;
@@ -1000,14 +1012,14 @@ fn remote_target(fx: &Fixture, name: &str, remote: &str) -> RefTarget {
 #[tokio::test]
 async fn revert_keeps_trunks_remote_history() {
     let refused = async |fx: &mut Fixture, op: &OperationIdHex, bookmark: &str| {
-        let plan = undo::plan_revert(&fx.head(), op, false, &["main".to_owned()]).await;
+        let plan = undo::plan_revert(&fx.head(), op, false, &destinations(&["main"])).await;
         assert!(
             matches!(&plan, Err(UndoError::Landed { bookmark: b, .. }) if b == bookmark),
             "{plan:?}"
         );
         let error = fx
             .repo
-            .revert_operation(op, &meta(OpKind::Undo), &["main".to_owned()])
+            .revert_operation(op, &meta(OpKind::Undo), &destinations(&["main"]))
             .await
             .unwrap_err();
         assert!(
@@ -1032,7 +1044,12 @@ async fn revert_keeps_trunks_remote_history() {
     let (mut fx, base, c, c_op) = diverged_trunk().await;
     let mut tx = fx.tx();
     let merged = new_commit(&mut tx, &[&base, &c], &[("a", "1"), ("c", "1")], "merge").await;
-    set_remote(&mut tx, "main", "origin", RefTarget::normal(merged.id().clone()));
+    set_remote(
+        &mut tx,
+        "main",
+        "origin",
+        RefTarget::normal(merged.id().clone()),
+    );
     fx.commit(tx, "fetch").await;
     refused(&mut fx, &c_op, "main@origin").await;
     assert!(fx.visible(c.id()));
@@ -1064,7 +1081,7 @@ async fn revert_keeps_trunks_remote_history() {
     );
     fx.commit(tx, "publish").await;
     fx.repo
-        .revert_operation(&review_op, &meta(OpKind::Undo), &["main".to_owned()])
+        .revert_operation(&review_op, &meta(OpKind::Undo), &destinations(&["main"]))
         .await
         .unwrap()
         .unwrap();
@@ -1088,7 +1105,10 @@ async fn revert_keeps_a_recorded_landing() {
         .set_local_bookmark_target(RefName::new("release"), RefTarget::absent());
     bookmark(&mut tx, "release-2", &fix);
     fx.commit(tx, "landed on release, renamed release-2").await;
-    let landings = ["release".to_owned()];
+    let landings = Landings {
+        destinations: vec!["release".to_owned()],
+        landed: vec![("release".to_owned(), hex(&fix))],
+    };
     let error = fx
         .repo
         .revert_operation(&fix_op, &meta(OpKind::Undo), &landings)
@@ -1178,7 +1198,7 @@ async fn revert_keeps_git_refs() {
     );
     let init_op = repo.op_id();
     let error = repo
-        .revert_operation(&init_op, &meta(OpKind::Undo), &[])
+        .revert_operation(&init_op, &meta(OpKind::Undo), &Landings::default())
         .await
         .unwrap_err();
     assert!(matches!(error, UndoError::NotUndoable { .. }), "{error:?}");
@@ -1190,7 +1210,7 @@ async fn revert_keeps_git_refs() {
         .unwrap();
     let import_op = imported.op_id.unwrap();
     let error = repo
-        .revert_operation(&import_op, &meta(OpKind::Undo), &[])
+        .revert_operation(&import_op, &meta(OpKind::Undo), &Landings::default())
         .await
         .unwrap_err();
     assert!(matches!(error, UndoError::NotUndoable { .. }), "{error:?}");
@@ -1210,7 +1230,7 @@ async fn revert_keeps_git_refs() {
         .unwrap()
         .unwrap();
     let before = repo.readonly().view().store_view().clone();
-    repo.revert_operation(&described.op_id, &meta(OpKind::Undo), &[])
+    repo.revert_operation(&described.op_id, &meta(OpKind::Undo), &Landings::default())
         .await
         .unwrap()
         .unwrap();

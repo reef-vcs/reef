@@ -31,6 +31,7 @@ use reef_lib::jj::rebase::{self, RebaseMode, RebaseRequest};
 use reef_lib::jj::revset::{RevisionError, RevsetScope};
 use reef_lib::jj::settings::user_settings_with_max_new_file_size;
 use reef_lib::jj::settings::{Identity, user_settings};
+use reef_lib::jj::undo::Landings;
 use reef_lib::jj::workspace::CommitLookupError;
 use reef_lib::jj::{
     ChangeIdHex, CommitIdHex, CreateWorkspaceError, ForgetWorkspaceError, IgnoreSources, OpenError,
@@ -1856,7 +1857,7 @@ async fn undone_beside_a_stale_describe(
 async fn reefs_undo(fx: &mut Fixture, op: &reef_lib::jj::OperationIdHex) {
     let undo = OpMeta::new(OpKind::Undo, format!("reef: undo operation {op}"));
     fx.main
-        .revert_operation(op, &undo, &[])
+        .revert_operation(op, &undo, &Landings::default())
         .await
         .unwrap()
         .expect("the undo changed the view");

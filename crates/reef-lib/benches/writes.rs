@@ -20,6 +20,7 @@ use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use reef_lib::jj::revset::{self, RevsetScope};
+use reef_lib::jj::undo::Landings;
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, Repo};
 use reef_testing::synth::MutateOps;
 
@@ -179,8 +180,8 @@ fn write_benches(c: &mut Criterion) {
                     .op_id
             },
             |op| {
-                let mut repo = repo.borrow_mut();
-                let reverted = rt.block_on(repo.revert_operation(&op, &meta(OpKind::Undo), &[]));
+                let (mut repo, none) = (repo.borrow_mut(), Landings::default());
+                let reverted = rt.block_on(repo.revert_operation(&op, &meta(OpKind::Undo), &none));
                 reverted.expect("revert").expect("an operation");
             },
             BatchSize::PerIteration,

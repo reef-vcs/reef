@@ -31,7 +31,7 @@ use reef_lib::jj::oplog::{self, ATTR_AGENT, ATTR_KIND, ATTR_WORKSPACE};
 use reef_lib::jj::revset::RevsetScope;
 use reef_lib::jj::rewrite::{self, RewriteError};
 use reef_lib::jj::settings::{Identity, user_settings};
-use reef_lib::jj::undo::UndoError;
+use reef_lib::jj::undo::{Landings, UndoError};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, Repo};
 use tempfile::TempDir;
 
@@ -1083,7 +1083,7 @@ async fn edits_are_undoable() {
         .unwrap()
         .unwrap();
     fx.repo
-        .revert_operation(&edited.op_id, &undo, &[])
+        .revert_operation(&edited.op_id, &undo, &Landings::default())
         .await
         .unwrap();
     let view = fx.head();
@@ -1096,7 +1096,7 @@ async fn edits_are_undoable() {
         .await
         .unwrap();
     fx.repo
-        .revert_operation(&made.op_id, &undo, &[])
+        .revert_operation(&made.op_id, &undo, &Landings::default())
         .await
         .unwrap();
     assert!(
@@ -1121,7 +1121,7 @@ async fn edits_are_undoable() {
         .unwrap();
     let error = fx
         .repo
-        .revert_operation(&first.op_id, &undo, &[])
+        .revert_operation(&first.op_id, &undo, &Landings::default())
         .await
         .unwrap_err();
     assert!(matches!(error, UndoError::Superseded { .. }), "{error:?}");
