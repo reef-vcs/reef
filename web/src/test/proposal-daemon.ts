@@ -1,14 +1,16 @@
 // An in-memory daemon for the proposal view's tests (R3.31): R3.43's
 // identity daemon (passkeys, approvals, evidence) plus a repository with
-// proposals, their transitions, a symbol diff, comments, landings and a
-// policy verdict, recording every write the pages make.
+// proposals, their parents, their transitions, a symbol diff, comments,
+// landings and a policy verdict, recording every write the pages make.
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampFromMs, timestampNow } from "@bufbuild/protobuf/wkt";
-import { createRouterTransport } from "@connectrpc/connect";
+import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
 import type { Connection } from "../api/connection";
 import {
+  ChangeSchema,
   ChangeService,
   ProposalEntrySchema,
+  type Change,
   type ProposalEntry,
   type TransitionChangeRequest,
 } from "../gen/reef/api/v1/changes_pb";
@@ -48,6 +50,10 @@ import { CHANGE, COMMIT, IdentityDaemon, REPO, TREE } from "./identity-daemon";
 
 export { CHANGE, COMMIT, REPO, TREE };
 
+/** The parent of every proposal `proposal` makes, and its tree. */
+export const PARENT = "9a7e9a7e9a7e9a7e9a7e9a7e9a7e9a7e9a7e9a7e";
+export const PARENT_TREE = "5e1f5e1f5e1f5e1f5e1f5e1f5e1f5e1f5e1f5e1f";
+
 /** A proposal entry of `REPO`, proposed by `claude@mac`. */
 export function proposal(
   changeId: string,
@@ -69,6 +75,7 @@ export function proposal(
     change: {
       changeId,
       commitId,
+      parentCommitIds: [PARENT],
       treeId: TREE,
       description,
       lifecycle: { state: LifecycleState.PROPOSED, recorded: true },
@@ -77,12 +84,23 @@ export function proposal(
   });
 }
 
-type Method = "transitionChange" | "createComment" | "landChange" | "getDiff" | "listProposals";
+type Method =
+  "transitionChange" | "createComment" | "landChange" | "getDiff" | "listProposals" | "getChange";
 
 export class ProposalDaemon extends IdentityDaemon {
   entries: ProposalEntry[] = [
     proposal(CHANGE, COMMIT, "Fix the lease renewal race\n\nRenew before the grace ends."),
   ];
+  /** The commits `GetChange` knows: the proposals' parents. */
+  parents: Change[] = [
+    create(ChangeSchema, {
+      commitId: PARENT,
+      treeId: PARENT_TREE,
+      parentCommitIds: ["0".repeat(40)],
+    }),
+  ];
+  /** Bookmarks by name, each at a commit. */
+  readonly bookmarks = new Map<string, Change>();
   transitions: ChangeTransition[] = [];
   comments: Comment[] = [];
   /** The stack as the gate judges it, when it stops below the proposal. */
@@ -134,6 +152,17 @@ export class ProposalDaemon extends IdentityDaemon {
                 states.includes(e.lifecycle?.state ?? LifecycleState.UNSPECIFIED),
             ),
           };
+        },
+        // As jj resolves a revision: a bookmark or tag before a commit id,
+        // and `commit_id(…)` to the commit alone.
+        getChange: (request) => {
+          if (this.failures.getChange) throw this.failures.getChange;
+          const id = /^commit_id\(([0-9a-f]+)\)$/.exec(request.revision)?.[1];
+          const change =
+            (id === undefined ? this.bookmarks.get(request.revision) : undefined) ??
+            this.parents.find((c) => c.commitId === (id ?? request.revision));
+          if (!change) throw new ConnectError(`no commit ${request.revision}`, Code.NotFound);
+          return { change };
         },
         listTransitions: () => ({ transitions: this.transitions }),
         transitionChange: (request) => {

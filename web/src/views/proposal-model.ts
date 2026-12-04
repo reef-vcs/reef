@@ -13,12 +13,20 @@
 // the entry (`ListProposals` for its change, any state), the changes below it
 // (R3.11's `dependencies`, with their entries), the policy's verdict
 // (`EvaluatePolicy`, over the stack when it has one), the evidence, the
-// comments, the transitions and the declared provenance. A failed policy read
-// is shown in its section and does not fail the page.
+// change's parent (`GetChange`, the base a behavioral diff counts against),
+// the comments, the transitions and the declared provenance. A failed policy read
+// is shown in its section, and a failed parent read keeps the last base of
+// the same commit, else leaves it unread; neither fails the page unless the
+// session is invalid.
 import { Code } from "@connectrpc/connect";
 import { client, type Connection } from "../api/connection";
 import { isPassing, type ReefError } from "../api/errors";
-import { AutomaticState, ChangeService, type ProposalEntry } from "../gen/reef/api/v1/changes_pb";
+import {
+  AutomaticState,
+  ChangeService,
+  type Change,
+  type ProposalEntry,
+} from "../gen/reef/api/v1/changes_pb";
 import { CommentService, type Comment } from "../gen/reef/api/v1/comments_pb";
 import { EvidenceService, type Evidence } from "../gen/reef/api/v1/evidence_pb";
 import { LifecycleState, type ChangeTransition } from "../gen/reef/api/v1/lifecycle_pb";
@@ -36,6 +44,7 @@ import type { OperationStore } from "../live/operations";
 import type { PresenceStore } from "../live/presence";
 import { RepoReader } from "../live/repo-reader";
 import { hexFromEither } from "../ui/ids";
+import type { DiffBase } from "./proposal-behavior";
 
 export { POLL_MS } from "../live/repo-reader";
 
@@ -74,6 +83,8 @@ export interface ProposalRead {
   /** The policy could not be read; the rest of the page stands. */
   policyError: ReefError | null;
   evidence: Evidence[];
+  /** What a behavioral diff on the change's tree counts against. */
+  base: DiffBase;
   /** Oldest first. */
   comments: Comment[];
   /** More than `COMMENTS_SHOWN`. */
@@ -156,6 +167,38 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
     return { comments, more: token !== "" };
   }
 
+  /**
+   * The tree of the change's single parent, which policy counts a
+   * behavioral diff against (`single_parent` in reef-lib): none for a
+   * merge, a change on the root (whose parent has no parents) or a
+   * conflicted parent (whose tree has no id). A failed read is returned
+   * as `failed`, with its error, or null once an invalid session has ended
+   * the page.
+   */
+  private async base(
+    repo: string,
+    change: Change | undefined,
+  ): Promise<DiffBase | { kind: "failed"; error: ReefError | null }> {
+    if (!change) return { kind: "unread" };
+    const [parent, ...others] = change.parentCommitIds;
+    if (parent === undefined || others.length > 0) return { kind: "none" };
+    try {
+      // `commit_id()`: a bare id would name a bookmark or tag called after it first.
+      const read = await client(this.connection, ChangeService).getChange({
+        repo,
+        revision: `commit_id(${parent})`,
+        skipSnapshot: true,
+      });
+      if (!read.change) return { kind: "unread" };
+      const { parentCommitIds, treeId } = read.change;
+      return parentCommitIds.length > 0 && treeId
+        ? { kind: "parent", tree: treeId }
+        : { kind: "none" };
+    } catch (thrown) {
+      return { kind: "failed", error: this.failed(thrown) };
+    }
+  }
+
   protected async read(repo: string): Promise<boolean> {
     const changes = client(this.connection, ChangeService);
     const listed = await changes.listProposals({
@@ -198,28 +241,32 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
             }),
           )
       : Promise.resolve({ evaluation: undefined, members: [], policyError: null });
-    const [stack, policyRead, evidence, comments, transitions, provenance] = await Promise.all([
-      below.length > 0
-        ? changes.listProposals({ repo, changes: below, states: ANY_STATE })
-        : Promise.resolve({ entries: [] as ProposalEntry[] }),
-      policy,
-      client(this.connection, EvidenceService).listEvidence({ repo, changeId, pageSize: 200 }),
-      this.comments(repo, changeId),
-      changes.listTransitions({ repo, changes: [changeId], pageSize: 100 }),
-      client(this.connection, ProvenanceService).listProvenance({
-        repo,
-        changeIds: [changeId],
-        pageSize: 1,
-      }),
-    ]);
+    const [stack, policyRead, evidence, baseRead, comments, transitions, provenance] =
+      await Promise.all([
+        below.length > 0
+          ? changes.listProposals({ repo, changes: below, states: ANY_STATE })
+          : Promise.resolve({ entries: [] as ProposalEntry[] }),
+        policy,
+        client(this.connection, EvidenceService).listEvidence({ repo, changeId, pageSize: 200 }),
+        this.base(repo, entry.change),
+        this.comments(repo, changeId),
+        changes.listTransitions({ repo, changes: [changeId], pageSize: 100 }),
+        client(this.connection, ProvenanceService).listProvenance({
+          repo,
+          changeIds: [changeId],
+          pageSize: 1,
+        }),
+      ]);
     if (this.isStopped()) return true;
     // A verdict no answer came for this time: the last one of this commit stands.
     const { policyError } = policyRead;
     const last = this.snapshot.read;
-    const held =
-      policyError && isPassing(policyError) && last?.entry.change?.commitId === commit
-        ? last
-        : null;
+    const sameCommit = last?.entry.change?.commitId === commit;
+    const held = policyError && isPassing(policyError) && sameCommit ? last : null;
+    // The last base of this commit stands when the parent read fails.
+    const baseError = baseRead.kind === "failed" ? baseRead.error : null;
+    const base: DiffBase =
+      baseRead.kind !== "failed" ? baseRead : sameCommit ? last.base : { kind: "unread" };
     const members = new Map(stack.entries.map((e) => [e.changeId, e]));
     this.update({
       read: {
@@ -229,6 +276,7 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
         members: (held ?? policyRead).members,
         policyError,
         evidence: evidence.evidence,
+        base,
         comments: comments.comments,
         moreComments: comments.more,
         transitions: transitions.transitions,
@@ -237,6 +285,6 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
       error: null,
       fatal: null,
     });
-    return !(policyError && isPassing(policyError));
+    return ![policyError, baseError].some((error) => error && isPassing(error));
   }
 }

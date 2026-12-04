@@ -138,6 +138,7 @@ const pages: Record<string, () => Page> = {
       "listProposals",
       "evaluatePolicy",
       "listEvidence",
+      "getChange",
       "listComments",
       "listTransitions",
       "listProvenance",
