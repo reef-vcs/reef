@@ -61,17 +61,23 @@ export function changeWords(change: EvidenceTestChange): string {
   return words[change.after] ?? "changed";
 }
 
-const LAYOUT_CONTROLS = /[\p{Bidi_Control}\u2028\u2029]/gu;
+// Characters that draw nothing, draw as a plain space, or move the text
+// around them: controls and format characters (the direction controls
+// among them), line and paragraph separators, every space but U+0020, and
+// the default-ignorable code points (fillers, variation selectors, U+034F).
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}/gu;
 
 /**
- * A test name with its direction controls and line separators shown as
- * `\u{2069}`-style escapes. `<bdi>` alone is not enough: a stray U+2069
- * closes the isolate early, and a U+202E after it reverses the words that
- * follow, such as "now fails". WebKit breaks the line at U+2028, which lets a
- * name draw a second result of its own.
+ * A test name with every character a reader could not see written as a
+ * `\u{200B}`-style escape, so a removed test and an added one never look
+ * like the same name. `<bdi>` alone is not enough: a stray U+2069 closes the
+ * isolate early, and a U+202E after it reverses the words that follow, such
+ * as "now fails". WebKit breaks the line at U+2028, which lets a name draw a
+ * second result of its own. A no-break or ideographic space would show a
+ * different name than the one it looks like, so only U+0020 stays a space.
  */
 export function shownName(name: string): string {
-  return name.replace(LAYOUT_CONTROLS, (c) => `\\u{${c.charCodeAt(0).toString(16).toUpperCase()}}`);
+  return name.replace(HIDDEN, (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`);
 }
 
 /**

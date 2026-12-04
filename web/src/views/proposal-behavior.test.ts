@@ -110,6 +110,18 @@ describe("shownName", () => {
     expect(shownName("a now passes\u2028b\u2029c")).toBe("a now passes\\u{2028}b\\u{2029}c");
     expect(shownName("اختبار::<b>x</b>")).toBe("اختبار::<b>x</b>");
   });
+
+  it("shows invisible characters as escapes, so a look-alike name differs from the removed one", () => {
+    const hidden = [
+      0x200b, 0x200d, 0x2060, 0xfeff, 0xad, 0x34f, 0xe0061, 0x115f, 0x1160, 0x3164, 0xffa0,
+      0x3000, 0xa0, 0xfff9, 0x206a, 0x180e, 0xfe0f, 0x0a,
+    ];
+    for (const point of hidden) {
+      const hex = point.toString(16).toUpperCase();
+      expect(shownName(`unicode${String.fromCodePoint(point)}`), hex).toBe(`unicode\\u{${hex}}`);
+    }
+    expect(shownName("parser tests unicode")).toBe("parser tests unicode");
+  });
 });
 
 describe("reportDigest", () => {
