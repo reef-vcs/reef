@@ -56,11 +56,6 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     let advice = AdviceCtx::new(&scope);
     let destination = args.to.clone().unwrap_or_default();
     let commit_of = |revision: String| async {
-        // A full commit id is sent as it is: as a revision, a bookmark or
-        // tag of that name would win over it.
-        if is_full_id(&revision) {
-            return Ok(revision);
-        }
         ctx.call(ctx.client.get_change(GetChangeRequest {
             repo: scope.repo_id.clone(),
             workspace: scope.workspace_id(),
@@ -83,7 +78,13 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     };
     let mut commits = Vec::with_capacity(args.commits.len());
     for revision in &args.commits {
-        commits.push(Box::pin(commit_of(revision.clone())).await?);
+        // A full commit id is sent as it is: as a revision, a bookmark or
+        // tag of that name would win over it.
+        if is_full_id(revision) {
+            commits.push(revision.clone());
+        } else {
+            commits.push(Box::pin(commit_of(revision.clone())).await?);
+        }
     }
     let response = Box::pin(ctx.call(ctx.client.revert_change(RevertChangeRequest {
         repo: scope.repo_id.clone(),
