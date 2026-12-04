@@ -3722,7 +3722,10 @@ async fn a_web_revert_takes_a_touch() {
         .unwrap()
         .into_inner();
     let change = reverted.change.unwrap();
-    assert_eq!(change.parent_commit_ids, std::slice::from_ref(&landed.commit_id));
+    assert_eq!(
+        change.parent_commit_ids,
+        std::slice::from_ref(&landed.commit_id)
+    );
     let transition = reverted.transition.unwrap();
     assert_eq!(transition.to(), LifecycleState::Proposed);
     assert_eq!(transition.actor(), TransitionActor::Human);

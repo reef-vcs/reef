@@ -2681,6 +2681,31 @@ impl From<&v1::TransitionChangeResponse> for Transitioned {
     }
 }
 
+/// `reef revert`'s answer (R3.47): the change that takes landed commits
+/// out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Reverted {
+    /// The new change, on the destination's head.
+    pub change: Change,
+    /// The operation that made it, of kind `revert`.
+    pub operation: Option<Operation>,
+    /// Its proposal, with `--propose`; `null` otherwise.
+    pub transition: Option<ChangeTransition>,
+    /// The commits reverted, newest first.
+    pub reverted_commit_ids: Vec<String>,
+}
+
+impl From<&v1::RevertChangeResponse> for Reverted {
+    fn from(response: &v1::RevertChangeResponse) -> Self {
+        Self {
+            change: change_or_default(response.change.as_ref()),
+            operation: operation(response.operation.as_ref()),
+            transition: response.transition.as_ref().map(ChangeTransition::from),
+            reverted_commit_ids: response.reverted_commit_ids.clone(),
+        }
+    }
+}
+
 /// `reef proposal list`: recorded lifecycles (R3.09).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Proposals {
