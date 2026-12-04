@@ -61,6 +61,8 @@ import {
   ruleCarriedWords,
   transitionWords,
 } from "./proposal-words";
+import { earlierFrom } from "./proposal-behavior";
+import { ProposalBehavior } from "./ProposalBehavior";
 import { ProposalComments, type RunAction } from "./ProposalComments";
 import { ProposalDiff, type LineAnchor } from "./ProposalDiff";
 import { pinWords, presenceWords, useSigner } from "./SignOff";
@@ -226,9 +228,12 @@ function Rule({ rule }: { rule: PolicyRuleResult }) {
 function EvidenceRow({
   evidence,
   signer,
+  from,
 }: {
   evidence: Evidence;
   signer: PolicyVerifiedSigner | undefined;
+  /** For an object on an earlier tree: the version or tree it is about. */
+  from?: string;
 }) {
   const dev = useDevMode();
   const key = evidence.identity?.key;
@@ -252,6 +257,7 @@ function EvidenceRow({
           <code>{command}</code> <Copy text={command} />
         </span>
       )}
+      <ProposalBehavior evidence={evidence} from={from} />
     </li>
   );
 }
@@ -308,7 +314,12 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
           <summary>{plural(earlier.length, "object")} on earlier trees</summary>
           <ul className="activity">
             {earlier.map((evidence) => (
-              <EvidenceRow key={evidence.evidenceId} evidence={evidence} signer={undefined} />
+              <EvidenceRow
+                key={evidence.evidenceId}
+                evidence={evidence}
+                signer={undefined}
+                from={earlierFrom(evidence, evaluation?.rules ?? [], evaluation?.earlier ?? [])}
+              />
             ))}
           </ul>
         </details>

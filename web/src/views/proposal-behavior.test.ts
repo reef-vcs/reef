@@ -1,0 +1,117 @@
+// A behavioral diff's words (R3.22): the sentence's order and its left-out
+// zeros, each transition's words, the report picked by media type, and the
+// earlier version an object on an earlier tree is about.
+import { create } from "@bufbuild/protobuf";
+import { describe, expect, it } from "vitest";
+import {
+  EvidenceBehaviorSchema,
+  EvidenceSchema,
+  EvidenceTestChangeSchema,
+  TestOutcome,
+} from "../gen/reef/api/v1/evidence_pb";
+import { PolicyEarlierVersionSchema, PolicyRuleResultSchema } from "../gen/reef/api/v1/policy_pb";
+import {
+  BEHAVIORAL_DIFF_MEDIA,
+  behaviorSentence,
+  changeWords,
+  earlierFrom,
+  reportDigest,
+} from "./proposal-behavior";
+
+const BASE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+const example = create(EvidenceBehaviorSchema, {
+  baseTreeId: BASE,
+  tests: 414,
+  baseTests: 412,
+  newlyFailing: 1,
+  newlyPassing: 1,
+  newlySkipped: 0,
+  added: 3,
+  removed: 1,
+  unchanged: 409,
+  changesTotal: 6,
+});
+
+describe("behaviorSentence", () => {
+  it("names the base and leaves out the categories that are zero, most important first", () => {
+    expect(behaviorSentence(example)).toBe(
+      "Against tree 4b825dc6: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
+    );
+  });
+
+  it("says the run gave no outcomes when both reports are empty", () => {
+    expect(behaviorSentence(create(EvidenceBehaviorSchema, { baseTreeId: BASE }))).toBe(
+      "No test outcomes: the run gave none.",
+    );
+  });
+
+  it("with one category, keeps unchanged and groups digits", () => {
+    const b = create(EvidenceBehaviorSchema, {
+      baseTreeId: BASE,
+      tests: 1_200,
+      baseTests: 1_201,
+      removed: 1,
+      unchanged: 1_200,
+      changesTotal: 1,
+    });
+    expect(behaviorSentence(b)).toBe("Against tree 4b825dc6: 1 removed, 1,200 unchanged.");
+  });
+
+  it("names the earlier version an object is about", () => {
+    expect(behaviorSentence(example, "earlier version 1a2b3c4d")).toMatch(
+      /^On earlier version 1a2b3c4d, against tree 4b825dc6: 1 newly failing,/,
+    );
+  });
+});
+
+describe("changeWords", () => {
+  const { PASS, FAIL, SKIP, ABSENT } = TestOutcome;
+  it.each([
+    [PASS, FAIL, "now fails"],
+    [PASS, ABSENT, "removed"],
+    [PASS, SKIP, "now skipped"],
+    [FAIL, PASS, "now passes"],
+    [ABSENT, PASS, "added, passes"],
+    [ABSENT, FAIL, "added, fails"],
+    [ABSENT, SKIP, "added, skipped"],
+  ])("%s to %s reads %s", (before, after, words) => {
+    expect(changeWords(create(EvidenceTestChangeSchema, { test: "t", before, after }))).toBe(words);
+  });
+});
+
+describe("reportDigest", () => {
+  it("finds the report by media type, not by name", () => {
+    const evidence = create(EvidenceSchema, {
+      artifacts: [
+        { name: "behavioral-diff.json", sha256: "a".repeat(64), mediaType: "application/json" },
+        { name: "diff", sha256: "b".repeat(64), mediaType: BEHAVIORAL_DIFF_MEDIA },
+      ],
+    });
+    expect(reportDigest(evidence)).toBe("b".repeat(64));
+    expect(reportDigest(create(EvidenceSchema, {}))).toBeUndefined();
+  });
+});
+
+describe("earlierFrom", () => {
+  const evidence = create(EvidenceSchema, { evidenceId: "e1", treeId: "c1".repeat(20) });
+  const version = (commit: string) =>
+    create(PolicyEarlierVersionSchema, { commitId: commit.repeat(5), treeId: "c1".repeat(20) });
+
+  it("names the version a rule carried the object from", () => {
+    const rule = create(PolicyRuleResultSchema, {
+      transferred: [{ evidenceId: "e1", commitId: "9f8e7d6c".repeat(5) }],
+    });
+    expect(earlierFrom(evidence, [rule], [version("1a2b3c4d"), version("5e5e5e5e")])).toBe(
+      "earlier version 9f8e7d6c",
+    );
+  });
+
+  it("names the one version at its tree, and else the tree", () => {
+    expect(earlierFrom(evidence, [], [version("1a2b3c4d")])).toBe("earlier version 1a2b3c4d");
+    expect(earlierFrom(evidence, [], [version("1a2b3c4d"), version("5e5e5e5e")])).toBe(
+      "earlier tree c1c1c1c1",
+    );
+    expect(earlierFrom(evidence, [], [])).toBe("earlier tree c1c1c1c1");
+  });
+});

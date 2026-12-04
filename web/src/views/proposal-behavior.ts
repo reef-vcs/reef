@@ -1,0 +1,89 @@
+// A behavioral diff's words on the proposal page (R3.22): its counts as one
+// sentence, each listed test's change, and the artifact that holds the full
+// list. Plain text: the page renders every string as text. Test names come
+// from the tree's own report, through a signed object the daemon checked.
+import type {
+  Evidence,
+  EvidenceBehavior,
+  EvidenceTestChange,
+} from "../gen/reef/api/v1/evidence_pb";
+import { TestOutcome } from "../gen/reef/api/v1/evidence_pb";
+import type { PolicyEarlierVersion, PolicyRuleResult } from "../gen/reef/api/v1/policy_pb";
+import { shortId } from "../ui/ids";
+
+/** The media type of `behavioral-diff.json`, which only the executor gives. */
+export const BEHAVIORAL_DIFF_MEDIA = "application/vnd.reef.behavioral-diff+json";
+
+/** The most changes an object lists (`MAX_LISTED_CHANGES` in reef-evidence). */
+export const MAX_LISTED = 50;
+
+/**
+ * "Against tree 4b825dc6: 1 newly failing, 1 removed, 409 unchanged." Only
+ * the categories that are not zero, most important first; `unchanged`
+ * always. `from` names the earlier version an object is about, when it is
+ * not the reviewed tree.
+ */
+export function behaviorSentence(b: EvidenceBehavior, from?: string): string {
+  if (b.tests === 0 && b.baseTests === 0) {
+    return from
+      ? `On ${from}, no test outcomes: the run gave none.`
+      : "No test outcomes: the run gave none.";
+  }
+  const counts: [number, string][] = [
+    [b.newlyFailing, "newly failing"],
+    [b.removed, "removed"],
+    [b.newlySkipped, "newly skipped"],
+    [b.newlyPassing, "newly passing"],
+    [b.added, "added"],
+  ];
+  const parts = counts
+    .filter(([count]) => count > 0)
+    .concat([[b.unchanged, "unchanged"]])
+    .map(([count, words]) => `${count.toLocaleString("en-US")} ${words}`);
+  const tree = `tree ${shortId(b.baseTreeId)}`;
+  return `${from ? `On ${from}, against ${tree}` : `Against ${tree}`}: ${parts.join(", ")}.`;
+}
+
+const AFTER_WORDS: Partial<Record<TestOutcome, string>> = {
+  [TestOutcome.FAIL]: "now fails",
+  [TestOutcome.ABSENT]: "removed",
+  [TestOutcome.SKIP]: "now skipped",
+  [TestOutcome.PASS]: "now passes",
+};
+
+const ADDED_WORDS: Partial<Record<TestOutcome, string>> = {
+  [TestOutcome.FAIL]: "added, fails",
+  [TestOutcome.SKIP]: "added, skipped",
+  [TestOutcome.PASS]: "added, passes",
+};
+
+/** What happened to one listed test: "now fails", "removed", "added, passes". */
+export function changeWords(change: EvidenceTestChange): string {
+  const words = change.before === TestOutcome.ABSENT ? ADDED_WORDS : AFTER_WORDS;
+  return words[change.after] ?? "changed";
+}
+
+/**
+ * The digest of the object's `behavioral-diff.json`, picked by media type:
+ * a check's own files may take any name, never this type.
+ */
+export function reportDigest(evidence: Evidence): string | undefined {
+  return evidence.artifacts.find((a) => a.mediaType === BEHAVIORAL_DIFF_MEDIA)?.sha256;
+}
+
+/**
+ * Which earlier version an object on an earlier tree is about: the version
+ * a rule carried it from, else the one version at its tree, else its tree.
+ */
+export function earlierFrom(
+  evidence: Evidence,
+  rules: PolicyRuleResult[],
+  versions: PolicyEarlierVersion[],
+): string {
+  const carried = rules
+    .flatMap((rule) => rule.transferred)
+    .find((t) => t.evidenceId === evidence.evidenceId && t.commitId);
+  const atTree = versions.filter((v) => v.treeId === evidence.treeId);
+  const commit = carried?.commitId ?? (atTree.length === 1 ? atTree[0]?.commitId : undefined);
+  return commit ? `earlier version ${shortId(commit)}` : `earlier tree ${shortId(evidence.treeId)}`;
+}
