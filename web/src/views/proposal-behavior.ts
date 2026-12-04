@@ -90,9 +90,10 @@ export function changeWords(change: EvidenceTestChange): string {
 // unassigned and private-use code points, line and paragraph separators,
 // every space but U+0020, the default-ignorable code points (fillers,
 // variation selectors, U+034F), U+2800 and U+FFFC, which draw blank, and
-// every nonspacing or enclosing mark after the second in a run.
+// every nonspacing or enclosing mark after the second in a run of marks,
+// and every spacing mark after the fourth.
 const HIDDEN =
-  /[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\uFFFC]|(?! )\p{Zs}|(?<=[\p{Mn}\p{Me}]{2})[\p{Mn}\p{Me}]/gu;
+  /[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\uFFFC]|(?! )\p{Zs}|(?<=[\p{Mn}\p{Me}]\p{Mc}*[\p{Mn}\p{Me}]\p{Mc}*)[\p{Mn}\p{Me}]|(?<=\p{M}{4})\p{Mc}/gu;
 
 /**
  * A test name with what a reader could not see, or what draws outside its
@@ -104,7 +105,9 @@ const HIDDEN =
  * space looks like U+0020, so only U+0020 stays a space. A stack of
  * combining marks paints over the counts and the rows around it, and a
  * third mark already rises out of its line, so a third mark in Myanmar or
- * pointed Hebrew shows as an escape too. Spacing marks do not stack.
+ * pointed Hebrew shows as an escape too. Spacing marks between them do not
+ * reset the count, and a long run of spacing marks is one grapheme no line
+ * can break.
  */
 export function shownName(name: string): string {
   return name.replace(HIDDEN, (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`);

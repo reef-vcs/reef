@@ -147,12 +147,16 @@ describe("shownName", () => {
     expect(shownName("parser tests unicode")).toBe("parser tests unicode");
   });
 
-  it("shows nonspacing marks after the second in a run as escapes, not spacing marks", () => {
+  it("shows nonspacing marks after the second in a run, and spacing marks after the fourth, as escapes", () => {
     expect(shownName("helper\u030D\u0352\u0346\u030D")).toBe("helper\u030D\u0352\\u{346}\\u{30D}");
     for (const name of ["e\u0323\u0302::kiểm_tra", "กิ่ง", "नमस्ते", "العَرَبِيَّة", "ကြို"]) {
       expect(shownName(name)).toBe(name);
     }
     expect(shownName("ကြို့")).toBe("ကြို\\u{1037}");
+    expect(shownName("helper\u030D\u1CF7\u030D\u1CF7\u030D\u1CF7")).toBe(
+      "helper\u030D\u1CF7\u030D\u1CF7\\u{30D}\\u{1CF7}",
+    );
+    expect(shownName(`a${"\u0903".repeat(6)}`)).toBe(`a${"\u0903".repeat(4)}\\u{903}\\u{903}`);
   });
 });
 

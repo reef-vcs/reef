@@ -176,15 +176,16 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   reef,
 }, testInfo) => {
   const at = await proposed(reef);
-  // 108 marks above the first name and 108 below the last.
-  const above = "reef-lib::parser::tests::helper" + "\u030D\u0352\u0346".repeat(36);
+  // Marks stacked above the first name and below the fourth.
+  // Spacing marks (U+1CF7) between the marks above must not reset their count.
+  const above = "reef-lib::parser::tests::helper" + "\u030D\u0352\u1CF7".repeat(30);
   const below = "reef-lib::parser::tests::y" + "\u0329\u0353\u0347".repeat(36);
   await addDiff(reef, at, "marks", {
     baseTree: at.parent,
-    tests: 13,
+    tests: 14,
     baseTests: 11,
     newlyFailing: 1,
-    added: 3,
+    added: 4,
     removed: 1,
     unchanged: 9,
     changes: [
@@ -192,8 +193,10 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
       { test: "reef-lib::parser::tests::empty_input", before: "pass", after: "fail" },
       { test: "reef-lib::parser::tests::nested", before: "pass", after: "absent" },
       { test: below, before: "absent", after: "pass" },
+      // One grapheme no line can break, unless its marks are escaped.
+      { test: `reef-lib::parser::tests::z${"\u0903".repeat(74)}`, before: "absent", after: "pass" },
     ],
-    changesTotal: 5,
+    changesTotal: 6,
   });
   const removed = "reef-lib::parser::tests::unicode";
   await addDiff(reef, at, "lookalike", {
