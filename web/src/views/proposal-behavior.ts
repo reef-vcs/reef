@@ -61,20 +61,23 @@ export function changeWords(change: EvidenceTestChange): string {
   return words[change.after] ?? "changed";
 }
 
-// Characters that draw nothing, draw as a plain space, or move the text
-// around them: controls and format characters (the direction controls
-// among them), line and paragraph separators, every space but U+0020, and
-// the default-ignorable code points (fillers, variation selectors, U+034F).
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}/gu;
+// Controls and format characters (the direction controls among them), line
+// and paragraph separators, every space but U+0020, the default-ignorable
+// code points (fillers, variation selectors, U+034F), and every combining
+// mark after the second in a run.
+const HIDDEN =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}|(?<=\p{M}{2})\p{M}/gu;
 
 /**
- * A test name with every character a reader could not see written as a
- * `\u{200B}`-style escape, so a removed test and an added one never look
- * like the same name. `<bdi>` alone is not enough: a stray U+2069 closes the
- * isolate early, and a U+202E after it reverses the words that follow, such
- * as "now fails". WebKit breaks the line at U+2028, which lets a name draw a
- * second result of its own. A no-break or ideographic space would show a
- * different name than the one it looks like, so only U+0020 stays a space.
+ * A test name with what a reader could not see, or what draws outside its
+ * line, written as `\u{200B}`-style escapes, so a removed test and an added
+ * one never look like the same name. `<bdi>` alone is not enough: a stray
+ * U+2069 closes the isolate early, and a U+202E after it reverses the words
+ * that follow, such as "now fails". WebKit breaks the line at U+2028, which
+ * lets a name draw a second result of its own. A no-break or ideographic
+ * space looks like U+0020, so only U+0020 stays a space. A stack of
+ * combining marks paints over the counts and the rows around it; Thai and
+ * Vietnamese need no more than two in a run.
  */
 export function shownName(name: string): string {
   return name.replace(HIDDEN, (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`);
