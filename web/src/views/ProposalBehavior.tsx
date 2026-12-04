@@ -23,7 +23,7 @@ export function ProposalBehavior({
 }) {
   const dev = useDevMode();
   const behavior = evidence.behavior;
-  if (!behavior) return null;
+  if (evidence.kind !== "behavioral-diff" || !behavior) return null;
   const listed = behavior.changes.slice(0, MAX_LISTED);
   const more = behavior.changesTotal - listed.length;
   const digest = reportDigest(evidence);

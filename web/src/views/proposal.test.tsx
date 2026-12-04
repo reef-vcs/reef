@@ -766,6 +766,17 @@ describe("the proposal page", () => {
     expect(screen.getByText("6 changed tests in its report")).toBeTruthy();
   });
 
+  it("shows outcome counts only on behavioral-diff evidence", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.evidence = [create(EvidenceSchema, { ...behavioralDiff(), kind: "ci" })];
+    await open(daemon);
+    const rows = screen.getByRole("list", { name: "Evidence on this tree" });
+    expect(within(rows).getByText("ci")).toBeTruthy();
+    expect(screen.queryByText(/409 unchanged/)).toBeNull();
+    expect(screen.queryByRole("list", { name: "Test outcome changes" })).toBeNull();
+  });
+
   it("says which earlier version a behavioral diff on an earlier tree is about", async () => {
     installAuthenticator();
     const daemon = daemonWithDiff();
