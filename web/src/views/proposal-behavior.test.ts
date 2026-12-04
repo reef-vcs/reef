@@ -104,9 +104,10 @@ describe("changeWords", () => {
 });
 
 describe("shownName", () => {
-  it("shows direction controls as escapes and leaves other text alone", () => {
+  it("shows direction controls and line separators as escapes, and leaves other text alone", () => {
     expect(shownName("evil\u2069\u202Etset")).toBe("evil\\u{2069}\\u{202E}tset");
     expect(shownName("a\u061Cb\u200Fc\u2066d")).toBe("a\\u{61C}b\\u{200F}c\\u{2066}d");
+    expect(shownName("a now passes\u2028b\u2029c")).toBe("a now passes\\u{2028}b\\u{2029}c");
     expect(shownName("اختبار::<b>x</b>")).toBe("اختبار::<b>x</b>");
   });
 });
