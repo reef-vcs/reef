@@ -3915,3 +3915,253 @@ async fn a_synced_passkeys_revert_touch_reverts_once() {
     );
     daemon.stop().await;
 }
+
+/// `main`'s policy for the review of #475: `test` from alice's executor
+/// keys, judged on proposed trees, landed automatically.
+const AUTOMATIC_TESTS: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.local]
+identities = ["alice"]
+actors = ["executor"]
+
+[[require]]
+name = "tests"
+kinds = ["test"]
+attestors = ["local"]
+
+[landing]
+checks = "proposal"
+automatic = true
+"#;
+
+/// Passing `test` evidence on `tree`, from alice's executor key.
+async fn add_test(client: &Client, repo: &str, tree: &str) {
+    let key = client
+        .issue_session_key("alice", Actor::Executor, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    let claim = Claim {
+        kind: "test".to_owned(),
+        result: Outcome::Pass,
+        target: None,
+        started_on: at(1_793_872_800),
+        finished_on: at(1_793_872_872),
+        artifacts: Vec::new(),
+        annotations: Map::new(),
+    };
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope: claim
+                .sign(&TreeDigest::git(tree).unwrap(), &key)
+                .unwrap()
+                .to_bytes(),
+            public_key: key.public_key().spki().to_vec(),
+            revision: String::new(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn main_of(client: &Client, repo: &str) -> String {
+    client
+        .get_change(GetChangeRequest {
+            repo: repo.to_owned(),
+            revision: "main".to_owned(),
+            skip_snapshot: true,
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+        .commit_id
+}
+
+/// Waits until `main` is no longer `from`; its head then.
+async fn main_moves(client: &Client, repo: &str, from: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = main_of(client, repo).await;
+        if now != from {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "main never moved from {from}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `change`'s automatic status, if the daemon reports one.
+async fn automatic_status(
+    client: &Client,
+    repo: &str,
+    change: &v1::Change,
+) -> Option<v1::AutomaticStatus> {
+    client
+        .list_proposals(
+            v1::ListProposalsRequest {
+                repo: repo.to_owned(),
+                changes: vec![change.change_id.clone()],
+                ..v1::ListProposalsRequest::default()
+            },
+            10,
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|entry| entry.change_id == change.change_id)
+        .and_then(|entry| entry.automatic)
+}
+
+/// Waits until the automatic service settles on `change`: it needs
+/// something or is ready, or `main` moved from `head`. `main`'s head then.
+async fn settled(client: &Client, repo: &str, change: &v1::Change, head: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = main_of(client, repo).await;
+        let state = automatic_status(client, repo, change)
+            .await
+            .map(|status| status.state());
+        if now != head
+            || matches!(
+                state,
+                Some(v1::AutomaticState::Needs | v1::AutomaticState::Ready)
+            )
+        {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "never settled: {state:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn file_on_main(client: &Client, repo: &str, path: &str) -> Option<String> {
+    client
+        .read_file(v1::ReadFileRequest {
+            repo: repo.to_owned(),
+            revision: "main".to_owned(),
+            path: path.to_owned(),
+            ..v1::ReadFileRequest::default()
+        })
+        .await
+        .ok()
+        .map(|read| String::from_utf8(read.content).unwrap())
+}
+
+// Review of #475, F1: a leaked web session with no passkey registers a
+// first one (S-348) and reverts the newest landing of a destination that
+// lands automatically. The revert's tree is the one before that landing,
+// whose checks passed, and still the service does not land it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaked_session_lands_no_revert_automatically() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("reef-policy.toml", AUTOMATIC_TESTS)],
+    )
+    .await;
+    set_main(&repo, &base.commit_id).await;
+    let mut head = base.commit_id.clone();
+    for (path, text) in [("a.txt", "a\n"), ("security.txt", "fix\n")] {
+        let change = commit_on(client, &repo.id, &head, &[(path, text)]).await;
+        add_test(client, &repo.id, &change.tree_id).await;
+        propose(client, &repo.id, &change).await;
+        head = main_moves(client, &repo.id, &head).await;
+    }
+
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let touch = assertion(
+        &mut passkey,
+        &page.origin,
+        &revert_challenge(&repo.id, "main", &head, &head),
+    );
+    let change = page
+        .changes()
+        .revert_change(web_revert(&repo.id, &head, &head, Some(touch)))
+        .await
+        .unwrap()
+        .into_inner()
+        .change
+        .unwrap();
+    assert_eq!(settled(client, &repo.id, &change, &head).await, head);
+    assert_eq!(
+        file_on_main(client, &repo.id, "security.txt")
+            .await
+            .as_deref(),
+        Some("fix\n")
+    );
+    daemon.stop().await;
+}
+
+// Review of #475, F2: two web Accepts land two changes under a policy that
+// pins alice's passkey; the revert of the newest has the tree the first
+// Accept signed off. Asking to land it from the page without a new Accept
+// lands nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_revert_lands_only_on_its_own_accept() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    let registered = register(&page, &mut passkey, "alice", None).await.unwrap();
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[(
+            "reef-policy.toml",
+            &pinning(&registered.fingerprint, &page.site()),
+        )],
+    )
+    .await;
+    set_main(&repo, &base.commit_id).await;
+    let mut head = base.commit_id.clone();
+    for (path, text) in [("a.txt", "a\n"), ("security.txt", "fix\n")] {
+        let change = commit_on(client, &repo.id, &head, &[(path, text)]).await;
+        propose(client, &repo.id, &change).await;
+        accept_signoff(client, &page, &repo.id, &change, &mut passkey).await;
+        let landing = land_from_page(&page, &repo.id, &change).await.unwrap();
+        assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+        head = main_of(client, &repo.id).await;
+    }
+    // The web UI's default identity reverts; alice signs off.
+    let mut mine = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut mine, "", None).await.unwrap();
+    let touch = assertion(
+        &mut mine,
+        &page.origin,
+        &revert_challenge(&repo.id, "main", &head, &head),
+    );
+    let change = page
+        .changes()
+        .revert_change(web_revert(&repo.id, &head, &head, Some(touch)))
+        .await
+        .unwrap()
+        .into_inner()
+        .change
+        .unwrap();
+    let landed = land_from_page(&page, &repo.id, &change).await;
+    assert!(
+        !landed
+            .as_ref()
+            .is_ok_and(|landing| landing.outcome() == LandingOutcome::Landed),
+        "{landed:#?}"
+    );
+    assert_eq!(main_of(client, &repo.id).await, head);
+    daemon.stop().await;
+}

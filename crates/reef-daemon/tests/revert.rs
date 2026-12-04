@@ -869,3 +869,37 @@ async fn a_head_that_moves_before_the_write_is_refused() {
     assert_eq!(state.db.pending_transitions().unwrap(), Vec::new());
     daemon.stop().await;
 }
+
+// Review of #475, F1 and F3: reverting the newest landing makes the tree
+// the destination had before it, which still carries that landing's
+// passing checks. They count, but the revert lands only with a person's
+// touch on its own commit, so it does not land on them alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_landings_revert_does_not_land_on_old_evidence() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    setup(client, &repo, POLICY, &[]).await;
+    land_one(client, &repo.id, &[("a.txt", "a\n")], "A").await;
+    let b = land_one(client, &repo.id, &[("security.txt", "fix\n")], "Fix").await;
+    let change = client
+        .revert_change(revert(&repo.id, &b, &[&b]))
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    let landing = client
+        .land_change(land(&repo.id, &change.commit_id, 60_000))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_ne!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    assert_eq!(head_of(client, &repo.id, "main").await, b);
+    assert_eq!(
+        file_at(client, &repo.id, "main", "security.txt")
+            .await
+            .as_deref(),
+        Some("fix\n")
+    );
+    daemon.stop().await;
+}
