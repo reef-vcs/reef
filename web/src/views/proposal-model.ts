@@ -16,7 +16,8 @@
 // change's parent (`GetChange`, the base a behavioral diff counts against),
 // the comments, the transitions and the declared provenance. A failed policy read
 // is shown in its section, and a failed parent read keeps the last base of
-// the same commit, else leaves it unread; neither fails the page.
+// the same commit, else leaves it unread; neither fails the page unless the
+// session is invalid.
 import { Code } from "@connectrpc/connect";
 import { client, type Connection } from "../api/connection";
 import { isPassing, type ReefError } from "../api/errors";
@@ -171,7 +172,8 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
    * behavioral diff against (`single_parent` in reef-lib): none for a
    * merge, a change on the root (whose parent has no parents) or a
    * conflicted parent (whose tree has no id). A failed read is returned
-   * as its error, and the rest of the page stands.
+   * as `failed`, with its error, or null once an invalid session has ended
+   * the page.
    */
   private async base(
     repo: string,

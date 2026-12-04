@@ -857,6 +857,18 @@ describe("the proposal page", () => {
     ).toBeTruthy();
   });
 
+  it("reads the parent again when the first parent read goes unanswered", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.evidence = [behavioralDiff()];
+    daemon.failures.getChange = daemonError(Code.Unavailable, {});
+    await open(daemon);
+    expect(screen.getByText(/^Against tree 5e1f5e1f: 1 newly failing,/)).toBeTruthy();
+    delete daemon.failures.getChange;
+    // A retry is spaced after the last read (live/paced.ts).
+    expect(await screen.findByText(/^Against the change's parent: 1 newly failing,/)).toBeTruthy();
+  });
+
   it("shows outcome counts only on behavioral-diff evidence", async () => {
     installAuthenticator();
     const daemon = daemonWithDiff();
