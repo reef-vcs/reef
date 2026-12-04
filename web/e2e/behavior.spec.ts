@@ -241,7 +241,9 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   // The row looks the same, outside its names' own box, with the names drawn
   // and hidden: no mark paints over the counts or the line below them. The
   // shot covers the whole row, since WebKit draws a name's overflowing marks
-  // only when the area it paints holds the name.
+  // only when the area it paints holds the name. The viewport holds the
+  // whole page, so no scroll bar appears or goes between the shots to change
+  // how the names wrap.
   const sentence = page.getByText(/^Against the change's parent: 1 newly failing, 1 removed,/);
   const row = page.getByRole("listitem").filter({ has: sentence });
   // By its tag: a hidden list leaves the accessibility tree.
@@ -249,15 +251,15 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   await expect(names).toHaveAccessibleName("Test outcome changes");
   await expect(row.getByText("and 1 more in its report")).toBeVisible();
   const shot = async () => {
-    const box = await row.boundingBox();
-    const scrollY = await page.evaluate(() => window.scrollY);
-    if (!box) throw new Error("the row is not laid out");
-    const clip = { ...box, y: box.y + scrollY };
-    return page.screenshot({ fullPage: true, clip, mask: [names] });
+    const clip = await row.boundingBox();
+    if (!clip) throw new Error("the row is not laid out");
+    return page.screenshot({ clip, mask: [names] });
   };
   for (const [scheme, width] of VIEWS) {
     await page.emulateMedia({ colorScheme: scheme });
     await page.setViewportSize({ width, height: 900 });
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    await page.setViewportSize({ width, height: height + 400 });
     const where = `${scheme}-${String(width)}`;
     const drawn = await shot();
     await names.evaluate((list) => (list.style.visibility = "hidden"));
