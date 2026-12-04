@@ -525,6 +525,33 @@ async fn a_declined_round_carries_nothing() {
     daemon.stop().await;
 }
 
+// Re-review of #471, round 2: commit binding alone let a sign-off given
+// before a decline carry once the same commit was proposed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_before_a_decline_does_not_carry_after_a_repropose() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x).await;
+    transition(client, &repo.id, &x.change_id, State::Declined, false).await;
+    propose(client, &repo.id, &x.change_id).await;
+    move_main(client, &repo, &main).await;
+    rebase(client, &repo.id, &x.change_id).await;
+    propose(client, &repo.id, &x.change_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(versions(&evaluation), [(x.commit_id.as_str(), "rebased")]);
+    let review = rule(&evaluation, "review");
+    assert_eq!(
+        (review.status(), carried(review)),
+        (v1::PolicyRuleStatus::Unsatisfied, Vec::new()),
+        "{evaluation:#?}"
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_rule_nothing_carries() {
     let (daemon, repo) = fixture().await;
