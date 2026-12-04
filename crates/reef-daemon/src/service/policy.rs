@@ -150,6 +150,17 @@ pub(crate) struct ChangeRead {
     pub(crate) proposed: Option<PolicyFile>,
     /// When it was committed.
     pub(crate) committed_at: std::time::SystemTime,
+    /// Its single parent: `None` for a merge, a change on the root, or a
+    /// parent with a conflicted tree.
+    pub(crate) base: Option<Base>,
+}
+
+/// A change's single parent and its git tree (R3.22): the base of its
+/// behavioral diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Base {
+    pub(crate) commit: String,
+    pub(crate) tree: String,
 }
 
 /// Evidence on a tree whose signature does not verify: never in the input,
@@ -224,6 +235,10 @@ pub(crate) fn change_state(
 /// The change at `commit`, its diff against its merged parents (every
 /// file, with sizes), and its own policy file when it touches one.
 /// `should_stop` ends the diff early once nobody waits for the answer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every field of the change, then its base"
+)]
 pub(crate) async fn read_change(
     repo: &ReadonlyRepo,
     scope: &RevsetScope<'_>,
@@ -320,11 +335,19 @@ pub(crate) async fn read_change(
         state: if info.immutable { "landed" } else { "draft" }.to_owned(),
         resolutions: Vec::new(),
     };
+    let base = files::single_parent(repo, commit)
+        .await
+        .map_err(status)?
+        .map(|(commit, tree)| Base {
+            commit: commit.as_str().to_owned(),
+            tree,
+        });
     Ok(ChangeRead {
         change,
         tree_id: info.tree_id,
         proposed,
         committed_at: info.committer.at,
+        base,
     })
 }
 
@@ -543,6 +566,21 @@ fn key_of(identity: Option<&v1::KeyIdentity>, key_id: &str) -> input::Key {
 /// and the evaluation blocks.
 pub const MAX_ANNOTATION_BYTES: usize = 16 * 1024;
 
+/// A behavioral diff's counts as the policy input has them (R3.22).
+fn input_behavior(behavior: &v1::EvidenceBehavior) -> input::Behavior {
+    input::Behavior {
+        base_tree: behavior.base_tree_id.clone(),
+        tests: i64::from(behavior.tests),
+        base_tests: i64::from(behavior.base_tests),
+        newly_failing: i64::from(behavior.newly_failing),
+        newly_passing: i64::from(behavior.newly_passing),
+        newly_skipped: i64::from(behavior.newly_skipped),
+        added: i64::from(behavior.added),
+        removed: i64::from(behavior.removed),
+        unchanged: i64::from(behavior.unchanged),
+    }
+}
+
 /// The annotations of a verified envelope's payload, when within
 /// [`MAX_ANNOTATION_BYTES`].
 fn annotations(envelope: &[u8]) -> BTreeMap<String, serde_json::Value> {
@@ -720,6 +758,11 @@ fn convert(
                 from_self: false,
                 attestors: Vec::new(),
                 transferred_from: String::new(),
+                behavior: message
+                    .behavior
+                    .as_ref()
+                    .map(input_behavior)
+                    .unwrap_or_default(),
             });
         }
         Ok((evidence, invalid))
@@ -1254,6 +1297,7 @@ impl PolicyService for PolicyHandler {
             change,
             tree_id,
             proposed,
+            base,
             ..
         } = read;
         // A change judged alone is a stack of one (R3.24); its input shows
@@ -1283,6 +1327,7 @@ impl PolicyService for PolicyHandler {
                 earlier,
                 targets,
                 budget,
+                behavior_base: base.map(|base| base.tree).unwrap_or_default(),
             };
             let policy = if from_request {
                 Source::Text(&request_policy)
@@ -1329,6 +1374,13 @@ impl PolicyService for PolicyHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `reef-policy` depends on no Reef crate, so it names the kind
+    /// itself; both names are one (R3.22).
+    #[test]
+    fn the_kind_is_one() {
+        assert_eq!(reef_policy::BEHAVIORAL_DIFF, reef_evidence::BEHAVIORAL_DIFF);
+    }
 
     /// Invalid signatures join the rejected objects of a missing need of
     /// their kind and target, first, and nothing else (R3.13).

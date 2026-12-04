@@ -15,7 +15,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::{Expect, KEY_ID, PKCS8_V1_PEM, TREE, claim, key, refusals, signed, spki, tree};
 use reef_evidence::keys::{PKCS8_V1_PREFIX, SMALL_ORDER, SPKI_PREFIX};
 use reef_evidence::{
-    Invalid, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, Statement, Verified, pae,
+    Behavior, Claim, Invalid, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, Statement,
+    TestState, Verified, pae,
 };
 use serde_json::{Value, json};
 
@@ -378,5 +379,92 @@ fn schema_matches_the_types() {
             Verified::check(&bytes, &spki()).unwrap_err().check(),
             Some("predicate")
         );
+    }
+}
+
+#[test]
+fn a_behavior_round_trips() {
+    let behavior: Behavior = serde_json::from_value(common::behavior_value()).unwrap();
+    let claim = Claim {
+        kind: reef_evidence::BEHAVIORAL_DIFF.into(),
+        ..claim()
+    };
+    let envelope = claim.sign_with(&tree(), Some(&behavior), &key()).unwrap();
+    let verified = Verified::check(&envelope.to_bytes(), &spki()).unwrap();
+    assert_eq!(
+        verified.statement.predicate.behavior.as_ref(),
+        Some(&behavior)
+    );
+    assert_eq!(
+        verified
+            .statement
+            .predicate
+            .behavior
+            .as_ref()
+            .unwrap()
+            .changes[0]
+            .after,
+        TestState::Fail
+    );
+
+    // Without a behavior, the payload is the one every claim had before.
+    assert_eq!(
+        claim.payload(&tree()).unwrap(),
+        claim.payload_with(&tree(), None).unwrap()
+    );
+    assert!(
+        !String::from_utf8(claim.payload(&tree()).unwrap())
+            .unwrap()
+            .contains("\"behavior\"")
+    );
+
+    // A field a later Reef adds inside behavior is kept.
+    let mut later = common::behavior_value();
+    later["flaky"] = json!(2);
+    let later: Behavior = serde_json::from_value(later).unwrap();
+    assert_eq!(later.unknown.get("flaky"), Some(&json!(2)));
+    let envelope = claim.sign_with(&tree(), Some(&later), &key()).unwrap();
+    let verified = Verified::check(&envelope.to_bytes(), &spki()).unwrap();
+    assert_eq!(verified.statement.predicate.behavior, Some(later));
+}
+
+// R3.22: each behavior refusal is refused for its own reason.
+#[test]
+fn behavior_refusals_say_why() {
+    let why = [
+        ("behavior-on-test", "only behavioral-diff evidence"),
+        ("behavior-base", "baseTree"),
+        ("behavior-sum", "not tests (415)"),
+        ("behavior-base-tests", "not baseTests (413)"),
+        ("behavior-total", "not changesTotal (7)"),
+        ("behavior-51", "51 changes; at most 50"),
+        ("behavior-over-total", "2 changes listed; changesTotal is 1"),
+        ("behavior-count-max", "tests is not a whole number"),
+        ("behavior-name-257", "257 bytes"),
+        ("behavior-name-control", "control characters"),
+        ("behavior-same-state", "both pass"),
+        ("behavior-null", "not a JSON object"),
+        (
+            "behavior-listed",
+            "newlySkipped is 0, but the changes list 1 as newlySkipped",
+        ),
+        ("behavior-twice", "listed twice"),
+        ("behavior-float", "newlyFailing is not a whole number"),
+    ];
+    // The largest count is accepted.
+    let most = common::signed_with(|s| {
+        s["predicate"]["kind"] = json!("behavioral-diff");
+        let mut b = common::behavior_value();
+        b["unchanged"] = json!(reef_evidence::MAX_BEHAVIOR_COUNT - 5);
+        b["tests"] = json!(reef_evidence::MAX_BEHAVIOR_COUNT);
+        b["baseTests"] = json!(reef_evidence::MAX_BEHAVIOR_COUNT - 2);
+        s["predicate"]["behavior"] = b;
+    });
+    Verified::check(&most, &spki()).expect("a count of exactly the cap verifies");
+    let fixtures = refusals();
+    for (file, message) in why {
+        let fixture = fixtures.iter().find(|f| f.file == file).unwrap();
+        let error = Verified::check(&fixture.envelope, &fixture.public_key).unwrap_err();
+        assert!(error.to_string().contains(message), "{file}: {error}");
     }
 }

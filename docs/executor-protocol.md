@@ -69,6 +69,7 @@ Evidence must be about `tree_id` and nothing else: the daemon refuses an object 
 | `requirements` | Labels the executor must have, `key=value` | 0 to 16; key `[a-z0-9][a-z0-9._-]{0,62}`, value 1 to 128 bytes of visible ASCII |
 | `priority` | Higher is claimed first | any `int32` |
 | `commit_id`, `change_id` | Set when submitted by revision; context only | |
+| `base_tree_id`, `base_commit_id` | For `behavioral-diff` only (R3.22): the base tree and a commit with it; read the base as you read `tree_id` | Lowercase hex; empty for every other job |
 
 **Targets are data.** Match them against what you know how to run and pass them as arguments; never build a shell command from them. A request carries no command, script, image or environment, by design (S-75).
 
@@ -117,7 +118,7 @@ A claim check fails with `JOB_NOT_CLAIMED` and metadata `state`: `wrong_token`, 
 
 Evidence is [R3.01's format](evidence.md): an in-toto Statement v1 with predicate `urn:reef-vcs:evidence:v1` about one `gitTree`, in a DSSE envelope signed once with ed25519. `reef schema evidence` prints its JSON Schema.
 
-- **The binding.** Each object must be about the job's `tree_id` and of one of its kinds; its target may be anything. `JOB_EVIDENCE_MISMATCH` names the first that is not (`index`, `field`, `evidence_id`).
+- **The binding.** Each object must be about the job's `tree_id` and of one of its kinds; its target may be anything. `JOB_EVIDENCE_MISMATCH` names the first that is not (`index`, `field`, `evidence_id`). A `behavioral-diff` object must carry `behavior` naming the job's `base_tree_id` (`JOB_EVIDENCE_MISMATCH`, `field` `base`).
 - **All or nothing.** Each envelope goes through `AddEvidence`'s checks; one refused object (`INVALID_EVIDENCE` or `SIGNATURE_INVALID` with `index`, or a mismatch) stores nothing from the call.
 - **Artifacts first.** Upload logs and reports with `UploadArtifact` (resumable, by digest) before sending the evidence that names them. The protocol carries no bytes. An artifact never uploaded is not refused; it reads `absent`.
 - **Completeness.** `DONE` is accepted only when the job holds, for every requested pair (`kinds × targets`, or each kind with no target when none were requested), an object of exactly that kind and target, from any call of any attempt, including the completing call. Otherwise `JOB_INCOMPLETE` names up to ten missing `kind:target` pairs, and the job stays running. Finer objects (`crates/reef-lib/parser::tests::empty` under `crates/reef-lib`) are welcome beyond the summaries. A summary is your verdict on the whole target: pass only when everything under it passed. Reef counts only objects whose target is a requested pair's, or the whole check, which stands for every target ([policy](policy.md#targets)); finer objects are kept and listed, and count for nothing.
@@ -125,6 +126,19 @@ Evidence is [R3.01's format](evidence.md): an in-toto Statement v1 with predicat
 - **Freshness.** Each accepted object records `created` (stored for the first time by this call) and `fresh` (created, and its `startedOn` no earlier than five minutes before the claim). A re-sent old envelope is accepted but not fresh; policy may require fresh evidence. An object the job already accepted keeps its first place: re-sending it never makes it the latest word on its pair.
 - **Order.** A job's coverage shows, for each pair, the object it accepted last: within a call, the later in the call.
 - **Trust.** The daemon checks the envelope, the key, the signature and the binding. It does not decide whether your key is trusted: every read reports the key's identity and status ([identity.md](identity.md)), and the repository's [policy](policy.md) decides what counts. Evidence from an untrusted signer is stored but weighs nothing.
+
+### Behavioral diffs
+
+A `behavioral-diff` job (R3.22, [ADR 0105](adr/0105-behavioral-diff-evidence.md)) asks you to run the tree's test suite on `base_tree_id` and on `tree_id`, and to attest to what changed in the outcomes. Send one object per requested pair, about `tree_id`, whose predicate's `behavior` ([evidence.md](evidence.md)) names `base_tree_id` as `baseTree` and counts the tests newly failing, newly passing, newly skipped, added, removed and unchanged. Its result:
+
+| Case | Result |
+| --- | --- |
+| Both trees gave outcomes, and some test fails on `tree_id` that did not fail on the base (newly failing, or added and failing) | `fail` |
+| Both trees gave outcomes, and no such test | `pass`: removed and newly skipped tests are counted, not failed |
+| The run on `tree_id` exited non-zero and left no usable report: the tree does not build | `fail`, every count zero |
+| Anything else that gives no comparison: no base, no test check with a report, no outcomes on the base, a stopped check, a missing or refused report | `error`, every count zero |
+
+The daemon checks only the base; [executor.md](executor.md) describes one way to produce the outcomes.
 
 ## 7. Budget, cancellation, release, deadlines
 
@@ -148,7 +162,7 @@ No protocol can check these; a repository trusts an executor's identity on the a
 
 ## 9. Versioning
 
-This is protocol **1**. `ClaimJobResponse.protocol_version` and `reef schema` (`reef.executor_protocol`) report the daemon's. The version is separate from the API revision: it moves only when an executor that speaks the old version would do the wrong thing with a new job, and such a job records the version it needs, so `ClaimJob` gives it only to executors that declare at least that version. An added field that an old executor can ignore and still produce correct evidence does not move it. Protocol 1 only grows: no field is removed, renumbered or reinterpreted.
+This is protocol **1**. `ClaimJobResponse.protocol_version` and `reef schema` (`reef.executor_protocol`) report the daemon's. The version is separate from the API revision: it moves only when an executor that speaks the old version would do the wrong thing with a new job, and such a job records the version it needs, so `ClaimJob` gives it only to executors that declare at least that version. An added field that an old executor can ignore and still produce correct evidence does not move it. Protocol 1 only grows: no field is removed, renumbered or reinterpreted. R3.22's base left the version at 1: only an executor that declares `behavioral-diff` claims such a job, and the daemon refuses an object that does not name the job's base, so an executor that ignores the field stores nothing wrong.
 
 ## 10. Conformance checklist
 
@@ -168,4 +182,5 @@ Each rule names the assertion in `crates/reef-daemon/tests/executor.rs` that exe
 - [ ] `DONE` needs a summary per pair; finer objects do not count; a repeated completion is safe; `BUDGET_EXHAUSTED` and `FAILED` take partial evidence and a message: `completion_needs_every_pair`.
 - [ ] Cancellation of queued and running jobs, and of finished ones (`JOB_FINISHED`): `cancellation`.
 - [ ] Remote claims need a linked token; updates and completions only through the claiming token; cancels only through the submitting one; no claim token in reads, presence, logs or the database: `remote_rules_and_secrets`.
+- [ ] A `behavioral-diff` job needs a base, and its objects name it: `a_job_takes_only_its_base` (in `crates/reef-daemon/tests/behavior.rs`).
 - [ ] The full loop over the socket and over the remote listener, with progress seen by a presence subscriber and evidence bound to the token's identity: `conformance`.

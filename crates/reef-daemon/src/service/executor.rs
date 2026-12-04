@@ -97,6 +97,29 @@ fn visible(text: &str, max: usize) -> bool {
     text.len() <= max && text.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// `revision`'s commit and git tree, the base of a behavioral diff
+/// (R3.22); a conflicted tree is `CONFLICTED_REVISION`, as for the job's
+/// own revision.
+async fn base_of(
+    head: &reef_lib::jj::ReadonlyRepo,
+    revision: &str,
+    target: &super::reading::Target,
+) -> Result<(String, String), Status> {
+    let resolved = revset::resolve_revision(head, revision, &target.scope())
+        .await
+        .map_err(status)?;
+    let commit_id = resolved.commit_id.to_string();
+    let (_, tree) = files::commit_tree_id(head, &resolved.commit_id)
+        .await
+        .map_err(status)?;
+    let tree = tree.ok_or_else(|| {
+        status(ExecutorError::Tree(EvidenceError::Conflicted {
+            commit_id: commit_id.clone(),
+        }))
+    })?;
+    Ok((commit_id, tree))
+}
+
 /// A job as the API reports it. `identities` names linked identities by
 /// id; `count` is how many evidence objects it accepted; `coverage` is
 /// `GetJob`'s.
@@ -142,6 +165,8 @@ fn job_message(
             priority: job.priority,
             commit_id: job.commit_id.clone().unwrap_or_default(),
             change_id: job.change_id.clone().unwrap_or_default(),
+            base_tree_id: job.base_tree_id.clone().unwrap_or_default(),
+            base_commit_id: job.base_commit_id.clone().unwrap_or_default(),
         }),
         state: m::state_message(job.state).into(),
         outcome: m::outcome_message(job.outcome.as_deref()).into(),
@@ -441,10 +466,23 @@ impl ExecutorService for ExecutorHandler {
         let request = request.into_inner();
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
-        let (tree_id, commit_id, change_id) = match &request.source {
+        // R3.22: a behavioral diff's base, named or the revision's parent.
+        let base_revision = request.base_revision.trim().to_owned();
+        let behavioral = request
+            .kinds
+            .iter()
+            .any(|kind| kind.trim() == reef_evidence::BEHAVIORAL_DIFF);
+        let mut revisions: Vec<String> = Vec::new();
+        if let Some(submit_job_request::Source::Revision(revision)) = &request.source {
+            revisions.push(revision.clone());
+        }
+        if !base_revision.is_empty() {
+            revisions.push(base_revision.clone());
+        }
+        let needed = uses_working_copy(state, &target, revisions).await?;
+        snapshot_first(state, &target, needed, Instant::now(), agent.clone()).await?;
+        let (tree_id, commit_id, change_id, base) = match &request.source {
             Some(submit_job_request::Source::Revision(revision)) if !revision.trim().is_empty() => {
-                let needed = uses_working_copy(state, &target, vec![revision.clone()]).await?;
-                snapshot_first(state, &target, needed, Instant::now(), agent.clone()).await?;
                 let head = state.reads.current(&target.handle).await.map_err(status)?;
                 let read_target = target.clone();
                 let revision = revision.clone();
@@ -464,7 +502,17 @@ impl ExecutorService for ExecutorHandler {
                                 commit_id: commit_id.clone(),
                             }))
                         })?;
-                        Ok::<_, Status>((tree, Some(commit_id), Some(change.to_string())))
+                        let base = if !base_revision.is_empty() {
+                            Some(base_of(&head, &base_revision, &target).await?)
+                        } else if behavioral {
+                            files::single_parent(&head, &resolved.commit_id)
+                                .await
+                                .map_err(status)?
+                                .map(|(commit, tree)| (commit.to_string(), tree))
+                        } else {
+                            None
+                        };
+                        Ok::<_, Status>((tree, Some(commit_id), Some(change.to_string()), base))
                     })
                     .await
                     .map_err(status)??
@@ -473,7 +521,8 @@ impl ExecutorService for ExecutorHandler {
                 let tree = tree.trim().to_owned();
                 let head = state.reads.current(&target.handle).await.map_err(status)?;
                 let check = tree.clone();
-                let presence = state
+                let read_target = target.clone();
+                let (presence, base) = state
                     .reads
                     .run(&target.handle, move || async move {
                         let len = files::tree_id_hex_len(&head);
@@ -482,12 +531,15 @@ impl ExecutorService for ExecutorHandler {
                                 .bytes()
                                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                         {
-                            return Ok(None);
+                            return Ok((None, None));
                         }
-                        files::tree_presence(&head, &check)
-                            .await
-                            .map(Some)
-                            .map_err(status)
+                        let presence = files::tree_presence(&head, &check).await.map_err(status)?;
+                        let base = if base_revision.is_empty() {
+                            None
+                        } else {
+                            Some(base_of(&head, &base_revision, &read_target).await?)
+                        };
+                        Ok::<_, Status>((Some(presence), base))
                     })
                     .await
                     .map_err(status)??;
@@ -506,7 +558,7 @@ impl ExecutorService for ExecutorHandler {
                         })));
                     }
                 }
-                (tree, None, None)
+                (tree, None, None, base)
             }
             _ => {
                 return Err(status(ExecutorError::InvalidSpec {
@@ -515,12 +567,15 @@ impl ExecutorService for ExecutorHandler {
                 }));
             }
         };
+        let (base_commit_id, base_tree_id) = base.unzip();
         let budget = request.budget.unwrap_or_default();
         let job = NewJob {
             repo_id: target.repo.id,
             tree_id,
             commit_id,
             change_id,
+            base_tree_id,
+            base_commit_id,
             kinds: request.kinds,
             targets: request.targets,
             requirements: request.requirements,

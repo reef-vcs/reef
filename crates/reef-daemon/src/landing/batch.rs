@@ -1444,6 +1444,8 @@ pub(crate) struct Ask<'a> {
     pub(crate) queue_timeout: Option<Duration>,
     /// The proposals the jobs are asked for, charged their time (R3.20).
     pub(crate) charged: &'a [String],
+    /// The base of a behavioral-diff job (R3.22).
+    pub(crate) base: Option<&'a policy_input::Base>,
 }
 
 /// The jobs `missing` needs, grouped as an executor claims them: one per
@@ -1481,11 +1483,16 @@ pub(crate) fn submit_needs(
     job_groups(missing)
         .into_iter()
         .map(|(kind, targets)| {
+            // A behavioral kind with no base reaches `check`'s refusal,
+            // which the caller logs (R3.22).
+            let base = ask.base.filter(|_| kind == reef_evidence::BEHAVIORAL_DIFF);
             let job = NewJob {
                 repo_id: ask.repo,
                 tree_id: ask.tree.to_owned(),
                 commit_id: Some(ask.commit.to_owned()),
                 change_id: Some(ask.change.to_owned()),
+                base_tree_id: base.map(|base| base.tree.clone()),
+                base_commit_id: base.map(|base| base.commit.clone()),
                 kinds: vec![kind.clone()],
                 targets,
                 requirements: Vec::new(),
@@ -1536,6 +1543,15 @@ async fn request(
         .iter()
         .map(|member| member.target.change.as_str().to_owned())
         .collect();
+    // R3.22: the trial tree's diff is against the head the batch builds on.
+    let base = if missing
+        .iter()
+        .any(|need| need.kind == reef_evidence::BEHAVIORAL_DIFF)
+    {
+        commit_base(state, repo, batch.base()).await?
+    } else {
+        None
+    };
     let asked = Ask {
         repo,
         tree: &tree,
@@ -1544,6 +1560,7 @@ async fn request(
         priority: job_priority(effective, Stage::Batch),
         queue_timeout: Some(BATCH_QUEUE_TIMEOUT),
         charged: &members,
+        base: base.as_ref(),
     };
     let mut ids = Vec::new();
     for (kind, submitted) in submit_needs(state, &asked, missing) {
@@ -1563,6 +1580,33 @@ async fn request(
     batch.save(state)?;
     tracing::info!(repo = %repo, batch_id = %batch.id(), prefix = k, jobs = ids.len(), "asked the executor for a batch's evidence");
     Ok(ids)
+}
+
+/// `commit` and its git tree, as a behavioral diff's base (R3.22); `None`
+/// when the tree is conflicted.
+async fn commit_base(
+    state: &AppState,
+    repo: RepoId,
+    commit: &str,
+) -> Result<Option<policy_input::Base>, LandingError> {
+    let commit = commit_hex(commit)
+        .ok_or_else(|| LandingError::Input(format!("{commit:?} is not a commit id")))?;
+    let handle = state.manager.handle(repo)?;
+    handle
+        .call_async(move |head| {
+            async move {
+                let repo = head.refresh().await?;
+                let (_, tree) = files::commit_tree_id(&repo, &commit)
+                    .await
+                    .map_err(|error| LandingError::Input(ErrorChain(&error).to_string()))?;
+                Ok::<_, LandingError>(tree.map(|tree| policy_input::Base {
+                    commit: commit.as_str().to_owned(),
+                    tree,
+                }))
+            }
+            .boxed_local()
+        })
+        .await?
 }
 
 /// Trial `index`'s commit and its change: one already written onto the

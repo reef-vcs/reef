@@ -36,7 +36,8 @@ service ExecutorService {
   //
   // Errors: INVALID_ARGUMENT with reason INVALID_JOB_SPEC (metadata `field`:
   // `tree_id`, `kinds`, `targets`, `pairs` when kinds times targets passes
-  // 1,000, `wall_time`, `cpu_time`, `requirements` or `queue_timeout`);
+  // 1,000, `wall_time`, `cpu_time`, `requirements`, `queue_timeout`, or
+  // `base`: a `behavioral-diff` job with no base, or a base on any other);
   // NOT_FOUND with reason TREE_NOT_FOUND (metadata `tree_id`);
   // FAILED_PRECONDITION with reason CONFLICTED_REVISION; UNAVAILABLE with
   // reason TOO_MANY_JOBS (metadata `limit`) past `[executor] max_open_jobs`;
@@ -230,6 +231,12 @@ message JobSpec {
   // The change the job is for, in hex; set when submitted with a revision.
   // Context only: evidence binds to the tree.
   string change_id = 8;
+  // For a `behavioral-diff` job (R3.22): the tree the outcomes are compared
+  // against, lowercase hex; empty for any other job. Each `behavioral-diff`
+  // object the job accepts names it as `behavior.baseTree`.
+  string base_tree_id = 9;
+  // A commit with `base_tree_id`, for executors that read trees by commit.
+  string base_commit_id = 10;
 }
 
 // An attempt's progress, as the executor last reported it.
@@ -414,6 +421,11 @@ message SubmitJobRequest {
   google.protobuf.Duration queue_timeout = 10;
   // Queue a new job even when an identical one is open.
   bool duplicate = 11;
+  // For a job that names `behavioral-diff` (R3.22): the revision whose tree
+  // the outcomes are compared against. Empty takes `revision`'s single
+  // parent; a job by `tree_id`, or a revision with no single parent, must
+  // name one.
+  string base_revision = 12;
 }
 
 // SubmitJob's response.

@@ -165,7 +165,7 @@ pub enum ExecutorError {
     Mismatch {
         /// Its position in the call.
         index: usize,
-        /// `tree` or `kind`.
+        /// `tree`, `kind`, or `base` (R3.22).
         field: &'static str,
         /// Its id.
         evidence_id: String,
@@ -254,10 +254,14 @@ impl Advise for ExecutorError {
             Self::NotClaimed { .. } => Some(Advice::hint(
                 "Stop work on this job and do not retry: its claim ended (it lapsed, was cancelled or released, or the job finished).",
             )),
-            Self::Mismatch { field, .. } => Some(Advice::hint(if *field == "tree" {
-                "A job's evidence must be about the job's tree_id; materialize exactly that tree and sign claims about it."
-            } else {
-                "Send evidence only of the kinds the job requested."
+            Self::Mismatch { field, .. } => Some(Advice::hint(match *field {
+                "tree" => {
+                    "A job's evidence must be about the job's tree_id; materialize exactly that tree and sign claims about it."
+                }
+                "base" => {
+                    "A behavioral-diff object must name the job's base_tree_id as behavior.baseTree; compare against exactly that tree."
+                }
+                _ => "Send evidence only of the kinds the job requested.",
             })),
             Self::Incomplete { .. } => Some(Advice::hint(
                 "Send one summary object for each missing (kind, target) pair, with result `error` for a check that reached no verdict, or complete with BUDGET_EXHAUSTED or FAILED.",
@@ -973,6 +977,8 @@ fn placeholder() -> JobRow {
         finished_at: None,
         cancelled_by_agent: None,
         cancel_reason: None,
+        base_tree_id: None,
+        base_commit_id: None,
     }
 }
 

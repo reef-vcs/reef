@@ -828,6 +828,13 @@ fn covers(e: &Evidence, target: &str) -> bool {
     e.target == target || e.target.is_empty()
 }
 
+/// Whether `e` may count in this evaluation (R3.22): a behavioral diff only
+/// against the evaluation's base; any other object always.
+fn on_base(e: &Evidence, input: &Input) -> bool {
+    e.kind != crate::BEHAVIORAL_DIFF
+        || (!input.behavior_base.is_empty() && e.behavior.base_tree == input.behavior_base)
+}
+
 /// The names of at most [`crate::MAX_MESSAGE_NEEDS`] needs, then how many
 /// more there are (R3.19).
 fn describe(needs: &[Need]) -> String {
@@ -1385,9 +1392,17 @@ impl Policy {
         });
         evaluator.input.evidence_ignored = evaluator.input.evidence_ignored.saturating_add(dropped);
 
-        // The CEL variables and their sizes.
+        // The CEL variables and their sizes. CEL sees a behavioral diff only
+        // against the evaluation's base, so no expression reads a diff its
+        // requester aimed at another base (R3.22, S-338).
+        let visible: Vec<&Evidence> = evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| on_base(e, &evaluator.input))
+            .collect();
         let change = serde_json::to_value(&evaluator.input.change).unwrap_or_default();
-        let evidence = serde_json::to_value(&evaluator.input.evidence).unwrap_or_default();
+        let evidence = serde_json::to_value(&visible).unwrap_or_default();
         let provenance = serde_json::to_value(&evaluator.input.provenance).unwrap_or_default();
         let landing = serde_json::to_value(&evaluator.input.landing).unwrap_or_default();
         let batch = serde_json::to_value(&evaluator.input.batch).unwrap_or_default();
@@ -1406,7 +1421,7 @@ impl Policy {
         ]);
         evaluator.context = env::context(vec![
             ("change", env::to_value(&evaluator.input.change)),
-            ("evidence", env::to_value(&evaluator.input.evidence)),
+            ("evidence", env::to_value(&visible)),
             ("provenance", env::to_value(&evaluator.input.provenance)),
             ("landing", env::to_value(&evaluator.input.landing)),
             ("batch", env::to_value(&evaluator.input.batch)),
@@ -1423,9 +1438,12 @@ impl Policy {
     /// Why `e`, of a missing need's kind and target, did not count for
     /// `require`: the first reason that applies, over the rule's attestor
     /// sets (R3.13).
-    fn rejection(&self, require: &Require, e: &Evidence) -> &'static str {
+    fn rejection(&self, input: &Input, require: &Require, e: &Evidence) -> &'static str {
         if e.result != "pass" && e.result != "fail" {
             return "error";
+        }
+        if !on_base(e, input) {
+            return "other_base";
         }
         match e.key.status.as_str() {
             "bound" => {}
@@ -1707,6 +1725,7 @@ impl Policy {
                 source.holds(e)
                     && e.kind == kind
                     && covers(e, target)
+                    && on_base(e, &evaluator.input)
                     && (e.result == "pass" || e.result == "fail")
                     && e.attestors
                         .iter()
@@ -1748,6 +1767,25 @@ impl Policy {
         }
         let mut result = RuleResult::new(&require.name, RuleKind::Require, Status::Satisfied)
             .with_paths(&covered);
+        if evaluator.input.behavior_base.is_empty()
+            && require
+                .kinds
+                .iter()
+                .any(|kind| kind == crate::BEHAVIORAL_DIFF)
+        {
+            evaluator.diagnostics.push(Diagnostic {
+                rule: require.name.clone(),
+                field: crate::BEHAVIORAL_DIFF.to_owned(),
+                message: "behavioral-diff compares against a single parent; this change has \
+                          none with a resolved tree (a merge, a change on the root, or a \
+                          conflicted parent), so no behavioral-diff evidence counts for it: \
+                          rebase it onto the destination or resolve its parent's conflict; a \
+                          policy that lets merges land without a diff must ask a person's \
+                          sign-off instead (docs/policy.md)"
+                    .to_owned(),
+                ..Diagnostic::default()
+            });
+        }
         let mut verdicts = Vec::new();
         for kind in &require.kinds {
             let needed: Vec<&str> = if require.targets.is_empty() {
@@ -1852,7 +1890,7 @@ impl Policy {
             .filter(|e| Source::Judged.holds(e) && e.kind == kind && covers(e, target))
             .map(|e| Rejected {
                 evidence_id: e.id.clone(),
-                why: self.rejection(require, e).to_owned(),
+                why: self.rejection(&evaluator.input, require, e).to_owned(),
             })
             .collect();
         Need {

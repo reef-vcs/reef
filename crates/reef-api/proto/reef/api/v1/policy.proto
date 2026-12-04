@@ -183,7 +183,9 @@ message PolicyRejectedEvidence {
   // `key_revoked` or `key_invalid` (its key's status at witness time),
   // `self` (from the change's own session or agent), `presence` (its key's
   // presence is below the attestor set's), `condition` (a set's `when` was
-  // false), or `untrusted` (no attestor set of the rule accepts its signer).
+  // false), `untrusted` (no attestor set of the rule accepts its signer),
+  // or `other_base` (a behavioral diff against another base than the
+  // evaluation's).
   string why = 2;
 }
 

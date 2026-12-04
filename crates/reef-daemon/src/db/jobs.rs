@@ -168,6 +168,11 @@ pub struct JobRow {
     pub cancelled_by_agent: Option<String>,
     /// Why.
     pub cancel_reason: Option<String>,
+    /// For a `behavioral-diff` job (R3.22): the tree its outcomes are
+    /// compared against; `None` for every other job.
+    pub base_tree_id: Option<String>,
+    /// A commit with `base_tree_id`, for executors that read by commit.
+    pub base_commit_id: Option<String>,
 }
 
 /// One row of `job_evidence`.
@@ -229,7 +234,7 @@ pub(super) const COLUMNS: &str =
      requested_by_token, claim_digest, claimed_at, lease_ms, lease_expires_at, deadline_at,
      executor_name, executor_version, executor_labels, executor_kinds, executor_protocol,
      executor_agent, executor_token, executor_identity_id, progress, usage_wall_ms, usage_cpu_ms,
-     elapsed_ms, finished_at, cancelled_by_agent, cancel_reason";
+     elapsed_ms, finished_at, cancelled_by_agent, cancel_reason, base_tree_id, base_commit_id";
 
 /// A JSON array of strings.
 fn json_list(list: &[String]) -> String {
@@ -323,6 +328,8 @@ pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
         finished_at: optional_time(row, 40)?,
         cancelled_by_agent: text_at(row, 41)?,
         cancel_reason: text_at(row, 42)?,
+        base_tree_id: text_at(row, 43)?,
+        base_commit_id: text_at(row, 44)?,
     })
 }
 
@@ -379,6 +386,8 @@ fn values(job: &JobRow) -> Vec<SqlValue> {
         time(job.finished_at),
         optional_text(&job.cancelled_by_agent),
         optional_text(&job.cancel_reason),
+        optional_text(&job.base_tree_id),
+        optional_text(&job.base_commit_id),
     ]
 }
 
@@ -858,6 +867,8 @@ pub(crate) mod tests {
             finished_at: None,
             cancelled_by_agent: None,
             cancel_reason: None,
+            base_tree_id: None,
+            base_commit_id: None,
         }
     }
 

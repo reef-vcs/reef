@@ -105,6 +105,10 @@ pub const EVIDENCE_TRUSTED_MAX: usize = 10_000;
 /// whole check.
 pub const MAX_TARGETS: usize = 1_000;
 
+/// The evidence kind of a behavioral diff (R3.22), as `reef-evidence`
+/// names it: counted only against the input's `behavior_base`.
+pub const BEHAVIORAL_DIFF: &str = "behavioral-diff";
+
 /// The most needs a rule's message names before counting the rest (R3.19):
 /// enough to act on, short enough to read. `missing` and `failed` keep every
 /// need.

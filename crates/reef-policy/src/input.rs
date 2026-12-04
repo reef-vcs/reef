@@ -75,6 +75,12 @@ pub struct Input {
     /// (R3.20): filled at the gate and by `EvaluatePolicy`; empty elsewhere,
     /// where builtin:budget does not apply.
     pub budget: Budget,
+    /// The tree a `behavioral-diff` object must be against in this
+    /// evaluation (R3.22): the change's single parent's, or in a batch's
+    /// tested evaluation the destination head's; empty when there is none.
+    /// CEL does not read it; the evaluator counts a behavioral diff only
+    /// against it.
+    pub behavior_base: String,
 }
 
 /// The stack the change lands in (R3.10, R3.24): its changes, bottom first,
@@ -476,6 +482,9 @@ pub struct Evidence {
     /// or an earlier version's (R3.48); empty for an object on the judged
     /// tree. Computed by the evaluator; a value in the input is replaced.
     pub transferred_from: String,
+    /// A `behavioral-diff` object's outcome changes (R3.22); zero for any
+    /// other kind.
+    pub behavior: Behavior,
 }
 
 /// One artifact an evidence object names.
@@ -493,6 +502,32 @@ pub struct Artifact {
     pub state: String,
     /// Its size in bytes, when stored.
     pub size: i64,
+}
+
+/// A behavioral diff's outcome changes (R3.22): the counts its signed
+/// `behavior` holds, without the listed tests.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Behavior")]
+pub struct Behavior {
+    /// The tree the outcomes are compared against.
+    pub base_tree: String,
+    /// The tests in the tree's report.
+    pub tests: i64,
+    /// The tests in the base tree's report.
+    pub base_tests: i64,
+    /// Tests that fail on the tree and did not on the base.
+    pub newly_failing: i64,
+    /// Tests that pass on the tree and did not on the base.
+    pub newly_passing: i64,
+    /// Tests skipped on the tree and not on the base.
+    pub newly_skipped: i64,
+    /// Tests absent from the base's report.
+    pub added: i64,
+    /// Tests absent from the tree's report.
+    pub removed: i64,
+    /// Tests in the same state on both.
+    pub unchanged: i64,
 }
 
 /// A signer's key and its identity (R3.03's `KeyIdentity`).

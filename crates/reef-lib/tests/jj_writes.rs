@@ -1369,6 +1369,29 @@ async fn version_diff_cuts_the_differing_paths_past_the_cap() {
     assert!(!unasked.differing_cut);
 }
 
+// R3.22: a behavioral diff's base is the commit's only parent and its tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn single_parent_names_the_base() {
+    use jj_lib::object_id::ObjectId;
+    use reef_lib::jj::files::single_parent;
+
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1\n")], "base").await;
+    let one = new_commit(&mut tx, &[&base], &[("a", "2\n")], "one").await;
+    let two = new_commit(&mut tx, &[&base], &[("b", "b")], "two").await;
+    let merge = new_commit(&mut tx, &[&one, &two], &[("a", "2\n"), ("b", "b")], "merge").await;
+    fx.commit(tx, "setup").await;
+    let repo = fx.head();
+    let base_tree = base.tree_ids().as_resolved().map(ObjectId::hex).unwrap();
+    assert_eq!(
+        single_parent(&repo, &hex(&one)).await.unwrap(),
+        Some((hex(&base), base_tree))
+    );
+    assert_eq!(single_parent(&repo, &hex(&merge)).await.unwrap(), None);
+    assert_eq!(single_parent(&repo, &hex(&base)).await.unwrap(), None);
+}
+
 // R3.19: the files of a tree below a filter's directories that its `keep`
 // accepts, and the cap.
 #[tokio::test(flavor = "multi_thread")]
