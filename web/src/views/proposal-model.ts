@@ -15,8 +15,8 @@
 // (`EvaluatePolicy`, over the stack when it has one), the evidence, the
 // change's parent (`GetChange`, the base a behavioral diff counts against),
 // the comments, the transitions and the declared provenance. A failed policy read
-// is shown in its section and a failed parent read leaves the base unread;
-// neither fails the page.
+// is shown in its section, and a failed parent read keeps the last base of
+// the same commit, else leaves it unread; neither fails the page.
 import { Code } from "@connectrpc/connect";
 import { client, type Connection } from "../api/connection";
 import { isPassing, type ReefError } from "../api/errors";
@@ -170,22 +170,31 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
    * The tree of the change's single parent, which policy counts a
    * behavioral diff against (`single_parent` in reef-lib): none for a
    * merge, a change on the root (whose parent has no parents) or a
-   * conflicted parent (whose tree has no id). A failed read leaves it
-   * unread, and the rest of the page stands.
+   * conflicted parent (whose tree has no id). A failed read is returned
+   * as its error, and the rest of the page stands.
    */
-  private async base(repo: string, change: Change | undefined): Promise<DiffBase> {
+  private async base(
+    repo: string,
+    change: Change | undefined,
+  ): Promise<DiffBase | { kind: "failed"; error: ReefError | null }> {
     if (!change) return { kind: "unread" };
     const [parent, ...others] = change.parentCommitIds;
     if (parent === undefined || others.length > 0) return { kind: "none" };
-    // `commit_id()`: a bare id would name a bookmark or tag called after it first.
-    const read = await client(this.connection, ChangeService)
-      .getChange({ repo, revision: `commit_id(${parent})`, skipSnapshot: true })
-      .catch(() => null);
-    if (!read?.change) return { kind: "unread" };
-    const { parentCommitIds, treeId } = read.change;
-    return parentCommitIds.length > 0 && treeId
-      ? { kind: "parent", tree: treeId }
-      : { kind: "none" };
+    try {
+      // `commit_id()`: a bare id would name a bookmark or tag called after it first.
+      const read = await client(this.connection, ChangeService).getChange({
+        repo,
+        revision: `commit_id(${parent})`,
+        skipSnapshot: true,
+      });
+      if (!read.change) return { kind: "unread" };
+      const { parentCommitIds, treeId } = read.change;
+      return parentCommitIds.length > 0 && treeId
+        ? { kind: "parent", tree: treeId }
+        : { kind: "none" };
+    } catch (thrown) {
+      return { kind: "failed", error: this.failed(thrown) };
+    }
   }
 
   protected async read(repo: string): Promise<boolean> {
@@ -230,7 +239,7 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
             }),
           )
       : Promise.resolve({ evaluation: undefined, members: [], policyError: null });
-    const [stack, policyRead, evidence, base, comments, transitions, provenance] =
+    const [stack, policyRead, evidence, baseRead, comments, transitions, provenance] =
       await Promise.all([
         below.length > 0
           ? changes.listProposals({ repo, changes: below, states: ANY_STATE })
@@ -250,10 +259,12 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
     // A verdict no answer came for this time: the last one of this commit stands.
     const { policyError } = policyRead;
     const last = this.snapshot.read;
-    const held =
-      policyError && isPassing(policyError) && last?.entry.change?.commitId === commit
-        ? last
-        : null;
+    const sameCommit = last?.entry.change?.commitId === commit;
+    const held = policyError && isPassing(policyError) && sameCommit ? last : null;
+    // The last base of this commit stands when the parent read fails.
+    const baseError = baseRead.kind === "failed" ? baseRead.error : null;
+    const base: DiffBase =
+      baseRead.kind !== "failed" ? baseRead : sameCommit ? last.base : { kind: "unread" };
     const members = new Map(stack.entries.map((e) => [e.changeId, e]));
     this.update({
       read: {
@@ -272,6 +283,6 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
       error: null,
       fatal: null,
     });
-    return !(policyError && isPassing(policyError));
+    return ![policyError, baseError].some((error) => error && isPassing(error));
   }
 }

@@ -839,6 +839,24 @@ describe("the proposal page", () => {
     ).toBeTruthy();
   });
 
+  it("keeps the parent's base when a later parent read goes unanswered", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.evidence = [behavioralDiff()];
+    const { push } = await open(daemon);
+    expect(screen.getByText(/^Against the change's parent: 1 newly failing,/)).toBeTruthy();
+    daemon.failures.getChange = daemonError(Code.Unavailable, {});
+    daemon.evidence = [behavioralDiff({ baseTreeId: TREE })];
+    await act(() => {
+      push();
+    });
+    expect(
+      await screen.findByText(
+        /^Against tree 4b825dc6, not the change's parent, so policy does not count it: 1 newly failing,/,
+      ),
+    ).toBeTruthy();
+  });
+
   it("shows outcome counts only on behavioral-diff evidence", async () => {
     installAuthenticator();
     const daemon = daemonWithDiff();

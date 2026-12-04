@@ -110,8 +110,9 @@ function escaped(c: string): string {
  * line, written as `\u{200B}`-style escapes, so a name that differs from
  * another only there never looks like it. A backslash is an escape too
  * (`\u{5C}`), so a name that spells out `\u{A0}` differs from one with a
- * real U+00A0. Letters that look alike across scripts (a Cyrillic о for a
- * Latin o) are not escaped and can look like another name.
+ * real U+00A0. Letters that only look alike (a Cyrillic о for a Latin o,
+ * or é written as e and U+0301) are not escaped and can look like another
+ * name.
  *
  * `<bdi>` alone is not enough: a stray U+2069 closes the isolate early, and
  * a U+202E after it reverses the words that follow, such as "now fails".

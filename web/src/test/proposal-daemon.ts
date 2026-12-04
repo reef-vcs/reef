@@ -84,7 +84,8 @@ export function proposal(
   });
 }
 
-type Method = "transitionChange" | "createComment" | "landChange" | "getDiff" | "listProposals";
+type Method =
+  "transitionChange" | "createComment" | "landChange" | "getDiff" | "listProposals" | "getChange";
 
 export class ProposalDaemon extends IdentityDaemon {
   entries: ProposalEntry[] = [
@@ -155,6 +156,7 @@ export class ProposalDaemon extends IdentityDaemon {
         // As jj resolves a revision: a bookmark or tag before a commit id,
         // and `commit_id(…)` to the commit alone.
         getChange: (request) => {
+          if (this.failures.getChange) throw this.failures.getChange;
           const id = /^commit_id\(([0-9a-f]+)\)$/.exec(request.revision)?.[1];
           const change =
             (id === undefined ? this.bookmarks.get(request.revision) : undefined) ??
