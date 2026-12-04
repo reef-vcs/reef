@@ -261,32 +261,54 @@ fn signed_as(kind: &str, tree: &str, key: &SigningKey, result: Verdict) -> Signe
     }
 }
 
-async fn add(client: &Client, repo: &str, evidence: SignedEvidence) {
+/// Adds `evidence`, linked to the change at `revision` (a commit) as
+/// `reef evidence add -r` does, or to no change when it is empty.
+async fn add(client: &Client, repo: &str, evidence: SignedEvidence, revision: &str) {
     client
         .add_evidence(AddEvidenceRequest {
             repo: repo.to_owned(),
             workspace: String::new(),
             envelope: evidence.envelope,
             public_key: evidence.public_key,
-            revision: String::new(),
+            revision: revision.to_owned(),
         })
         .await
         .unwrap();
 }
 
-async fn review(client: &Client, repo: &str, tree: &str) {
+/// Alice's sign-off and a passing lint on `at`, each linked to `at`'s
+/// commit as `reef evidence add -r` links them, or to no change when
+/// `linked` is false.
+async fn review_as(client: &Client, repo: &str, at: &v1::Change, linked: bool) {
+    let revision = if linked { at.commit_id.as_str() } else { "" };
     let person = client
         .issue_session_key("alice", Actor::Human, None, "")
         .await
         .unwrap()
         .signing_key;
-    add(client, repo, signed("signoff", tree, &person)).await;
+    add(
+        client,
+        repo,
+        signed("signoff", &at.tree_id, &person),
+        revision,
+    )
+    .await;
     let executor = client
         .issue_session_key("alice", Actor::Executor, None, "")
         .await
         .unwrap()
         .signing_key;
-    add(client, repo, signed("lint", tree, &executor)).await;
+    add(
+        client,
+        repo,
+        signed("lint", &at.tree_id, &executor),
+        revision,
+    )
+    .await;
+}
+
+async fn review(client: &Client, repo: &str, at: &v1::Change) {
+    review_as(client, repo, at, true).await;
 }
 
 async fn evaluate(client: &Client, repo: &str, revision: &str) -> v1::PolicyEvaluation {
@@ -333,7 +355,7 @@ async fn rebased_after_review(
 ) -> v1::Change {
     let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
     propose(client, &repo.id, &x.change_id).await;
-    review(client, &repo.id, &x.tree_id).await;
+    review(client, &repo.id, &x).await;
     move_main(client, repo, main).await;
     let now = rebase(client, &repo.id, &x.change_id).await;
     assert_ne!(now.commit_id, x.commit_id);
@@ -386,7 +408,7 @@ async fn an_amend_needs_a_new_signoff() {
     let main = setup(client, &repo, &policy(REVIEWED)).await;
     let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
     propose(client, &repo.id, &x.change_id).await;
-    review(client, &repo.id, &x.tree_id).await;
+    review(client, &repo.id, &x).await;
     let amended = amend(client, &repo.id, &x.change_id, &[("a.txt", "x2\n")]).await;
     propose(client, &repo.id, &x.change_id).await;
 
@@ -416,7 +438,7 @@ async fn an_amend_needs_a_new_signoff() {
         (false, "edited", "a.txt")
     );
 
-    review(client, &repo.id, &amended.tree_id).await;
+    review(client, &repo.id, &amended).await;
     let response = land(client, &repo.id, &x.change_id).await;
     let landing = response.landing.unwrap();
     assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
@@ -439,7 +461,7 @@ async fn a_carried_dependent_keeps_its_signoff() {
     let x = commit_on(client, &repo.id, &main.commit_id, &[("x.txt", "x\n")]).await;
     let y = commit_on(client, &repo.id, &x.commit_id, &[("y.txt", "y\n")]).await;
     transition(client, &repo.id, &y.change_id, State::Proposed, true).await;
-    review(client, &repo.id, &y.tree_id).await;
+    review(client, &repo.id, &y).await;
     amend(client, &repo.id, &x.change_id, &[("x.txt", "x2\n")]).await;
     eventually("Y is carried", || async {
         client
@@ -485,7 +507,7 @@ async fn a_declined_round_carries_nothing() {
     let main = setup(client, &repo, &policy(REVIEWED)).await;
     let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
     propose(client, &repo.id, &x.change_id).await;
-    review(client, &repo.id, &x.tree_id).await;
+    review(client, &repo.id, &x).await;
     transition(client, &repo.id, &x.change_id, State::Declined, false).await;
     move_main(client, &repo, &main).await;
     rebase(client, &repo.id, &x.change_id).await;
@@ -590,7 +612,7 @@ async fn a_version_at_the_reviewed_tree_does_not_launder_its_signoff() {
     let main = setup(client, &repo, &policy(REVIEWED)).await;
     let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
     propose(client, &repo.id, &x.change_id).await;
-    review(client, &repo.id, &x.tree_id).await;
+    review(client, &repo.id, &x).await;
     let (fixed, reverted) = reverted_on_main(client, &repo, &main, &x).await;
     rebased_again(client, &repo, &fixed, &x).await;
 
@@ -629,7 +651,7 @@ async fn a_signoff_on_the_version_it_was_given_on_carries() {
     let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
     propose(client, &repo.id, &x.change_id).await;
     let (fixed, reverted) = reverted_on_main(client, &repo, &main, &x).await;
-    review(client, &repo.id, &reverted.tree_id).await;
+    review(client, &repo.id, &reverted).await;
     rebased_again(client, &repo, &fixed, &x).await;
 
     let evaluation = evaluate(client, &repo.id, &x.change_id).await;
@@ -683,6 +705,7 @@ async fn a_later_fail_on_an_earlier_tree_stops_its_carry() {
             client,
             &repo.id,
             signed_as(kind, &x.tree_id, &key, Verdict::Fail),
+            "",
         )
         .await;
     }
@@ -696,6 +719,143 @@ async fn a_later_fail_on_an_earlier_tree_stops_its_carry() {
             "{evaluation:#?}"
         );
     }
+    daemon.stop().await;
+}
+
+/// The `review` and `checks` rules' carried objects, and whether `review`
+/// is satisfied.
+fn review_and_checks(
+    evaluation: &v1::PolicyEvaluation,
+) -> (
+    v1::PolicyRuleStatus,
+    Vec<(&str, &str, &str, &str)>,
+    Vec<(&str, &str, &str, &str)>,
+) {
+    let review = rule(evaluation, "review");
+    (
+        review.status(),
+        carried(review),
+        carried(rule(evaluation, "checks")),
+    )
+}
+
+// Re-review of #471 (fix round 2): a sign-off given while the change sat at
+// a commit no transition recorded (`reef rebase` before `reef propose`)
+// does not count through the recorded version at the same tree, whose own
+// diff the person never saw. A check there still does: it describes the
+// tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_on_an_unrecorded_version_does_not_carry() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("a.txt", "x\n"), ("b.txt", "b2\n")],
+    )
+    .await;
+    propose(client, &repo.id, &x.change_id).await;
+    let fixed = move_main(client, &repo, &main).await;
+    let shown = rebase(client, &repo.id, &x.change_id).await;
+    assert_eq!(shown.tree_id, x.tree_id, "its own diff is a.txt alone");
+    review(client, &repo.id, &shown).await;
+    let reverted = commit_on(
+        client,
+        &repo.id,
+        &fixed.commit_id,
+        &[("b.txt", "b\n"), ("c.txt", "c\n")],
+    )
+    .await;
+    bookmark(&repo, "main", &reverted.commit_id).await;
+    rebase(client, &repo.id, &x.change_id).await;
+    let now = amend(client, &repo.id, &x.change_id, &[("b.txt", "b2\n")]).await;
+    assert_ne!(now.tree_id, x.tree_id);
+    propose(client, &repo.id, &x.change_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        review_and_checks(&evaluation),
+        (
+            v1::PolicyRuleStatus::Unsatisfied,
+            Vec::new(),
+            vec![("lint", x.commit_id.as_str(), "rebased", "reviewed")]
+        ),
+        "{evaluation:#?}"
+    );
+    assert_eq!(versions(&evaluation), [(x.commit_id.as_str(), "rebased")]);
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(
+        (landing.outcome(), landing.reason()),
+        (Outcome::Blocked, Reason::Policy),
+        "{landing:#?}"
+    );
+    assert_eq!(read_at(client, &repo.id, "main", "b.txt").await, "b\n");
+    daemon.stop().await;
+}
+
+// Fix round 2: a sign-off added with no change (by tree alone) names no
+// commit, so it carries from no version. A check still does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_by_tree_alone_does_not_carry() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review_as(client, &repo.id, &x, false).await;
+    move_main(client, &repo, &main).await;
+    rebase(client, &repo.id, &x.change_id).await;
+    propose(client, &repo.id, &x.change_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        review_and_checks(&evaluation),
+        (
+            v1::PolicyRuleStatus::Unsatisfied,
+            Vec::new(),
+            vec![("lint", x.commit_id.as_str(), "rebased", "reviewed")]
+        ),
+        "{evaluation:#?}"
+    );
+    daemon.stop().await;
+}
+
+// Fix round 2: a sign-off counts through the commit its first add linked
+// it to. Added again for another change at the same tree, its link to
+// that change is the second adder's word, not the signer's, so nothing
+// carries through it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_added_again_for_another_change_does_not_carry() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let read = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    assert_eq!(read.tree_id, x.tree_id);
+    assert_ne!(read.change_id, x.change_id);
+    propose(client, &repo.id, &x.change_id).await;
+    let person = client
+        .issue_session_key("alice", Actor::Human, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let signoff = signed("signoff", &x.tree_id, &person);
+    add(client, &repo.id, signoff.clone(), &read.commit_id).await;
+    add(client, &repo.id, signoff, &x.commit_id).await;
+    move_main(client, &repo, &main).await;
+    rebase(client, &repo.id, &x.change_id).await;
+    propose(client, &repo.id, &x.change_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    let review = rule(&evaluation, "review");
+    assert_eq!(
+        (review.status(), carried(review)),
+        (v1::PolicyRuleStatus::Unsatisfied, Vec::new()),
+        "{evaluation:#?}"
+    );
     daemon.stop().await;
 }
 
@@ -727,7 +887,7 @@ async fn earlier_versions_cost() {
     let own: Vec<(&str, &str)> = own.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
     let x = commit_on(client, &repo.id, &base.commit_id, &own).await;
     propose(client, &repo.id, &x.change_id).await;
-    review(client, &repo.id, &x.tree_id).await;
+    review(client, &repo.id, &x).await;
     let mut main = base;
     let time = |policy: String| {
         let id = repo.id.clone();

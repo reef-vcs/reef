@@ -480,4 +480,39 @@ mod tests {
         assert_eq!(given(550), Vec::<&str>::new());
         assert_eq!(given(10_000), ["a"]);
     }
+
+    #[test]
+    fn a_transition_committed_late_takes_its_place_by_time() {
+        let at = |commit: &str, seq: i64, ms: i64| {
+            let mut t = moved("proposed", commit, "request");
+            t.seq = Some(seq);
+            t.recorded_at = Some(Timestamp(ms));
+            t
+        };
+        // `c`'s operation ended at 200, but the daemon stopped before it
+        // committed the row, and the next start committed it after `b`.
+        let window = [at("a", 1, 100), at("b", 2, 300), at("c", 3, 200)];
+        let found = versions(Some(&row("proposed", 1, "main")), &window, "d", None);
+        let periods: Vec<(&str, Vec<(i64, Option<i64>)>)> = found
+            .iter()
+            .map(|version| {
+                (
+                    version.commit.as_str(),
+                    version
+                        .proposed
+                        .iter()
+                        .map(|period| (period.from, period.until))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            periods,
+            [
+                ("b", vec![(300, None)]),
+                ("c", vec![(200, Some(300))]),
+                ("a", vec![(100, Some(200))]),
+            ]
+        );
+    }
 }

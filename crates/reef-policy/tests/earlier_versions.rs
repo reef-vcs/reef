@@ -820,3 +820,43 @@ fn a_fail_without_presence_still_decides() {
         "{evaluation:#?}"
     );
 }
+
+// Re-review of #471 (fix round 2): a behavioral diff's base is whatever its
+// requester asked for, so a diff of an earlier version's tree against the
+// judged commit's parent would pass `on_base`. A `from = "earlier"` rule
+// cannot name the kind.
+#[test]
+fn a_behavioral_diff_cannot_carry_from_an_earlier_version() {
+    let body = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "behavior"
+kinds = ["behavioral-diff"]
+attestors = ["ci"]
+
+[[transfer]]
+name = "carry-behavior"
+from = "earlier"
+kinds = ["lint", "behavioral-diff"]
+"#;
+    let errors = Policy::load(body.as_bytes()).unwrap_err();
+    assert_eq!(
+        errors
+            .iter()
+            .map(|e| (e.rule.as_str(), e.field.as_str(), e.message.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            "carry-behavior",
+            "kinds",
+            "\"behavioral-diff\" is measured against a base its requester chose, so it never carries from an earlier version"
+        )]
+    );
+}
