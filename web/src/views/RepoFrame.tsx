@@ -1,6 +1,6 @@
 // The repository pages' frame: one operation window per repository, the
 // shared header over it, and the page (the conflicts list and a conflict's
-// page since R3.35). Keyed by the repository alone, so the
+// page since R3.35, the landed history since R3.47). Keyed by the repository alone, so the
 // window survives moving between the pages and moving `at`.
 import { useEffect, useState } from "react";
 import type { Connection } from "../api/connection";
@@ -18,6 +18,8 @@ import { ConflictList } from "./Conflicts";
 import { Fleet } from "./Fleet";
 import { fleetParams } from "./fleet-route";
 import { Inbox } from "./Inbox";
+import { Landed } from "./Landed";
+import { landedParams } from "./landed-route";
 import { Pipeline } from "./Pipeline";
 import { Proposal } from "./Proposal";
 import { Smartlog } from "./Smartlog";
@@ -70,6 +72,10 @@ export function RepoFrame({
     body = <ConflictPage key={change} {...shared} repo={repo} change={change} at={at} />;
   } else if (page === "conflicts") {
     body = <ConflictList {...shared} repo={repo} at={at} />;
+  } else if (page === "landed") {
+    const params = landedParams(repo, search);
+    // A new point or destination is a new read; a new selection is not.
+    body = <Landed key={`${params.at}\n${params.dest}`} {...shared} params={params} />;
   } else if (page === "audit") {
     body = <Audit {...shared} window={win} params={auditParams(repo, search)} />;
   } else if (page === "inbox") {

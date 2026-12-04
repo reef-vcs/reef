@@ -143,9 +143,10 @@ impl AdviceCtx {
             reason::HIDDEN_REVISION => Advice::hint(
                 "That commit was rewritten since it was read (a snapshot, or another write); name the change, or its current commit from `reef log`.",
             ),
-            reason::OPERATION_NOT_UNDOABLE => Advice::hint(
+            reason::OPERATION_NOT_UNDOABLE => Advice::hint(or(
+                daemon_hint,
                 "Creating, releasing and moving workspaces, git ref imports, merges and the root cannot be undone; release or move the workspace instead.",
-            ),
+            )),
             reason::OPERATION_NOT_IN_HISTORY => Advice {
                 hint: "That operation is not in the current history; `reef op log` lists the ones that are.".to_owned(),
                 next: self.op_log(),

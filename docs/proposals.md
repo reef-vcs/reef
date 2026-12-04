@@ -97,7 +97,7 @@ To land from the web UI, pin your passkey on the destination once: `reef identit
 
 ## Undo
 
-`reef undo <op>` of a transition reverts it when it is still the change's latest transition, recording the inverse with cause `undo`; undoing a first proposal returns the change to `draft`, and the proposal's owner is restored with its state. Undo later transitions first. An observed landing is not undoable, and neither is a transition whose undo would put a change back in the landing queue (only the landing service queues).
+`reef undo <op>` of a transition reverts it when it is still the change's latest transition, recording the inverse with cause `undo`; undoing a first proposal returns the change to `draft`, and the proposal's owner is restored with its state. Undo later transitions first. An observed landing is not undoable, and neither is a transition whose undo would put a change back in the landing queue (only the landing service queues). From the web UI's activity feed, a person undoes a transition with one passkey touch ([docs/explain.md](explain.md#history-in-the-web-ui)); the same rules apply.
 
 ## What later tickets add
 

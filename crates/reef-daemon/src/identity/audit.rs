@@ -159,6 +159,27 @@ pub(crate) fn passkey_changed(
     );
 }
 
+/// A passkey's touch that approved one write from the web UI, such as an
+/// undo (R3.47): `subject` names what it approved.
+pub(crate) fn presence_used(
+    action: &'static str,
+    row: &crate::db::PasskeyRow,
+    web_session: &str,
+    subject: &str,
+) {
+    tracing::info!(
+        target: "reef_daemon::identity::audit",
+        action,
+        passkey_id = %row.id,
+        identity_id = %row.identity_id,
+        fingerprint = %row.fingerprint,
+        label = %row.label,
+        web_session,
+        subject,
+        "passkey approved a write request"
+    );
+}
+
 /// An approval requested, approved, declined or expired (R3.43).
 pub(crate) fn approval(
     action: &'static str,

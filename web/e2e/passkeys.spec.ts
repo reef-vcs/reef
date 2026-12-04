@@ -9,7 +9,8 @@
 // Chromium only: the passkeys come
 // from CDP virtual authenticators, which only Chromium has.
 import { createServer } from "node:http";
-import type { CDPSession, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { addPasskey, Authenticator, webAuthn } from "./passkey";
 import { expect, test, type Reef, type Workspace } from "./reef";
 
 test.skip(
@@ -27,43 +28,6 @@ checks = "proposal"
 `;
 
 test.use({ policy: { text: base } });
-
-/** A virtual platform authenticator with user verification. */
-class Authenticator {
-  private constructor(
-    private readonly cdp: CDPSession,
-    readonly id: string,
-  ) {}
-
-  static async add(cdp: CDPSession): Promise<Authenticator> {
-    const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
-      options: {
-        protocol: "ctap2",
-        transport: "internal",
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-      },
-    });
-    return new Authenticator(cdp, authenticatorId);
-  }
-
-  async credentials(): Promise<number> {
-    const { credentials } = await this.cdp.send("WebAuthn.getCredentials", {
-      authenticatorId: this.id,
-    });
-    return credentials.length;
-  }
-
-  async setUserVerified(isUserVerified: boolean) {
-    await this.cdp.send("WebAuthn.setUserVerified", { authenticatorId: this.id, isUserVerified });
-  }
-
-  async remove() {
-    await this.cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: this.id });
-  }
-}
 
 /**
  * Runs `hook.run` in the test before each `navigator.credentials.create` the
@@ -86,21 +50,6 @@ async function beforeCreate(page: Page): Promise<{ run: () => Promise<void> }> {
     };
   });
   return hook;
-}
-
-async function webAuthn(page: Page): Promise<CDPSession> {
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("WebAuthn.enable", { enableUI: false });
-  return cdp;
-}
-
-/** Adds a passkey labelled `label` to the default identity on the Passkeys page. */
-async function addPasskey(page: Page, identity: string, label: string) {
-  const card = page.getByRole("region", { name: new RegExp(`^${identity}`) });
-  await card.getByLabel("Label").fill(label);
-  await card.getByRole("button", { name: "Add a passkey" }).click();
-  await expect(card.getByRole("status")).toHaveText(new RegExp(`^Added “${label}”`));
-  return card;
 }
 
 /** Signs off `ws`'s change from its smartlog panel; returns the panel. */

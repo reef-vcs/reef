@@ -2,8 +2,8 @@
 //! 9): registration from the web UI and its refusals, approvals requested
 //! on the socket and approved with a passkey's assertion through the web
 //! UI, the one-sign-off rules of `AddEvidence`, policy counting only pinned
-//! passkeys at a landing, a reset, and the touch a web landing needs
-//! (R3.31). Ceremonies use
+//! passkeys at a landing, a reset, the touch a web landing needs (R3.31),
+//! and the touch a web undo needs (R3.47). Ceremonies use
 //! `reef_evidence::webauthn::testing::Authenticator`, which writes the
 //! bytes a browser and a platform authenticator would.
 
@@ -23,14 +23,16 @@ use hyper_util::rt::TokioExecutor;
 use reef_api::v1::evidence_service_client::EvidenceServiceClient;
 use reef_api::v1::identity_service_client::IdentityServiceClient;
 use reef_api::v1::landing_service_client::LandingServiceClient;
+use reef_api::v1::operation_service_client::OperationServiceClient;
 use reef_api::v1::{
     self, AddEvidenceRequest, ApprovalState, CreateIdentityRequest, CreateWebSessionResponse,
-    EditFilesRequest, EvaluatePolicyRequest, FileEdit, GetApprovalRequest, GetChangeRequest,
-    IdentityKind as Kind, LandChangeRequest, LandingOutcome, LandingReason, LifecycleState,
-    ListPasskeysRequest, PasskeyAssertion, RegisterPasskeyRequest, RemoteScope,
-    RemovePasskeyRequest, RequestApprovalRequest, ResetPasskeysRequest, ResolveApprovalRequest,
-    SessionPresence, StartPasskeyRegistrationRequest, TransitionActor, TransitionChangeRequest,
-    edit_files_request, file_edit, resolve_approval_request,
+    DescribeChangeRequest, EditFilesRequest, EvaluatePolicyRequest, FileEdit, GetApprovalRequest,
+    GetChangeRequest, IdentityKind as Kind, LandChangeRequest, LandingOutcome, LandingReason,
+    LifecycleState, ListPasskeysRequest, ListTransitionsRequest, PasskeyAssertion,
+    RegisterPasskeyRequest, RemoteScope, RemovePasskeyRequest, RequestApprovalRequest,
+    ResetPasskeysRequest, ResolveApprovalRequest, SessionPresence, StartPasskeyRegistrationRequest,
+    TransitionActor, TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
+    resolve_approval_request,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
@@ -150,6 +152,11 @@ impl Ui {
     fn landing(&self) -> LandingServiceClient<Web> {
         let (service, origin) = self.service();
         LandingServiceClient::with_origin(service, origin)
+    }
+
+    fn operations(&self) -> OperationServiceClient<Web> {
+        let (service, origin) = self.service();
+        OperationServiceClient::with_origin(service, origin)
     }
 }
 
@@ -696,6 +703,11 @@ async fn passkey_writes_need_the_web_ui() {
                 id: "apr_0000000000000000".to_owned(),
                 resolution: Some(resolve_approval_request::Resolution::Decline(String::new())),
             })
+            .await
+            .unwrap_err(),
+        // R3.47: a touch on an undo is the web UI's alone.
+        remote
+            .undo_operation(web_undo(&repo.id, "ab", Some(PasskeyAssertion::default())))
             .await
             .unwrap_err(),
     ] {
@@ -3074,5 +3086,480 @@ async fn a_policy_that_does_not_load_pins_nothing() {
     accept_signoff(client, &page, &repo.id, &change, &mut passkey).await;
     let refused = land_from_page(&page, &repo.id, &change).await.unwrap_err();
     assert_untouched(&refused, &change, "invalid_policy");
+    daemon.stop().await;
+}
+
+/// A web undo of `operation` in `repo`, with `presence`.
+fn web_undo(
+    repo: &str,
+    operation: &str,
+    presence: Option<PasskeyAssertion>,
+) -> UndoOperationRequest {
+    UndoOperationRequest {
+        repo: repo.to_owned(),
+        workspace: String::new(),
+        operation_id: operation.to_owned(),
+        presence,
+    }
+}
+
+/// A commit on `root()` described over the socket; the describe's operation.
+async fn described(client: &Client, repo: &str, words: &str) -> (v1::Change, v1::Operation) {
+    let change = commit_on(client, repo, "root()", &[("a.txt", "a\n")]).await;
+    let operation = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.to_owned(),
+            revision: change.commit_id.clone(),
+            description: words.to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    (change, operation)
+}
+
+async fn hidden(client: &Client, repo: &str, commit: &str) -> bool {
+    client
+        .get_change(GetChangeRequest {
+            repo: repo.to_owned(),
+            revision: commit.to_owned(),
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+        .hidden
+}
+
+// R3.47 test 4 (S-348, S-349, S-350): the page undoes an operation only
+// with a touch over that operation in that repository, from the web UI's
+// origin, once; the socket undoes as before and refuses a touch.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one undo, every refusal of its touch"
+)]
+async fn a_web_undo_takes_a_passkey_touch() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    let registered = register(&page, &mut passkey, "", None).await.unwrap();
+    let page_session = registered.created_web_session.unwrap();
+    let (change, op) = described(client, &repo.id, "second words").await;
+    let (_, other) = described(client, &repo.id, "other words").await;
+    let challenge = |operation: &str| reef_evidence::webauthn::undo_challenge(&repo.id, operation);
+
+    for refused in [
+        web_undo(&repo.id, &op.id, None),
+        UndoOperationRequest {
+            workspace: "6ce393d29a64e06c".to_owned(),
+            ..web_undo(
+                &repo.id,
+                &op.id,
+                Some(assertion(&mut passkey, &page.origin, &challenge(&op.id))),
+            )
+        },
+    ] {
+        let status = page.operations().undo_operation(refused).await.unwrap_err();
+        let (code, reason, metadata) = refusal(&status);
+        assert_eq!(code, Code::PermissionDenied);
+        assert_eq!(reason, "WEB_ACCESS_DENIED");
+        assert_eq!(metadata.get("rule").map(String::as_str), Some("undo"));
+    }
+
+    for (presence, want) in [
+        (
+            assertion(&mut passkey, &page.origin, &challenge(&other.id)),
+            "challenge",
+        ),
+        (
+            assertion(
+                &mut passkey,
+                &page.origin,
+                &reef_evidence::webauthn::undo_challenge("0123456789abcdef", &op.id),
+            ),
+            "challenge",
+        ),
+        (
+            assertion(
+                &mut passkey,
+                "http://evil.reef.localhost:1",
+                &challenge(&op.id),
+            ),
+            "origin",
+        ),
+    ] {
+        let status = page
+            .operations()
+            .undo_operation(web_undo(&repo.id, &op.id, Some(presence)))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+        assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+        assert_eq!(check(&status), want);
+    }
+    assert!(
+        hidden(client, &repo.id, &change.commit_id).await,
+        "nothing was undone"
+    );
+
+    let touch = assertion(&mut passkey, &page.origin, &challenge(&op.id));
+    let undone = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op.id[..16], Some(touch.clone())))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(undone.undone_operation_id, op.id);
+    let operation = undone.operation.unwrap();
+    assert_eq!(operation.kind(), v1::OperationKind::Undo);
+    assert_eq!(operation.web, Some(page_session));
+    assert!(
+        !hidden(client, &repo.id, &change.commit_id).await,
+        "the old description is back"
+    );
+
+    // The same touch again: its sign count does not rise.
+    let status = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op.id, Some(touch)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "counter");
+
+    let socket = client
+        .undo_operation(web_undo(
+            &repo.id,
+            &operation.id,
+            Some(assertion(
+                &mut passkey,
+                &page.origin,
+                &challenge(&operation.id),
+            )),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(socket.reason(), "PASSKEY_NEEDS_WEB");
+    let redone = client
+        .undo_operation(web_undo(&repo.id, &operation.id, None))
+        .await
+        .unwrap();
+    assert!(redone.operation.is_some());
+    assert!(
+        hidden(client, &repo.id, &change.commit_id).await,
+        "the describe is back"
+    );
+    daemon.stop().await;
+}
+
+// R3.47 test 5 (S-348): an identity with no passkey undoes nothing from the
+// web UI, whatever it sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_undo_by_an_identity_with_no_passkey_is_refused() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let (change, op) = described(client, &repo.id, "second words").await;
+    let mut stranger = Authenticator::new(Algorithm::Es256);
+    let presence = assertion(
+        &mut stranger,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
+    );
+    let status = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op.id, Some(presence)))
+        .await
+        .unwrap_err();
+    let (code, reason, metadata) = refusal(&status);
+    assert_eq!(code, Code::FailedPrecondition);
+    assert_eq!(reason, "PASSKEY_REQUIRED");
+    assert_eq!(
+        metadata.get("has_passkey").map(String::as_str),
+        Some("false")
+    );
+    assert!(
+        hidden(client, &repo.id, &change.commit_id).await,
+        "nothing was undone"
+    );
+    daemon.stop().await;
+}
+
+// R3.47 test 6 (S-349): a synced passkey's count stays 0, so its touch
+// sent again passes the count; the daemon remembers the passkey approved
+// this operation's undo, even after the undo was itself undone. Any other
+// touch over the operation (a new one, or a signature re-encoded) is the
+// same approval, so the next undo of it is the terminal's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_passkeys_touch_undoes_once() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (_, op) = described(client, &repo.id, "second words").await;
+    let touch = assertion(
+        &mut passkey,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
+    );
+    let undone = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op.id, Some(touch.clone())))
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    let replay = |presence: PasskeyAssertion| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, &op.id, Some(presence));
+        async move { operations.undo_operation(request).await }
+    };
+    let status = replay(touch.clone()).await.unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID", "{status:?}");
+    assert_eq!(check(&status), "spent");
+    client
+        .undo_operation(web_undo(&repo.id, &undone.id, None))
+        .await
+        .unwrap();
+    let status = replay(touch).await.unwrap_err();
+    assert_eq!(check(&status), "spent", "a redo does not revive the touch");
+    let fresh = assertion(
+        &mut passkey,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
+    );
+    let status = replay(fresh).await.unwrap_err();
+    assert_eq!(check(&status), "spent", "{status:?}");
+    client
+        .undo_operation(web_undo(&repo.id, &op.id, None))
+        .await
+        .unwrap();
+    daemon.stop().await;
+}
+
+// R3.47 (S-349): an undo the daemon refuses spends no approval, so a
+// synced passkey undoes the operation once its later work is undone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_undo_leaves_a_synced_passkeys_approval() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (change, first) = described(client, &repo.id, "second words").await;
+    let later = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.change_id.clone(),
+            description: "third words".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let touch = |passkey: &mut Authenticator| {
+        assertion(
+            passkey,
+            &page.origin,
+            &reef_evidence::webauthn::undo_challenge(&repo.id, &first.id),
+        )
+    };
+    let send = |presence: PasskeyAssertion| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, &first.id, Some(presence));
+        async move { operations.undo_operation(request).await }
+    };
+    let status = send(touch(&mut passkey)).await.unwrap_err();
+    assert_eq!(reason(&status), "OPERATION_SUPERSEDED", "{status:?}");
+    client
+        .undo_operation(web_undo(&repo.id, &later.id, None))
+        .await
+        .unwrap();
+    let approved = touch(&mut passkey);
+    send(approved.clone()).await.unwrap();
+    let status = send(approved).await.unwrap_err();
+    assert_eq!(check(&status), "spent");
+    daemon.stop().await;
+}
+
+// R3.47 (S-348): a touch never takes a landing back. The operation that
+// made a commit later fast-forwarded onto `main` is refused before
+// anything is written, `main` stays on the landed commit, and a synced
+// passkey's approval comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_undo_never_takes_a_landing_back() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("README.md", "main\n"), ("reef-policy.toml", NO_SIGNOFF)],
+    )
+    .await;
+    set_main(&repo, &base.commit_id).await;
+    let edited = client
+        .edit_files(EditFilesRequest {
+            repo: repo.id.clone(),
+            target: Some(edit_files_request::Target::NewOn(base.commit_id.clone())),
+            edits: vec![FileEdit {
+                path: "a.txt".to_owned(),
+                action: Some(file_edit::Action::Content(b"a\n".to_vec())),
+                executable: None,
+            }],
+            description: Some("agent work".to_owned()),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap();
+    let (change, made) = (edited.change.unwrap(), edited.operation.unwrap());
+    let landing = propose_and_land(client, &repo.id, &change).await;
+    assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+    let touch = assertion(
+        &mut passkey,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &made.id),
+    );
+    for _ in 0..2 {
+        let status = page
+            .operations()
+            .undo_operation(web_undo(&repo.id, &made.id, Some(touch.clone())))
+            .await
+            .unwrap_err();
+        let (code, reason, metadata) = refusal(&status);
+        assert_eq!(
+            (code, reason.as_str()),
+            (Code::InvalidArgument, "OPERATION_NOT_UNDOABLE"),
+            "{status:?}"
+        );
+        assert_eq!(metadata.get("bookmark").map(String::as_str), Some("main"));
+    }
+    let main = client
+        .get_change(GetChangeRequest {
+            repo: repo.id.clone(),
+            revision: "main".to_owned(),
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(main.commit_id, change.commit_id);
+    assert!(!hidden(client, &repo.id, &change.commit_id).await);
+    daemon.stop().await;
+}
+
+// R3.47 test 7: a web undo of a proposal returns the change to DRAFT, and
+// the inverse transition names the page's session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_undo_of_a_proposal_records_the_session() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    let registered = register(&page, &mut passkey, "", None).await.unwrap();
+    let page_session = registered.created_web_session.unwrap();
+    let main = commit_on(client, &repo.id, "root()", &[("README.md", "main\n")]).await;
+    set_main(&repo, &main.commit_id).await;
+    let change = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, &repo.id, &change).await;
+    let transitions = |client: &Client| {
+        let request = ListTransitionsRequest {
+            repo: repo.id.clone(),
+            changes: vec![change.change_id.clone()],
+            ..ListTransitionsRequest::default()
+        };
+        let client = client.clone();
+        async move { client.list_transitions(request, 0).await.unwrap().items }
+    };
+    let proposed = transitions(client).await.remove(0);
+    assert_eq!(proposed.to(), LifecycleState::Proposed);
+    let touch = assertion(
+        &mut passkey,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &proposed.operation_id),
+    );
+    page.operations()
+        .undo_operation(web_undo(&repo.id, &proposed.operation_id, Some(touch)))
+        .await
+        .unwrap();
+    let newest = transitions(client).await.remove(0);
+    assert_eq!(newest.to(), LifecycleState::Draft);
+    assert_eq!(newest.cause(), v1::TransitionCause::Undo);
+    assert_eq!(newest.web, Some(page_session));
+    daemon.stop().await;
+}
+
+// R3.47 (S-348): only a live passkey of the default person identity
+// approves a web undo: not another identity's, not one removed, and none
+// after a reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_undo_takes_a_live_passkey_of_the_default_identity() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut mine = Authenticator::new(Algorithm::Es256);
+    let registered = register(&page, &mut mine, "", None).await.unwrap();
+    let mut alices = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut alices, "alice", None).await.unwrap();
+    let (change, op) = described(client, &repo.id, "second words").await;
+    let challenge = reef_evidence::webauthn::undo_challenge(&repo.id, &op.id);
+    let undo = |presence| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, &op.id, Some(presence));
+        async move { operations.undo_operation(request).await }
+    };
+
+    let status = undo(assertion(&mut alices, &page.origin, &challenge))
+        .await
+        .unwrap_err();
+    assert_eq!(check(&status), "passkey", "another identity's passkey");
+
+    let mut replacement = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut replacement, "", Some(&mut mine))
+        .await
+        .unwrap();
+    remove_with(&page, &registered, &mut replacement).await;
+    let status = undo(assertion(&mut mine, &page.origin, &challenge))
+        .await
+        .unwrap_err();
+    assert_eq!(check(&status), "passkey", "a removed passkey");
+
+    client
+        .reset_passkeys(ResetPasskeysRequest {
+            identity: registered.identity_id.clone(),
+            reason: "lost".to_owned(),
+        })
+        .await
+        .unwrap();
+    let status = undo(assertion(&mut replacement, &page.origin, &challenge))
+        .await
+        .unwrap_err();
+    let (code, reason, metadata) = refusal(&status);
+    assert_eq!(code, Code::FailedPrecondition);
+    assert_eq!(reason, "PASSKEY_REQUIRED");
+    assert_eq!(
+        metadata.get("has_passkey").map(String::as_str),
+        Some("false")
+    );
+    assert!(
+        hidden(client, &repo.id, &change.commit_id).await,
+        "nothing was undone"
+    );
     daemon.stop().await;
 }

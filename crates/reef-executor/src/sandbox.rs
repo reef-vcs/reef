@@ -138,6 +138,16 @@ impl Backend {
         }
     }
 
+    /// Whether every process a check starts ends with it. bubblewrap runs
+    /// the check as PID 1 of its own PID namespace, which the kernel empties
+    /// when it exits, and `--die-with-parent` ends it with the executor.
+    /// Seatbelt and `none` cannot: a process that starts its own session and
+    /// moves its working directory out of the job escapes both the group
+    /// kill and the sweep ([`crate::run::sweep`]).
+    pub fn contains_processes(&self) -> bool {
+        matches!(self, Backend::Bubblewrap { .. })
+    }
+
     /// The command that runs `argv` under `policy`. The caller adds stdio
     /// and spawns it.
     pub fn command(&self, policy: &Policy, argv: &[String]) -> Result<Command, Error> {

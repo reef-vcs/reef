@@ -12,7 +12,9 @@
 //!    executor's own `executor.toml` or the tree's `reef-checks.toml`
 //!    ([`config`], [`declare`]);
 //! 4. runs each check in a sandbox: Seatbelt on macOS, bubblewrap on Linux
-//!    ([`sandbox`], [`run`]);
+//!    ([`sandbox`], [`run`]); for a `behavioral-diff` pair, the `test`
+//!    checks that declare a report run on the job's base tree too, and their
+//!    `JUnit` reports are parsed and compared ([`junit`], [`behavior`]);
 //! 5. uploads the logs and declared files, signs a summary per pair, and
 //!    completes the job ([`result`], [`job`]).
 //!
@@ -20,11 +22,13 @@
 //! [`reef_client::Client`], over the socket or the remote listener.
 //! `docs/executor.md` is the operator's guide.
 
+pub mod behavior;
 pub mod config;
 pub mod declare;
 mod error;
 pub mod githash;
 pub mod job;
+pub mod junit;
 pub mod materialize;
 pub mod probe;
 pub mod report;

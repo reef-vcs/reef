@@ -303,6 +303,7 @@ async fn every_write_path_wakes(served: Served) {
             repo: repo.id.clone(),
             workspace: ws.id.clone(),
             operation_id: described.id.clone(),
+            presence: None,
         })
         .await
         .unwrap();

@@ -217,6 +217,29 @@ describe("RepoFrame", () => {
     expect(screen.getByLabelText("File")).toBeTruthy();
   });
 
+  // R3.47 test 37: the landed history is under the Activity tab, reads at
+  // an operation with the scrubber, and titles the document.
+  it("puts the landed history under the Activity tab, with the scrubber", async () => {
+    window.history.replaceState(null, "", `/repos/${REPO}/landed`);
+    setup();
+    await flush();
+    const current = () =>
+      within(nav())
+        .getAllByRole("link")
+        .filter((l) => l.getAttribute("aria-current") === "page")
+        .map((l) => l.textContent);
+    expect(within(nav()).getAllByRole("link")).toHaveLength(7);
+    expect(current()).toEqual(["Activity"]);
+    expect(screen.getByRole("slider")).toBeTruthy();
+    expect(document.title).toMatch(/ · Landed history — Reef$/);
+    cleanup();
+    narrow();
+    setup();
+    await flush();
+    expect(within(nav()).getAllByRole("link")).toHaveLength(5);
+    expect(current()).toEqual(["Activity"]);
+  });
+
   it("replaces the window when the repository changes", async () => {
     const { oplog } = setup();
     await flush();

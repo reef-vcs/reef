@@ -53,6 +53,9 @@ pub const APPROVAL_PREFIX: &str = "reef-presence-approval/v1\n";
 /// removal, approved by an existing passkey.
 pub const PASSKEY_CHANGE_PAYLOAD_TYPE: &str = "application/vnd.reef-vcs.passkey-change";
 
+/// The DSSE payload type of a web undo's challenge (R3.47).
+pub const UNDO_PAYLOAD_TYPE: &str = "application/vnd.reef-vcs.undo";
+
 /// The `type` of presence evidence: a `WebAuthn` assertion.
 pub const EVIDENCE_TYPE: &str = "webauthn";
 
@@ -527,6 +530,19 @@ pub fn passkey_change_challenge(change: PasskeyChange<'_>) -> [u8; 32] {
         PASSKEY_CHANGE_PAYLOAD_TYPE,
         &passkey_change_payload(change),
     ))
+}
+
+/// A web undo's challenge payload: `undo\n<repository id>\n<operation id>\n`,
+/// the operation's full id.
+pub fn undo_payload(repo: &str, operation: &str) -> Vec<u8> {
+    format!("undo\n{repo}\n{operation}\n").into_bytes()
+}
+
+/// The `WebAuthn` challenge of an assertion approving the undo of
+/// `operation` in `repo`: SHA-256 of the [`pae`] of [`UNDO_PAYLOAD_TYPE`]
+/// and [`undo_payload`]. Checked with [`check_assertion`].
+pub fn undo_challenge(repo: &str, operation: &str) -> [u8; 32] {
+    sha256(&pae(UNDO_PAYLOAD_TYPE, &undo_payload(repo, operation)))
 }
 
 /// A `user_verified` certificate's evidence: the passkey, what its one

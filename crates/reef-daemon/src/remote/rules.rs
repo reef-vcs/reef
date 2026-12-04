@@ -139,6 +139,11 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.ConflictService/ReleaseConflict",
         DeviceRule::Refused,
     ),
+    // R3.47: an undo needs a passkey, which a paired device cannot use.
+    (
+        "/reef.api.v1.OperationService/UndoOperation",
+        DeviceRule::Refused,
+    ),
 ];
 
 /// Whether a device may call the write at `path`.
@@ -318,5 +323,6 @@ mod tests {
             .collect();
         assert_eq!(allowed, ["/reef.api.v1.InboxService/MarkInboxSeen"]);
         assert!(!device_may("/reef.api.v1.FileService/EditFiles"));
+        assert!(!device_may("/reef.api.v1.OperationService/UndoOperation"));
     }
 }

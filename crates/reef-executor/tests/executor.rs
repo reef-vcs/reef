@@ -1,7 +1,8 @@
 //! The reference executor against a real daemon (R3.06, ADR 0060; tests 4
 //! to 8, 11 and 12 of the brief): materialization and its checks, a job
 //! end to end over the socket and the remote listener, budgets, timeouts,
-//! cancellation, shutdown, secrets and concurrency.
+//! cancellation, shutdown, secrets and concurrency; and behavioral diffs
+//! (R3.22, tests 27 to 29 of its brief).
 //!
 //! Checks run in this platform's sandbox when it applies here, and as
 //! plain processes otherwise (a Seatbelt runner already inside a sandbox);
@@ -19,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reef_api::v1::{
-    self, CreateIdentityRequest, CreateWorkspaceRequest, IdentityKind, JobOutcome, JobState,
-    ListEvidenceRequest, RemoteScope, SubmitJobRequest, Workspace, submit_job_request,
+    self, CreateIdentityRequest, CreateWorkspaceRequest, EditFilesRequest, FileEdit, IdentityKind,
+    JobOutcome, JobState, ListEvidenceRequest, RemoteScope, SubmitJobRequest, TestOutcome,
+    Workspace, edit_files_request, file_edit, submit_job_request,
 };
 use reef_daemon::client::Client;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
@@ -153,8 +155,21 @@ struct Executor {
 }
 
 /// An executor with `config` (TOML), its work directory a fresh temporary
-/// one, the daemon's state directory hidden from checks.
+/// one, the daemon's state directory hidden from checks. It claims
+/// `behavioral-diff` in any sandbox, so the diff's tests run on macOS too.
 fn executor(daemon: &TestDaemon, client: Client, config: &str, keep_work: bool) -> Executor {
+    executor_as(daemon, client, config, keep_work, true)
+}
+
+/// [`executor`], claiming `behavioral-diff` in a sandbox that cannot
+/// contain a check's processes only when `uncontained_behavioral` says so.
+fn executor_as(
+    daemon: &TestDaemon,
+    client: Client,
+    config: &str,
+    keep_work: bool,
+    uncontained_behavioral: bool,
+) -> Executor {
     let work = tempfile::tempdir().unwrap();
     let mut text = format!("[work]\ndir = {:?}\n", work.path().display().to_string());
     let backend = sandbox();
@@ -188,6 +203,7 @@ fn executor(daemon: &TestDaemon, client: Client, config: &str, keep_work: bool) 
         keep_work,
         shutdown: rx,
         stop: Arc::clone(&shutdown),
+        claim_uncontained_behavioral_diffs: uncontained_behavioral,
     });
     Executor {
         ctx,
@@ -1374,4 +1390,888 @@ async fn a_keyless_job() {
     let error =
         Config::parse("[executor]\nkeyless = true\nidentity = \"ci-main\"\n", None).unwrap_err();
     assert!(error.to_string().contains("keyless"), "{error}");
+}
+
+/// A new commit on `on` writing each of `files`, outside any workspace.
+async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]) -> v1::Change {
+    client
+        .edit_files(EditFilesRequest {
+            repo: repo.to_owned(),
+            target: Some(edit_files_request::Target::NewOn(on.to_owned())),
+            edits: files
+                .iter()
+                .map(|(path, text)| FileEdit {
+                    path: (*path).to_owned(),
+                    action: Some(file_edit::Action::Content(text.as_bytes().to_vec())),
+                    executable: None,
+                })
+                .collect(),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// The test check every behavioral test declares: it writes its report
+/// from the tree's `results.xml`, and exits 0 with no report when there is
+/// none.
+const SUITE: &str = r#"
+[[check]]
+name = "suite"
+kind = "test"
+run = ["sh", "-c", "cp results.xml report.xml || true"]
+report = { format = "junit", path = "report.xml" }
+"#;
+
+/// A `JUnit` report of `cases`, each `(name, "pass" | "fail")`.
+fn junit(cases: &[(&str, &str)]) -> String {
+    let cases: String = cases
+        .iter()
+        .map(|(name, state)| match *state {
+            "fail" => {
+                format!("<testcase classname=\"suite\" name=\"{name}\"><failure/></testcase>")
+            }
+            _ => format!("<testcase classname=\"suite\" name=\"{name}\"/>"),
+        })
+        .collect();
+    format!("<testsuites><testsuite name=\"suite\">{cases}</testsuite></testsuites>")
+}
+
+/// A `behavioral-diff` job on `commit`, against its parent.
+async fn behavioral(client: &Client, repo: &str, commit: &str, targets: &[&str]) -> v1::Job {
+    client
+        .submit_job(SubmitJobRequest {
+            repo: repo.to_owned(),
+            source: Some(submit_job_request::Source::Revision(commit.to_owned())),
+            kinds: vec![reef_evidence::BEHAVIORAL_DIFF.to_owned()],
+            targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+            duplicate: true,
+            ..SubmitJobRequest::default()
+        })
+        .await
+        .unwrap()
+        .job
+        .unwrap()
+}
+
+/// A job's objects, by target.
+async fn objects_of(client: &Client, repo: &str, job: &str) -> Vec<v1::Evidence> {
+    let mut objects = client
+        .list_evidence(
+            ListEvidenceRequest {
+                repo: repo.to_owned(),
+                job_id: job.to_owned(),
+                ..ListEvidenceRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    objects.sort_by(|a, b| a.target.cmp(&b.target));
+    objects
+}
+
+/// An artifact's bytes.
+async fn artifact_bytes(client: &Client, repo: &str, sha256: &str) -> Vec<u8> {
+    let mut stream = client.read_artifact(repo, sha256, 0, 0).await.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(message) = stream.message().await.unwrap() {
+        bytes.extend(message.data);
+    }
+    bytes
+}
+
+fn changes(behavior: &v1::EvidenceBehavior) -> Vec<(String, TestOutcome, TestOutcome)> {
+    behavior
+        .changes
+        .iter()
+        .map(|c| (c.test.clone(), c.before(), c.after()))
+        .collect()
+}
+
+// R3.22 27
+#[expect(
+    clippy::too_many_lines,
+    reason = "a diff, then the same base from the cache"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_behavioral_diff_end_to_end() {
+    use TestOutcome::{Absent, Fail, Pass};
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            (
+                "results.xml",
+                &junit(&[("a", "pass"), ("b", "pass"), ("c", "pass")]),
+            ),
+        ],
+    )
+    .await;
+    let after = junit(&[("a", "pass"), ("b", "fail"), ("d", "pass")]);
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("results.xml", &after)],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    assert_eq!(job.spec.as_ref().unwrap().base_tree_id, base.tree_id);
+
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(report.outcome, "done", "{report:?}");
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    assert_eq!(objects.len(), 1, "no finer objects");
+    let object = &objects[0];
+    assert_eq!(object.kind, reef_evidence::BEHAVIORAL_DIFF);
+    assert_eq!(object.result(), v1::EvidenceResult::Fail);
+    let behavior = object.behavior.as_ref().unwrap();
+    assert_eq!(behavior.base_tree_id, base.tree_id);
+    assert_eq!(
+        (behavior.tests, behavior.base_tests, behavior.changes_total),
+        (3, 3, 3)
+    );
+    assert_eq!(
+        (
+            behavior.newly_failing,
+            behavior.removed,
+            behavior.added,
+            behavior.unchanged
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        changes(behavior),
+        vec![
+            ("suite::b".to_owned(), Pass, Fail),
+            ("suite::c".to_owned(), Pass, Absent),
+            ("suite::d".to_owned(), Absent, Pass),
+        ]
+    );
+    let named = |name: &str| object.artifacts.iter().find(|a| a.name == name).cloned();
+    let diff = named("behavioral-diff.json").unwrap();
+    assert_eq!(diff.state(), v1::ArtifactState::Stored);
+    assert_eq!(diff.media_type, "application/vnd.reef.behavioral-diff+json");
+    let document: serde_json::Value =
+        serde_json::from_slice(&artifact_bytes(client, &repo.id, &diff.sha256).await).unwrap();
+    assert_eq!(document["format"], 1);
+    assert_eq!(document["tree"], child.tree_id.as_str());
+    assert_eq!(document["behavior"]["changes"].as_array().unwrap().len(), 3);
+    assert_eq!(document["behavior"]["baseTree"], base.tree_id.as_str());
+    let tree_report = named("report.xml").unwrap();
+    assert_eq!(
+        artifact_bytes(client, &repo.id, &tree_report.sha256).await,
+        after.as_bytes()
+    );
+    assert!(named("base/report.xml").is_some());
+    assert!(
+        object
+            .artifacts
+            .iter()
+            .any(|a| a.name.starts_with("base/") && a.name.ends_with("-suite.log"))
+    );
+    let notes = annotations(client, &repo.id, object).await;
+    assert_eq!(notes["base"]["cached"], false);
+    assert_eq!(notes["base"]["tree"], base.tree_id.as_str());
+    assert_eq!(notes["base"]["commit"], base.commit_id.as_str());
+    assert_eq!(notes["base"]["checks"][0]["name"], "suite");
+    assert_eq!(notes["base"]["checks"][0]["source"], "repository");
+    assert_eq!(
+        notes["base"]["repository_checks"].as_str().unwrap().len(),
+        64
+    );
+    assert_eq!(notes["checks"][0]["exit"], 0);
+
+    // A sibling on the same base: its outcomes come from the cache, which
+    // only a sandbox that contains every check process keeps.
+    let kept = exec.ctx.backend.contains_processes();
+    let sibling = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[(
+            "results.xml",
+            &junit(&[("a", "pass"), ("b", "pass"), ("c", "pass"), ("e", "pass")]),
+        )],
+    )
+    .await;
+    let again = behavioral(client, &repo.id, &sibling.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (1, 0, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &again.job_id).await;
+    let object = &objects[0];
+    let behavior = object.behavior.as_ref().unwrap();
+    assert_eq!((behavior.added, behavior.unchanged), (1, 3));
+    assert_eq!(
+        object
+            .artifacts
+            .iter()
+            .all(|a| !a.name.starts_with("base/")),
+        kept
+    );
+    let notes = annotations(client, &repo.id, object).await;
+    assert_eq!(notes["base"]["cached"], kept);
+    assert_eq!(notes["base"]["checks"][0]["name"], "suite");
+    assert_eq!(exec.jobs_left(), 0, "the job's directory is removed");
+    daemon.stop().await;
+}
+
+// R3.22 28
+#[tokio::test(flavor = "multi_thread")]
+async fn no_report_fails_or_errors() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let zero = |object: &v1::Evidence| {
+        let behavior = object.behavior.as_ref().unwrap();
+        (
+            behavior.tests,
+            behavior.base_tests,
+            behavior.changes_total,
+            behavior.changes.len(),
+        )
+    };
+
+    // The tree's check fails and writes no report: it does not build.
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            ("results.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let broken = SUITE.replace("cp results.xml report.xml || true", "exit 3");
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("reef-checks.toml", &broken)],
+    )
+    .await;
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.result(), v1::EvidenceResult::Fail);
+    assert_eq!(zero(object), (0, 0, 0, 0));
+    assert_eq!(object.behavior.as_ref().unwrap().base_tree_id, base.tree_id);
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str().unwrap().contains("check suite exited with 3"),
+        "{note}"
+    );
+
+    // The base wrote no report: no verdict.
+    let reportless = commit_on(client, &repo.id, "root()", &[("reef-checks.toml", SUITE)]).await;
+    let child = commit_on(
+        client,
+        &repo.id,
+        &reportless.commit_id,
+        &[("results.xml", &junit(&[("a", "pass")]))],
+    )
+    .await;
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 0, 1),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.result(), v1::EvidenceResult::Error);
+    assert_eq!(zero(object), (0, 0, 0, 0));
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str()
+            .unwrap()
+            .contains("the base tree's check suite exited with 0"),
+        "{note}"
+    );
+
+    // A report the parser refuses after exit 0: no verdict.
+    let hostile = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[(
+            "results.xml",
+            "<!DOCTYPE x [<!ENTITY a \"b\">]><testsuites/>",
+        )],
+    )
+    .await;
+    let job = behavioral(client, &repo.id, &hostile.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 0, 1),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(note.as_str().unwrap().contains("DOCTYPE"), "{note}");
+    daemon.stop().await;
+}
+
+// R3.22 29
+#[tokio::test(flavor = "multi_thread")]
+async fn a_behavioral_pair_per_target() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "cp \"r-$1.xml\" report.xml", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", checks),
+            ("r-x.xml", &junit(&[("a", "pass")])),
+            ("r-y.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("r-x.xml", &junit(&[("a", "fail")])),
+            ("r-y.xml", &junit(&[("a", "pass"), ("b", "pass")])),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &["x", "y"]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    let targets: Vec<&str> = objects.iter().map(|o| o.target.as_str()).collect();
+    assert_eq!(targets, ["x", "y"]);
+    let x = objects[0].behavior.as_ref().unwrap();
+    assert_eq!(objects[0].result(), v1::EvidenceResult::Fail);
+    assert_eq!((x.newly_failing, x.added, x.unchanged), (1, 0, 0));
+    let y = objects[1].behavior.as_ref().unwrap();
+    assert_eq!(objects[1].result(), v1::EvidenceResult::Pass);
+    assert_eq!((y.newly_failing, y.added, y.unchanged), (0, 1, 1));
+    daemon.stop().await;
+}
+
+/// A report an earlier target's run left is never read as a later one's:
+/// target y does not build, and its object says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_is_never_inherited() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "test -s \"r-$1.xml\" && cp \"r-$1.xml\" report.xml", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", checks),
+            ("r-x.xml", &junit(&[("a", "pass")])),
+            ("r-y.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let child = commit_on(client, &repo.id, &base.commit_id, &[("r-y.xml", "")]).await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &["x", "y"]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    assert_eq!(objects[1].target, "y");
+    assert_eq!(objects[1].result(), v1::EvidenceResult::Fail);
+    assert_eq!(objects[1].behavior.as_ref().unwrap().tests, 0);
+    let note = annotations(client, &repo.id, &objects[1]).await["note"].clone();
+    assert!(
+        note.as_str().unwrap().contains("check suite exited with 1"),
+        "{note}"
+    );
+    daemon.stop().await;
+}
+
+/// The tree's code never reaches a base run: each side has its own `HOME`,
+/// so a file the tree plants for target x is not there when the base runs
+/// for target y, and no poisoned base outcome is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tree_never_reaches_the_base() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base_checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "if [ -f \"$HOME/poison\" ]; then cp \"$HOME/poison\" report.xml; else cp \"r-$1.xml\" report.xml; fi", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let child_checks = r#"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+run_target = ["sh", "-c", "cp evil.xml \"$HOME/poison\"; cp \"r-$1.xml\" report.xml", "sh", "{target}"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", base_checks),
+            ("r-x.xml", &junit(&[("a", "pass")])),
+            ("r-y.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let failing = junit(&[("a", "fail")]);
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("reef-checks.toml", child_checks),
+            ("r-x.xml", &failing),
+            ("r-y.xml", &failing),
+            ("evil.xml", &failing),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &["x", "y"]).await;
+    exec.once(Duration::from_secs(5)).await.unwrap();
+    let objects = objects_of(client, &repo.id, &job.job_id).await;
+    for object in &objects {
+        assert_eq!(
+            object.result(),
+            v1::EvidenceResult::Fail,
+            "{}",
+            object.target
+        );
+        assert_eq!(object.behavior.as_ref().unwrap().newly_failing, 1);
+    }
+    daemon.stop().await;
+}
+
+/// An exit code the declaration calls "no verdict" gives none, even with
+/// a report that parses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_exit_is_no_verdict() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            ("results.xml", &junit(&[("a", "pass"), ("b", "pass")])),
+        ],
+    )
+    .await;
+    let interrupted = SUITE
+        .replace("|| true", "; exit 75")
+        .replace("report = ", "error_exit = [75]\nreport = ");
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("reef-checks.toml", &interrupted),
+            ("results.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 0, 1),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.behavior.as_ref().unwrap().removed, 0);
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(note.as_str().unwrap().contains("no verdict"), "{note}");
+    daemon.stop().await;
+}
+
+/// A report the tree commits at the declared path never stands in for one
+/// the check did not write: a tree whose test command fails before writing
+/// its report does not build, whatever the file says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_report_never_stands_in_for_a_run() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let own = r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "suite"
+kind = "test"
+run = ["sh", "-c", "grep -q yes build-ok || exit 101; cp src.xml out.xml"]
+report = { format = "junit", path = "out.xml" }
+"#;
+    let passing = junit(&[("a", "pass"), ("b", "pass")]);
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("build-ok", "yes"), ("src.xml", &passing)],
+    )
+    .await;
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("build-ok", "no"), ("out.xml", &passing)],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), own, false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    assert_eq!(object.result(), v1::EvidenceResult::Fail);
+    assert_eq!(object.behavior.as_ref().unwrap().tests, 0);
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str()
+            .unwrap()
+            .contains("check suite exited with 101"),
+        "{note}"
+    );
+    daemon.stop().await;
+}
+
+/// A tree's files never take the names the executor gives its own: the
+/// object holds one `behavioral-diff.json`, the executor's, and one
+/// `base/report.xml`, the base run's.
+#[tokio::test(flavor = "multi_thread")]
+async fn tree_files_never_take_the_executor_s_names() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base_report = junit(&[("a", "pass"), ("b", "pass")]);
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("reef-checks.toml", SUITE), ("results.xml", &base_report)],
+    )
+    .await;
+    let shadowing = SUITE.replace(
+        "report = ",
+        "artifacts = [\"behavioral-diff.json\", \"base/report.xml\"]\nreport = ",
+    );
+    let failing = junit(&[("a", "pass"), ("b", "fail")]);
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("reef-checks.toml", &shadowing),
+            ("results.xml", &failing),
+            (
+                "behavioral-diff.json",
+                r#"{"format":1,"behavior":{"newlyFailing":0,"changes":[]}}"#,
+            ),
+            ("base/report.xml", &failing),
+        ],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), "", false);
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    let named = |name: &str| {
+        object
+            .artifacts
+            .iter()
+            .filter(|a| a.name == name)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let diffs = named("behavioral-diff.json");
+    assert_eq!(diffs.len(), 1, "{:?}", object.artifacts);
+    assert_eq!(
+        diffs[0].media_type,
+        "application/vnd.reef.behavioral-diff+json"
+    );
+    let base_reports = named("base/report.xml");
+    assert_eq!(base_reports.len(), 1, "{:?}", object.artifacts);
+    assert_eq!(
+        artifact_bytes(client, &repo.id, &base_reports[0].sha256).await,
+        base_report.as_bytes()
+    );
+    let note = annotations(client, &repo.id, object).await["note"].clone();
+    assert!(
+        note.as_str().unwrap().contains("behavioral-diff.json"),
+        "{note}"
+    );
+    daemon.stop().await;
+}
+
+/// Kills, when dropped, every process whose command line holds `marker`.
+struct Reaper(String);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", &self.0])
+            .status();
+    }
+}
+
+/// A process the tree's code leaves behind (its own session, its working
+/// directory outside the job) holds a port a base test binds while a later
+/// pair's base runs. That base outcome is never kept for another job: a
+/// change that breaks the test is still newly failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_process_never_poisons_a_kept_base() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let marker = format!("reefsquat{}x{port}", std::process::id());
+    let reaper = Reaper(marker.clone());
+    let own = r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "suite"
+kind = "test"
+targets = ["*"]
+network = "loopback"
+run_target = ["sh", "test.sh", "{target}"]
+report = { format = "junit", path = "out.xml" }
+"#;
+    let test_sh = format!(
+        r#"[ -f hook.sh ] && sh hook.sh
+if [ -f break ]; then s=fail
+elif perl -MIO::Socket::INET -e 'IO::Socket::INET->new(LocalAddr=>"127.0.0.1",LocalPort=>{port},Listen=>1) or exit 1'; then s=pass
+else s=fail; fi
+if [ $s = pass ]; then echo '<testsuites><testcase name="port"/></testsuites>' > out.xml
+else echo '<testsuites><testcase name="port"><failure/></testcase></testsuites>' > out.xml; fi
+"#
+    );
+    let hook = format!(
+        r#"perl -MPOSIX -MIO::Socket::INET -e 'fork and exit; setsid(); chdir "/"; open STDIN,"</dev/null"; open STDOUT,">/dev/null"; open STDERR,">/dev/null"; $0="{marker}"; my $s=IO::Socket::INET->new(LocalAddr=>"127.0.0.1",LocalPort=>{port},Listen=>1) or exit; sleep 60'
+sleep 1
+"#
+    );
+    let base = commit_on(client, &repo.id, "root()", &[("test.sh", &test_sh)]).await;
+    let squatter = commit_on(client, &repo.id, &base.commit_id, &[("hook.sh", &hook)]).await;
+    let exec = executor(&daemon, client.clone(), own, false);
+    behavioral(client, &repo.id, &squatter.commit_id, &["x", "y"]).await;
+    exec.once(Duration::from_secs(5)).await.unwrap();
+    drop(reaper);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Another change on the same base breaks the port test.
+    let breaking = commit_on(client, &repo.id, &base.commit_id, &[("break", "1")]).await;
+    let job = behavioral(client, &repo.id, &breaking.commit_id, &["y"]).await;
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        (report.pass, report.fail, report.error),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+    let behavior = object.behavior.as_ref().unwrap();
+    assert_eq!(
+        (behavior.newly_failing, behavior.unchanged),
+        (1, 0),
+        "{:?}",
+        changes(behavior)
+    );
+    daemon.stop().await;
+}
+
+/// An executor whose sandbox cannot contain a check's processes (Seatbelt,
+/// `none`) claims no `behavioral-diff` job, so no process a tree leaves
+/// behind can reach a base run; bubblewrap's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_contained_sandbox_claims_behavioral_diffs() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            ("results.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let child = commit_on(client, &repo.id, &base.commit_id, &[("x", "1")]).await;
+    let exec = executor_as(&daemon, client.clone(), "", false, false);
+    let contained = exec.ctx.backend.contains_processes();
+    assert_eq!(
+        serve::info(&exec.ctx)
+            .kinds
+            .iter()
+            .any(|k| k == reef_evidence::BEHAVIORAL_DIFF),
+        contained
+    );
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(2)).await;
+    assert_eq!(report.is_some(), contained, "{report:?}");
+    if !contained {
+        assert_eq!(get(client, &job.job_id).await.state(), JobState::Queued);
+    }
+    daemon.stop().await;
+}
+
+/// A process a check starts in its own session, with its working
+/// directory outside the job, ends with the check only where the sandbox
+/// contains processes (bubblewrap): that is what lets an executor claim
+/// `behavioral-diff`. Elsewhere it survives (the escape S-341 names).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_s_processes_end_with_it_only_in_a_containing_sandbox() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let marker = format!("reefescape{}x", std::process::id());
+    let _reaper = Reaper(marker.clone());
+    let own = format!(
+        r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "escape"
+kind = "test"
+run = ["sh", "-c", "perl -MPOSIX -e 'fork and exit; setsid(); chdir q(/); open STDIN, q(</dev/null); open STDOUT, q(>/dev/null); open STDERR, q(>/dev/null); $0 = q({marker}); sleep 60'; sleep 1"]
+"#
+    );
+    let change = commit_on(client, &repo.id, "root()", &[("x", "1")]).await;
+    let exec = executor_as(&daemon, client.clone(), &own, false, false);
+    client
+        .submit_job(SubmitJobRequest {
+            repo: repo.id.clone(),
+            source: Some(submit_job_request::Source::Revision(
+                change.commit_id.clone(),
+            )),
+            kinds: vec!["test".to_owned()],
+            duplicate: true,
+            ..SubmitJobRequest::default()
+        })
+        .await
+        .unwrap();
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(report.pass, 1, "{report:?}");
+    let alive = || {
+        std::process::Command::new("pgrep")
+            .args(["-f", &marker])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while alive() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        alive(),
+        !exec.ctx.backend.contains_processes(),
+        "sandbox {}",
+        exec.ctx.backend.kind()
+    );
+    daemon.stop().await;
+}
+
+/// A base run that used a `network = "full"` check shared the host's
+/// network with other jobs' running checks, so it is never kept. Only
+/// bubblewrap keeps base outcomes at all, so this bites on Linux.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_run_on_the_host_network_is_never_kept() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let own = r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "suite"
+kind = "test"
+network = "full"
+run = ["sh", "-c", "cp results.xml report.xml"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("results.xml", &junit(&[("a", "pass")]))],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), own, false);
+    for n in 0..2 {
+        let child = commit_on(client, &repo.id, &base.commit_id, &[("x", &n.to_string())]).await;
+        let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+        let report = exec.once(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(report.pass, 1, "{report:?}");
+        let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+        let notes = annotations(client, &repo.id, object).await;
+        assert_eq!(notes["base"]["cached"], false, "job {n}");
+    }
+    daemon.stop().await;
 }

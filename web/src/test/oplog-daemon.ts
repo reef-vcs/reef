@@ -4,10 +4,18 @@
 // time, concurrent heads, and a garbage collection that renames every id.
 // Pre-GC ids still answer `GetOperation`; a walk from one, or a token pinned
 // before the GC, fails with `OPERATION_LOG_REWRITTEN`, as the daemon's do.
+// `UndoOperation` answers what the test sets (R3.47), and the identity
+// service serves the default identity and its passkeys.
 import { clone, create } from "@bufbuild/protobuf";
 import { timestampFromMs, timestampMs } from "@bufbuild/protobuf/wkt";
 import { Code, createRouterTransport } from "@connectrpc/connect";
 import type { Connection } from "../api/connection";
+import {
+  GetIdentityResponseSchema,
+  IdentityService,
+  ListPasskeysResponseSchema,
+  type Passkey,
+} from "../gen/reef/api/v1/identity_pb";
 import {
   GetOperationResponseSchema,
   ListOperationsResponseSchema,
@@ -15,9 +23,12 @@ import {
   OperationSchema,
   OperationService,
   SnapshotKind,
+  UndoOperationResponseSchema,
   type GetOperationRequest,
   type ListOperationsRequest,
   type Operation,
+  type UndoOperationRequest,
+  type UndoOperationResponse,
 } from "../gen/reef/api/v1/operations_pb";
 import {
   GetRepositoryResponseSchema,
@@ -25,6 +36,7 @@ import {
   RepositoryService,
 } from "../gen/reef/api/v1/repositories_pb";
 import { daemonError } from "./fakes";
+import { person } from "./identity-daemon";
 
 export const REPO = "a3dda866c7e8f343";
 export const T = Date.UTC(2026, 10, 1, 12, 0, 0);
@@ -76,6 +88,12 @@ export class FakeOplog {
   /** Each page holds at most this many operations (the daemon may answer short). */
   pageCap = 1000;
   failList: Error | undefined;
+  /** The default identity's live passkeys. */
+  passkeys: Passkey[] = [];
+  readonly identity = person("ann");
+  readonly undoCalls: UndoOperationRequest[] = [];
+  /** What `UndoOperation` answers, or throws. */
+  undo: UndoOperationResponse | Error = create(UndoOperationResponseSchema, {});
 
   constructor(readonly repo: string = REPO) {
     this.rootId = "0".repeat(16);
@@ -155,7 +173,16 @@ export class FakeOplog {
             repository: create(RepositorySchema, { id: this.repo, root: "/src/reef" }),
           }),
       });
+      service(IdentityService, {
+        getIdentity: () => create(GetIdentityResponseSchema, { identity: this.identity }),
+        listPasskeys: () => create(ListPasskeysResponseSchema, { passkeys: this.passkeys }),
+      });
       service(OperationService, {
+        undoOperation: (request) => {
+          this.undoCalls.push(request);
+          if (this.undo instanceof Error) throw this.undo;
+          return this.undo;
+        },
         listOperations: async (request) => {
           this.listCalls.push(request);
           if (this.failList) throw this.failList;

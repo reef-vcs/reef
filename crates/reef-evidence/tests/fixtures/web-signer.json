@@ -7,7 +7,9 @@
     "identity": "alice",
     "identityId": "idn_8f3a0c2d91e4b675",
     "kind": "signoff",
+    "operation": "39d46466dfed7972e2606e3c484d640889129191cf3649f1439b4eba83bce13aa5ff67e1aeac9b7e19e705e6d1a209546dfcf18d4a2e0f0bed6492044393f8bf",
     "passkey": "pk_0123456789abcdef",
+    "repo": "a3dda866c7e8f343",
     "result": "pass",
     "seed": "Xl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl4=",
     "session": "ses_41c9e07ab2d35f18",
@@ -31,5 +33,6 @@
       "sha256": "fb059573025d094f3d2a141b8e4e8ae2a704ce69847402150f5877b5456173f2",
       "target": "web/src/sign \"ü\" \\ ✓"
     }
-  ]
+  ],
+  "undoChallenge": "RYpiQWOU3t1V6NRDKXICjxwerne_G9F4xf0ZDvwEeUA"
 }

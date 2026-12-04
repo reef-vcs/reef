@@ -63,6 +63,17 @@ const MAX_DISPLAY_NAME_BYTES: usize = 128;
 /// The longest email, in bytes.
 const MAX_EMAIL_BYTES: usize = 254;
 
+/// [`IdentityError::PresenceRequired`]'s message.
+fn presence_required(identity: &str, has_passkey: bool) -> String {
+    if has_passkey {
+        format!(
+            "undoing an operation from the web UI needs a touch of one of {identity}'s passkeys"
+        )
+    } else {
+        format!("{identity} has no passkey; undoing an operation from the web UI needs one")
+    }
+}
+
 /// Why an identity request, or the start of the identity state, failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -270,12 +281,21 @@ pub enum IdentityError {
         /// The change.
         what: &'static str,
     },
+    /// A web undo with no touch, or by an identity with no passkey:
+    /// `PASSKEY_REQUIRED` (R3.47).
+    #[error("{}", presence_required(.identity, *.has_passkey))]
+    PresenceRequired {
+        /// The identity's name.
+        identity: String,
+        /// Whether it has a live passkey.
+        has_passkey: bool,
+    },
     /// A passkey ceremony that failed a check:
     /// `PASSKEY_ASSERTION_INVALID` (R3.43).
     #[error("the passkey's {check} check failed: {message}")]
     PasskeyInvalid {
         /// `type`, `challenge`, `origin`, `rp`, `flags`, `signature`,
-        /// `counter` or `passkey`.
+        /// `counter`, `spent` (R3.47) or `passkey`.
         check: &'static str,
         /// What was found.
         message: String,
@@ -410,6 +430,7 @@ impl Classify for IdentityError {
             | Self::Unmatched { .. }
             | Self::SigstoreUnavailable { .. }
             | Self::PasskeyRequired { .. }
+            | Self::PresenceRequired { .. }
             | Self::TooManyPasskeys { .. }
             | Self::ApprovalEnded { .. }
             | Self::TooManyApprovals { .. } => ErrorKind::Conflict,
@@ -533,6 +554,9 @@ impl Advise for IdentityError {
             Self::PasskeyRequired { .. } => Advice::hint(
                 "Approve it with one of the identity's passkeys in the web UI. A passkey that is lost is replaced after a reset on the daemon's machine: reef identity passkey reset <identity>.",
             ),
+            Self::PresenceRequired { .. } => Advice::hint(
+                "Touch one of your passkeys when the page asks. With none, add one on the web UI's Passkeys page, or run `reef undo <op>` in a terminal.",
+            ),
             Self::PasskeyInvalid { check, .. } => Advice::hint(match *check {
                 "challenge" => {
                     "Start the ceremony again from the web UI: a registration challenge is single use, lasts 5 minutes and belongs to the session that started it, and an approval's challenge is its own."
@@ -545,6 +569,9 @@ impl Advise for IdentityError {
                 }
                 "counter" => {
                     "The passkey's sign count did not go up, as a cloned authenticator's would not: check the passkey, and remove it if it is not yours alone."
+                }
+                "spent" => {
+                    "This passkey keeps no sign count, as synced passkeys do, and has approved undoing this operation already; run `reef undo <op>` in a terminal to undo it again."
                 }
                 "passkey" => {
                     "Use a live passkey of the identity: `reef identity passkey list` lists them."
@@ -727,6 +754,16 @@ impl IdentityError {
             Self::PasskeyRequired { identity, .. } => (
                 reason::PASSKEY_REQUIRED,
                 vec![("identity", identity.clone())],
+            ),
+            Self::PresenceRequired {
+                identity,
+                has_passkey,
+            } => (
+                reason::PASSKEY_REQUIRED,
+                vec![
+                    ("identity", identity.clone()),
+                    ("has_passkey", has_passkey.to_string()),
+                ],
             ),
             Self::PasskeyInvalid { check, .. } => (
                 reason::PASSKEY_ASSERTION_INVALID,

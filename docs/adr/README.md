@@ -118,3 +118,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0104](0104-conflict-view.md) | The conflict view: one page over R3.25's read, and a person's conflict writes through the web listener | accepted |
 | [0105](0105-behavioral-diff-evidence.md) | Behavioral diff evidence: a base tree per job, outcomes parsed from a declared JUnit report, the diff signed in the predicate's behavior and counted only against the evaluation's base | accepted |
 | [0106](0106-evidence-across-edits.md) | Evidence and sign-offs across an edit: a change's earlier versions count where its own tree is judged when its diff is unchanged, by the destination's rules | accepted |
+| [0107](0107-landed-history-and-web-undo.md) | Landed history and undo in the web UI: the destination's history at the scrubbed operation, and an undo through the web listener with a passkey touch | accepted |
