@@ -56,8 +56,14 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     let advice = AdviceCtx::new(&scope);
     let destination = args.to.clone().unwrap_or_default();
     let commit_of = |revision: String| async {
+        // A full commit id is sent as it is: as a revision, a bookmark or
+        // tag of that name would win over it.
+        if is_full_id(&revision) {
+            return Ok(revision);
+        }
         ctx.call(ctx.client.get_change(GetChangeRequest {
             repo: scope.repo_id.clone(),
+            workspace: scope.workspace_id(),
             revision,
             skip_snapshot: true,
             ..GetChangeRequest::default()
@@ -93,6 +99,14 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     .map_err(|error| conflicted(&advice, error, &destination, &commits))?;
     let reverted = Reverted::from(&response);
     ctx.out.done(&reverted, &line(&reverted))
+}
+
+/// A full commit id in lowercase hex: SHA-1's 40 digits or SHA-256's 64.
+fn is_full_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64)
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// A revert that conflicts: the daemon's hint, and `next` a workspace on
@@ -194,6 +208,15 @@ mod tests {
             line(&reverted(2, None)),
             "Reverted 2 commits as zyxwvutsrqpo; propose it with `reef propose zyxwvutsrqpo`."
         );
+    }
+
+    #[test]
+    fn only_a_full_id_is_sent_unresolved() {
+        assert!(is_full_id(&"ab".repeat(20)));
+        assert!(is_full_id(&"0f".repeat(32)));
+        for revision in ["main~1", "abcdef012345", &"AB".repeat(20), &"ab".repeat(21)] {
+            assert!(!is_full_id(revision), "{revision}");
+        }
     }
 
     // R3.47 test 47: a conflicted revert's next is a workspace on the

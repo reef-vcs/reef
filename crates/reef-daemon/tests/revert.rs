@@ -807,7 +807,7 @@ async fn a_crash_after_the_revert_is_finished_at_start() {
             .unwrap();
             let mut meta = reef_lib::jj::OpMeta::new(
                 reef_lib::jj::OpKind::Revert,
-                "reef: revert 1 commits onto main",
+                "reef: revert 1 commit onto main",
             );
             meta.transitions = vec![record];
             jj.revert_on(&plan, "Revert \"A\"\n", &meta)

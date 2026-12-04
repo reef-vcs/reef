@@ -282,6 +282,18 @@ pub async fn on_destination(
                 return Ok(found);
             }
         }
+        // A side branch's commit is an ancestor too: once no wanted commit
+        // is under `at`, none is further down the path.
+        let mut under = false;
+        for id in &left {
+            if index.is_ancestor(id, at.id()).await? {
+                under = true;
+                break;
+            }
+        }
+        if !under {
+            break false;
+        }
         walked += 1;
         if walked >= MAX_WALK {
             break true;

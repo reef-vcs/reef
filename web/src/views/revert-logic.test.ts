@@ -5,6 +5,7 @@ import type { Change } from "../gen/reef/api/v1/changes_pb";
 import type { ChangeExplanation } from "../gen/reef/api/v1/history_pb";
 import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import { change, explanation, landing } from "../test/landed-daemon";
+import { CAP } from "./landed-logic";
 import type { LandedRead } from "./landed-model";
 import type { LandedParams } from "./landed-route";
 import { conflictedPaths, revertOffers, revertRequest } from "./revert-logic";
@@ -82,6 +83,20 @@ describe("revertOffers", () => {
       head: alone.commitId,
       offers: [{ words: "Revert this change", commits: [upper.commitId] }],
     });
+  });
+
+  it("a group cut by the page's cap offers no group revert", () => {
+    const filler = Array.from({ length: CAP - 3 }, (_, i) => change(0x1000 + i));
+    const capped: LandedRead = {
+      ...held,
+      entries: [alone, ...filler, upper, lower],
+      older: { token: "", at: "" },
+    };
+    expect(capped.entries).toHaveLength(CAP);
+    const offered = revertOffers(capped, params(upper));
+    expect(offered.kind === "offers" && offered.offers.map((offer) => offer.words)).toEqual([
+      "Revert this change",
+    ]);
   });
 
   it("a commit from outside Reef offers the commit", () => {

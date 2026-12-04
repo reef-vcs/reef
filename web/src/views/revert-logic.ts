@@ -19,7 +19,7 @@ import {
 import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import { revertChallenge } from "../sign/key";
 import { assert, Refused } from "../sign/passkey";
-import { landedRows } from "./landed-logic";
+import { CAP, landedRows } from "./landed-logic";
 import type { LandedRead } from "./landed-model";
 import type { LandedParams } from "./landed-route";
 
@@ -84,8 +84,9 @@ export function revertOffers(read: LandedRead, params: LandedParams): RevertOffe
   if (before?.kind === "together") {
     const members = rows.slice(start, start + before.count);
     // A group whose oldest loaded commit is the page's last, with older
-    // pages unread, may have more members than the page holds.
-    const cut = Boolean(read.older.token) && members.at(-1) === rows.at(-1);
+    // pages unread or the page at its cap, may have more members than it holds.
+    const cut =
+      (Boolean(read.older.token) || read.entries.length >= CAP) && members.at(-1) === rows.at(-1);
     if (!cut && members.some((member) => member === row)) {
       offers.push({
         words: `Revert the ${before.count} changes landed together`,
