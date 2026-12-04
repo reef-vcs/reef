@@ -189,6 +189,8 @@ Each verified sign-off is its own approval: one fresh key, one touch, one statem
 
 In the web UI, **Sign off** on a change's detail panel in the smartlog signs off the change as the page shows it: kind `signoff`, result `pass`, on its tree. It asks for your passkey, then adds the sign-off and lists it with `user_verified` and whether the repository's policy pins your passkey. It is disabled, with the reason, while your identity has no passkey.
 
+A sign-off a destination's `from = "earlier"` rule carries to a later version of the change (R3.48, [policy](policy.md#across-an-edit)) still needs the presence its rule asks for, read under the destination's `[passkeys]` now, and landing from the web UI still needs a touch on the exact tree it lands.
+
 From the CLI:
 
 ```sh
@@ -202,11 +204,11 @@ The approval page names, before its buttons, the identity you sign as, the kind,
 Over the API, the CLI's steps are:
 
 1. `IdentityService.RequestApproval`, on the socket or through the web UI, with the key's DER `SubjectPublicKeyInfo`, its proof of possession (as for `IssueSessionKey`, with actor `human` and an empty session), the in-toto statement it will sign, and the revision. The daemon parses the statement as `AddEvidence` does, checks that its subject is the revision's tree, and chooses a new session for the key. The approval waits 2 minutes in the daemon's memory. An identity has at most 8 pending and the daemon holds at most 256 (`TOO_MANY_APPROVALS`).
-2. `IdentityService.GetApproval` with `wait` returns when the approval is approved, with the key's certificate, or declined, or expired. An ended approval stays readable for 2 minutes after its expiry; after that, or after a restart, it is `APPROVAL_NOT_FOUND`.
+2. `IdentityService.GetApproval` with `wait` returns when the approval is approved, with the key's certificate, or declined, or expired. An ended approval stays readable at least 2 minutes after its expiry; after that, or after a restart, it is `APPROVAL_NOT_FOUND`.
 3. `IdentityService.ResolveApproval` approves with a passkey's assertion, through the web UI only (`APPROVAL_NEEDS_WEB` on the socket), or declines, through the web UI or the socket. While an approve is being checked, every other resolution of that approval is refused with `APPROVAL_BUSY`; retry it a moment later, once the approve ends approved or pending again.
 4. `EvidenceService.AddEvidence` with the envelope the key signed and the approved revision.
 
-The approved key is certified for 2 minutes with presence `user_verified`, and its session is never renewed. It signs exactly the approved statement, added with a revision of the approved change: any other statement or change is `PRESENCE_STATEMENT_MISMATCH`. Its first evidence object spends it, and adding that object again changes nothing. Through the web UI, `AddEvidence` accepts only evidence signed by such a key.
+The approved key is certified for 2 minutes with presence `user_verified`, and its session is never renewed. It signs exactly the approved statement, added with the commit the approval named, the one the approval page showed: any other statement, change or commit is `PRESENCE_STATEMENT_MISMATCH`. The daemon holds the approval's record of that commit at least until 2 minutes after the approval expires, and never across a restart; without it the add is refused. Its first evidence object spends it, and adding that object again with the approved commit changes nothing while the daemon holds the approval. Through the web UI, `AddEvidence` accepts only evidence signed by such a key.
 
 The WebAuthn challenge is derived, not stored, so any verifier recomputes it from the certificate:
 

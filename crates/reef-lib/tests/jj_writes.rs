@@ -1577,6 +1577,137 @@ async fn tree_changes_lists_what_differs() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn version_diff_compares_the_changes_own_paths() {
+    use jj_lib::object_id::ObjectId;
+    use reef_lib::jj::land;
+
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let f = "1\n2\n3\n4\n5\n";
+    let f_first = "one\n2\n3\n4\n5\n";
+    let f_third = "1\n2\n3\n4\nfive\n";
+    let f_both = "one\n2\n3\n4\nfive\n";
+    let base = new_commit(&mut tx, &[], &[("a", "1"), ("b", "1"), ("f", f)], "base").await;
+    let b2 = new_commit(&mut tx, &[&base], &[("a", "1"), ("b", "2"), ("f", f)], "b2").await;
+    let b3 = new_commit(
+        &mut tx,
+        &[&base],
+        &[("a", "1"), ("b", "1"), ("f", f_third)],
+        "b3",
+    )
+    .await;
+    let x = new_commit(
+        &mut tx,
+        &[&base],
+        &[("a", "2"), ("b", "1"), ("f", f_first)],
+        "x",
+    )
+    .await;
+    let rebased = new_commit(
+        &mut tx,
+        &[&b2],
+        &[("a", "2"), ("b", "2"), ("f", f_first)],
+        "x",
+    )
+    .await;
+    let amended = new_commit(
+        &mut tx,
+        &[&base],
+        &[("a", "3"), ("b", "1"), ("f", f_first)],
+        "x",
+    )
+    .await;
+    let merged = new_commit(
+        &mut tx,
+        &[&b3],
+        &[("a", "2"), ("b", "1"), ("f", f_both)],
+        "x",
+    )
+    .await;
+    let kept = new_commit(
+        &mut tx,
+        &[&b3],
+        &[("a", "2"), ("b", "1"), ("f", f_first)],
+        "x",
+    )
+    .await;
+    let reverted = new_commit(
+        &mut tx,
+        &[&base],
+        &[("a", "1"), ("b", "1"), ("f", f_first)],
+        "x",
+    )
+    .await;
+    fx.commit(tx, "setup").await;
+    let repo = fx.head();
+    let paths =
+        |list: &[&str]| -> BTreeSet<String> { list.iter().map(|p| (*p).to_owned()).collect() };
+    let diff = |earlier: Commit, current: Commit, differing: bool| {
+        let repo = repo.clone();
+        async move {
+            land::version_diff(&repo, &hex(&earlier), &hex(&current), differing)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    let unchanged = diff(x.clone(), rebased.clone(), true).await;
+    assert_eq!(unchanged.edited, BTreeSet::new());
+    assert_eq!(unchanged.differing, paths(&["b"]));
+    assert_eq!(
+        unchanged.tree,
+        x.tree_ids().as_resolved().map(ObjectId::hex).unwrap()
+    );
+    assert_eq!(
+        diff(x.clone(), rebased, false).await.differing,
+        BTreeSet::new()
+    );
+    assert_eq!(diff(x.clone(), amended, false).await.edited, paths(&["a"]));
+    assert_eq!(diff(x.clone(), merged, false).await.edited, paths(&["f"]));
+    assert_eq!(diff(reverted, x.clone(), false).await.edited, paths(&["a"]));
+    assert_eq!(diff(x.clone(), kept, false).await.edited, paths(&["f"]));
+    let missing: CommitIdHex = "1".repeat(40).parse().unwrap();
+    assert!(
+        land::version_diff(&repo, &missing, &hex(&x), false)
+            .await
+            .is_err()
+    );
+}
+
+// Review of #471 (N1): past the cap on differing paths, the version is
+// still compared, and only the differing list says it was cut.
+#[tokio::test]
+async fn version_diff_cuts_the_differing_paths_past_the_cap() {
+    use reef_lib::jj::land;
+
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let names: Vec<String> = (0..=land::MAX_COMPARED_PATHS)
+        .map(|n| format!("d{}/f{n}", n / 1000))
+        .collect();
+    let many: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "1")).collect();
+    let big = new_commit(&mut tx, &[], &many, "big").await;
+    let mut with_a = many.clone();
+    with_a.push(("a", "x"));
+    let old = new_commit(&mut tx, &[&big], &with_a, "x").await;
+    let new = new_commit(&mut tx, &[], &[("a", "x")], "x").await;
+    fx.commit(tx, "setup").await;
+    let diff = land::version_diff(&fx.head(), &hex(&old), &hex(&new), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(diff.edited.is_empty(), "{:?}", diff.edited);
+    assert!(diff.differing_cut);
+    assert_eq!(diff.differing.len(), land::MAX_COMPARED_PATHS);
+    let unasked = land::version_diff(&fx.head(), &hex(&old), &hex(&new), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!unasked.differing_cut);
+}
+
 // R3.22: a behavioral diff's base is the commit's only parent and its tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_parent_names_the_base() {

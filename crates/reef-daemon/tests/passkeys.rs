@@ -30,9 +30,9 @@ use reef_api::v1::{
     DescribeChangeRequest, EditFilesRequest, EvaluatePolicyRequest, FileEdit, GetApprovalRequest,
     GetChangeRequest, IdentityKind as Kind, LandChangeRequest, LandingOutcome, LandingReason,
     LifecycleState, ListPasskeysRequest, ListTransitionsRequest, PasskeyAssertion,
-    RegisterPasskeyRequest, RemoteScope, RemovePasskeyRequest, RequestApprovalRequest,
-    ResetPasskeysRequest, ResolveApprovalRequest, RevertChangeRequest, SessionPresence,
-    StartPasskeyRegistrationRequest, TransitionActor, TransitionChangeRequest,
+    RebaseChangeRequest, RegisterPasskeyRequest, RemoteScope, RemovePasskeyRequest,
+    RequestApprovalRequest, ResetPasskeysRequest, ResolveApprovalRequest, RevertChangeRequest,
+    SessionPresence, StartPasskeyRegistrationRequest, TransitionActor, TransitionChangeRequest,
     UndoOperationRequest, edit_files_request, file_edit, resolve_approval_request,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
@@ -1337,6 +1337,106 @@ async fn presence_keys_sign_one_sign_off() {
         .unwrap();
     let signer = read.identity.unwrap().key.unwrap();
     assert_eq!(signer.presence(), SessionPresence::None);
+    daemon.stop().await;
+}
+
+// Review of #471, F1: the page showed the approval's commit, so the
+// sign-off links only to it, never to another commit of the change at the
+// same tree, whose own diff the person did not see.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_presence_key_links_only_to_the_approved_commit() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    register(&page, &mut passkey, "alice", None).await.unwrap();
+    let below = commit_on(client, &repo.id, "root()", &[("b.txt", "b\n")]).await;
+    let change = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("a.txt", "a\n"), ("b.txt", "b\n")],
+    )
+    .await;
+    let (key, statement, approved) =
+        signed_off(client, &page, &repo.id, "alice", &change, &mut passkey).await;
+    assert_eq!(approved.commit_id, change.commit_id);
+    let moved = client
+        .rebase_change(RebaseChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.change_id.clone(),
+            onto: below.commit_id.clone(),
+            skip_fetch: true,
+            ..RebaseChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(
+        (&moved.change_id, &moved.tree_id),
+        (&change.change_id, &change.tree_id)
+    );
+    assert_ne!(moved.commit_id, change.commit_id);
+
+    let envelope = sign(&statement, &key);
+    let error = client
+        .add_evidence(add_request(
+            &repo.id,
+            &moved.commit_id,
+            envelope.clone(),
+            &key,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), "PRESENCE_STATEMENT_MISMATCH");
+    assert_eq!(error.metadata()["field"], "commit");
+
+    let added = client
+        .add_evidence(add_request(&repo.id, &change.commit_id, envelope, &key))
+        .await
+        .unwrap();
+    let evidence_id = added.evidence.unwrap().evidence_id;
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    let linked: Vec<String> = conn
+        .prepare("SELECT commit_id FROM evidence_links WHERE evidence_id = ?1")
+        .unwrap()
+        .query_map([&evidence_id], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(linked, std::slice::from_ref(&change.commit_id));
+    daemon.stop().await;
+}
+
+// The approved commit is the daemon's record of the approval, which a
+// restart drops: the add is refused then, not linked to the adder's word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_presence_key_adds_nothing_once_its_approval_is_dropped() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    register(&page, &mut passkey, "alice", None).await.unwrap();
+    let change = commit_on(client, &repo.id, "root()", &[("a.txt", "a\n")]).await;
+    let (key, statement, _) =
+        signed_off(client, &page, &repo.id, "alice", &change, &mut passkey).await;
+
+    let daemon = daemon.restart().await;
+    let error = daemon
+        .client
+        .add_evidence(add_request(
+            &repo.id,
+            &change.commit_id,
+            sign(&statement, &key),
+            &key,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), "PRESENCE_STATEMENT_MISMATCH");
+    assert_eq!(error.metadata()["field"], "commit");
     daemon.stop().await;
 }
 

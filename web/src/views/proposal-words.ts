@@ -17,7 +17,9 @@ import {
 import {
   PolicyDecision,
   PolicyRuleStatus,
+  type PolicyEarlierVersion,
   type PolicyEvidenceNeed,
+  type PolicyRuleResult,
 } from "../gen/reef/api/v1/policy_pb";
 import { reverseHex, shortId } from "../ui/ids";
 import { plural } from "../ui/words";
@@ -159,4 +161,68 @@ export function heldWords(
   const reason = reasonOf(first.changeId);
   const why = reason ? ` (“${reason}”)` : "";
   return `Held: ${changeLabel(first.changeId)}${others}, below it, was ${word}${why}. It cannot land until the change below is proposed again or it moves off it.`;
+}
+
+export const EARLIER_EDIT_WORDS: Record<string, string> = {
+  rebased: "rebased since, with the same diff",
+  carried: "carried when a change below it moved, with the same diff",
+  amended: "amended since",
+  unread: "could not be compared",
+};
+
+export function carriedKinds(rules: PolicyRuleResult[], commitId: string): string[] {
+  const kinds = rules
+    .flatMap((rule) => rule.transferred)
+    .filter((transferred) => transferred.commitId === commitId)
+    .map((transferred) => transferred.kind);
+  return [...new Set(kinds)];
+}
+
+/** Why no rule took anything from an earlier version, past what its edit says. */
+const EARLIER_WHY_WORDS: Record<string, string> = {
+  condition: "a rule's condition is false",
+  error: "a rule's condition failed",
+  input: "the evaluation's input had a problem",
+};
+
+export function earlierWords(version: PolicyEarlierVersion, rules: PolicyRuleResult[]): string {
+  let edit = EARLIER_EDIT_WORDS[version.edit] ?? version.edit;
+  const first = version.editedPaths[0];
+  if (version.edit === "amended" && first !== undefined) {
+    const more = version.editedTotal - 1;
+    edit += `, at ${first}${more > 0 ? ` and ${plural(more, "more file")}` : ""}`;
+  }
+  const kinds = carriedKinds(rules, version.commitId);
+  const stopped = version.rules.find((rule) => !rule.applies);
+  let counts: string;
+  if (kinds.length > 0) {
+    counts = `Counts here: ${kinds.join(", ")}.`;
+  } else if (version.rules.some((rule) => rule.applies)) {
+    counts = "Its rules apply, but nothing from it counts here.";
+  } else if (stopped?.why === "moved") {
+    counts = `Its sign-offs and checks do not count here: ${stopped.path} changed.`;
+  } else if (stopped && EARLIER_WHY_WORDS[stopped.why]) {
+    counts = `Its sign-offs and checks do not count here: ${EARLIER_WHY_WORDS[stopped.why] ?? ""}.`;
+  } else {
+    counts = "Its sign-offs and checks do not count here.";
+  }
+  return `Earlier version ${shortId(version.commitId)}: ${edit}. ${counts}`;
+}
+
+/** What a rule took from earlier versions: "signoff (rebased)", per version. */
+export function ruleCarriedWords(rule: PolicyRuleResult): string {
+  const byVersion = new Map<string, { kinds: Set<string>; edit: string }>();
+  for (const transferred of rule.transferred) {
+    if (!transferred.commitId) continue;
+    const entry = byVersion.get(transferred.commitId) ?? {
+      kinds: new Set<string>(),
+      edit: transferred.edit,
+    };
+    entry.kinds.add(transferred.kind);
+    byVersion.set(transferred.commitId, entry);
+  }
+  const parts = [...byVersion.values()].map(
+    ({ kinds, edit }) => `${[...kinds].join(", ")} (${edit})`,
+  );
+  return parts.length > 0 ? ` · carried from an earlier version: ${parts.join("; ")}` : "";
 }

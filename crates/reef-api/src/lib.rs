@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 60;
+pub const API_REVISION: u32 = 61;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -246,8 +246,11 @@ pub const API_DIGESTS: &[&str] = &[
     "6be7b923979b9f9933edd27a5645b3f3ecbb4c3a23eea41c8791a5f61b1509fc",
     // R3.47: UndoOperationRequest.presence.
     "6bbd1be2052f8f692fba2d12ed1a4085901b9b1a6eaafd36668d4549c4c685e8",
+    // R3.48: PolicyTransferredEvidence.commit_id and edit,
+    // PolicyEarlierVersion, PolicyEarlierRule, PolicyEvaluation.earlier.
+    "5eebc3ee0e8eda739e982959af6760e833150bda8731b65ec918db9be2261420",
     // R3.47 (PR 2): RevertChange, OPERATION_KIND_REVERT.
-    "1ef0cf1e2062eaf3d44853c7a51936b24dea30cc4862a460fc6d8b60a16fae65",
+    "995ef9eaf8ae62caa55297cefc906ef0f27a045792774e05ffc907bf3102915f",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -770,8 +773,9 @@ pub mod error {
     /// Metadata: `limit`.
     pub const TOO_MANY_APPROVALS: &str = "TOO_MANY_APPROVALS";
     /// Evidence signed by a passkey-approved key that is not the statement
-    /// or the change it approves, or through the web UI evidence signed by
-    /// any other key (R3.43). Metadata: `field` (`statement`, `change` or
+    /// or the change it approves, or not added with the commit its approval
+    /// named, or through the web UI evidence signed by any other key
+    /// (R3.43). Metadata: `field` (`statement`, `change`, `commit` or
     /// `presence`).
     pub const PRESENCE_STATEMENT_MISMATCH: &str = "PRESENCE_STATEMENT_MISMATCH";
     /// `reef evidence add --verified` whose approval is still pending when

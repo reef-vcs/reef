@@ -1,0 +1,72 @@
+{
+  "change": {
+    "id": "e1",
+    "commit": "k2",
+    "tree": "c2",
+    "state": "proposed",
+    "paths": [
+      "src/lib.rs"
+    ],
+    "files": [
+      {
+        "path": "src/lib.rs",
+        "status": "modified",
+        "lines_added": 3,
+        "lines_removed": 1,
+        "size": 40
+      }
+    ],
+    "lines_added": 3,
+    "lines_removed": 1
+  },
+  "earlier": [
+    {
+      "commit": "k1",
+      "tree": "c1",
+      "complete": true,
+      "edited": [],
+      "edited_total": 0,
+      "evidence": [
+        {
+          "id": "ev-bob",
+          "kind": "signoff",
+          "result": "pass",
+          "added_at": 9,
+          "key": {
+            "status": "bound",
+            "identity": "bob",
+            "identity_id": "idn_00000000000000b0",
+            "identity_kind": "person",
+            "actor": "human"
+          }
+        },
+        {
+          "id": "ev-lint",
+          "kind": "lint",
+          "result": "pass",
+          "added_at": 10,
+          "key": {
+            "status": "bound",
+            "identity": "ci-main",
+            "identity_id": "idn_00000000000000c1",
+            "identity_kind": "ci",
+            "actor": "executor"
+          }
+        },
+        {
+          "id": "ev-test",
+          "kind": "test",
+          "result": "pass",
+          "added_at": 11,
+          "key": {
+            "status": "bound",
+            "identity": "ci-main",
+            "identity_id": "idn_00000000000000c1",
+            "identity_kind": "ci",
+            "actor": "executor"
+          }
+        }
+      ]
+    }
+  ]
+}

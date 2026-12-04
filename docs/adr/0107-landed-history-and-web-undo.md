@@ -49,7 +49,7 @@ A landing is never undone, so the landed history reverts one with a new change t
 
 **Its own touch, not a sign-off (decision 10).** Through the web listener the `revert` row passes `RevertChange` only as a person's, proposed, naming the head, with `presence`: a user-verified assertion by a live passkey of the default person identity over SHA-256 of the PAE of `application/vnd.reef-vcs.revert` and `revert\n<repository id>\n<destination>\n<head>\n`, then each commit id and `\n` in request order, at the web listener's exact origin. The touch approves making and proposing the revert, never landing it: landing it from the web takes the proposal page's Accept, a second touch under the destination's pins. As for an undo, a passkey that keeps no sign count approves one revert of those commits at that head once while the daemon runs (`spent`), and a refusal before the write gives the approval back. `presence` through the socket is `PASSKEY_NEEDS_WEB`, through the remote listener `PASSKEY_OVER_REMOTE`; a paired device never reverts. `reef revert` makes one from a terminal; MCP has no tool for it, since an agent reverts in its workspace with jj.
 
-API revision 60 adds `RevertChange` and `OPERATION_KIND_REVERT`, with no migration. The bundle grows by 7,220 bytes of JavaScript, from 568,440 to 575,660.
+API revision 61 adds `RevertChange` and `OPERATION_KIND_REVERT`, with no migration. The bundle grows by 7,220 bytes of JavaScript, from 568,440 to 575,660.
 
 Rejected:
 

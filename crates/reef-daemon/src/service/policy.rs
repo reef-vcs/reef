@@ -9,6 +9,7 @@
 //! landings with the same reads, in [`simulate`]. The `targets` module reads
 //! and caches each policy's `[targets]` sets on a tree.
 
+pub(crate) mod earlier;
 pub mod simulate;
 mod targets;
 
@@ -632,11 +633,23 @@ pub(crate) async fn read_evidence(
     repo: crate::model::RepoId,
     tree: &str,
 ) -> Result<EvidenceRead, Status> {
-    {
-        let filter = EvidenceFilter {
+    read_evidence_filtered(
+        state,
+        repo,
+        EvidenceFilter {
             tree_id: Some(tree.to_owned()),
             ..EvidenceFilter::default()
-        };
+        },
+    )
+    .await
+}
+
+pub(crate) async fn read_evidence_filtered(
+    state: &AppState,
+    repo: crate::model::RepoId,
+    filter: EvidenceFilter,
+) -> Result<EvidenceRead, Status> {
+    {
         let mut cursor: Option<(Timestamp, String)> = None;
         let mut ignored = 0i64;
         let mut read = 0usize;
@@ -936,6 +949,10 @@ pub(crate) fn need_message(need: &reef_policy::Need) -> v1::PolicyEvidenceNeed {
 }
 
 /// `evaluation` as the API's message.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one field of the message after another, in its order"
+)]
 pub(crate) fn evaluation_message(evaluation: &Evaluation) -> v1::PolicyEvaluation {
     let count = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
     let need = need_message;
@@ -995,6 +1012,8 @@ pub(crate) fn evaluation_message(evaluation: &Evaluation) -> v1::PolicyEvaluatio
                         evidence_id: t.evidence_id.clone(),
                         tree_id: t.tree.clone(),
                         rule: t.rule.clone(),
+                        commit_id: t.commit.clone(),
+                        edit: t.edit.clone(),
                     })
                     .collect(),
             })
@@ -1020,6 +1039,27 @@ pub(crate) fn evaluation_message(evaluation: &Evaluation) -> v1::PolicyEvaluatio
                 pinned: signer.pinned,
                 origin: signer.origin.clone(),
                 unpinned: signer.unpinned.clone(),
+            })
+            .collect(),
+        earlier: evaluation
+            .earlier
+            .iter()
+            .map(|version| v1::PolicyEarlierVersion {
+                commit_id: version.commit.clone(),
+                tree_id: version.tree.clone(),
+                edit: version.edit.clone(),
+                edited_paths: version.edited.clone(),
+                edited_total: count(version.edited_total),
+                rules: version
+                    .rules
+                    .iter()
+                    .map(|rule| v1::PolicyEarlierRule {
+                        rule: rule.rule.clone(),
+                        applies: rule.applies,
+                        why: rule.why.clone(),
+                        path: rule.path.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         ..v1::PolicyEvaluation::default()
@@ -1145,7 +1185,7 @@ impl PolicyService for PolicyHandler {
             text => text.to_owned(),
         };
         let from_request = !request.policy.is_empty();
-        let measured = request.at_operation.is_empty();
+        let at_head = request.at_operation.is_empty();
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let mut texts = vec![revision.clone()];
             if !from_request {
@@ -1230,11 +1270,25 @@ impl PolicyService for PolicyHandler {
         };
         let targets = targets_of(state, repo_id, read.tree_id.as_deref(), target_bytes).await;
         let (provenance, provenance_ignored) = self.provenance(repo_id, &read.change.id).await?;
-        let budget = if measured {
+        let budget = if at_head {
             crate::landing::budget::measure(state, repo_id, &read.change.id)
                 .map_err(|error| status(PolicyError::Task(error.to_string())))?
         } else {
             reef_policy::Budget::default()
+        };
+        let earlier = if at_head {
+            earlier::offer(
+                state,
+                repo_id,
+                target_bytes,
+                &read.change.id,
+                &read.change.commit,
+                read.tree_id.as_deref(),
+                None,
+            )
+            .await?
+        } else {
+            Vec::new()
         };
         let state = Arc::clone(&self.state);
         let request_policy = request.policy.clone();
@@ -1270,6 +1324,7 @@ impl PolicyService for PolicyHandler {
                 batch: reef_policy::Batch::default(),
                 stack,
                 transfer: reef_policy::Transfer::default(),
+                earlier,
                 targets,
                 budget,
                 behavior_base: base.map(|base| base.tree).unwrap_or_default(),

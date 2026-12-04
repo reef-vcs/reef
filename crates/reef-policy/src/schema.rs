@@ -123,13 +123,22 @@ struct PriorityRuleTable {
 struct Transfer {
     /// The rule's name; unique in the file.
     name: String,
+    /// `submitted` (default, R3.15): a change's submitted tree, for its
+    /// batch's tested tree; or `earlier` (R3.48): a change's earlier
+    /// versions, wherever its own tree is judged.
+    from: Option<String>,
     /// The evidence kinds whose verdict on the submitted tree counts on
-    /// the batch's tree; never a sign-off kind.
+    /// the batch's tree, never a sign-off kind; with `from = "earlier"`,
+    /// whose verdict or sign-off on an earlier version counts.
     kinds: Vec<String>,
     /// Path patterns that must also be the same on both trees: the check's
     /// configuration.
     #[serde(default)]
     unchanged: Vec<String>,
+    /// With `from = "earlier"` and no sign-off kind: paths whose edits do
+    /// not stop the rule.
+    #[serde(default)]
+    ignore: Vec<String>,
     /// A CEL condition over `change`, `evidence`, `provenance`, `landing`,
     /// `batch`, `stack` and `groups`.
     when: Option<String>,

@@ -551,6 +551,28 @@ impl Db {
         })
     }
 
+    /// The committed transitions of `change`'s round `round`, oldest first:
+    /// at most the newest 256 (R3.48).
+    pub fn round_transitions(
+        &self,
+        repo: RepoId,
+        change: &str,
+        round: u32,
+    ) -> Result<Vec<TransitionRow>, DbError> {
+        let mut rows = self.with(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {TRANSITION_COLUMNS} FROM lifecycle_transitions
+                 WHERE repo_id = ?1 AND change_id = ?2 AND round = ?3 AND status = 'committed'
+                 ORDER BY seq DESC LIMIT 256"
+            ))?;
+            statement
+                .query_map(params![repo, change, round], transition_from_row)?
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// The committed transition `id`.
     pub fn transition(&self, repo: RepoId, id: &str) -> Result<Option<TransitionRow>, DbError> {
         self.with(|conn| {
@@ -850,6 +872,62 @@ mod tests {
             proposed_by_token: None,
             updated_at: Timestamp(2_000),
         }))
+    }
+
+    #[test]
+    fn a_rounds_transitions_are_its_committed_rows_in_order() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        let change = "ab".repeat(16);
+        let rows = [
+            ("trn_0000000000000001", "draft", "proposed", 1),
+            ("trn_0000000000000002", "proposed", "declined", 1),
+            ("trn_0000000000000003", "declined", "proposed", 2),
+            ("trn_0000000000000004", "proposed", "proposed", 2),
+            ("trn_0000000000000005", "proposed", "queued", 2),
+        ];
+        for (n, (id, from, to, round)) in rows.into_iter().enumerate() {
+            let mut row = pending(record.id, id, &change, from, to);
+            row.round = round;
+            row.commit_id = format!("{n}").repeat(40);
+            db.insert_pending_transition(&row).unwrap();
+            db.commit_transition(
+                record.id,
+                id,
+                &format!("op{n}"),
+                Timestamp(2_000),
+                &state_of(&row),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let mut open = pending(
+            record.id,
+            "trn_0000000000000006",
+            &change,
+            "queued",
+            "proposed",
+        );
+        open.round = 2;
+        db.insert_pending_transition(&open).unwrap();
+        let ids = |round| -> Vec<String> {
+            db.round_transitions(record.id, &change, round)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect()
+        };
+        assert_eq!(ids(1), ["trn_0000000000000001", "trn_0000000000000002"]);
+        assert_eq!(
+            ids(2),
+            [
+                "trn_0000000000000003",
+                "trn_0000000000000004",
+                "trn_0000000000000005"
+            ]
+        );
+        assert_eq!(ids(3), Vec::<String>::new());
     }
 
     #[test]

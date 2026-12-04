@@ -27,7 +27,7 @@ Nobody has to run `reef land`: the daemon asks executors for the checks a propos
 3. **The batch.** The worker takes queued changes for one destination together (below), judges each again at the bookmark's head (the destination may have moved, and its policy with it), and rebases them one on another onto it. Under `checks = "batch"`, the required checks must also pass on the tree the batch lands as: the executor is asked for whatever evidence that tree lacks.
 4. **The landing.** In one operation: rebases the changes onto the head (none for a change already on it), writes each one's description as the destination's `[history]` table says (below), gives every workspace sitting on a landed change a new empty change on top, moves the bookmark to the last landed commit, and records each change `landed`. If something stops a change, it returns to `proposed` with a reason.
 
-The landing judges the commit the proposal recorded, which is where the evidence and sign-offs are: evidence binds to a tree ([evidence](evidence.md)).
+The landing judges the commit the proposal recorded, which is where the evidence and sign-offs are: evidence binds to a tree ([evidence](evidence.md)). When the destination's policy has `[[transfer]]` rules with `from = "earlier"`, the gate, and a batch's judgment of each member's submitted tree, also read the change's earlier recorded versions, which count when its diff is unchanged since ([policy](policy.md#across-an-edit)); a batch's tested tree does not.
 
 ## Fast-forward, rebase, and what a clean rebase proves
 

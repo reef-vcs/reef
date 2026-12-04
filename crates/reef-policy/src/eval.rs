@@ -18,10 +18,10 @@ use crate::cost::{self, MAX_EVALUATION_COST, MAX_EXPRESSION_COST, Sizes};
 use crate::env;
 use crate::format::{
     Attestor, Cap, Diagnostic, Entry, Expression, IndependentTests, Members, Policy, Presence,
-    Require, Signoff,
+    Require, Signoff, TransferFrom,
 };
 use crate::glob::{PathFilter, Patterns};
-use crate::input::{Evidence, Input, Key};
+use crate::input::{Earlier, Evidence, Input, Key};
 
 /// What a policy decides about a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -116,22 +116,74 @@ pub struct Rejected {
     pub why: String,
 }
 
-/// A `[[require]]` pair a landing's tested evaluation took from the
-/// change's submitted tree under a `[[transfer]]` rule (R3.15).
+/// Evidence a rule took from another tree than the judged one under a
+/// `[[transfer]]` rule: a `[[require]]` pair a landing's tested evaluation
+/// took from the change's submitted tree (R3.15), or a pair or a sign-off
+/// carried from an earlier version of the change (R3.48).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(rename = "policy.Transferred")]
 pub struct Transferred {
     /// The evidence kind.
     pub kind: String,
-    /// The target; empty for the whole check.
+    /// The target; empty for the whole check and for a sign-off.
     pub target: String,
     /// The evidence object that satisfied it, on `tree`.
     pub evidence_id: String,
-    /// The submitted tree the object is about.
+    /// The tree the object is about: the submitted tree, or the earlier
+    /// version's.
     pub tree: String,
     /// The `[[transfer]]` rule that took it.
     pub rule: String,
+    /// The earlier version's commit, for a pair or sign-off carried across
+    /// an edit (R3.48); empty for a landing's submitted tree.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub commit: String,
+    /// How the change got from that version to the judged one: `rebased`,
+    /// `carried` or `amended`; empty for a submitted tree.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub edit: String,
+}
+
+/// An earlier version of the change an evaluation was offered, and what
+/// each `[[transfer]]` rule with `from = "earlier"` made of it (R3.48).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.EarlierVersion")]
+pub struct EarlierVersion {
+    /// The commit Reef recorded for the change in this proposal round.
+    pub commit: String,
+    /// Its tree; empty when it was not read.
+    pub tree: String,
+    /// `rebased`, `carried` (an R3.11 carry), `amended`, or `unread` (not
+    /// compared whole).
+    pub edit: String,
+    /// Paths the change touches at either version whose entry before or
+    /// after differs, at most [`crate::MAX_REPORTED_PATHS`].
+    pub edited: Vec<String>,
+    /// How many there are.
+    pub edited_total: i64,
+    /// Each `from = "earlier"` rule, in file order.
+    pub rules: Vec<EarlierRule>,
+}
+
+/// One `from = "earlier"` rule's verdict on an earlier version (R3.48).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.EarlierRule")]
+pub struct EarlierRule {
+    /// The `[[transfer]]` rule.
+    pub rule: String,
+    /// Whether it applies: its kinds' objects on the version count.
+    pub applies: bool,
+    /// Why not: `unread` (not compared whole), `edited` (the change's diff
+    /// differs at `path`), `moved` (`path`, which the rule's `unchanged`
+    /// matches, differs), `condition` (its `when` was false), `error` (its
+    /// `when` failed) or `input` (the evaluation's input had a problem);
+    /// empty when it applies.
+    pub why: String,
+    /// For `edited` and `moved`, the first such path.
+    pub path: String,
 }
 
 /// An evidence object signed by a key whose certificate says
@@ -232,8 +284,9 @@ pub struct RuleResult {
     #[serde(default)]
     pub evidence_ids: Vec<String>,
     /// The `[[require]]` pairs a landing's tested evaluation took from the
-    /// change's submitted tree (R3.15); their objects are in `evidence_ids`
-    /// too.
+    /// change's submitted tree (R3.15), and the pairs and sign-offs carried
+    /// from an earlier version of the change (R3.48); their objects are in
+    /// `evidence_ids` too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transferred: Vec<Transferred>,
 }
@@ -350,6 +403,11 @@ pub struct Evaluation {
     /// and whether this policy pins its passkey.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified: Vec<VerifiedSigner>,
+    /// Each earlier version of the change this evaluation was offered,
+    /// newest first, and what each `from = "earlier"` rule made of it
+    /// (R3.48).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<EarlierVersion>,
 }
 
 impl Evaluation {
@@ -364,6 +422,7 @@ impl Evaluation {
             input: InputSummary::of(input),
             cost: 0,
             verified: Vec::new(),
+            earlier: Vec::new(),
         }
     }
 
@@ -378,6 +437,7 @@ impl Evaluation {
             input: InputSummary::of(input),
             cost: 0,
             verified: Vec::new(),
+            earlier: Vec::new(),
         }
     }
 
@@ -420,6 +480,9 @@ pub(crate) fn scientific(n: u64) -> String {
 
 pub(crate) struct Evaluator {
     pub(crate) input: Input,
+    /// Each earlier object taken into `input.evidence`, by id: the index in
+    /// `input.earlier` of the version that offered it (R3.48).
+    earlier_of: BTreeMap<String, usize>,
     sizes: Sizes,
     context: Context<'static, 'static>,
     total: u64,
@@ -482,14 +545,22 @@ fn declared_match(policy: &Policy, set: &Attestor, e: &Evidence) -> bool {
         && (set.allow_self || !e.from_self)
 }
 
-/// Whether `e` is a sign-off `spec` counts.
-fn is_signoff(policy: &Policy, spec: &Signoff, e: &Evidence) -> bool {
+/// Whether `e` is of a kind `spec` counts, from a person among its
+/// members, whatever its result or presence: that person's verdict on the
+/// tree it is about.
+fn is_signer(spec: &Signoff, e: &Evidence) -> bool {
     spec.kinds.contains(&e.kind)
-        && e.result == "pass"
         && e.key.status == "bound"
         && e.key.actor == "human"
         && e.key.identity_kind == "person"
         && spec.members.contains(&e.key.identity_id, &e.key.identity)
+}
+
+/// Whether `e`, a signer's verdict, is a sign-off `spec` counts: a pass,
+/// with the presence it asks for. Presence gates only a pass: a fail can
+/// only take approval away.
+fn is_signoff(policy: &Policy, spec: &Signoff, e: &Evidence) -> bool {
+    e.result == "pass"
         && policy
             .presence(&e.key)
             .is_some_and(|presence| presence >= spec.presence)
@@ -584,25 +655,171 @@ fn normalize_stack(input: &mut Input) -> Option<String> {
     problem
 }
 
-/// Which tree an evidence object in a tested evaluation is about (R3.15):
-/// the one being judged, or the submitted tree a `[[transfer]]` rule
-/// offers.
+/// Which tree an evidence object is about: the one being judged, the
+/// submitted tree a `[[transfer]]` rule offers in a tested evaluation
+/// (R3.15), or one of the earlier versions of the change a
+/// `from = "earlier"` rule allows (R3.48).
 #[derive(Clone, Copy)]
-enum Source {
+enum Source<'a> {
     /// On the judged tree.
     Judged,
-    /// On the submitted tree, offered for transfer.
-    Transfer,
+    /// On this submitted tree, offered for transfer.
+    Transfer(&'a str),
+    /// On an earlier version, an object a `from = "earlier"` rule carries.
+    Earlier(&'a BTreeMap<String, Carry>),
 }
 
-impl Source {
+impl Source<'_> {
     /// Whether `e` is an object of this source.
     fn holds(self, e: &Evidence) -> bool {
         match self {
             Source::Judged => e.transferred_from.is_empty(),
-            Source::Transfer => !e.transferred_from.is_empty(),
+            Source::Transfer(tree) => !tree.is_empty() && e.transferred_from == tree,
+            Source::Earlier(allowed) => allowed.contains_key(&e.id),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    Rebased,
+    Carried,
+    Amended,
+    Unread,
+}
+
+impl Edit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Edit::Rebased => "rebased",
+            Edit::Carried => "carried",
+            Edit::Amended => "amended",
+            Edit::Unread => "unread",
+        }
+    }
+}
+
+/// What the `from = "earlier"` rules made of the versions (R3.48).
+#[derive(Default)]
+struct Versions {
+    /// Each earlier object a rule carries, by evidence id.
+    allowed: BTreeMap<String, Carry>,
+    report: Vec<EarlierVersion>,
+}
+
+/// The rule that carries an earlier object, and the version that offered
+/// it: the one it was given on.
+struct Carry {
+    rule: String,
+    commit: String,
+    edit: Edit,
+}
+
+impl Versions {
+    fn record(&self, kind: &str, evidence: &Evidence, rule: &str) -> Transferred {
+        let (commit, edit) = self
+            .allowed
+            .get(&evidence.id)
+            .map_or((String::new(), ""), |carry| {
+                (carry.commit.clone(), carry.edit.as_str())
+            });
+        Transferred {
+            kind: kind.to_owned(),
+            target: evidence.target.clone(),
+            evidence_id: evidence.id.clone(),
+            tree: evidence.transferred_from.clone(),
+            rule: rule.to_owned(),
+            commit,
+            edit: edit.to_owned(),
+        }
+    }
+}
+
+/// What an earlier version's input says about it (R3.48), normalized: how
+/// the change got from it to the judged one, and its paths, sorted, with
+/// whether each list was cut.
+struct Facts {
+    edit: Edit,
+    edited: Vec<String>,
+    edited_total: i64,
+    edited_cut: bool,
+    moved: Vec<String>,
+    moved_cut: bool,
+}
+
+impl Facts {
+    fn of(version: &Earlier) -> Facts {
+        let sorted = |paths: &[String]| {
+            let mut paths = paths.to_vec();
+            paths.sort();
+            paths.dedup();
+            paths
+        };
+        let edited = sorted(&version.edited);
+        let moved = sorted(&version.moved);
+        let edited_total = version.edited_total.max(len(edited.len()));
+        let edit = if !version.complete || version.tree.is_empty() {
+            Edit::Unread
+        } else if edited_total > 0 {
+            Edit::Amended
+        } else if version.carried {
+            Edit::Carried
+        } else {
+            Edit::Rebased
+        };
+        Facts {
+            edit,
+            edited_cut: edited_total > len(edited.len()) || edited.len() > crate::MAX_OVERLAP_PATHS,
+            moved_cut: version.moved_total > len(moved.len())
+                || moved.len() > crate::MAX_OVERLAP_PATHS,
+            edited,
+            edited_total,
+            moved,
+        }
+    }
+
+    /// Why `rule` does not apply to the version, before its `when` runs.
+    fn stops(&self, rule: &crate::format::TransferRule) -> Option<(&'static str, String)> {
+        let first = |paths: &[String]| paths.first().cloned().unwrap_or_default();
+        if self.edit == Edit::Unread {
+            return Some(("unread", String::new()));
+        }
+        if self.edited_cut {
+            return Some(("edited", first(&self.edited)));
+        }
+        if let Some(path) = self.edited.iter().find(|path| !rule.ignore.matches(path)) {
+            return Some(("edited", path.clone()));
+        }
+        if !rule.unchanged.is_empty() {
+            if self.moved_cut {
+                return Some(("moved", first(&self.moved)));
+            }
+            if let Some(path) = self.moved.iter().find(|path| rule.unchanged.matches(path)) {
+                return Some(("moved", path.clone()));
+            }
+        }
+        None
+    }
+}
+
+/// The versions an evaluation reads, by index: the first
+/// [`crate::MAX_EARLIER`], one per commit, none at the judged commit or
+/// tree. Two versions may share a tree with different diffs, so each keeps
+/// its own objects and verdicts.
+fn earlier_versions(input: &Input) -> Vec<usize> {
+    let mut commits = BTreeSet::new();
+    input
+        .earlier
+        .iter()
+        .enumerate()
+        .take(crate::MAX_EARLIER)
+        .filter(|(_, version)| {
+            version.commit != input.change.commit
+                && (version.tree.is_empty() || version.tree != input.change.tree)
+                && commits.insert(version.commit.as_str())
+        })
+        .map(|(at, _)| at)
+        .collect()
 }
 
 /// Whether `e` speaks for the pair's `target` (R3.19): an object of that
@@ -721,6 +938,7 @@ impl Policy {
             input: InputSummary::of(input),
             cost: 0,
             verified: Vec::new(),
+            earlier: Vec::new(),
         })
     }
 
@@ -768,6 +986,7 @@ impl Policy {
     fn evaluate_here(&self, input: &Input) -> Evaluation {
         let mut evaluator = self.prepare(input);
         let transfers = self.transferable(&mut evaluator);
+        let versions = self.versions(&mut evaluator);
         let targets = self.target_pairs(&mut evaluator);
         let mut rules = Vec::new();
         rules.push(match &evaluator.input_problem {
@@ -783,13 +1002,18 @@ impl Policy {
         });
         rules.push(self.description(&evaluator.input));
         rules.push(policy_file(&evaluator.input));
-        rules.push(self.signoff(&mut evaluator, &self.owners, RuleKind::Builtin));
+        rules.push(self.signoff(
+            &mut evaluator,
+            &self.owners,
+            RuleKind::Builtin,
+            &Versions::default(),
+        ));
         rules.push(resolution(self, &mut evaluator));
         rules.extend(budget(self, &evaluator));
         for entry in &self.entries {
             let result = match entry {
                 Entry::Require(require) => {
-                    self.require(&mut evaluator, require, &transfers, &targets)
+                    self.require(&mut evaluator, require, &transfers, &versions, &targets)
                 }
                 Entry::Limits(limits) => limits_result(&evaluator.input, limits),
                 Entry::Forbid(forbid) => {
@@ -826,9 +1050,11 @@ impl Policy {
                         }
                     }
                 }
-                Entry::Signoff(signoff) => self.signoff(&mut evaluator, signoff, RuleKind::Signoff),
+                Entry::Signoff(signoff) => {
+                    self.signoff(&mut evaluator, signoff, RuleKind::Signoff, &versions)
+                }
                 Entry::IndependentTests(independent) => {
-                    self.independent_tests(&mut evaluator, independent)
+                    self.independent_tests(&mut evaluator, independent, &versions)
                 }
                 Entry::Rule(rule) => match evaluator.condition(rule.when.as_ref()) {
                     Err(error) => RuleResult::new(&rule.name, RuleKind::Rule, Status::Error)
@@ -874,6 +1100,7 @@ impl Policy {
             input: InputSummary::of(&evaluator.input),
             cost: evaluator.total,
             verified: self.verified(input),
+            earlier: versions.report,
         }
     }
 
@@ -913,6 +1140,7 @@ impl Policy {
             e.transferred_from.clear();
         }
         let offered = std::mem::take(&mut input.transfer.evidence);
+        let mut earlier_of = BTreeMap::new();
         if !input.transfer.tree.is_empty() {
             let kinds = self.transfer_kinds();
             let known: BTreeSet<String> = input.evidence.iter().map(|e| e.id.clone()).collect();
@@ -922,6 +1150,23 @@ impl Policy {
                     input.evidence.push(e);
                 }
             }
+        } else if self.has_earlier() {
+            let mut known: BTreeSet<String> = input.evidence.iter().map(|e| e.id.clone()).collect();
+            for at in earlier_versions(&input) {
+                let kinds = self.earlier_kinds_for(&input.earlier[at]);
+                let version = &mut input.earlier[at];
+                let tree = version.tree.clone();
+                for mut e in std::mem::take(&mut version.evidence) {
+                    if kinds.binary_search(&e.kind).is_ok() && known.insert(e.id.clone()) {
+                        e.transferred_from.clone_from(&tree);
+                        earlier_of.insert(e.id.clone(), at);
+                        input.evidence.push(e);
+                    }
+                }
+            }
+        }
+        for version in &mut input.earlier {
+            version.evidence.clear();
         }
         let mut problems = Vec::new();
         input.change.paths.sort();
@@ -990,6 +1235,7 @@ impl Policy {
             diagnostics: Vec::new(),
             input_problem: None,
             input,
+            earlier_of,
         };
 
         // Attestor sets: the declared keys first, then each set's `when`,
@@ -1072,13 +1318,49 @@ impl Policy {
             }))
             .collect();
         let counts = |e: &Evidence| {
-            !e.attestors.is_empty() || signoffs.iter().any(|spec| is_signoff(self, spec, e))
+            !e.attestors.is_empty()
+                || signoffs.iter().any(|spec| {
+                    is_signer(spec, e) && (e.result != "pass" || is_signoff(self, spec, e))
+                })
         };
+        // R3.48: an earlier version's objects have a budget of their own, so
+        // they never push the judged tree's out of view; past it, none is
+        // read, since keeping some could hide a newer failure.
+        let tested = !evaluator.input.transfer.tree.is_empty();
+        let earlier = |e: &Evidence| !tested && !e.transferred_from.is_empty();
+        let earlier_trusted = evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| earlier(e) && counts(e))
+            .count();
+        let keep_earlier = earlier_trusted <= crate::EVIDENCE_TRUSTED_MAX;
+        if !keep_earlier {
+            evaluator.diagnostics.push(Diagnostic {
+                rule: "transfer".to_owned(),
+                field: "from".to_owned(),
+                message: format!(
+                    "earlier versions offer {earlier_trusted} evidence objects that count under this policy; over {}, none is read",
+                    crate::EVIDENCE_TRUSTED_MAX
+                ),
+                ..Diagnostic::default()
+            });
+        }
+        evaluator
+            .input
+            .evidence
+            .retain(|e| !earlier(e) || (keep_earlier && counts(e)));
+        let judged = evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| !earlier(e))
+            .count();
         let trusted = evaluator
             .input
             .evidence
             .iter()
-            .filter(|e| counts(e))
+            .filter(|e| !earlier(e) && counts(e))
             .count();
         if trusted > crate::EVIDENCE_TRUSTED_MAX {
             problems.push(format!(
@@ -1086,14 +1368,16 @@ impl Policy {
                 crate::EVIDENCE_TRUSTED_MAX
             ));
         }
-        let untrusted = evaluator.input.evidence.len() - trusted;
+        let untrusted = judged - trusted;
         let mut drop = untrusted.saturating_sub(crate::EVIDENCE_UNTRUSTED_MAX);
         let mut trusted_left = crate::EVIDENCE_TRUSTED_MAX;
         let dropped = i64::try_from(drop).unwrap_or(i64::MAX)
             + i64::try_from(trusted.saturating_sub(crate::EVIDENCE_TRUSTED_MAX)).unwrap_or(0);
         // Oldest first: drop the oldest untrusted, and trusted past the cap.
         evaluator.input.evidence.retain(|e| {
-            if counts(e) {
+            if earlier(e) {
+                true
+            } else if counts(e) {
                 if trusted_left == 0 {
                     return false;
                 }
@@ -1205,7 +1489,7 @@ impl Policy {
     /// paths and `when`s allow.
     fn transferable(&self, evaluator: &mut Evaluator) -> BTreeMap<String, String> {
         let mut allowed = BTreeMap::new();
-        if self.transfers.is_empty() || evaluator.input_problem.is_some() {
+        if !self.has_transfers() || evaluator.input_problem.is_some() {
             return allowed;
         }
         let transfer = &evaluator.input.transfer;
@@ -1234,7 +1518,7 @@ impl Policy {
         if changed.iter().any(|path| touched.contains(path)) {
             return allowed;
         }
-        for rule in &self.transfers {
+        for rule in self.rules_from(TransferFrom::Submitted) {
             if changed.iter().any(|path| rule.unchanged.matches(path)) {
                 continue;
             }
@@ -1256,6 +1540,113 @@ impl Policy {
             }
         }
         allowed
+    }
+
+    /// The kinds an earlier version's objects may count for (R3.48),
+    /// sorted: those of the `from = "earlier"` rules its paths do not stop,
+    /// before any rule's `when`. Empty for a version not compared whole.
+    /// The daemon reads only these kinds from the version, and the
+    /// evaluator takes only these.
+    pub fn earlier_kinds_for(&self, version: &Earlier) -> Vec<String> {
+        let facts = Facts::of(version);
+        let kinds: BTreeSet<&str> = self
+            .rules_from(TransferFrom::Earlier)
+            .filter(|rule| facts.stops(rule).is_none())
+            .flat_map(|rule| rule.kinds.iter().map(String::as_str))
+            .collect();
+        kinds.into_iter().map(str::to_owned).collect()
+    }
+
+    fn versions(&self, evaluator: &mut Evaluator) -> Versions {
+        let mut versions = Versions::default();
+        if !self.has_earlier() || !evaluator.input.transfer.tree.is_empty() {
+            return versions;
+        }
+        let rules: Vec<&crate::format::TransferRule> =
+            self.rules_from(TransferFrom::Earlier).collect();
+        let mut whens: Vec<Option<Result<bool, String>>> = vec![None; rules.len()];
+        let problem = evaluator.input_problem.is_some();
+        // Per version read: each kind's first rule that applies to it.
+        let mut carries: BTreeMap<usize, BTreeMap<&str, &str>> = BTreeMap::new();
+        let mut read: BTreeMap<usize, (String, Edit)> = BTreeMap::new();
+        for at in earlier_versions(&evaluator.input) {
+            let version = &evaluator.input.earlier[at];
+            let commit = version.commit.clone();
+            let tree = version.tree.clone();
+            let facts = Facts::of(version);
+            let edit = facts.edit;
+            let mut verdicts = Vec::with_capacity(rules.len());
+            for (index, rule) in rules.iter().enumerate() {
+                let why = if problem {
+                    Some(("input", String::new()))
+                } else {
+                    facts.stops(rule)
+                };
+                let why = why.or_else(|| {
+                    let when = whens[index].get_or_insert_with(|| {
+                        let when = evaluator.condition(rule.when.as_ref());
+                        if let Err(message) = &when {
+                            evaluator.diagnostics.push(Diagnostic {
+                                rule: rule.name.clone(),
+                                field: "when".to_owned(),
+                                message: message.clone(),
+                                ..Diagnostic::default()
+                            });
+                        }
+                        when
+                    });
+                    match when {
+                        Err(_) => Some(("error", String::new())),
+                        Ok(false) => Some(("condition", String::new())),
+                        Ok(true) => None,
+                    }
+                });
+                if why.is_none() {
+                    let kinds = carries.entry(at).or_default();
+                    for kind in &rule.kinds {
+                        kinds.entry(kind.as_str()).or_insert(rule.name.as_str());
+                    }
+                }
+                let (why, path) = why.unwrap_or_default();
+                verdicts.push(EarlierRule {
+                    rule: rule.name.clone(),
+                    applies: why.is_empty(),
+                    why: why.to_owned(),
+                    path,
+                });
+            }
+            read.insert(at, (commit.clone(), edit));
+            versions.report.push(EarlierVersion {
+                commit,
+                tree,
+                edit: edit.as_str().to_owned(),
+                edited: facts
+                    .edited
+                    .into_iter()
+                    .take(crate::MAX_REPORTED_PATHS)
+                    .collect(),
+                edited_total: facts.edited_total,
+                rules: verdicts,
+            });
+        }
+        for e in &evaluator.input.evidence {
+            let Some(at) = evaluator.earlier_of.get(&e.id) else {
+                continue;
+            };
+            let Some(rule) = carries.get(at).and_then(|kinds| kinds.get(e.kind.as_str())) else {
+                continue;
+            };
+            let (commit, edit) = &read[at];
+            versions.allowed.insert(
+                e.id.clone(),
+                Carry {
+                    rule: (*rule).to_owned(),
+                    commit: commit.clone(),
+                    edit: *edit,
+                },
+            );
+        }
+        versions
     }
 
     /// Which targets each `[targets]` kind needs on the tree the input is
@@ -1324,7 +1715,7 @@ impl Policy {
         require: &Require,
         kind: &str,
         target: &str,
-        source: Source,
+        source: Source<'_>,
     ) -> Option<&'a Evidence> {
         evaluator
             .input
@@ -1352,6 +1743,7 @@ impl Policy {
         evaluator: &mut Evaluator,
         require: &Require,
         transfers: &BTreeMap<String, String>,
+        versions: &Versions,
         targets: &BTreeMap<String, Vec<String>>,
     ) -> RuleResult {
         let covered: Vec<String> = require
@@ -1408,8 +1800,8 @@ impl Policy {
                 match Self::newest(evaluator, require, kind, target, Source::Judged) {
                     None => {
                         if let Some(rule) = transfers.get(kind.as_str()) {
-                            let offered =
-                                Self::newest(evaluator, require, kind, target, Source::Transfer);
+                            let source = Source::Transfer(&evaluator.input.transfer.tree);
+                            let offered = Self::newest(evaluator, require, kind, target, source);
                             if let Some(evidence) = offered.filter(|e| e.result == "pass") {
                                 verdicts.push(Verdict {
                                     kind,
@@ -1418,6 +1810,16 @@ impl Policy {
                                 });
                                 continue;
                             }
+                        }
+                        let source = Source::Earlier(&versions.allowed);
+                        let offered = Self::newest(evaluator, require, kind, target, source);
+                        if let Some(evidence) = offered.filter(|e| e.result == "pass") {
+                            verdicts.push(Verdict {
+                                kind,
+                                evidence,
+                                transfer: Some(&versions.allowed[&evidence.id].rule),
+                            });
+                            continue;
                         }
                         let missing = self.missing(evaluator, require, kind, target);
                         result.missing.push(missing);
@@ -1440,13 +1842,9 @@ impl Policy {
             }
             if let Some(rule) = verdict.transfer {
                 result.evidence_ids.push(evidence.id.clone());
-                result.transferred.push(Transferred {
-                    kind: verdict.kind.to_owned(),
-                    target: evidence.target.clone(),
-                    evidence_id: evidence.id.clone(),
-                    tree: evidence.transferred_from.clone(),
-                    rule: rule.to_owned(),
-                });
+                result
+                    .transferred
+                    .push(versions.record(verdict.kind, evidence, rule));
             } else if evidence.result == "fail" {
                 result.failed.push(Need {
                     kind: verdict.kind.to_owned(),
@@ -1505,7 +1903,13 @@ impl Policy {
         }
     }
 
-    fn signoff(&self, evaluator: &mut Evaluator, spec: &Signoff, kind: RuleKind) -> RuleResult {
+    fn signoff(
+        &self,
+        evaluator: &mut Evaluator,
+        spec: &Signoff,
+        kind: RuleKind,
+        versions: &Versions,
+    ) -> RuleResult {
         let covered: Vec<String> = spec
             .filter
             .covered(&evaluator.input.change.paths)
@@ -1528,13 +1932,18 @@ impl Policy {
             Ok(false) => return RuleResult::new(&spec.name, kind, Status::NotApplicable),
             Ok(true) => {}
         }
-        signed(self, evaluator, spec, kind, &covered)
+        signed(self, evaluator, spec, kind, &covered, versions)
     }
 
     /// An `[[independent_tests]]` entry (R3.24): for its `code` and `tests`
     /// paths, code and tests in the change's stack must come from changes
     /// with no author in common, unless a person signs off.
-    fn independent_tests(&self, evaluator: &mut Evaluator, rule: &IndependentTests) -> RuleResult {
+    fn independent_tests(
+        &self,
+        evaluator: &mut Evaluator,
+        rule: &IndependentTests,
+        versions: &Versions,
+    ) -> RuleResult {
         let kind = RuleKind::IndependentTests;
         let touches = crate::authorship::classify(rule, &evaluator.input.change.paths);
         if touches.code.is_empty() && touches.tests.is_empty() {
@@ -1590,7 +1999,7 @@ impl Policy {
         }
         let mut result = match &rule.signoff {
             None => RuleResult::new(&rule.name, kind, Status::Unsatisfied).with_paths(&paths),
-            Some(spec) => signed(self, evaluator, spec, kind, &paths),
+            Some(spec) => signed(self, evaluator, spec, kind, &paths, versions),
         };
         if result.status == Status::Unsatisfied {
             result.message = if rule.message.is_empty() {
@@ -1676,28 +2085,64 @@ fn independent_message(
 }
 
 /// `spec`'s sign-offs on the tree, counted, as the result of a rule that
-/// applies to `covered`.
+/// applies to `covered`; then, for an identity with none there, one on an
+/// earlier version `versions` allows for its kind (R3.48), recorded in
+/// `transferred`.
 fn signed(
     policy: &Policy,
     evaluator: &Evaluator,
     spec: &Signoff,
     kind: RuleKind,
     covered: &[String],
+    versions: &Versions,
 ) -> RuleResult {
+    let identity = |e: &Evidence| {
+        let key = if e.key.identity_id.is_empty() {
+            e.key.identity.clone()
+        } else {
+            e.key.identity_id.clone()
+        };
+        let shown = if e.key.identity.is_empty() {
+            e.key.identity_id.clone()
+        } else {
+            e.key.identity.clone()
+        };
+        (key, shown)
+    };
     let mut signers: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // R3.48: a person with a verdict of their own on the judged tree (a fail,
+    // or a pass the rule counts) is judged there; an earlier version counts
+    // only for the rest, and only when their newest such verdict across the
+    // allowed versions is a counted pass.
+    let mut decided: BTreeSet<String> = BTreeSet::new();
     for e in &evaluator.input.evidence {
-        if is_signoff(policy, spec, e) {
-            let key = if e.key.identity_id.is_empty() {
-                e.key.identity.clone()
-            } else {
-                e.key.identity_id.clone()
-            };
-            let shown = if e.key.identity.is_empty() {
-                e.key.identity_id.clone()
-            } else {
-                e.key.identity.clone()
-            };
-            signers.entry(key).or_insert((shown, e.id.clone()));
+        if Source::Judged.holds(e) && is_signer(spec, e) {
+            let (key, shown) = identity(e);
+            let counted = is_signoff(policy, spec, e);
+            if counted || e.result != "pass" {
+                decided.insert(key.clone());
+            }
+            if counted {
+                signers.entry(key).or_insert((shown, e.id.clone()));
+            }
+        }
+    }
+    let mut carried: Vec<(&Evidence, &str)> = Vec::new();
+    for e in evaluator.input.evidence.iter().rev() {
+        let Some(rule) = versions.allowed.get(&e.id).map(|carry| carry.rule.as_str()) else {
+            continue;
+        };
+        if !is_signer(spec, e) {
+            continue;
+        }
+        let (key, shown) = identity(e);
+        let counted = is_signoff(policy, spec, e);
+        if !counted && e.result == "pass" {
+            continue;
+        }
+        if decided.insert(key.clone()) && counted {
+            signers.insert(key, (shown, e.id.clone()));
+            carried.push((e, rule));
         }
     }
     let have = i64::try_from(signers.len()).unwrap_or(i64::MAX);
@@ -1715,6 +2160,11 @@ fn signed(
     .with_paths(covered);
     result.evidence_ids = signers.into_values().map(|(_, id)| id).collect();
     result.evidence_ids.sort();
+    result.transferred = carried
+        .into_iter()
+        .rev()
+        .map(|(e, rule)| versions.record(&e.kind, e, rule))
+        .collect();
     result.signoff = Some(SignoffNeed {
         groups: spec.members.groups.clone(),
         identities: spec.members.identities.clone(),
@@ -1882,6 +2332,7 @@ fn budget(policy: &Policy, evaluator: &Evaluator) -> Option<RuleResult> {
         &raisers(caps.presence),
         RuleKind::Builtin,
         &[],
+        &Versions::default(),
     );
     if result.status == Status::Satisfied {
         let who = result
@@ -1938,7 +2389,14 @@ fn resolution(policy: &Policy, evaluator: &mut Evaluator) -> RuleResult {
         [_] => format!("conflict {} (tier {})", first.assignment, first.tier),
         many => format!("{} conflicts ({} and others)", many.len(), first.assignment),
     };
-    let mut result = signed(policy, evaluator, &approvers(), RuleKind::Builtin, &[]);
+    let mut result = signed(
+        policy,
+        evaluator,
+        &approvers(),
+        RuleKind::Builtin,
+        &[],
+        &Versions::default(),
+    );
     if result.status == Status::Unsatisfied {
         let have = result.signoff.as_ref().map_or(0, |need| need.have);
         result.message =
