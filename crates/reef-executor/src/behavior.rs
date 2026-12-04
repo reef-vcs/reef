@@ -40,6 +40,10 @@ pub const ARTIFACT: &str = "behavioral-diff.json";
 /// Its media type.
 pub const MEDIA_TYPE: &str = "application/vnd.reef.behavioral-diff+json";
 
+/// How old a file in `<work>/outcomes/` that is no entry must be before
+/// eviction removes it: a write that never finished.
+const LEFT_BEHIND: std::time::Duration = std::time::Duration::from_hours(1);
+
 /// The largest base outcome kept: 8 MiB of JSON.
 pub const MAX_KEPT_BYTES: u64 = 8 << 20;
 
@@ -189,8 +193,9 @@ pub fn sign(
 /// repository, the base tree (which fixes its `reef-checks.toml`), the
 /// pair's target, the declarations of the executor's own `test` checks
 /// with a report, whether repository checks are read, the target pattern,
-/// the sandbox's kind, and the `[sandbox]` section (the network cap, the
-/// variables and paths a check gets).
+/// the sandbox's kind, the `[sandbox]` section (the network cap, the
+/// variables and paths a check gets), and the values a check takes from
+/// the executor's environment.
 pub fn cache_key(
     config: &Config,
     sandbox: &str,
@@ -214,8 +219,23 @@ pub fn cache_key(
         "target_pattern": config.target_pattern.as_str(),
         "sandbox": sandbox,
         "sandbox_section": config.sandbox,
+        "environment": environment(config),
     });
     reef_evidence::sha256_hex(canonical.to_string().as_bytes())
+}
+
+/// The values a check gets from the executor's own environment: `PATH`,
+/// `LANG`, `LC_ALL`, `TZ` and the `[sandbox] pass_env` variables.
+fn environment(config: &Config) -> Vec<(String, Option<String>)> {
+    ["PATH", "LANG", "LC_ALL", "TZ"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(config.sandbox.pass_env.iter().cloned())
+        .map(|name| {
+            let value = std::env::var_os(&name).map(|v| v.to_string_lossy().into_owned());
+            (name, value)
+        })
+        .collect()
 }
 
 /// A complete base run, as kept: each test's state, and the checks that
@@ -326,10 +346,19 @@ impl OutcomeCache {
         let mut kept = Vec::new();
         for entry in entries {
             let entry = entry?;
-            let meta = entry.metadata()?;
             let path = entry.path();
-            if meta.is_file() && path.extension().is_some_and(|e| e == "json") {
-                kept.push((meta.modified()?, path));
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified()?;
+            if path.extension().is_some_and(|e| e == "json") {
+                kept.push((modified, path));
+            } else if modified.elapsed().is_ok_and(|age| age > LEFT_BEHIND) {
+                // A write a crash or a kill left behind.
+                let _ = std::fs::remove_file(path);
             }
         }
         if kept.len() <= bound {
@@ -357,6 +386,9 @@ pub const MAX_TREE_ID_BYTES: usize = 64 << 20;
 #[derive(Default)]
 pub(crate) struct BaseTree {
     laid_out: Option<Result<(TreeChecks, &'static str), String>>,
+    /// Whether a base run of this job used a `cache = true` check: every
+    /// base run shares `base/` and its `HOME`, so none of them is kept.
+    cached_check_ran: bool,
 }
 
 impl BaseTree {
@@ -445,26 +477,30 @@ async fn tests_of(runs: &[CheckRun], whose: &str) -> Tests {
     let mut merged = Outcomes::new();
     let mut id_bytes = 0usize;
     let mut no_build = None;
+    let mut no_verdict = None;
     for run in runs {
         let name = &run.planned.check.name;
         let ended = match &run.ran.ended {
             Ended::Stopped(why) => {
-                return Tests::NoVerdict(format!(
-                    "{whose}check {name} was stopped: {}",
-                    why.as_str()
-                ));
+                no_verdict.get_or_insert_with(|| {
+                    format!("{whose}check {name} was stopped: {}", why.as_str())
+                });
+                continue;
             }
             Ended::NotStarted(why) => {
-                return Tests::NoVerdict(format!("{whose}check {name} did not start: {why}"));
+                no_verdict
+                    .get_or_insert_with(|| format!("{whose}check {name} did not start: {why}"));
+                continue;
             }
             Ended::Exited(code) => format!("exited with {code}"),
             Ended::Signaled(signal) => format!("was killed by signal {signal}"),
         };
         let result = run.result();
         if result == Outcome::Error {
-            return Tests::NoVerdict(format!(
-                "{whose}check {name} {ended}, which its declaration says is no verdict"
-            ));
+            no_verdict.get_or_insert_with(|| {
+                format!("{whose}check {name} {ended}, which its declaration says is no verdict")
+            });
+            continue;
         }
         let parsed = match &run.report {
             Some(Ok(path)) => read_report(path.clone()).await,
@@ -498,13 +534,18 @@ async fn tests_of(runs: &[CheckRun], whose: &str) -> Tests {
                 });
             }
             Err(why) => {
-                return Tests::NoVerdict(format!("{whose}check {name} {ended}; its report: {why}"));
+                no_verdict.get_or_insert_with(|| {
+                    format!("{whose}check {name} {ended}; its report: {why}")
+                });
             }
         }
     }
-    match no_build {
-        Some(why) => Tests::NoBuild(why),
-        None => Tests::Outcomes(merged),
+    // A tree that does not build is a failure whatever else happened, as a
+    // failed check is over an errored one in a summary.
+    match (no_build, no_verdict) {
+        (Some(why), _) => Tests::NoBuild(why),
+        (None, Some(why)) => Tests::NoVerdict(why),
+        (None, None) => Tests::Outcomes(merged),
     }
 }
 
@@ -563,6 +604,11 @@ async fn base_outcomes(
     else {
         return Ok(None);
     };
+    let base_context = result::Context {
+        verify,
+        repository_checks: checks.digest().map(str::to_owned),
+        ..context.clone()
+    };
     gathered
         .notes
         .extend(base_plan.note.iter().map(|n| format!("the base tree: {n}")));
@@ -575,17 +621,13 @@ async fn base_outcomes(
         .await?;
     gathered.base_runs = runs;
     gathered.budget_hit |= hit;
+    base.cached_check_ran |= gathered.base_runs.iter().any(|r| r.planned.check.cache);
     let outcomes = match tests_of(&gathered.base_runs, "the base tree's ").await {
         Tests::Outcomes(outcomes) => outcomes,
         Tests::NoBuild(why) | Tests::NoVerdict(why) => {
             gathered.notes.push(why);
             return Ok(None);
         }
-    };
-    let base_context = result::Context {
-        verify,
-        repository_checks: checks.digest().map(str::to_owned),
-        ..context.clone()
     };
     let annotated = result::annotations(&base_context, &gathered.base_runs, &[]);
     let run = BaseRun {
@@ -600,9 +642,9 @@ async fn base_outcomes(
             .and_then(Value::as_str)
             .map(str::to_owned),
     };
-    // A check with a cache shares it with earlier trees' code, so its run
-    // is not kept for other jobs (S-341).
-    if gathered.base_runs.iter().all(|r| !r.planned.check.cache)
+    // A check with a cache shares it with earlier trees' code, so no base
+    // run of a job where one ran is kept for other jobs (S-341).
+    if !base.cached_check_ran
         && let Err(error) = cache.put_async(&key, &run).await
     {
         tracing::warn!(%error, "keeping a base tree's outcomes");

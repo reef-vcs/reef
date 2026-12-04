@@ -547,11 +547,12 @@ impl Runner<'_> {
                     plan.pair.label()
                 )));
             }
-            if let Some(report) = &planned.check.report
-                && !self.reported.insert((side.base, report.path.clone()))
-            {
-                remove_declared(&side.tree, &report.path);
-            }
+            let stale = match &planned.check.report {
+                Some(report) if !self.reported.insert((side.base, report.path.clone())) => {
+                    remove_declared(&side.tree, &report.path).err()
+                }
+                _ => None,
+            };
             self.serial += 1;
             let run = Box::pin(run_check(
                 self.ctx,
@@ -566,6 +567,15 @@ impl Runner<'_> {
             ))
             .await
             .map_err(|error| Step::Failed(format!("running {}: {error}", planned.check.name)))?;
+            let run = match stale {
+                Some(why) => CheckRun {
+                    report: Some(Err(format!(
+                        "an earlier check's report there could not be removed: {why}"
+                    ))),
+                    ..run
+                },
+                None => run,
+            };
             self.cpu += run.ran.cpu;
             let stopped_why = match run.ran.ended {
                 Ended::Stopped(why) => Some(why),
@@ -839,29 +849,34 @@ fn copy_declared(tree: &Path, relative: &str, copy: &Path, max: u64) -> Result<P
     Ok(copy.to_owned())
 }
 
-/// Removes `relative` from `tree` if a regular file or link is there,
-/// walking with `O_NOFOLLOW` as [`copy_declared`] does, so nothing outside
-/// the tree is ever removed.
-fn remove_declared(tree: &Path, relative: &str) {
+/// Removes `relative` from `tree` if a file or link is there, walking with
+/// `O_NOFOLLOW` as [`copy_declared`] does, so nothing outside the tree is
+/// ever removed. `Ok` when nothing is left to read there: removed, absent,
+/// or behind a link [`copy_declared`] refuses; `Err` when a file stays.
+fn remove_declared(tree: &Path, relative: &str) -> Result<(), String> {
+    use nix::errno::Errno;
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
     use nix::unistd::{UnlinkatFlags, unlinkat};
+    let gone = |result: nix::Result<()>| match result {
+        Ok(()) | Err(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    };
     let components: Vec<&str> = relative.split('/').collect();
-    let Some((last, parents)) = components.split_last() else {
-        return;
-    };
+    let (last, parents) = components
+        .split_last()
+        .ok_or_else(|| "an empty path".to_owned())?;
     let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let Ok(file) = std::fs::File::open(tree) else {
-        return;
-    };
-    let mut dir: std::os::fd::OwnedFd = file.into();
+    let mut dir: std::os::fd::OwnedFd = std::fs::File::open(tree)
+        .map_err(|error| error.to_string())?
+        .into();
     for component in parents {
         match openat(&dir, *component, directory, Mode::empty()) {
             Ok(next) => dir = next,
-            Err(_) => return,
+            Err(error) => return gone(Err(error)),
         }
     }
-    let _ = unlinkat(&dir, *last, UnlinkatFlags::NoRemoveDir);
+    gone(unlinkat(&dir, *last, UnlinkatFlags::NoRemoveDir))
 }
 
 fn media_type(name: &str) -> Option<&'static str> {
@@ -1405,6 +1420,30 @@ mod tests {
         assert_eq!(visible_phase("materialize base"), "materialize_base");
         assert_eq!(visible_phase("test:crates/\u{e9}"), "test:crates/_");
         assert_eq!(visible_phase(&"x".repeat(80)).len(), 64);
+    }
+
+    #[test]
+    fn a_reused_report_path_is_cleared_inside_the_tree_only() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("report.xml"), "x").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let tree = tree.path();
+        std::fs::create_dir(tree.join("out")).unwrap();
+        std::fs::write(tree.join("out/report.xml"), "x").unwrap();
+        assert_eq!(remove_declared(tree, "out/report.xml"), Ok(()));
+        assert!(!tree.join("out/report.xml").exists());
+        assert_eq!(remove_declared(tree, "out/report.xml"), Ok(()), "absent");
+        std::os::unix::fs::symlink(outside.path(), tree.join("link")).unwrap();
+        assert_eq!(remove_declared(tree, "link/report.xml"), Ok(()));
+        assert!(outside.path().join("report.xml").exists(), "never followed");
+        std::fs::create_dir(tree.join("out/report.xml")).unwrap();
+        assert!(remove_declared(tree, "out/report.xml").is_err());
+        assert!(tree.join("out/report.xml").is_dir(), "a directory stays");
+        std::fs::remove_dir(tree.join("out/report.xml")).unwrap();
+        std::fs::write(tree.join("out/report.xml"), "x").unwrap();
+        std::fs::set_permissions(tree.join("out"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(remove_declared(tree, "out/report.xml").is_err(), "it stays");
+        std::fs::set_permissions(tree.join("out"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
