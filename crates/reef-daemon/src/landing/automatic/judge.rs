@@ -315,7 +315,8 @@ impl Judging<'_> {
             }
         };
         let prefix = first_open.unwrap_or(out.len());
-        if self.settings.automatic && queueable && prefix > 0 {
+        let revert_held = self.held_for_revert(members, &mut out);
+        if self.settings.automatic && queueable && prefix > 0 && !revert_held {
             if let Some(returned) = self.returned(&out[..prefix]) {
                 for (change, status) in &mut out {
                     if let Some(found) = returned.iter().find(|(name, _)| name == change) {
@@ -427,6 +428,54 @@ impl Judging<'_> {
                 })
                 .collect(),
         )
+    }
+
+    /// A stack with a revert in it (R3.47) is never queued by the
+    /// service: a person lands it. Each member's status is `held`, which
+    /// takes it out of what lands unasked whatever its state; a ready one
+    /// says so with reason `revert`, and the others keep their reason. True
+    /// when held. A member whose row cannot be read counts as a revert.
+    fn held_for_revert(&self, members: &[StackMember], out: &mut [(String, Status)]) -> bool {
+        let reverts: Vec<&str> = members
+            .iter()
+            .map(|member| member.change.as_str())
+            .filter(|change| {
+                self.state
+                    .db
+                    .is_revert(self.repo, change)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(repo = %self.repo, change_id = change, error = %ErrorChain(&error), "cannot read whether a change is a revert; holding its stack");
+                        true
+                    })
+            })
+            .collect();
+        let Some(first) = reverts.first() else {
+            return false;
+        };
+        for (change, status) in out.iter_mut() {
+            if status.state == State::Queued {
+                continue;
+            }
+            status.held = true;
+            if status.state != State::Ready {
+                continue;
+            }
+            status.reason = Some(Reason::Revert.as_str().to_owned());
+            status.message = if reverts.contains(&change.as_str()) {
+                format!(
+                    "the gate allows it onto {}; a revert never lands automatically: a person lands it",
+                    self.destination
+                )
+            } else {
+                format!(
+                    "the gate allows it onto {}; revert {} in its stack never lands automatically: a person lands it",
+                    self.destination,
+                    short(first)
+                )
+            };
+            status.next = vec!["reef".into(), "land".into(), change_revision(change)];
+        }
+        true
     }
 
     fn keyed(&self, mut status: Status, sensitive: bool) -> Status {
@@ -585,6 +634,32 @@ impl Judging<'_> {
             needs.extend(found.signoffs);
             needs.extend(found.rules);
             return Verdict::Blocked(Box::new(status.with_missing(needs)));
+        }
+        if reason == Reason::Revert.as_str() {
+            // A person's touch on the revert's own commit: theirs to give.
+            let mut status = status.with_missing(vec![Need {
+                kind: SIGNOFF_NEED.to_owned(),
+                target: Reason::Revert.as_str().to_owned(),
+                ..Need::default()
+            }]);
+            status.next = [
+                "reef",
+                "evidence",
+                "add",
+                "--kind",
+                "signoff",
+                "--result",
+                "pass",
+                "--actor",
+                "human",
+                "--verified",
+                "-r",
+                commit,
+            ]
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect();
+            return Verdict::Blocked(Box::new(status));
         }
         status.next = match reason {
             "conflicted" => vec![

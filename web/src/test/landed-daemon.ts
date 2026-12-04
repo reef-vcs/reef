@@ -1,7 +1,8 @@
 // An in-memory daemon for the landed history's tests (Connect's router
 // transport): a destination's history, live and per operation, the
-// explanations, the landings and the operations the test sets, and a record
-// of every request.
+// explanations, the landings and the operations the test sets, the default
+// identity and its passkeys, `RevertChange`'s answer (R3.47 PR 2), and a
+// record of every request.
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
@@ -11,9 +12,12 @@ import {
   ChangeService,
   ListChangesResponseSchema,
   LogEntrySchema,
+  RevertChangeResponseSchema,
   SignatureSchema,
   type Change,
   type ListChangesRequest,
+  type RevertChangeRequest,
+  type RevertChangeResponse,
 } from "../gen/reef/api/v1/changes_pb";
 import {
   ChangeExplanationSchema,
@@ -33,6 +37,12 @@ import {
   type ListLandingsRequest,
 } from "../gen/reef/api/v1/landing_pb";
 import {
+  GetIdentityResponseSchema,
+  IdentityService,
+  ListPasskeysResponseSchema,
+  type Passkey,
+} from "../gen/reef/api/v1/identity_pb";
+import {
   GetOperationResponseSchema,
   OperationService,
   type GetOperationRequest,
@@ -44,6 +54,7 @@ import {
   RepositoryService,
 } from "../gen/reef/api/v1/repositories_pb";
 import { daemonError } from "./fakes";
+import { person } from "./identity-daemon";
 
 export const REPO = "a3dda866c7e8f343";
 export const T = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -128,6 +139,11 @@ export class FakeLandedDaemon {
   readonly explainCalls: ExplainChangesRequest[] = [];
   readonly landingCalls: ListLandingsRequest[] = [];
   readonly getCalls: GetOperationRequest[] = [];
+  readonly identity = person("ann");
+  /** The default identity's live passkeys. */
+  passkeys: Passkey[] = [];
+  revert: RevertChangeResponse | Error = create(RevertChangeResponseSchema, {});
+  readonly revertCalls: RevertChangeRequest[] = [];
 
   connection(): Connection {
     const transport = createRouterTransport(({ service }) => {
@@ -157,6 +173,15 @@ export class FakeLandedDaemon {
               next < history.length ? JSON.stringify({ skip: next, at: token.at }) : "",
           });
         },
+        revertChange: (request) => {
+          this.revertCalls.push(request);
+          if (this.revert instanceof Error) throw this.revert;
+          return this.revert;
+        },
+      });
+      service(IdentityService, {
+        getIdentity: () => create(GetIdentityResponseSchema, { identity: this.identity }),
+        listPasskeys: () => create(ListPasskeysResponseSchema, { passkeys: this.passkeys }),
       });
       service(HistoryService, {
         explainChanges: (request) => {

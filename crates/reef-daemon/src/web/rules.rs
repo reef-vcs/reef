@@ -10,12 +10,13 @@
 //! `IssueSessionKey` is not here: a browser gets a key only through an
 //! approval, bound to one sign-off. Publishing, fetching, pushing and
 //! creating workspaces, which run the user's git credentials or tools,
-//! never are. R3.47 adds a person's undo, with a passkey touch.
+//! never are. R3.47 adds a person's undo and revert, each with a passkey
+//! touch.
 
 use reef_api::v1::{
     AssignConflictRequest, CommentKind, CreateCommentRequest, LandChangeRequest, LifecycleState,
-    ReleaseConflictRequest, TransitionActor, TransitionChangeRequest, UndoOperationRequest,
-    UpdateInstructionRequest,
+    ReleaseConflictRequest, RevertChangeRequest, TransitionActor, TransitionChangeRequest,
+    UndoOperationRequest, UpdateInstructionRequest,
 };
 
 /// A row's rule, checked by its handler.
@@ -70,6 +71,11 @@ pub(crate) enum Rule {
     /// operation is `crate::identity::Identities::verify_undo`'s check
     /// (R3.47).
     Undo,
+    /// A person's revert, proposed at once, at the destination head the
+    /// page showed, carrying a passkey touch ([`check_revert`]); that the
+    /// touch is a live passkey's over that revert is
+    /// `crate::identity::Identities::verify_revert`'s check (R3.47).
+    Revert,
 }
 
 impl Rule {
@@ -90,6 +96,7 @@ impl Rule {
             Rule::Assign => "assign",
             Rule::GiveBack => "give_back",
             Rule::Undo => "undo",
+            Rule::Revert => "revert",
         }
     }
 }
@@ -134,6 +141,7 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         Rule::GiveBack,
     ),
     ("/reef.api.v1.OperationService/UndoOperation", Rule::Undo),
+    ("/reef.api.v1.ChangeService/RevertChange", Rule::Revert),
 ];
 
 /// A web call `rule` refuses.
@@ -288,6 +296,25 @@ pub(crate) fn check_undo(web: bool, request: &UndoOperationRequest) -> Result<()
         !request.workspace.is_empty() || request.presence.is_none(),
         "/reef.api.v1.OperationService/UndoOperation",
         Rule::Undo,
+    )
+}
+
+/// [`Rule::Revert`]: through the web listener, `RevertChange` is a
+/// person's, proposes what it makes, names the destination head the page
+/// showed, and carries a passkey touch (R3.47).
+pub(crate) fn check_revert(
+    web: bool,
+    request: &RevertChangeRequest,
+) -> Result<(), super::WebError> {
+    let refused = request.presence.is_none()
+        || !request.propose
+        || request.expected_destination_commit.trim().is_empty()
+        || !person(request.actor());
+    refuse(
+        web,
+        refused,
+        "/reef.api.v1.ChangeService/RevertChange",
+        Rule::Revert,
     )
 }
 
@@ -544,5 +571,46 @@ mod tests {
             );
         }
         assert!(check_undo(false, &undo).is_ok());
+    }
+
+    // R3.47 test 42 (S-353): a web revert is a person's, proposed, at a
+    // head, with a touch; the socket's revert is unchanged.
+    #[test]
+    fn web_reverts_are_a_persons_proposed_with_a_touch_at_a_head() {
+        let revert = RevertChangeRequest {
+            repo: "r".to_owned(),
+            expected_destination_commit: "ab".repeat(20),
+            commits: vec!["cd".repeat(20)],
+            propose: true,
+            actor: TransitionActor::Human.into(),
+            presence: Some(reef_api::v1::PasskeyAssertion::default()),
+            ..RevertChangeRequest::default()
+        };
+        assert!(check_revert(true, &revert).is_ok());
+        for refused in [
+            RevertChangeRequest {
+                presence: None,
+                ..revert.clone()
+            },
+            RevertChangeRequest {
+                propose: false,
+                ..revert.clone()
+            },
+            RevertChangeRequest {
+                expected_destination_commit: " ".to_owned(),
+                ..revert.clone()
+            },
+            RevertChangeRequest {
+                actor: TransitionActor::Agent.into(),
+                ..revert.clone()
+            },
+        ] {
+            let error = check_revert(true, &refused).unwrap_err();
+            assert_eq!(refused_rule(error), "revert", "{refused:?}");
+            assert!(
+                check_revert(false, &refused).is_ok(),
+                "the socket is not the web: {refused:?}"
+            );
+        }
     }
 }

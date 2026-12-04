@@ -320,6 +320,9 @@ pub struct FoundTransition {
     pub op_id: OperationIdHex,
     /// When it ended.
     pub end: std::time::SystemTime,
+    /// The commit its record names; a revert's proposal knows it only
+    /// from the operation (R3.47). Empty for a comment event.
+    pub commit: String,
 }
 
 /// The operations, among `repo`'s head and its ancestors that ended at or
@@ -349,6 +352,7 @@ pub async fn find_transitions(
                     FoundTransition {
                         op_id: entry.id.clone(),
                         end: entry.end,
+                        commit: transition.commit,
                     },
                 );
             }

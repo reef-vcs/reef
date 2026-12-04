@@ -227,6 +227,13 @@ enum LandingReason {
   // A change below it in its stack was declined or withdrawn (R3.11):
   // move it off that change, or withdraw it.
   LANDING_REASON_DEPENDENCY = 12;
+  // The change reverts landed work (R3.47): a person's touch is not on its
+  // own commit. A revert lands only when a person asks, with a passing
+  // sign-off on its commit approved by a passkey the destination's
+  // reef-policy.toml pins, even when its tree carries passing checks or a
+  // sign-off from before the revert; `message` says what it lacks. The
+  // automatic service never lands a revert.
+  LANDING_REASON_REVERT = 13;
 }
 
 // One change of a landing.

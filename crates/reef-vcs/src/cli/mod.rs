@@ -61,6 +61,7 @@ mod render;
 mod render_vcs;
 pub(crate) mod repo;
 mod restore;
+mod revert;
 pub(crate) mod schema;
 pub(crate) mod scope;
 mod status;
@@ -339,6 +340,11 @@ enum Command {
     Rebase(rebase::RebaseArgs),
     /// Fetch trunk's branch, or others, from the repository's git remote.
     Fetch(rebase::FetchArgs),
+    /// Make a change that takes landed commits out, proposed with --propose.
+    #[command(
+        after_help = "Example: reef revert <commit> --propose   # lands like any change: reef land"
+    )]
+    Revert(revert::RevertArgs),
     /// Push a change to a branch on the repository's git remote for review.
     #[command(
         after_help = "Example: reef publish -m 'fix the parser'   # its next opens the pull request"
@@ -885,6 +891,9 @@ async fn run(global: Global, command: Command, out: &Out) -> Result<ExitCode, Cl
             Box::pin(rebase::rebase(&connect(&global, out).await?, args)).await
         }
         Command::Fetch(args) => Box::pin(rebase::fetch(&connect(&global, out).await?, args)).await,
+        Command::Revert(args) => {
+            Box::pin(revert::revert(&connect(&global, out).await?, args)).await
+        }
         Command::Abandon(args) => changes::abandon(&connect(&global, out).await?, args).await,
         Command::Propose(args) => {
             Box::pin(proposal::propose(&connect(&global, out).await?, args)).await

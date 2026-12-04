@@ -93,6 +93,7 @@ pub(super) fn landing_words(reason: crate::landing::Reason) -> &'static str {
         R::Empty => "its edits are already there",
         R::Alone => "it changes a policy file and lands on its own",
         R::Dependency => "a change below it left review",
+        R::Revert => "it reverts landed work and needs your Accept on it",
     }
 }
 

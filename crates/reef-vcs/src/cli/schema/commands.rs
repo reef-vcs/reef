@@ -110,6 +110,7 @@ pub(crate) const REQUIRES: &[(&[&str], &str, &[&str])] = &[
         &["keyless"],
     ),
     (&["job", "submit"], "wait_for", &["wait"]),
+    (&["revert"], "reason", &["propose"]),
     (&["ws", "renew"], "while_pid", &["follow"]),
 ];
 

@@ -692,6 +692,9 @@ pub enum ManagerError {
     /// A rebase was refused or failed (#259).
     #[error("rebase the change")]
     Rebase(#[from] reef_lib::jj::rebase::RebaseError),
+    /// A revert was refused or failed (R3.47).
+    #[error("revert the commits")]
+    Revert(#[from] reef_lib::jj::revert::RevertError),
     /// An edit of files was refused or failed (R2.04).
     #[error("edit the files")]
     Edit(#[from] reef_lib::jj::files::EditError),
@@ -766,6 +769,7 @@ impl Classify for ManagerError {
             Self::Undo(error) => error.kind(),
             Self::Land(error) => error.kind(),
             Self::Rebase(error) => error.kind(),
+            Self::Revert(error) => error.kind(),
             Self::Edit(error) => error.kind(),
             Self::OpLookup(error) => error.kind(),
         }

@@ -21,7 +21,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use reef_evidence::session::{Actor, ProofFor, sign_proof, verify_proof};
 use reef_evidence::webauthn::{
     ApprovalFor, Approves, PasskeyChange, approval_challenge, passkey_change_challenge,
-    undo_challenge,
+    revert_challenge, undo_challenge,
 };
 use reef_evidence::{
     Claim, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, TreeDigest, Verified,
@@ -39,6 +39,13 @@ const PASSKEY: &str = "pk_0123456789abcdef";
 const REPO: &str = "a3dda866c7e8f343";
 /// An operation's full id: 128 hex digits.
 const OPERATION: &str = "39d46466dfed7972e2606e3c484d640889129191cf3649f1439b4eba83bce13aa5ff67e1aeac9b7e19e705e6d1a209546dfcf18d4a2e0f0bed6492044393f8bf";
+/// A destination, its head, and two commits a revert names.
+const DESTINATION: &str = "main";
+const HEAD: &str = "5c0ffee0e2d3a4b5c6d7e8f90a1b2c3d4e5f6a7b";
+const REVERTED: [&str; 2] = [
+    "1f0e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+    "2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d",
+];
 /// 2026-11-19T19:07:46.105Z, a time with milliseconds.
 const STARTED_MS: u64 = 1_795_115_266_105;
 
@@ -116,6 +123,7 @@ fn fixture() -> Value {
     });
     let removal = passkey_change_challenge(PasskeyChange::Remove { passkey: PASSKEY });
     let undo = undo_challenge(REPO, OPERATION);
+    let revert = revert_challenge(REPO, DESTINATION, HEAD, &reverted());
     json!({
         "inputs": {
             "seed": STANDARD.encode(SEED),
@@ -132,6 +140,9 @@ fn fixture() -> Value {
             "passkey": PASSKEY,
             "repo": REPO,
             "operation": OPERATION,
+            "destination": DESTINATION,
+            "head": HEAD,
+            "commits": REVERTED,
         },
         "publicKey": STANDARD.encode(key.public_key().spki()),
         "keyId": key.public_key().id().as_str(),
@@ -140,6 +151,7 @@ fn fixture() -> Value {
         "approvalChallenge": URL_SAFE_NO_PAD.encode(challenge),
         "removalChallenge": URL_SAFE_NO_PAD.encode(removal),
         "undoChallenge": URL_SAFE_NO_PAD.encode(undo),
+        "revertChallenge": URL_SAFE_NO_PAD.encode(revert),
     })
 }
 
@@ -250,4 +262,26 @@ fn challenges_are_the_derived_ones() {
     );
     assert_ne!(undo_challenge(PASSKEY, ""), removal);
     assert_ne!(undo, undo_challenge(REPO, &OPERATION[..16]));
+    let revert = revert_challenge(REPO, DESTINATION, HEAD, &reverted());
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(text(&stored, "revertChallenge"))
+            .unwrap(),
+        revert
+    );
+    let mut swapped = reverted();
+    swapped.reverse();
+    for other in [
+        revert_challenge(REPO, DESTINATION, REVERTED[0], &reverted()),
+        revert_challenge(REPO, "release", HEAD, &reverted()),
+        revert_challenge(REPO, DESTINATION, HEAD, &reverted()[..1]),
+        revert_challenge(REPO, DESTINATION, HEAD, &swapped),
+        undo_challenge(REPO, HEAD),
+    ] {
+        assert_ne!(revert, other);
+    }
+}
+
+fn reverted() -> Vec<String> {
+    REVERTED.iter().map(|commit| (*commit).to_owned()).collect()
 }

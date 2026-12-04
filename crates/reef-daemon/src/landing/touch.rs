@@ -251,10 +251,9 @@ pub(crate) async fn require(
         Some(Err(_)) => return refuse(Missing::Pin(Unpinned::InvalidPolicy)),
         Some(Ok(bytes)) => state.policy.load(&bytes),
     };
-    let policy = match &*loaded {
-        Loaded::Policy(policy) if policy.pins_passkeys() => policy,
-        Loaded::Policy(_) => return refuse(Missing::Pin(Unpinned::NoPins)),
-        Loaded::Invalid(_) => return refuse(Missing::Pin(Unpinned::InvalidPolicy)),
+    let policy = match pinning(&loaded) {
+        Ok(policy) => policy,
+        Err(missing) => return refuse(missing),
     };
     let found = match &info.tree_id {
         Some(tree) => {
@@ -265,9 +264,36 @@ pub(crate) async fn require(
         }
         None => Vec::new(),
     };
-    let mut touches = found.iter().filter(|evidence| touched(evidence)).peekable();
+    match pinned(
+        state,
+        policy,
+        found.iter().filter(|evidence| touched(evidence)),
+    )? {
+        Ok(()) => Ok(()),
+        Err(missing) => refuse(missing),
+    }
+}
+
+/// `loaded`, a destination's policy, when it pins a passkey; else why no
+/// touch can count under it.
+pub(super) fn pinning(loaded: &Loaded) -> Result<&reef_policy::Policy, Missing> {
+    match loaded {
+        Loaded::Policy(policy) if policy.pins_passkeys() => Ok(policy),
+        Loaded::Policy(_) => Err(Missing::Pin(Unpinned::NoPins)),
+        Loaded::Invalid(_) => Err(Missing::Pin(Unpinned::InvalidPolicy)),
+    }
+}
+
+/// Whether one of `touches` ([`touched`]) is by a live passkey `policy`
+/// pins, at the origin it pins it at; else what they lack.
+pub(super) fn pinned<'a>(
+    state: &AppState,
+    policy: &reef_policy::Policy,
+    touches: impl Iterator<Item = &'a Evidence>,
+) -> Result<Result<(), Missing>, LandingError> {
+    let mut touches = touches.peekable();
     if touches.peek().is_none() {
-        return refuse(Missing::Touch);
+        return Ok(Err(Missing::Touch));
     }
     let mut elsewhere = None;
     for evidence in touches {
@@ -275,23 +301,23 @@ pub(crate) async fn require(
         match policy.unpinned(key) {
             Some(reef_policy::Unpinned::Passkey) => {}
             _ if !live(state, evidence)? => {}
-            None => return Ok(()),
+            None => return Ok(Ok(())),
             Some(reef_policy::Unpinned::Origin) => {
                 elsewhere = Some(evidence);
             }
         }
     }
     let Some(evidence) = elsewhere else {
-        return refuse(Missing::PinnedTouch);
+        return Ok(Err(Missing::PinnedTouch));
     };
     audit::elsewhere(&evidence.key, &evidence.id);
-    refuse(Missing::PinnedOrigin {
+    Ok(Err(Missing::PinnedOrigin {
         touched: evidence.key.passkey_origin.clone(),
         pinned: policy
             .pins_of(&evidence.key)
             .map(|pin| pin.origin.to_string())
             .collect(),
-    })
+    }))
 }
 
 /// The bytes of the policy at `destination`'s head: `None` when it has
@@ -355,7 +381,7 @@ fn live(state: &AppState, evidence: &Evidence) -> Result<bool, LandingError> {
 /// a passing sign-off by a person's key, bound when it was witnessed, whose
 /// certificate a passkey approved for this statement and change. A read
 /// that finds the approval does not match reports the presence as `none`.
-fn touched(evidence: &Evidence) -> bool {
+pub(super) fn touched(evidence: &Evidence) -> bool {
     let key = &evidence.key;
     evidence.kind == "signoff"
         && evidence.result == "pass"

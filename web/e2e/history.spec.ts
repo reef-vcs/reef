@@ -1,9 +1,10 @@
 // The history views in a real browser against a real daemon (R3.47): the
 // landed history explained, live, scrubbed and switched, at a phone's
-// width too; and an undo from the activity feed with a passkey touch,
-// refused for later work and never offered for a landing.
+// width too; an undo from the activity feed with a passkey touch,
+// refused for later work and never offered for a landing; and a revert of a
+// landing from the landed history, landed through the gate (R3.47 PR 2).
 import { addPasskey, Authenticator, webAuthn } from "./passkey";
-import { describe, land, policy } from "./history";
+import { describe, land, landPolicy, policy, proposedChange } from "./history";
 import { expect, noSidewaysScroll, test } from "./reef";
 
 test.use({ policy: { text: policy } });
@@ -27,7 +28,7 @@ test("the landed history: explained, live, scrubbed", async ({ page, reef }) => 
   const pane = page.getByRole("complementary", { name: "Selection" });
   await expect(pane.getByText("R3.47")).toBeVisible();
   await expect(pane.getByText(/^main/)).toBeVisible();
-  await expect(pane.getByText(/^Landings are not undone/)).toBeVisible();
+  await expect(pane.getByRole("region", { name: "Revert" })).toBeVisible();
 
   await page.goto(`${url}repos/${reef.repo}/landed?at=${first.operation_id}`);
   await expect(page.getByText("Viewing the past")).toBeVisible();
@@ -92,4 +93,60 @@ test("undo from the activity feed with a passkey", async ({ page, reef, browserN
   await page.goto(`${url}repos/${reef.repo}/activity?op=${landed.operation_id}`);
   await expect(undo.getByText(/^Not undone from here/)).toBeVisible();
   await expect(button).toHaveCount(0);
+});
+
+test("land a revert from the landed history", async ({ page, reef, browserName }) => {
+  test.skip(
+    browserName !== "chromium",
+    "passkeys need a virtual authenticator, which only Chromium's CDP WebAuthn domain gives Playwright",
+  );
+  const session = await reef.session();
+  const { url } = session;
+  const cdp = await webAuthn(page);
+  await Authenticator.add(cdp);
+  await page.goto(session.sessionUrl);
+  await expect.poll(() => new URL(page.url()).hash).toBe("");
+  await page.goto(`${url}passkeys`);
+  const card = await addPasskey(page, reef.identity, "Virtual Touch ID");
+  // A revert lands only on a touch of a passkey main pins (S-354).
+  await card.getByRole("button", { name: "Confirm a passkey to pin" }).click();
+  const pins = (await card.locator("pre").textContent()) ?? "";
+  await landPolicy(reef, `${policy(reef.identity)}\n${pins}`);
+  await land(reef, "parse", "config.txt", "Parse the config");
+  await land(reef, "retry", "fetch.txt", "Retry the fetch");
+
+  const list = page.locator(".landed-list");
+  const revert = page.getByRole("region", { name: "Revert" });
+  await page.goto(`${url}repos/${reef.repo}/landed`);
+  await list.getByRole("link", { name: "Parse the config" }).click();
+  await revert.getByRole("button", { name: "Revert this change" }).click();
+  await expect(revert.getByRole("status")).toHaveText(/^Proposed Revert "Parse the config"/);
+  const link = revert.getByRole("link", { name: 'Revert "Parse the config"' });
+  const hex = await proposedChange(link);
+
+  await link.click();
+  await expect(page).toHaveURL(new RegExp(`/proposals/${hex}$`));
+  await expect(page.getByText('Revert "Parse the config"').first()).toBeVisible();
+  await expect(page.getByText("config.txt").first()).toBeVisible();
+  await page.getByRole("button", { name: /^Accept/ }).click();
+  await expect(page.getByRole("status")).toHaveText(/^Signed off and (queued to land|landed)/);
+  await page.goBack();
+  await expect(list.locator(".inbox-row .name-link").first()).toHaveText(
+    'Revert "Parse the config"',
+  );
+
+  await land(reef, "one", "same.txt", "One");
+  await land(reef, "two", "same.txt", "Two");
+  await list.getByRole("link", { name: "One", exact: true }).click();
+  await revert.getByRole("button", { name: "Revert this change" }).click();
+  await expect(revert.getByText(/^It no longer reverts cleanly on main/)).toBeVisible();
+  await expect(revert.getByText("same.txt")).toBeVisible();
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await list.getByRole("link", { name: "Parse the config", exact: true }).click();
+  await page.reload();
+  const button = revert.getByRole("button", { name: "Revert this change" });
+  await expect(button).toBeVisible();
+  await noSidewaysScroll(page, "the landed pane's revert");
+  expect((await button.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
 });

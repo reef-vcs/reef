@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 60;
+pub const API_REVISION: u32 = 61;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -249,6 +249,9 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.48: PolicyTransferredEvidence.commit_id and edit,
     // PolicyEarlierVersion, PolicyEarlierRule, PolicyEvaluation.earlier.
     "5eebc3ee0e8eda739e982959af6760e833150bda8731b65ec918db9be2261420",
+    // R3.47 (PR 2): RevertChange, OPERATION_KIND_REVERT,
+    // LANDING_REASON_REVERT.
+    "6c263d463a07d1dec23541f518fc8f226470857aa414cf157b7fcbe8d7079e5b",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -366,6 +369,17 @@ pub mod error {
     /// The revision no longer names `expected_commit_id`. Metadata:
     /// `expected_commit_id`, `commit_id` (what it names now).
     pub const EXPECTED_COMMIT_MISMATCH: &str = "EXPECTED_COMMIT_MISMATCH";
+    /// A commit `RevertChange` names that is not on the destination's
+    /// first-parent history, or is older than the 10,000 commits it walks
+    /// (R3.47). Metadata: `commit_id`.
+    pub const NOT_ON_DESTINATION: &str = "NOT_ON_DESTINATION";
+    /// A revert whose reversing tree conflicts with the destination's head:
+    /// later changes edited the same lines (R3.47). Metadata: `paths` (the
+    /// first 20, one per line), `path_count`.
+    pub const REVERT_CONFLICTED: &str = "REVERT_CONFLICTED";
+    /// A revert whose reversing tree is the destination head's: the head no
+    /// longer has those edits (R3.47).
+    pub const REVERT_EMPTY: &str = "REVERT_EMPTY";
     /// A write to an immutable commit (`immutable()`, which includes the
     /// root). Metadata: `commit_id`.
     pub const IMMUTABLE_REVISION: &str = "IMMUTABLE_REVISION";

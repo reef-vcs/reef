@@ -2420,3 +2420,302 @@ async fn carry_check_follows_only_a_dependencys_rewrite() {
         CarryCheck::Not(NotCarried::Gone)
     );
 }
+
+// R3.47 test 40: a revert of a destination's commits, as jj's revert
+// merges it.
+
+async fn revert_plan(
+    fx: &Fixture,
+    head: &Commit,
+    commits: &[&Commit],
+) -> Result<reef_lib::jj::revert::RevertPlan, reef_lib::jj::revert::RevertError> {
+    let commits: Vec<String> = commits.iter().map(|commit| commit.id().hex()).collect();
+    reef_lib::jj::revert::plan(&fx.head(), "main", hex(head).as_str(), &commits, None).await
+}
+
+async fn tree_of(fx: &Fixture, files: &[(&str, &str)]) -> jj_lib::merged_tree::MergedTree {
+    tree(&fx.tx(), files).await
+}
+
+#[tokio::test]
+async fn one_commit_reverts_on_a_moved_head() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(
+        &mut tx,
+        &[],
+        &[("a.txt", "a0\n"), ("b.txt", "b0\n")],
+        "base",
+    )
+    .await;
+    let a = new_commit(
+        &mut tx,
+        &[&base],
+        &[("a.txt", "a1\n"), ("b.txt", "b0\n")],
+        "A",
+    )
+    .await;
+    let b = new_commit(&mut tx, &[&a], &[("a.txt", "a1\n"), ("b.txt", "b1\n")], "B").await;
+    bookmark(&mut tx, "main", &b);
+    fx.commit(tx, "setup").await;
+
+    let plan = revert_plan(&fx, &b, &[&a]).await.unwrap();
+    let expected = tree_of(&fx, &[("a.txt", "a0\n"), ("b.txt", "b1\n")]).await;
+    assert_eq!(plan.tree.tree_ids(), expected.tree_ids());
+    assert_eq!(plan.head.id(), b.id());
+
+    let mut meta = meta(OpKind::Revert);
+    meta.transitions = vec![reef_lib::jj::lifecycle::TransitionRecord {
+        id: "trn_0123456789abcdef".into(),
+        change: plan.change_id.to_string(),
+        commit: String::new(),
+        from: reef_lib::jj::lifecycle::LifecycleState::Draft,
+        to: reef_lib::jj::lifecycle::LifecycleState::Proposed,
+        cause: reef_lib::jj::lifecycle::TransitionCause::Request,
+        round: 1,
+        reason: String::new(),
+        superseded_by: String::new(),
+        destination: "main".into(),
+        undoes: String::new(),
+        dependency: String::new(),
+        dependency_event: String::new(),
+    }];
+    let reverted = fx
+        .repo
+        .revert_on(&plan, "Revert \"A\"\n\nThis reverts commit x.\n", &meta)
+        .await
+        .unwrap();
+    let new = fx.get(&reverted.commit_id).await;
+    assert_eq!(new.parent_ids(), [b.id().clone()]);
+    assert_eq!(new.tree_ids(), expected.tree_ids());
+    assert_eq!(new.change_id().hex(), plan.change_id.as_str());
+    assert!(new.description().starts_with("Revert \"A\""));
+    assert_eq!(fx.local_bookmark("main"), RefTarget::normal(b.id().clone()));
+    assert_eq!(fx.attributes()[ATTR_KIND], "revert");
+    let recorded = reef_lib::jj::lifecycle::transitions_of(&fx.attributes());
+    assert_eq!(
+        recorded[0].commit,
+        reverted.commit_id.as_str(),
+        "the transition names the new commit"
+    );
+}
+
+#[tokio::test]
+async fn commits_revert_newest_first() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
+    let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
+    let b = new_commit(&mut tx, &[&a], &[("a.txt", "a2\n")], "B").await;
+    bookmark(&mut tx, "main", &b);
+    fx.commit(tx, "setup").await;
+
+    let plan = revert_plan(&fx, &b, &[&a, &b]).await.unwrap();
+    let order: Vec<&CommitId> = plan.commits.iter().map(Commit::id).collect();
+    assert_eq!(order, [b.id(), a.id()], "newest first");
+    let expected = tree_of(&fx, &[("a.txt", "a0\n")]).await;
+    assert_eq!(plan.tree.tree_ids(), expected.tree_ids());
+}
+
+#[tokio::test]
+async fn a_conflicting_revert_names_its_paths() {
+    use reef_lib::jj::revert::RevertError;
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a.txt", "one\n")], "base").await;
+    let a = new_commit(&mut tx, &[&base], &[("a.txt", "x\n")], "A").await;
+    let b = new_commit(&mut tx, &[&a], &[("a.txt", "y\n")], "B").await;
+    bookmark(&mut tx, "main", &b);
+    fx.commit(tx, "setup").await;
+
+    let error = revert_plan(&fx, &b, &[&a]).await.unwrap_err();
+    assert!(
+        matches!(&error, RevertError::Conflicted { paths, total: 1 } if paths == &["a.txt"]),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_revert_is_refused() {
+    use reef_lib::jj::revert::RevertError;
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
+    let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
+    let by_hand = new_commit(&mut tx, &[&a], &[("a.txt", "a0\n")], "undo A by hand").await;
+    bookmark(&mut tx, "main", &by_hand);
+    fx.commit(tx, "setup").await;
+
+    let error = revert_plan(&fx, &by_hand, &[&a]).await.unwrap_err();
+    assert!(matches!(error, RevertError::Empty), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_commit_off_the_first_parent_path_is_refused() {
+    use reef_lib::jj::revert::RevertError;
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
+    let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
+    let side = new_commit(
+        &mut tx,
+        &[&base],
+        &[("a.txt", "a0\n"), ("s.txt", "s\n")],
+        "side",
+    )
+    .await;
+    let merge = new_commit(
+        &mut tx,
+        &[&a, &side],
+        &[("a.txt", "a1\n"), ("s.txt", "s\n")],
+        "merge",
+    )
+    .await;
+    bookmark(&mut tx, "main", &merge);
+    fx.commit(tx, "setup").await;
+
+    let error = revert_plan(&fx, &merge, &[&side]).await.unwrap_err();
+    assert!(
+        matches!(&error, RevertError::NotOnDestination { commit, walked_out: false } if *commit == hex(&side)),
+        "{error:?}"
+    );
+    let error = revert_plan(&fx, &merge, &[&a, &side]).await.unwrap_err();
+    assert!(
+        matches!(&error, RevertError::NotOnDestination { commit, .. } if *commit == hex(&side)),
+        "the first missing one: {error:?}"
+    );
+    assert!(revert_plan(&fx, &merge, &[&a]).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_merge_reverts_what_it_brought_onto_the_destination() {
+    use reef_lib::jj::revert::RevertError;
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
+    let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
+    let side = new_commit(
+        &mut tx,
+        &[&base],
+        &[("a.txt", "a0\n"), ("s.txt", "s\n")],
+        "side",
+    )
+    .await;
+    let merge = new_commit(
+        &mut tx,
+        &[&a, &side],
+        &[("a.txt", "a1\n"), ("s.txt", "s\n"), ("m.txt", "m\n")],
+        "merge",
+    )
+    .await;
+    let clean = new_commit(
+        &mut tx,
+        &[&merge, &side],
+        &[("a.txt", "a1\n"), ("s.txt", "s\n"), ("m.txt", "m\n")],
+        "a clean merge",
+    )
+    .await;
+    bookmark(&mut tx, "main", &merge);
+    fx.commit(tx, "setup").await;
+
+    // Against its first parent, as `git revert -m 1`: the side branch's
+    // s.txt goes with the merge's own m.txt.
+    let plan = revert_plan(&fx, &merge, &[&merge]).await.unwrap();
+    let expected = tree_of(&fx, &[("a.txt", "a1\n")]).await;
+    assert_eq!(plan.tree.tree_ids(), expected.tree_ids());
+
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &clean);
+    fx.commit(tx, "move main").await;
+    let error = revert_plan(&fx, &clean, &[&clean]).await.unwrap_err();
+    assert!(matches!(error, RevertError::Empty), "{error:?}");
+}
+
+#[tokio::test]
+async fn revert_requests_are_checked_first() {
+    use reef_lib::jj::revert::{RevertError, plan};
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
+    let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
+    bookmark(&mut tx, "main", &a);
+    fx.commit(tx, "setup").await;
+    let head = fx.head();
+    let full = a.id().hex();
+
+    let refused = |error: &RevertError| format!("{error:?}");
+    for (commits, want) in [
+        (vec![], "NoCommits"),
+        (vec![full.clone(); 33], "TooMany(33)"),
+        (vec![full[..12].to_owned()], "InvalidCommit"),
+        (vec![full.to_uppercase()], "InvalidCommit"),
+        (vec![full.clone(), full.clone()], "InvalidCommit"),
+    ] {
+        let error = plan(&head, "main", hex(&a).as_str(), &commits, None)
+            .await
+            .unwrap_err();
+        assert!(refused(&error).starts_with(want), "{commits:?}: {error:?}");
+    }
+    let error = plan(
+        &head,
+        "main",
+        hex(&base).as_str(),
+        std::slice::from_ref(&full),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, RevertError::Moved { expected, head } if *expected == hex(&base) && *head == hex(&a)),
+        "{error:?}"
+    );
+    for expected in ["", "abc", &full.to_uppercase()] {
+        let error = plan(&head, "main", expected, std::slice::from_ref(&full), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RevertError::InvalidCommit(_)),
+            "{expected:?}: {error:?}"
+        );
+    }
+    let unknown = "ab".repeat(20);
+    let error = plan(
+        &head,
+        "main",
+        hex(&a).as_str(),
+        std::slice::from_ref(&unknown),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RevertError::NotOnDestination {
+                walked_out: false,
+                ..
+            }
+        ),
+        "an id the repository lacks is refused without a walk: {error:?}"
+    );
+    assert_eq!(
+        reef_lib::jj::revert::destination(&head, "").unwrap(),
+        "main"
+    );
+    assert!(matches!(
+        reef_lib::jj::revert::destination(&head, "main@origin"),
+        Err(RevertError::Destination(_))
+    ));
+    for missing in ["release", "main@origin"] {
+        let error = plan(
+            &head,
+            missing,
+            hex(&a).as_str(),
+            std::slice::from_ref(&full),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, RevertError::Destination(_)), "{error:?}");
+    }
+}

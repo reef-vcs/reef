@@ -214,6 +214,10 @@ enum OperationKind {
   // bookmarks it moved are in the effects. Undo refuses it: it records
   // what the remote has, so fetch again instead.
   OPERATION_KIND_FETCH = 19;
+  // A change reversing commits of a destination was made on its head
+  // (R3.47): `Operation.transitions` has its proposal when it was asked
+  // for. Undoable.
+  OPERATION_KIND_REVERT = 20;
 }
 
 // Why a snapshot ran.

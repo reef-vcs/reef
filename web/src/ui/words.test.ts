@@ -143,3 +143,16 @@ describe("operationSentence for a publish", () => {
     expect(operationSentence(base)).toBe("published a change");
   });
 });
+
+// R3.47 test 51: a revert's operation has its words in every table.
+describe("a revert operation", () => {
+  it("is named in the feed, its label and its counts", async () => {
+    const { operationLabel } = await import("./operation");
+    const { summarize } = await import("../log/counts");
+    const revert = { kind: OperationKind.REVERT, snapshotKind: SnapshotKind.UNSPECIFIED };
+    expect(operationSentence(revert)).toBe("reverted landed work");
+    expect(operationLabel(revert)).toBe("revert");
+    const record = { ...revert, id: "b", parentIds: ["a"], endedAt: 1 };
+    expect(summarize([record as never]).kinds).toEqual([["revert", 1]]);
+  });
+});

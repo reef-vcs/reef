@@ -3,7 +3,13 @@
   "inputs": {
     "authority": "9064b45b3e0fb33b851a2e994e8bbf6f60ef5c1579301e88719cc13ae3153aec",
     "change": "8d1f0e7c6b5a49382716f5e4d3c2b1a0",
+    "commits": [
+      "1f0e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+      "2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d"
+    ],
+    "destination": "main",
     "finishedMs": 1795115266106,
+    "head": "5c0ffee0e2d3a4b5c6d7e8f90a1b2c3d4e5f6a7b",
     "identity": "alice",
     "identityId": "idn_8f3a0c2d91e4b675",
     "kind": "signoff",
@@ -20,6 +26,7 @@
   "proof": "B30oqQQJtxgF530eT1eZ1nyeLRByglD1Zo+tgexZKvBAQ49BnRhvotaHr6JEdxWtmsukdSMSQqq/5UdKHadVCA==",
   "publicKey": "MCowBQYDK2VwAyEAgUZkDwJJOvT7xU/jM4jnXcLJN64LdyfMKyr7G3UZmj4=",
   "removalChallenge": "azQimEY46fpQJFgc_Yf9feED73Dbb3pXh_HNiiIZqks",
+  "revertChallenge": "8uPna1n7HclcSQUdHWtN7ObTzIB2-pgbBTA5RUaIy2Y",
   "statements": [
     {
       "envelope": "{\"payload\":\"eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJzdWJqZWN0IjpbeyJuYW1lIjoidHJlZSIsImRpZ2VzdCI6eyJnaXRUcmVlIjoiNGI4MjVkYzY0MmNiNmViOWEwNjBlNTRiZjhkNjkyODhmYmVlNDkwNCJ9fV0sInByZWRpY2F0ZVR5cGUiOiJ1cm46cmVlZi12Y3M6ZXZpZGVuY2U6djEiLCJwcmVkaWNhdGUiOnsia2luZCI6InNpZ25vZmYiLCJyZXN1bHQiOiJwYXNzIiwic3RhcnRlZE9uIjoiMjAyNi0xMS0xOVQxOTowNzo0Ni4xMDVaIiwiZmluaXNoZWRPbiI6IjIwMjYtMTEtMTlUMTk6MDc6NDYuMTA2WiJ9fQ==\",\"payloadType\":\"application/vnd.in-toto+json\",\"signatures\":[{\"keyid\":\"3d1869980ca0df18af43e8c49d464fe1f752418dca5d1f36cbef9371a12319d5\",\"sig\":\"J36+GaXzOz0L2YwNCXqBoHWhCVgDdSYn3pukwmA21OyNc2b48ORBqrsFSVKV6BmR7kVGvvlOiRTQPRUwa2JLCA==\"}]}",

@@ -194,9 +194,9 @@ The daemon keeps a status for every proposal, judged again whenever something th
 | `off` | The destination asks executors for nothing (`checks = "proposal"`) and does not land automatically, or has no valid policy. | `reef land` |
 | `pending` | Not judged yet. | wait |
 | `waiting` | Checks it lacks were asked of executors; the jobs are open. | `reef land` waits for them |
-| `ready` | Policy allows it now, and the destination does not land automatically. | `reef land` |
+| `ready` | Policy allows it now, and the destination does not land automatically, or it is a revert or in a stack with one (reason `revert`), which only a person lands. | `reef land` |
 | `queued` | Queued, by `reef land` or automatically. | `reef landing show` |
-| `needs` | Something no job provides blocks it: a sign-off, a failed check, a rule, a conflict, a change of its stack, or a help request its author asked and nobody answered yet (reason `help`, R3.32; the whole stack waits). The message says what. | its `next` |
+| `needs` | Something no job provides blocks it: a sign-off, a failed check, a rule, a conflict, a change of its stack, or a help request its author asked and nobody answered yet (reason `help`, R3.32; the whole stack waits), or a person's touch on a revert (reason `revert`, a missing `signoff` targeted at `revert`). The message says what. | its `next` |
 | `no_executor` | Its jobs expired with no executor claiming them. | `reef executor run` |
 | `returned` | Its automatic landing came back (`checks`, `conflicted`, ...), and nothing changed since. | its `next` |
 | `budget` | A cap of its destination's `[budgets]` is spent and no person raised it for this tree: no new job is asked for it and it does not queue ([compute budgets](#compute-budgets)). | its `next` |
@@ -264,6 +264,7 @@ The order is the daemon's, from `ListLandingsRequest.queue_order` and `Landing.e
 | `unavailable` | No executor gave a verdict on the batch's tree: land again, run an executor, or set `[landing] checks = "proposal"` (above). |
 | `empty` | Its edits are already on the destination: withdraw the proposal (`reef proposal withdraw`), or abandon the change. |
 | `alone` | It changes a policy file above the bottom of its stack: once the changes below it land, propose it again and land it on its own. |
+| `revert` | It reverts landed work and no person's pinned touch is on its own commit ([reverting a landing](#reverting-a-landing)): Accept it in the web UI, or `reef evidence add --kind signoff --result pass --actor human --verified -r <commit>`, then land again. |
 
 `reef land` exits 0 when the change landed (or was queued, with `--no-wait`), 5 when it was blocked or dequeued (reason `LANDING_BLOCKED` or `LANDING_DEQUEUED`, with what to do in `hint`), and 6 when it is still queued as the wait ends (`LANDING_PENDING`).
 
@@ -310,9 +311,28 @@ An agent often proposes `@`. After the landing, that workspace sits on a new emp
 
 ## What a landing is not
 
-- **Not undoable.** `reef undo` refuses the queue, return and land operations: others build on the destination at once. Land a revert, or move the bookmark back with jj. It refuses a batch's operations too: withdraw a change to take it out of its batch. Nor does an undo of an earlier operation take a landing back: one that made a commit now on the history of `trunk()`'s bookmark or of a bookmark something landed or is queued to land on, locally or on any git remote, or under what a landing left on a destination since renamed, deleted or moved back, is refused (`OPERATION_NOT_UNDOABLE`, metadata `bookmark`) before the undo is written, since reverting it would abandon or rewrite that commit and move the destination. So is one that created such a bookmark or moved it onto a commit that is not under where it was, such as `jj bookmark set main` outside Reef. The web UI's landed history says so beside each landing.
+- **Not undoable.** `reef undo` refuses the queue, return and land operations: others build on the destination at once. Land a revert: `reef revert <commit> --propose`, or **Revert** in the web UI's landed history ([below](#reverting-a-landing)). It refuses a batch's operations too: withdraw a change to take it out of its batch. Nor does an undo of an earlier operation take a landing back: one that made a commit now on the history of `trunk()`'s bookmark or of a bookmark something landed or is queued to land on, locally or on any git remote, or under what a landing left on a destination since renamed, deleted or moved back, is refused (`OPERATION_NOT_UNDOABLE`, metadata `bookmark`) before the undo is written, since reverting it would abandon or rewrite that commit and move the destination. So is one that created such a bookmark or moved it onto a commit that is not under where it was, such as `jj bookmark set main` outside Reef. The web UI's landed history offers **Revert** beside each landing instead.
 - **Not a push, unless the destination's policy says so.** The landing moves a local bookmark. With `[landing] push` the destination is pushed to its git remote after the landing, in the background ("Pushing landed history" below); a push failure never undoes or blocks a landing. Without it, git sees the bookmark when the jj CLI next runs, and a team that merges through pull requests publishes each change to a review branch with `reef publish` ([docs/publishing.md](publishing.md)).
 - **Not safe from other jj writers.** A `jj` command that moves the bookmark while a landing writes can leave it conflicted; the operation log shows both, and `jj bookmark set` resolves it.
+
+## Reverting a landing
+
+A revert is a new change on the destination's head that takes landed commits out ([ADR 0107](adr/0107-landed-history-and-web-undo.md#reverting-a-landing-pr-2)):
+
+```
+reef revert <commit>... [--to main] [--expected-head ID] [--propose] [-m REASON]
+```
+
+- **What it is.** One change whose one parent is the destination's head, and whose tree is the head's with each commit's edits taken out, newest first, by the three-way merge jj's revert uses. The commits must be on the destination's first-parent history (its newest 10,000), 1 to 32; `reef revert` resolves each revision to its full commit id and sends a full id as it is, and refuses a revision that is both a bookmark or tag name and a prefix of another commit; a merge reverts against its first parent, as `git revert -m 1` does, so a merged pull request comes out whole. It moves no bookmark and no workspace.
+- **Its description.** `Revert "<subject>"`, then `This reverts commit <id>.` and `Change <id>, landed by Reef as <landing>.` (or `Change <id>.` for a commit from outside Reef); for several commits, `Revert <n> changes landed together` (`Revert <n> of <m> changes landed together` when only part of the group is named) or `Revert <n> commits`, then one paragraph each. Git tools read the `This reverts commit` line, and a summarized landing keeps it.
+- **Proposed, then landed by a person.** `--propose` proposes it for the destination in the same operation, of kind `revert`, which one `reef undo` takes back. The text output names each reverted commit by its short id and subject. A revert can take a security fix out, and reverting the newest landing gives back a tree that already passed, so a revert lands only when a person asks, with their touch on its own commit:
+  - The destination's policy judges it as any change: its checks run on the revert's tree, where checks and sign-offs recorded on that tree before still count.
+  - Then it also needs a passing `signoff` on its own commit, by a person's passkey-verified key whose passkey the destination's `[passkeys]` pins ([who may land](#who-may-land)). Accept on its proposal page makes one; from a terminal, `reef evidence add --kind signoff --result pass --actor human --verified -r <commit>` asks for the touch. A sign-off made before the revert, on an earlier commit of it, or on a change above it in a stack does not count. Without it the landing is blocked with reason `revert`, and the message says what is missing.
+  - The automatic service never lands it: its status is `needs` (reason `revert`, a missing `signoff:revert`, in your inbox) until you touch it, then `ready`, and `reef land` or Accept lands it.
+  - A destination that pins no passkey lands no revert until a change adding the pin lands.
+  - A revert stays one when it is described, rebased or amended, after an undo and across a daemon restart: the daemon knows it by its change id.
+- **Refusals.** Nothing is written when the destination moved since its head was read (`EXPECTED_COMMIT_MISMATCH`; `reef revert` reads it first unless given `--expected-head`), a commit is not on its first-parent history (`NOT_ON_DESTINATION`), the reversing tree conflicts (`REVERT_CONFLICTED`, naming up to 20 paths; its `next` is a workspace on the destination, where an agent reverts and resolves with jj), or the destination no longer has the edits (`REVERT_EMPTY`).
+- **From the web UI.** The landed history's pane has **Revert this change**, **Revert the n changes landed together** for a change of a group, and **Revert this commit** for a commit from outside Reef. One touch of one of your passkeys approves making and proposing that revert at the head the page showed; it is not a sign-off, so landing it takes a second touch, Accept on the proposal page.
 
 ## Who may land
 

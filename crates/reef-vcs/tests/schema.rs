@@ -549,6 +549,10 @@ async fn outputs_match_their_schemas() {
     script.both(&upper_dir, &["proposal", "show"]).await;
     script.json(&upper_dir, &["land"]).await;
     script.both(&upper_dir, &["landing", "show", "@-"]).await;
+    let head = script.json(&root, &["show", "main"]).await;
+    script
+        .json(&root, &["revert", &text(&head["commit_id"]), "--propose"])
+        .await;
     // Comments and instructions (R3.12), on a draft of its own (the earlier
     // change was superseded, and takes no instruction): each command once
     // in JSON and once in brief; a second move to the same state records

@@ -1891,7 +1891,9 @@ fn root_help_names_every_command() {
         // operator runs; both are in `--help-all`. #259's `rebase` took the
         // place of `ui`, which a person runs; `fetch` is in `--help-all`
         // (`rebase` fetches). R3.32's `ask` is in `--help-all` and the agent
-        // guide, where an agent that is stuck reads it.
+        // guide, where an agent that is stuck reads it. R3.47's `revert` is
+        // in `--help-all`: a person reverts landed work, and an agent
+        // reverts in its workspace with jj.
         if command == "completions"
             || command == "ui"
             || command == "fetch"
@@ -1909,6 +1911,7 @@ fn root_help_names_every_command() {
             || command == "comment"
             || command == "ask"
             || command == "inbox"
+            || command == "revert"
         {
             continue;
         }

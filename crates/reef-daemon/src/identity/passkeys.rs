@@ -51,7 +51,8 @@ pub const CHALLENGE_LIFETIME: Duration = Duration::from_mins(5);
 /// oldest.
 const MAX_CHALLENGES: usize = 64;
 
-/// The most undo approvals remembered as spent; one more forgets the oldest.
+/// The most undo and revert approvals remembered as spent; one more forgets
+/// the oldest.
 const MAX_SPENT_TOUCHES: usize = 4_096;
 
 /// The longest label, in bytes.
@@ -77,10 +78,10 @@ pub(crate) struct Passkeys {
     spent: Mutex<Spent>,
 }
 
-/// Undo approvals already given by passkeys that keep no sign count (a
-/// synced one reports 0 every time, so the count cannot refuse its touch
-/// sent again), by the SHA-256 of the passkey's id and the undo's
-/// challenge (R3.47, S-349).
+/// Undo and revert approvals already given by passkeys that keep no sign
+/// count (a synced one reports 0 every time, so the count cannot refuse its
+/// touch sent again), by the SHA-256 of the passkey's id and the write's
+/// challenge (R3.47, S-349, S-355).
 #[derive(Debug, Default)]
 struct Spent {
     seen: std::collections::HashSet<[u8; 32]>,
@@ -102,10 +103,43 @@ impl Spent {
         true
     }
 
-    /// Forgets `approval`, spent by an undo that then wrote nothing.
+    /// Forgets `approval`, spent by a write that then wrote nothing.
     fn unspend(&mut self, approval: &[u8; 32]) {
         if self.seen.remove(approval) {
             self.order.retain(|kept| kept != approval);
+        }
+    }
+}
+
+/// A web write a passkey touch approves (R3.47).
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    Undo,
+    Revert,
+}
+
+impl Write {
+    /// What it approves, for messages.
+    fn what(self) -> &'static str {
+        match self {
+            Write::Undo => "undoing an operation",
+            Write::Revert => "reverting a landing",
+        }
+    }
+
+    /// The terminal's way to do it without a touch.
+    fn terminal(self) -> &'static str {
+        match self {
+            Write::Undo => "run `reef undo <op>`",
+            Write::Revert => "run `reef revert <commit>`",
+        }
+    }
+
+    /// The audit line's action.
+    fn action(self) -> &'static str {
+        match self {
+            Write::Undo => "undo",
+            Write::Revert => "revert",
         }
     }
 }
@@ -459,11 +493,7 @@ impl Identities {
     /// A web undo's presence (R3.47): a user-verified assertion by a live
     /// passkey of the default person identity over
     /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
-    /// from the web listener's `origin`, once: a touch sent again is refused
-    /// by its sign count (`counter`), or, for a passkey that keeps none, by
-    /// the approval of this operation it already gave (`spent`). For such a
-    /// passkey, the approval spent, which `unspend_undo` gives
-    /// back when the undo is refused before it writes.
+    /// from the web listener's `origin`, once (see `Identities::presence`).
     pub fn verify_undo(
         &self,
         web_session: &str,
@@ -472,26 +502,74 @@ impl Identities {
         operation: &str,
         assertion: Option<&v1::PasskeyAssertion>,
     ) -> Result<Option<[u8; 32]>, IdentityError> {
+        self.presence(
+            Write::Undo,
+            (web_session, origin),
+            &webauthn::undo_challenge(repo, operation),
+            operation,
+            assertion,
+        )
+    }
+
+    /// A web revert's presence (R3.47): a user-verified assertion by a live
+    /// passkey of the default person identity over
+    /// [`webauthn::revert_challenge`] of `repo`, the resolved `destination`,
+    /// its `head` and `commits` in request order, from the web listener's
+    /// `origin`, once (see `Identities::presence`). It approves making and
+    /// proposing the revert, never landing it: it is no sign-off.
+    pub fn verify_revert(
+        &self,
+        (web_session, origin): (&str, &str),
+        repo: &str,
+        (destination, head): (&str, &str),
+        commits: &[String],
+        assertion: Option<&v1::PasskeyAssertion>,
+    ) -> Result<Option<[u8; 32]>, IdentityError> {
+        self.presence(
+            Write::Revert,
+            (web_session, origin),
+            &webauthn::revert_challenge(repo, destination, head, commits),
+            &commits.join(","),
+            assertion,
+        )
+    }
+
+    /// A web write's presence: a user-verified assertion by a live passkey
+    /// of the default person identity over `challenge`, from the web
+    /// listener's `origin`, once: a touch sent again is refused by its sign
+    /// count (`counter`), or, for a passkey that keeps none, by the approval
+    /// of this challenge it already gave (`spent`). For such a passkey, the
+    /// approval spent, which [`Identities::unspend`] gives back when the
+    /// write is refused before it writes. `subject` names what it approved,
+    /// for the audit line.
+    fn presence(
+        &self,
+        write: Write,
+        (web_session, origin): (&str, &str),
+        challenge: &[u8; 32],
+        subject: &str,
+        assertion: Option<&v1::PasskeyAssertion>,
+    ) -> Result<Option<[u8; 32]>, IdentityError> {
         let identity = self.person("")?;
         let has_passkey = !self.db.passkeys(Some(&identity.id), false)?.is_empty();
         let Some(assertion) = assertion.filter(|_| has_passkey) else {
             return Err(IdentityError::PresenceRequired {
                 identity: identity.name,
                 has_passkey,
+                what: write.what(),
             });
         };
-        let challenge = webauthn::undo_challenge(repo, operation);
-        let (row, _, _) = self.verify_assertion(&identity.id, assertion, &challenge, origin)?;
+        let (row, _, _) = self.verify_assertion(&identity.id, assertion, challenge, origin)?;
         // A passkey with no sign count signs the same bytes for every touch
-        // over one operation, and an ECDSA signature has a second valid
+        // over one challenge, and an ECDSA signature has a second valid
         // form, so what is spent is the passkey's approval of this
-        // operation, not the signature.
+        // challenge, not the signature.
         let mut spent = None;
         if row.sign_count == 0 {
             let mut approval = ring::digest::Context::new(&ring::digest::SHA256);
             approval.update(row.id.as_bytes());
             approval.update(&[0]);
-            approval.update(&challenge);
+            approval.update(challenge);
             let mut key = [0_u8; 32];
             key.copy_from_slice(approval.finish().as_ref());
             let fresh = self
@@ -504,20 +582,22 @@ impl Identities {
                 return Err(IdentityError::PasskeyInvalid {
                     check: "spent",
                     message: format!(
-                        "passkey {} keeps no sign count and approved undoing this operation already; undo it again with `reef undo` in a terminal",
-                        row.id
+                        "passkey {} keeps no sign count and approved {} already; {} in a terminal to do it again",
+                        row.id,
+                        write.what(),
+                        write.terminal()
                     ),
                 });
             }
             spent = Some(key);
         }
-        audit::presence_used("undo", &row, web_session, operation);
+        audit::presence_used(write.action(), &row, web_session, subject);
         Ok(spent)
     }
 
-    /// Gives back an undo approval [`Identities::verify_undo`] spent, when
-    /// the undo it approved was refused before it wrote (R3.47).
-    pub(crate) fn unspend_undo(&self, approval: [u8; 32]) {
+    /// Gives back an approval [`Identities::presence`] spent, when the write
+    /// it approved was refused before it wrote (R3.47).
+    pub(crate) fn unspend(&self, approval: [u8; 32]) {
         self.passkeys
             .spent
             .lock()

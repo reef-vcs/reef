@@ -135,7 +135,7 @@ describe("Landed", () => {
         .getByRole("link", { name: "Show the repository at this landing" })
         .getAttribute("href"),
     ).toBe(`/repos/${REPO}/activity?op=op2&at=op2`);
-    expect(within(pane).getByText(/^Landings are not undone/)).toBeTruthy();
+    expect(within(pane).getByRole("region", { name: "Revert" })).toBeTruthy();
   });
 
   it("the switch", async () => {

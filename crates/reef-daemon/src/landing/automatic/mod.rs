@@ -170,6 +170,9 @@ pub struct Status {
     key: String,
     /// Whether its judgment depended on the destination's head.
     sensitive: bool,
+    /// Its stack holds a revert (R3.47): only a person lands it, whatever
+    /// its state and reason.
+    pub(crate) held: bool,
     /// When it is judged again whatever its key: a returned landing that
     /// may be queued again, a job slot that may have freed, an error that
     /// may have passed.
@@ -202,6 +205,7 @@ impl Status {
             waiting: Waiting::default(),
             key: String::new(),
             sensitive: false,
+            held: false,
             retry_at: None,
             tree: None,
         }
@@ -931,7 +935,8 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
     for (change, status) in &mut statuses {
         let (destination, automatic) = onto.get(change.as_str()).copied().unwrap_or_default();
         destination.clone_into(&mut status.destination);
-        status.automatic = automatic;
+        // A stack with a revert lands only on a person's request (R3.47).
+        status.automatic = automatic && !status.held;
     }
     let instruct = state.automatic.set(&state.presence, repo, &statuses);
     for (change, status) in instruct {

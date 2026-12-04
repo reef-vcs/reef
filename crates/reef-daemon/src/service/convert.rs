@@ -734,6 +734,7 @@ pub(super) fn operation_kind(kind: Option<OpKind>) -> v1::OperationKind {
         Some(OpKind::Publish) => v1::OperationKind::Publish,
         Some(OpKind::Rebase) => v1::OperationKind::Rebase,
         Some(OpKind::Fetch) => v1::OperationKind::Fetch,
+        Some(OpKind::Revert) => v1::OperationKind::Revert,
         Some(OpKind::External) => v1::OperationKind::External,
         Some(OpKind::Other) => v1::OperationKind::Other,
     }

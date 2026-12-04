@@ -148,6 +148,7 @@ pub async fn find_comment_events(
                     FoundTransition {
                         op_id: entry.id.clone(),
                         end: entry.end,
+                        commit: String::new(),
                     },
                 );
             }
