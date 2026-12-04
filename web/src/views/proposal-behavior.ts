@@ -17,16 +17,26 @@ export const BEHAVIORAL_DIFF_MEDIA = "application/vnd.reef.behavioral-diff+json"
 export const MAX_LISTED = 50;
 
 /**
- * "Against tree 4b825dc6: 1 newly failing, 1 removed, 409 unchanged." `from`
- * names the earlier version an object is about, when it is not the reviewed
- * tree.
+ * The base a behavioral diff counts against, as far as the page knows it.
+ * For an object on the reviewed tree: the tree of the change's single
+ * parent (policy's `behavior_base`), `none` when the change has no such
+ * parent (a merge, a change on the root, a conflicted parent) and no diff
+ * counts, `unread` when the page has not read it. For an object on an
+ * earlier tree: the earlier version it is about.
  */
-export function behaviorSentence(b: EvidenceBehavior, from?: string): string {
-  if (b.tests === 0 && b.baseTests === 0) {
-    return from
-      ? `On ${from}, no test outcomes: the run gave none.`
-      : "No test outcomes: the run gave none.";
-  }
+export type DiffBase =
+  | { kind: "parent"; tree: string }
+  | { kind: "none" }
+  | { kind: "unread" }
+  | { kind: "earlier"; from: string };
+
+/**
+ * "Against the change's parent: 1 newly failing, 1 removed, 409 unchanged."
+ * A diff against any other tree says so, since policy does not count it.
+ */
+export function behaviorSentence(b: EvidenceBehavior, base: DiffBase): string {
+  const against = againstWords(b.baseTreeId, base);
+  if (b.tests === 0 && b.baseTests === 0) return `${against}: the run gave no test outcomes.`;
   const counts: [number, string][] = [
     [b.newlyFailing, "newly failing"],
     [b.removed, "removed"],
@@ -38,8 +48,23 @@ export function behaviorSentence(b: EvidenceBehavior, from?: string): string {
     .filter(([count]) => count > 0)
     .concat([[b.unchanged, "unchanged"]])
     .map(([count, words]) => `${count.toLocaleString("en-US")} ${words}`);
-  const tree = `tree ${shortId(b.baseTreeId)}`;
-  return `${from ? `On ${from}, against ${tree}` : `Against ${tree}`}: ${parts.join(", ")}.`;
+  return `${against}: ${parts.join(", ")}.`;
+}
+
+function againstWords(tree: string, base: DiffBase): string {
+  const short = shortId(tree);
+  switch (base.kind) {
+    case "earlier":
+      return `On ${base.from}, against tree ${short}`;
+    case "unread":
+      return `Against tree ${short}`;
+    case "none":
+      return `Against tree ${short}; policy counts no behavioral diff for this change`;
+    case "parent":
+      return base.tree === tree
+        ? "Against the change's parent"
+        : `Against tree ${short}, not the change's parent, so policy does not count it`;
+  }
 }
 
 const AFTER_WORDS: Partial<Record<TestOutcome, string>> = {

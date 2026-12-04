@@ -61,7 +61,7 @@ import {
   ruleCarriedWords,
   transitionWords,
 } from "./proposal-words";
-import { earlierFrom } from "./proposal-behavior";
+import { earlierFrom, type DiffBase } from "./proposal-behavior";
 import { ProposalBehavior } from "./ProposalBehavior";
 import { ProposalComments, type RunAction } from "./ProposalComments";
 import { ProposalDiff, type LineAnchor } from "./ProposalDiff";
@@ -228,12 +228,12 @@ function Rule({ rule }: { rule: PolicyRuleResult }) {
 function EvidenceRow({
   evidence,
   signer,
-  from,
+  base,
 }: {
   evidence: Evidence;
   signer: PolicyVerifiedSigner | undefined;
-  /** For an object on an earlier tree: the version or tree it is about. */
-  from?: string;
+  /** What a behavioral diff counts against. */
+  base: DiffBase;
 }) {
   const dev = useDevMode();
   const key = evidence.identity?.key;
@@ -257,7 +257,7 @@ function EvidenceRow({
           <code>{command}</code> <Copy text={command} />
         </span>
       )}
-      <ProposalBehavior evidence={evidence} from={from} />
+      <ProposalBehavior evidence={evidence} base={base} />
     </li>
   );
 }
@@ -300,6 +300,7 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
               key={evidence.evidenceId}
               evidence={evidence}
               signer={pins.get(evidence.evidenceId)}
+              base={read.base}
             />
           ))}
         </ul>
@@ -318,7 +319,10 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
                 key={evidence.evidenceId}
                 evidence={evidence}
                 signer={undefined}
-                from={earlierFrom(evidence, evaluation?.rules ?? [], evaluation?.earlier ?? [])}
+                base={{
+                  kind: "earlier",
+                  from: earlierFrom(evidence, evaluation?.rules ?? [], evaluation?.earlier ?? []),
+                }}
               />
             ))}
           </ul>

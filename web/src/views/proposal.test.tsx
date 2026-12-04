@@ -51,7 +51,15 @@ import {
 import { DEVICE_READS } from "../device";
 import { passkey } from "../test/identity-daemon";
 import { paired } from "../test/paired";
-import { CHANGE, COMMIT, proposal, ProposalDaemon, REPO, TREE } from "../test/proposal-daemon";
+import {
+  CHANGE,
+  COMMIT,
+  PARENT_TREE,
+  proposal,
+  ProposalDaemon,
+  REPO,
+  TREE,
+} from "../test/proposal-daemon";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/testing-library";
 import { installAuthenticator, removeAuthenticator } from "../test/webauthn";
 import { Proposal } from "./Proposal";
@@ -209,7 +217,9 @@ async function open(daemon: ProposalDaemon) {
 }
 
 /** A behavioral diff with the brief's example counts and two listed tests. */
-function behavioralDiff(fields: { current?: boolean; treeId?: string } = {}): Evidence {
+function behavioralDiff(
+  fields: { current?: boolean; treeId?: string; baseTreeId?: string } = {},
+): Evidence {
   return create(EvidenceSchema, {
     evidenceId: "d".repeat(64),
     treeId: TREE,
@@ -220,7 +230,7 @@ function behavioralDiff(fields: { current?: boolean; treeId?: string } = {}): Ev
       { name: "behavioral-diff.json", sha256: "a".repeat(64), mediaType: BEHAVIORAL_DIFF_MEDIA },
     ],
     behavior: {
-      baseTreeId: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      baseTreeId: fields.baseTreeId ?? PARENT_TREE,
       tests: 414,
       baseTests: 412,
       newlyFailing: 1,
@@ -721,7 +731,7 @@ describe("the proposal page", () => {
     const row = within(rows).getAllByRole("listitem")[0] ?? document.body;
     expect(
       within(row).getByText(
-        "Against tree 4b825dc6: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
+        "Against the change's parent: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
       ),
     ).toBeTruthy();
     const changes = within(row).getByRole("list", { name: "Test outcome changes" });
@@ -766,6 +776,32 @@ describe("the proposal page", () => {
     expect(screen.getByText("6 changed tests in its report")).toBeTruthy();
   });
 
+  it("says policy does not count a behavioral diff against another tree than the parent's", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.evidence = [behavioralDiff({ baseTreeId: TREE })];
+    await open(daemon);
+    expect(
+      screen.getByText(
+        "Against tree 4b825dc6, not the change's parent, so policy does not count it: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("says policy counts no behavioral diff for a merge", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const change = daemon.entries[0]?.change;
+    if (change) change.parentCommitIds = ["1".repeat(40), "2".repeat(40)];
+    daemon.evidence = [behavioralDiff()];
+    await open(daemon);
+    expect(
+      screen.getByText(
+        /^Against tree 5e1f5e1f; policy counts no behavioral diff for this change: 1 newly failing,/,
+      ),
+    ).toBeTruthy();
+  });
+
   it("shows outcome counts only on behavioral-diff evidence", async () => {
     installAuthenticator();
     const daemon = daemonWithDiff();
@@ -793,7 +829,7 @@ describe("the proposal page", () => {
     expect(screen.getByText("No evidence on this tree yet.")).toBeTruthy();
     expect(
       screen.getByText(
-        /^On earlier version 1a2b3c4d, against tree 4b825dc6: 1 newly failing, 1 removed,/,
+        /^On earlier version 1a2b3c4d, against tree 5e1f5e1f: 1 newly failing, 1 removed,/,
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/reef evidence artifact read/)).toBeNull();

@@ -1,6 +1,7 @@
-// A behavioral diff's words (R3.22): the sentence's order and its left-out
-// zeros, each transition's words, the report picked by media type, and the
-// earlier version an object on an earlier tree is about.
+// A behavioral diff's words (R3.22): the sentence's order, its left-out
+// zeros and whether policy counts the diff, each transition's words, the
+// report picked by media type, and the earlier version an object on an
+// earlier tree is about.
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import {
@@ -17,6 +18,7 @@ import {
   earlierFrom,
   reportDigest,
   shownName,
+  type DiffBase,
 } from "./proposal-behavior";
 
 const BASE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -35,15 +37,17 @@ const example = create(EvidenceBehaviorSchema, {
 });
 
 describe("behaviorSentence", () => {
-  it("names the base and leaves out the categories that are zero, most important first", () => {
-    expect(behaviorSentence(example)).toBe(
-      "Against tree 4b825dc6: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
+  const parent: DiffBase = { kind: "parent", tree: BASE };
+
+  it("leaves out the categories that are zero, most important first", () => {
+    expect(behaviorSentence(example, parent)).toBe(
+      "Against the change's parent: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
     );
   });
 
   it("says the run gave no outcomes when both reports are empty", () => {
-    expect(behaviorSentence(create(EvidenceBehaviorSchema, { baseTreeId: BASE }))).toBe(
-      "No test outcomes: the run gave none.",
+    expect(behaviorSentence(create(EvidenceBehaviorSchema, { baseTreeId: BASE }), parent)).toBe(
+      "Against the change's parent: the run gave no test outcomes.",
     );
   });
 
@@ -56,7 +60,9 @@ describe("behaviorSentence", () => {
       unchanged: 1_200,
       changesTotal: 1,
     });
-    expect(behaviorSentence(b)).toBe("Against tree 4b825dc6: 1 removed, 1,200 unchanged.");
+    expect(behaviorSentence(b, parent)).toBe(
+      "Against the change's parent: 1 removed, 1,200 unchanged.",
+    );
   });
 
   it("puts removed before newly skipped, and newly skipped before newly passing", () => {
@@ -70,21 +76,38 @@ describe("behaviorSentence", () => {
       unchanged: 10,
       changesTotal: 6,
     });
-    expect(behaviorSentence(b)).toBe(
-      "Against tree 4b825dc6: 2 removed, 3 newly skipped, 1 newly passing, 10 unchanged.",
+    expect(behaviorSentence(b, parent)).toBe(
+      "Against the change's parent: 2 removed, 3 newly skipped, 1 newly passing, 10 unchanged.",
+    );
+  });
+
+  it("says policy does not count a diff against another tree, or for a change with no base", () => {
+    expect(behaviorSentence(example, { kind: "parent", tree: "c1".repeat(20) })).toBe(
+      "Against tree 4b825dc6, not the change's parent, so policy does not count it: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
+    );
+    expect(
+      behaviorSentence(create(EvidenceBehaviorSchema, { baseTreeId: BASE }), { kind: "none" }),
+    ).toBe(
+      "Against tree 4b825dc6; policy counts no behavioral diff for this change: the run gave no test outcomes.",
+    );
+  });
+
+  it("names the base tree plainly when the parent was not read", () => {
+    expect(behaviorSentence(example, { kind: "unread" })).toMatch(
+      /^Against tree 4b825dc6: 1 newly failing,/,
     );
   });
 
   it("names the earlier version an object is about", () => {
-    expect(behaviorSentence(example, "earlier version 1a2b3c4d")).toMatch(
-      /^On earlier version 1a2b3c4d, against tree 4b825dc6: 1 newly failing,/,
-    );
     expect(
-      behaviorSentence(
-        create(EvidenceBehaviorSchema, { baseTreeId: BASE }),
-        "earlier tree c1c1c1c1",
-      ),
-    ).toBe("On earlier tree c1c1c1c1, no test outcomes: the run gave none.");
+      behaviorSentence(example, { kind: "earlier", from: "earlier version 1a2b3c4d" }),
+    ).toMatch(/^On earlier version 1a2b3c4d, against tree 4b825dc6: 1 newly failing,/);
+    expect(
+      behaviorSentence(create(EvidenceBehaviorSchema, { baseTreeId: BASE }), {
+        kind: "earlier",
+        from: "earlier tree c1c1c1c1",
+      }),
+    ).toBe("On earlier tree c1c1c1c1, against tree 4b825dc6: the run gave no test outcomes.");
   });
 });
 
