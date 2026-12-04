@@ -10,11 +10,12 @@
 //! `IssueSessionKey` is not here: a browser gets a key only through an
 //! approval, bound to one sign-off. Publishing, fetching, pushing and
 //! creating workspaces, which run the user's git credentials or tools,
-//! never are.
+//! never are. R3.47 adds a person's undo, with a passkey touch.
 
 use reef_api::v1::{
     AssignConflictRequest, CommentKind, CreateCommentRequest, LandChangeRequest, LifecycleState,
-    ReleaseConflictRequest, TransitionActor, TransitionChangeRequest, UpdateInstructionRequest,
+    ReleaseConflictRequest, TransitionActor, TransitionChangeRequest, UndoOperationRequest,
+    UpdateInstructionRequest,
 };
 
 /// A row's rule, checked by its handler.
@@ -63,6 +64,12 @@ pub(crate) enum Rule {
     /// ([`check_give_back`]); that the caller took it is
     /// `crate::assign::release`'s check.
     GiveBack,
+    /// A person's undo of one operation, naming no workspace, carrying a
+    /// passkey touch over the repository and the operation
+    /// ([`check_undo`]); that the touch is a live passkey's over that
+    /// operation is `crate::identity::Identities::verify_undo`'s check
+    /// (R3.47).
+    Undo,
 }
 
 impl Rule {
@@ -82,6 +89,7 @@ impl Rule {
             Rule::Seen => "seen",
             Rule::Assign => "assign",
             Rule::GiveBack => "give_back",
+            Rule::Undo => "undo",
         }
     }
 }
@@ -125,6 +133,7 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         "/reef.api.v1.ConflictService/ReleaseConflict",
         Rule::GiveBack,
     ),
+    ("/reef.api.v1.OperationService/UndoOperation", Rule::Undo),
 ];
 
 /// A web call `rule` refuses.
@@ -266,6 +275,19 @@ pub(crate) fn check_give_back(
         !request.workspace.is_empty(),
         "/reef.api.v1.ConflictService/ReleaseConflict",
         Rule::GiveBack,
+    )
+}
+
+/// [`Rule::Undo`]: through the web listener, `UndoOperation` names no
+/// workspace, whose session the undo would snapshot and check out, and
+/// carries `presence`, so a page never undoes without a person's touch
+/// (R3.47).
+pub(crate) fn check_undo(web: bool, request: &UndoOperationRequest) -> Result<(), super::WebError> {
+    refuse(
+        web,
+        !request.workspace.is_empty() || request.presence.is_none(),
+        "/reef.api.v1.OperationService/UndoOperation",
+        Rule::Undo,
     )
 }
 
@@ -492,5 +514,35 @@ mod tests {
         let error = check_give_back(true, &with_workspace).unwrap_err();
         assert_eq!(refused_rule(error), "give_back");
         assert!(check_give_back(false, &with_workspace).is_ok());
+    }
+
+    // R3.47 test 1 (S-348): a web undo carries a touch and names no
+    // workspace; the socket's undo is unchanged.
+    #[test]
+    fn web_undos_carry_a_touch_and_no_workspace() {
+        let undo = UndoOperationRequest {
+            operation_id: "ab".to_owned(),
+            presence: Some(reef_api::v1::PasskeyAssertion::default()),
+            ..UndoOperationRequest::default()
+        };
+        assert!(check_undo(true, &undo).is_ok());
+        for refused in [
+            UndoOperationRequest {
+                presence: None,
+                ..undo.clone()
+            },
+            UndoOperationRequest {
+                workspace: "ws".to_owned(),
+                ..undo.clone()
+            },
+        ] {
+            let error = check_undo(true, &refused).unwrap_err();
+            assert_eq!(refused_rule(error), "undo", "{refused:?}");
+            assert!(
+                check_undo(false, &refused).is_ok(),
+                "the socket is not the web: {refused:?}"
+            );
+        }
+        assert!(check_undo(false, &undo).is_ok());
     }
 }

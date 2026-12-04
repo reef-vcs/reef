@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 58;
+pub const API_REVISION: u32 = 59;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -244,6 +244,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.22: JobSpec.base_tree_id and base_commit_id, SubmitJobRequest.base_revision,
     // Evidence.behavior.
     "6be7b923979b9f9933edd27a5645b3f3ecbb4c3a23eea41c8791a5f61b1509fc",
+    // R3.47: UndoOperationRequest.presence.
+    "6bbd1be2052f8f692fba2d12ed1a4085901b9b1a6eaafd36668d4549c4c685e8",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -368,8 +370,14 @@ pub mod error {
     /// back. Metadata: `commit_id`.
     pub const HIDDEN_REVISION: &str = "HIDDEN_REVISION";
     /// An operation `UndoOperation` never undoes: the root, a merge, one
-    /// that adds or forgets a workspace, a workspace move, or one that
-    /// changed git refs. Metadata: `operation_id`.
+    /// that adds or forgets a workspace, a workspace move, one that changed
+    /// git refs, or one that takes a landing back (R3.47): it made a commit
+    /// now in the history of `trunk()`'s bookmark or of a bookmark something
+    /// landed or is queued to land on (any side, local or on a git remote),
+    /// or under a destination head a landing recorded, or it created such a
+    /// bookmark or moved it onto a commit not under where it was. Metadata:
+    /// `operation_id`; for one that takes a landing back, `commit_id` and
+    /// `bookmark` (`main`, `main@origin`) too.
     pub const OPERATION_NOT_UNDOABLE: &str = "OPERATION_NOT_UNDOABLE";
     /// An operation that is not an ancestor of the head. Metadata:
     /// `operation_id`.
@@ -705,7 +713,7 @@ pub mod error {
     pub const PASSKEY_REQUIRED: &str = "PASSKEY_REQUIRED";
     /// A passkey ceremony that failed a check (R3.43). Metadata: `check`
     /// (`type`, `challenge`, `origin`, `rp`, `flags`, `signature`,
-    /// `counter` or `passkey`).
+    /// `counter`, `spent` (R3.47) or `passkey`).
     pub const PASSKEY_ASSERTION_INVALID: &str = "PASSKEY_ASSERTION_INVALID";
     /// A registration of a credential id or a public key any passkey had,
     /// removed or not (R3.43). Metadata: `id`.

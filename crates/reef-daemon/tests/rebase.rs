@@ -285,6 +285,7 @@ async fn from_a_workspace() {
             repo: fixture.repo.id.clone(),
             workspace: ws.id.clone(),
             operation_id: op.id.clone(),
+            presence: None,
         })
         .await
         .unwrap();

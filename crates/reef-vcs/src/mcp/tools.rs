@@ -1744,6 +1744,7 @@ tool!(undo_operation, args::UndoOperation, |call, args| {
             repo: scope.repo_id.clone(),
             workspace: scope.workspace_id(),
             operation_id: args.operation_id,
+            presence: None,
         }))
         .await?;
     let workspace = workspace_after(ctx, scope.workspace_ref()).await;

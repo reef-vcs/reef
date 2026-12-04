@@ -18,6 +18,7 @@ const PAGE_TITLES: Record<RepoPage, string> = {
   smartlog: "Smartlog",
   workspaces: "Workspaces",
   activity: "Activity",
+  landed: "Landed history",
   landing: "Landing",
   conflicts: "Conflicts",
   conflict: "Conflict",
@@ -26,8 +27,13 @@ const PAGE_TITLES: Record<RepoPage, string> = {
   proposal: "Proposal",
 };
 
-/** The pages that read at an operation; landing, audit, the inbox, a proposal and the conflicts pages are live (R3.34, R3.37, R3.40, R3.35). */
-const AT_OPERATION: ReadonlySet<RepoPage> = new Set(["smartlog", "workspaces", "activity"]);
+/** The pages that read at an operation, the landed history among them (R3.47); landing, audit, the inbox, a proposal and the conflicts pages are live (R3.34, R3.37, R3.40, R3.35). */
+const AT_OPERATION: ReadonlySet<RepoPage> = new Set([
+  "smartlog",
+  "workspaces",
+  "activity",
+  "landed",
+]);
 
 /** A repository's name: the last component of its root. */
 export function repoName(root: string | undefined, repo: string): string {

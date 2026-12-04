@@ -18,6 +18,7 @@ use futures::StreamExt as _;
 use jj_lib::backend::{BackendError, CommitId};
 use jj_lib::fileset::FilesetAliasesMap;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
+use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::{RefName, RemoteName, WorkspaceName};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::{
@@ -87,27 +88,54 @@ pub fn default_candidates(origin_head: Option<&str>) -> Vec<(String, Option<&'st
     candidates
 }
 
+/// Each of [`default_candidates`] that exists in `repo`'s view, in order,
+/// with its target. origin's HEAD is read from git's refs as they are
+/// now, whatever operation `repo` is loaded at.
+fn present_candidates(
+    repo: &ReadonlyRepo,
+) -> impl Iterator<Item = (String, Option<&'static str>, &RefTarget)> {
+    let origin_head = super::git::remote_head(repo.store(), DEFAULT_REMOTE);
+    let view = repo.view();
+    default_candidates(origin_head.as_deref())
+        .into_iter()
+        .filter_map(move |(name, remote)| {
+            let target = match remote {
+                None => view.get_local_bookmark(RefName::new(&name)),
+                Some(remote) => {
+                    &view
+                        .get_remote_bookmark(
+                            RefName::new(&name).to_remote_symbol(RemoteName::new(remote)),
+                        )
+                        .target
+                }
+            };
+            (!target.is_absent()).then_some((name, remote, target))
+        })
+}
+
+/// The names of the bookmarks [`trunk`] reads, in order: each candidate
+/// that exists, a conflicted one included, up to the first that is not
+/// conflicted, the one it picks.
+pub fn trunk_names(repo: &ReadonlyRepo) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (name, _, target) in present_candidates(repo) {
+        let picked = target.as_normal().is_some();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        if picked {
+            break;
+        }
+    }
+    names
+}
+
 /// The first of [`default_candidates`] that exists in `repo`'s view, a
 /// conflicted one skipped with a warning; `None` when there is none.
 /// origin's HEAD is read from git's refs as they are now, whatever
 /// operation `repo` is loaded at.
 pub fn trunk(repo: &ReadonlyRepo) -> Option<Trunk> {
-    let origin_head = super::git::remote_head(repo.store(), DEFAULT_REMOTE);
-    let view = repo.view();
-    for (name, remote) in default_candidates(origin_head.as_deref()) {
-        let target = match remote {
-            None => view.get_local_bookmark(RefName::new(&name)),
-            Some(remote) => {
-                &view
-                    .get_remote_bookmark(
-                        RefName::new(&name).to_remote_symbol(RemoteName::new(remote)),
-                    )
-                    .target
-            }
-        };
-        if target.is_absent() {
-            continue;
-        }
+    for (name, remote, target) in present_candidates(repo) {
         let bookmark = match remote {
             None => name,
             Some(remote) => format!("{name}@{remote}"),

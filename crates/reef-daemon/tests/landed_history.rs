@@ -632,3 +632,183 @@ async fn history_after_gc() {
     assert!(records().await > 0, "the landed change's provenance stays");
     daemon.stop().await;
 }
+
+/// A new commit on `on` writing `path`, described `description`, and the
+/// id of the operation that made it.
+async fn made_on(
+    client: &Client,
+    repo: &str,
+    on: &str,
+    path: &str,
+    description: &str,
+) -> (v1::Change, String) {
+    let edited = client
+        .edit_files(EditFilesRequest {
+            repo: repo.to_owned(),
+            target: Some(edit_files_request::Target::NewOn(on.to_owned())),
+            edits: vec![FileEdit {
+                path: path.to_owned(),
+                action: Some(file_edit::Action::Content(b"x\n".to_vec())),
+                executable: None,
+            }],
+            description: Some(description.to_owned()),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap();
+    (edited.change.unwrap(), edited.operation.unwrap().id)
+}
+
+async fn undo(client: &Client, repo: &str, operation: &str) -> Result<(), ClientError> {
+    client
+        .undo_operation(UndoOperationRequest {
+            repo: repo.to_owned(),
+            operation_id: operation.to_owned(),
+            ..UndoOperationRequest::default()
+        })
+        .await
+        .map(drop)
+}
+
+/// The bookmark a refused undo names.
+fn bookmark_of(error: &ClientError) -> String {
+    match error {
+        ClientError::Rpc { metadata, .. } => metadata.get("bookmark").cloned().unwrap_or_default(),
+        other => panic!("{other:?}"),
+    }
+}
+
+// R3.47 (S-348): an undo never takes a landing back. The operation that
+// made a commit later fast-forwarded onto `main`, the describe that
+// rewrote one, and the one that made a commit landed on another
+// destination are refused before anything is written, and the
+// destinations stay where the landings left them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_never_takes_a_landing_back() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("0s", "")).await;
+
+    let (made, made_op) = made_on(client, &repo.id, &main.commit_id, "a.txt", "made").await;
+    let landing = land(client, &repo.id, &made.commit_id, 60_000).await;
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    assert_eq!(landing.changes[0].landed_commit_id, made.commit_id);
+    let refused = undo(client, &repo.id, &made_op).await.unwrap_err();
+    assert_eq!(reason(&refused), "OPERATION_NOT_UNDOABLE", "{refused:?}");
+    assert_eq!(bookmark_of(&refused), "main");
+    assert_eq!(
+        change_at(client, &repo.id, "main").await.commit_id,
+        made.commit_id
+    );
+    assert!(!change_at(client, &repo.id, &made.commit_id).await.hidden);
+
+    let (draft, _) = made_on(client, &repo.id, &made.commit_id, "b.txt", "draft").await;
+    let described = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: draft.commit_id.clone(),
+            description: "described".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let rewritten = described.change.unwrap();
+    let landing = land(client, &repo.id, &rewritten.commit_id, 60_000).await;
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let refused = undo(client, &repo.id, &described.operation.unwrap().id)
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&refused), "OPERATION_NOT_UNDOABLE", "{refused:?}");
+    let head = change_at(client, &repo.id, "main").await;
+    assert_eq!(head.commit_id, rewritten.commit_id);
+    assert_eq!(head.description, "described\n");
+
+    bookmark(&repo, "release", &main.commit_id).await;
+    let (fix, fix_op) = made_on(client, &repo.id, &main.commit_id, "r.txt", "fix").await;
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            revision: fix.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            destination: "release".to_owned(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let released = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: fix.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(released.outcome(), Outcome::Landed, "{released:#?}");
+    let refused = undo(client, &repo.id, &fix_op).await.unwrap_err();
+    assert_eq!(reason(&refused), "OPERATION_NOT_UNDOABLE", "{refused:?}");
+    assert_eq!(bookmark_of(&refused), "release");
+    assert_eq!(
+        change_at(client, &repo.id, "release").await.commit_id,
+        fix.commit_id
+    );
+    daemon.stop().await;
+}
+
+// R3.47 (S-348): a landing that rewrites what it lands (a summary, or a
+// rebase onto a destination that moved) hides the commit the earlier
+// operation made, so its undo is superseded and the destination stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_under_a_rewriting_landing_is_superseded() {
+    for history in ["[history]\n", ""] {
+        let (daemon, repo) = fixture().await;
+        let client = &daemon.client;
+        let main = setup(client, &repo, &policy("0s", history)).await;
+        let (made, made_op) = made_on(client, &repo.id, &main.commit_id, "a.txt", "made").await;
+        if history.is_empty() {
+            let (first, _) = made_on(client, &repo.id, &main.commit_id, "b.txt", "first").await;
+            let landing = land(client, &repo.id, &first.commit_id, 60_000).await;
+            assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        }
+        let landing = land(client, &repo.id, &made.commit_id, 60_000).await;
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        assert_ne!(landing.changes[0].landed_commit_id, made.commit_id);
+        let refused = undo(client, &repo.id, &made_op).await.unwrap_err();
+        assert_eq!(
+            reason(&refused),
+            "OPERATION_SUPERSEDED",
+            "{history:?} {refused:?}"
+        );
+        assert_eq!(
+            change_at(client, &repo.id, "main").await.commit_id,
+            landing.changes[0].landed_commit_id
+        );
+        daemon.stop().await;
+    }
+}
+
+// R3.47 (S-348): work built on a landing, and a review branch's commits,
+// still undo: only a landing destination's history is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_on_a_landing_and_review_branches_still_undo() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("0s", "")).await;
+    let (made, _) = made_on(client, &repo.id, &main.commit_id, "a.txt", "made").await;
+    let landing = land(client, &repo.id, &made.commit_id, 60_000).await;
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let (on_top, on_top_op) = made_on(client, &repo.id, &made.commit_id, "b.txt", "next").await;
+    undo(client, &repo.id, &on_top_op).await.unwrap();
+    assert!(change_at(client, &repo.id, &on_top.commit_id).await.hidden);
+    let (review, review_op) = made_on(client, &repo.id, &made.commit_id, "c.txt", "review").await;
+    bookmark(&repo, "review", &review.commit_id).await;
+    undo(client, &repo.id, &review_op).await.unwrap();
+    assert!(change_at(client, &repo.id, &review.commit_id).await.hidden);
+    assert_eq!(
+        change_at(client, &repo.id, "main").await.commit_id,
+        made.commit_id
+    );
+    daemon.stop().await;
+}

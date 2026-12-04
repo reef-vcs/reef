@@ -53,6 +53,7 @@ use tracing::Instrument as _;
 
 use super::create::{import_meta, refresh_for_resolve};
 use super::{Manager, ManagerError, WorkspaceEntry};
+use crate::db::Db;
 use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
 use crate::repo::{RepoHandle, RepoHead};
 use crate::snapshot::{SnapshotKind, description};
@@ -304,6 +305,7 @@ impl Manager {
         tokio::spawn(task.instrument(tracing::Span::current())).await?
     }
 
+    #[expect(clippy::too_many_lines, reason = "the write's steps, in order")]
     async fn rewrite_detached(
         &self,
         request: WriteRequest,
@@ -318,6 +320,13 @@ impl Manager {
         } = request;
         // 0.
         check(&write)?;
+        // An undo never takes a landing back (S-348): what landings
+        // recorded, beside `trunk()`.
+        let landings = if matches!(write, Write::Undo { .. }) {
+            self.db().undo_landings(repo)?
+        } else {
+            undo::Landings::default()
+        };
         let named = workspace.map(|id| self.active_entry(id)).transpose()?;
         // The write's own operation falls back to the named workspace's
         // owner; each snapshot falls back to its own workspace's.
@@ -329,10 +338,13 @@ impl Manager {
         // 1.
         let planned = {
             let (write, op_agent) = (write.clone(), op_agent.clone());
+            let landings = landings.clone();
             handle
                 .call_async(move |head| {
-                    async move { plan(head, &write, workspace, op_agent.as_deref()).await }
-                        .boxed_local()
+                    async move {
+                        plan(head, &write, (workspace, op_agent.as_deref()), &landings).await
+                    }
+                    .boxed_local()
                 })
                 .await??
         };
@@ -390,6 +402,7 @@ impl Manager {
             agent: op_agent,
             rewritten: snapshotted.rewritten,
             undone: planned.undone.clone(),
+            landings: matches!(write, Write::Undo { .. }).then(|| (Arc::clone(&self.db), repo)),
         };
         let written = write_on(&handle, write.clone(), target).await?;
 
@@ -638,6 +651,10 @@ struct Target {
     rewritten: HashMap<CommitIdHex, CommitIdHex>,
     /// For an undo, the operation in full, as step 1 resolved it.
     undone: Option<OperationIdHex>,
+    /// For an undo, where step 4 reads what landings recorded, whose
+    /// history it never moves: read again on the repository thread, where
+    /// a land operation is written after its landing's row (S-348).
+    landings: Option<(Arc<Db>, RepoId)>,
 }
 
 /// Step 0: what a write can be refused for before it reads anything.
@@ -691,8 +708,8 @@ fn scope<'a>(head: &'a RepoHead, workspace: Option<&'a str>) -> RevsetScope<'a> 
 async fn plan(
     head: &mut RepoHead,
     write: &Write,
-    workspace: Option<WorkspaceId>,
-    agent: Option<&str>,
+    (workspace, agent): (Option<WorkspaceId>, Option<&str>),
+    landings: &undo::Landings,
 ) -> Result<Planned, ManagerError> {
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let jj_name = jj_name.as_deref();
@@ -753,9 +770,10 @@ async fn plan(
             let repo = head.refresh().await?;
             let op = oplog::resolve_operation(&repo, operation).await?;
             let op_id = oplog::entry(&op).id;
-            let mut workspaces = undo::plan_revert(&repo, &op_id, !transitions.is_empty())
-                .await?
-                .workspaces;
+            let mut workspaces =
+                undo::plan_revert(&repo, &op_id, !transitions.is_empty(), landings)
+                    .await?
+                    .workspaces;
             if let Some(name) = jj_name
                 && !workspaces.iter().any(|known| known == name)
             {
@@ -1030,7 +1048,14 @@ async fn commit(
             };
             meta.description = format!("{}{undone}", oplog::REVERT_PREFIX);
             meta.transitions.clone_from(transitions);
-            written.op_id = head.repo.revert_operation(&undone, &meta).await?;
+            let landings = match &target.landings {
+                Some((db, repo)) => db.undo_landings(*repo)?,
+                None => undo::Landings::default(),
+            };
+            written.op_id = head
+                .repo
+                .revert_operation(&undone, &meta, &landings)
+                .await?;
         }
         Write::Land {
             plan,

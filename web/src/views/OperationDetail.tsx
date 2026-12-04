@@ -1,6 +1,6 @@
 // The activity feed's pane (R2.21): a run's operations, and the selected
-// operation as `GetOperation` returns it, with its effects. All text is
-// rendered as text.
+// operation as `GetOperation` returns it, with its effects and its Undo
+// (R3.47). All text is rendered as text.
 import { useEffect, useState } from "react";
 import { client, type Connection } from "../api/connection";
 import { isSessionInvalid, reefError, type ReefError } from "../api/errors";
@@ -26,6 +26,7 @@ import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { activityHref } from "./activity-route";
 import { fleetHref } from "./fleet-route";
 import { smartlogHref } from "./smartlog-route";
+import { UndoSection } from "./UndoSection";
 
 /** A run's operations listed in the pane at most. */
 export const RUN_LISTED = 50;
@@ -352,6 +353,13 @@ export function OperationDetail({
           </dl>
           {operation.description && <p className="description pre-wrap">{operation.description}</p>}
           <Effects repo={repo} operation={operation} />
+          <UndoSection
+            repo={repo}
+            at={at}
+            operation={operation}
+            connection={connection}
+            onSessionInvalid={onSessionInvalid}
+          />
           {dev && Object.keys(operation.attributes).length > 0 && (
             <>
               <h4>Attributes</h4>

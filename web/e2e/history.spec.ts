@@ -1,0 +1,95 @@
+// The history views in a real browser against a real daemon (R3.47): the
+// landed history explained, live, scrubbed and switched, at a phone's
+// width too; and an undo from the activity feed with a passkey touch,
+// refused for later work and never offered for a landing.
+import { addPasskey, Authenticator, webAuthn } from "./passkey";
+import { describe, land, policy } from "./history";
+import { expect, noSidewaysScroll, test } from "./reef";
+
+test.use({ policy: { text: policy } });
+
+test("the landed history: explained, live, scrubbed", async ({ page, reef }) => {
+  const first = await land(reef, "parse", "config.txt", "Parse the config");
+  const session = await reef.session();
+  const { url } = session;
+  await page.goto(session.sessionUrl);
+  await page.goto(`${url}repos/${reef.repo}/landed`);
+  const list = page.locator(".landed-list");
+  await expect(list.getByRole("link", { name: "Parse the config" })).toBeVisible();
+  await expect(list).toContainText("agent@e2e");
+  await expect(list).toContainText("m-1");
+  await expect(list.getByText("1 commit landed outside Reef")).toBeVisible();
+
+  await land(reef, "retry", "fetch.txt", "Retry the fetch");
+  await expect(list.locator(".inbox-row .name-link").first()).toHaveText("Retry the fetch");
+
+  await list.getByRole("link", { name: "Parse the config" }).click();
+  const pane = page.getByRole("complementary", { name: "Selection" });
+  await expect(pane.getByText("R3.47")).toBeVisible();
+  await expect(pane.getByText(/^main/)).toBeVisible();
+  await expect(pane.getByText(/^Landings are not undone/)).toBeVisible();
+
+  await page.goto(`${url}repos/${reef.repo}/landed?at=${first.operation_id}`);
+  await expect(page.getByText("Viewing the past")).toBeVisible();
+  await expect(list.getByRole("link", { name: "Parse the config" })).toBeVisible();
+  await expect(list.getByRole("link", { name: "Retry the fetch" })).toHaveCount(0);
+  const views = page.getByRole("navigation", { name: "History views" });
+  await views.getByRole("link", { name: "Operations" }).click();
+  await expect(page).toHaveURL(new RegExp(`/activity\\?at=${first.operation_id}$`));
+  await views.getByRole("link", { name: "Landed" }).click();
+  await expect(page).toHaveURL(new RegExp(`/landed\\?at=${first.operation_id}$`));
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.reload();
+  await expect(list.getByRole("link", { name: "Parse the config" })).toBeVisible();
+  await noSidewaysScroll(page, "the landed history");
+  for (const link of await views.getByRole("link").all()) {
+    expect((await link.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+  }
+});
+
+test("undo from the activity feed with a passkey", async ({ page, reef, browserName }) => {
+  test.skip(
+    browserName !== "chromium",
+    "passkeys need a virtual authenticator, which only Chromium's CDP WebAuthn domain gives Playwright",
+  );
+  const [ws] = reef.workspaces;
+  if (!ws) throw new Error("setup made no workspace");
+  const d1 = await describe(reef, ws.id, "first words");
+  const session = await reef.session();
+  const { url } = session;
+  const cdp = await webAuthn(page);
+  await Authenticator.add(cdp);
+  await page.goto(session.sessionUrl);
+  await expect.poll(() => new URL(page.url()).hash).toBe("");
+
+  const undo = page.getByRole("region", { name: "Undo" });
+  const button = undo.getByRole("button", { name: "Undo with a passkey" });
+  await page.goto(`${url}repos/${reef.repo}/activity?op=${d1}`);
+  await expect(undo.getByText(/takes a touch of one of your passkeys/)).toBeVisible();
+  await expect(button).toHaveCount(0);
+
+  await page.goto(`${url}passkeys`);
+  await addPasskey(page, reef.identity, "Virtual Touch ID");
+  await page.goto(`${url}repos/${reef.repo}/activity?op=${d1}`);
+  await button.click();
+  await expect(undo.getByRole("status")).toHaveText(/^Undone\./);
+  const [newest] = (await reef.reef(["op", "log", "--repo", reef.repo, "--limit", "1"])) as {
+    kind: string;
+    web_session?: string;
+  }[];
+  expect(newest?.kind).toBe("undo");
+  expect(newest?.web_session).toMatch(/^[0-9a-f]{16}$/);
+
+  const d2 = await describe(reef, ws.id, "second words");
+  const d3 = await describe(reef, ws.id, "third words");
+  await page.goto(`${url}repos/${reef.repo}/activity?op=${d2}`);
+  await button.click();
+  await expect(undo.getByText(/^Later operations changed what it did\./)).toBeVisible();
+  await expect(undo.locator(`a[href*="op=${d3}"]`)).toBeVisible();
+
+  const landed = await land(reef, "landed", "landed.txt", "Land a change");
+  await page.goto(`${url}repos/${reef.repo}/activity?op=${landed.operation_id}`);
+  await expect(undo.getByText(/^Not undone from here/)).toBeVisible();
+  await expect(button).toHaveCount(0);
+});

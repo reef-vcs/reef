@@ -51,6 +51,9 @@ pub const CHALLENGE_LIFETIME: Duration = Duration::from_mins(5);
 /// oldest.
 const MAX_CHALLENGES: usize = 64;
 
+/// The most undo approvals remembered as spent; one more forgets the oldest.
+const MAX_SPENT_TOUCHES: usize = 4_096;
+
 /// The longest label, in bytes.
 const MAX_LABEL_BYTES: usize = 64;
 
@@ -65,12 +68,46 @@ struct Started {
     expires: Instant,
 }
 
-/// The passkey state `Identities` holds: registration challenges, and the
-/// lock every change to the passkeys takes.
+/// The passkey state `Identities` holds: registration challenges, the lock
+/// every change to the passkeys takes, and the undo touches spent.
 #[derive(Debug, Default)]
 pub(crate) struct Passkeys {
     challenges: Mutex<HashMap<[u8; 32], Started>>,
     changes: Mutex<()>,
+    spent: Mutex<Spent>,
+}
+
+/// Undo approvals already given by passkeys that keep no sign count (a
+/// synced one reports 0 every time, so the count cannot refuse its touch
+/// sent again), by the SHA-256 of the passkey's id and the undo's
+/// challenge (R3.47, S-349).
+#[derive(Debug, Default)]
+struct Spent {
+    seen: std::collections::HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl Spent {
+    /// Records `touch`; false when it was spent already.
+    fn spend(&mut self, touch: [u8; 32]) -> bool {
+        if !self.seen.insert(touch) {
+            return false;
+        }
+        self.order.push_back(touch);
+        while self.order.len() > MAX_SPENT_TOUCHES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    /// Forgets `approval`, spent by an undo that then wrote nothing.
+    fn unspend(&mut self, approval: &[u8; 32]) {
+        if self.seen.remove(approval) {
+            self.order.retain(|kept| kept != approval);
+        }
+    }
 }
 
 impl Passkeys {
@@ -417,6 +454,75 @@ impl Identities {
             .ok_or_else(not_found)?;
         audit::passkey_changed("remove", &removed, Some(web_session));
         Ok(removed)
+    }
+
+    /// A web undo's presence (R3.47): a user-verified assertion by a live
+    /// passkey of the default person identity over
+    /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
+    /// from the web listener's `origin`, once: a touch sent again is refused
+    /// by its sign count (`counter`), or, for a passkey that keeps none, by
+    /// the approval of this operation it already gave (`spent`). For such a
+    /// passkey, the approval spent, which `unspend_undo` gives
+    /// back when the undo is refused before it writes.
+    pub fn verify_undo(
+        &self,
+        web_session: &str,
+        origin: &str,
+        repo: &str,
+        operation: &str,
+        assertion: Option<&v1::PasskeyAssertion>,
+    ) -> Result<Option<[u8; 32]>, IdentityError> {
+        let identity = self.person("")?;
+        let has_passkey = !self.db.passkeys(Some(&identity.id), false)?.is_empty();
+        let Some(assertion) = assertion.filter(|_| has_passkey) else {
+            return Err(IdentityError::PresenceRequired {
+                identity: identity.name,
+                has_passkey,
+            });
+        };
+        let challenge = webauthn::undo_challenge(repo, operation);
+        let (row, _, _) = self.verify_assertion(&identity.id, assertion, &challenge, origin)?;
+        // A passkey with no sign count signs the same bytes for every touch
+        // over one operation, and an ECDSA signature has a second valid
+        // form, so what is spent is the passkey's approval of this
+        // operation, not the signature.
+        let mut spent = None;
+        if row.sign_count == 0 {
+            let mut approval = ring::digest::Context::new(&ring::digest::SHA256);
+            approval.update(row.id.as_bytes());
+            approval.update(&[0]);
+            approval.update(&challenge);
+            let mut key = [0_u8; 32];
+            key.copy_from_slice(approval.finish().as_ref());
+            let fresh = self
+                .passkeys
+                .spent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .spend(key);
+            if !fresh {
+                return Err(IdentityError::PasskeyInvalid {
+                    check: "spent",
+                    message: format!(
+                        "passkey {} keeps no sign count and approved undoing this operation already; undo it again with `reef undo` in a terminal",
+                        row.id
+                    ),
+                });
+            }
+            spent = Some(key);
+        }
+        audit::presence_used("undo", &row, web_session, operation);
+        Ok(spent)
+    }
+
+    /// Gives back an undo approval [`Identities::verify_undo`] spent, when
+    /// the undo it approved was refused before it wrote (R3.47).
+    pub(crate) fn unspend_undo(&self, approval: [u8; 32]) {
+        self.passkeys
+            .spent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unspend(&approval);
     }
 
     /// `ResetPasskeys`: every live passkey of `named` removed, and every

@@ -537,6 +537,18 @@ fn undo_reason(error: &UndoError) -> Option<(&'static str, BTreeMap<String, Stri
     let operation = |id: &dyn std::fmt::Display| meta(&[("operation_id", id.to_string())]);
     Some(match error {
         UndoError::NotUndoable { op, .. } => (reason::OPERATION_NOT_UNDOABLE, operation(op)),
+        UndoError::Landed {
+            op,
+            commit,
+            bookmark,
+        } => (
+            reason::OPERATION_NOT_UNDOABLE,
+            meta(&[
+                ("operation_id", op.to_string()),
+                ("commit_id", commit.to_string()),
+                ("bookmark", bookmark.clone()),
+            ]),
+        ),
         UndoError::NotInHistory(op) => (reason::OPERATION_NOT_IN_HISTORY, operation(op)),
         UndoError::Superseded { op, .. } => (reason::OPERATION_SUPERSEDED, operation(op)),
         _ => return None,
@@ -973,6 +985,9 @@ fn undo_advice(error: &UndoError) -> Option<Advice> {
         UndoError::Superseded { .. } => Some(Advice::hint(
             "Later operations changed what it did; undo them first, newest first (ListOperations with a change filter lists them).",
         )),
+        UndoError::Landed { bookmark, .. } => Some(Advice::hint(format!(
+            "Land a change that reverses what landed on {bookmark} instead."
+        ))),
         _ => None,
     }
 }
