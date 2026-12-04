@@ -1,0 +1,20 @@
+# R3.48 review round 2: a behavioral diff is measured against a base its
+# requester chose, so a `from = "earlier"` rule naming it does not load.
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "behavior"
+kinds = ["behavioral-diff"]
+attestors = ["ci"]
+
+[[transfer]]
+name = "carry-behavior"
+from = "earlier"
+kinds = ["behavioral-diff"]

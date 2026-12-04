@@ -2648,7 +2648,17 @@ impl Loader<'_> {
             if from == TransferFrom::Earlier {
                 for kind in rule.kinds.get_ref() {
                     let signoff = signoffs.contains(kind.get_ref().as_str());
-                    if signoff && !rule.ignore.is_empty() {
+                    if kind.get_ref() == crate::BEHAVIORAL_DIFF {
+                        self.at(
+                            &name,
+                            "kinds",
+                            kind.span().start,
+                            format!(
+                                "{:?} is measured against a base its requester chose, so it never carries from an earlier version",
+                                kind.get_ref()
+                            ),
+                        );
+                    } else if signoff && !rule.ignore.is_empty() {
                         self.at(
                             &name,
                             "kinds",

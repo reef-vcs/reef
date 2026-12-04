@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
+
 use futures::FutureExt as _;
 use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::land::{self, VersionDiff};
 use reef_lib::jj::lifecycle::{LifecycleState, TransitionCause};
-use reef_policy::input::Earlier;
+use reef_policy::input::{Earlier, Evidence};
 use tonic::Status;
 
 use crate::daemon::AppState;
@@ -14,7 +16,8 @@ use crate::model::RepoId;
 pub(crate) struct Version {
     pub(crate) commit: String,
     pub(crate) carried: bool,
-    /// When it was the change's proposed commit toward the destination.
+    /// When it was the change's proposed commit toward the destination: a
+    /// check's pass stored then counts through it.
     pub(crate) proposed: Vec<Period>,
 }
 
@@ -47,7 +50,7 @@ struct Move {
 /// The transitions after the round's last decline, withdrawal, supersede or
 /// return to draft: a person's "no" is never carried past, even when an
 /// undo brought the change back.
-fn since_last_end(transitions: &[TransitionRow]) -> &[TransitionRow] {
+fn since_last_end<'a>(transitions: &'a [&'a TransitionRow]) -> &'a [&'a TransitionRow] {
     let ended = [
         LifecycleState::Declined,
         LifecycleState::Withdrawn,
@@ -78,7 +81,12 @@ pub(crate) fn versions(
     if destination.is_some_and(|asked| toward != Some(asked)) {
         return Vec::new();
     }
-    let window = since_last_end(transitions);
+    let recorded = |t: &TransitionRow| t.recorded_at.unwrap_or(t.created_at).0;
+    // In the order the change moved: a transition the next start committed
+    // keeps its operation's end as `recorded_at` but takes the next `seq`.
+    let mut ordered: Vec<&TransitionRow> = transitions.iter().collect();
+    ordered.sort_by_key(|t| (recorded(t), t.seq));
+    let window = since_last_end(&ordered);
     let mut moves: Vec<Move> = Vec::new();
     for (at, pair) in window.windows(2).enumerate() {
         if pair[1].commit_id != pair[0].commit_id {
@@ -117,12 +125,11 @@ pub(crate) fn versions(
             break;
         }
     }
-    let recorded = |t: &TransitionRow| t.recorded_at.unwrap_or(t.created_at).0;
     for (at, t) in window.iter().enumerate().filter(|(_, t)| named(t)) {
         if let Some(version) = found.iter_mut().find(|v| v.commit == t.commit_id) {
             version.proposed.push(Period {
                 from: recorded(t),
-                until: window.get(at + 1).map(recorded),
+                until: window.get(at + 1).map(|next| recorded(next)),
             });
         }
     }
@@ -159,6 +166,7 @@ pub(crate) async fn offer(
         return Ok(Vec::new());
     }
     let compared = compare(state, repo, &versions, commit, policy.earlier_watches_any()).await;
+    let signoffs = policy.signoff_kinds();
     let mut offered = Vec::with_capacity(versions.len());
     for (version, diff) in versions.into_iter().zip(compared) {
         let mut earlier = Earlier {
@@ -200,16 +208,14 @@ pub(crate) async fn offer(
                     )
                     .await?
                     .evidence;
-                    // A pass only if given on this version: another version
-                    // at the same tree may have had another diff. Every
-                    // other verdict stays, since it can only stop a carry.
-                    earlier.evidence.retain(|e| {
-                        e.result != "pass"
-                            || version
-                                .proposed
-                                .iter()
-                                .any(|period| period.holds(e.added_at))
-                    });
+                    given_on(
+                        state,
+                        repo,
+                        change,
+                        &version,
+                        &signoffs,
+                        &mut earlier.evidence,
+                    )?;
                 }
             }
             Ok(None) => {}
@@ -226,6 +232,45 @@ pub(crate) async fn offer(
         offered.push(earlier);
     }
     Ok(offered)
+}
+
+/// Keeps of an earlier version's `evidence` what it offers, since another
+/// version at the same tree may have had another diff. A person's pass
+/// counts only through the commit they signed, as the add that first
+/// stored it linked it to `change`: a commit pins its parent, so its own
+/// diff is the one they read. A check's pass describes the tree, so it
+/// counts through the version proposed when it was stored. Every other
+/// verdict stays, since it can only stop a carry.
+fn given_on(
+    state: &AppState,
+    repo: RepoId,
+    change: &str,
+    version: &Version,
+    signoffs: &BTreeSet<&str>,
+    evidence: &mut Vec<Evidence>,
+) -> Result<(), Status> {
+    let signed: Vec<&str> = evidence
+        .iter()
+        .filter(|e| e.result == "pass" && signoffs.contains(e.kind.as_str()))
+        .map(|e| e.id.as_str())
+        .collect();
+    let linked = state
+        .db
+        .first_add_links(repo, change, &signed)
+        .map_err(status)?;
+    evidence.retain(|e| {
+        if e.result != "pass" {
+            true
+        } else if signoffs.contains(e.kind.as_str()) {
+            linked.get(&e.id) == Some(&version.commit)
+        } else {
+            version
+                .proposed
+                .iter()
+                .any(|period| period.holds(e.added_at))
+        }
+    });
+    Ok(())
 }
 
 async fn compare(
@@ -493,25 +538,20 @@ mod tests {
         // committed the row, and the next start committed it after `b`.
         let window = [at("a", 1, 100), at("b", 2, 300), at("c", 3, 200)];
         let found = versions(Some(&row("proposed", 1, "main")), &window, "d", None);
-        let periods: Vec<(&str, Vec<(i64, Option<i64>)>)> = found
-            .iter()
-            .map(|version| {
-                (
-                    version.commit.as_str(),
-                    version
-                        .proposed
-                        .iter()
-                        .map(|period| (period.from, period.until))
-                        .collect(),
-                )
-            })
-            .collect();
+        assert_eq!(of(&found), [("b", false), ("c", false), ("a", false)]);
+        let periods = |version: &Version| -> Vec<(i64, Option<i64>)> {
+            version
+                .proposed
+                .iter()
+                .map(|period| (period.from, period.until))
+                .collect()
+        };
         assert_eq!(
-            periods,
+            found.iter().map(periods).collect::<Vec<_>>(),
             [
-                ("b", vec![(300, None)]),
-                ("c", vec![(200, Some(300))]),
-                ("a", vec![(100, Some(200))]),
+                vec![(300, None)],
+                vec![(200, Some(300))],
+                vec![(100, Some(200))]
             ]
         );
     }

@@ -333,7 +333,10 @@ fn rule<'a>(evaluation: &'a v1::PolicyEvaluation, name: &str) -> &'a v1::PolicyR
         .unwrap_or_else(|| panic!("no rule {name} in {evaluation:#?}"))
 }
 
-fn carried(result: &v1::PolicyRuleResult) -> Vec<(&str, &str, &str, &str)> {
+/// What a rule carried: each object's kind, version commit, edit and rule.
+type Carried<'a> = Vec<(&'a str, &'a str, &'a str, &'a str)>;
+
+fn carried(result: &v1::PolicyRuleResult) -> Carried<'_> {
     result
         .transferred
         .iter()
@@ -726,11 +729,7 @@ async fn a_later_fail_on_an_earlier_tree_stops_its_carry() {
 /// is satisfied.
 fn review_and_checks(
     evaluation: &v1::PolicyEvaluation,
-) -> (
-    v1::PolicyRuleStatus,
-    Vec<(&str, &str, &str, &str)>,
-    Vec<(&str, &str, &str, &str)>,
-) {
+) -> (v1::PolicyRuleStatus, Carried<'_>, Carried<'_>) {
     let review = rule(evaluation, "review");
     (
         review.status(),
