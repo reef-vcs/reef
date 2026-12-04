@@ -1,7 +1,7 @@
 //! One claimed job, end to end: a session key, the tree, the plan, each
 //! check in its sandbox, the evidence, and the completion.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -374,7 +374,6 @@ async fn steps(
         cpu_budget,
         cpu: Duration::ZERO,
         serial: 0,
-        reported: HashSet::new(),
     };
     let mut base = BaseTree::default();
 
@@ -519,10 +518,6 @@ pub(crate) struct Runner<'a> {
     pub(crate) cpu: Duration,
     /// Checks run so far: the next log's number.
     pub(crate) serial: usize,
-    /// Each report path a check of this job declared, by side (`true` for
-    /// the base): a later check that declares it finds it removed first, so
-    /// no check is judged by another's report.
-    reported: HashSet<(bool, String)>,
 }
 
 impl Runner<'_> {
@@ -547,12 +542,13 @@ impl Runner<'_> {
                     plan.pair.label()
                 )));
             }
-            let stale = match &planned.check.report {
-                Some(report) if !self.reported.insert((side.base, report.path.clone())) => {
-                    remove_declared(&side.tree, &report.path).err()
-                }
-                _ => None,
-            };
+            // A check is judged only by a report it wrote: not one the tree
+            // commits, nor one an earlier check left.
+            let stale = planned
+                .check
+                .report
+                .as_ref()
+                .and_then(|report| remove_declared(&side.tree, &report.path).err());
             self.serial += 1;
             let run = Box::pin(run_check(
                 self.ctx,
@@ -569,8 +565,7 @@ impl Runner<'_> {
             .map_err(|error| Step::Failed(format!("running {}: {error}", planned.check.name)))?;
             let run = match stale {
                 Some(why) => {
-                    let why =
-                        format!("an earlier check's report there could not be removed: {why}");
+                    let why = format!("the file at its report path could not be removed: {why}");
                     let mut notes = run.notes.clone();
                     notes.push(format!(
                         "check {}'s uploaded report is not its own: {why}",
@@ -1431,7 +1426,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_report_path_is_cleared_inside_the_tree_only() {
+    fn a_report_path_is_cleared_inside_the_tree_only() {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("report.xml"), "x").unwrap();
         let tree = tempfile::tempdir().unwrap();
