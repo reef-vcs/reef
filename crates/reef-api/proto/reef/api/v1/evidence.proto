@@ -60,10 +60,12 @@ service EvidenceService {
   // A key a passkey approved (presence `user_verified`, R3.43) signs one
   // sign-off: its envelope is accepted only when SHA-256 of its payload is
   // the key's `approves.statement_sha256` and `revision` resolves to the
-  // change `approves.change_id`, or FAILED_PRECONDITION with reason
-  // PRESENCE_STATEMENT_MISMATCH (metadata `field`: `statement` or
-  // `change`); and once, or FAILED_PRECONDITION with reason
-  // SESSION_KEY_SPENT (metadata `key_id`, `evidence_id`). Through the web
+  // commit its approval named (`Approval.commit_id`), of the change
+  // `approves.change_id`, or FAILED_PRECONDITION with reason
+  // PRESENCE_STATEMENT_MISMATCH (metadata `field`: `statement`, `change`
+  // or `commit`; `commit` too once the daemon no longer holds the
+  // approval, as after a restart); and once, or FAILED_PRECONDITION with
+  // reason SESSION_KEY_SPENT (metadata `key_id`, `evidence_id`). Through the web
   // UI's listener, only such envelopes are accepted (PERMISSION_DENIED with
   // reason PRESENCE_STATEMENT_MISMATCH, metadata `field` `presence`).
   rpc AddEvidence(AddEvidenceRequest) returns (AddEvidenceResponse) {

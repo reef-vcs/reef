@@ -713,6 +713,41 @@ impl Db {
         Ok(links)
     }
 
+    /// The commit each of `ids` is linked to for `change` by the add that
+    /// first stored it (R3.48): that link's `linked_at` is the evidence's
+    /// `added_at`, since one transaction writes both. A link a later add
+    /// wrote, for this change or another, is the later adder's word, and
+    /// is absent, as is evidence first stored with no change.
+    pub fn first_add_links(
+        &self,
+        repo: RepoId,
+        change: &str,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, String>, DbError> {
+        let mut links = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(links);
+        }
+        self.with(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT l.commit_id FROM evidence_links l
+                 JOIN evidence e ON e.repo_id = l.repo_id AND e.id = l.evidence_id
+                 WHERE l.repo_id = ?1 AND l.change_id = ?2 AND l.evidence_id = ?3
+                   AND l.linked_at = e.added_at",
+            )?;
+            for id in ids {
+                if let Some(commit) = stmt
+                    .query_row(params![repo, change, id], |row| row.get::<_, String>(0))
+                    .optional()?
+                {
+                    links.insert((*id).to_owned(), commit);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(links)
+    }
+
     /// The key with this id, if it has signed evidence here.
     pub fn evidence_key(&self, id: &str) -> Result<Option<EvidenceKeyRow>, DbError> {
         self.with(|conn| {
@@ -811,6 +846,40 @@ pub(crate) mod tests {
         assert_eq!(
             db.links_of(record.id, &["e1", "e2"]).unwrap(),
             [("e1".to_owned(), vec!["c1".to_owned()])].into()
+        );
+    }
+
+    // R3.48 review round 2: only the link the first add wrote names the
+    // commit a sign-off counts through.
+    #[test]
+    fn a_first_add_link_is_the_one_written_with_the_evidence() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        let link = |change: &str, evidence: &str, commit: &str, at: i64| EvidenceLinkRow {
+            change_id: change.into(),
+            evidence_id: evidence.into(),
+            commit_id: commit.into(),
+            linked_at: Timestamp(at),
+        };
+        let add = |id: &str, at: i64, with: Option<EvidenceLinkRow>| {
+            db.insert_evidence(&key("k1"), &row(record.id, id, at), with.as_ref())
+                .unwrap();
+        };
+        add("e1", 100, Some(link("c1", "e1", "d1", 100)));
+        add("e1", 200, Some(link("c1", "e1", "d2", 200)));
+        add("e1", 300, Some(link("c2", "e1", "d3", 300)));
+        add("e2", 100, None);
+        add("e2", 400, Some(link("c1", "e2", "d4", 400)));
+        let first = |change: &str| {
+            db.first_add_links(record.id, change, &["e1", "e2"])
+                .unwrap()
+        };
+        assert_eq!(first("c1"), [("e1".to_owned(), "d1".to_owned())].into());
+        assert_eq!(first("c2"), std::collections::HashMap::new());
+        assert_eq!(
+            db.first_add_links(record.id, "c1", &[]).unwrap(),
+            std::collections::HashMap::new()
         );
     }
 

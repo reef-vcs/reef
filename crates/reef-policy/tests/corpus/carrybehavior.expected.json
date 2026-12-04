@@ -1,0 +1,26 @@
+{
+  "cost": 0,
+  "decision": "invalid_policy",
+  "diagnostics": [
+    {
+      "column": 10,
+      "field": "kinds",
+      "line": 20,
+      "message": "\"behavioral-diff\" is measured against a base its requester chose, so it never carries from an earlier version",
+      "rule": "carry-behavior"
+    }
+  ],
+  "input": {
+    "conflicted": false,
+    "evidence": 3,
+    "evidence_ignored": 0,
+    "lines_added": 13,
+    "lines_removed": 4,
+    "paths": 2,
+    "provenance": 1,
+    "resolutions": 0
+  },
+  "rules": [],
+  "sha256": "c77dc781bdc6d66f99711d793c61e53bcc7b63b824bbc50b9172fbab80a12032",
+  "version": 1
+}

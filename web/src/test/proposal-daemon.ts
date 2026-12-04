@@ -114,6 +114,7 @@ export class ProposalDaemon extends IdentityDaemon {
                   decision: this.evaluation.decision,
                   rules: this.evaluation.rules,
                   verified: this.verified,
+                  earlier: this.evaluation.earlier,
                 }),
               }),
         }),

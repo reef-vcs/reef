@@ -329,9 +329,13 @@ struct RawPriorityRule {
 #[serde(deny_unknown_fields)]
 struct RawTransfer {
     name: Text,
+    #[serde(default)]
+    from: Option<Text>,
     kinds: Spanned<List>,
     #[serde(default)]
     unchanged: List,
+    #[serde(default)]
+    ignore: List,
     when: Option<Text>,
 }
 
@@ -453,10 +457,52 @@ impl Policy {
         signoff_kinds(&self.owners, &self.entries)
     }
 
-    /// Whether the policy has `[[transfer]]` rules (R3.15): without one, a
-    /// landing offers nothing for transfer.
+    /// Whether the policy has `[[transfer]]` rules from a submitted tree
+    /// (R3.15): without one, a landing offers nothing for transfer.
     pub fn has_transfers(&self) -> bool {
-        !self.transfers.is_empty()
+        self.rules_from(TransferFrom::Submitted).next().is_some()
+    }
+
+    /// Whether the policy has `[[transfer]]` rules with `from = "earlier"`
+    /// (R3.48): without one, a judgment offers no earlier versions.
+    pub fn has_earlier(&self) -> bool {
+        self.rules_from(TransferFrom::Earlier).next().is_some()
+    }
+
+    /// Whether some `from = "earlier"` rule has `unchanged` patterns: the
+    /// daemon then compares the versions' whole trees.
+    pub fn earlier_watches_any(&self) -> bool {
+        self.rules_from(TransferFrom::Earlier)
+            .any(|rule| !rule.unchanged.is_empty())
+    }
+
+    /// An earlier version's paths as the input carries them (R3.48):
+    /// `edited` sorted and cut to [`crate::MAX_OVERLAP_PATHS`] with its
+    /// total, and the paths of `differing` a `from = "earlier"` rule's
+    /// `unchanged` matches, sorted and cut the same way, with their total.
+    pub fn earlier_offer(
+        &self,
+        edited: impl IntoIterator<Item = String>,
+        differing: impl IntoIterator<Item = String>,
+    ) -> ((Vec<String>, i64), (Vec<String>, i64)) {
+        let cut = |mut paths: Vec<String>| {
+            let total = i64::try_from(paths.len()).unwrap_or(i64::MAX);
+            paths.sort();
+            paths.truncate(crate::MAX_OVERLAP_PATHS);
+            (paths, total)
+        };
+        let moved = differing
+            .into_iter()
+            .filter(|path| {
+                self.rules_from(TransferFrom::Earlier)
+                    .any(|rule| rule.unchanged.matches(path))
+            })
+            .collect();
+        (cut(edited.into_iter().collect()), cut(moved))
+    }
+
+    pub(crate) fn rules_from(&self, from: TransferFrom) -> impl Iterator<Item = &TransferRule> {
+        self.transfers.iter().filter(move |rule| rule.from == from)
     }
 
     /// The `[budgets]` table, R3.20; `None` without one.
@@ -474,8 +520,7 @@ impl Policy {
     /// path whose change between the submitted and the tested tree the
     /// landing reports (R3.15).
     pub fn transfer_watches(&self, path: &str) -> bool {
-        self.transfers
-            .iter()
+        self.rules_from(TransferFrom::Submitted)
             .any(|rule| rule.unchanged.matches(path))
     }
 
@@ -500,10 +545,9 @@ impl Policy {
         (changed, total)
     }
 
-    /// The kinds some `[[transfer]]` rule names.
+    /// The kinds some `[[transfer]]` rule from a submitted tree names.
     pub(crate) fn transfer_kinds(&self) -> BTreeSet<&str> {
-        self.transfers
-            .iter()
+        self.rules_from(TransferFrom::Submitted)
             .flat_map(|rule| rule.kinds.iter().map(String::as_str))
             .collect()
     }
@@ -833,14 +877,24 @@ pub(crate) struct PriorityRule {
     pub(crate) add: i64,
 }
 
-/// A `[[transfer]]` rule (R3.15): kinds whose verdict on a change's
-/// submitted tree may stand on its batch's tested tree, the paths whose
-/// change stops it, and when it applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferFrom {
+    Submitted,
+    Earlier,
+}
+
+/// A `[[transfer]]` rule: kinds whose verdict on a change's submitted tree
+/// may stand on its batch's tested tree (R3.15), or, with
+/// `from = "earlier"`, whose verdict or sign-off on an earlier version of
+/// the change may stand on its current one (R3.48); the paths whose change
+/// stops it, and when it applies.
 #[derive(Debug)]
 pub(crate) struct TransferRule {
     pub(crate) name: String,
+    pub(crate) from: TransferFrom,
     pub(crate) kinds: Vec<String>,
     pub(crate) unchanged: Patterns,
+    pub(crate) ignore: Patterns,
     pub(crate) when: Option<Expression>,
 }
 
@@ -2340,7 +2394,24 @@ impl Loader<'_> {
             })
             .flat_map(|require| require.kinds.iter().map(String::as_str))
             .collect();
-        let transfers = self.transfers(&raw.transfer, &seen, landing.checks, &signoffs, &required);
+        // The sign-off kinds an earlier version can carry: `[owners]` and the
+        // built-ins take only the judged tree.
+        let carried_signoffs: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|(_, entry)| match entry {
+                Entry::Signoff(signoff) => Some(signoff),
+                Entry::IndependentTests(independent) => independent.signoff.as_ref(),
+                _ => None,
+            })
+            .flat_map(|signoff| signoff.kinds.iter().map(String::as_str))
+            .collect();
+        let transfers = self.transfers(
+            &raw.transfer,
+            &seen,
+            landing.checks,
+            (&signoffs, &carried_signoffs),
+            &required,
+        );
         let targets = self.targets(&raw.targets, &signoffs, &required);
         let budgets = self.budgets(raw.budgets.as_ref(), &passkeys, landing.checks);
 
@@ -2529,28 +2600,110 @@ impl Loader<'_> {
         settings
     }
 
-    /// `[[transfer]]` (R3.15): the kinds a batch may take from a change's
-    /// submitted tree, and what stops each rule.
+    /// `[[transfer]]`: the kinds a batch may take from a change's submitted
+    /// tree (R3.15), or a judgment from the change's earlier versions
+    /// (R3.48, `from = "earlier"`), and what stops each rule.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass over the rules, each source's checks side by side"
+    )]
     fn transfers(
         &mut self,
         raw: &[Spanned<RawTransfer>],
         seen: &BTreeMap<String, usize>,
         checks: Checks,
-        signoffs: &BTreeSet<&str>,
+        (signoffs, carried_signoffs): (&BTreeSet<&str>, &BTreeSet<&str>),
         required: &BTreeSet<&str>,
     ) -> Vec<TransferRule> {
         let mut transfers = Vec::new();
-        for (index, rule) in raw.iter().enumerate() {
+        let mut warned_proposal = false;
+        for rule in raw {
             let at = rule.span().start;
             let rule = rule.get_ref();
             let name = self.name(&rule.name, seen);
             self.entry(&name, at);
+            let from = match rule
+                .from
+                .as_ref()
+                .map(|from| (from.get_ref().as_str(), from))
+            {
+                None | Some(("submitted", _)) => TransferFrom::Submitted,
+                Some(("earlier", _)) => TransferFrom::Earlier,
+                Some((_, from)) => {
+                    self.at(
+                        &name,
+                        "from",
+                        from.span().start,
+                        "from must be \"submitted\" (R3.15) or \"earlier\" (R3.48)",
+                    );
+                    TransferFrom::Submitted
+                }
+            };
             let kinds = self.kinds(
                 &name,
                 "kinds",
                 rule.kinds.get_ref(),
                 rule.kinds.span().start,
             );
+            if from == TransferFrom::Earlier {
+                for kind in rule.kinds.get_ref() {
+                    let signoff = signoffs.contains(kind.get_ref().as_str());
+                    if kind.get_ref() == crate::BEHAVIORAL_DIFF {
+                        self.at(
+                            &name,
+                            "kinds",
+                            kind.span().start,
+                            format!(
+                                "{:?} is measured against a base its requester chose, so it never carries from an earlier version",
+                                kind.get_ref()
+                            ),
+                        );
+                    } else if signoff && !rule.ignore.is_empty() {
+                        self.at(
+                            &name,
+                            "kinds",
+                            kind.span().start,
+                            format!(
+                                "{:?} is a sign-off kind: a sign-off follows only an unchanged diff, so this rule cannot have ignore",
+                                kind.get_ref()
+                            ),
+                        );
+                    } else if !required.contains(kind.get_ref().as_str())
+                        && !carried_signoffs.contains(kind.get_ref().as_str())
+                    {
+                        let warning = self.diagnostic(
+                            &name,
+                            "kinds",
+                            kind.span().start,
+                            format!(
+                                "no [[require]] or sign-off rule counts kind {:?}: this rule carries nothing",
+                                kind.get_ref()
+                            ),
+                        );
+                        self.warnings.push(warning);
+                    }
+                }
+                let unchanged = self.patterns(&name, "unchanged", &rule.unchanged);
+                let ignore = self.patterns(&name, "ignore", &rule.ignore);
+                let (when, _) = self.when(&name, rule.when.as_ref(), Scope::Change);
+                transfers.push(TransferRule {
+                    name,
+                    from,
+                    kinds,
+                    unchanged,
+                    ignore,
+                    when,
+                });
+                continue;
+            }
+            if !rule.ignore.is_empty() {
+                self.at(
+                    &name,
+                    "ignore",
+                    rule.ignore[0].span().start,
+                    "ignore applies only to from = \"earlier\"",
+                );
+            }
             for kind in rule.kinds.get_ref() {
                 if signoffs.contains(kind.get_ref().as_str()) {
                     self.at(
@@ -2575,7 +2728,8 @@ impl Loader<'_> {
                     self.warnings.push(warning);
                 }
             }
-            if index == 0 && checks == Checks::Proposal {
+            if !warned_proposal && checks == Checks::Proposal {
+                warned_proposal = true;
                 let warning = self.diagnostic(
                     &name,
                     "",
@@ -2588,8 +2742,10 @@ impl Loader<'_> {
             let (when, _) = self.when(&name, rule.when.as_ref(), Scope::Change);
             transfers.push(TransferRule {
                 name,
+                from,
                 kinds,
                 unchanged,
+                ignore: Patterns::empty(),
                 when,
             });
         }
@@ -2929,6 +3085,11 @@ kinds = ["lint"]
 unchanged = ["rustfmt.toml"]
 when = '!change.paths.exists(p, p.endsWith(".lock"))'
 
+[[transfer]]
+name = "reviewed"
+from = "earlier"
+kinds = ["signoff"]
+
 [targets]
 test = ["crates/*/Cargo.toml"]
 
@@ -3027,7 +3188,7 @@ message = "every commit of the change has a signed, bound provenance record"
         );
         assert_eq!(policy.attestors.len(), 1);
         assert_eq!(policy.conflicts.rules.len(), 1);
-        assert_eq!(policy.transfers.len(), 1);
+        assert_eq!(policy.transfers.len(), 2);
         assert_eq!(policy.targets.len(), 1);
         let budgets = policy.budgets().expect("the [budgets] table");
         assert_eq!(budgets.proposal, Some(std::time::Duration::from_hours(2)));
@@ -3707,6 +3868,141 @@ message = "write the tests elsewhere"
                 .iter()
                 .any(|warning| warning.message.contains("these caps do nothing"))
         );
+    }
+
+    #[test]
+    fn the_earlier_transfer_table() {
+        let table = r#"
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[[require]]
+name = "checks"
+kinds = ["lint", "test"]
+attestors = ["ci"]
+
+[[signoff]]
+name = "review"
+paths = ["**"]
+identities = ["bob", "dave"]
+
+[[transfer]]
+name = "reviewed"
+from = "earlier"
+kinds = ["signoff", "lint"]
+unchanged = ["CODEOWNERS"]
+
+[[transfer]]
+name = "docs-only"
+from = "earlier"
+kinds = ["test"]
+ignore = ["**/*.md"]
+"#;
+        let loaded = Policy::load(with(table).as_bytes()).unwrap();
+        assert_eq!(loaded.warnings(), []);
+        assert!(loaded.has_earlier());
+        assert!(!loaded.has_transfers());
+        assert!(!loaded.transfer_watches("CODEOWNERS"));
+        let rebased = crate::input::Earlier {
+            tree: "c1".to_owned(),
+            complete: true,
+            ..crate::input::Earlier::default()
+        };
+        assert_eq!(
+            loaded.earlier_kinds_for(&rebased),
+            ["lint", "signoff", "test"]
+        );
+        let docs = crate::input::Earlier {
+            edited: vec!["README.md".to_owned()],
+            edited_total: 1,
+            ..rebased.clone()
+        };
+        assert_eq!(loaded.earlier_kinds_for(&docs), ["test"]);
+        let unread = crate::input::Earlier {
+            complete: false,
+            ..rebased.clone()
+        };
+        assert_eq!(loaded.earlier_kinds_for(&unread), Vec::<String>::new());
+        assert!(loaded.earlier_watches_any());
+        let ((edited, edited_total), (moved, moved_total)) = loaded.earlier_offer(
+            ["b".to_owned(), "a".to_owned()],
+            ["src/lib.rs".to_owned(), "codeowners".to_owned()],
+        );
+        assert_eq!(
+            (edited, edited_total),
+            (vec!["a".to_owned(), "b".to_owned()], 2)
+        );
+        assert_eq!((moved, moved_total), (vec!["codeowners".to_owned()], 1));
+        let generated = Policy::load(
+            with("[[transfer]]\nname = \"cheap\"\nfrom = \"earlier\"\nkinds = [\"signoff\"]\nunchanged = [\"gen/**\"]\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let ((edited, edited_total), (moved, moved_total)) = generated.earlier_offer(
+            (0..1_500).map(|n| format!("e{n:04}")),
+            (0..1_200)
+                .map(|n| format!("gen/{n:04}"))
+                .chain(["src/lib.rs".to_owned()]),
+        );
+        assert_eq!(
+            (edited.len(), edited_total),
+            (crate::MAX_OVERLAP_PATHS, 1_500)
+        );
+        assert_eq!(edited[0], "e0000");
+        assert_eq!(
+            (moved.len(), moved_total),
+            (crate::MAX_OVERLAP_PATHS, 1_200)
+        );
+        assert_eq!(moved[0], "gen/0000");
+        let plain = Policy::load(with("").as_bytes()).unwrap();
+        assert!(!plain.has_earlier());
+        assert!(!plain.earlier_watches_any());
+
+        one(
+            &with("[[transfer]]\nname = \"cheap\"\nfrom = \"later\"\nkinds = [\"lint\"]\n"),
+            "from must be",
+        );
+        one(
+            &with("[[transfer]]\nname = \"cheap\"\nkinds = [\"lint\"]\nignore = [\"**/*.md\"]\n"),
+            "applies only to",
+        );
+        let refused = one(
+            &with(
+                "[[transfer]]\nname = \"cheap\"\nfrom = \"earlier\"\nkinds = [\"signoff\"]\nignore = [\"**/*.md\"]\n",
+            ),
+            "cannot have ignore",
+        );
+        assert_eq!(refused.field, "kinds");
+        one(
+            &with(
+                "[[transfer]]\nname = \"cheap\"\nfrom = \"earlier\"\nkinds = [\"lint\"]\nignore = [\"/x\"]\n",
+            ),
+            "pattern \"/x\"",
+        );
+
+        let unused = Policy::load(
+            with("[[transfer]]\nname = \"cheap\"\nfrom = \"earlier\"\nkinds = [\"lnit\", \"signoff\"]\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            unused
+                .warnings()
+                .iter()
+                .map(|warning| warning.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "no [[require]] or sign-off rule counts kind \"lnit\": this rule carries nothing",
+                "no [[require]] or sign-off rule counts kind \"signoff\": this rule carries nothing"
+            ]
+        );
+        let proposal = Policy::load(
+            with("[landing]\nchecks = \"proposal\"\n[[signoff]]\nname = \"review\"\npaths = [\"**\"]\nidentities = [\"bob\"]\n[[transfer]]\nname = \"cheap\"\nfrom = \"earlier\"\nkinds = [\"signoff\"]\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(proposal.warnings(), []);
     }
 
     #[test]

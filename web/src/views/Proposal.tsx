@@ -57,6 +57,8 @@ import {
   heldWords,
   needWords,
   RULE_WORDS,
+  earlierWords,
+  ruleCarriedWords,
   transitionWords,
 } from "./proposal-words";
 import { ProposalComments, type RunAction } from "./ProposalComments";
@@ -196,6 +198,7 @@ function Intent({ repo, read }: { repo: string; read: ProposalRead }) {
 
 function Rule({ rule }: { rule: PolicyRuleResult }) {
   const signoff = rule.signoff;
+  const carried = ruleCarriedWords(rule);
   return (
     <li className={`rule ${rule.status === PolicyRuleStatus.SATISFIED ? "met" : "unmet"}`}>
       <span className="mono">{rule.name}</span>{" "}
@@ -215,6 +218,7 @@ function Rule({ rule }: { rule: PolicyRuleResult }) {
       {rule.failed.length > 0 && (
         <span className="secondary"> · failed {rule.failed.map(needWords).join(", ")}</span>
       )}
+      {carried && <span className="secondary">{carried}</span>}
     </li>
   );
 }
@@ -294,6 +298,11 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
           ))}
         </ul>
       )}
+      {(evaluation?.earlier ?? []).map((version) => (
+        <p key={version.commitId} className="secondary">
+          {earlierWords(version, evaluation?.rules ?? [])}
+        </p>
+      ))}
       {earlier.length > 0 && (
         <details>
           <summary>{plural(earlier.length, "object")} on earlier trees</summary>

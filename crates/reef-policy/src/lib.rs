@@ -4,7 +4,8 @@
 //! - [`format`](mod@format): the file, format version 1: strict TOML tables (owners,
 //!   groups, pinned passkeys, attestor sets, required evidence, limits,
 //!   forbidden paths, sign-off areas, conflict tiers, evidence kinds checked
-//!   per target, evidence transfer rules and compute budgets) whose
+//!   per target, evidence transfer rules, with `from` and `ignore` for a
+//!   change's earlier versions (R3.48), and compute budgets) whose
 //!   conditions are CEL, plus free CEL rules, loaded into a [`Policy`] with a
 //!   [`Diagnostic`] per problem.
 //! - [`input`]: what a policy sees about one change: its paths and files,
@@ -47,8 +48,8 @@ pub mod schema;
 
 pub use conflict::{ConflictDecision, DEFAULT_ANCESTORS};
 pub use eval::{
-    Decision, Evaluation, InputSummary, Need, Rejected, RuleKind, RuleResult, SignoffNeed, Status,
-    Transferred, Unpinned, VerifiedSigner,
+    Decision, EarlierRule, EarlierVersion, Evaluation, InputSummary, Need, Rejected, RuleKind,
+    RuleResult, SignoffNeed, Status, Transferred, Unpinned, VerifiedSigner,
 };
 pub use format::{
     BUDGET_SPAN, Budgets, Cap, Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER,
@@ -56,7 +57,7 @@ pub use format::{
     Presence, Tier, TrailerSet, VERSION, target_dir, valid_remote_name,
 };
 pub use input::{
-    Batch, Budget, Case, ConflictInput, Input, Stack, StackChange, TargetSet, Transfer,
+    Batch, Budget, Case, ConflictInput, Earlier, Input, Stack, StackChange, TargetSet, Transfer,
 };
 pub use origin::Origin;
 pub use priority::PriorityDecision;
@@ -127,6 +128,9 @@ pub const MAX_OVERLAP_PATHS: usize = 1_000;
 /// The most rejected objects a missing need lists ([`eval::Need::rejected`]);
 /// `rejected_total` counts them all.
 pub const MAX_REJECTED: usize = 20;
+
+/// The earlier versions of a change an evaluation reads (R3.48).
+pub const MAX_EARLIER: usize = 8;
 
 /// The SHA-256 of `bytes`, as lowercase hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {

@@ -59,6 +59,13 @@ pub struct Input {
     /// not read it; the evaluator moves the evidence it offers into
     /// `evidence`.
     pub transfer: Transfer,
+    /// The change's earlier versions (R3.48): filled where the change's own
+    /// tree is judged (the gate, a batch's submitted evaluation, the
+    /// automatic service, `EvaluatePolicy`), when the destination's policy
+    /// has a `[[transfer]]` rule with `from = "earlier"`; empty elsewhere.
+    /// CEL does not read it; the evaluator moves the evidence it offers into
+    /// `evidence`.
+    pub earlier: Vec<Earlier>,
     /// The targets of each `[targets]` kind on the tree the evidence is
     /// about (R3.19), found by the daemon. CEL does not read it; the
     /// evaluator uses a set only when its kind and patterns are the
@@ -226,6 +233,45 @@ pub struct Transfer {
     /// cut.
     pub changed_total: i64,
     /// The verified evidence on `tree`.
+    pub evidence: Vec<Evidence>,
+}
+
+/// An earlier version of the change (R3.48): a commit Reef recorded for it
+/// in its current proposal round, how it compares with the judged commit,
+/// and its evidence of the kinds `from = "earlier"` rules name. The daemon
+/// fills it; the evaluator decides which rules it satisfies, and moves the
+/// evidence of an allowed version into `evidence`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Earlier")]
+pub struct Earlier {
+    /// An earlier commit Reef recorded for the change in this round.
+    pub commit: String,
+    /// Its tree; empty when it has no single tree or was not read.
+    pub tree: String,
+    /// Every recorded move from it to `change.commit` was an R3.11 carry.
+    pub carried: bool,
+    /// Both versions and their parents' trees were compared whole.
+    pub complete: bool,
+    /// Paths the change touches at either version whose entry before (in
+    /// the version's parents' tree) or after (in its tree) differs; sorted,
+    /// at most [`crate::MAX_OVERLAP_PATHS`].
+    pub edited: Vec<String>,
+    /// How many there are; more than `edited` holds when it was cut.
+    pub edited_total: i64,
+    /// Paths a `from = "earlier"` rule's `unchanged` matches whose entry
+    /// differs between the two trees; sorted, at most
+    /// [`crate::MAX_OVERLAP_PATHS`].
+    pub moved: Vec<String>,
+    /// How many there are; more than `moved` holds when it was cut.
+    pub moved_total: i64,
+    /// The verified evidence on `tree` of the kinds `from = "earlier"`
+    /// rules name: every verdict that is not a pass, a sign-off kind's
+    /// pass only when the add that first stored it linked it to this
+    /// commit, and stored at or after the proposal that opened the round or the
+    /// undo that reopened it after its last decline; any other pass only when
+    /// the daemon stored it while this version was the change's proposed
+    /// commit.
     pub evidence: Vec<Evidence>,
 }
 
@@ -435,10 +481,10 @@ pub struct Evidence {
     /// The names of the policy's attestor sets it satisfies. Computed by the
     /// evaluator; a value in the input is replaced.
     pub attestors: Vec<String>,
-    /// The submitted tree this object is about, when a landing's tested
-    /// evaluation took it for a `[[transfer]]` rule (R3.15); empty for an
-    /// object on the judged tree. Computed by the evaluator; a value in the
-    /// input is replaced.
+    /// The tree this object is about when the evaluator took it from
+    /// another tree than the judged one: a landing's submitted tree (R3.15)
+    /// or an earlier version's (R3.48); empty for an object on the judged
+    /// tree. Computed by the evaluator; a value in the input is replaced.
     pub transferred_from: String,
     /// A `behavioral-diff` object's outcome changes (R3.22); zero for any
     /// other kind.

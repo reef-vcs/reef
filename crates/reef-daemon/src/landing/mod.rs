@@ -720,6 +720,14 @@ pub(crate) struct JudgeContext {
     pub(crate) budget: bool,
 }
 
+impl JudgeContext {
+    /// Whether the judgment reads the change's own tree: not a batch's
+    /// tested tree, nor a submitted tree's transfer offer (R3.15, R3.48).
+    fn judges_own_tree(&self) -> bool {
+        self.evidence_tree.is_none() && self.transfer.is_none()
+    }
+}
+
 /// What judging a change found.
 #[derive(Debug)]
 pub(crate) enum Verdict {
@@ -924,6 +932,24 @@ pub(crate) async fn judge_with(
         }
         _ => reef_policy::Transfer::default(),
     };
+    let earlier = if context.judges_own_tree() {
+        policy_input::earlier::offer(
+            state,
+            repo,
+            policy_file
+                .as_ref()
+                .and_then(|file| file.bytes.as_ref().ok())
+                .map(Vec::as_slice),
+            &change.change.id,
+            &change.change.commit,
+            change.tree_id.as_deref(),
+            Some(&target.bookmark),
+        )
+        .await
+        .map_err(|status| LandingError::Input(status.message().to_owned()))?
+    } else {
+        Vec::new()
+    };
     if !context.above.is_empty() {
         let signoffs = signoffs_above(state, repo, policy_file.as_ref(), &context.above).await?;
         for found in signoffs {
@@ -979,6 +1005,7 @@ pub(crate) async fn judge_with(
                     ..reef_policy::input::Stack::default()
                 },
                 transfer,
+                earlier,
                 targets,
                 budget,
                 behavior_base,

@@ -332,6 +332,88 @@ pub async fn tree_changes(
     Ok(Some(paths))
 }
 
+/// The most paths two versions' own diffs may touch together for
+/// [`version_diff`] (R3.48).
+pub const MAX_VERSION_PATHS: usize = 10_000;
+
+/// How an earlier version of a change compares with its current commit
+/// (R3.48).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VersionDiff {
+    /// The earlier commit's tree, in hex.
+    pub tree: String,
+    /// The paths either commit's own diff touches whose entry before (in
+    /// the commit's parents' tree) or after (in its tree) differs between
+    /// the two: the change was edited there, or its base moved under it.
+    pub edited: BTreeSet<String>,
+    /// The paths whose entry differs between the two trees; empty unless
+    /// asked for.
+    pub differing: BTreeSet<String>,
+    /// `differing` stopped at [`MAX_COMPARED_PATHS`]: more differ.
+    pub differing_cut: bool,
+}
+
+/// Compares `earlier`, a commit a change was proposed at, with `current`,
+/// its commit now (R3.48). `None` when `earlier` has no single tree (a
+/// conflict), or when the paths both diffs touch pass
+/// [`MAX_VERSION_PATHS`]. `differing` asks for the paths that differ
+/// between the two trees as well, at most [`MAX_COMPARED_PATHS`]. A commit
+/// or tree that cannot be read is an error, never "unchanged".
+pub async fn version_diff(
+    repo: &ReadonlyRepo,
+    earlier: &CommitIdHex,
+    current: &CommitIdHex,
+    differing: bool,
+) -> Result<Option<VersionDiff>, LandError> {
+    let old = repo.store().get_commit_async(&earlier.to_id()).await?;
+    let new = repo.store().get_commit_async(&current.to_id()).await?;
+    let Some(tree) = old.tree_ids().as_resolved().map(ObjectId::hex) else {
+        return Ok(None);
+    };
+    let (old_tree, new_tree) = (old.tree(), new.tree());
+    let old_base = old.parent_tree(repo.index()).await?;
+    let new_base = new.parent_tree(repo.index()).await?;
+    let mut touched = BTreeSet::new();
+    for (base, tree) in [(&old_base, &old_tree), (&new_base, &new_tree)] {
+        let mut stream = base.diff(tree, &EverythingMatcher);
+        while let Some(entry) = stream.next().await {
+            entry.values?;
+            touched.insert(entry.path);
+            if touched.len() > MAX_VERSION_PATHS {
+                return Ok(None);
+            }
+        }
+    }
+    let same_base = old_base.tree_ids() == new_base.tree_ids();
+    let mut edited = BTreeSet::new();
+    for path in &touched {
+        if old_tree.path_value(path).await? != new_tree.path_value(path).await?
+            || (!same_base && old_base.path_value(path).await? != new_base.path_value(path).await?)
+        {
+            edited.insert(path.as_internal_file_string().to_owned());
+        }
+    }
+    let mut changed = BTreeSet::new();
+    let mut differing_cut = false;
+    if differing {
+        let mut stream = old_tree.diff(&new_tree, &EverythingMatcher);
+        while let Some(entry) = stream.next().await {
+            entry.values?;
+            if changed.len() >= MAX_COMPARED_PATHS {
+                differing_cut = true;
+                break;
+            }
+            changed.insert(entry.path.as_internal_file_string().to_owned());
+        }
+    }
+    Ok(Some(VersionDiff {
+        tree,
+        edited,
+        differing: changed,
+        differing_cut,
+    }))
+}
+
 /// Which files [`tree_files`] lists (R3.19): those below one of `dirs`
 /// (lowercase paths, `""` for the root; compared ASCII case-insensitively)
 /// that `keep` accepts. Directories outside `dirs` are not read.

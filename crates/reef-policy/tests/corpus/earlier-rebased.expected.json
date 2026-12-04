@@ -1,0 +1,193 @@
+{
+  "cost": 0,
+  "decision": "allow",
+  "diagnostics": [],
+  "earlier": [
+    {
+      "commit": "k1",
+      "edit": "rebased",
+      "edited": [],
+      "edited_total": 0,
+      "rules": [
+        {
+          "applies": true,
+          "path": "",
+          "rule": "reviewed",
+          "why": ""
+        },
+        {
+          "applies": true,
+          "path": "",
+          "rule": "docs-only",
+          "why": ""
+        }
+      ],
+      "tree": "c1"
+    }
+  ],
+  "input": {
+    "conflicted": false,
+    "evidence": 0,
+    "evidence_ignored": 0,
+    "lines_added": 3,
+    "lines_removed": 1,
+    "paths": 1,
+    "provenance": 0,
+    "resolutions": 0
+  },
+  "rules": [
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:input",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:conflicts",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:description",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:policy-file",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:owners",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:resolution",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [
+        "ev-lint",
+        "ev-test"
+      ],
+      "failed": [],
+      "kind": "require",
+      "message": "",
+      "missing": [],
+      "name": "checks",
+      "paths": [
+        "src/lib.rs"
+      ],
+      "paths_total": 1,
+      "signoff": null,
+      "status": "satisfied",
+      "transferred": [
+        {
+          "commit": "k1",
+          "edit": "rebased",
+          "evidence_id": "ev-lint",
+          "kind": "lint",
+          "rule": "reviewed",
+          "target": "",
+          "tree": "c1"
+        },
+        {
+          "commit": "k1",
+          "edit": "rebased",
+          "evidence_id": "ev-test",
+          "kind": "test",
+          "rule": "docs-only",
+          "target": "",
+          "tree": "c1"
+        }
+      ]
+    },
+    {
+      "evidence_ids": [
+        "ev-bob"
+      ],
+      "failed": [],
+      "kind": "signoff",
+      "message": "",
+      "missing": [],
+      "name": "review",
+      "paths": [
+        "src/lib.rs"
+      ],
+      "paths_total": 1,
+      "signoff": {
+        "count": 1,
+        "groups": [],
+        "have": 1,
+        "identities": [
+          "bob",
+          "dave"
+        ],
+        "kinds": [
+          "signoff"
+        ],
+        "presence": "none",
+        "signed_by": [
+          "bob"
+        ]
+      },
+      "status": "satisfied",
+      "transferred": [
+        {
+          "commit": "k1",
+          "edit": "rebased",
+          "evidence_id": "ev-bob",
+          "kind": "signoff",
+          "rule": "reviewed",
+          "target": "",
+          "tree": "c1"
+        }
+      ]
+    }
+  ],
+  "sha256": "1a91b3ccff42c013b956fea61a5eac66162ed1bfc825c840d085137376bfb32b",
+  "version": 1
+}
