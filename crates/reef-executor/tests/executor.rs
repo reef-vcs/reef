@@ -2191,7 +2191,7 @@ async fn only_a_contained_sandbox_claims_behavioral_diffs() {
 async fn a_check_s_processes_end_with_it_only_in_a_containing_sandbox() {
     let (daemon, repo) = fixture_with(|_| {}).await;
     let client = &daemon.client;
-    let marker = format!("reefescape{}", std::process::id());
+    let marker = format!("reefescape{}x", std::process::id());
     let _reaper = Reaper(marker.clone());
     let own = format!(
         r#"
@@ -2240,7 +2240,8 @@ run = ["sh", "-c", "perl -MPOSIX -e 'fork and exit; setsid(); chdir q(/); open S
 }
 
 /// A base run that used a `network = "full"` check shared the host's
-/// network with other jobs' running checks, so it is never kept.
+/// network with other jobs' running checks, so it is never kept. Only
+/// bubblewrap keeps base outcomes at all, so this bites on Linux.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_base_run_on_the_host_network_is_never_kept() {
     let (daemon, repo) = fixture_with(|_| {}).await;

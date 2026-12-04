@@ -512,11 +512,15 @@ impl<'a> Side<'a> {
     }
 
     /// The name a file at `relative` is uploaded under, in a pair of
-    /// `kind`: `base/<path>` on the base. On the job's tree in a behavioral
-    /// pair, a name the executor gives its own files ([`behavior::ARTIFACT`]
-    /// or one under `base/`) is refused, so no tree file stands beside them.
+    /// `kind`: `base/<path>` on the base, but not one shaped like a log
+    /// there. On the job's tree in a behavioral pair, a name the executor
+    /// gives its own files ([`behavior::ARTIFACT`] or one under `base/`) is
+    /// refused, so no tree file stands beside them.
     fn file_name(&self, kind: &str, relative: &str) -> Result<String, String> {
         if self.base {
+            if log_shaped(relative) {
+                return Err("not uploaded: the executor names the base run's logs so".into());
+            }
             Ok(format!("base/{relative}"))
         } else if kind == reef_evidence::BEHAVIORAL_DIFF
             && (relative == behavior::ARTIFACT || relative.starts_with("base/"))
@@ -526,6 +530,15 @@ impl<'a> Side<'a> {
             Ok(relative.to_owned())
         }
     }
+}
+
+/// Whether `relative` could be a log's name: `<digits>-<check>.log`.
+fn log_shaped(relative: &str) -> bool {
+    relative.strip_suffix(".log").is_some_and(|stem| {
+        stem.split_once('-').is_some_and(|(serial, check)| {
+            serial.len() >= 3 && serial.bytes().all(|b| b.is_ascii_digit()) && !check.contains('/')
+        })
+    })
 }
 
 /// What running a job's checks shares: the job, its directory, its
@@ -1454,6 +1467,28 @@ mod tests {
         assert_eq!(visible_phase("materialize base"), "materialize_base");
         assert_eq!(visible_phase("test:crates/\u{e9}"), "test:crates/_");
         assert_eq!(visible_phase(&"x".repeat(80)).len(), 64);
+    }
+
+    #[test]
+    fn base_files_never_take_a_log_s_name() {
+        let base = Side::base(Path::new("/job"), "t");
+        let kind = reef_evidence::BEHAVIORAL_DIFF;
+        assert_eq!(base.log_name(1, "suite"), "base/001-suite.log");
+        assert!(base.file_name(kind, "001-suite.log").is_err());
+        assert!(base.file_name(kind, "1234-x.log").is_err());
+        assert_eq!(base.file_name(kind, "01-x.log").unwrap(), "base/01-x.log");
+        assert_eq!(
+            base.file_name(kind, "out/001-x.log").unwrap(),
+            "base/out/001-x.log"
+        );
+        assert_eq!(
+            base.file_name(kind, "report.xml").unwrap(),
+            "base/report.xml"
+        );
+        let tree = Side::tree(Path::new("/job"), "t");
+        assert!(tree.file_name(kind, "base/x").is_err());
+        assert!(tree.file_name(kind, "behavioral-diff.json").is_err());
+        assert_eq!(tree.file_name("test", "base/x").unwrap(), "base/x");
     }
 
     #[test]

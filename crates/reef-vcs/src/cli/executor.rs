@@ -153,16 +153,20 @@ fn claimable(
             .iter()
             .map(|(kind, why)| format!("{kind}: {why}"))
             .collect();
+        let hint = if not_claimed.is_empty() {
+            "Add a [[check]] to executor.toml, or allow repository checks with [repository] kinds."
+        } else {
+            "Add another kind to executor.toml, or run behavioral-diff on Linux with bubblewrap."
+        };
         return Err(CliError::Refused {
             kind: ErrorKind::Unavailable,
             message: if why.is_empty() {
-                "this executor claims no kind: it has no checks of its own and does not read the tree's".into()
+                "this executor claims no kind: no [[check]] and no [repository] kinds it reads"
+                    .into()
             } else {
                 format!("this executor claims no kind here ({})", why.join("; "))
             },
-            advice: Some(reef_error::Advice::hint(
-                "Add a kind it can claim to [repository] kinds or [[check]] in executor.toml, or run it on Linux with bubblewrap for behavioral-diff.",
-            )),
+            advice: Some(reef_error::Advice::hint(hint)),
         });
     }
     Ok((kinds, not_claimed))
