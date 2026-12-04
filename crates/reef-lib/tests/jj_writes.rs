@@ -2299,7 +2299,7 @@ async fn revert_plan(
     commits: &[&Commit],
 ) -> Result<reef_lib::jj::revert::RevertPlan, reef_lib::jj::revert::RevertError> {
     let commits: Vec<String> = commits.iter().map(|commit| commit.id().hex()).collect();
-    reef_lib::jj::revert::plan(&fx.head(), "main", &hex(head), &commits, None).await
+    reef_lib::jj::revert::plan(&fx.head(), "main", hex(head).as_str(), &commits, None).await
 }
 
 async fn tree_of(fx: &Fixture, files: &[(&str, &str)]) -> jj_lib::merged_tree::MergedTree {
@@ -2519,22 +2519,51 @@ async fn revert_requests_are_checked_first() {
         (vec![full.to_uppercase()], "InvalidCommit"),
         (vec![full.clone(), full.clone()], "InvalidCommit"),
     ] {
-        let error = plan(&head, "main", &hex(&a), &commits, None)
+        let error = plan(&head, "main", hex(&a).as_str(), &commits, None)
             .await
             .unwrap_err();
         assert!(refused(&error).starts_with(want), "{commits:?}: {error:?}");
     }
-    let error = plan(&head, "main", &hex(&base), std::slice::from_ref(&full), None)
-        .await
-        .unwrap_err();
+    let error = plan(
+        &head,
+        "main",
+        hex(&base).as_str(),
+        std::slice::from_ref(&full),
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(&error, RevertError::Moved { expected, head } if *expected == hex(&base) && *head == hex(&a)),
         "{error:?}"
     );
-    for missing in ["release", "main@origin"] {
-        let error = plan(&head, missing, &hex(&a), std::slice::from_ref(&full), None)
+    for expected in ["", "abc", &full.to_uppercase()] {
+        let error = plan(&head, "main", expected, std::slice::from_ref(&full), None)
             .await
             .unwrap_err();
+        assert!(
+            matches!(error, RevertError::InvalidCommit(_)),
+            "{expected:?}: {error:?}"
+        );
+    }
+    assert_eq!(
+        reef_lib::jj::revert::destination(&head, "").unwrap(),
+        "main"
+    );
+    assert!(matches!(
+        reef_lib::jj::revert::destination(&head, "main@origin"),
+        Err(RevertError::Destination(_))
+    ));
+    for missing in ["release", "main@origin"] {
+        let error = plan(
+            &head,
+            missing,
+            hex(&a).as_str(),
+            std::slice::from_ref(&full),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, RevertError::Destination(_)), "{error:?}");
     }
 }

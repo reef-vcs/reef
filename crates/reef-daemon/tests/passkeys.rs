@@ -3,7 +3,7 @@
 //! on the socket and approved with a passkey's assertion through the web
 //! UI, the one-sign-off rules of `AddEvidence`, policy counting only pinned
 //! passkeys at a landing, a reset, the touch a web landing needs (R3.31),
-//! and the touch a web undo needs (R3.47). Ceremonies use
+//! and the touches a web undo and a web revert need (R3.47). Ceremonies use
 //! `reef_evidence::webauthn::testing::Authenticator`, which writes the
 //! bytes a browser and a platform authenticator would.
 
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use hyper_util::client::legacy::Client as HttpClient;
 use hyper_util::rt::TokioExecutor;
+use reef_api::v1::change_service_client::ChangeServiceClient;
 use reef_api::v1::evidence_service_client::EvidenceServiceClient;
 use reef_api::v1::identity_service_client::IdentityServiceClient;
 use reef_api::v1::landing_service_client::LandingServiceClient;
@@ -30,9 +31,9 @@ use reef_api::v1::{
     GetChangeRequest, IdentityKind as Kind, LandChangeRequest, LandingOutcome, LandingReason,
     LifecycleState, ListPasskeysRequest, ListTransitionsRequest, PasskeyAssertion,
     RegisterPasskeyRequest, RemoteScope, RemovePasskeyRequest, RequestApprovalRequest,
-    ResetPasskeysRequest, ResolveApprovalRequest, SessionPresence, StartPasskeyRegistrationRequest,
-    TransitionActor, TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
-    resolve_approval_request,
+    ResetPasskeysRequest, ResolveApprovalRequest, RevertChangeRequest, SessionPresence,
+    StartPasskeyRegistrationRequest, TransitionActor, TransitionChangeRequest,
+    UndoOperationRequest, edit_files_request, file_edit, resolve_approval_request,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
@@ -157,6 +158,11 @@ impl Ui {
     fn operations(&self) -> OperationServiceClient<Web> {
         let (service, origin) = self.service();
         OperationServiceClient::with_origin(service, origin)
+    }
+
+    fn changes(&self) -> ChangeServiceClient<Web> {
+        let (service, origin) = self.service();
+        ChangeServiceClient::with_origin(service, origin)
     }
 }
 
@@ -705,9 +711,18 @@ async fn passkey_writes_need_the_web_ui() {
             })
             .await
             .unwrap_err(),
-        // R3.47: a touch on an undo is the web UI's alone.
+        // R3.47: a touch on an undo or a revert is the web UI's alone.
         remote
             .undo_operation(web_undo(&repo.id, "ab", Some(PasskeyAssertion::default())))
+            .await
+            .unwrap_err(),
+        remote
+            .revert_change(web_revert(
+                &repo.id,
+                &"ab".repeat(20),
+                &"cd".repeat(20),
+                Some(PasskeyAssertion::default()),
+            ))
             .await
             .unwrap_err(),
     ] {
@@ -3560,6 +3575,248 @@ async fn a_web_undo_takes_a_live_passkey_of_the_default_identity() {
     assert!(
         hidden(client, &repo.id, &change.commit_id).await,
         "nothing was undone"
+    );
+    daemon.stop().await;
+}
+
+/// A web revert of `commit` onto `main` at `head`, with `presence`.
+fn web_revert(
+    repo: &str,
+    head: &str,
+    commit: &str,
+    presence: Option<PasskeyAssertion>,
+) -> RevertChangeRequest {
+    RevertChangeRequest {
+        repo: repo.to_owned(),
+        destination: String::new(),
+        expected_destination_commit: head.to_owned(),
+        commits: vec![commit.to_owned()],
+        propose: true,
+        actor: TransitionActor::Human.into(),
+        reason: String::new(),
+        presence,
+    }
+}
+
+/// `main` on two outside commits, the second writing `a.txt`; both.
+async fn outside_main(client: &Client, repo: &SyntheticRepo) -> (v1::Change, v1::Change) {
+    let base = commit_on(client, &repo.id, "root()", &[("README.md", "base\n")]).await;
+    let landed = commit_on(client, &repo.id, &base.commit_id, &[("a.txt", "a\n")]).await;
+    set_main(repo, &landed.commit_id).await;
+    (base, landed)
+}
+
+fn revert_challenge(repo: &str, destination: &str, head: &str, commit: &str) -> [u8; 32] {
+    reef_evidence::webauthn::revert_challenge(repo, destination, head, &[commit.to_owned()])
+}
+
+// R3.47 test 45 (S-353, S-355): the page reverts only as a person's
+// proposal at the head it showed, with a touch over that revert, from the
+// web UI's origin, once; the touch is no sign-off; the socket refuses one.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one revert, every refusal of its touch"
+)]
+async fn a_web_revert_takes_a_touch() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    let registered = register(&page, &mut passkey, "", None).await.unwrap();
+    let page_session = registered.created_web_session.unwrap();
+    let (base, landed) = outside_main(client, &repo).await;
+    let (head, commit) = (landed.commit_id.as_str(), landed.commit_id.as_str());
+    let challenge = revert_challenge(&repo.id, "main", head, commit);
+
+    for refused in [
+        web_revert(&repo.id, head, commit, None),
+        RevertChangeRequest {
+            propose: false,
+            ..web_revert(
+                &repo.id,
+                head,
+                commit,
+                Some(assertion(&mut passkey, &page.origin, &challenge)),
+            )
+        },
+        RevertChangeRequest {
+            actor: TransitionActor::Agent.into(),
+            ..web_revert(
+                &repo.id,
+                head,
+                commit,
+                Some(assertion(&mut passkey, &page.origin, &challenge)),
+            )
+        },
+        web_revert(
+            &repo.id,
+            "",
+            commit,
+            Some(assertion(&mut passkey, &page.origin, &challenge)),
+        ),
+    ] {
+        let status = page.changes().revert_change(refused).await.unwrap_err();
+        let (code, reason, metadata) = refusal(&status);
+        assert_eq!(code, Code::PermissionDenied);
+        assert_eq!(reason, "WEB_ACCESS_DENIED");
+        assert_eq!(metadata.get("rule").map(String::as_str), Some("revert"));
+    }
+
+    for (presence, want) in [
+        // A touch made for another head of the destination.
+        (
+            assertion(
+                &mut passkey,
+                &page.origin,
+                &revert_challenge(&repo.id, "main", &base.commit_id, commit),
+            ),
+            "challenge",
+        ),
+        // For another destination, or another repository.
+        (
+            assertion(
+                &mut passkey,
+                &page.origin,
+                &revert_challenge(&repo.id, "release", head, commit),
+            ),
+            "challenge",
+        ),
+        (
+            assertion(
+                &mut passkey,
+                &page.origin,
+                &revert_challenge("0123456789abcdef", "main", head, commit),
+            ),
+            "challenge",
+        ),
+        // An undo's touch is not a revert's.
+        (
+            assertion(
+                &mut passkey,
+                &page.origin,
+                &reef_evidence::webauthn::undo_challenge(&repo.id, commit),
+            ),
+            "challenge",
+        ),
+        (
+            assertion(&mut passkey, "http://evil.reef.localhost:1", &challenge),
+            "origin",
+        ),
+    ] {
+        let status = page
+            .changes()
+            .revert_change(web_revert(&repo.id, head, commit, Some(presence)))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+        assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+        assert_eq!(check(&status), want);
+    }
+
+    let touch = assertion(&mut passkey, &page.origin, &challenge);
+    let reverted = page
+        .changes()
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch.clone())))
+        .await
+        .unwrap()
+        .into_inner();
+    let change = reverted.change.unwrap();
+    assert_eq!(change.parent_commit_ids, std::slice::from_ref(&landed.commit_id));
+    let transition = reverted.transition.unwrap();
+    assert_eq!(transition.to(), LifecycleState::Proposed);
+    assert_eq!(transition.actor(), TransitionActor::Human);
+    assert_eq!(transition.web, Some(page_session.clone()));
+    let operation = reverted.operation.unwrap();
+    assert_eq!(operation.kind(), v1::OperationKind::Revert);
+    assert_eq!(operation.web, Some(page_session));
+    // The touch made and proposed the revert; it signed nothing off.
+    let evidence = client
+        .list_evidence_page(v1::ListEvidenceRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            skip_snapshot: true,
+            ..v1::ListEvidenceRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(evidence.evidence.is_empty(), "{evidence:#?}");
+
+    // The same touch again: its sign count does not rise.
+    let status = page
+        .changes()
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "counter");
+
+    let socket = client
+        .revert_change(web_revert(
+            &repo.id,
+            head,
+            commit,
+            Some(assertion(&mut passkey, &page.origin, &challenge)),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(socket.reason(), "PASSKEY_NEEDS_WEB");
+    daemon.stop().await;
+}
+
+// R3.47 (S-355): a synced passkey's revert touch, sent again, is spent;
+// a revert the daemon refuses before writing spends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_passkeys_revert_touch_reverts_once() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (_, landed) = outside_main(client, &repo).await;
+    let (head, commit) = (landed.commit_id.as_str(), landed.commit_id.as_str());
+    let touch = assertion(
+        &mut passkey,
+        &page.origin,
+        &revert_challenge(&repo.id, "main", head, commit),
+    );
+    // Refused after the touch is checked, before anything is written: the
+    // approval is given back.
+    let status = page
+        .changes()
+        .revert_change(RevertChangeRequest {
+            reason: "bad\u{1}".to_owned(),
+            ..web_revert(&repo.id, head, commit, Some(touch.clone()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "INVALID_REASON", "{status:?}");
+    page.changes()
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch.clone())))
+        .await
+        .unwrap();
+    let status = page
+        .changes()
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID", "{status:?}");
+    assert_eq!(check(&status), "spent");
+    let fresh = assertion(
+        &mut passkey,
+        &page.origin,
+        &revert_challenge(&repo.id, "main", head, commit),
+    );
+    let status = page
+        .changes()
+        .revert_change(web_revert(&repo.id, head, commit, Some(fresh)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        check(&status),
+        "spent",
+        "the same revert is the terminal's now"
     );
     daemon.stop().await;
 }

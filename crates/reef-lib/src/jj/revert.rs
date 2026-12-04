@@ -48,6 +48,9 @@ pub enum RevertError {
     /// The destination is not a local bookmark with one target.
     #[error("{0:?} is not a local bookmark with one commit")]
     Destination(String),
+    /// No destination was named and the repository has no `trunk()`.
+    #[error("the repository has no trunk() bookmark to revert on")]
+    NoDestination,
     /// The destination's head is not the commit the caller saw.
     #[error("the destination is at {head}, not the expected {expected}")]
     Moved {
@@ -97,7 +100,8 @@ impl Classify for RevertError {
             Self::NoCommits | Self::TooMany(_) | Self::InvalidCommit(_) | Self::Destination(_) => {
                 ErrorKind::InvalidArgument
             }
-            Self::Moved { .. }
+            Self::NoDestination
+            | Self::Moved { .. }
             | Self::NotOnDestination { .. }
             | Self::Conflicted { .. }
             | Self::Empty => ErrorKind::Conflict,
@@ -125,6 +129,31 @@ pub struct RevertPlan {
     pub change_id: ChangeIdHex,
 }
 
+impl RevertPlan {
+    /// Each commit reverted, newest first, as a description names it.
+    pub fn reverted(&self) -> Vec<RevertedCommit> {
+        self.commits
+            .iter()
+            .map(|commit| RevertedCommit {
+                commit: CommitIdHex::of(commit.id()),
+                change: ChangeIdHex::of(commit.change_id()),
+                description: commit.description().to_owned(),
+            })
+            .collect()
+    }
+}
+
+/// A commit a revert takes out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevertedCommit {
+    /// The commit.
+    pub commit: CommitIdHex,
+    /// Its change.
+    pub change: ChangeIdHex,
+    /// Its description.
+    pub description: String,
+}
+
 /// A revert written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reverted {
@@ -134,27 +163,42 @@ pub struct Reverted {
     pub commit_id: CommitIdHex,
 }
 
+/// The local bookmark a revert names: `named`, or `trunk()`'s when empty,
+/// which must then be local. Whether it exists is [`plan`]'s check.
+pub fn destination(repo: &ReadonlyRepo, named: &str) -> Result<String, RevertError> {
+    let name = if named.is_empty() {
+        super::revset::trunk(repo)
+            .ok_or(RevertError::NoDestination)?
+            .bookmark
+    } else {
+        named.to_owned()
+    };
+    if name.contains('@') {
+        return Err(RevertError::Destination(name));
+    }
+    Ok(name)
+}
+
 /// Checks a revert of `wanted` on the local bookmark `destination`, whose
-/// head the caller saw at `expected`, and computes its tree. Writes
-/// nothing. `change_id` names the change to write; `None` draws a new one.
+/// head the caller saw at `expected` (a full commit id), and computes its
+/// tree. Writes nothing. `change_id` names the change to write; `None`
+/// draws a new one.
 pub async fn plan(
     repo: &ReadonlyRepo,
     destination: &str,
-    expected: &CommitIdHex,
+    expected: &str,
     wanted: &[String],
     change_id: Option<&ChangeIdHex>,
 ) -> Result<RevertPlan, RevertError> {
     let wanted = parse_commits(repo, wanted)?;
+    let expected = CommitIdHex::of(&full_commit_id(repo, expected)?);
     let target = repo.view().get_local_bookmark(RefName::new(destination));
     let Some(head_id) = target.as_normal() else {
         return Err(RevertError::Destination(destination.to_owned()));
     };
     let head = CommitIdHex::of(head_id);
-    if &head != expected {
-        return Err(RevertError::Moved {
-            expected: expected.clone(),
-            head,
-        });
+    if head != expected {
+        return Err(RevertError::Moved { expected, head });
     }
     let head = repo.store().get_commit_async(head_id).await?;
     let commits = on_destination(repo, &head, &wanted).await?;
@@ -185,18 +229,24 @@ fn parse_commits(repo: &ReadonlyRepo, texts: &[String]) -> Result<Vec<CommitId>,
     if texts.len() > MAX_COMMITS {
         return Err(RevertError::TooMany(texts.len()));
     }
-    let length = repo.store().commit_id_length();
     let mut seen = HashSet::with_capacity(texts.len());
     texts
         .iter()
         .map(|text| {
-            let id = CommitId::try_from_hex(text)
-                .filter(|id| id.as_bytes().len() == length && id.hex() == *text)
-                .filter(|id| seen.insert(id.clone()))
-                .ok_or_else(|| RevertError::InvalidCommit(text.clone()))?;
+            let id = full_commit_id(repo, text)?;
+            if !seen.insert(id.clone()) {
+                return Err(RevertError::InvalidCommit(text.clone()));
+            }
             Ok(id)
         })
         .collect()
+}
+
+/// `text` as a full commit id in lowercase hex.
+fn full_commit_id(repo: &ReadonlyRepo, text: &str) -> Result<CommitId, RevertError> {
+    CommitId::try_from_hex(text)
+        .filter(|id| id.as_bytes().len() == repo.store().commit_id_length() && id.hex() == text)
+        .ok_or_else(|| RevertError::InvalidCommit(text.to_owned()))
 }
 
 /// The commits of `wanted` ordered newest first by their place on `head`'s

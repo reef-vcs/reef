@@ -56,6 +56,7 @@ pub mod carry;
 pub(crate) mod dependents;
 pub mod messages;
 pub mod observe;
+pub mod revert;
 
 /// A transition's reason, at most this many bytes.
 pub const MAX_REASON_BYTES: usize = 4096;
@@ -1909,8 +1910,10 @@ async fn record_with_new_changes(
 
 /// Records `planned` in the operation `request`'s write makes, which
 /// carries their transitions: their pending rows, the write through
-/// `Manager::rewrite_held`, then the rows committed. The caller holds the
-/// lifecycle lock; `shared` is the create lock, held shared.
+/// `Manager::rewrite_held`, then the rows committed. A row with no commit
+/// names the commit the write made (a revert's, R3.47), set on its pending
+/// row first. The caller holds the lifecycle lock; `shared` is the create
+/// lock, held shared.
 async fn record_in_write(
     state: &AppState,
     repo: RepoId,
@@ -1951,10 +1954,21 @@ async fn record_in_write(
     let recorded_at = crate::landing::operation_end(state, repo, op_id.as_str()).await;
     let mut rows = Vec::with_capacity(planned.len());
     for plan in planned {
+        let mut row = plan.row.clone();
+        if row.commit_id.is_empty()
+            && let Some(made) = &written.made
+        {
+            // The operation is written: start-up fills a row this misses
+            // from the operation's record.
+            state
+                .db
+                .set_pending_transition_commit(repo, &row.id, made.as_str())?;
+            made.as_str().clone_into(&mut row.commit_id);
+        }
         rows.extend(commit_written_transition(
             state,
             repo,
-            (&plan.row, plan.owner.as_ref()),
+            (&row, plan.owner.as_ref()),
             op_id.as_str(),
             recorded_at,
         )?);
@@ -2091,6 +2105,9 @@ fn before_writing(error: &ManagerError) -> bool {
             reef_lib::jj::rebase::RebaseError::Commit(_)
                 | reef_lib::jj::rebase::RebaseError::CheckOut(_)
         ),
+        ManagerError::Revert(error) => {
+            !matches!(error, reef_lib::jj::revert::RevertError::Commit(_))
+        }
         ManagerError::RewriteSnapshot { .. }
         | ManagerError::Revision(_)
         | ManagerError::NotLoaded(_)
@@ -2158,10 +2175,21 @@ pub(crate) async fn resolve_pending(state: &AppState) {
             }
         };
         let (mut committed, mut dropped) = (0, 0);
-        for row in rows {
+        for mut row in rows {
             let outcome = match found.get(&row.id) {
                 Some(op) => {
                     let recorded_at = Timestamp::from(op.end);
+                    // A revert's proposal learns its commit from the
+                    // operation (R3.47).
+                    if row.commit_id.is_empty() && !op.commit.is_empty() {
+                        if let Err(error) = state
+                            .db
+                            .set_pending_transition_commit(repo, &row.id, &op.commit)
+                        {
+                            tracing::warn!(%repo, transition = %row.id, error = %ErrorChain(&error), "cannot set a pending transition's commit");
+                        }
+                        row.commit_id.clone_from(&op.commit);
+                    }
                     state
                         .db
                         .lifecycle_row(repo, &row.change_id)

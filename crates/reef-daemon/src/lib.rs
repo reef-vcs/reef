@@ -43,6 +43,7 @@ pub mod read;
 pub mod rebase;
 pub mod remote;
 pub mod repo;
+pub mod revert;
 mod run;
 pub mod server;
 pub mod service;

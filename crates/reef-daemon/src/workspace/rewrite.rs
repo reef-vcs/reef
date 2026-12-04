@@ -45,6 +45,7 @@ use reef_lib::jj::land::{LandPlan, LandedMember};
 use reef_lib::jj::lifecycle::TransitionRecord;
 use reef_lib::jj::log::{ChangeInfo, Describer};
 use reef_lib::jj::rebase::{self, RebaseMode, RebasePlan, Rebased};
+use reef_lib::jj::revert;
 use reef_lib::jj::revset::{RevisionError, RevsetScope};
 use reef_lib::jj::rewrite::{self, RewriteError, WorkingCopy};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, ReadonlyRepo, oplog, undo};
@@ -147,6 +148,26 @@ pub enum Write {
         /// The operation's description.
         description: String,
     },
+    /// Make one new change on a destination's head that reverses commits
+    /// of its first-parent history (R3.47), with `transitions` (its
+    /// proposal) recorded in the same operation. Checked again on the
+    /// repository thread: the destination must still be at `expected`.
+    /// Moves no workspace.
+    Revert {
+        /// The local bookmark.
+        destination: String,
+        /// Its head as the caller read it, a full commit id.
+        expected: String,
+        /// The commits, full hex, in request order.
+        commits: Vec<String>,
+        /// The new change's id, which `transitions` name.
+        change_id: reef_lib::jj::ChangeIdHex,
+        /// Its description.
+        description: String,
+        /// Transitions to record in the operation; one with no commit names
+        /// the new one.
+        transitions: Vec<TransitionRecord>,
+    },
     /// Edit files without a workspace (R2.04).
     Edit {
         /// The commit to rewrite, or to build a new change on.
@@ -193,6 +214,7 @@ impl Write {
             Write::StartOnLanded { .. } => OpKind::MoveWorkspace,
             Write::Rebase { transitions, .. } if !transitions.is_empty() => OpKind::Transition,
             Write::Rebase { .. } => OpKind::Rebase,
+            Write::Revert { .. } => OpKind::Revert,
         }
     }
 }
@@ -234,6 +256,8 @@ pub struct Rewritten {
     pub started: Vec<(String, CommitIdHex)>,
     /// For a rebase, what it planned and wrote (#259).
     pub rebase: Option<RebaseOutcome>,
+    /// For a revert, the commit it made (R3.47).
+    pub made: Option<CommitIdHex>,
 }
 
 /// What a rebase planned at step 4 and wrote (#259).
@@ -264,6 +288,7 @@ struct Written {
     landed: Vec<LandedMember>,
     started: Vec<(String, CommitIdHex)>,
     rebase: Option<RebaseOutcome>,
+    made: Option<CommitIdHex>,
     /// Working copies before and after.
     before: Vec<WorkingCopy>,
     after: Vec<WorkingCopy>,
@@ -431,6 +456,7 @@ impl Manager {
             landed: written.landed,
             started: written.started,
             rebase: written.rebase,
+            made: written.made,
         })
     }
 
@@ -660,7 +686,7 @@ struct Target {
 /// Step 0: what a write can be refused for before it reads anything.
 fn check(write: &Write) -> Result<(), ManagerError> {
     match write {
-        Write::Describe { description, .. } => {
+        Write::Describe { description, .. } | Write::Revert { description, .. } => {
             rewrite::normalize_description(description)?;
         }
         Write::Edit {
@@ -763,6 +789,13 @@ async fn plan(
             })
         }
         Write::Rebase { .. } => plan_rebase(head, write, workspace, agent).await,
+        Write::Revert { .. } => {
+            refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
+            Ok(Planned {
+                workspaces: Vec::new(),
+                undone: None,
+            })
+        }
         Write::Undo {
             operation,
             transitions,
@@ -993,6 +1026,7 @@ async fn commit(
         landed: Vec::new(),
         started: Vec::new(),
         rebase: None,
+        made: None,
         before,
         after: Vec::new(),
     };
@@ -1148,6 +1182,26 @@ async fn commit(
                 rebased,
                 working_copies: Vec::new(),
             });
+        }
+        Write::Revert {
+            destination,
+            expected,
+            commits,
+            change_id,
+            description,
+            transitions,
+        } => {
+            let plan = revert::plan(&repo, destination, expected, commits, Some(change_id)).await?;
+            meta.description = format!(
+                "{}{} commits onto {destination}",
+                oplog::REVERT_COMMITS_PREFIX,
+                plan.commits.len()
+            );
+            meta.transitions.clone_from(transitions);
+            let reverted = head.repo.revert_on(&plan, description, &meta).await?;
+            changed_commit = Some(reverted.commit_id.clone());
+            written.made = Some(reverted.commit_id);
+            written.op_id = Some(reverted.op_id);
         }
         Write::StartOnLanded {
             workspaces,

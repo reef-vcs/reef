@@ -2,8 +2,8 @@
 //! `DescribeChange` and `AbandonChange` (R2.03, through
 //! [`crate::workspace::Manager::rewrite`]), and the lifecycle's
 //! `TransitionChange`, `ListProposals` and `ListTransitions` (R3.09,
-//! through [`crate::lifecycle`]), and `RebaseChange` (#259, in
-//! `service::rebase`). Every `Change` returned carries its
+//! through [`crate::lifecycle`]), `RebaseChange` (#259, in
+//! `service::rebase`) and `RevertChange` (R3.47, in `service::revert`). Every `Change` returned carries its
 //! lifecycle.
 //!
 //! A log page token pins the operation the first page read, and its cursor
@@ -23,8 +23,8 @@ use reef_api::v1::{
     DescribeChangeResponse, GetChangeRequest, GetChangeResponse, ListChangesRequest,
     ListChangesResponse, ListProposalsRequest, ListProposalsResponse, ListTransitionsRequest,
     ListTransitionsResponse, OperationKind, ReadChangeDescriptionRequest,
-    ReadChangeDescriptionResponse, RebaseChangeRequest, RebaseChangeResponse,
-    TransitionChangeRequest, TransitionChangeResponse,
+    ReadChangeDescriptionResponse, RebaseChangeRequest, RebaseChangeResponse, RevertChangeRequest,
+    RevertChangeResponse, TransitionChangeRequest, TransitionChangeResponse,
 };
 use reef_lib::jj::lifecycle::LifecycleState;
 use reef_lib::jj::log::{self, Describer};
@@ -77,6 +77,14 @@ impl ChangeService for ChangesHandler {
         request: Request<RebaseChangeRequest>,
     ) -> Result<Response<RebaseChangeResponse>, Status> {
         super::rebase::rebase_change(&self.state, request).await
+    }
+
+    #[tracing::instrument(skip_all, fields(repo))]
+    async fn revert_change(
+        &self,
+        request: Request<RevertChangeRequest>,
+    ) -> Result<Response<RevertChangeResponse>, Status> {
+        super::revert::revert_change(&self.state, request).await
     }
 
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]

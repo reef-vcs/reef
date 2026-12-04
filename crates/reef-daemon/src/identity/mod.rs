@@ -64,13 +64,11 @@ const MAX_DISPLAY_NAME_BYTES: usize = 128;
 const MAX_EMAIL_BYTES: usize = 254;
 
 /// [`IdentityError::PresenceRequired`]'s message.
-fn presence_required(identity: &str, has_passkey: bool) -> String {
+fn presence_required(identity: &str, has_passkey: bool, what: &str) -> String {
     if has_passkey {
-        format!(
-            "undoing an operation from the web UI needs a touch of one of {identity}'s passkeys"
-        )
+        format!("{what} from the web UI needs a touch of one of {identity}'s passkeys")
     } else {
-        format!("{identity} has no passkey; undoing an operation from the web UI needs one")
+        format!("{identity} has no passkey; {what} from the web UI needs one")
     }
 }
 
@@ -281,14 +279,17 @@ pub enum IdentityError {
         /// The change.
         what: &'static str,
     },
-    /// A web undo with no touch, or by an identity with no passkey:
-    /// `PASSKEY_REQUIRED` (R3.47).
-    #[error("{}", presence_required(.identity, *.has_passkey))]
+    /// A web undo or revert with no touch, or by an identity with no
+    /// passkey: `PASSKEY_REQUIRED` (R3.47).
+    #[error("{}", presence_required(.identity, *.has_passkey, .what))]
     PresenceRequired {
         /// The identity's name.
         identity: String,
         /// Whether it has a live passkey.
         has_passkey: bool,
+        /// What the touch approves: `undoing an operation`, `reverting a
+        /// landing`.
+        what: &'static str,
     },
     /// A passkey ceremony that failed a check:
     /// `PASSKEY_ASSERTION_INVALID` (R3.43).
@@ -555,7 +556,7 @@ impl Advise for IdentityError {
                 "Approve it with one of the identity's passkeys in the web UI. A passkey that is lost is replaced after a reset on the daemon's machine: reef identity passkey reset <identity>.",
             ),
             Self::PresenceRequired { .. } => Advice::hint(
-                "Touch one of your passkeys when the page asks. With none, add one on the web UI's Passkeys page, or run `reef undo <op>` in a terminal.",
+                "Touch one of your passkeys when the page asks. With none, add one on the web UI's Passkeys page, or run it in a terminal: `reef undo <op>`, `reef revert <commit>`.",
             ),
             Self::PasskeyInvalid { check, .. } => Advice::hint(match *check {
                 "challenge" => {
@@ -571,7 +572,7 @@ impl Advise for IdentityError {
                     "The passkey's sign count did not go up, as a cloned authenticator's would not: check the passkey, and remove it if it is not yours alone."
                 }
                 "spent" => {
-                    "This passkey keeps no sign count, as synced passkeys do, and has approved undoing this operation already; run `reef undo <op>` in a terminal to undo it again."
+                    "This passkey keeps no sign count, as synced passkeys do, and has approved this write already; run it in a terminal to do it again: `reef undo <op>`, `reef revert <commit>`."
                 }
                 "passkey" => {
                     "Use a live passkey of the identity: `reef identity passkey list` lists them."
@@ -758,6 +759,7 @@ impl IdentityError {
             Self::PresenceRequired {
                 identity,
                 has_passkey,
+                ..
             } => (
                 reason::PASSKEY_REQUIRED,
                 vec![

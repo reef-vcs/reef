@@ -580,6 +580,10 @@ pub(super) const TOOLS: &[ToolDef] = &[
 #[cfg_attr(not(test), expect(dead_code, reason = "the test reads it"))]
 pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
     (
+        "/reef.api.v1.ChangeService/RevertChange",
+        "a person's revert of landed work, from the web UI or `reef revert`; an agent reverts in its workspace with jj",
+    ),
+    (
         "/reef.api.v1.InboxService/GetInbox",
         "a person's triage view; an agent supervising others runs `reef inbox`",
     ),

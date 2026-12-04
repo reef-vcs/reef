@@ -182,7 +182,7 @@ impl Advise for WebError {
                 ["reef", "ui"],
             )),
             Self::AccessDenied { .. } => Some(Advice::hint(
-                "The web UI serves read RPCs and an allowlist of writes (passkeys, approvals, evidence a passkey approved, declines, comments, landings, a person's conflict routing and an undo with a passkey touch); use the CLI for this.",
+                "The web UI serves read RPCs and an allowlist of writes (passkeys, approvals, evidence a passkey approved, declines, comments, landings, a person's conflict routing, and an undo or a revert with a passkey touch); use the CLI for this.",
             )),
             Self::RuleDenied { rule, .. } => Some(Advice::hint(match *rule {
                 "decline" => {
@@ -205,6 +205,9 @@ impl Advise for WebError {
                 }
                 "undo" => {
                     "Through the web UI an undo names no workspace and carries a passkey touch over the operation (`presence`); run `reef undo <op>` in a terminal for anything else."
+                }
+                "revert" => {
+                    "Through the web UI a revert is a person's, proposed at once, at the destination head the page showed (`expected_destination_commit`), with a passkey touch; run `reef revert` in a terminal for anything else."
                 }
                 _ => {
                     "The web UI allows this write only under its rule in web/rules.rs; use the CLI."

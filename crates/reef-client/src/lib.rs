@@ -2371,6 +2371,25 @@ impl Client {
         Ok(response)
     }
 
+    /// `ChangeService.RevertChange` (R3.47): one new change on a
+    /// destination's head reversing commits of it, proposed for it with
+    /// `propose`.
+    pub async fn revert_change(
+        &self,
+        request: v1::RevertChangeRequest,
+    ) -> Result<v1::RevertChangeResponse, ClientError> {
+        let mut client =
+            ChangeServiceClient::with_interceptor(self.channel.clone(), self.agent.clone());
+        let named = Named::of(&request.repo, "", "");
+        let mut response: v1::RevertChangeResponse = self
+            .call("RevertChange", client.revert_change(request))
+            .await?;
+        let at = operation_id(response.operation.as_ref());
+        self.whole_description(response.change.as_mut(), named, &at)
+            .await?;
+        Ok(response)
+    }
+
     /// `LandingService.LandChange` (R3.13): judges a proposed change, queues
     /// it, and waits up to `request.wait_ms` for its landing.
     pub async fn land_change(

@@ -47,6 +47,7 @@ pub(crate) mod explain;
 pub(crate) mod op_filter;
 pub(crate) mod reading;
 mod rebase;
+mod revert;
 pub(crate) mod step;
 
 /// An entry kind as `reef.api.v1.EntryType` names it, for error metadata

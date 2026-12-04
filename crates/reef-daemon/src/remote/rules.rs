@@ -139,9 +139,14 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.ConflictService/ReleaseConflict",
         DeviceRule::Refused,
     ),
-    // R3.47: an undo needs a passkey, which a paired device cannot use.
+    // R3.47: an undo or a revert needs a passkey, which a paired device
+    // cannot use.
     (
         "/reef.api.v1.OperationService/UndoOperation",
+        DeviceRule::Refused,
+    ),
+    (
+        "/reef.api.v1.ChangeService/RevertChange",
         DeviceRule::Refused,
     ),
 ];
@@ -240,6 +245,9 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
     // landing still pushes, where the signed policy says (R3.17, S-200).
     ("/reef.api.v1.LandingService/PushLanded", Rule::SocketOnly),
     ("/reef.api.v1.ChangeService/RebaseChange", Rule::NoFetch),
+    // A write token reverts as it rebases; the revert lands only through
+    // the gate (R3.47).
+    ("/reef.api.v1.ChangeService/RevertChange", Rule::None),
     (
         "/reef.api.v1.IdentityService/StartPasskeyRegistration",
         Rule::WebOnly,
@@ -324,5 +332,6 @@ mod tests {
         assert_eq!(allowed, ["/reef.api.v1.InboxService/MarkInboxSeen"]);
         assert!(!device_may("/reef.api.v1.FileService/EditFiles"));
         assert!(!device_may("/reef.api.v1.OperationService/UndoOperation"));
+        assert!(!device_may("/reef.api.v1.ChangeService/RevertChange"));
     }
 }

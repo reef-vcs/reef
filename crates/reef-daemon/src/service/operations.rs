@@ -693,7 +693,7 @@ impl OperationService for OperationsHandler {
             && refused_before_writing(refused)
         {
             // Nothing was undone: the approval stays the person's to use.
-            state.identity.unspend_undo(spent);
+            state.identity.unspend(spent);
         }
         result
     }
