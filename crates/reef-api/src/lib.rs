@@ -367,8 +367,10 @@ pub mod error {
     /// back. Metadata: `commit_id`.
     pub const HIDDEN_REVISION: &str = "HIDDEN_REVISION";
     /// An operation `UndoOperation` never undoes: the root, a merge, one
-    /// that adds or forgets a workspace, a workspace move, or one that
-    /// changed git refs. Metadata: `operation_id`.
+    /// that adds or forgets a workspace, a workspace move, one that changed
+    /// git refs, or one that made a commit now in the history of `trunk()`
+    /// or of a bookmark something landed on (R3.47). Metadata:
+    /// `operation_id`; for the last, `commit_id` and `bookmark` too.
     pub const OPERATION_NOT_UNDOABLE: &str = "OPERATION_NOT_UNDOABLE";
     /// An operation that is not an ancestor of the head. Metadata:
     /// `operation_id`.

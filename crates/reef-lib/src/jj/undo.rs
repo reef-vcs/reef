@@ -86,7 +86,7 @@ pub enum UndoError {
     /// reverting it would abandon or rewrite that commit, moving the
     /// bookmark off what landed (R3.47, S-348).
     #[error(
-        "operation {op} cannot be undone: commit {commit} it made is on {bookmark}, and a landing is never undone"
+        "operation {op} cannot be undone: commit {commit} it made is in {bookmark}'s history, which is never undone"
     )]
     Landed {
         /// The operation.
@@ -427,7 +427,7 @@ async fn moved_since(head: &ReadonlyRepo, changed: &Changed) -> Result<Option<St
 /// landed history at `head`: an ancestor of, or, the head of `trunk()`
 /// (and of its `origin` bookmark when that is ahead, as
 /// [`revset::landed_trunk`] reads it) or of a local bookmark in
-/// `destinations`, the bookmarks landings named. The revert would abandon
+/// `destinations`, the bookmarks landings named, on any side of a conflict. The revert would abandon
 /// or rewrite the commit and move the bookmark off what landed (S-348).
 /// Other bookmarks, a published review branch's, do not count.
 async fn refuse_landed(
@@ -447,14 +447,18 @@ async fn refuse_landed(
     if let Some(ahead) = revset::trunk_ahead(head).await.map_err(index_error)? {
         heads.push((ahead.bookmark, ahead.commit_id.to_id()));
     }
+    // Every side of a conflicted destination: abandoning a commit moves
+    // each side that holds it.
     for name in destinations {
-        if let Some(id) = head
+        for id in head
             .view()
             .get_local_bookmark(RefName::new(name))
-            .as_normal()
-            && !heads.iter().any(|(_, known)| known == id)
+            .adds()
+            .flatten()
         {
-            heads.push((name.clone(), id.clone()));
+            if !heads.iter().any(|(_, known)| known == id) {
+                heads.push((name.clone(), id.clone()));
+            }
         }
     }
     for commit in &changed.added {

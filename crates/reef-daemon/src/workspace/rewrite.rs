@@ -53,6 +53,7 @@ use tracing::Instrument as _;
 
 use super::create::{import_meta, refresh_for_resolve};
 use super::{Manager, ManagerError, WorkspaceEntry};
+use crate::db::Db;
 use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
 use crate::repo::{RepoHandle, RepoHead};
 use crate::snapshot::{SnapshotKind, description};
@@ -407,7 +408,7 @@ impl Manager {
             agent: op_agent,
             rewritten: snapshotted.rewritten,
             undone: planned.undone.clone(),
-            destinations,
+            landings: matches!(write, Write::Undo { .. }).then(|| (Arc::clone(&self.db), repo)),
         };
         let written = write_on(&handle, write.clone(), target).await?;
 
@@ -656,9 +657,10 @@ struct Target {
     rewritten: HashMap<CommitIdHex, CommitIdHex>,
     /// For an undo, the operation in full, as step 1 resolved it.
     undone: Option<OperationIdHex>,
-    /// For an undo, the bookmarks landings named, whose history it never
-    /// moves.
-    destinations: Vec<String>,
+    /// For an undo, where step 4 reads the bookmarks landings named, whose
+    /// history it never moves: read again on the repository thread, where
+    /// a land operation is written after its landing's row (S-348).
+    landings: Option<(Arc<Db>, RepoId)>,
 }
 
 /// Step 0: what a write can be refused for before it reads anything.
@@ -1052,9 +1054,13 @@ async fn commit(
             };
             meta.description = format!("{}{undone}", oplog::REVERT_PREFIX);
             meta.transitions.clone_from(transitions);
+            let destinations = match &target.landings {
+                Some((db, repo)) => db.landed_destinations(*repo)?,
+                None => Vec::new(),
+            };
             written.op_id = head
                 .repo
-                .revert_operation(&undone, &meta, &target.destinations)
+                .revert_operation(&undone, &meta, &destinations)
                 .await?;
         }
         Write::Land {

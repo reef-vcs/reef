@@ -2,7 +2,8 @@
 // the selected operation, then one UndoOperation naming no workspace. An
 // operation the daemon never undoes says why instead of offering a button;
 // one that later work changed again lists that work, to undo first; one a
-// landing holds says so once the daemon refuses it, and the button goes.
+// destination's history holds says so once the daemon refuses it, and the
+// button goes.
 import { useEffect, useState } from "react";
 import { client, type Connection } from "../api/connection";
 import { isSessionInvalid, reefError, type ReefError } from "../api/errors";

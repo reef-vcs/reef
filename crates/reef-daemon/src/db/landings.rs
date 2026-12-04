@@ -642,12 +642,14 @@ impl Db {
         )
     }
 
-    /// The bookmarks something in `repo` landed on, in name order.
+    /// The bookmarks something in `repo` landed on, or is queued to land
+    /// on (a landing's row is queued before its land operation is written,
+    /// and landed after), in name order.
     pub fn landed_destinations(&self, repo: RepoId) -> Result<Vec<String>, DbError> {
         self.with(|conn| {
             let mut statement = conn.prepare(
                 "SELECT DISTINCT destination FROM landings
-                 WHERE repo_id = ?1 AND outcome = 'landed' ORDER BY destination",
+                 WHERE repo_id = ?1 AND outcome IN ('landed', 'queued') ORDER BY destination",
             )?;
             statement
                 .query_map([repo], |row| row.get(0))?

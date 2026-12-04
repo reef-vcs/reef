@@ -73,14 +73,15 @@ export function undoRefusal(operation: Operation): string | null {
 }
 
 /**
- * Why the daemon refused an undo because a landing holds what the operation
- * made, in words; null for any other answer. Only the daemon knows the
- * landing destinations, so the pane learns this from its refusal (S-348).
+ * Why the daemon refused an undo because a destination's history holds what
+ * the operation made, in words; null for any other answer. Only the daemon
+ * knows the landing destinations, so the pane learns this from its refusal
+ * (S-348).
  */
 export function landedRefusal(error: ReefError): string | null {
   const bookmark = error.metadata["bookmark"];
   if (error.reason !== OPERATION_NOT_UNDOABLE || !bookmark) return null;
-  return `A landing on ${bookmark} holds what it made, and a landing is never undone. Land a change that reverses it instead.`;
+  return `${bookmark}'s history holds what it made, and that history is never undone. Land a change that reverses it instead.`;
 }
 
 /** The ListOperations request for later work on `operation`'s changes; null without effects. */

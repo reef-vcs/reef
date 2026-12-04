@@ -921,8 +921,15 @@ async fn revert_never_moves_a_landed_history() {
         RefTarget::normal(on_top.id().clone())
     );
 
+    // A destination in conflict, one side on the commit, counts too.
     let (fix, fix_op) = make(&mut fx, &base, "fix").await;
-    set(&mut fx, "release", &fix).await;
+    let (other, _) = make(&mut fx, &base, "other").await;
+    let mut tx = fx.tx();
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new("release"),
+        RefTarget::from_legacy_form([base.id().clone()], [other.id().clone(), fix.id().clone()]),
+    );
+    fx.commit(tx, "conflicted release").await;
     let error = fx
         .repo
         .revert_operation(&fix_op, &meta(OpKind::Undo), &["release".to_owned()])
