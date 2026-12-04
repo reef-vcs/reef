@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AutomaticState,
   AutomaticStatusSchema,
+  ChangeSchema,
   ProposalDependencySchema,
 } from "../gen/reef/api/v1/changes_pb";
 import { CommentKind, HelpState, InstructionState } from "../gen/reef/api/v1/comment_event_pb";
@@ -54,6 +55,7 @@ import { paired } from "../test/paired";
 import {
   CHANGE,
   COMMIT,
+  PARENT,
   PARENT_TREE,
   proposal,
   ProposalDaemon,
@@ -784,6 +786,27 @@ describe("the proposal page", () => {
     expect(
       screen.getByText(
         "Against tree 4b825dc6, not the change's parent, so policy does not count it: 1 newly failing, 1 removed, 1 newly passing, 3 added, 409 unchanged.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("reads the parent by commit id, not a bookmark named like it", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const sibling = "5b5b".repeat(10);
+    daemon.bookmarks.set(
+      PARENT,
+      create(ChangeSchema, {
+        commitId: "7".repeat(40),
+        treeId: sibling,
+        parentCommitIds: ["0".repeat(40)],
+      }),
+    );
+    daemon.evidence = [behavioralDiff({ baseTreeId: sibling })];
+    await open(daemon);
+    expect(
+      screen.getByText(
+        /^Against tree 5b5b5b5b, not the change's parent, so policy does not count it: 1 newly failing,/,
       ),
     ).toBeTruthy();
   });

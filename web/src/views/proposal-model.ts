@@ -175,9 +175,10 @@ export class ProposalModel extends RepoReader<ProposalSnapshot> {
     if (!change) return { kind: "unread" };
     const [parent, ...others] = change.parentCommitIds;
     if (parent === undefined || others.length > 0) return { kind: "none" };
+    // `commit_id()`: a bare id would name a bookmark or tag called after it first.
     const read = await client(this.connection, ChangeService).getChange({
       repo,
-      revision: parent,
+      revision: `commit_id(${parent})`,
       skipSnapshot: true,
     });
     if (!read.change) return { kind: "unread" };

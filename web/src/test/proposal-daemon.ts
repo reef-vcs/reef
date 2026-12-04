@@ -98,6 +98,8 @@ export class ProposalDaemon extends IdentityDaemon {
       parentCommitIds: ["0".repeat(40)],
     }),
   ];
+  /** Bookmarks by name, each at a commit. */
+  readonly bookmarks = new Map<string, Change>();
   transitions: ChangeTransition[] = [];
   comments: Comment[] = [];
   /** The stack as the gate judges it, when it stops below the proposal. */
@@ -150,8 +152,13 @@ export class ProposalDaemon extends IdentityDaemon {
             ),
           };
         },
+        // As jj resolves a revision: a bookmark or tag before a commit id,
+        // and `commit_id(…)` to the commit alone.
         getChange: (request) => {
-          const change = this.parents.find((c) => c.commitId === request.revision);
+          const id = /^commit_id\(([0-9a-f]+)\)$/.exec(request.revision)?.[1];
+          const change =
+            (id === undefined ? this.bookmarks.get(request.revision) : undefined) ??
+            this.parents.find((c) => c.commitId === (id ?? request.revision));
           if (!change) throw new ConnectError(`no commit ${request.revision}`, Code.NotFound);
           return { change };
         },
