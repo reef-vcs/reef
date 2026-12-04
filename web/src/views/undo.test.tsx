@@ -235,7 +235,7 @@ describe("Undo", () => {
     expect(undoButton()).toBeNull();
   });
 
-  it("a destination's history holds what it made", async () => {
+  it("an undo that would take a landing back is not offered again", async () => {
     installAuthenticator();
     const { oplog } = await setup((oplog) => {
       withPasskey(oplog);
@@ -248,7 +248,7 @@ describe("Undo", () => {
     expect(oplog.undoCalls).toHaveLength(1);
     expect(
       within(pane()).getByText(
-        "Not undone: release's history holds what it made, and that history is never undone. Land a change that reverses it instead.",
+        "Not undone: Undoing it would take back what landed on release, and a landing is never undone. Land a change that reverses it instead.",
       ),
     ).toBeTruthy();
     expect(undoButton()).toBeNull();

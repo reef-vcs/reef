@@ -374,9 +374,10 @@ pub mod error {
     /// git refs, or one that takes a landing back (R3.47): it made a commit
     /// now in the history of `trunk()`'s bookmark or of a bookmark something
     /// landed or is queued to land on (any side, local or on a git remote),
-    /// or under a destination head a landing recorded, or it moved such a
-    /// bookmark onto a commit it did not hold. Metadata: `operation_id`; for
-    /// the last, `commit_id` and `bookmark` (`main`, `main@origin`) too.
+    /// or under a destination head a landing recorded, or it created such a
+    /// bookmark or moved it onto a commit not under where it was. Metadata:
+    /// `operation_id`; for the last, `commit_id` and `bookmark` (`main`,
+    /// `main@origin`) too.
     pub const OPERATION_NOT_UNDOABLE: &str = "OPERATION_NOT_UNDOABLE";
     /// An operation that is not an ancestor of the head. Metadata:
     /// `operation_id`.

@@ -81,7 +81,7 @@ export function undoRefusal(operation: Operation): string | null {
 export function landedRefusal(error: ReefError): string | null {
   const bookmark = error.metadata["bookmark"];
   if (error.reason !== OPERATION_NOT_UNDOABLE || !bookmark) return null;
-  return `${bookmark}'s history holds what it made, and that history is never undone. Land a change that reverses it instead.`;
+  return `Undoing it would take back what landed on ${bookmark}, and a landing is never undone. Land a change that reverses it instead.`;
 }
 
 /** The ListOperations request for later work on `operation`'s changes; null without effects. */

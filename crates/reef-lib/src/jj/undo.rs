@@ -84,16 +84,17 @@ pub enum UndoError {
         /// Why, as a phrase.
         why: &'static str,
     },
-    /// A commit the operation made visible is on a landed history:
-    /// reverting it would abandon or rewrite that commit, moving the
-    /// bookmark off what landed (R3.47, S-348).
+    /// Reverting the operation would take a landing back (R3.47, S-348): a
+    /// commit it made visible is on a landed history, so the revert would
+    /// abandon or rewrite it, or it moved a protected bookmark onto a
+    /// commit, so the revert would move the bookmark off it.
     #[error(
-        "operation {op} cannot be undone: commit {commit} it made is in {bookmark}'s history, which is never undone"
+        "operation {op} cannot be undone: it would take back commit {commit}, which landed on {bookmark}, and a landing is never undone"
     )]
     Landed {
         /// The operation.
         op: OperationIdHex,
-        /// The commit it made visible.
+        /// The landed commit the revert would take back.
         commit: CommitIdHex,
         /// The bookmark whose history holds it: `trunk()`'s or a landing
         /// destination's, `name@remote` for a remote-tracking one; for a
@@ -530,6 +531,9 @@ async fn refuse_landed(
     changed: &Changed,
     landings: &Landings,
 ) -> Result<(), UndoError> {
+    if changed.added.is_empty() && changed.bookmarks.is_empty() {
+        return Ok(());
+    }
     let landed = |commit: &CommitId, bookmark: String| UndoError::Landed {
         op: OperationIdHex::of(changed.op.id()),
         commit: CommitIdHex::of(commit),
@@ -537,7 +541,7 @@ async fn refuse_landed(
     };
     let names = protected_names(head, landings);
     for moved in &changed.bookmarks {
-        if moved.remote.as_deref() == Some(GIT_REMOTE) || !names.contains(&moved.name) {
+        if !names.contains(&moved.name) {
             continue;
         }
         'held: for id in moved.after.adds().flatten() {
