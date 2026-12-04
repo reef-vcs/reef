@@ -568,12 +568,20 @@ impl Runner<'_> {
             .await
             .map_err(|error| Step::Failed(format!("running {}: {error}", planned.check.name)))?;
             let run = match stale {
-                Some(why) => CheckRun {
-                    report: Some(Err(format!(
-                        "an earlier check's report there could not be removed: {why}"
-                    ))),
-                    ..run
-                },
+                Some(why) => {
+                    let why =
+                        format!("an earlier check's report there could not be removed: {why}");
+                    let mut notes = run.notes.clone();
+                    notes.push(format!(
+                        "check {}'s uploaded report is not its own: {why}",
+                        planned.check.name
+                    ));
+                    CheckRun {
+                        report: Some(Err(why)),
+                        notes,
+                        ..run
+                    }
+                }
                 None => run,
             };
             self.cpu += run.ran.cpu;
@@ -1442,7 +1450,10 @@ mod tests {
         std::fs::remove_dir(tree.join("out/report.xml")).unwrap();
         std::fs::write(tree.join("out/report.xml"), "x").unwrap();
         std::fs::set_permissions(tree.join("out"), std::fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(remove_declared(tree, "out/report.xml").is_err(), "it stays");
+        // Root writes through a read-only directory.
+        if !nix::unistd::geteuid().is_root() {
+            assert!(remove_declared(tree, "out/report.xml").is_err(), "it stays");
+        }
         std::fs::set_permissions(tree.join("out"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 

@@ -336,7 +336,8 @@ impl OutcomeCache {
 
     /// Removes the least recently used entries past `bound`; how many it
     /// removed. Only `<key>.json` files count: a file another job is still
-    /// writing does not.
+    /// writing does not, and one left over an hour by a write that never
+    /// finished is removed.
     pub fn evict(&self, bound: usize) -> std::io::Result<usize> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -521,11 +522,12 @@ async fn tests_of(runs: &[CheckRun], whose: &str) -> Tests {
                 if id_bytes > MAX_TREE_ID_BYTES
                     || merged.len() > reef_evidence::MAX_BEHAVIOR_COUNT as usize
                 {
-                    return Tests::NoVerdict(format!(
+                    let why = format!(
                         "{whose}reports hold {} tests and {id_bytes} bytes of ids; at most {} and {MAX_TREE_ID_BYTES}",
                         merged.len(),
                         reef_evidence::MAX_BEHAVIOR_COUNT
-                    ));
+                    );
+                    return no_build.map_or(Tests::NoVerdict(why), Tests::NoBuild);
                 }
             }
             Err(why) if result == Outcome::Fail => {
@@ -643,7 +645,7 @@ async fn base_outcomes(
             .map(str::to_owned),
     };
     // A check with a cache shares it with earlier trees' code, so no base
-    // run of a job where one ran is kept for other jobs (S-341).
+    // run of the job from then on is kept for other jobs (S-341).
     if !base.cached_check_ran
         && let Err(error) = cache.put_async(&key, &run).await
     {
@@ -1036,6 +1038,12 @@ mod tests {
             key(&plain, "seatbelt", &tree, None),
             key(&with_check, "none", &tree, None),
             key(&networked, "none", &tree, None),
+            key(
+                &config(work.path(), "[sandbox]\npass_env = [\"PATH\", \"HOME\"]\n"),
+                "none",
+                &tree,
+                None,
+            ),
             cache_key(&plain, "none", "other-repo", &tree, None),
         ] {
             assert_ne!(first, other);
@@ -1064,6 +1072,20 @@ mod tests {
         std::fs::write(work.path().join("outcomes/k2.json"), "{").unwrap();
         assert_eq!(cache.get("k2"), None);
         assert!(!work.path().join("outcomes/k2.json").exists());
+        let leftover = work.path().join("outcomes/.tmpleft");
+        std::fs::write(&leftover, "{").unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_hours(2);
+        std::fs::File::options()
+            .write(true)
+            .open(&leftover)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fresh = work.path().join("outcomes/.tmpfresh");
+        std::fs::write(&fresh, "{").unwrap();
+        assert_eq!(cache.evict(2).unwrap(), 0, "leftovers are not entries");
+        assert!(!leftover.exists(), "an old leftover is removed");
+        assert!(fresh.exists(), "a write in progress stays");
         let off = OutcomeCache::new(&config(work.path(), "[run]\nbase_outcomes = 0\n"));
         off.put("k3", &run(3)).unwrap();
         assert_eq!(off.get("k0"), None);
