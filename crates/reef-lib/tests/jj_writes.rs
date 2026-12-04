@@ -2558,7 +2558,13 @@ async fn revert_requests_are_checked_first() {
     .await
     .unwrap_err();
     assert!(
-        matches!(&error, RevertError::NotOnDestination { walked_out: false, .. }),
+        matches!(
+            &error,
+            RevertError::NotOnDestination {
+                walked_out: false,
+                ..
+            }
+        ),
         "an id the repository lacks is refused without a walk: {error:?}"
     );
     assert_eq!(

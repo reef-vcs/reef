@@ -866,6 +866,6 @@ async fn a_head_that_moves_before_the_write_is_refused() {
         "the destination moved: {refused:?}"
     );
     assert_eq!(head_operation(client, &repo.id).await, before);
-    assert!(state.db.pending_transitions().unwrap().is_empty());
+    assert_eq!(state.db.pending_transitions().unwrap(), Vec::new());
     daemon.stop().await;
 }
