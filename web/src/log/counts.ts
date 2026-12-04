@@ -34,6 +34,7 @@ const KIND_WORDS: [OperationKind, string, string][] = [
   [OperationKind.PUBLISH, "publish", "publishes"],
   [OperationKind.REBASE, "rebase", "rebases"],
   [OperationKind.FETCH, "fetch", "fetches"],
+  [OperationKind.REVERT, "revert", "reverts"],
   [OperationKind.OTHER, "other", "other"],
   [OperationKind.UNSPECIFIED, "unclassified", "unclassified"],
 ];

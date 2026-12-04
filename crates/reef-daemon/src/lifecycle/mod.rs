@@ -1958,8 +1958,6 @@ async fn record_in_write(
         if row.commit_id.is_empty()
             && let Some(made) = &written.made
         {
-            // The operation is written: start-up fills a row this misses
-            // from the operation's record.
             state
                 .db
                 .set_pending_transition_commit(repo, &row.id, made.as_str())?;
@@ -2179,8 +2177,6 @@ pub(crate) async fn resolve_pending(state: &AppState) {
             let outcome = match found.get(&row.id) {
                 Some(op) => {
                     let recorded_at = Timestamp::from(op.end);
-                    // A revert's proposal learns its commit from the
-                    // operation (R3.47).
                     if row.commit_id.is_empty() && !op.commit.is_empty() {
                         if let Err(error) = state
                             .db

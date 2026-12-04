@@ -10,6 +10,7 @@ import {
   sessionKeyOf,
   signProof,
   signStatement,
+  revertChallenge,
   undoChallenge,
 } from "./key";
 import { statementPayload, type Outcome } from "./statement";
@@ -30,6 +31,9 @@ interface Fixture {
     passkey: string;
     repo: string;
     operation: string;
+    destination: string;
+    head: string;
+    commits: string[];
   };
   publicKey: string;
   keyId: string;
@@ -38,6 +42,7 @@ interface Fixture {
   approvalChallenge: string;
   removalChallenge: string;
   undoChallenge: string;
+  revertChallenge: string;
 }
 
 const fixture = stored as Fixture;
@@ -126,5 +131,10 @@ describe("the signer", () => {
     expect(base64url(await undoChallenge(inputs.repo, inputs.operation))).toBe(
       fixture.undoChallenge,
     );
+    expect(
+      base64url(
+        await revertChallenge(inputs.repo, inputs.destination, inputs.head, inputs.commits),
+      ),
+    ).toBe(fixture.revertChallenge);
   });
 });

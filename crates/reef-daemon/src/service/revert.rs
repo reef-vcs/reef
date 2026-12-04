@@ -74,7 +74,6 @@ async fn read(
     } in reverted
     {
         let (commit, change) = (commit.to_string(), change.to_string());
-        // Landed by Reef only when a landing's row landed this very commit.
         let landing = state
             .db
             .landed_landing_of(target.repo.id, &change, &commit)
@@ -129,9 +128,6 @@ pub(super) async fn revert_change(
     let agent = super::caller_of(&request)?;
     let remote = super::remote_of(&request)
         .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
-    // R3.47: through the web listener a revert is a person's, proposed, at
-    // the head the page showed, with a touch; `presence` is the web UI's
-    // alone.
     let channel = super::identity::channel_of(state, &request);
     crate::web::rules::check_revert(super::web_of(&request).is_some(), request.get_ref())
         .map_err(status)?;
@@ -143,8 +139,6 @@ pub(super) async fn revert_change(
     let read = read(state, &target, &request).await?;
     let mut spent = None;
     if let Channel::Web { session } = &channel {
-        // The touch approves this revert of these commits onto the head
-        // the page showed, on the destination as resolved.
         let origin = state.web.origin().unwrap_or_default();
         spent = state
             .identity
@@ -188,7 +182,6 @@ pub(super) async fn revert_change(
             if let Some(spent) = spent
                 && refused_before_writing(&refused)
             {
-                // Nothing was written: the approval stays the person's.
                 state.identity.unspend(spent);
             }
             return Err(refused);
@@ -227,8 +220,6 @@ pub(super) async fn revert_change(
 mod tests {
     use super::*;
 
-    // R3.47: a synced passkey's approval comes back only for a revert's
-    // refusals, never for an error that may follow its write.
     #[test]
     fn only_refusals_give_an_approval_back() {
         use reef_lib::jj::revert::RevertError;

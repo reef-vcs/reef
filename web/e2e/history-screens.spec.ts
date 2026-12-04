@@ -1,9 +1,10 @@
 // Screenshots of the history views for a reviewer to look at (R3.47): the
-// landed history and the activity pane's Undo in each state, at 1280 and
-// 375 px, light and dark. It asserts little and is not part of CI's pass.
+// landed history, the activity pane's Undo and the landed pane's Revert in
+// each state, at 1280 and 375 px, light and dark. It asserts little and is
+// not part of CI's pass.
 import type { Page } from "@playwright/test";
 import { addPasskey, Authenticator, webAuthn } from "./passkey";
-import { describe, land, policy } from "./history";
+import { describe, land, policy, proposedChange, reverseHex } from "./history";
 import { expect, noSidewaysScroll, test } from "./reef";
 
 test.skip(
@@ -39,7 +40,7 @@ async function shoot(page: Page, name: string) {
 }
 
 test("the history views' screens", async ({ page, reef }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
   await land(reef, "parse", "config.txt", "Parse the config");
   const second = await land(reef, "retry", "fetch.txt", "Retry the fetch");
   const third = await land(reef, "cache", "cache.txt", "Explain the cache");
@@ -57,7 +58,7 @@ test("the history views' screens", async ({ page, reef }) => {
   await shoot(page, "landed");
 
   await page.getByRole("link", { name: "Retry the fetch" }).click();
-  await expect(pane.getByText(/^Landings are not undone/)).toBeVisible();
+  await expect(pane.getByRole("region", { name: "Revert" })).toBeVisible();
   await shoot(page, "landed-selected");
 
   await page.goto(`${landed}?at=${second.operation_id}`);
@@ -106,4 +107,36 @@ test("the history views' screens", async ({ page, reef }) => {
   await page.goto(activity(third.operation_id));
   await expect(undo.getByText(/^Not undone from here/)).toBeVisible();
   await shoot(page, "undo-landing");
+
+  const revert = page.getByRole("region", { name: "Revert" });
+  await page.goto(landed);
+  await page.getByRole("link", { name: "Retry the fetch" }).click();
+  const revertButton = revert.getByRole("button", { name: "Revert this change" });
+  await expect(revertButton).toBeVisible();
+  await shoot(page, "revert-ready");
+
+  await revertButton.click();
+  await expect(revert.getByRole("status")).toHaveText(/^Proposed/);
+  await shoot(page, "revert-done");
+
+  const link = revert.getByRole("link", { name: 'Revert "Retry the fetch"' });
+  const hex = await proposedChange(link);
+  await link.click();
+  await expect(page.getByText('Revert "Retry the fetch"').first()).toBeVisible();
+  await shoot(page, "revert-proposal");
+
+  await reef.reef(["land", reverseHex(hex), "--repo", reef.repo]);
+  await page.goto(landed);
+  await expect(page.locator(".landed-list .inbox-row .name-link").first()).toHaveText(
+    'Revert "Retry the fetch"',
+  );
+  await shoot(page, "revert-landed");
+
+  await land(reef, "one", "same.txt", "One");
+  await land(reef, "two", "same.txt", "Two");
+  await page.goto(landed);
+  await page.getByRole("link", { name: "One", exact: true }).click();
+  await revertButton.click();
+  await expect(revert.getByText(/^It no longer reverts cleanly/)).toBeVisible();
+  await shoot(page, "revert-conflicted");
 });

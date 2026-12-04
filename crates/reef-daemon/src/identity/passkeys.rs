@@ -493,7 +493,7 @@ impl Identities {
     /// A web undo's presence (R3.47): a user-verified assertion by a live
     /// passkey of the default person identity over
     /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
-    /// from the web listener's `origin`, once (see [`Identities::presence`]).
+    /// from the web listener's `origin`, once (see `Identities::presence`).
     pub fn verify_undo(
         &self,
         web_session: &str,
@@ -515,7 +515,7 @@ impl Identities {
     /// passkey of the default person identity over
     /// [`webauthn::revert_challenge`] of `repo`, the resolved `destination`,
     /// its `head` and `commits` in request order, from the web listener's
-    /// `origin`, once (see [`Identities::presence`]). It approves making and
+    /// `origin`, once (see `Identities::presence`). It approves making and
     /// proposing the revert, never landing it: it is no sign-off.
     pub fn verify_revert(
         &self,

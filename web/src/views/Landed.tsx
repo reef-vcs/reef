@@ -27,6 +27,7 @@ import { CAP, OUTSIDE_LISTED, PAGE, askedBy, landedRows, type LandedRow } from "
 import { LandedModel, type LandedRead } from "./landed-model";
 import { landedHref, type LandedParams } from "./landed-route";
 import { changeLabel } from "./proposal-words";
+import { RevertSection } from "./RevertSection";
 import { smartlogHref } from "./smartlog-route";
 
 /** Its parts joined as the app joins a row's facts. */
@@ -157,8 +158,22 @@ function Row({ row, params }: { row: LandedRow; params: LandedParams }) {
   );
 }
 
-/** The selected change's card and where to go from it. */
-function Pane({ params, read, repo }: { params: LandedParams; read: LandedRead; repo: string }) {
+/** The selected change's card, where to go from it, and its revert. */
+function Pane({
+  params,
+  read,
+  repo,
+  connection,
+  model,
+  onSessionInvalid,
+}: {
+  params: LandedParams;
+  read: LandedRead;
+  repo: string;
+  connection: Connection;
+  model: LandedModel;
+  onSessionInvalid: () => void;
+}) {
   const dev = useDevMode();
   const change = read.entries.find((entry) => entry.changeId === params.change);
   if (!change) return <p className="secondary">This change is not in the loaded history.</p>;
@@ -186,10 +201,17 @@ function Pane({ params, read, repo }: { params: LandedParams; read: LandedRead; 
           </>
         )}
       </p>
-      <p className="secondary">
-        Landings are not undone: others build on the destination at once. To revert one, land a
-        change that reverses it.
-      </p>
+      <RevertSection
+        key={change.commitId}
+        params={params}
+        read={read}
+        repo={repo}
+        connection={connection}
+        onMoved={() => {
+          model.refreshNow();
+        }}
+        onSessionInvalid={onSessionInvalid}
+      />
       {dev && command && (
         <p className="command">
           <code>{command}</code> <Copy text={command} />
@@ -302,7 +324,16 @@ export function Landed({
                   <Older read={read} loading={snapshot.loadingOlder} model={model} />
                 </div>
                 <aside className="detail-pane" aria-label="Selection" aria-live="polite">
-                  {params.change && <Pane params={params} read={read} repo={repo} />}
+                  {params.change && (
+                    <Pane
+                      params={params}
+                      read={read}
+                      repo={repo}
+                      connection={connection}
+                      model={model}
+                      onSessionInvalid={onSessionInvalid}
+                    />
+                  )}
                 </aside>
               </div>
             </>

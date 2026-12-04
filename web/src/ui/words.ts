@@ -29,6 +29,7 @@ const SENTENCES: Partial<Record<OperationKind, string>> = {
   [OperationKind.PUBLISH]: "published a change",
   [OperationKind.REBASE]: "rebased a change",
   [OperationKind.FETCH]: "fetched from a git remote",
+  [OperationKind.REVERT]: "reverted landed work",
   [OperationKind.EXTERNAL]: "ran a jj command",
   [OperationKind.OTHER]: "did something else",
 };

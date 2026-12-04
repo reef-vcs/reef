@@ -1,5 +1,6 @@
 // What the history views' browser tests share (R3.47): the audit spec's
 // policy, and a landing by an agent with its provenance.
+import type { Locator } from "@playwright/test";
 import { expect, type Reef } from "./reef";
 
 export const AGENT = "agent@e2e";
@@ -64,4 +65,17 @@ export async function describe(reef: Reef, wsId: string, words: string): Promise
   const id = described.operation?.id ?? "";
   expect(id, "reef describe printed its operation").toMatch(/^[0-9a-f]{128}$/);
   return id;
+}
+
+/** A change id in hex as jj's reverse hex, which `reef` revisions take. */
+export function reverseHex(hex: string): string {
+  return hex.replace(/[0-9a-f]/g, (digit) => "zyxwvutsrqponmlk"[parseInt(digit, 16)] ?? digit);
+}
+
+/** The change hex a proposal link names. */
+export async function proposedChange(link: Locator): Promise<string> {
+  const target = (await link.getAttribute("href")) ?? "";
+  const hex = target.split("/proposals/")[1] ?? "";
+  expect(hex, "the proposal link names a change").toMatch(/^[0-9a-f]{32}$/);
+  return hex;
 }

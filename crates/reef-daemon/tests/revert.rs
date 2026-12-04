@@ -427,6 +427,18 @@ async fn a_revert_lands_only_through_the_gate() {
         landing.id,
         "{explained:#?}"
     );
+    // Once landed, the revert's own operation is not undone: that would
+    // take the landing back (S-348).
+    let undo = client
+        .undo_operation(UndoOperationRequest {
+            repo: repo.id.clone(),
+            operation_id: reverted.operation.unwrap().id,
+            ..UndoOperationRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&undo), "OPERATION_NOT_UNDOABLE", "{undo:?}");
+    assert_eq!(head_of(client, &repo.id, "main").await, landed);
     daemon.stop().await;
 }
 
@@ -659,7 +671,6 @@ async fn two_changes_landed_together_revert_as_one() {
             description,
         )
         .await;
-        // An agent's, so the batch waits to fill (R3.21).
         propose(
             client,
             &repo.id,
@@ -709,15 +720,12 @@ async fn two_changes_landed_together_revert_as_one() {
             None
         );
     }
-    // Newest first, whatever the request's order.
     let mut newest_first = landed.clone();
     newest_first.reverse();
     assert_eq!(reverted.reverted_commit_ids, newest_first);
     daemon.stop().await;
 }
 
-// The brief's risk: a crash between the revert's operation and its row's
-// commit. Start-up commits the row with the commit the operation names.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_after_the_revert_is_finished_at_start() {
     let (daemon, repo) = fixture().await;

@@ -2470,7 +2470,6 @@ async fn a_merge_reverts_against_its_parents() {
         "side",
     )
     .await;
-    // The merge adds m.txt of its own; the parents' edits are theirs.
     let merge = new_commit(
         &mut tx,
         &[&a, &side],

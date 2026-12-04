@@ -89,3 +89,23 @@ export function removalChallenge(passkey: string): Promise<Uint8Array<ArrayBuffe
 export function undoChallenge(repo: string, operation: string): Promise<Uint8Array<ArrayBuffer>> {
   return sha256(pae("application/vnd.reef-vcs.undo", utf8(`undo\n${repo}\n${operation}\n`)));
 }
+
+/**
+ * The WebAuthn challenge of an assertion that approves reverting `commits`
+ * of `destination` at `head` in `repo` (R3.47): it names the head, so a touch
+ * made for one state of the destination reverts onto no other.
+ */
+export function revertChallenge(
+  repo: string,
+  destination: string,
+  head: string,
+  commits: readonly string[],
+): Promise<Uint8Array<ArrayBuffer>> {
+  const listed = commits.map((commit) => `${commit}\n`).join("");
+  return sha256(
+    pae(
+      "application/vnd.reef-vcs.revert",
+      utf8(`revert\n${repo}\n${destination}\n${head}\n${listed}`),
+    ),
+  );
+}

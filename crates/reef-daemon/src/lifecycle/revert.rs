@@ -1,7 +1,7 @@
 //! A revert of landed work, proposed in the operation that makes it
 //! (R3.47, decision 7): the PROPOSED row names the change by the id the
 //! revert's plan drew, before the change exists, and takes its commit from
-//! the write ([`super::record_in_write`]). One undo takes both back.
+//! the write (`record_in_write`). One undo takes both back.
 
 use std::sync::Arc;
 
@@ -132,8 +132,6 @@ async fn revert_inner(
         remote: proposal.remote.clone(),
         stack: false,
     };
-    // The change is new: a draft with no row, no commit yet, and neither
-    // empty nor conflicted, which the plan refused already.
     let facts = Facts {
         info: None,
         change: change.clone(),

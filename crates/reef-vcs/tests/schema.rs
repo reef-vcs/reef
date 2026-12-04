@@ -549,7 +549,6 @@ async fn outputs_match_their_schemas() {
     script.both(&upper_dir, &["proposal", "show"]).await;
     script.json(&upper_dir, &["land"]).await;
     script.both(&upper_dir, &["landing", "show", "@-"]).await;
-    // R3.47: a revert of what landed last, proposed for `main`.
     let head = script.json(&root, &["show", "main"]).await;
     script
         .json(&root, &["revert", &text(&head["commit_id"]), "--propose"])

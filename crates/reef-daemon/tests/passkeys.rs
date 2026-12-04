@@ -711,7 +711,6 @@ async fn passkey_writes_need_the_web_ui() {
             })
             .await
             .unwrap_err(),
-        // R3.47: a touch on an undo or a revert is the web UI's alone.
         remote
             .undo_operation(web_undo(&repo.id, "ab", Some(PasskeyAssertion::default())))
             .await
@@ -3664,7 +3663,6 @@ async fn a_web_revert_takes_a_touch() {
     }
 
     for (presence, want) in [
-        // A touch made for another head of the destination.
         (
             assertion(
                 &mut passkey,
@@ -3673,7 +3671,6 @@ async fn a_web_revert_takes_a_touch() {
             ),
             "challenge",
         ),
-        // For another destination, or another repository.
         (
             assertion(
                 &mut passkey,
@@ -3690,7 +3687,6 @@ async fn a_web_revert_takes_a_touch() {
             ),
             "challenge",
         ),
-        // An undo's touch is not a revert's.
         (
             assertion(
                 &mut passkey,
@@ -3733,7 +3729,6 @@ async fn a_web_revert_takes_a_touch() {
     let operation = reverted.operation.unwrap();
     assert_eq!(operation.kind(), v1::OperationKind::Revert);
     assert_eq!(operation.web, Some(page_session));
-    // The touch made and proposed the revert; it signed nothing off.
     let evidence = client
         .list_evidence_page(v1::ListEvidenceRequest {
             repo: repo.id.clone(),
@@ -3745,7 +3740,6 @@ async fn a_web_revert_takes_a_touch() {
         .unwrap();
     assert!(evidence.evidence.is_empty(), "{evidence:#?}");
 
-    // The same touch again: its sign count does not rise.
     let status = page
         .changes()
         .revert_change(web_revert(&repo.id, head, commit, Some(touch)))
@@ -3784,8 +3778,6 @@ async fn a_synced_passkeys_revert_touch_reverts_once() {
         &page.origin,
         &revert_challenge(&repo.id, "main", head, commit),
     );
-    // Refused after the touch is checked, before anything is written: the
-    // approval is given back.
     let status = page
         .changes()
         .revert_change(RevertChangeRequest {

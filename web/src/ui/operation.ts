@@ -20,6 +20,7 @@ const KINDS: Partial<Record<OperationKind, string>> = {
   [OperationKind.PUBLISH]: "publish",
   [OperationKind.REBASE]: "rebase",
   [OperationKind.FETCH]: "fetch",
+  [OperationKind.REVERT]: "revert",
   [OperationKind.EXTERNAL]: "external",
   [OperationKind.OTHER]: "other",
 };
