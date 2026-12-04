@@ -5108,10 +5108,94 @@ pub fn artifact_state_name(state: i32) -> Option<&'static str> {
     Some(name)
 }
 
+/// A test outcome's name: `pass`, `fail`, `skip` or `absent` (R3.22);
+/// `None` when unspecified.
+pub fn test_outcome_name(outcome: i32) -> Option<&'static str> {
+    let name = match v1::TestOutcome::try_from(outcome) {
+        Ok(v1::TestOutcome::Unspecified) => return None,
+        Ok(v1::TestOutcome::Pass) => "pass",
+        Ok(v1::TestOutcome::Fail) => "fail",
+        Ok(v1::TestOutcome::Skip) => "skip",
+        Ok(v1::TestOutcome::Absent) => "absent",
+        Err(_) => UNKNOWN,
+    };
+    Some(name)
+}
+
 names_schema! {
     artifact_state_name_schema_or_null = artifact_state_name, true;
     evidence_result_name_schema_or_null = evidence_result_name, true;
     signature_check_name_schema_or_null = signature_check_name, true;
+    test_outcome_name_schema_or_null = test_outcome_name, true;
+}
+
+/// A behavioral diff's outcome changes (R3.22): every test in either
+/// tree's report is in exactly one of `newly_failing`, `newly_passing`,
+/// `newly_skipped`, `unchanged`, `added` and `removed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct EvidenceBehavior {
+    /// The tree the outcomes are compared against.
+    pub base_tree_id: String,
+    /// The tests in the tree's report.
+    pub tests: u32,
+    /// The tests in the base tree's report.
+    pub base_tests: u32,
+    /// Tests that fail on the tree and did not on the base.
+    pub newly_failing: u32,
+    /// Tests that pass on the tree and did not on the base.
+    pub newly_passing: u32,
+    /// Tests skipped on the tree and not on the base.
+    pub newly_skipped: u32,
+    /// Tests absent from the base's report.
+    pub added: u32,
+    /// Tests absent from the tree's report.
+    pub removed: u32,
+    /// Tests in the same state on both.
+    pub unchanged: u32,
+    /// The first changed tests, at most 50, most important first.
+    pub changes: Vec<EvidenceTestChange>,
+    /// How many tests changed; the rest of the list is the object's
+    /// `behavioral-diff.json` artifact.
+    pub changes_total: u32,
+}
+
+/// One test whose outcome differs between the base tree and the tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct EvidenceTestChange {
+    /// The test's id in its report.
+    pub test: String,
+    /// `pass`, `fail`, `skip` or `absent` on the base tree.
+    #[schemars(schema_with = "test_outcome_name_schema_or_null")]
+    pub before: Option<String>,
+    /// The same on the tree.
+    #[schemars(schema_with = "test_outcome_name_schema_or_null")]
+    pub after: Option<String>,
+}
+
+impl From<&v1::EvidenceBehavior> for EvidenceBehavior {
+    fn from(b: &v1::EvidenceBehavior) -> Self {
+        Self {
+            base_tree_id: b.base_tree_id.clone(),
+            tests: b.tests,
+            base_tests: b.base_tests,
+            newly_failing: b.newly_failing,
+            newly_passing: b.newly_passing,
+            newly_skipped: b.newly_skipped,
+            added: b.added,
+            removed: b.removed,
+            unchanged: b.unchanged,
+            changes: b
+                .changes
+                .iter()
+                .map(|change| EvidenceTestChange {
+                    test: change.test.clone(),
+                    before: name(test_outcome_name(change.before)),
+                    after: name(test_outcome_name(change.after)),
+                })
+                .collect(),
+            changes_total: b.changes_total,
+        }
+    }
 }
 
 /// An artifact an evidence object records, by digest (R3.01), with what the
@@ -5246,6 +5330,9 @@ pub struct Evidence {
     /// when the daemon first witnessed the object (R3.03). Beside
     /// `signature`, never a trust decision: policy decides whom to trust.
     pub identity: Option<KeyIdentity>,
+    /// A behavioral diff's outcome changes (R3.22); `null` for any other
+    /// kind.
+    pub behavior: Option<EvidenceBehavior>,
 }
 
 impl From<&v1::Evidence> for Evidence {
@@ -5300,6 +5387,7 @@ impl From<&v1::Evidence> for Evidence {
             statement,
             envelope,
             identity: evidence.identity.as_ref().map(KeyIdentity::from),
+            behavior: evidence.behavior.as_ref().map(EvidenceBehavior::from),
         }
     }
 }
@@ -6115,6 +6203,11 @@ pub struct JobSpec {
     pub commit_id: Option<String>,
     /// The change, in hex, when submitted by revision.
     pub change_id: Option<String>,
+    /// For a `behavioral-diff` job (R3.22): the tree its outcomes are
+    /// compared against.
+    pub base_tree_id: Option<String>,
+    /// A commit with the base tree.
+    pub base_commit_id: Option<String>,
 }
 
 /// The executor holding, or last holding, a job (R3.05).
@@ -6247,6 +6340,8 @@ impl From<&v1::Job> for Job {
                 priority: spec.priority,
                 commit_id: text(&spec.commit_id),
                 change_id: text(&spec.change_id),
+                base_tree_id: text(&spec.base_tree_id),
+                base_commit_id: text(&spec.base_commit_id),
             },
             protocol_version: job.protocol_version,
             attempt: job.attempt,

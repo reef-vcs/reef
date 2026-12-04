@@ -116,4 +116,5 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0102](0102-per-target-evidence.md) | Per-target evidence: a kind's targets are the directories of the judged tree that hold a policy-named marker file, and a whole-check verdict stands for each | accepted |
 | [0103](0103-compute-budgets.md) | Compute budgets: the executor time the landing service asks for, capped per proposal, agent and repository by the destination's policy | accepted |
 | [0104](0104-conflict-view.md) | The conflict view: one page over R3.25's read, and a person's conflict writes through the web listener | accepted |
+| [0105](0105-behavioral-diff-evidence.md) | Behavioral diff evidence: a base tree per job, outcomes parsed from a declared JUnit report, the diff signed in the predicate's behavior and counted only against the evaluation's base | accepted |
 | [0107](0107-landed-history-and-web-undo.md) | Landed history and undo in the web UI: the destination's history at the scrubbed operation, and an undo through the web listener with a passkey touch | accepted |

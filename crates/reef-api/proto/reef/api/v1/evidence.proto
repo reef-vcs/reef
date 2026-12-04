@@ -215,6 +215,63 @@ message Evidence {
   // The web UI session that added it (R3.43); unset when it came through
   // the socket or the remote listener.
   WebCaller web_session = 19;
+  // For `behavioral-diff` evidence (R3.22): the outcome changes the
+  // predicate's `behavior` signs; unset otherwise.
+  EvidenceBehavior behavior = 20;
+}
+
+// A behavioral diff's outcome changes (R3.22): every test in either tree's
+// report is in exactly one of `newly_failing`, `newly_passing`,
+// `newly_skipped`, `unchanged`, `added` and `removed`.
+message EvidenceBehavior {
+  // The tree the outcomes are compared against, lowercase hex.
+  string base_tree_id = 1;
+  // The tests in the tree's report.
+  uint32 tests = 2;
+  // The tests in the base tree's report.
+  uint32 base_tests = 3;
+  // Tests that fail on the tree and did not on the base.
+  uint32 newly_failing = 4;
+  // Tests that pass on the tree and did not on the base.
+  uint32 newly_passing = 5;
+  // Tests skipped on the tree and not on the base.
+  uint32 newly_skipped = 6;
+  // Tests absent from the base's report.
+  uint32 added = 7;
+  // Tests absent from the tree's report.
+  uint32 removed = 8;
+  // Tests in the same state on both.
+  uint32 unchanged = 9;
+  // The first changed tests the object lists, at most 50, most important
+  // first: newly failing, removed, newly skipped, newly passing, added.
+  repeated EvidenceTestChange changes = 10;
+  // How many tests changed; more than `changes` holds when the rest are in
+  // the object's `behavioral-diff.json` artifact.
+  uint32 changes_total = 11;
+}
+
+// One test whose outcome differs between the base tree and the tree.
+message EvidenceTestChange {
+  // The test's id in its report.
+  string test = 1;
+  // Its outcome on the base tree.
+  TestOutcome before = 2;
+  // Its outcome on the tree.
+  TestOutcome after = 3;
+}
+
+// A test's outcome in one tree's report.
+enum TestOutcome {
+  // Not set; never sent.
+  TEST_OUTCOME_UNSPECIFIED = 0;
+  // It ran and passed.
+  TEST_OUTCOME_PASS = 1;
+  // It failed or errored.
+  TEST_OUTCOME_FAIL = 2;
+  // It was skipped.
+  TEST_OUTCOME_SKIP = 3;
+  // It is not in that tree's report.
+  TEST_OUTCOME_ABSENT = 4;
 }
 
 // Add evidence.

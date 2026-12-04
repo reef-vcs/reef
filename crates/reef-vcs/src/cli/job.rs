@@ -68,6 +68,9 @@ struct SubmitArgs {
     /// A target to check, in the executor's naming (repeatable) [default: the whole check].
     #[arg(long = "target", value_name = "TARGET")]
     targets: Vec<String>,
+    /// For a behavioral-diff job: the revision whose tree the outcomes are compared against [default: the revision's parent].
+    #[arg(long, value_name = "REV")]
+    base: Option<String>,
     /// A label the executor must have, such as os=linux (repeatable).
     #[arg(long = "require", value_name = "KEY=VALUE")]
     requirements: Vec<String>,
@@ -194,6 +197,7 @@ async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), CliError> {
             priority: args.priority,
             queue_timeout: proto(args.queue_timeout),
             duplicate: args.duplicate,
+            base_revision: args.base.unwrap_or_default(),
         }))
         .await
         .map_err(|error| advice.refine(error))?;
@@ -474,6 +478,9 @@ fn render_job(job: &Job, w: &mut dyn Write) -> io::Result<()> {
     if let Some(change) = &job.spec.change_id {
         let _ = write!(spec, "  change {}", short(change));
     }
+    if let Some(base) = &job.spec.base_tree_id {
+        let _ = write!(spec, "  base {}", short(base));
+    }
     let _ = write!(spec, "  kinds {}", job.spec.kinds.join(", "));
     if !job.spec.targets.is_empty() {
         let _ = write!(spec, "  targets {}", job.spec.targets.len());
@@ -604,5 +611,42 @@ impl TextRow for Job {
                 .map_or_else(|| "-".to_owned(), |executor| executor.name.clone()),
             self.submitted_at.clone().unwrap_or_else(|| "-".to_owned()),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reef_api::v1;
+
+    use super::*;
+
+    // R3.22: a behavioral-diff job's base, after its change.
+    #[test]
+    fn job_show_prints_the_base() {
+        let job = Job::from(&v1::Job {
+            job_id: "job_0123456789abcdef".to_owned(),
+            spec: Some(v1::JobSpec {
+                tree_id: "a".repeat(40),
+                change_id: "c".repeat(32),
+                base_tree_id: "b".repeat(40),
+                base_commit_id: "d".repeat(40),
+                kinds: vec!["behavioral-diff".to_owned()],
+                ..v1::JobSpec::default()
+            }),
+            ..v1::Job::default()
+        });
+        let mut out = Vec::new();
+        render_job(&job, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let spec = text.lines().nth(1).unwrap();
+        assert!(
+            spec.starts_with(&format!(
+                "tree {}  change {}  base {}  kinds behavioral-diff",
+                short(&"a".repeat(40)),
+                short(&"c".repeat(32)),
+                short(&"b".repeat(40))
+            )),
+            "{text}"
+        );
     }
 }

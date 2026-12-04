@@ -26,11 +26,28 @@ An evidence object is a [DSSE](https://github.com/secure-systems-lab/dsse) v1 en
 ```
 
 - **Subject**: exactly one, named exactly `tree`, whose only digest is `gitTree`: the tree id in lowercase hex, as `git rev-parse <commit>^{tree}` prints it (40 digits in a SHA-1 repository, 64 in a SHA-256 one). The tree must be in the repository the evidence is added to.
-- **`kind`** (required): what was checked. `test`, `build`, `lint` and `policy` mean what they say; any other kind matching `^[a-z][a-z0-9-]{0,62}$` is accepted.
+- **`kind`** (required): what was checked. `test`, `build`, `lint`, `policy` and `behavioral-diff` (R3.22) mean what they say; any other kind matching `^[a-z][a-z0-9-]{0,62}$` is accepted.
 - **`result`** (required): `pass`, `fail`, or `error`. `error` means the check reached no verdict (the runner crashed, timed out, or ran out of budget); it is not a failure of the tree.
 - **`target`** (optional): the test or build target covered, in your own naming, 1 to 512 bytes without control characters. Leave it out for the whole check of that kind. A whole-check object stands for every target of its kind in [policy](policy.md#targets), and an object on one target overrides it there. Name targets as the policy's `[targets]` does, a directory path such as `crates/reef-lib`, when a policy checks the kind per target. Results finer than a target (a check, a test) belong in an artifact or in finer objects, which policy does not count.
 - **`startedOn`, `finishedOn`** (required): `YYYY-MM-DDTHH:MM:SS` with an optional fraction of one to nine digits and `Z`, such as `2026-11-05T10:00:00Z` or `2026-11-05T10:00:00.250Z`; no other offset, no leap second (`:60`), and a year from 1970 to 9999. The finish is not before the start.
 - **`artifacts`** (optional): at most 64 things the check produced, each with a `name` and a `sha256` digest, and optionally `uri`, `mediaType` and `annotations`. Reef records the digests; it does not need the bytes, and stores them when they are uploaded ([Artifacts](#artifacts)).
+- **`behavior`** (optional, R3.22, [ADR 0105](adr/0105-behavioral-diff-evidence.md)): only on kind `behavioral-diff`, the outcome changes between a base tree's test run and this tree's:
+
+  ```json
+  "behavior": {
+    "baseTree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    "tests": 414, "baseTests": 412,
+    "newlyFailing": 1, "newlyPassing": 1, "newlySkipped": 0,
+    "added": 3, "removed": 1, "unchanged": 409,
+    "changes": [
+      {"test": "reef-lib::jj_writes::tree_files_lists_what_the_filter_keeps", "before": "pass", "after": "fail"},
+      {"test": "reef-lib::jj_writes::old_listing", "before": "pass", "after": "absent"}
+    ],
+    "changesTotal": 6
+  }
+  ```
+
+  A test's state is `pass`, `fail` (a JUnit `<failure>` or `<error>`), `skip`, or `absent` (not in that tree's report). Every test in either report is in exactly one count: `added` is absent before, `removed` absent after; of the rest, `newlyFailing` fails after and not before, `newlyPassing` passes after and not before, `newlySkipped` is skipped after and not before, and `unchanged` has the same state on both. Reef refuses a `behavior` (`INVALID_EVIDENCE`, `field` `behavior`) on any other kind, or with: `baseTree` not 40 or 64 lowercase hex digits; a count that is not a whole number from 0 to 1,000,000; `newlyFailing + newlyPassing + newlySkipped + unchanged + added` other than `tests`, or the same with `removed` other than `baseTests`; `changesTotal` other than `newlyFailing + newlyPassing + newlySkipped + added + removed`; more than 50 `changes`, or more than `changesTotal`; a change whose `test` is empty, over 256 bytes or has control characters, whose state is not one of the four, or whose `before` equals its `after`; a test listed twice; or more changes listed in a category than its count (a change absent before is `added`, absent after `removed`, otherwise its state after decides). `changes` lists the first changed tests, most important first (newly failing, removed, newly skipped, newly passing, added; by name within each); the full list belongs in an artifact named in `artifacts`, `behavioral-diff.json` with media type `application/vnd.reef.behavioral-diff+json`, so its digest is signed. Fields unknown inside `behavior` are kept, as the predicate's are. [Policy](policy.md#the-input) counts a behavioral diff only against the base it expects.
 - **`annotations`** (optional): an object for your own data. Reef never reads it and never defines a field in it.
 
 There is no field for who attested: anyone can write any name. The attestor is the key that signed.
@@ -170,4 +187,4 @@ What a reader sees afterwards: deleted evidence is `EVIDENCE_NOT_FOUND`, with no
 
 ## Stability
 
-Format 1 is fixed: Statement v1, the payload type, one signature, the subject rule, the v1 predicate type and its fields, SHA-256 ids over the canonical envelope, and SPKI key ids. A later Reef only adds optional predicate fields, which never change what an existing field means, and a reader ignores fields it does not know, so evidence you write today stays valid. A change of meaning would be a new predicate type, read beside v1. Ids never change.
+Format 1 is fixed: Statement v1, the payload type, one signature, the subject rule, the v1 predicate type and its fields, SHA-256 ids over the canonical envelope, and SPKI key ids. A later Reef only adds optional predicate fields, which never change what an existing field means, and a reader ignores fields it does not know, so evidence you write today stays valid. The first such field is R3.22's `behavior`: an older Reef keeps it unread and stores the object. A change of meaning would be a new predicate type, read beside v1. Ids never change.

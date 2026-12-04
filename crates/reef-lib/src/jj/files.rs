@@ -1430,6 +1430,30 @@ pub async fn commit_tree_id(
     ))
 }
 
+/// `commit`'s only parent and that parent's git tree id (R3.22): the base
+/// of a behavioral diff. `None` for a merge, a commit on the root, or a
+/// parent whose tree is conflicted.
+pub async fn single_parent(
+    repo: &ReadonlyRepo,
+    commit: &CommitIdHex,
+) -> Result<Option<(CommitIdHex, String)>, FileError> {
+    let commit = commit_of(repo, commit).await?;
+    let [parent] = commit.parent_ids() else {
+        return Ok(None);
+    };
+    if parent == repo.store().root_commit_id() {
+        return Ok(None);
+    }
+    let tree = repo
+        .store()
+        .get_commit_async(parent)
+        .await?
+        .tree_ids()
+        .as_resolved()
+        .map(ObjectId::hex);
+    Ok(tree.map(|tree| (CommitIdHex::of(parent), tree)))
+}
+
 /// The visible commits, in lowercase hex, of each of `changes` (full
 /// lowercase hex) in `repo`'s view: an index lookup per change, no revset
 /// walk. A change with none (abandoned, undone away, or unknown) maps to an

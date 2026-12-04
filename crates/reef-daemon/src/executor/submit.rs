@@ -49,6 +49,10 @@ pub struct NewJob {
     pub commit_id: Option<String>,
     /// The change, when submitted by revision.
     pub change_id: Option<String>,
+    /// For a `behavioral-diff` job (R3.22): the base tree, checked present.
+    pub base_tree_id: Option<String>,
+    /// A commit with the base tree.
+    pub base_commit_id: Option<String>,
     /// The kinds, as sent.
     pub kinds: Vec<String>,
     /// The targets, as sent.
@@ -176,6 +180,9 @@ pub struct Spec {
     pub cpu_time: Option<Duration>,
     /// Queue timeout.
     pub queue_timeout: Duration,
+    /// The base tree of a `behavioral-diff` job (R3.22); `None` for any
+    /// other job.
+    pub base_tree_id: Option<String>,
 }
 
 /// Checks `job` against `limits` and `queue_timeout`, the default.
@@ -185,6 +192,28 @@ pub fn check(
     default_queue_timeout: Duration,
 ) -> Result<Spec, ExecutorError> {
     let kinds = kinds(&job.kinds, MAX_KINDS).map_err(|message| invalid("kinds", message))?;
+    let behavioral = kinds.iter().any(|k| k == reef_evidence::BEHAVIORAL_DIFF);
+    match (behavioral, &job.base_tree_id, &job.base_commit_id) {
+        (true, None, _) => {
+            return Err(invalid(
+                "base",
+                "a behavioral-diff job needs a base: name one with --base REV, or submit a \
+                 revision with a single parent",
+            ));
+        }
+        (false, Some(_), _) | (false, None, Some(_)) => {
+            return Err(invalid("base", "a base is only for a behavioral-diff job"));
+        }
+        (true, Some(_), None) => {
+            return Err(invalid("base", "a base tree needs a commit with it"));
+        }
+        (true, Some(tree), Some(_)) => {
+            if let Err(error) = reef_evidence::TreeDigest::git(tree) {
+                return Err(invalid("base", error.to_string()));
+            }
+        }
+        (false, None, None) => {}
+    }
     let targets: Vec<String> = job
         .targets
         .iter()
@@ -246,18 +275,24 @@ pub fn check(
         wall_time,
         cpu_time: job.cpu_time,
         queue_timeout,
+        base_tree_id: job.base_tree_id.clone(),
     })
 }
 
 /// SHA-256 of the canonical JSON of the fields that make two jobs the same
-/// work: the tree, kinds, targets and requirements, each sorted.
+/// work: the tree, kinds, targets and requirements, each sorted, and a
+/// behavioral diff's base (R3.22). Without a base the key is left out, so
+/// every other job's digest is what it was before R3.22.
 pub fn spec_digest(tree_id: &str, spec: &Spec) -> String {
-    let canonical: BTreeMap<&str, serde_json::Value> = BTreeMap::from([
+    let mut canonical: BTreeMap<&str, serde_json::Value> = BTreeMap::from([
         ("kinds", serde_json::json!(spec.kinds)),
         ("requirements", serde_json::json!(spec.requirements)),
         ("targets", serde_json::json!(spec.targets)),
         ("tree_id", serde_json::json!(tree_id)),
     ]);
+    if let Some(base) = &spec.base_tree_id {
+        canonical.insert("base_tree_id", serde_json::json!(base));
+    }
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     reef_evidence::sha256_hex(&bytes)
 }
@@ -339,6 +374,8 @@ impl Executor {
                     finished_at: None,
                     cancelled_by_agent: None,
                     cancel_reason: None,
+                    base_tree_id: job.base_tree_id.clone(),
+                    base_commit_id: job.base_commit_id.clone(),
                 };
                 insert_job_in(tx, &row)?;
                 Ok((row, true, JobState::Queued))
@@ -364,6 +401,8 @@ mod tests {
             tree_id: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(),
             commit_id: None,
             change_id: None,
+            base_tree_id: None,
+            base_commit_id: None,
             kinds: vec!["test".into(), "lint".into(), "test".into()],
             targets: vec!["b".into(), "a".into()],
             requirements: vec!["os=linux".into()],
@@ -432,5 +471,35 @@ mod tests {
         let two = check(&other, limits(), Duration::from_hours(1)).unwrap();
         assert_eq!(spec_digest("t", &one), spec_digest("t", &two));
         assert_ne!(spec_digest("t", &one), spec_digest("u", &one));
+        // A job without a base keeps the digest it had before R3.22.
+        assert_eq!(
+            spec_digest("t", &one),
+            reef_evidence::sha256_hex(
+                br#"{"kinds":["lint","test"],"requirements":["os=linux"],"targets":["a","b"],"tree_id":"t"}"#
+            )
+        );
+    }
+
+    // R3.22: a behavioral-diff job needs a base, no other job takes one,
+    // and the base is part of the digest.
+    #[test]
+    fn a_base_is_for_behavioral_diffs() {
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let mut job = new_job();
+        job.kinds = vec![reef_evidence::BEHAVIORAL_DIFF.into()];
+        assert_eq!(field(&job), "base");
+        job.base_tree_id = Some(tree.into());
+        assert_eq!(field(&job), "base");
+        job.base_commit_id = Some("c".repeat(40));
+        let based = check(&job, limits(), Duration::from_hours(1)).unwrap();
+        job.base_tree_id = Some("e".repeat(40));
+        let other = check(&job, limits(), Duration::from_hours(1)).unwrap();
+        assert_ne!(spec_digest(tree, &based), spec_digest(tree, &other));
+        job.base_tree_id = Some("E".repeat(40));
+        assert_eq!(field(&job), "base");
+        let mut job = new_job();
+        job.base_tree_id = Some(tree.into());
+        job.base_commit_id = Some("c".repeat(40));
+        assert_eq!(field(&job), "base");
     }
 }

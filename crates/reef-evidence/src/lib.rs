@@ -50,7 +50,8 @@ pub mod webauthn;
 pub use envelope::{Envelope, Signature, pae};
 pub use keys::{KeyError, KeyId, PublicKey, SigningKey};
 pub use statement::{
-    Artifact, Claim, Outcome, Predicate, ResourceDescriptor, Statement, TreeDigest,
+    Artifact, Behavior, Claim, Outcome, Predicate, ResourceDescriptor, Statement, TestChange,
+    TestState, TreeDigest,
 };
 pub use verify::{Index, Verified};
 
@@ -82,6 +83,20 @@ pub const MAX_ARTIFACTS: usize = 64;
 
 /// The longest `target`, in bytes.
 pub const MAX_TARGET_BYTES: usize = 512;
+
+/// The evidence kind of a behavioral diff (R3.22): a run of a tree's tests
+/// compared with a run of a base tree's, carried in the predicate's
+/// `behavior`.
+pub const BEHAVIORAL_DIFF: &str = "behavioral-diff";
+
+/// The most changed tests a `behavior` lists; the rest are in its artifact.
+pub const MAX_LISTED_CHANGES: usize = 50;
+
+/// The longest test name a `behavior` lists, in bytes.
+pub const MAX_TEST_NAME_BYTES: usize = 256;
+
+/// The largest count a `behavior` holds.
+pub const MAX_BEHAVIOR_COUNT: u32 = 1_000_000;
 
 /// Why an envelope is not evidence. Each variant but [`Invalid::Signature`]
 /// is one value of the daemon's `INVALID_EVIDENCE` reason's `check`
