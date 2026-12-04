@@ -147,6 +147,15 @@ describe("shownName", () => {
     expect(shownName("parser tests unicode")).toBe("parser tests unicode");
   });
 
+  it("shows a leading, trailing or repeated space as an escape, since a page collapses it", () => {
+    expect(shownName("a  b")).toBe("a \\u{20}b");
+    expect(shownName("a   b")).toBe("a \\u{20}\\u{20}b");
+    expect(shownName(" parser::tests::unicode")).toBe("\\u{20}parser::tests::unicode");
+    expect(shownName("parser::tests::unicode ")).toBe("parser::tests::unicode\\u{20}");
+    expect(shownName("a b")).toBe("a b");
+    expect(shownName("a  b")).not.toBe(shownName("a b"));
+  });
+
   it("shows a backslash as an escape, so a spelled-out escape differs from the character", () => {
     expect(shownName("a\\u{A0}b")).toBe("a\\u{5C}u{A0}b");
     expect(shownName("a\\u{A0}b")).not.toBe(shownName("a\u00A0b"));

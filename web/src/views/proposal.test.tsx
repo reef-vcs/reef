@@ -865,8 +865,27 @@ describe("the proposal page", () => {
     await open(daemon);
     expect(screen.getByText(/^Against tree 5e1f5e1f: 1 newly failing,/)).toBeTruthy();
     delete daemon.failures.getChange;
-    // A retry is spaced after the last read (live/paced.ts).
+    // A retry follows the backoff after an unanswered read (live/paced.ts).
     expect(await screen.findByText(/^Against the change's parent: 1 newly failing,/)).toBeTruthy();
+  });
+
+  it("does not keep the parent's base for a new commit whose parent read goes unanswered", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.evidence = [behavioralDiff()];
+    const { push } = await open(daemon);
+    expect(screen.getByText(/^Against the change's parent: 1 newly failing,/)).toBeTruthy();
+    const change = daemon.entries[0]?.change;
+    if (change) {
+      change.commitId = "c".repeat(40);
+      change.parentCommitIds = ["b".repeat(40)];
+    }
+    daemon.failures.getChange = daemonError(Code.Unavailable, {});
+    await act(() => {
+      push();
+    });
+    expect(await screen.findByText(/^Against tree 5e1f5e1f: 1 newly failing,/)).toBeTruthy();
+    expect(screen.queryByText(/^Against the change's parent/)).toBeNull();
   });
 
   it("shows outcome counts only on behavioral-diff evidence", async () => {

@@ -91,10 +91,11 @@ export function changeWords(change: EvidenceTestChange): string {
 // every space but U+0020, the default-ignorable code points (fillers,
 // variation selectors, U+034F), U+2800 and U+FFFC, which draw blank, the
 // musical stems and flags (U+1D165 to U+1D172), which stack, every
-// nonspacing or enclosing mark after the second in a run of marks, and the
+// nonspacing or enclosing mark after the second in a run of marks, a U+0020
+// that leads, trails or follows another (a page collapses it), and the
 // backslash, so a name that spells out an escape differs from the escape.
 const HIDDEN =
-  /[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\uFFFC\\]|[\u{1D165}-\u{1D172}]|(?! )\p{Zs}|(?<=[\p{Mn}\p{Me}]\p{Mc}*[\p{Mn}\p{Me}]\p{Mc}*)[\p{Mn}\p{Me}]/gu;
+  /[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\uFFFC\\]|[\u{1D165}-\u{1D172}]|(?! )\p{Zs}|^ | $|(?<= ) |(?<=[\p{Mn}\p{Me}]\p{Mc}*[\p{Mn}\p{Me}]\p{Mc}*)[\p{Mn}\p{Me}]/gu;
 
 /** The most code points a grapheme draws before the rest show as escapes. */
 const MAX_GRAPHEME = 10;
@@ -118,7 +119,9 @@ function escaped(c: string): string {
  * a U+202E after it reverses the words that follow, such as "now fails".
  * WebKit breaks the line at U+2028, which
  * lets a name draw a second result of its own. A no-break or ideographic
- * space looks like U+0020, so only U+0020 stays a space. A stack of
+ * space looks like U+0020, so only U+0020 stays a space, and only a single
+ * one between other characters: a page collapses a leading, trailing or
+ * repeated space. A stack of
  * combining marks paints over the counts and the rows around it, and a
  * third mark already rises out of its line, so a third mark in Myanmar or
  * pointed Hebrew shows as an escape too; spacing marks between them do not
