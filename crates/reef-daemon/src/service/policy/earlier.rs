@@ -19,6 +19,10 @@ pub(crate) struct Version {
     /// When it was the change's proposed commit toward the destination: a
     /// check's pass stored then counts through it.
     pub(crate) proposed: Vec<Period>,
+    /// When the window opened, in the daemon's milliseconds: a sign-off
+    /// stored before it was given before the change was proposed, or
+    /// before the round's last decline, and counts through no version.
+    pub(crate) since: i64,
 }
 
 /// From a transition's record until the next one's (`None`: still), in
@@ -87,6 +91,7 @@ pub(crate) fn versions(
     let mut ordered: Vec<&TransitionRow> = transitions.iter().collect();
     ordered.sort_by_key(|t| (recorded(t), t.seq));
     let window = since_last_end(&ordered);
+    let since = window.first().map_or(i64::MAX, |first| recorded(first));
     let mut moves: Vec<Move> = Vec::new();
     for (at, pair) in window.windows(2).enumerate() {
         if pair[1].commit_id != pair[0].commit_id {
@@ -120,6 +125,7 @@ pub(crate) fn versions(
             commit: t.commit_id.clone(),
             carried,
             proposed: Vec::new(),
+            since,
         });
         if found.len() == reef_policy::MAX_EARLIER {
             break;
@@ -238,9 +244,11 @@ pub(crate) async fn offer(
 /// version at the same tree may have had another diff. A person's pass
 /// counts only through the commit they signed, as the add that first
 /// stored it linked it to `change`: a commit pins its parent, so its own
-/// diff is the one they read. A check's pass describes the tree, so it
-/// counts through the version proposed when it was stored. Every other
-/// verdict stays, since it can only stop a carry.
+/// diff is the one they read. It must also be stored after the window
+/// opened, so a pass given before the round's last decline stays behind
+/// it. A check's pass describes the tree, so it counts through the version
+/// proposed when it was stored. Every other verdict stays, since it can
+/// only stop a carry.
 fn given_on(
     state: &AppState,
     repo: RepoId,
@@ -262,7 +270,7 @@ fn given_on(
         if e.result != "pass" {
             true
         } else if signoffs.contains(e.kind.as_str()) {
-            linked.get(&e.id) == Some(&version.commit)
+            e.added_at >= version.since && linked.get(&e.id) == Some(&version.commit)
         } else {
             version
                 .proposed
@@ -524,6 +532,33 @@ mod tests {
         assert_eq!(given(450), ["c"]);
         assert_eq!(given(550), Vec::<&str>::new());
         assert_eq!(given(10_000), ["a"]);
+    }
+
+    #[test]
+    fn the_window_opens_after_the_rounds_last_end() {
+        let at = |to: &str, commit: &str, cause: &str, ms: i64| {
+            let mut t = moved(to, commit, cause);
+            t.recorded_at = Some(Timestamp(ms));
+            t
+        };
+        let since = |window: &[TransitionRow]| -> Vec<i64> {
+            versions(Some(&row("proposed", 1, "main")), window, "c", None)
+                .iter()
+                .map(|version| version.since)
+                .collect()
+        };
+        let undone = [
+            at("proposed", "a", "request", 100),
+            at("declined", "a", "request", 200),
+            at("proposed", "a", "undo", 300),
+            at("proposed", "b", "request", 400),
+        ];
+        assert_eq!(since(&undone), [300, 300]);
+        let first = [
+            at("proposed", "a", "request", 100),
+            at("proposed", "b", "request", 400),
+        ];
+        assert_eq!(since(&first), [100, 100]);
     }
 
     #[test]

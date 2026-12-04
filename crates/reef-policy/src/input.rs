@@ -266,8 +266,11 @@ pub struct Earlier {
     /// How many there are; more than `moved` holds when it was cut.
     pub moved_total: i64,
     /// The verified evidence on `tree` of the kinds `from = "earlier"`
-    /// rules name: every verdict that is not a pass, and the passes the
-    /// daemon stored while this version was the change's proposed commit.
+    /// rules name: every verdict that is not a pass, a sign-off kind's
+    /// pass only when the add that first stored it linked it to this
+    /// commit after the round's last decline, and any other pass only when
+    /// the daemon stored it while this version was the change's proposed
+    /// commit.
     pub evidence: Vec<Evidence>,
 }
 
