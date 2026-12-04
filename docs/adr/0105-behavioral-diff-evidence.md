@@ -22,7 +22,7 @@ Evidence binds to one tree (ADR 0055); a diff is about two. Nothing carried a ba
 
 **The landing asks with the right base.** A proposal's job is against the change's parent; a batch's trial job against the head the batch builds on.
 
-**The reference executor (R3.22's second pull request)** runs the `test` checks that declare a JUnit `report` on both trees, each with its own `reef-checks.toml`, parses the reports with quick-xml (no DTD, XML's five entities only), signs one object per pair and uploads the full list as `behavioral-diff.json` (a name a reader would refuse, over 256 bytes or with a control character, is listed cut and marked with its hash, so the list never costs the pair its object), and keeps parsed base outcomes per base tree, target and declarations, bounded by `[run] base_outcomes`.
+**The reference executor (R3.22's second pull request)** runs the `test` checks that declare a JUnit `report` on both trees, each with its own `reef-checks.toml`, parses the reports with quick-xml (no DTD, XML's five entities only), signs one object per pair and uploads the full list as `behavioral-diff.json` (a name a reader would refuse, over 256 bytes or with a control character, is listed cut and marked with its hash, so the list never costs the pair its object), and keeps parsed base outcomes per base tree, target and declarations, bounded by `[run] base_outcomes`. Only an executor whose sandbox ends every process a check starts (bubblewrap) claims the kind: on Seatbelt and `kind = "none"` a check's process can escape into its own session and fail a later base run, so those executors fail closed until that escape is fixed (S-341).
 
 ## Consequences
 

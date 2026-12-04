@@ -1,6 +1,7 @@
 //! The claim loop (`docs/executor-protocol.md` section 3): claim with a
 //! wait, run the job, repeat; `--jobs N` runs N loops.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,8 +10,10 @@ use reef_api::v1;
 use tokio::sync::watch;
 
 use crate::Error;
+use crate::config::Config;
 use crate::job::{self, Context};
 use crate::report::JobReport;
+use crate::sandbox::Backend;
 
 /// The longest wait a claim may ask for.
 pub const MAX_WAIT: Duration = Duration::from_mins(1);
@@ -48,9 +51,25 @@ pub fn info(ctx: &Context) -> v1::ExecutorInfo {
     v1::ExecutorInfo {
         name: ctx.name.clone(),
         version: crate::VERSION.to_owned(),
-        kinds: ctx.config.kinds(),
+        kinds: ctx.kinds(),
         labels,
     }
+}
+
+/// The kinds an executor with `config` in `backend` claims, and each kind
+/// the configuration names that it does not claim, with why: in a sandbox
+/// that cannot contain a check's processes, `behavioral-diff`
+/// ([`crate::behavior::not_claimed`]).
+pub fn kinds(config: &Config, backend: &Backend) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut kinds = config.kinds();
+    let mut withheld = BTreeMap::new();
+    if let Some(why) = crate::behavior::not_claimed(backend)
+        && kinds.iter().any(|k| k == reef_evidence::BEHAVIORAL_DIFF)
+    {
+        kinds.retain(|k| k != reef_evidence::BEHAVIORAL_DIFF);
+        withheld.insert(reef_evidence::BEHAVIORAL_DIFF.to_owned(), why);
+    }
+    (kinds, withheld)
 }
 
 /// Takes the work directory: creates it (mode 0700), locks `<work>/lock`

@@ -2,6 +2,8 @@
 //! `-o json`: one [`JobReport`] per finished job, a JSON line each, and one
 //! [`CheckReport`].
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -78,6 +80,10 @@ pub struct CheckReport {
     pub name: String,
     /// The kinds it claims.
     pub kinds: Vec<String>,
+    /// Each kind the configuration names that it does not claim in this
+    /// sandbox, with why: `behavioral-diff` where the sandbox cannot
+    /// contain a check's processes.
+    pub not_claimed: BTreeMap<String, String>,
     /// The labels it claims with.
     pub labels: Vec<String>,
     /// `allow` or `deny`: whether the tree's reef-checks.toml is read.

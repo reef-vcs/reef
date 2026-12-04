@@ -33,6 +33,7 @@ use crate::junit::{self, Outcomes};
 use crate::materialize::{self, MaterializeError};
 use crate::result::{self, CheckRun};
 use crate::run::Ended;
+use crate::sandbox::Backend;
 
 /// The artifact that lists every changed test.
 pub const ARTIFACT: &str = "behavioral-diff.json";
@@ -251,20 +252,43 @@ pub struct BaseRun {
     pub repository_checks: Option<String>,
 }
 
+/// Why an executor in `backend` claims no `behavioral-diff` job, or `None`
+/// when it claims them. Only a sandbox that ends every process a check
+/// starts ([`Backend::contains_processes`]) claims them: elsewhere a
+/// process the job's tree leaves behind can outlive its check and fail a
+/// later base run, so another change's break reads as unchanged (S-341).
+/// Until the reference executor ends those processes, this fails closed;
+/// returning `None` is the whole switch back to claiming the kind with that
+/// residual.
+pub fn not_claimed(backend: &Backend) -> Option<String> {
+    (!backend.contains_processes()).then(|| {
+        format!(
+            "sandbox {} cannot end every process a check starts, so one the tree leaves behind could change a later base run; only bubblewrap claims behavioral-diff until the executor can",
+            backend.kind()
+        )
+    })
+}
+
 /// Base outcomes kept in `<work>/outcomes/<key>.json`, which no check can
-/// read. `[run] base_outcomes = 0` turns it off.
+/// read: at most `[run] base_outcomes`, and none in a sandbox that cannot
+/// contain a check's processes, where one the tree's code left could have
+/// changed the base run (S-341).
 #[derive(Clone)]
 pub struct OutcomeCache {
     dir: PathBuf,
-    on: bool,
+    bound: usize,
 }
 
 impl OutcomeCache {
-    /// The cache of `config`'s work directory.
-    pub fn new(config: &Config) -> OutcomeCache {
+    /// The cache of `config`'s work directory, for checks in `backend`.
+    pub fn new(config: &Config, backend: &Backend) -> OutcomeCache {
         OutcomeCache {
             dir: config.work_dir.join("outcomes"),
-            on: config.run.base_outcomes > 0,
+            bound: if backend.contains_processes() {
+                config.run.base_outcomes
+            } else {
+                0
+            },
         }
     }
 
@@ -275,7 +299,7 @@ impl OutcomeCache {
     /// The run kept under `key`, marked as just used. An entry that does
     /// not read is removed.
     pub fn get(&self, key: &str) -> Option<BaseRun> {
-        if !self.on {
+        if self.bound == 0 {
             return None;
         }
         let path = self.path(key);
@@ -302,7 +326,7 @@ impl OutcomeCache {
     /// Keeps `run` under `key`: written beside the others and renamed into
     /// place; nothing is kept over [`MAX_KEPT_BYTES`].
     pub fn put(&self, key: &str, run: &BaseRun) -> std::io::Result<()> {
-        if !self.on {
+        if self.bound == 0 {
             return Ok(());
         }
         let bytes = serde_json::to_vec(run).map_err(std::io::Error::other)?;
@@ -334,11 +358,12 @@ impl OutcomeCache {
             .map_err(std::io::Error::other)?
     }
 
-    /// Removes the least recently used entries past `bound`; how many it
+    /// Removes the least recently used entries past the bound; how many it
     /// removed. Only `<key>.json` files count: a file another job is still
     /// writing does not, and one left over an hour by a write that never
     /// finished is removed.
-    pub fn evict(&self, bound: usize) -> std::io::Result<usize> {
+    pub fn evict(&self) -> std::io::Result<usize> {
+        let bound = self.bound;
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -582,7 +607,7 @@ async fn base_outcomes(
     gathered: &mut Gathered,
 ) -> Result<Option<BaseRun>, Step> {
     let ctx = runner.ctx;
-    let cache = OutcomeCache::new(&ctx.config);
+    let cache = OutcomeCache::new(&ctx.config, &ctx.backend);
     let key = cache_key(
         &ctx.config,
         ctx.backend.kind(),
@@ -1053,7 +1078,11 @@ mod tests {
             key(&other_check, "none", &tree, None)
         );
 
-        let cache = OutcomeCache::new(&plain);
+        let contained = Backend::Bubblewrap {
+            program: "/usr/bin/bwrap".into(),
+        };
+        let two = config(work.path(), "[run]\nbase_outcomes = 2\n");
+        let cache = OutcomeCache::new(&two, &contained);
         let run = |n: usize| BaseRun {
             outcomes: outcomes(&[(&format!("t{n}"), TestState::Pass)]),
             checks: vec![json!({ "name": "suite" })],
@@ -1065,7 +1094,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(cache.get("k0"), Some(run(0)), "and k0 is used again");
-        assert_eq!(cache.evict(2).unwrap(), 1);
+        assert_eq!(cache.evict().unwrap(), 1);
         assert_eq!(cache.get("k1"), None, "the least recently used");
         assert_eq!(cache.get("k0"), Some(run(0)));
         assert_eq!(cache.get("k2"), Some(run(2)));
@@ -1083,13 +1112,53 @@ mod tests {
             .unwrap();
         let fresh = work.path().join("outcomes/.tmpfresh");
         std::fs::write(&fresh, "{").unwrap();
-        assert_eq!(cache.evict(2).unwrap(), 0, "leftovers are not entries");
+        assert_eq!(cache.evict().unwrap(), 0, "leftovers are not entries");
         assert!(!leftover.exists(), "an old leftover is removed");
         assert!(fresh.exists(), "a write in progress stays");
-        let off = OutcomeCache::new(&config(work.path(), "[run]\nbase_outcomes = 0\n"));
+        let uncontained = OutcomeCache::new(&two, &Backend::None);
+        uncontained.put("k3", &run(3)).unwrap();
+        assert!(!work.path().join("outcomes/k3.json").exists());
+        assert_eq!(uncontained.get("k0"), None, "nothing is read");
+        let off = OutcomeCache::new(
+            &config(work.path(), "[run]\nbase_outcomes = 0\n"),
+            &contained,
+        );
         off.put("k3", &run(3)).unwrap();
         assert_eq!(off.get("k0"), None);
         assert!(!work.path().join("outcomes/k3.json").exists());
-        assert_eq!(off.evict(0).unwrap(), 1);
+        assert_eq!(off.evict().unwrap(), 1);
+    }
+
+    #[test]
+    fn only_a_sandbox_that_contains_processes_claims_behavioral_diffs() {
+        let work = tempfile::tempdir().unwrap();
+        let defaults = config(work.path(), "");
+        let bubblewrap = Backend::Bubblewrap {
+            program: "/usr/bin/bwrap".into(),
+        };
+        let seatbelt = Backend::Seatbelt {
+            program: crate::sandbox::SANDBOX_EXEC.into(),
+        };
+        let (kinds, withheld) = crate::serve::kinds(&defaults, &bubblewrap);
+        assert_eq!(kinds, ["behavioral-diff", "build", "lint", "test"]);
+        assert!(withheld.is_empty());
+        for backend in [seatbelt, Backend::None] {
+            let (kinds, withheld) = crate::serve::kinds(&defaults, &backend);
+            assert_eq!(kinds, ["build", "lint", "test"], "{}", backend.kind());
+            let why = &withheld["behavioral-diff"];
+            assert!(why.contains(backend.kind()), "{why}");
+        }
+        let own = config(
+            work.path(),
+            "[repository]\nchecks = \"deny\"\n[[check]]\nname = \"suite\"\nkind = \"test\"\nrun = [\"x\"]\nreport = { format = \"junit\", path = \"r.xml\" }\n",
+        );
+        let (kinds, withheld) = crate::serve::kinds(&own, &Backend::None);
+        assert_eq!(kinds, ["test"]);
+        assert_eq!(withheld.len(), 1, "an own check with a report");
+        let lint = config(
+            work.path(),
+            "[repository]\nchecks = \"deny\"\n[[check]]\nname = \"fmt\"\nkind = \"lint\"\nrun = [\"x\"]\n",
+        );
+        assert!(crate::serve::kinds(&lint, &Backend::None).1.is_empty());
     }
 }

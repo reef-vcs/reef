@@ -116,7 +116,7 @@ For each pair, the executor's own checks of that kind are tried first (with a ta
 
 Why a repository may declare at all: whatever runs on a tree is the tree's code. `cargo test` runs the tree's build scripts and tests; `just test` runs its `justfile`. A declaration in the tree changes which entry point runs, not whose code runs. A change to `reef-checks.toml` still changes how a tree is judged, so it shows in the proposal's diff, and every object it produced records the file's SHA-256 (`repository_checks`) and each check's declaration digest. [Policy](policy.md) treats the file as sign-off material: a change to it needs the policy's owners (`builtin:owners`).
 
-The kinds an executor claims are its own checks' kinds (and `behavioral-diff` when one of them is a `test` check with a report), plus `[repository] kinds` (default `behavioral-diff`, `build`, `lint`, `test`) when repository checks are allowed. It can't see a tree's declarations before it claims a job on it, so a claimed kind the tree turns out not to declare gets `error` evidence.
+The kinds an executor claims are its own checks' kinds (and `behavioral-diff` when one of them is a `test` check with a report), plus `[repository] kinds` (default `behavioral-diff`, `build`, `lint`, `test`) when repository checks are allowed. On Seatbelt and `kind = "none"` it does not claim `behavioral-diff` ([below](#which-executors-claim-them)), whatever the configuration lists. It can't see a tree's declarations before it claims a job on it, so a claimed kind the tree turns out not to declare gets `error` evidence.
 
 ### Targets are data
 
@@ -231,7 +231,11 @@ The full list is the object's `behavioral-diff.json` artifact (media type `appli
 
 `reef evidence show` prints the command that reads it.
 
-The base tree's outcomes are kept in `<work>/outcomes/`, one file per base tree, target and configuration: the key is the SHA-256 of the executor's version, the repository, the base tree, the pair's target, the declaration digests of the executor's own `test` checks with a report, `[repository] checks`, the target pattern, the sandbox kind, the whole `[sandbox]` section (the network cap, the variables and paths a check gets), and the values of `PATH`, `LANG`, `LC_ALL`, `TZ` and the `pass_env` variables in the executor's environment. The base tree's own `reef-checks.toml` is fixed by its tree id. A kept run skips the base's layout and checks, so every proposal on the same parent, and every batch on the same destination head, runs the base once. Only a complete run is kept: every check ended on its own and every report parsed, at most 8 MiB. Once a `cache = true` base check has run in a job, no later base run of that job is kept, since an earlier tree's code may have written that cache and every base run of a job shares `base/`. `[run] base_outcomes` (default 64, at most 4,096) bounds the files, and the least recently used are removed after each job; `0` keeps none. A flaky base test's result stands until the base moves (S-341); set `base_outcomes = 0` where that matters.
+### Which executors claim them
+
+Only an executor whose sandbox ends every process a check starts claims `behavioral-diff`: bubblewrap, where each check is PID 1 of its own PID namespace, which the kernel empties when the check exits, and `--die-with-parent` ends it with the executor. On Seatbelt and with `kind = "none"` a process that starts its own session and leaves the job's directory (`setsid`, then `cd /`) escapes both the group kill and the sweep and outlives the job. Such a process could hold a port or a lock a base test needs while a later base run of the same executor runs, in the same job or another one: the base test fails, the job tree's fails too, and a real break reads as unchanged. Until the reference executor ends those processes on macOS and for `none`, those executors fail closed. They do not claim the kind, even when `[repository] kinds` lists it (the default does): the other kinds still run, and the same `executor.toml` claims it on a Linux executor. `reef executor run` says so when it starts, and `reef executor check` lists the kind under `not claimed` with the reason. This lifts when the escape is fixed.
+
+The base tree's outcomes are kept in `<work>/outcomes/`, one file per base tree, target and configuration: the key is the SHA-256 of the executor's version, the repository, the base tree, the pair's target, the declaration digests of the executor's own `test` checks with a report, `[repository] checks`, the target pattern, the sandbox kind, the whole `[sandbox]` section (the network cap, the variables and paths a check gets), and the values of `PATH`, `LANG`, `LC_ALL`, `TZ` and the `pass_env` variables in the executor's environment. The base tree's own `reef-checks.toml` is fixed by its tree id. A kept run skips the base's layout and checks, so every proposal on the same parent, and every batch on the same destination head, runs the base once. Only a complete run is kept: every check ended on its own and every report parsed, at most 8 MiB. Once a `cache = true` base check has run in a job, no later base run of that job is kept, since an earlier tree's code may have written that cache and every base run of a job shares `base/`. `[run] base_outcomes` (default 64, at most 4,096) bounds the files, and the least recently used are removed after each job; `0` keeps none, and so does a sandbox that cannot end every process a check starts, even where it runs a diff. A flaky base test's result stands until the base moves (S-341); set `base_outcomes = 0` where that matters.
 
 Each object's annotations add `base`:
 
@@ -286,7 +290,7 @@ Limits, which the probes show as `allowed (a documented limit)` where they apply
 - **Another process's arguments and environment stay readable** (`sysctl` `KERN_PROCARGS2`), the executor's and its ancestors' included: Seatbelt has no rule for it. So `reef executor run` runs itself again with only the variables it needs (`PATH`, `HOME`, the locale, `REEF_` settings but the token, `[sandbox] pass_env`), the token, if it came in `REEF_REMOTE_TOKEN`, on a pipe. That keeps secrets out of the executor's own environment, not out of its parent's: start it from a shell that holds none, with `--token-file`. Session keys and claim tokens live in the executor's memory, which `task_for_pid` does not reach for a process of the same user.
 - Hidden paths are refused, not invisible: their names can still be statted where a path walk needs them.
 - Mach services other than the keychain stay reachable.
-- A process that leaves the job's directory (`cd /`) before the check ends escapes the sweep; a VM is the complete answer.
+- A process that starts its own session and leaves the job's directory (`setsid`, then `cd /`) before the check ends escapes the group kill and the sweep, and outlives the job; a VM is the complete answer. So a Seatbelt executor claims no `behavioral-diff` job ([Which executors claim them](#which-executors-claim-them)).
 
 **Nesting.** macOS refuses to apply a sandbox inside another (`sandbox_apply: Operation not permitted`), so the executor cannot use Seatbelt when it already runs inside one: a CI runner's, or a coding agent's own. `check` reports that, and `kind = "none"` is the choice if the outer sandbox is the isolation you want.
 
@@ -393,7 +397,7 @@ max_repository_network = "none"     # none | loopback | full
 max_log = "16MiB"
 max_artifact = "64MiB"
 kill_grace = "10s"
-base_outcomes = 64                  # base outcomes kept for behavioral diffs; 0 keeps none
+base_outcomes = 64                  # base outcomes kept for behavioral diffs (bubblewrap only); 0 keeps none
 
 [[check]]                           # the executor's own checks, as above, plus cache = true
 ```

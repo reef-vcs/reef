@@ -66,9 +66,24 @@ pub struct Context {
     pub shutdown: watch::Receiver<bool>,
     /// Shuts the executor down: a signal, or a claim loop's fatal error.
     pub stop: Arc<watch::Sender<bool>>,
+    /// Tests only: claim `behavioral-diff` in a sandbox that cannot contain
+    /// a check's processes, which [`behavior::not_claimed`] otherwise
+    /// refuses; base outcomes are still not kept. No file or variable sets
+    /// it, and `reef executor run` leaves it false.
+    pub claim_uncontained_behavioral_diffs: bool,
 }
 
 impl Context {
+    /// The kinds this executor claims: [`crate::serve::kinds`], with
+    /// `behavioral-diff` kept by the tests' hatch.
+    pub fn kinds(&self) -> Vec<String> {
+        if self.claim_uncontained_behavioral_diffs {
+            self.config.kinds()
+        } else {
+            crate::serve::kinds(&self.config, &self.backend).0
+        }
+    }
+
     /// `<work>/jobs`.
     pub fn jobs_dir(&self) -> PathBuf {
         self.config.work_dir.join("jobs")
@@ -108,9 +123,8 @@ pub async fn run_job(ctx: &Context, job: v1::Job, token: String) -> Result<JobRe
     if let Err(error) = ctx.cache.evict().await {
         tracing::warn!(%error, "evicting the blob cache");
     }
-    let outcomes = OutcomeCache::new(&ctx.config);
-    let bound = ctx.config.run.base_outcomes;
-    match tokio::task::spawn_blocking(move || outcomes.evict(bound)).await {
+    let outcomes = OutcomeCache::new(&ctx.config, &ctx.backend);
+    match tokio::task::spawn_blocking(move || outcomes.evict()).await {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => tracing::warn!(%error, "evicting the base outcomes"),
         Err(error) => tracing::warn!(%error, "evicting the base outcomes"),

@@ -155,8 +155,21 @@ struct Executor {
 }
 
 /// An executor with `config` (TOML), its work directory a fresh temporary
-/// one, the daemon's state directory hidden from checks.
+/// one, the daemon's state directory hidden from checks. It claims
+/// `behavioral-diff` in any sandbox, so the diff's tests run on macOS too.
 fn executor(daemon: &TestDaemon, client: Client, config: &str, keep_work: bool) -> Executor {
+    executor_as(daemon, client, config, keep_work, true)
+}
+
+/// [`executor`], claiming `behavioral-diff` in a sandbox that cannot
+/// contain a check's processes only when `uncontained_behavioral` says so.
+fn executor_as(
+    daemon: &TestDaemon,
+    client: Client,
+    config: &str,
+    keep_work: bool,
+    uncontained_behavioral: bool,
+) -> Executor {
     let work = tempfile::tempdir().unwrap();
     let mut text = format!("[work]\ndir = {:?}\n", work.path().display().to_string());
     let backend = sandbox();
@@ -190,6 +203,7 @@ fn executor(daemon: &TestDaemon, client: Client, config: &str, keep_work: bool) 
         keep_work,
         shutdown: rx,
         stop: Arc::clone(&shutdown),
+        claim_uncontained_behavioral_diffs: uncontained_behavioral,
     });
     Executor {
         ctx,
@@ -1502,7 +1516,13 @@ async fn a_behavioral_diff_end_to_end() {
     )
     .await;
     let after = junit(&[("a", "pass"), ("b", "fail"), ("d", "pass")]);
-    let child = commit_on(client, &repo.id, &base.commit_id, &[("results.xml", &after)]).await;
+    let child = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("results.xml", &after)],
+    )
+    .await;
     let exec = executor(&daemon, client.clone(), "", false);
     let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
     assert_eq!(job.spec.as_ref().unwrap().base_tree_id, base.tree_id);
@@ -1576,7 +1596,9 @@ async fn a_behavioral_diff_end_to_end() {
     );
     assert_eq!(notes["checks"][0]["exit"], 0);
 
-    // A sibling on the same base: its outcomes come from the cache.
+    // A sibling on the same base: its outcomes come from the cache, which
+    // only a sandbox that contains every check process keeps.
+    let kept = exec.ctx.backend.contains_processes();
     let sibling = commit_on(
         client,
         &repo.id,
@@ -1598,14 +1620,15 @@ async fn a_behavioral_diff_end_to_end() {
     let object = &objects[0];
     let behavior = object.behavior.as_ref().unwrap();
     assert_eq!((behavior.added, behavior.unchanged), (1, 3));
-    assert!(
+    assert_eq!(
         object
             .artifacts
             .iter()
-            .all(|a| !a.name.starts_with("base/"))
+            .all(|a| !a.name.starts_with("base/")),
+        kept
     );
     let notes = annotations(client, &repo.id, object).await;
-    assert_eq!(notes["base"]["cached"], true);
+    assert_eq!(notes["base"]["cached"], kept);
     assert_eq!(notes["base"]["checks"][0]["name"], "suite");
     assert_eq!(exec.jobs_left(), 0, "the job's directory is removed");
     daemon.stop().await;
@@ -1965,7 +1988,9 @@ report = { format = "junit", path = "out.xml" }
     assert_eq!(object.behavior.as_ref().unwrap().tests, 0);
     let note = annotations(client, &repo.id, object).await["note"].clone();
     assert!(
-        note.as_str().unwrap().contains("check suite exited with 101"),
+        note.as_str()
+            .unwrap()
+            .contains("check suite exited with 101"),
         "{note}"
     );
     daemon.stop().await;
@@ -2119,5 +2144,41 @@ sleep 1
         "{:?}",
         changes(behavior)
     );
+    daemon.stop().await;
+}
+
+/// An executor whose sandbox cannot contain a check's processes (Seatbelt,
+/// `none`) claims no `behavioral-diff` job, so no process a tree leaves
+/// behind can reach a base run; bubblewrap's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_contained_sandbox_claims_behavioral_diffs() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[
+            ("reef-checks.toml", SUITE),
+            ("results.xml", &junit(&[("a", "pass")])),
+        ],
+    )
+    .await;
+    let child = commit_on(client, &repo.id, &base.commit_id, &[("x", "1")]).await;
+    let exec = executor_as(&daemon, client.clone(), "", false, false);
+    let contained = exec.ctx.backend.contains_processes();
+    assert_eq!(
+        serve::info(&exec.ctx)
+            .kinds
+            .iter()
+            .any(|k| k == reef_evidence::BEHAVIORAL_DIFF),
+        contained
+    );
+    let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+    let report = exec.once(Duration::from_secs(2)).await;
+    assert_eq!(report.is_some(), contained, "{report:?}");
+    if !contained {
+        assert_eq!(get(client, &job.job_id).await.state(), JobState::Queued);
+    }
     daemon.stop().await;
 }
