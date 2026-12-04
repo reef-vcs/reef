@@ -161,14 +161,31 @@ struct Changed {
     added: Vec<CommitId>,
     /// Commits visible before it and not after.
     removed: Vec<CommitId>,
-    /// `(remote, name, target after)` of the bookmarks it moved; remote
-    /// `None` for a local bookmark.
-    bookmarks: Vec<(Option<String>, String, RefTarget)>,
+    /// The bookmarks it moved.
+    bookmarks: Vec<MovedBookmark>,
     /// `(name, target after)` of the local tags it moved.
     tags: Vec<(String, RefTarget)>,
     /// `(workspace, working-copy commit after)` of the working copies it
     /// moved.
     working_copies: Vec<(String, CommitId)>,
+}
+
+/// A bookmark an operation moved.
+struct MovedBookmark {
+    /// `None` for a local bookmark.
+    remote: Option<String>,
+    name: String,
+    before: RefTarget,
+    after: RefTarget,
+}
+
+impl MovedBookmark {
+    /// `name`, or `name@remote`.
+    fn label(&self) -> String {
+        self.remote.as_ref().map_or(self.name.clone(), |remote| {
+            format!("{}@{remote}", self.name)
+        })
+    }
 }
 
 /// Refuses an operation [`Repo::revert_operation`] never reverts: the root,
@@ -311,9 +328,15 @@ async fn changed(head: &ReadonlyRepo, op: Operation) -> Result<Changed, UndoErro
         .collect::<BTreeSet<_>>()
     {
         let now = after_refs.get(key).copied().unwrap_or(&absent);
-        if before_refs.get(key).copied().unwrap_or(&absent) != now {
+        let was = before_refs.get(key).copied().unwrap_or(&absent);
+        if was != now {
             let (remote, name) = key;
-            bookmarks.push((remote.map(str::to_owned), (*name).to_owned(), now.clone()));
+            bookmarks.push(MovedBookmark {
+                remote: remote.map(str::to_owned),
+                name: (*name).to_owned(),
+                before: was.clone(),
+                after: now.clone(),
+            });
         }
     }
     let mut tags = Vec::new();
@@ -388,17 +411,14 @@ async fn moved_since(head: &ReadonlyRepo, changed: &Changed) -> Result<Option<St
     }
     let now = bookmarks_of(view.store_view());
     let absent = RefTarget::absent();
-    for (remote, name, target) in &changed.bookmarks {
+    for moved in &changed.bookmarks {
         if now
-            .get(&(remote.as_deref(), name.as_str()))
+            .get(&(moved.remote.as_deref(), moved.name.as_str()))
             .copied()
             .unwrap_or(&absent)
-            != target
+            != &moved.after
         {
-            let label = remote
-                .as_ref()
-                .map_or(name.clone(), |remote| format!("{name}@{remote}"));
-            return Ok(Some(format!("bookmark {label}")));
+            return Ok(Some(format!("bookmark {}", moved.label())));
         }
     }
     for (name, target) in &changed.tags {
@@ -444,24 +464,30 @@ fn index_error(error: impl std::error::Error + Send + Sync + 'static) -> UndoErr
     UndoError::Backend(BackendError::Other(error.into()))
 }
 
-/// The heads of the history an undo never moves at `head`, each with the
-/// bookmark that holds it: every side of each bookmark
-/// [`revset::trunk_names`] or `landings.destinations` names, local and on
-/// every remote (git's own refs aside), whether or not it is ahead of the
-/// local one; then each recorded landed head the index holds.
-async fn landed_heads(
-    head: &ReadonlyRepo,
-    landings: &Landings,
-) -> Result<Vec<(String, CommitId)>, UndoError> {
-    let view = head.view();
+/// The names of the bookmarks whose history an undo never moves:
+/// [`revset::trunk_names`], then `landings.destinations`.
+fn protected_names(head: &ReadonlyRepo, landings: &Landings) -> Vec<String> {
     let mut names = revset::trunk_names(head);
     for name in &landings.destinations {
         if !names.contains(name) {
             names.push(name.clone());
         }
     }
+    names
+}
+
+/// The heads of the history an undo never moves at `head`, each with the
+/// bookmark that holds it: every side of each of `names`, local and on
+/// every remote (git's own refs aside), whether or not it is ahead of the
+/// local one; then each recorded landed head the index holds.
+async fn landed_heads(
+    head: &ReadonlyRepo,
+    names: &[String],
+    landings: &Landings,
+) -> Result<Vec<(String, CommitId)>, UndoError> {
+    let view = head.view();
     let mut heads: Vec<(String, CommitId)> = Vec::new();
-    for name in &names {
+    for name in names {
         let name_ref = RefName::new(name);
         for id in view.get_local_bookmark(name_ref).adds().flatten() {
             heads.push((name.clone(), id.clone()));
@@ -489,22 +515,49 @@ async fn landed_heads(
     Ok(heads)
 }
 
-/// Refuses reverting `changed` when a commit it made visible is on a
-/// landed history at `head`: an ancestor of, or one of, the
-/// [`landed_heads`]. The revert would abandon or rewrite the commit and
-/// move the bookmark off what landed, or hide what a remote holds
-/// (S-348). Other bookmarks, a published review branch's, do not count.
-/// One evaluation of `added & ::heads`; naming the bookmark walks only on
-/// a refusal.
+/// Refuses reverting `changed` when it would take a landing back (S-348):
+/// when a protected bookmark ([`protected_names`], local or on a remote
+/// other than git's) it moved now holds a commit that is not under where
+/// it was before, so the revert would move the bookmark off it (a landing
+/// made outside Reef, such as `jj bookmark set main`); or when a commit it
+/// made visible is an ancestor of, or one of, the [`landed_heads`], so the
+/// revert would abandon or rewrite it and move a bookmark off what landed,
+/// or hide what a remote holds. Other bookmarks, a published review
+/// branch's, do not count. The second is one evaluation of
+/// `added & ::heads`; naming the bookmark walks only on a refusal.
 async fn refuse_landed(
     head: &ReadonlyRepo,
     changed: &Changed,
     landings: &Landings,
 ) -> Result<(), UndoError> {
+    let landed = |commit: &CommitId, bookmark: String| UndoError::Landed {
+        op: OperationIdHex::of(changed.op.id()),
+        commit: CommitIdHex::of(commit),
+        bookmark,
+    };
+    let names = protected_names(head, landings);
+    for moved in &changed.bookmarks {
+        if moved.remote.as_deref() == Some(GIT_REMOTE) || !names.contains(&moved.name) {
+            continue;
+        }
+        'held: for id in moved.after.adds().flatten() {
+            for was in moved.before.adds().flatten() {
+                if head
+                    .index()
+                    .is_ancestor(id, was)
+                    .await
+                    .map_err(index_error)?
+                {
+                    continue 'held;
+                }
+            }
+            return Err(landed(id, moved.label()));
+        }
+    }
     if changed.added.is_empty() {
         return Ok(());
     }
-    let heads = landed_heads(head, landings).await?;
+    let heads = landed_heads(head, &names, landings).await?;
     let ids: Vec<CommitId> = heads.iter().map(|(_, id)| id.clone()).collect();
     let under = ResolvedRevsetExpression::commits(changed.added.clone())
         .intersection(&ResolvedRevsetExpression::commits(ids).ancestors())
@@ -519,6 +572,7 @@ async fn refuse_landed(
     else {
         return Ok(());
     };
+    let mut holder = None;
     for (bookmark, id) in &heads {
         if head
             .index()
@@ -526,14 +580,14 @@ async fn refuse_landed(
             .await
             .map_err(index_error)?
         {
-            return Err(UndoError::Landed {
-                op: OperationIdHex::of(changed.op.id()),
-                commit: CommitIdHex::of(&commit),
-                bookmark: bookmark.clone(),
-            });
+            holder = Some(bookmark);
+            break;
         }
     }
-    Ok(())
+    // The evaluation found it under one of `heads`: refuse even if no
+    // single walk names which.
+    let bookmark = holder.or_else(|| heads.first().map(|(name, _)| name));
+    Err(landed(&commit, bookmark.cloned().unwrap_or_default()))
 }
 
 /// Plans reverting `op_id` at `head`: refuses an operation that is not
