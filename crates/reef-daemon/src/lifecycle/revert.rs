@@ -1,7 +1,9 @@
 //! A revert of landed work, proposed in the operation that makes it
 //! (R3.47, decision 7): the PROPOSED row names the change by the id the
 //! revert's plan drew, before the change exists, and takes its commit from
-//! the write (`record_in_write`). One undo takes both back.
+//! the write (`record_in_write`). One undo takes both back. The change is
+//! recorded as a revert first (`Db::record_revert`), so the gate knows it
+//! by its id across rewrites, undo and restarts.
 
 use std::sync::Arc;
 
@@ -74,6 +76,14 @@ pub async fn revert(
 ) -> Result<RevertOutcome, LifecycleError> {
     let state = Arc::clone(state);
     let repo = request.repo;
+    // Before the operation, so no revert exists that the gate does not
+    // know: a row whose operation never commits names no change.
+    state.db.record_revert(
+        repo,
+        &request.change_id.to_string(),
+        &request.destination,
+        &request.commits,
+    )?;
     tokio::spawn(async move { revert_inner(&state, request).await }.in_current_span())
         .await
         .map_err(|_| LifecycleError::Thread(RepoThreadError::Panicked { id: repo }))?

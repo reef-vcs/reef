@@ -572,7 +572,7 @@ impl Advise for IdentityError {
                     "The passkey's sign count did not go up, as a cloned authenticator's would not: check the passkey, and remove it if it is not yours alone."
                 }
                 "spent" => {
-                    "This passkey keeps no sign count, as synced passkeys do, and has approved this write already; run it in a terminal to do it again: `reef undo <op>`, `reef revert <commit>`."
+                    "This passkey keeps no sign count, as synced passkeys do, and approved this same undo or revert already, so its touch cannot make it a second time, even after the first was declined or undone. To make it again, run it in a terminal: `reef undo <op>`, `reef revert <commit>`; or revert from the page again once the destination has moved."
                 }
                 "passkey" => {
                     "Use a live passkey of the identity: `reef identity passkey list` lists them."

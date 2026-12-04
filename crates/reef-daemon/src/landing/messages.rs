@@ -47,6 +47,7 @@ pub fn reason_message(text: Option<&str>) -> v1::LandingReason {
         Some(Reason::Empty) => v1::LandingReason::Empty,
         Some(Reason::Alone) => v1::LandingReason::Alone,
         Some(Reason::Dependency) => v1::LandingReason::Dependency,
+        Some(Reason::Revert) => v1::LandingReason::Revert,
         None => v1::LandingReason::Unspecified,
     }
 }

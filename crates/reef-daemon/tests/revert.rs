@@ -13,11 +13,11 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use reef_api::v1::{
-    self, AddEvidenceRequest, CreateIdentityRequest, EditFilesRequest, ExplainChangesRequest,
-    FileEdit, GetChangeRequest, GetLandingRequest, IdentityKind as Kind, LandChangeRequest,
-    LandingOutcome as Outcome, LandingReason as Reason, LifecycleState as State,
-    ListOperationsRequest, ListProposalsRequest, OperationKind, RevertChangeRequest,
-    TransitionCause, TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
+    self, AddEvidenceRequest, CreateIdentityRequest, EditFilesRequest, FileEdit, GetChangeRequest,
+    GetLandingRequest, IdentityKind as Kind, LandChangeRequest, LandingOutcome as Outcome,
+    LandingReason as Reason, LifecycleState as State, ListOperationsRequest, ListProposalsRequest,
+    OperationKind, RevertChangeRequest, TransitionCause, TransitionChangeRequest,
+    UndoOperationRequest, edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
@@ -372,8 +372,10 @@ async fn a_revert_is_a_proposed_change_on_the_head() {
     daemon.stop().await;
 }
 
-// 44 (S-354): the revert lands only through the gate, and under
-// `[history] message = "summary"` its `This reverts commit` line survives.
+// 44 (S-354): the revert lands only through the gate: its tree's checks
+// are asked for as any change's are, and with them it still needs a
+// person's touch on its own commit (`passkeys::a_web_revert_lands_only_on_its_own_accept`
+// lands one).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revert_lands_only_through_the_gate() {
     let (daemon, repo) = fixture().await;
@@ -397,51 +399,22 @@ async fn a_revert_lands_only_through_the_gate() {
     assert_eq!(head_of(client, &repo.id, "main").await, a);
 
     add_test(client, &repo.id, &change.tree_id).await;
-    let landing = client
+    let blocked = client
         .land_change(land(&repo.id, &change.commit_id, 60_000))
         .await
         .unwrap()
         .landing
         .unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    let landed = landing.changes[0].landed_commit_id.clone();
-    assert_eq!(head_of(client, &repo.id, "main").await, landed);
-    let on_main = change_at(client, &repo.id, &landed).await;
+    assert_eq!(blocked.outcome(), Outcome::Blocked, "{blocked:#?}");
+    assert_eq!(blocked.reason(), Reason::Revert);
     assert!(
-        on_main
-            .description
-            .contains(&format!("This reverts commit {a}.")),
+        blocked
+            .message
+            .contains("main's reef-policy.toml pins none"),
         "{}",
-        on_main.description
+        blocked.message
     );
-    assert_eq!(file_at(client, &repo.id, "main", "a.txt").await, None);
-    let explained = client
-        .explain_changes(ExplainChangesRequest {
-            repo: repo.id.clone(),
-            change_ids: vec![change.change_id.clone()],
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        explained.changes[0].landing.as_ref().unwrap().id,
-        landing.id,
-        "{explained:#?}"
-    );
-    // Once landed (summarized, so the proposed commit was rewritten), the
-    // revert's own operation is not undone (S-348).
-    let undo = client
-        .undo_operation(UndoOperationRequest {
-            repo: repo.id.clone(),
-            operation_id: reverted.operation.unwrap().id,
-            ..UndoOperationRequest::default()
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        ["OPERATION_NOT_UNDOABLE", "OPERATION_SUPERSEDED"].contains(&reason(&undo).as_str()),
-        "{undo:?}"
-    );
-    assert_eq!(head_of(client, &repo.id, "main").await, landed);
+    assert_eq!(head_of(client, &repo.id, "main").await, a);
     daemon.stop().await;
 }
 
@@ -893,7 +866,13 @@ async fn the_newest_landings_revert_does_not_land_on_old_evidence() {
         .unwrap()
         .landing
         .unwrap();
-    assert_ne!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    assert_eq!(landing.outcome(), Outcome::Blocked, "{landing:#?}");
+    assert_eq!(landing.reason(), Reason::Revert);
+    assert_eq!(
+        landing.changes[0].evaluation.as_ref().unwrap().decision(),
+        v1::PolicyDecision::Allow,
+        "the old tree's checks still count"
+    );
     assert_eq!(head_of(client, &repo.id, "main").await, b);
     assert_eq!(
         file_at(client, &repo.id, "main", "security.txt")

@@ -26,6 +26,7 @@ pub(crate) mod instruct;
 pub mod messages;
 pub(crate) mod priority;
 pub(crate) mod push;
+mod revert;
 mod stack_input;
 mod touch;
 mod worker;
@@ -164,6 +165,9 @@ pub enum Reason {
     Alone,
     /// A change below it in its stack was declined or withdrawn (R3.11).
     Dependency,
+    /// It reverts landed work (R3.47), and no person's pinned touch is on
+    /// its own commit.
+    Revert,
 }
 
 impl Reason {
@@ -182,6 +186,7 @@ impl Reason {
             Reason::Empty => "empty",
             Reason::Alone => "alone",
             Reason::Dependency => "dependency",
+            Reason::Revert => "revert",
         }
     }
 
@@ -200,6 +205,7 @@ impl Reason {
             Reason::Empty,
             Reason::Alone,
             Reason::Dependency,
+            Reason::Revert,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == text)
@@ -1048,7 +1054,24 @@ pub(crate) async fn judge_with(
         base,
     });
     if judged.evaluation.decision == Decision::Allow {
-        return Ok(Verdict::Allow(judged));
+        let own = (
+            target.change.as_str(),
+            target.commit.as_str(),
+            judged.tree.as_deref(),
+        );
+        let Some(missing) =
+            revert::unaccepted(state, repo, own, judged.policy.bytes.as_deref()).await?
+        else {
+            return Ok(Verdict::Allow(judged));
+        };
+        return Ok(Verdict::Block {
+            reason: Reason::Revert,
+            message: revert::message(own.1, &target.bookmark, &missing),
+            destination: Some(preview.destination.as_str().to_owned()),
+            preview: Some(preview),
+            judged: Some(judged),
+            problem: None,
+        });
     }
     let message = policy_message(&judged.evaluation);
     Ok(Verdict::Block {
@@ -1522,6 +1545,9 @@ pub async fn land_change(
         person_request(&request),
     )
     .await
+        // A revert's stack is never landed unasked once its checks are in
+        // (R3.47): the gate answers now, with what it lacks.
+        && status.reason.as_deref() != Some(Reason::Revert.as_str())
     {
         return Ok(Landed::Waiting {
             status: Box::new(status),

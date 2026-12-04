@@ -252,9 +252,13 @@ service ChangeService {
   // commit, its change and the landing that landed it. With `propose`, the
   // change is proposed for the destination in the same operation, a
   // PROPOSED transition with cause REQUEST. One operation of kind REVERT,
-  // undoable as one. It lands only as any change does: LandChange, the
-  // automatic service, or a person's Accept, under the destination's
-  // policy. Moves no workspace and snapshots nothing. Not idempotent.
+  // undoable as one. The daemon knows the change as a revert by its id
+  // from then on. It lands only when a person asks (LandChange, or Accept),
+  // under the destination's policy, and only with a person's sign-off on
+  // its own commit approved by a passkey the destination pins, even when
+  // its tree passed before; the automatic service never lands it
+  // (LANDING_REASON_REVERT). Moves no workspace and snapshots nothing. Not
+  // idempotent.
   //
   // Through the web UI's listener, `propose` is set, `actor` is a person's,
   // and `presence` is a user-verified assertion by a live passkey of the

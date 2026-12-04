@@ -4056,10 +4056,46 @@ async fn file_on_main(client: &Client, repo: &str, path: &str) -> Option<String>
         .map(|read| String::from_utf8(read.content).unwrap())
 }
 
+/// Waits until `change`'s automatic status is `state`; that status.
+async fn status_until(
+    client: &Client,
+    repo: &str,
+    change: &v1::Change,
+    state: v1::AutomaticState,
+) -> v1::AutomaticStatus {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let found = automatic_status(client, repo, change).await;
+        if let Some(found) = &found
+            && found.state() == state
+        {
+            return found.clone();
+        }
+        assert!(Instant::now() < deadline, "never {state:?}: {found:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Asserts that `status` is a revert's wait for a person's touch.
+fn assert_needs_revert_touch(status: &v1::AutomaticStatus, change: &v1::Change) {
+    assert_eq!(status.state(), v1::AutomaticState::Needs, "{status:#?}");
+    assert_eq!(status.reason, "revert", "{status:#?}");
+    assert_eq!(
+        status
+            .missing
+            .iter()
+            .map(|need| (need.kind.as_str(), need.target.as_str()))
+            .collect::<Vec<_>>(),
+        [("signoff", "revert")]
+    );
+    assert_eq!(status.next.last(), Some(&change.commit_id), "{status:#?}");
+}
+
 // Review of #475, F1: a leaked web session with no passkey registers a
 // first one (S-348) and reverts the newest landing of a destination that
 // lands automatically. The revert's tree is the one before that landing,
-// whose checks passed, and still the service does not land it.
+// whose checks passed, and still the service does not land it: it waits
+// for a person's touch on the revert.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leaked_session_lands_no_revert_automatically() {
     let (daemon, repo) = fixture().await;
@@ -4098,6 +4134,13 @@ async fn a_leaked_session_lands_no_revert_automatically() {
         .change
         .unwrap();
     assert_eq!(settled(client, &repo.id, &change, &head).await, head);
+    let status = automatic_status(client, &repo.id, &change).await.unwrap();
+    assert_needs_revert_touch(&status, &change);
+    assert!(
+        status.message.contains("main's reef-policy.toml pins none"),
+        "{}",
+        status.message
+    );
     assert_eq!(
         file_on_main(client, &repo.id, "security.txt")
             .await
@@ -4107,11 +4150,22 @@ async fn a_leaked_session_lands_no_revert_automatically() {
     daemon.stop().await;
 }
 
+/// [`pinning`] with the landed descriptions summarized (R3.16).
+fn pinning_summarized(fingerprint: &str, origin: &str) -> String {
+    format!(
+        "{}\n[history]\nmessage = \"summary\"\n",
+        pinning(fingerprint, origin)
+    )
+}
+
 // Review of #475, F2: two web Accepts land two changes under a policy that
 // pins alice's passkey; the revert of the newest has the tree the first
-// Accept signed off. Asking to land it from the page without a new Accept
-// lands nothing.
+// Accept signed off. The page's landing request with no new Accept is
+// blocked; Accept on the revert lands it, and under `[history] message =
+// "summary"` its `This reverts commit` line survives. The landed revert's
+// own operation is not undone (S-348).
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one scenario, in order")]
 async fn a_web_revert_lands_only_on_its_own_accept() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
@@ -4125,7 +4179,7 @@ async fn a_web_revert_lands_only_on_its_own_accept() {
         "root()",
         &[(
             "reef-policy.toml",
-            &pinning(&registered.fingerprint, &page.site()),
+            &pinning_summarized(&registered.fingerprint, &page.site()),
         )],
     )
     .await;
@@ -4133,6 +4187,17 @@ async fn a_web_revert_lands_only_on_its_own_accept() {
     let mut head = base.commit_id.clone();
     for (path, text) in [("a.txt", "a\n"), ("security.txt", "fix\n")] {
         let change = commit_on(client, &repo.id, &head, &[(path, text)]).await;
+        let change = client
+            .describe_change(DescribeChangeRequest {
+                repo: repo.id.clone(),
+                revision: change.commit_id.clone(),
+                description: format!("Write {path}"),
+                ..DescribeChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .change
+            .unwrap();
         propose(client, &repo.id, &change).await;
         accept_signoff(client, &page, &repo.id, &change, &mut passkey).await;
         let landing = land_from_page(&page, &repo.id, &change).await.unwrap();
@@ -4140,6 +4205,119 @@ async fn a_web_revert_lands_only_on_its_own_accept() {
         head = main_of(client, &repo.id).await;
     }
     // The web UI's default identity reverts; alice signs off.
+    let mut mine = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut mine, "", None).await.unwrap();
+    let touch = assertion(
+        &mut mine,
+        &page.origin,
+        &revert_challenge(&repo.id, "main", &head, &head),
+    );
+    let reverted = page
+        .changes()
+        .revert_change(web_revert(&repo.id, &head, &head, Some(touch)))
+        .await
+        .unwrap()
+        .into_inner();
+    let change = reverted.change.unwrap();
+    let blocked = land_from_page(&page, &repo.id, &change).await.unwrap();
+    assert_eq!(blocked.outcome(), LandingOutcome::Blocked, "{blocked:#?}");
+    assert_eq!(blocked.reason(), LandingReason::Revert);
+    assert!(
+        blocked
+            .message
+            .contains("it has none: a sign-off on its tree from before the revert does not count"),
+        "{}",
+        blocked.message
+    );
+    assert_eq!(main_of(client, &repo.id).await, head);
+
+    accept_signoff(client, &page, &repo.id, &change, &mut passkey).await;
+    let landing = land_from_page(&page, &repo.id, &change).await.unwrap();
+    assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+    let landed = landing.changes[0].landed_commit_id.clone();
+    assert_eq!(main_of(client, &repo.id).await, landed);
+    assert_eq!(file_on_main(client, &repo.id, "security.txt").await, None);
+    let on_main = client
+        .get_change(GetChangeRequest {
+            repo: repo.id.clone(),
+            revision: landed.clone(),
+            skip_snapshot: true,
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert!(
+        on_main
+            .description
+            .contains(&format!("This reverts commit {head}.")),
+        "{}",
+        on_main.description
+    );
+    let explained = client
+        .explain_changes(v1::ExplainChangesRequest {
+            repo: repo.id.clone(),
+            change_ids: vec![change.change_id.clone()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        explained.changes[0].landing.as_ref().unwrap().id,
+        landing.id,
+        "{explained:#?}"
+    );
+    let undo = client
+        .undo_operation(UndoOperationRequest {
+            repo: repo.id.clone(),
+            operation_id: reverted.operation.unwrap().id,
+            ..UndoOperationRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        ["OPERATION_NOT_UNDOABLE", "OPERATION_SUPERSEDED"].contains(&undo.reason()),
+        "{undo:?}"
+    );
+    assert_eq!(main_of(client, &repo.id).await, landed);
+    daemon.stop().await;
+}
+
+/// A policy landing automatically, with no requirement, pinning alice's
+/// passkey `fingerprint` at `origin`.
+fn automatic_pinning(fingerprint: &str, origin: &str) -> String {
+    format!(
+        "version = 1\n\n[owners]\nidentities = [\"alice\"]\n\n[landing]\nchecks = \"proposal\"\nautomatic = true\n\n[passkeys]\nalice = [{{ fingerprint = \"{fingerprint}\", origin = \"{origin}\" }}]\n"
+    )
+}
+
+// R3.47 (review of #475, the user's decision of 2026-12-04): a revert never
+// lands automatically. On a destination that lands automatically, the
+// service waits for a person's touch on the revert, and once alice signs
+// it off it is ready, not queued: a person's request lands it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_revert_waits_for_a_persons_request() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    let registered = register(&page, &mut passkey, "alice", None).await.unwrap();
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[(
+            "reef-policy.toml",
+            &automatic_pinning(&registered.fingerprint, &page.site()),
+        )],
+    )
+    .await;
+    set_main(&repo, &base.commit_id).await;
+    let landed = commit_on(client, &repo.id, &base.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, &repo.id, &landed).await;
+    let head = main_moves(client, &repo.id, &base.commit_id).await;
+
     let mut mine = Authenticator::new(Algorithm::Es256);
     register(&page, &mut mine, "", None).await.unwrap();
     let touch = assertion(
@@ -4155,13 +4333,117 @@ async fn a_web_revert_lands_only_on_its_own_accept() {
         .into_inner()
         .change
         .unwrap();
-    let landed = land_from_page(&page, &repo.id, &change).await;
+    let status = status_until(client, &repo.id, &change, v1::AutomaticState::Needs).await;
+    assert_needs_revert_touch(&status, &change);
+    assert!(status.message.contains("it has none"), "{}", status.message);
+
+    accept_signoff(client, &page, &repo.id, &change, &mut passkey).await;
+    let status = status_until(client, &repo.id, &change, v1::AutomaticState::Ready).await;
+    assert_eq!(status.reason, "revert", "{status:#?}");
     assert!(
-        !landed
-            .as_ref()
-            .is_ok_and(|landing| landing.outcome() == LandingOutcome::Landed),
-        "{landed:#?}"
+        status
+            .message
+            .contains("a revert never lands automatically: a person lands it"),
+        "{}",
+        status.message
     );
     assert_eq!(main_of(client, &repo.id).await, head);
+
+    let landing = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+    assert_eq!(file_on_main(client, &repo.id, "a.txt").await, None);
+    daemon.stop().await;
+}
+
+// R3.47 (review of #475): a revert is known by its change, made without a
+// proposal (`reef revert` without `--propose`), proposed later, described
+// after a touch, across a restart. A touch on an earlier commit of it does
+// not count, even under R3.48's `from = "earlier"`, nor a touch on a
+// change above it, which lands it in a stack.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_needs_a_touch_on_its_own_commit() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    let registered = register(&page, &mut passkey, "alice", None).await.unwrap();
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[(
+            "reef-policy.toml",
+            &format!(
+                "{}\n[[transfer]]\nname = \"reviewed\"\nfrom = \"earlier\"\nkinds = [\"signoff\"]\n",
+                pinning(&registered.fingerprint, &page.site())
+            ),
+        )],
+    )
+    .await;
+    let head = commit_on(client, &repo.id, &base.commit_id, &[("a.txt", "a\n")]).await;
+    set_main(&repo, &head.commit_id).await;
+    let made = client
+        .revert_change(RevertChangeRequest {
+            repo: repo.id.clone(),
+            expected_destination_commit: head.commit_id.clone(),
+            commits: vec![head.commit_id.clone()],
+            ..RevertChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    propose(client, &repo.id, &made).await;
+    accept_signoff(client, &page, &repo.id, &made, &mut passkey).await;
+    let described = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: made.commit_id.clone(),
+            description: "Revert the config parser".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(described.tree_id, made.tree_id);
+    propose(client, &repo.id, &described).await;
+
+    // An agent's change above it, signed off: a touch on it is no touch on
+    // the revert below.
+    let above = commit_on(client, &repo.id, &described.commit_id, &[("b.txt", "b\n")]).await;
+    propose(client, &repo.id, &above).await;
+    accept_signoff(client, &page, &repo.id, &above, &mut passkey).await;
+    let stack = land_from_page(&page, &repo.id, &above).await.unwrap();
+    assert_eq!(stack.outcome(), LandingOutcome::Blocked, "{stack:#?}");
+    assert_eq!(stack.reason(), LandingReason::UnlandedParents, "{stack:#?}");
+
+    let daemon = daemon.restart().await;
+    let client = &daemon.client;
+    let blocked = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: described.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(blocked.outcome(), LandingOutcome::Blocked, "{blocked:#?}");
+    assert_eq!(blocked.reason(), LandingReason::Revert);
+    assert_eq!(main_of(client, &repo.id).await, head.commit_id);
     daemon.stop().await;
 }

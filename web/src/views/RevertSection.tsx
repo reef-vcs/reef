@@ -1,8 +1,9 @@
 // The landed pane's Revert (R3.47 PR 2): one passkey touch over the
 // repository, the destination, the head the page read and the commits, then
-// one RevertChange, which proposes the change it makes. It lands as any
-// change does: the destination's checks run, and landing it from here takes
-// the proposal page's Accept. Agent text is rendered as text (S-351).
+// one RevertChange, which proposes the change it makes. Its checks run, but
+// it never lands by itself: it lands only on a person's Accept on its own
+// proposal page, a second touch, even when its tree passed before (S-354).
+// Agent text is rendered as text (S-351).
 import { useState } from "react";
 import type { Connection } from "../api/connection";
 import { isSessionInvalid } from "../api/errors";
@@ -107,7 +108,7 @@ export function RevertSection({
         <Link to={proposalHref({ repo: params.repo, change: change.changeId })}>
           {subjectOf(change.description)}
         </Link>{" "}
-        for {label}. Its checks run now; open it to land it.
+        for {label}. Its checks run now; it lands only when you Accept it on its page.
       </p>
     ) : (
       <p role="status">Proposed the revert for {label}.</p>
@@ -174,8 +175,9 @@ export function RevertSection({
     body = (
       <>
         <p className="secondary">
-          A revert is a new change on {label} that takes these edits out. It is proposed, and lands
-          like any change: {label}&apos;s checks run, and landing it from here takes your sign-off.
+          A revert is a new change on {label} that takes these edits out. It is proposed and {label}
+          &apos;s checks run, but it never lands by itself: it lands only when you Accept it on its
+          page with a passkey {label} pins, even if its code passed before.
         </p>
         {busy && <p role="status">{STEP_WORDS[state.step]}</p>}
         {outcome}

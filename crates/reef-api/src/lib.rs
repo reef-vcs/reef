@@ -249,8 +249,9 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.48: PolicyTransferredEvidence.commit_id and edit,
     // PolicyEarlierVersion, PolicyEarlierRule, PolicyEvaluation.earlier.
     "5eebc3ee0e8eda739e982959af6760e833150bda8731b65ec918db9be2261420",
-    // R3.47 (PR 2): RevertChange, OPERATION_KIND_REVERT.
-    "995ef9eaf8ae62caa55297cefc906ef0f27a045792774e05ffc907bf3102915f",
+    // R3.47 (PR 2): RevertChange, OPERATION_KIND_REVERT,
+    // LANDING_REASON_REVERT.
+    "6c263d463a07d1dec23541f518fc8f226470857aa414cf157b7fcbe8d7079e5b",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

@@ -2,6 +2,7 @@
 //! destination's head that takes landed commits out, proposed for it with
 //! `--propose`; it lands as any change does.
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use reef_api::error as reason;
@@ -55,7 +56,7 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     let scope = scope::resolve(ctx, &args.scope).await?;
     let advice = AdviceCtx::new(&scope);
     let destination = args.to.clone().unwrap_or_default();
-    let commit_of = |revision: String| async {
+    let read = |revision: String| async {
         ctx.call(ctx.client.get_change(GetChangeRequest {
             repo: scope.repo_id.clone(),
             workspace: scope.workspace_id(),
@@ -64,12 +65,13 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
             ..GetChangeRequest::default()
         }))
         .await
-        .map_err(|error| advice.refine(error))
-        .map(|read| {
-            read.change
-                .map(|change| change.commit_id)
-                .unwrap_or_default()
-        })
+        .map(|read| read.change.unwrap_or_default())
+    };
+    let commit_of = |revision: String| async {
+        read(revision)
+            .await
+            .map_err(|error| advice.refine(error))
+            .map(|change| change.commit_id)
     };
     let head = match args.expected_head {
         Some(head) => head,
@@ -82,9 +84,22 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
         // tag of that name would win over it.
         if is_full_id(revision) {
             commits.push(revision.clone());
-        } else {
-            commits.push(Box::pin(commit_of(revision.clone())).await?);
+            continue;
         }
+        let named = Box::pin(commit_of(revision.clone())).await?;
+        // A bookmark or tag named like a commit prefix wins over it as a
+        // revision: refuse rather than revert what the name points at.
+        if is_hex(revision)
+            && let Ok(prefixed) = Box::pin(read(format!("commit_id({revision})"))).await
+            && prefixed.commit_id != named
+        {
+            return Err(CliError::Usage(ambiguous(
+                revision,
+                &named,
+                &prefixed.commit_id,
+            )));
+        }
+        commits.push(named);
     }
     let response = Box::pin(ctx.call(ctx.client.revert_change(RevertChangeRequest {
         repo: scope.repo_id.clone(),
@@ -99,15 +114,48 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     .await
     .map_err(|error| conflicted(&advice, error, &destination, &commits))?;
     let reverted = Reverted::from(&response);
-    ctx.out.done(&reverted, &line(&reverted))
+    let mut text = line(&reverted);
+    if !ctx.out.is_json() {
+        for commit in &reverted.reverted_commit_ids {
+            let subject = Box::pin(read(format!("commit_id({commit})")))
+                .await
+                .map(|change| change.description)
+                .unwrap_or_default();
+            let _ = write!(text, "\n  {} {}", short(commit), subject_of(&subject));
+        }
+    }
+    ctx.out.done(&reverted, &text)
+}
+
+/// Lowercase hex digits only: text a commit id prefix may be.
+fn is_hex(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The refusal for a revision that names one commit as a bookmark or tag
+/// and another as a commit id prefix.
+fn ambiguous(revision: &str, named: &str, prefixed: &str) -> String {
+    format!(
+        "{revision} names two commits: a bookmark or tag of that name points at {}, and it is a prefix of commit {}; name the commit to revert by its full id",
+        short(named),
+        short(prefixed)
+    )
+}
+
+/// A description's first line, or `(no description)`.
+fn subject_of(description: &str) -> &str {
+    match description.lines().next().map(str::trim_end) {
+        Some(line) if !line.is_empty() => line,
+        _ => "(no description)",
+    }
 }
 
 /// A full commit id in lowercase hex: SHA-1's 40 digits or SHA-256's 64.
 fn is_full_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64)
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    matches!(text.len(), 40 | 64) && is_hex(text)
 }
 
 /// A revert that conflicts: the daemon's hint, and `next` a workspace on
@@ -209,6 +257,23 @@ mod tests {
             line(&reverted(2, None)),
             "Reverted 2 commits as zyxwvutsrqpo; propose it with `reef propose zyxwvutsrqpo`."
         );
+    }
+
+    // Review of #475, F4: a bookmark named like a prefix is refused, naming
+    // both commits.
+    #[test]
+    fn a_name_and_a_prefix_of_two_commits_is_refused() {
+        let refused = ambiguous("336e084291b7", &"ab".repeat(20), &"33".repeat(20));
+        assert_eq!(
+            refused,
+            "336e084291b7 names two commits: a bookmark or tag of that name points at abababababab, and it is a prefix of commit 333333333333; name the commit to revert by its full id"
+        );
+        assert!(is_hex("336e08"));
+        assert!(!is_hex("main"));
+        assert!(!is_hex(""));
+        assert!(!is_hex("336E08"));
+        assert_eq!(subject_of("Fix the parser\n\nBody"), "Fix the parser");
+        assert_eq!(subject_of(""), "(no description)");
     }
 
     #[test]

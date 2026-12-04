@@ -49,6 +49,7 @@ mod provenance;
 mod reclaims;
 mod remote_tokens;
 mod repositories;
+mod reverts;
 mod stores;
 pub(crate) mod workspace_disk;
 mod workspaces;
@@ -111,7 +112,7 @@ pub use lifecycle::{
 /// `0032_paired_devices` (R3.40), `0033_landing_priority` (R3.21),
 /// `0036_explain_indexes` (R3.37; `0034` and `0035` are the sibling tickets'
 /// slots), `0038_compute_charges` (R3.20), `0039_assignment_web_session`
-/// (R3.35) and `0040_job_base` (R3.22).
+/// (R3.35), `0040_job_base` (R3.22) and `0041_reverts` (R3.47).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -240,6 +241,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0040_job_base",
         include_str!("migrations/0040_job_base.sql"),
     ),
+    ("0041_reverts", include_str!("migrations/0041_reverts.sql")),
 ];
 
 /// The schema version (`user_version`) of a fully migrated database: the
@@ -1033,7 +1035,8 @@ mod tests {
                 "0036_explain_indexes",
                 "0038_compute_charges",
                 "0039_assignment_web_session",
-                "0040_job_base"
+                "0040_job_base",
+                "0041_reverts"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1097,7 +1100,8 @@ mod tests {
                 "0036_explain_indexes",
                 "0038_compute_charges",
                 "0039_assignment_web_session",
-                "0040_job_base"
+                "0040_job_base",
+                "0041_reverts"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

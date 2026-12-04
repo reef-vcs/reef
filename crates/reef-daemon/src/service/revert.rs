@@ -84,11 +84,19 @@ async fn read(
                 })
             })
             .map(|landing| (landing.row.id, landing.row.operation_id));
+        let group = match landing.as_ref().and_then(|(_, op)| op.as_deref()) {
+            Some(op) => state
+                .db
+                .landed_by_operation(target.repo.id, op)
+                .map_err(status)?,
+            None => 0,
+        };
         commits.push(Reverted {
             commit,
             change,
             description,
             landing,
+            group,
         });
     }
     Ok(Read {

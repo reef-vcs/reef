@@ -4,7 +4,7 @@
 // refused for later work and never offered for a landing; and a revert of a
 // landing from the landed history, landed through the gate (R3.47 PR 2).
 import { addPasskey, Authenticator, webAuthn } from "./passkey";
-import { describe, land, policy, proposedChange, reverseHex } from "./history";
+import { describe, land, landPolicy, policy, proposedChange } from "./history";
 import { expect, noSidewaysScroll, test } from "./reef";
 
 test.use({ policy: { text: policy } });
@@ -100,8 +100,6 @@ test("land a revert from the landed history", async ({ page, reef, browserName }
     browserName !== "chromium",
     "passkeys need a virtual authenticator, which only Chromium's CDP WebAuthn domain gives Playwright",
   );
-  await land(reef, "parse", "config.txt", "Parse the config");
-  await land(reef, "retry", "fetch.txt", "Retry the fetch");
   const session = await reef.session();
   const { url } = session;
   const cdp = await webAuthn(page);
@@ -109,7 +107,13 @@ test("land a revert from the landed history", async ({ page, reef, browserName }
   await page.goto(session.sessionUrl);
   await expect.poll(() => new URL(page.url()).hash).toBe("");
   await page.goto(`${url}passkeys`);
-  await addPasskey(page, reef.identity, "Virtual Touch ID");
+  const card = await addPasskey(page, reef.identity, "Virtual Touch ID");
+  // A revert lands only on a touch of a passkey main pins (S-354).
+  await card.getByRole("button", { name: "Confirm a passkey to pin" }).click();
+  const pins = (await card.locator("pre").textContent()) ?? "";
+  await landPolicy(reef, `${policy(reef.identity)}\n${pins}`);
+  await land(reef, "parse", "config.txt", "Parse the config");
+  await land(reef, "retry", "fetch.txt", "Retry the fetch");
 
   const list = page.locator(".landed-list");
   const revert = page.getByRole("region", { name: "Revert" });
@@ -124,10 +128,8 @@ test("land a revert from the landed history", async ({ page, reef, browserName }
   await expect(page).toHaveURL(new RegExp(`/proposals/${hex}$`));
   await expect(page.getByText('Revert "Parse the config"').first()).toBeVisible();
   await expect(page.getByText("config.txt").first()).toBeVisible();
-  const landed = (await reef.reef(["land", reverseHex(hex), "--repo", reef.repo])) as {
-    outcome: string;
-  };
-  expect(landed.outcome).toBe("landed");
+  await page.getByRole("button", { name: /^Accept/ }).click();
+  await expect(page.getByRole("status")).toHaveText(/^Signed off and (queued to land|landed)/);
   await page.goBack();
   await expect(list.locator(".inbox-row .name-link").first()).toHaveText(
     'Revert "Parse the config"',

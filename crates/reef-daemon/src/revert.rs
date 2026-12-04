@@ -24,6 +24,9 @@ pub struct Reverted {
     /// operation; `None` for a commit that reached the destination outside
     /// Reef.
     pub landing: Option<(String, Option<String>)>,
+    /// How many changes that landing's operation landed: its group; 0 when
+    /// not known.
+    pub group: usize,
 }
 
 /// A revert's description, `commits` newest first: git's `Revert "…"` and
@@ -54,7 +57,10 @@ pub fn description(commits: &[Reverted]) -> String {
                 .copied()
                 .flatten()
                 .is_some_and(|first| operations.iter().all(|op| *op == Some(first)));
-            let mut text = if together {
+            let group = all.iter().map(|commit| commit.group).max().unwrap_or(0);
+            let mut text = if together && group > all.len() {
+                format!("Revert {} of {group} changes landed together\n", all.len())
+            } else if together {
                 format!("Revert {} changes landed together\n", all.len())
             } else {
                 format!("Revert {} commits\n", all.len())
@@ -177,6 +183,7 @@ mod tests {
             change: n.to_string().repeat(32),
             description: description.to_owned(),
             landing: landing.map(|(id, op)| (id.to_owned(), op.map(str::to_owned))),
+            group: 0,
         }
     }
 
@@ -222,6 +229,18 @@ mod tests {
         let one = text.find(&"a".repeat(40)).unwrap();
         assert!(two < one, "newest first: {text}");
         assert!(text.contains("landed by Reef as lnd_1."));
+        let part = together
+            .clone()
+            .map(|commit| Reverted { group: 3, ..commit });
+        assert!(
+            description(&part).starts_with("Revert 2 of 3 changes landed together\n\n"),
+            "{}",
+            description(&part)
+        );
+        let whole = together
+            .clone()
+            .map(|commit| Reverted { group: 2, ..commit });
+        assert!(description(&whole).starts_with("Revert 2 changes landed together\n\n"));
 
         let apart = [
             commit('b', "Two", Some(("lnd_2", Some("op2")))),

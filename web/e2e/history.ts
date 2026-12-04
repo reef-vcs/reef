@@ -57,6 +57,30 @@ export async function land(
   return landed;
 }
 
+/** Lands `text` as main's policy, with the owner's sign-off the policy before it asks. */
+export async function landPolicy(reef: Reef, text: string): Promise<void> {
+  const [ws] = reef.workspaces;
+  if (!ws) throw new Error("setup made no workspace");
+  const commit = await reef.edit(ws, { "reef-policy.toml": text });
+  await reef.reef([
+    "evidence",
+    "add",
+    "--repo",
+    reef.repo,
+    "-r",
+    commit,
+    "--kind",
+    "signoff",
+    "--result",
+    "pass",
+    "--actor",
+    "human",
+  ]);
+  await reef.reef(["propose", commit, "--repo", reef.repo, "-m", "ready"]);
+  const landed = (await reef.reef(["land", commit, "--repo", reef.repo])) as { outcome: string };
+  expect(landed.outcome, "the policy landed").toBe("landed");
+}
+
 /** `reef describe` of `ws` as an agent; the describe's operation id. */
 export async function describe(reef: Reef, wsId: string, words: string): Promise<string> {
   const described = (await reef.reef(["describe", "--workspace", wsId, "-m", words], {
@@ -65,11 +89,6 @@ export async function describe(reef: Reef, wsId: string, words: string): Promise
   const id = described.operation?.id ?? "";
   expect(id, "reef describe printed its operation").toMatch(/^[0-9a-f]{128}$/);
   return id;
-}
-
-/** A change id in hex as jj's reverse hex, which `reef` revisions take. */
-export function reverseHex(hex: string): string {
-  return hex.replace(/[0-9a-f]/g, (digit) => "zyxwvutsrqponmlk"[parseInt(digit, 16)] ?? digit);
 }
 
 /** The change hex a proposal link names. */

@@ -755,6 +755,23 @@ fn advice_for(landing: &Landing) -> Advice {
         (Some("unavailable" | "checks"), Some(batch)) => {
             Advice::run(words, ["reef", "landing", "batch", batch])
         }
+        (Some("revert"), _) if !landing.changes.is_empty() => Advice::run(
+            words,
+            [
+                "reef",
+                "evidence",
+                "add",
+                "--kind",
+                "signoff",
+                "--result",
+                "pass",
+                "--actor",
+                "human",
+                "--verified",
+                "-r",
+                landing.changes[0].queued_commit_id.as_str(),
+            ],
+        ),
         (Some("empty"), _) if !landing.changes.is_empty() => Advice::run(
             words,
             [
@@ -790,6 +807,7 @@ fn next_words(landing: &Landing) -> String {
         Some("unlanded_parents") => "A change below it in its stack did not land (its landing names it): fix that one, propose the stack again (`reef propose`), then land it again.".to_owned(),
         Some("dependency") => "A change below it in its stack was declined or withdrawn (its message names it and the `reef rebase` that moves this change off it): move it off, or withdraw it.".to_owned(),
         Some("alone") => "It changes reef-policy.toml or reef-checks.toml, which lands on its own: once the changes below it have landed, propose it again (`reef propose`) and land it.".to_owned(),
+        Some("revert") => "It reverts landed work, so it lands only when a person asks, with their sign-off on its own commit approved by a passkey the destination's reef-policy.toml pins, even when its tree passed before (its message says what is missing): Accept it in the web UI (`reef ui`), or sign it off here with your passkey, then land it again.".to_owned(),
         Some("amended") => "The change moved since it was proposed: `reef propose` it again, then land.".to_owned(),
         Some("destination") => "The destination bookmark is gone or conflicted: fix it, or propose for another with `reef propose --to`.".to_owned(),
         Some("busy") => "The destination kept moving: land again.".to_owned(),

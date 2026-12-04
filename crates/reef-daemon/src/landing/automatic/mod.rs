@@ -931,7 +931,8 @@ async fn pass(state: &Arc<AppState>, repo: RepoId) -> Result<bool, String> {
     for (change, status) in &mut statuses {
         let (destination, automatic) = onto.get(change.as_str()).copied().unwrap_or_default();
         destination.clone_into(&mut status.destination);
-        status.automatic = automatic;
+        // A stack with a revert lands only on a person's request (R3.47).
+        status.automatic = automatic && status.reason.as_deref() != Some(Reason::Revert.as_str());
     }
     let instruct = state.automatic.set(&state.presence, repo, &statuses);
     for (change, status) in instruct {

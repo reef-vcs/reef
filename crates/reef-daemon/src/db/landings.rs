@@ -607,6 +607,22 @@ impl Db {
         }
     }
 
+    /// How many changes the landing operation `operation` landed: a group
+    /// landed together (R3.47).
+    pub fn landed_by_operation(&self, repo: RepoId, operation: &str) -> Result<usize, DbError> {
+        self.with(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM landings l
+                 JOIN landing_changes c ON c.repo_id = l.repo_id AND c.landing_id = l.id
+                 WHERE l.repo_id = ?1 AND l.operation_id = ?2 AND l.outcome = 'landed'
+                   AND c.landed_commit IS NOT NULL",
+                params![repo, operation],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+    }
+
     /// The queued landing of `change`, if any.
     pub fn open_landing_of(
         &self,

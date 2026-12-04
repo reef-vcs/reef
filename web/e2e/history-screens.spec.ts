@@ -4,7 +4,7 @@
 // not part of CI's pass.
 import type { Page } from "@playwright/test";
 import { addPasskey, Authenticator, webAuthn } from "./passkey";
-import { describe, land, policy, proposedChange, reverseHex } from "./history";
+import { describe, land, landPolicy, policy, proposedChange } from "./history";
 import { expect, noSidewaysScroll, test } from "./reef";
 
 test.skip(
@@ -87,7 +87,7 @@ test("the history views' screens", async ({ page, reef }) => {
   await shoot(page, "undo-no-passkey");
 
   await page.goto(`${url}passkeys`);
-  await addPasskey(page, reef.identity, "Virtual Touch ID");
+  const card = await addPasskey(page, reef.identity, "Virtual Touch ID");
   await page.goto(activity(d1));
   const button = undo.getByRole("button", { name: "Undo with a passkey" });
   await expect(button).toBeVisible();
@@ -108,6 +108,12 @@ test("the history views' screens", async ({ page, reef }) => {
   await expect(undo.getByText(/^Not undone from here/)).toBeVisible();
   await shoot(page, "undo-landing");
 
+  // A revert lands only on a touch of a passkey main pins (S-354).
+  await page.goto(`${url}passkeys`);
+  await card.getByRole("button", { name: "Confirm a passkey to pin" }).click();
+  const pins = (await card.locator("pre").textContent()) ?? "";
+  await landPolicy(reef, `${policy(reef.identity)}\n${pins}`);
+
   const revert = page.getByRole("region", { name: "Revert" });
   await page.goto(landed);
   await page.getByRole("link", { name: "Retry the fetch" }).click();
@@ -120,12 +126,13 @@ test("the history views' screens", async ({ page, reef }) => {
   await shoot(page, "revert-done");
 
   const link = revert.getByRole("link", { name: 'Revert "Retry the fetch"' });
-  const hex = await proposedChange(link);
+  await proposedChange(link);
   await link.click();
   await expect(page.getByText('Revert "Retry the fetch"').first()).toBeVisible();
   await shoot(page, "revert-proposal");
 
-  await reef.reef(["land", reverseHex(hex), "--repo", reef.repo]);
+  await page.getByRole("button", { name: /^Accept/ }).click();
+  await expect(page.getByRole("status")).toHaveText(/^Signed off and (queued to land|landed)/);
   await page.goto(landed);
   await expect(page.locator(".landed-list .inbox-row .name-link").first()).toHaveText(
     'Revert "Retry the fetch"',
