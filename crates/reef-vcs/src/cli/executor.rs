@@ -141,6 +141,33 @@ fn refused(error: reef_executor::Error) -> CliError {
     }
 }
 
+/// The kinds an executor claims here and those it does not, with why;
+/// refused when it would claim none.
+fn claimable(
+    config: &Config,
+    backend: &Backend,
+) -> Result<(Vec<String>, BTreeMap<String, String>), CliError> {
+    let (kinds, not_claimed) = serve::kinds(config, backend);
+    if kinds.is_empty() {
+        let why: Vec<String> = not_claimed
+            .iter()
+            .map(|(kind, why)| format!("{kind}: {why}"))
+            .collect();
+        return Err(CliError::Refused {
+            kind: ErrorKind::Unavailable,
+            message: if why.is_empty() {
+                "this executor claims no kind: it has no checks of its own and does not read the tree's".into()
+            } else {
+                format!("this executor claims no kind here ({})", why.join("; "))
+            },
+            advice: Some(reef_error::Advice::hint(
+                "Add a kind it can claim to [repository] kinds or [[check]] in executor.toml, or run it on Linux with bubblewrap for behavioral-diff.",
+            )),
+        });
+    }
+    Ok((kinds, not_claimed))
+}
+
 async fn serve_jobs(global: &Global, out: &Out, args: RunArgs) -> Result<(), CliError> {
     let state_dir = global.state_dir()?;
     let config = Config::locate(args.config.as_deref(), &state_dir).map_err(refused)?;
@@ -166,6 +193,7 @@ async fn serve_jobs(global: &Global, out: &Out, args: RunArgs) -> Result<(), Cli
     } else {
         backend.self_test().map_err(refused)?;
     }
+    let (kinds, not_claimed) = claimable(&config, &backend)?;
     let token = match &args.token_file {
         Some(path) => Some(read_token(path)?),
         None => None,
@@ -198,10 +226,10 @@ async fn serve_jobs(global: &Global, out: &Out, args: RunArgs) -> Result<(), Cli
     });
     out.note(&format!(
         "reef executor: {name} claiming {} in sandbox {}",
-        context.kinds().join(", "),
+        kinds.join(", "),
         context.backend.kind()
     ));
-    for (kind, why) in serve::kinds(&context.config, &context.backend).1 {
+    for (kind, why) in not_claimed {
         out.note(&format!("reef executor: not claiming {kind}: {why}"));
     }
     let printer = out.clone();

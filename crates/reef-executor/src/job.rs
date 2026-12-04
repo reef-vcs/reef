@@ -476,7 +476,7 @@ pub(crate) struct Side<'a> {
     pub(crate) tmp: PathBuf,
     /// Its git tree id, `REEF_CHECK_TREE`.
     pub(crate) tree_id: &'a str,
-    /// Whether it is the base: its logs are `NNN-base-<check>.log` and its
+    /// Whether it is the base: its logs are `base/NNN-<check>.log` and its
     /// files `base/<path>`.
     pub(crate) base: bool,
 }
@@ -504,9 +504,11 @@ impl<'a> Side<'a> {
         }
     }
 
+    /// The name a check's log is uploaded under: `base/NNN-<check>.log` on
+    /// the base, so no file of the tree's can take it.
     fn log_name(&self, serial: usize, check: &str) -> String {
-        let prefix = if self.base { "base-" } else { "" };
-        format!("{serial:03}-{prefix}{check}.log")
+        let prefix = if self.base { "base/" } else { "" };
+        format!("{prefix}{serial:03}-{check}.log")
     }
 
     /// The name a file at `relative` is uploaded under, in a pair of
@@ -715,7 +717,7 @@ async fn run_check(
         env,
     };
     let log_name = side.log_name(serial, &check.name);
-    let log = dir.join("out").join(&log_name);
+    let log = dir.join("out").join(log_name.replace('/', "-"));
     let started = SystemTime::now();
     let ran = match ctx.backend.command(&policy, &planned.argv) {
         Ok(command) => {

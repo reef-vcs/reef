@@ -26,7 +26,7 @@ use reef_evidence::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, Network};
 use crate::declare::{self, PairPlan, TreeChecks};
 use crate::job::{Runner, Side, Step, lost_claim, upload};
 use crate::junit::{self, Outcomes};
@@ -670,8 +670,15 @@ async fn base_outcomes(
             .map(str::to_owned),
     };
     // A check with a cache shares it with earlier trees' code, so no base
-    // run of the job from then on is kept for other jobs (S-341).
+    // run of the job from then on is kept for other jobs; nor is one whose
+    // check shared the host's network with other jobs' running checks
+    // (S-341).
+    let shared_network = gathered
+        .base_runs
+        .iter()
+        .any(|r| r.planned.network == Network::Full);
     if !base.cached_check_ran
+        && !shared_network
         && let Err(error) = cache.put_async(&key, &run).await
     {
         tracing::warn!(%error, "keeping a base tree's outcomes");

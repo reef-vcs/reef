@@ -1582,7 +1582,7 @@ async fn a_behavioral_diff_end_to_end() {
         object
             .artifacts
             .iter()
-            .any(|a| a.name.ends_with("-base-suite.log"))
+            .any(|a| a.name.starts_with("base/") && a.name.ends_with("-suite.log"))
     );
     let notes = annotations(client, &repo.id, object).await;
     assert_eq!(notes["base"]["cached"], false);
@@ -2179,6 +2179,98 @@ async fn only_a_contained_sandbox_claims_behavioral_diffs() {
     assert_eq!(report.is_some(), contained, "{report:?}");
     if !contained {
         assert_eq!(get(client, &job.job_id).await.state(), JobState::Queued);
+    }
+    daemon.stop().await;
+}
+
+/// A process a check starts in its own session, with its working
+/// directory outside the job, ends with the check only where the sandbox
+/// contains processes (bubblewrap): that is what lets an executor claim
+/// `behavioral-diff`. Elsewhere it survives (the escape S-341 names).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_s_processes_end_with_it_only_in_a_containing_sandbox() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let marker = format!("reefescape{}", std::process::id());
+    let _reaper = Reaper(marker.clone());
+    let own = format!(
+        r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "escape"
+kind = "test"
+run = ["sh", "-c", "perl -MPOSIX -e 'fork and exit; setsid(); chdir q(/); open STDIN, q(</dev/null); open STDOUT, q(>/dev/null); open STDERR, q(>/dev/null); $0 = q({marker}); sleep 60'; sleep 1"]
+"#
+    );
+    let change = commit_on(client, &repo.id, "root()", &[("x", "1")]).await;
+    let exec = executor_as(&daemon, client.clone(), &own, false, false);
+    client
+        .submit_job(SubmitJobRequest {
+            repo: repo.id.clone(),
+            source: Some(submit_job_request::Source::Revision(
+                change.commit_id.clone(),
+            )),
+            kinds: vec!["test".to_owned()],
+            duplicate: true,
+            ..SubmitJobRequest::default()
+        })
+        .await
+        .unwrap();
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(report.pass, 1, "{report:?}");
+    let alive = || {
+        std::process::Command::new("pgrep")
+            .args(["-f", &marker])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while alive() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        alive(),
+        !exec.ctx.backend.contains_processes(),
+        "sandbox {}",
+        exec.ctx.backend.kind()
+    );
+    daemon.stop().await;
+}
+
+/// A base run that used a `network = "full"` check shared the host's
+/// network with other jobs' running checks, so it is never kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_run_on_the_host_network_is_never_kept() {
+    let (daemon, repo) = fixture_with(|_| {}).await;
+    let client = &daemon.client;
+    let own = r#"
+[repository]
+checks = "deny"
+[[check]]
+name = "suite"
+kind = "test"
+network = "full"
+run = ["sh", "-c", "cp results.xml report.xml"]
+report = { format = "junit", path = "report.xml" }
+"#;
+    let base = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[("results.xml", &junit(&[("a", "pass")]))],
+    )
+    .await;
+    let exec = executor(&daemon, client.clone(), own, false);
+    for n in 0..2 {
+        let child = commit_on(client, &repo.id, &base.commit_id, &[("x", &n.to_string())]).await;
+        let job = behavioral(client, &repo.id, &child.commit_id, &[]).await;
+        let report = exec.once(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(report.pass, 1, "{report:?}");
+        let object = &objects_of(client, &repo.id, &job.job_id).await[0];
+        let notes = annotations(client, &repo.id, object).await;
+        assert_eq!(notes["base"]["cached"], false, "job {n}");
     }
     daemon.stop().await;
 }
