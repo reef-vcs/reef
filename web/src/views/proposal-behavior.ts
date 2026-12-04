@@ -86,12 +86,13 @@ export function changeWords(change: EvidenceTestChange): string {
   return words[change.after] ?? "changed";
 }
 
-// Controls and format characters (the direction controls among them), line
-// and paragraph separators, every space but U+0020, the default-ignorable
-// code points (fillers, variation selectors, U+034F), and every combining
-// mark after the second in a run.
+// Controls, format characters (the direction controls among them),
+// unassigned and private-use code points, line and paragraph separators,
+// every space but U+0020, the default-ignorable code points (fillers,
+// variation selectors, U+034F), U+2800 and U+FFFC, which draw blank, and
+// every nonspacing or enclosing mark after the second in a run.
 const HIDDEN =
-  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}|(?<=\p{M}{2})\p{M}/gu;
+  /[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\uFFFC]|(?! )\p{Zs}|(?<=[\p{Mn}\p{Me}]{2})[\p{Mn}\p{Me}]/gu;
 
 /**
  * A test name with what a reader could not see, or what draws outside its
@@ -101,8 +102,9 @@ const HIDDEN =
  * that follow, such as "now fails". WebKit breaks the line at U+2028, which
  * lets a name draw a second result of its own. A no-break or ideographic
  * space looks like U+0020, so only U+0020 stays a space. A stack of
- * combining marks paints over the counts and the rows around it; Thai and
- * Vietnamese need no more than two in a run.
+ * combining marks paints over the counts and the rows around it, and a
+ * third mark already rises out of its line, so a third mark in Myanmar or
+ * pointed Hebrew shows as an escape too. Spacing marks do not stack.
  */
 export function shownName(name: string): string {
   return name.replace(HIDDEN, (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`);

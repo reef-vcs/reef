@@ -137,7 +137,8 @@ describe("shownName", () => {
   it("shows invisible characters as escapes, so a look-alike name differs from the removed one", () => {
     const hidden = [
       0x200b, 0x200d, 0x2060, 0xfeff, 0xad, 0x34f, 0xe0061, 0x115f, 0x1160, 0x3164, 0xffa0, 0x3000,
-      0xa0, 0xfff9, 0x206a, 0x180e, 0xfe0f, 0x0a,
+      0xa0, 0xfff9, 0x206a, 0x180e, 0xfe0f, 0x0a, 0xe000, 0xf0000, 0x378, 0xfdd0, 0xffff, 0x2800,
+      0xfffc,
     ];
     for (const point of hidden) {
       const hex = point.toString(16).toUpperCase();
@@ -146,9 +147,12 @@ describe("shownName", () => {
     expect(shownName("parser tests unicode")).toBe("parser tests unicode");
   });
 
-  it("shows combining marks after the second in a run as escapes, keeping Thai and Vietnamese", () => {
+  it("shows nonspacing marks after the second in a run as escapes, not spacing marks", () => {
     expect(shownName("helper\u030D\u0352\u0346\u030D")).toBe("helper\u030D\u0352\\u{346}\\u{30D}");
-    expect(shownName("e\u0323\u0302::kiểm_tra::กิ่ง")).toBe("e\u0323\u0302::kiểm_tra::กิ่ง");
+    for (const name of ["e\u0323\u0302::kiểm_tra", "กิ่ง", "नमस्ते", "العَرَبِيَّة", "ကြို"]) {
+      expect(shownName(name)).toBe(name);
+    }
+    expect(shownName("ကြို့")).toBe("ကြို\\u{1037}");
   });
 });
 

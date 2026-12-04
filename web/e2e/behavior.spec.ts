@@ -244,7 +244,9 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   // only when the area it paints holds the name.
   const sentence = page.getByText(/^Against the change's parent: 1 newly failing, 1 removed,/);
   const row = page.getByRole("listitem").filter({ has: sentence });
-  const names = row.getByRole("list", { name: "Test outcome changes" });
+  // By its tag: a hidden list leaves the accessibility tree.
+  const names = row.locator("ul");
+  await expect(names).toHaveAccessibleName("Test outcome changes");
   await expect(row.getByText("and 1 more in its report")).toBeVisible();
   const shot = async () => {
     const box = await row.boundingBox();
@@ -256,11 +258,16 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   for (const [scheme, width] of VIEWS) {
     await page.emulateMedia({ colorScheme: scheme });
     await page.setViewportSize({ width, height: 900 });
+    const where = `${scheme}-${String(width)}`;
     const drawn = await shot();
-    await names.evaluate((list) => (list.style.opacity = "0"));
+    await names.evaluate((list) => (list.style.visibility = "hidden"));
     const hidden = await shot();
-    await names.evaluate((list) => (list.style.opacity = ""));
-    expect(drawn.equals(hidden), `${scheme} ${String(width)}`).toBe(true);
+    await names.evaluate((list) => (list.style.visibility = ""));
+    if (!drawn.equals(hidden)) {
+      await writeFile(testInfo.outputPath(`row-drawn-${where}.png`), drawn);
+      await writeFile(testInfo.outputPath(`row-hidden-${where}.png`), hidden);
+    }
+    expect(drawn.equals(hidden), where).toBe(true);
   }
 
   await screenshots(page, (name) => testInfo.outputPath(name), "hostile");
