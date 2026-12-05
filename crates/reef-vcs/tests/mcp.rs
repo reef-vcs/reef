@@ -675,6 +675,36 @@ async fn reads() {
     assert!(shown["effects"].is_object(), "{shown}");
 }
 
+// R3.26: `undo_operation` of another workspace's operation is a tool error
+// carrying the daemon's hint and next.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_refuses_another_workspaces_operation() {
+    let (daemon, repo) = fixture().await;
+    let mut root = server(&daemon, &repo.root).await;
+    let a = create(&mut root).await;
+    let b = create(&mut root).await;
+    write(&a, "a.txt", "one\n");
+    let snapshot = root
+        .ok("snapshot_workspace", json!({"workspace": id(&a)}))
+        .await;
+    let op = snapshot["operation"]["id"].as_str().unwrap();
+
+    let mut mcp = server(&daemon, &path(&b)).await;
+    let error = mcp.err("undo_operation", json!({"operation_id": op})).await;
+    assert_eq!(error["reason"], "OPERATION_NOT_OWNED", "{error}");
+    assert_eq!(error["metadata"]["owner"], "workspace", "{error}");
+    assert_eq!(error["metadata"]["workspace_id"], id(&a));
+    assert!(
+        error["hint"].as_str().unwrap().contains("not yours"),
+        "{error}"
+    );
+    assert_eq!(
+        &error["next"].as_array().unwrap()[..3],
+        [json!("reef"), json!("ask"), json!("--reason")],
+        "{error}"
+    );
+}
+
 // 10
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_return_the_workspace() {

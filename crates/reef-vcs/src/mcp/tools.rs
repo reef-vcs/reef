@@ -1754,7 +1754,8 @@ tool!(undo_operation, args::UndoOperation, |call, args| {
             workspace: scope.workspace_id(),
             operation_id: args.operation_id,
             presence: None,
-            actor: v1::TransitionActor::Unspecified.into(),
+            // An MCP call is an agent's (R3.26).
+            actor: v1::TransitionActor::Agent.into(),
         }))
         .await?;
     let workspace = workspace_after(ctx, scope.workspace_ref()).await;

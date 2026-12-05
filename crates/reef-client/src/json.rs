@@ -4155,6 +4155,9 @@ pub struct Undone {
     pub snapshot: Option<Operation>,
     /// The operation undone, in full.
     pub undone_operation_id: String,
+    /// The changes built on it that the undo rebased, keeping their ids and
+    /// their own diffs (R3.26); empty when none.
+    pub dependents: Vec<UndoneDependent>,
     /// The scope's workspace afterwards; `null` in repository scope.
     pub workspace: Option<Workspace>,
 }
@@ -4169,7 +4172,43 @@ impl Undone {
             operation: operation(response.operation.as_ref()),
             snapshot: operation(response.snapshot.as_ref()),
             undone_operation_id: response.undone_operation_id.clone(),
+            dependents: response
+                .dependents
+                .iter()
+                .map(UndoneDependent::from)
+                .collect(),
             workspace,
+        }
+    }
+}
+
+/// A change the undo rebased because it was built on what it took back
+/// (R3.26).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct UndoneDependent {
+    /// The change, in hex.
+    pub change_id: String,
+    /// The nearest change the undone operation wrote, below it, in hex.
+    pub below_change_id: String,
+    /// Its commit before the undo.
+    pub from_commit_id: String,
+    /// Its commit after it.
+    pub to_commit_id: String,
+    /// It no longer applies: jj's conflict in `to_commit_id`.
+    pub conflicted: bool,
+    /// It got an UNDONE_OPERATION conflict (false: the caller's own).
+    pub marked: bool,
+}
+
+impl From<&v1::UndoneDependent> for UndoneDependent {
+    fn from(dependent: &v1::UndoneDependent) -> Self {
+        Self {
+            change_id: dependent.change_id.clone(),
+            below_change_id: dependent.below_change_id.clone(),
+            from_commit_id: dependent.from_commit_id.clone(),
+            to_commit_id: dependent.to_commit_id.clone(),
+            conflicted: dependent.conflicted,
+            marked: dependent.marked,
         }
     }
 }

@@ -22,6 +22,7 @@ use tokio::time::Instant;
 use super::advice::AdviceCtx;
 use super::changes::{note_divergence, short, workspace_after};
 use super::log::LOG_LIMIT;
+use super::proposal::{ActorArg, declared_actor};
 use super::render_vcs::{OpLine, OpLines, OpShow};
 use super::repo::missing;
 use super::scope::{self, AtArgs, ScopeArgs, workspace_arg};
@@ -191,6 +192,9 @@ pub(crate) struct UndoArgs {
     /// The operation to undo (id or unique prefix; `reef op log` lists them).
     #[arg(value_name = "OP")]
     operation: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -263,7 +267,7 @@ pub(crate) async fn undo(ctx: &Ctx, args: UndoArgs) -> Result<(), CliError> {
             workspace: scope.workspace_id(),
             operation_id: operation,
             presence: None,
-            actor: v1::TransitionActor::Unspecified.into(),
+            actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         }))
         .await
         .map_err(|error| advice.refine(error))?;

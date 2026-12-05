@@ -692,6 +692,40 @@ async fn undo() {
     );
 }
 
+// R3.26: `reef undo` from a harness's session is an agent's, so another
+// workspace's operation is refused with the hint and the ask; `--actor
+// human` succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_refuses_another_workspaces_operation() {
+    let (daemon, repo) = fixture().await;
+    let a = create(&daemon, &repo).await;
+    let b = create(&daemon, &repo).await;
+    write(&a, "a.txt", "one\n");
+    let op = daemon
+        .client
+        .snapshot_workspace("", &a.id, "")
+        .await
+        .unwrap()
+        .operation
+        .unwrap()
+        .id;
+
+    let mut harness = reef(&daemon, &path(&b));
+    harness.env("AI_AGENT", "claude");
+    let output = run(harness, &["undo", &op]).await;
+    let error = failed(&output, 7, "OPERATION_NOT_OWNED");
+    assert_eq!(error["metadata"]["owner"], "workspace", "{error}");
+    assert_eq!(error["metadata"]["workspace_id"], a.id.as_str());
+    assert!(
+        error["hint"].as_str().unwrap().contains("not yours"),
+        "{error}"
+    );
+    assert_eq!(next_of(&error)[..2], ["reef", "ask"]);
+
+    let undone = ok(&daemon, &path(&b), &["undo", &op, "--actor", "human"]).await;
+    assert_eq!(undone["undone_operation_id"], op.as_str());
+}
+
 // 10
 #[tokio::test(flavor = "multi_thread")]
 async fn op_log_and_show() {
