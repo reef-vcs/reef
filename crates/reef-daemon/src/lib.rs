@@ -55,6 +55,7 @@ pub mod symbols;
 pub mod test_changes;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod undo;
 pub mod watcher;
 pub mod web;
 pub(crate) mod work;

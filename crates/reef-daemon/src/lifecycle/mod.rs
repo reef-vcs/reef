@@ -1388,6 +1388,19 @@ fn plan_member(
     }))
 }
 
+/// Whether a call is a person's: through the web UI, or declaring `human`,
+/// or declaring nothing with no agent name, the same rule as
+/// [`Requester::is_person`](crate::landing::Requester) (R3.21). `actor` is
+/// the resolved actor, a remote call's already an agent's.
+pub(crate) fn person_caller(actor: Option<Actor>, agent: Option<&str>, web: bool) -> bool {
+    let actor = actor.unwrap_or(if agent.is_some() {
+        Actor::Agent
+    } else {
+        Actor::Human
+    });
+    web || actor == Actor::Human
+}
+
 /// The parts of a call's marked agent (`oplog::unmark`) a row records: the
 /// agent, the remote token's name, and the web UI session.
 pub(crate) fn caller_parts(
