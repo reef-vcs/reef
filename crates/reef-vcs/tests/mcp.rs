@@ -189,7 +189,7 @@ async fn handshake_and_tools() {
     let diff = tools.iter().find(|t| t["name"] == "get_diff").unwrap();
     assert_eq!(
         diff["inputSchema"]["properties"]["format"]["enum"],
-        json!(["summary", "stat", "hunks", "symbols"]),
+        json!(["summary", "stat", "hunks", "symbols", "tests"]),
         "{diff}"
     );
     let bytes = serde_json::to_vec(&listed["result"]).unwrap().len();
@@ -234,9 +234,11 @@ async fn handshake_and_tools() {
     // agent cannot ask why a line exists except through `jj file annotate`
     // at the root, and needs six reads for what one answers. Its `until`
     // and opt-in `text` (so the tool does not return a file's lines unless
-    // asked) took it to 27,355. Raising it again needs the same argument in
-    // that ticket's brief.
-    assert!(bytes <= 27_400, "tools/list is {bytes} bytes");
+    // asked) took it to 27,355. R3.23's `tests` format took it to 27,412:
+    // without it an MCP agent reviewing a change cannot see the assertions
+    // it removes without paging every test file's hunks. Raising it again
+    // needs the same argument in that ticket's brief.
+    assert!(bytes <= 27_460, "tools/list is {bytes} bytes");
 }
 
 // 3
@@ -599,6 +601,11 @@ async fn reads() {
         // One page: no token (brief, ADR 0045).
         assert!(diff.get("next_page_token").is_none(), "{diff}");
     }
+    // R3.23: the test report rides on the usual diff, whose files are the
+    // page's.
+    let tests = mcp.ok("get_diff", json!({"format": "tests"})).await;
+    assert!(tests["tests"]["files_total"].is_u64(), "{tests}");
+    assert_eq!(tests["files"].as_array().unwrap().len(), 1, "{tests}");
     let absolute = path(&created).join("src/read.txt").display().to_string();
     let only = mcp.ok("get_diff", json!({"paths": [absolute]})).await;
     assert_eq!(only["files"].as_array().unwrap().len(), 1, "{only}");

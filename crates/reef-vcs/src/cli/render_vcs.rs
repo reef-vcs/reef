@@ -315,6 +315,12 @@ pub(crate) struct DiffText {
     /// `--symbols`: each file's symbol changes instead of its lines.
     #[serde(skip)]
     pub(crate) symbols: bool,
+    /// `--tests`: the diff's test changes instead of its files.
+    #[serde(skip)]
+    pub(crate) tests: bool,
+    /// The revision `--test-policy` named, or `trunk()`.
+    #[serde(skip)]
+    pub(crate) policy_revision: String,
     /// The request named the operation read at (`--at-op`, `--at`), so the
     /// text names it first. A diff carries no operation time, and `git
     /// apply` skips the line.
@@ -326,6 +332,9 @@ impl TextRender for DiffText {
     fn render(&self, w: &mut dyn Write) -> io::Result<()> {
         if self.named && !self.diff.at_operation.is_empty() {
             at_operation_line(w, &self.diff.at_operation, None)?;
+        }
+        if self.tests {
+            return test_changes(w, &self.diff, &self.policy_revision);
         }
         if self.symbols {
             return symbol_diff(w, &self.diff, self.format == DiffFormat::Stat);
@@ -361,6 +370,204 @@ impl TextRender for DiffText {
             }
         }
         Ok(())
+    }
+}
+
+/// `reef diff --tests`: each test file, its removed assertions and added
+/// skips, then the totals and the policy that named test paths (R3.23).
+fn test_changes(w: &mut dyn Write, diff: &Diff, revision: &str) -> io::Result<()> {
+    let Some(tests) = &diff.tests else {
+        return writeln!(w, "no test changes were read");
+    };
+    if tests.diff_too_large {
+        return writeln!(
+            w,
+            "more than 1,000 files differ; name paths to narrow the diff"
+        );
+    }
+    for file in &tests.files {
+        test_file(w, file)?;
+    }
+    writeln!(w, "{}", test_summary(tests))?;
+    writeln!(w, "{}", test_policy_words(tests, revision))
+}
+
+/// One test file's line, then its listed removed assertions and skips.
+fn test_file(w: &mut dyn Write, file: &reef_client::json::TestFileChange) -> io::Result<()> {
+    let mut line = format!("{:<8}  {}", test_kind_words(file), file.path);
+    let counts = match (file.lines_added, file.lines_removed) {
+        (0, 0) => String::new(),
+        (added, 0) => format!("  +{added}"),
+        (0, removed) => format!("  -{removed}"),
+        (added, removed) => format!("  +{added} -{removed}"),
+    };
+    line.push_str(&counts);
+    match file.source.as_deref() {
+        Some("convention") => {
+            let pattern = file.pattern.as_deref().unwrap_or("");
+            let _ = write!(line, "  convention {pattern}");
+        }
+        Some("policy") => {
+            let name = file.pattern.as_deref().unwrap_or("");
+            let _ = write!(line, "  policy {name}");
+        }
+        _ => {}
+    }
+    if let Some(why) = test_scan_words(file.scan.as_deref()) {
+        let _ = write!(line, "  {why}");
+    }
+    if file.moved_out {
+        line.push_str("  moved out of the test paths");
+    }
+    writeln!(w, "{line}")?;
+    for assertion in &file.removed_assertions {
+        writeln!(
+            w,
+            "  {:<17}  {}:{}  {}{}",
+            "removed assertion",
+            file.path,
+            assertion.line,
+            assertion.text,
+            if assertion.cut { "…" } else { "" }
+        )?;
+    }
+    for skip in &file.skips {
+        writeln!(
+            w,
+            "  {:<17}  {}:{}  {}{}",
+            test_line_words(skip.kind.as_deref()),
+            file.path,
+            skip.line,
+            skip.text,
+            if skip.cut { "…" } else { "" }
+        )?;
+    }
+    Ok(())
+}
+
+/// The report's totals, and what was not read, by pattern.
+fn test_summary(tests: &reef_client::json::TestChanges) -> String {
+    let mut counts = Vec::new();
+    for (count, word) in [
+        (tests.added, "added"),
+        (tests.modified, "modified"),
+        (tests.deleted, "deleted"),
+        (tests.renamed, "renamed"),
+        (tests.inline, "inline"),
+    ] {
+        if count > 0 {
+            counts.push(format!("{count} {word}"));
+        }
+    }
+    let counts = if counts.is_empty() {
+        "no test file changed".to_owned()
+    } else {
+        counts.join(", ")
+    };
+    let mut summary = if tests.files_total == 0 {
+        "no test file or inline test changed".to_owned()
+    } else {
+        format!("{} ({})", plural_of(tests.files_total, "test file"), counts)
+    };
+    let removed = match tests.assertions_removed {
+        0 => "no assertion removed".to_owned(),
+        1 => "1 assertion removed".to_owned(),
+        n => format!("{n} assertions removed"),
+    };
+    let _ = write!(summary, ": {removed}");
+    if tests.assertions_added == 1 {
+        summary.push_str(", 1 added");
+    } else if tests.assertions_added > 1 {
+        let _ = write!(summary, ", {} added", tests.assertions_added);
+    }
+    if tests.skips_added == 1 {
+        summary.push_str(", 1 skip added");
+    } else if tests.skips_added > 1 {
+        let _ = write!(summary, ", {} skips added", tests.skips_added);
+    }
+    summary.push_str(", by pattern");
+    if tests.not_scanned > 0 {
+        let _ = write!(summary, "; {} not read", tests.not_scanned);
+    }
+    if tests.inline_unread > 0 {
+        let _ = write!(
+            summary,
+            "; {} not read for inline tests",
+            plural_of(tests.inline_unread, "Rust file")
+        );
+    }
+    summary
+}
+
+/// The policy that named test paths, and whether it loaded.
+fn test_policy_words(tests: &reef_client::json::TestChanges, revision: &str) -> String {
+    let Some(policy) = tests.policy.as_ref() else {
+        return "test paths: conventions".to_owned();
+    };
+    let short = policy
+        .commit_id
+        .get(..8)
+        .unwrap_or(policy.commit_id.as_str());
+    let mut line = "test paths: conventions".to_owned();
+    match policy.state.as_deref() {
+        Some("loaded") => {
+            let _ = write!(
+                line,
+                " and the policy's {} at {short}",
+                policy.entries.join(", ")
+            );
+        }
+        Some("no_policy") => {
+            let _ = write!(line, "; {revision} {short} has no reef-policy.toml");
+        }
+        Some("no_entries") => {
+            let _ = write!(line, "; {revision} {short}'s policy names no test paths");
+        }
+        Some("invalid") => {
+            let _ = write!(line, "; {revision} {short}'s policy does not load");
+        }
+        _ => {}
+    }
+    line
+}
+
+fn test_kind_words(file: &reef_client::json::TestFileChange) -> String {
+    if file.source.as_deref() == Some("inline") {
+        return "inline".to_owned();
+    }
+    let from = file.old_path.as_deref().unwrap_or("");
+    match file.kind.as_deref() {
+        Some("added") => "added".to_owned(),
+        Some("deleted") => "deleted".to_owned(),
+        Some("renamed") => format!("renamed from {from}"),
+        Some("copied") => format!("copied from {from}"),
+        _ => "modified".to_owned(),
+    }
+}
+
+fn test_scan_words(scan: Option<&str>) -> Option<&'static str> {
+    match scan {
+        Some("too_large") => Some("not read: over 1 MiB"),
+        Some("binary") => Some("not read: binary"),
+        Some("not_a_file") => Some("not read: not a file"),
+        Some("cut") => Some("not read: read limit reached"),
+        Some("no_rules") => Some("no assertion patterns for this language"),
+        _ => None,
+    }
+}
+
+fn test_line_words(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("only") => "focus added",
+        _ => "skip added",
+    }
+}
+
+fn plural_of(count: u32, one: &str) -> String {
+    if count == 1 {
+        format!("{count} {one}")
+    } else {
+        format!("{count} {one}s")
     }
 }
 
@@ -889,6 +1096,8 @@ mod tests {
                 diff: Diff::from(&diff),
                 format,
                 symbols: false,
+                tests: false,
+                policy_revision: "trunk()".to_owned(),
                 named: false,
             })
         };
@@ -972,6 +1181,8 @@ mod tests {
                 diff: Diff::from(&diff),
                 format,
                 symbols,
+                tests: false,
+                policy_revision: "trunk()".to_owned(),
                 named,
             })
         };
