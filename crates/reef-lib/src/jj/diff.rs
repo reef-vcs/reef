@@ -378,7 +378,8 @@ pub(crate) fn materialize_options(
     })
 }
 
-fn lines_of(bytes: &[u8]) -> u32 {
+/// Lines in `bytes`: newlines, plus one for a last line without one.
+pub fn lines_of(bytes: &[u8]) -> u32 {
     u32::try_from(bytes.split_inclusive(|b| *b == b'\n').count()).unwrap_or(u32::MAX)
 }
 
@@ -484,6 +485,15 @@ fn compare(diff: &mut FileDiffInfo, old: &[u8], new: &[u8], options: &DiffOption
     }
 }
 
+/// The lines that differ between two ranges (R3.23).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangedLines {
+    /// The old side's changed lines, 0-based file lines, in order.
+    pub old: Vec<u32>,
+    /// The new side's changed lines, 0-based file lines, in order.
+    pub new: Vec<u32>,
+}
+
 /// One definition's lines against another's (R2.15's symbol diff).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RangeDiff {
@@ -526,6 +536,30 @@ fn line_slice<'a>(bytes: &'a [u8], lines: &std::ops::Range<u32>) -> &'a [u8] {
     &bytes[start..end]
 }
 
+/// The changed lines of lines `old_lines` of `old` against lines
+/// `new_lines` of `new` (0-based, end exclusive; an empty range is an
+/// absent side), as 0-based file lines, each side in order (R3.23).
+pub fn changed_lines(
+    old: &[u8],
+    old_lines: std::ops::Range<u32>,
+    new: &[u8],
+    new_lines: std::ops::Range<u32>,
+) -> ChangedLines {
+    let (old_slice, new_slice) = (line_slice(old, &old_lines), line_slice(new, &new_lines));
+    let mut out = ChangedLines::default();
+    let (mut old_at, mut new_at) = (old_lines.start, new_lines.start);
+    for hunk in diff_by_line([old_slice, new_slice], &LineCompareMode::Exact).hunks() {
+        let (o, n) = (lines_of(hunk.contents[0]), lines_of(hunk.contents[1]));
+        if hunk.kind == DiffHunkKind::Different {
+            out.old.extend(old_at..old_at + o);
+            out.new.extend(new_at..new_at + n);
+        }
+        old_at += o;
+        new_at += n;
+    }
+    out
+}
+
 /// Lines `old_lines` of `old` against lines `new_lines` of `new` (0-based,
 /// end exclusive; an empty range is an absent side), with `options`'
 /// context and per-file cuts. The hunks number file lines, so they agree
@@ -537,20 +571,15 @@ pub fn range_diff(
     new_lines: std::ops::Range<u32>,
     options: &DiffOptions,
 ) -> RangeDiff {
+    let changed = changed_lines(old, old_lines.clone(), new, new_lines.clone());
     let (old_slice, new_slice) = (line_slice(old, &old_lines), line_slice(new, &new_lines));
-    let mut out = RangeDiff::default();
-    let (mut old_at, mut new_at) = (old_lines.start, new_lines.start);
-    for hunk in diff_by_line([old_slice, new_slice], &LineCompareMode::Exact).hunks() {
-        let (o, n) = (lines_of(hunk.contents[0]), lines_of(hunk.contents[1]));
-        if hunk.kind == DiffHunkKind::Different {
-            out.removed += o;
-            out.added += n;
-            out.changed_old.extend(old_at..old_at + o);
-            out.changed_new.extend(new_at..new_at + n);
-        }
-        old_at += o;
-        new_at += n;
-    }
+    let mut out = RangeDiff {
+        removed: to_u32(changed.old.len()),
+        added: to_u32(changed.new.len()),
+        changed_old: changed.old,
+        changed_new: changed.new,
+        ..RangeDiff::default()
+    };
     let mut file = FileDiffInfo::default();
     let options = DiffOptions {
         format: DiffFormat::Hunks,
@@ -908,6 +937,41 @@ mod tests {
         let got = range_diff(new, 1..3, b"", 0..0, &options(3));
         assert_eq!((got.added, got.removed), (0, 2));
         assert_eq!(got.hunks[0].lines, "-def g():\n-    pass\n");
+    }
+
+    /// Test 1 of R3.23: `changed_lines` is `range_diff`'s changed lines,
+    /// and their lengths its counts, over whole files and a sub-range.
+    #[test]
+    fn changed_lines_agree_with_range_diff() {
+        type Case = (
+            &'static [u8],
+            &'static [u8],
+            std::ops::Range<u32>,
+            std::ops::Range<u32>,
+        );
+        let cases: [Case; 4] = [
+            // A line edited.
+            (b"a\nb\nc\n", b"a\nB\nc\n", 0..3, 0..3),
+            // Lines inserted at the start.
+            (b"a\nb\n", b"x\na\nb\n", 0..2, 0..3),
+            // An absent side.
+            (b"", b"x\ny\n", 0..0, 0..2),
+            // One sub-range.
+            (
+                b"a\nb\ndef f():\n    x = 1\n    return x\nz\n",
+                b"a\nb\nc\ndef f():\n    x = 2\n    return x\nz\n",
+                2..5,
+                3..6,
+            ),
+        ];
+        for (old, new, old_lines, new_lines) in cases {
+            let changed = changed_lines(old, old_lines.clone(), new, new_lines.clone());
+            let diff = range_diff(old, old_lines, new, new_lines, &options(3));
+            assert_eq!(changed.old, diff.changed_old);
+            assert_eq!(changed.new, diff.changed_new);
+            assert_eq!(to_u32(changed.old.len()), diff.removed);
+            assert_eq!(to_u32(changed.new.len()), diff.added);
+        }
     }
 
     #[test]
