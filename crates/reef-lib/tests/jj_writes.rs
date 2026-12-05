@@ -850,6 +850,26 @@ async fn undo_today_refuses_a_rebased_change_written_since() {
     }
 }
 
+// R3.26: an undo's operation records who undid it and on whose authority.
+#[tokio::test]
+async fn an_undo_records_who_undid_it() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
+    fx.commit(tx, "setup").await;
+    let described = fx.describe(&a, "renamed").await.unwrap();
+    let undo = meta(OpKind::Undo).undo(oplog::UndoAttr::new("agent", "own"));
+    fx.repo
+        .revert_operation(&described.op_id, &undo, &Landings::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fx.attributes().get(oplog::ATTR_UNDO).map(String::as_str),
+        Some(r#"{"format":1,"actor":"agent","scope":"own"}"#)
+    );
+}
+
 // 7
 #[tokio::test]
 #[allow(

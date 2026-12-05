@@ -17,6 +17,7 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoaderError};
 use jj_lib::transaction::{Transaction, TransactionCommitError};
+use serde::{Deserialize, Serialize};
 
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -311,6 +312,59 @@ pub const ATTR_BATCH: &str = "reef.batch";
 /// [`AssignmentRecord`](super::assignment::AssignmentRecord) as compact
 /// JSON.
 pub const ATTR_CONFLICT: &str = "reef.conflict";
+/// The attribute recording who undid an operation and on whose authority
+/// (R3.26): an [`UndoAttr`] as compact JSON, format 1.
+pub const ATTR_UNDO: &str = "reef.undo";
+
+/// An operation's [`ATTR_UNDO`] value (R3.26): the format, the actor and
+/// the scope of the undo. PR 2 adds the record's id and the dependents it
+/// rebased. Unknown keys are ignored, and another format is unreadable, as
+/// for [`LifecycleRecord`](super::lifecycle::LifecycleRecord).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoAttr {
+    /// 1.
+    pub format: u32,
+    /// Who undid it: `human` or `agent`.
+    pub actor: String,
+    /// On whose authority: `own` (its own operation) or `person` (a
+    /// person's undo).
+    pub scope: String,
+}
+
+impl UndoAttr {
+    /// The format this build reads and writes.
+    pub const FORMAT: u32 = 1;
+
+    /// With `actor` and `scope`, in format 1.
+    pub fn new(actor: impl Into<String>, scope: impl Into<String>) -> UndoAttr {
+        UndoAttr {
+            format: Self::FORMAT,
+            actor: actor.into(),
+            scope: scope.into(),
+        }
+    }
+
+    /// `self` as the attribute's value.
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The attribute's value, or `None` when it is not format 1 (another
+    /// tool wrote it, or a later Reef), which is logged.
+    pub fn decode(value: &str) -> Option<UndoAttr> {
+        match serde_json::from_str::<UndoAttr>(value) {
+            Ok(attr) if attr.format == Self::FORMAT => Some(attr),
+            Ok(attr) => {
+                tracing::debug!(format = attr.format, "an undo record of another format");
+                None
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "an unreadable undo record");
+                None
+            }
+        }
+    }
+}
 
 /// Separates an agent from the remote token it carries; see
 /// [`RemoteToken::mark`].
@@ -540,6 +594,9 @@ pub struct OpMeta {
     /// [`ATTR_CONFLICT`]: the assignment events it announces (R3.27);
     /// empty for none.
     pub conflict_events: Vec<super::assignment::AssignmentNotice>,
+    /// [`ATTR_UNDO`]: who undid an operation and on whose authority
+    /// (R3.26); `None` for an operation that is not an undo.
+    pub undo: Option<UndoAttr>,
 }
 
 impl OpMeta {
@@ -557,6 +614,7 @@ impl OpMeta {
             comment_events: Vec::new(),
             batch: None,
             conflict_events: Vec::new(),
+            undo: None,
         }
     }
 
@@ -578,6 +636,13 @@ impl OpMeta {
     #[must_use]
     pub fn agent(mut self, agent: impl Into<String>) -> OpMeta {
         self.agent = Some(agent.into());
+        self
+    }
+
+    /// With [`ATTR_UNDO`].
+    #[must_use]
+    pub fn undo(mut self, undo: UndoAttr) -> OpMeta {
+        self.undo = Some(undo);
         self
     }
 
@@ -632,6 +697,9 @@ impl OpMeta {
                 ATTR_CONFLICT.to_owned(),
                 super::assignment::AssignmentRecord::encode(&self.conflict_events),
             );
+        }
+        if let Some(undo) = &self.undo {
+            tx.set_attribute(ATTR_UNDO.to_owned(), undo.encode());
         }
     }
 
@@ -1588,6 +1656,44 @@ mod tests {
         let fin = format!("reef: final snapshot of workspace {ID} (released)");
         let mark = is_reef_snapshot(&in_workspace(&fin, true, &name)).unwrap();
         assert_eq!(mark.kind, SnapshotMarkKind::Final);
+    }
+
+    #[test]
+    fn undo_attribute_encodes_format_one() {
+        let attr = UndoAttr::new("agent", "own");
+        assert_eq!(
+            attr.encode(),
+            r#"{"format":1,"actor":"agent","scope":"own"}"#
+        );
+        assert_eq!(UndoAttr::decode(&attr.encode()), Some(attr.clone()));
+        // Unknown keys are ignored, so PR 2's id and dependents do not make
+        // this build refuse a newer record.
+        assert_eq!(
+            UndoAttr::decode(
+                r#"{"format":1,"actor":"human","scope":"person","id":"und_0123456789abcdef"}"#
+            ),
+            Some(UndoAttr::new("human", "person"))
+        );
+        // Another format, or nonsense, reads as none.
+        assert_eq!(
+            UndoAttr::decode(r#"{"format":2,"actor":"agent","scope":"own"}"#),
+            None
+        );
+        assert_eq!(UndoAttr::decode("not json"), None);
+    }
+
+    #[test]
+    fn op_meta_carries_the_undo_attribute() {
+        let meta = OpMeta::new(OpKind::Undo, "test: undo").undo(UndoAttr::new("agent", "own"));
+        assert_eq!(
+            meta.undo,
+            Some(UndoAttr {
+                format: 1,
+                actor: "agent".to_owned(),
+                scope: "own".to_owned(),
+            })
+        );
+        assert_eq!(OpMeta::new(OpKind::Undo, "test: undo").undo, None);
     }
 
     #[test]
