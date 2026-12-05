@@ -467,6 +467,7 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
     },
     row(&["symbols", "upload"], object::<SymbolUpload>),
     row(&["symbols", "list"], list::<SymbolOccurrence>),
+    row(&["symbols", "search"], list::<SymbolOccurrence>),
     OutputRow {
         note: Some(
             "with --verified, waits for a passkey's approval in the browser first, saying so on stderr; a decline, expiry or --timeout (2m by default) exits 5 with the error document",

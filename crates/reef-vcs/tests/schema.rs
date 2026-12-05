@@ -676,6 +676,7 @@ async fn outputs_match_their_schemas() {
         .both(&a_dir, &["symbols", "index", "--wait", "5m"])
         .await;
     script.both(&a_dir, &["symbols", "list", "py/a.py"]).await;
+    script.both(&a_dir, &["symbols", "search", "f"]).await;
     script.both(&a_dir, &["explain", "notes.txt"]).await;
     script.both(&a_dir, &["explain", "--symbol", "f"]).await;
     script.both(&a_dir, &["diff", "--symbols"]).await;

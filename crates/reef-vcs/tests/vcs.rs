@@ -2023,6 +2023,33 @@ async fn symbols_commands() {
     .await;
     assert_eq!(funcs.as_array().unwrap().len(), 1);
 
+    // Search: definitions by the start of their name, in the list's shape.
+    let found = ok(&daemon, &dir, &["symbols", "search", "f"]).await;
+    let found: Vec<(&str, &str)> = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["name"].as_str().unwrap(), o["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(found, [("f", "py/a.py"), ("f", "py/b.py")], "{found:?}");
+    let limited = run_in(&daemon, &dir, &["symbols", "search", "f", "--limit", "1"]).await;
+    assert!(limited.status.success(), "{}", stderr(&limited));
+    let one: Value = serde_json::from_str(&stdout(&limited)).unwrap();
+    assert_eq!(one.as_array().unwrap().len(), 1, "{one}");
+    assert!(
+        stderr(&limited).contains("more definitions match"),
+        "{}",
+        stderr(&limited)
+    );
+    err(
+        &daemon,
+        &dir,
+        &["symbols", "search", ""],
+        2,
+        "INVALID_SYMBOL_QUERY",
+    )
+    .await;
+
     // Upload: a.py accepted, b.py's file changed on disk (rejected), c.py unreadable (skipped).
     let index_dir = tempfile::tempdir().unwrap();
     let root = index_dir.path().join("py");
