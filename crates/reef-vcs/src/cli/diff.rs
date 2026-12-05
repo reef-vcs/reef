@@ -35,10 +35,10 @@ pub(crate) struct Args {
     /// Only which paths changed, and how.
     #[arg(long)]
     summary: bool,
-    /// Test files and inline tests the diff changes, with the assertions, skips and focuses it removes or adds.
+    /// Test changes: removed assertions, added skips.
     #[arg(long, conflicts_with_all = ["stat", "summary", "symbols", "expand", "call_sites", "source"])]
     tests: bool,
-    /// Read more test paths from this revision's policy [default: `trunk()`].
+    /// More test paths from this revision's policy [default: `trunk()`].
     #[arg(long, value_name = "REV", requires = "tests", conflicts_with_all = ["stat", "summary", "symbols", "expand", "call_sites", "source"])]
     test_policy: Option<String>,
     /// Each file's added, removed, changed and moved symbols, with their call sites.
@@ -50,7 +50,7 @@ pub(crate) struct Args {
     /// Call sites listed per symbol, 0 for none [default: 10].
     #[arg(long, value_name = "N", requires = "symbol_view")]
     call_sites: Option<u32>,
-    /// Answer from this symbol source for every file.
+    /// The symbol source for every file.
     #[arg(long, value_name = "SOURCE", value_parser = ["tags", "scip"], requires = "symbol_view")]
     source: Option<String>,
     /// Lines of context around each change [default: 3].

@@ -2112,7 +2112,7 @@ mod tests {
         let diff = schema::<args::GetDiff>();
         assert_eq!(
             diff["properties"]["format"]["enum"],
-            serde_json::json!(["summary", "stat", "hunks", "symbols"]),
+            serde_json::json!(["summary", "stat", "hunks", "symbols", "tests"]),
             "{diff:?}"
         );
         assert!(diff["properties"]["page_size"].get("format").is_none());
