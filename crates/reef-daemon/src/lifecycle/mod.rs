@@ -1607,6 +1607,10 @@ pub struct UndoOutcome {
 /// caller's token id through the remote listener; `actor` is the resolved
 /// actor, which each inverse transition records (#244), and `record` is the
 /// undo's `reef.undo` attribute (R3.26).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the caller's resolved actor and its undo record sit beside the operation"
+)]
 pub async fn undo(
     state: &Arc<AppState>,
     repo: RepoId,

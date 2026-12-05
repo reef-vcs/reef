@@ -693,12 +693,17 @@ impl OperationService for OperationsHandler {
         }
         let actor = crate::lifecycle::messages::actor_of(request_ref.actor);
         let (name, _, web) = crate::lifecycle::caller_parts(agent.as_deref());
-        let caller = if let Some((id, _)) = &remote {
+        let caller = if web.is_some() {
+            // A web undo is a person's, with its touch checked below.
+            crate::undo::scope::UndoCaller::Person
+        } else if let Some((id, _)) = &remote {
+            // Through the remote listener the caller is its token's,
+            // whatever it declares.
             crate::undo::scope::UndoCaller::Token {
                 id: id.clone(),
                 workspace: target.workspace.as_ref().map(|record| record.id),
             }
-        } else if crate::lifecycle::person_caller(actor, name.as_deref(), web.is_some()) {
+        } else if crate::lifecycle::person_caller(actor, name.as_deref(), false) {
             crate::undo::scope::UndoCaller::Person
         } else {
             crate::undo::scope::UndoCaller::Agent {

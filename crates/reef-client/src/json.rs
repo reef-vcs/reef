@@ -4196,7 +4196,7 @@ pub struct UndoneDependent {
     pub to_commit_id: String,
     /// It no longer applies: jj's conflict in `to_commit_id`.
     pub conflicted: bool,
-    /// It got an UNDONE_OPERATION conflict (false: the caller's own).
+    /// It got an `UNDONE_OPERATION` conflict (false: the caller's own).
     pub marked: bool,
 }
 

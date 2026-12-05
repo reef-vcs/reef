@@ -1,4 +1,8 @@
 msrv = "1.97.1"
+# The `reef` bin's dispatch future carries the API's messages, so an additive
+# API change (R3.26's `Workspace.undone_operation`) grows it past the 16 KiB
+# default; the largest is about 18 KiB.
+future-size-threshold = 24576
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true

@@ -355,7 +355,11 @@ impl UndoAttr {
         match serde_json::from_str::<UndoAttr>(value) {
             Ok(attr) if attr.format == Self::FORMAT => Some(attr),
             Ok(attr) => {
-                tracing::debug!(format = attr.format, "an undo record of another format");
+                tracing::debug!(
+                    "an undo record of format {} is not {}",
+                    attr.format,
+                    Self::FORMAT
+                );
                 None
             }
             Err(error) => {

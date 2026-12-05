@@ -175,23 +175,29 @@ pub fn check(
             workspace: Some(caller),
         } => match owner {
             OpOwner::Workspace(recorded) if recorded == caller => Ok(Scope::Own),
-            OpOwner::Workspace(_) if same_agent(&facts.caller, &facts.owner) => Ok(Scope::Own),
+            OpOwner::Workspace(_) if same_agent(facts.caller.as_ref(), facts.owner.as_ref()) => {
+                Ok(Scope::Own)
+            }
             _ => Err(refuse()),
         },
         UndoCaller::Token { id, .. } => {
-            let owned = match owner {
+            let is_owner = match owner {
                 OpOwner::Token { id: recorded, .. } => recorded == id,
                 OpOwner::Workspace(_) => facts.owner_token.as_deref() == Some(id.as_str()),
                 OpOwner::Person | OpOwner::Unowned => false,
             };
-            if owned { Ok(Scope::Own) } else { Err(refuse()) }
+            if is_owner {
+                Ok(Scope::Own)
+            } else {
+                Err(refuse())
+            }
         }
     }
 }
 
 /// Whether two sessions are the same agent: the same identity and the same
 /// non-empty declared client session (R3.27's following).
-fn same_agent(caller: &Option<(String, String)>, owner: &Option<(String, String)>) -> bool {
+fn same_agent(caller: Option<&(String, String)>, owner: Option<&(String, String)>) -> bool {
     match (caller, owner) {
         (Some((caller_id, caller_session)), Some((owner_id, owner_session))) => {
             caller_id == owner_id && !caller_session.is_empty() && caller_session == owner_session
@@ -303,31 +309,29 @@ impl UndoScopeError {
                 next.push(safe_id(&repo.as_hex()));
             }
             return Advice::run(
-                format!(
-                    "Name your workspace (run it in the workspace, or --workspace): an agent \
-                     undoes only operations recorded for its own workspace."
-                ),
+                "Name your workspace (run it in the workspace, or --workspace): an agent undoes \
+                 only operations recorded for its own workspace.",
                 next,
             );
         }
         if let UndoCaller::Token { .. } = &self.caller {
-            return self.ask(format!(
+            return self.ask(&format!(
                 "Operation {short} was recorded for another token, so only a person can undo it."
             ));
         }
         match &self.owner {
-            OpOwner::Workspace(_) => self.ask(format!(
+            OpOwner::Workspace(_) => self.ask(&format!(
                 "Operation {short} was recorded for another workspace, so only a person can \
                  undo it."
             )),
-            OpOwner::Person => self.ask(format!(
+            OpOwner::Person => self.ask(&format!(
                 "Operation {short} was made by a person, so only a person can undo it."
             )),
-            OpOwner::Token { .. } => self.ask(format!(
+            OpOwner::Token { .. } => self.ask(&format!(
                 "Operation {short} was made through another remote token, so only a person can \
                  undo it."
             )),
-            OpOwner::Unowned => self.ask(format!(
+            OpOwner::Unowned => self.ask(&format!(
                 "Operation {short} was made by no workspace, so only a person can undo it."
             )),
         }
@@ -335,7 +339,7 @@ impl UndoScopeError {
 
     /// The `reef ask` a refused agent runs: a help request to a person, with
     /// what it tried and its question.
-    fn ask(&self, message: String) -> Advice {
+    fn ask(&self, message: &str) -> Advice {
         let short: String = self.operation.chars().take(12).collect();
         let hint = match &self.owner {
             OpOwner::Workspace(workspace) => format!(
@@ -362,7 +366,7 @@ impl UndoScopeError {
                 "--reason",
                 "decision",
                 "-m",
-                &message,
+                message,
                 "--tried",
                 &format!("reef undo {}", safe_id(&self.operation)),
                 "--question",
