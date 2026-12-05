@@ -17,8 +17,8 @@ use std::time::Duration;
 use prost::Message as _;
 use reef_api::v1::{
     self, CreateWorkspaceRequest, EditFilesRequest, FileEdit, IfNotJj, IndexSymbolsRequest,
-    ListSymbolsRequest, ScipDocument, ScipTool, SymbolIndexState, SymbolRole, SymbolSource,
-    UploadScipDocumentsRequest, edit_files_request, file_edit,
+    ListSymbolsRequest, ScipDocument, ScipTool, SearchSymbolsRequest, SymbolIndexState, SymbolRole,
+    SymbolSource, UploadScipDocumentsRequest, edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::symbols::SymbolIndex;
@@ -186,6 +186,22 @@ impl Fixture {
         request: ListSymbolsRequest,
     ) -> Result<v1::ListSymbolsResponse, ClientError> {
         self.client().list_symbols(request).await
+    }
+
+    fn search_request(&self, revision: &str, query: &str) -> SearchSymbolsRequest {
+        SearchSymbolsRequest {
+            repo: self.repo.clone(),
+            revision: revision.to_owned(),
+            query: query.to_owned(),
+            ..SearchSymbolsRequest::default()
+        }
+    }
+
+    async fn search(
+        &self,
+        request: SearchSymbolsRequest,
+    ) -> Result<v1::SearchSymbolsResponse, ClientError> {
+        self.client().search_symbols(request).await
     }
 
     async fn path(&self, revision: &str, path: &str) -> Vec<v1::SymbolOccurrence> {
@@ -951,6 +967,244 @@ async fn cache_file_lifecycle() {
     let _ = &fx.root;
 }
 
+/// The search tests' scene: two files, one name defined in both, a class,
+/// a longer name, a call, and a name that only ends with the prefix.
+const SCENE_A: &str = "def parse():\n    pass\n\nclass Parse:\n    pass\n\ndef parse_args():\n    pass\n\ndef parser():\n    parse()\n\ndef unparse():\n    pass\n";
+const SCENE_B: &str = "def parse():\n    return 1\n";
+
+// 1
+#[tokio::test(flavor = "multi_thread")]
+async fn search_by_prefix_ignoring_ascii_case() {
+    let fx = start(|_| {}).await;
+    let a = fx
+        .commit(
+            &fx.main,
+            &[
+                ("src/a.py", SCENE_A.as_bytes()),
+                ("lib/b.py", SCENE_B.as_bytes()),
+            ],
+        )
+        .await;
+    fx.index(&a).await;
+    let found = fx.search(fx.search_request(&a, "parse")).await.unwrap();
+    let got: Vec<(&str, &str)> = found
+        .symbols
+        .iter()
+        .map(|o| (o.name.as_str(), o.path.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("parse", "lib/b.py"),
+            ("parse", "src/a.py"),
+            ("Parse", "src/a.py"),
+            ("parse_args", "src/a.py"),
+            ("parser", "src/a.py"),
+        ]
+    );
+    assert!(
+        found
+            .symbols
+            .iter()
+            .all(|o| o.role == SymbolRole::Definition as i32),
+        "the call inside parser is not a definition"
+    );
+    assert_eq!(found.names, 4);
+    assert!(!found.truncated);
+    assert_eq!(found.commit_id, a);
+
+    let upper = fx.search(fx.search_request(&a, "PARSE")).await.unwrap();
+    let got: Vec<(&str, &str)> = upper
+        .symbols
+        .iter()
+        .map(|o| (o.name.as_str(), o.path.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Parse", "src/a.py"),
+            ("parse", "lib/b.py"),
+            ("parse", "src/a.py"),
+            ("parse_args", "src/a.py"),
+            ("parser", "src/a.py"),
+        ]
+    );
+}
+
+// 2
+#[tokio::test(flavor = "multi_thread")]
+async fn search_keeps_the_trees_files_path_and_kinds() {
+    let fx = start(|_| {}).await;
+    let a = fx
+        .commit(
+            &fx.main,
+            &[
+                ("src/a.py", SCENE_A.as_bytes()),
+                ("lib/b.py", SCENE_B.as_bytes()),
+            ],
+        )
+        .await;
+    fx.index(&a).await;
+    let before = fx
+        .search(fx.search_request(&a, "parse"))
+        .await
+        .unwrap()
+        .at_operation;
+    let b_change = fx.commit_change(&a, &[("lib/b.py", b"")]).await;
+    let b = b_change.commit_id.clone();
+    fx.index(&b).await;
+
+    let at_b = fx.search(fx.search_request(&b, "parse")).await.unwrap();
+    assert_eq!(at_b.symbols.len(), 4, "{at_b:?}");
+    assert!(at_b.symbols.iter().all(|o| o.path == "src/a.py"));
+    let at_a = fx.search(fx.search_request(&a, "parse")).await.unwrap();
+    assert_eq!(at_a.symbols.len(), 5, "{at_a:?}");
+
+    let under = fx
+        .search(SearchSymbolsRequest {
+            path: "src".into(),
+            ..fx.search_request(&a, "parse")
+        })
+        .await
+        .unwrap();
+    assert_eq!(under.symbols.len(), 4);
+    assert!(under.symbols.iter().all(|o| o.path.starts_with("src/")));
+
+    let classes = fx
+        .search(SearchSymbolsRequest {
+            kinds: vec![v1::SymbolKind::Class as i32],
+            ..fx.search_request(&a, "parse")
+        })
+        .await
+        .unwrap();
+    let class_names: Vec<&str> = classes.symbols.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(class_names, ["Parse"]);
+
+    // `%` and `_` match themselves.
+    for query in ["pa_", "pa%"] {
+        let none = fx.search(fx.search_request(&a, query)).await.unwrap();
+        assert!(none.symbols.is_empty(), "{query}: {none:?}");
+    }
+
+    // The point is honoured: b did not exist before its own operation.
+    let error = fx
+        .search(SearchSymbolsRequest {
+            revision: b_change.change_id,
+            at_operation: before,
+            ..fx.search_request(&a, "parse")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), "REVISION_NOT_FOUND", "{error}");
+}
+
+// 3
+#[tokio::test(flavor = "multi_thread")]
+async fn search_caps() {
+    let fx = start(|_| {}).await;
+    let a = fx
+        .commit(
+            &fx.main,
+            &[
+                ("src/a.py", SCENE_A.as_bytes()),
+                ("lib/b.py", SCENE_B.as_bytes()),
+            ],
+        )
+        .await;
+    fx.index(&a).await;
+
+    let two = fx
+        .search(SearchSymbolsRequest {
+            limit: 2,
+            ..fx.search_request(&a, "parse")
+        })
+        .await
+        .unwrap();
+    assert_eq!(two.symbols.len(), 2);
+    assert!(two.truncated);
+
+    let mut source = String::new();
+    for i in 0..=1000 {
+        source.push_str(&format!("def f{i:04}():\n    pass\n\n"));
+    }
+    let many = fx.commit(&fx.main, &[("many.py", source.as_bytes())]).await;
+    fx.index(&many).await;
+    let capped = fx
+        .search(SearchSymbolsRequest {
+            limit: 200,
+            ..fx.search_request(&many, "f")
+        })
+        .await
+        .unwrap();
+    assert_eq!(capped.symbols.len(), 200);
+    assert!(capped.truncated);
+    assert_eq!(capped.names, 1_000);
+}
+
+// 4
+#[tokio::test(flavor = "multi_thread")]
+async fn search_refusals() {
+    let fx = start(|config| config.file.symbols.background = false).await;
+    let a = fx
+        .commit(&fx.main, &[("src/a.py", SCENE_A.as_bytes())])
+        .await;
+    fx.index(&a).await;
+    let fresh = fx
+        .commit(&a, &[("src/fresh.py", b"def fresh():\n    pass\n")])
+        .await;
+    let error = fx
+        .search(fx.search_request(&fresh, "fresh"))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), "SYMBOLS_NOT_INDEXED", "{error}");
+    assert_eq!(metadata(&error, "commit_id"), fresh);
+    assert_eq!(metadata(&error, "missing"), "1");
+
+    for (request, field) in [
+        (
+            SearchSymbolsRequest {
+                query: String::new(),
+                ..fx.search_request(&a, "x")
+            },
+            "query",
+        ),
+        (
+            SearchSymbolsRequest {
+                query: "a".repeat(201),
+                ..fx.search_request(&a, "x")
+            },
+            "query",
+        ),
+        (
+            SearchSymbolsRequest {
+                limit: 201,
+                ..fx.search_request(&a, "parse")
+            },
+            "limit",
+        ),
+        (
+            SearchSymbolsRequest {
+                kinds: vec![99],
+                ..fx.search_request(&a, "parse")
+            },
+            "kinds",
+        ),
+    ] {
+        let error = fx.search(request).await.unwrap_err();
+        assert_eq!(reason(&error), "INVALID_SYMBOL_QUERY", "{error}");
+        assert_eq!(metadata(&error, "field"), field);
+    }
+
+    let error = fx
+        .search(SearchSymbolsRequest {
+            revision: String::new(),
+            ..fx.search_request(&a, "parse")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), "REVISION_REQUIRED", "{error}");
+}
+
 // 20
 #[tokio::test(flavor = "multi_thread")]
 async fn disabled_and_access() {
@@ -985,7 +1239,8 @@ async fn disabled_and_access() {
         })
         .await
         .unwrap_err();
-    for error in [index, upload, list] {
+    let search = fx.search(fx.search_request(&a, "parse")).await.unwrap_err();
+    for error in [index, upload, list, search] {
         assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
         assert_eq!(reason(&error), "SYMBOLS_DISABLED");
     }
@@ -999,6 +1254,7 @@ async fn disabled_and_access() {
             v1::Access::Write,
         ),
         ("/reef.api.v1.SymbolService/ListSymbols", v1::Access::Read),
+        ("/reef.api.v1.SymbolService/SearchSymbols", v1::Access::Read),
     ] {
         assert_eq!(reef_api::access(method), Some(access), "{method}");
     }

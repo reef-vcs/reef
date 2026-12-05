@@ -1490,7 +1490,14 @@ mod tests {
     fn names_match_a_prefix_ignoring_ascii_case() {
         let (dir, store) = temp_store("prefix", "tags/1/python/0.25.0");
         let names = [
-            "parse", "Parse", "parse_args", "parser", "unparse", "pa_x", "pa%x", "pa\\x",
+            "parse",
+            "Parse",
+            "parse_args",
+            "parser",
+            "unparse",
+            "pa_x",
+            "pa%x",
+            "pa\\x",
         ];
         let occurrence = |name: &str| Occurrence {
             symbol: Some(format!("reef-tags . . . `f.py`/{name}().")),

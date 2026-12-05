@@ -73,6 +73,26 @@ service SymbolService {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = IDEMPOTENT;
   }
+  // Definitions whose display name starts with `query`, ASCII case ignored,
+  // in a revision's tree or under `path` (R3.38, ADR 0109): names equal to
+  // `query` first, then names equal to it ignoring case, then the rest by
+  // name ignoring case; each name's definitions in jj's path order, then by
+  // position. At most `limit` definitions from at most 1,000 names, with no
+  // pages: `truncated` says more matched. Needs the tree indexed, as a name
+  // query of ListSymbols does. `revision`, `at_operation` and
+  // `skip_snapshot` are as in ListSymbols.
+  //
+  // Errors: FAILED_PRECONDITION with reason SYMBOLS_DISABLED, or
+  // SYMBOLS_NOT_INDEXED (metadata `commit_id`, `missing`) for a tree not yet
+  // indexed; INVALID_ARGUMENT with reason INVALID_SYMBOL_QUERY (metadata
+  // `field`: `query` when empty or over 200 bytes, `limit` over 200,
+  // `kinds` for an unknown kind), INVALID_PATH, REVISION_REQUIRED, or a
+  // revision reason; and a failed snapshot's own error, with reason
+  // SNAPSHOT_FAILED (metadata `workspace_id`).
+  rpc SearchSymbols(SearchSymbolsRequest) returns (SearchSymbolsResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = IDEMPOTENT;
+  }
 }
 
 // What a symbol is.
@@ -398,4 +418,44 @@ message ListSymbolsResponse {
   string at_operation = 4;
   // The tree's status.
   SymbolIndexStatus status = 5;
+}
+
+// Search definitions by the start of their name.
+message SearchSymbolsRequest {
+  // The repository; may be empty when `workspace` is named.
+  string repo = 1;
+  // The workspace `@` refers to; empty for none.
+  string workspace = 2;
+  // The revision. Required.
+  string revision = 3;
+  // Read at this operation; empty for the head.
+  string at_operation = 4;
+  // Answer from the last recorded snapshot instead of snapshotting first.
+  bool skip_snapshot = 5;
+  // The start of a name, 1 to 200 bytes; ASCII case is ignored, and `%`,
+  // `_` and `\` match themselves.
+  string query = 6;
+  // A file or a directory to search under, by whole components; empty for
+  // the whole tree.
+  string path = 7;
+  // Only these kinds; empty for all.
+  repeated SymbolKind kinds = 8;
+  // Definitions at most: 0 means 50; more than 200 is INVALID_ARGUMENT.
+  uint32 limit = 9;
+}
+
+// Definitions found by a search.
+message SearchSymbolsResponse {
+  // The definitions, in the order SearchSymbols describes.
+  repeated SymbolOccurrence symbols = 1;
+  // More definitions, or more than 1,000 names, matched than were read.
+  bool truncated = 2;
+  // How many names matched, at most 1,000.
+  uint32 names = 3;
+  // The commit the request resolved.
+  string commit_id = 4;
+  // The operation it was read at.
+  string at_operation = 5;
+  // The tree's status.
+  SymbolIndexStatus status = 6;
 }

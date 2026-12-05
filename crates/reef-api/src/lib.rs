@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 61;
+pub const API_REVISION: u32 = 62;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -252,6 +252,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.47 (PR 2): RevertChange, OPERATION_KIND_REVERT,
     // LANDING_REASON_REVERT.
     "6c263d463a07d1dec23541f518fc8f226470857aa414cf157b7fcbe8d7079e5b",
+    // R3.38: SymbolService.SearchSymbols.
+    "1d2365fef9bb31ad583f1c745fa294dd9dfca540c0ddf9788f9f11de67518f86",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -504,7 +506,9 @@ pub mod error {
     pub const SYMBOLS_NOT_INDEXED: &str = "SYMBOLS_NOT_INDEXED";
     /// A `ListSymbols` request with neither `path`, `name` nor `symbol`,
     /// both `name` and `symbol`, or a `symbol` that is not SCIP's grammar
-    /// (R2.14). Metadata: `field`.
+    /// (R2.14), or a `SearchSymbols` request whose `query` is empty or over
+    /// 200 bytes, whose `limit` is over 200, or with an unknown kind
+    /// (R3.38). Metadata: `field`.
     pub const INVALID_SYMBOL_QUERY: &str = "INVALID_SYMBOL_QUERY";
     /// An upload with no documents or more than 1,000, or no tool name
     /// (R2.14). Metadata: `field`.
