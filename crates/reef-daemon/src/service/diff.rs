@@ -358,6 +358,7 @@ impl DiffService for DiffHandler {
             at_operation: at,
             total_files: u32::try_from(found.total).unwrap_or(u32::MAX),
             symbol_summary: symbol_diff.as_ref().map(summary_message),
+            tests: None,
         }))
     }
 }

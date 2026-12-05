@@ -25,6 +25,12 @@ service DiffService {
   // index. Call sites are references in the new tree. With
   // `expand_symbols`, only the named symbols' lines are returned.
   //
+  // With `tests`, the first page also carries the diff's test changes
+  // (R3.23): test files by Reef's conventions and the policy at
+  // `test_policy_revision`, Rust files' `#[cfg(test)]` regions, and the
+  // assertions, skips and focuses their changed lines remove or add, by
+  // pattern. Reading stops after 16 MiB.
+  //
   // Errors: as in changes.proto; INVALID_ARGUMENT with reason INVALID_PATH
   // (metadata `path`) for a `paths` value that is not a
   // repository-relative `/`-separated path, or INVALID_SYMBOL_QUERY
@@ -100,6 +106,14 @@ message GetDiffRequest {
   // sides have an uploaded document, else tags. Needs `symbols` or
   // `expand_symbols`.
   SymbolSource symbol_source = 16;
+  // Report the diff's test changes in `GetDiffResponse.tests` (R3.23):
+  // computed over the whole diff when `page_token` is empty, and unset on
+  // later pages. Needs no symbol index.
+  bool tests = 17;
+  // The revision whose `reef-policy.toml` names more test paths, through
+  // its `[[independent_tests]]` entries' `tests` globs (R3.24); empty for
+  // `trunk()`. Resolved at `at_operation`. Ignored without `tests`.
+  string test_policy_revision = 18;
 }
 
 // A page of a diff.
@@ -119,6 +133,9 @@ message GetDiffResponse {
   // The symbol changes over every page (`to_index` is this page's); unset
   // without `symbols`.
   SymbolDiffSummary symbol_summary = 7;
+  // The test changes over the whole diff, with `tests` on the first page;
+  // unset otherwise.
+  TestChanges tests = 8;
 }
 
 // One file's diff.
@@ -314,4 +331,150 @@ message SymbolDiffSummary {
   // The new tree's indexing as this page's call sites saw it; unset when
   // the page looked none up, so it can differ between pages.
   SymbolIndexStatus to_index = 9;
+}
+
+// Why a file is in the test report.
+enum TestPathSource {
+  // Not set.
+  TEST_PATH_SOURCE_UNSPECIFIED = 0;
+  // A path one of Reef's conventions names; `pattern` is the glob.
+  TEST_PATH_SOURCE_CONVENTION = 1;
+  // A path an `[[independent_tests]]` entry's `tests` names; `pattern` is
+  // the entry's name.
+  TEST_PATH_SOURCE_POLICY = 2;
+  // A Rust file whose tests, from its first `#[cfg(test)]` line to its
+  // end, differ; `pattern` is empty and the line counts are the region's.
+  TEST_PATH_SOURCE_INLINE = 3;
+}
+
+// Whether a test file's lines were read.
+enum TestScan {
+  // Not set.
+  TEST_SCAN_UNSPECIFIED = 0;
+  // Both sides were read and their changed lines classified.
+  TEST_SCAN_SCANNED = 1;
+  // A side is over 1 MiB: not read.
+  TEST_SCAN_TOO_LARGE = 2;
+  // A side is binary.
+  TEST_SCAN_BINARY = 3;
+  // A side is a symlink, a submodule or a conflict.
+  TEST_SCAN_NOT_A_FILE = 4;
+  // The request had read 16 MiB before this file: not read.
+  TEST_SCAN_CUT = 5;
+  // No test language: Reef has no assertion patterns for it, so it was
+  // not read.
+  TEST_SCAN_NO_RULES = 6;
+}
+
+// What a test line is.
+enum TestLineKind {
+  // Not set.
+  TEST_LINE_KIND_UNSPECIFIED = 0;
+  // An assertion, by the language's patterns.
+  TEST_LINE_KIND_ASSERTION = 1;
+  // A test skipped, ignored or marked expected to fail.
+  TEST_LINE_KIND_SKIP = 2;
+  // A test focused (`.only`), so the others around it stop running.
+  TEST_LINE_KIND_ONLY = 3;
+}
+
+// Where the policy's test paths came from.
+enum TestPolicyState {
+  // Not set.
+  TEST_POLICY_STATE_UNSPECIFIED = 0;
+  // The revision has no `reef-policy.toml`.
+  TEST_POLICY_STATE_NO_POLICY = 1;
+  // It loads, with no `[[independent_tests]]` entry.
+  TEST_POLICY_STATE_NO_ENTRIES = 2;
+  // It loads, and its entries' `tests` name test paths.
+  TEST_POLICY_STATE_LOADED = 3;
+  // It does not load: only the conventions name test paths.
+  TEST_POLICY_STATE_INVALID = 4;
+}
+
+// One line of a test file.
+message TestLine {
+  // Its line, from 1: the old side's for a removed line, the new side's
+  // for an added one.
+  uint32 line = 1;
+  // Its text, trimmed, at most 200 characters; written by the change's
+  // author.
+  string text = 2;
+  // `text` was cut.
+  bool cut = 3;
+  // What it is.
+  TestLineKind kind = 4;
+}
+
+// One test file, or one Rust file's inline tests, that differs.
+message TestFileChange {
+  // The path in the new tree (the old one for a deletion).
+  string path = 1;
+  // How it differs.
+  FileChangeKind kind = 2;
+  // Where it came from, for a rename or copy; empty otherwise.
+  string old_path = 3;
+  // Why it is a test file.
+  TestPathSource source = 4;
+  // The convention's glob or the policy entry's name; empty for INLINE.
+  string pattern = 5;
+  // Its test language: `rust`, `python`, `javascript` or `go`; empty for
+  // none.
+  string language = 6;
+  // Whether its lines were read; the counts below are zero otherwise.
+  TestScan scan = 7;
+  // Lines added and removed (within the inline tests, for INLINE).
+  uint32 lines_added = 8;
+  uint32 lines_removed = 9;
+  // Assertions removed and added, net of assertions moved within the diff.
+  uint32 assertions_removed = 10;
+  uint32 assertions_added = 11;
+  // The first 20 removed assertions, in line order.
+  repeated TestLine removed_assertions = 12;
+  // The first 20 skips and focuses added, in line order.
+  repeated TestLine skips = 13;
+  // Skips and focuses added, all of them.
+  uint32 skips_added = 14;
+  // Renamed from a test path to a path that is not one: its tests may no
+  // longer run.
+  bool moved_out = 15;
+}
+
+// The policy that named test paths.
+message TestPolicy {
+  // Whether it loaded.
+  TestPolicyState state = 1;
+  // The commit `test_policy_revision` resolved to.
+  string commit_id = 2;
+  // Its `[[independent_tests]]` entries' names, in file order.
+  repeated string entries = 3;
+}
+
+// A diff's test changes (R3.23), found by path and by line pattern, not by
+// running anything: an assertion behind a helper is not seen.
+message TestChanges {
+  // Test files, then files with inline tests, in path order: the first
+  // 200.
+  repeated TestFileChange files = 1;
+  // Files found, listed or not.
+  uint32 files_total = 2;
+  // Test files by kind (a copy is added); files with inline tests are
+  // counted in `inline` only.
+  uint32 added = 3;
+  uint32 modified = 4;
+  uint32 deleted = 5;
+  uint32 renamed = 6;
+  uint32 inline = 7;
+  // Over every file found.
+  uint32 assertions_removed = 8;
+  uint32 assertions_added = 9;
+  uint32 skips_added = 10;
+  // Test files not read (scan other than SCANNED and NO_RULES).
+  uint32 not_scanned = 11;
+  // Rust files not read for inline tests because the read limit was spent.
+  uint32 inline_unread = 12;
+  // More than 1,000 files differ: nothing was looked at.
+  bool diff_too_large = 13;
+  // The policy that named test paths.
+  TestPolicy policy = 14;
 }
