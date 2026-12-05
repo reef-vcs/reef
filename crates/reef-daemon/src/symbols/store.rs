@@ -245,6 +245,19 @@ fn unreadable(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// `text` with `\`, `%` and `_` escaped for `LIKE ... ESCAPE '\'`, so each
+/// matches itself.
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 impl Store {
     /// Opens or creates the cache at `path`, recreating a file that is not
     /// a database or is of another format.
@@ -577,6 +590,31 @@ impl Store {
             Ok(())
         })?;
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Display names that start with `query`, ASCII case ignored, at most
+    /// `limit`: `query` itself first, then names equal to it ignoring case,
+    /// then the rest by name ignoring case (R3.38's search). One scan of
+    /// `names`; `query`'s `\`, `%` and `_` match themselves.
+    pub(crate) fn names_matching(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let pattern = format!("{}%", escape_like(query));
+        self.read(|conn| {
+            conn.prepare_cached(
+                "SELECT name FROM names
+                 WHERE name LIKE ?1 ESCAPE '\\'
+                 ORDER BY name = ?2 DESC, lower(name) = lower(?2) DESC, lower(name), name
+                 LIMIT ?3",
+            )?
+            .query_map(
+                params![pattern, query, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )?
+            .collect()
+        })
     }
 
     /// A tree's row.
@@ -1442,6 +1480,55 @@ mod tests {
             })
             .unwrap();
         assert!(plan.join("\n").contains("occurrences_by_name"), "{plan:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `names_matching` finds a prefix, folds ASCII case, orders exact then
+    /// case-equal then the rest, treats `%`, `_` and `\` literally, and
+    /// cuts at `limit`.
+    #[test]
+    fn names_match_a_prefix_ignoring_ascii_case() {
+        let (dir, store) = temp_store("prefix", "tags/1/python/0.25.0");
+        let names = [
+            "parse",
+            "Parse",
+            "parse_args",
+            "parser",
+            "unparse",
+            "pa_x",
+            "pa%x",
+            "pa\\x",
+        ];
+        let occurrence = |name: &str| Occurrence {
+            symbol: Some(format!("reef-tags . . . `f.py`/{name}().")),
+            name: name.to_owned(),
+            kind: Kind::Function,
+            role: Role::Definition,
+            flags: 0,
+            range: Range::default(),
+            definition_range: Some(Range::default()),
+            enclosing: None,
+            digest: Some(1),
+        };
+        store
+            .put(&[NewEntry {
+                occurrences: names.iter().map(|name| occurrence(name)).collect(),
+                ..entry("f.py", 1, 0)
+            }])
+            .unwrap();
+        let matching = |query: &str, limit: usize| store.names_matching(query, limit).unwrap();
+        assert_eq!(
+            matching("parse", 100),
+            ["parse", "Parse", "parse_args", "parser"]
+        );
+        assert_eq!(
+            matching("PARSE", 100),
+            ["Parse", "parse", "parse_args", "parser"]
+        );
+        assert_eq!(matching("pa_", 100), ["pa_x"]);
+        assert_eq!(matching("pa%", 100), ["pa%x"]);
+        assert_eq!(matching("pa\\", 100), ["pa\\x"]);
+        assert_eq!(matching("parse", 2), ["parse", "Parse"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

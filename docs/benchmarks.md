@@ -478,6 +478,10 @@ Two benches measure the symbol index ([ADR 0042](adr/0042-symbol-index.md)). Bot
 | `list_file`: `ListSymbols` of one file | 1.09 ms | 0.39 ms | < 2 ms |
 | `list_name`: `ListSymbols` by name, every page | 2.3 ms (529 occurrences; 2.9 ms before R2.16) | 177 to 187 ms (4,973 occurrences; 387 ms before R2.16) | < 20 ms for 50; < 200 ms on `large` |
 | `list_name_deep`: one page of 10 of that name, 40 pages in (R2.16) | 0.68 ms (1.33 ms before) | 16 to 17 ms (118 ms before) | — |
+| `search_prefix`: `SearchSymbols` by the first three characters of that name, 50 definitions (R3.38) | 4.07 ms | 23.97 ms | < 20 ms for 50; < 200 ms on `large` |
+| `search_one_letter`: the same, its first character (R3.38) | 69.8 ms | 88.9 ms | < 20 ms for 50; < 200 ms on `large` |
+
+The two `search_*` rows were measured on 2026-12-05 on the same M2 Max's release build. `search_one_letter` on `medium` misses its 20 ms target at 69.8 ms: a one-letter query reads 1,000 names and one indexed statement per name until 50 definitions, and on `medium` the names it meets carry more occurrences than on `large`. On `large` both are under 200 ms. The bound (1,000 names, 200 definitions), not the time, is what S-362 relies on.
 
 The `list_name` rows were measured again on 2026-10-30, before and after R2.16 moved the filters and the cursor of a name or symbol query into SQL. The store now reads the name's rows in jj's path order (the `reef_path` collation), starting after the cursor, with the path range, roles, kinds, the current extractor and SCIP's precedence over tags applied in the statement. Each row is then checked against the tree, and the read stops after the page's last row. Before, every page read and checked every stored hit, then sorted them.
 

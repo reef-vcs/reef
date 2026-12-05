@@ -1,10 +1,11 @@
-//! `reef symbols index`, `upload` and `list` (R2.14): the symbol index of
-//! a revision. The daemon extracts tags for Python, TypeScript, TSX,
-//! JavaScript, Go and Rust itself; `upload` sends a SCIP index an indexer
-//! wrote, each document checked against the file it describes. `index` and
-//! `upload` exit non-zero when the tree is still indexing or nothing was
-//! accepted; with JSON they then print only the error, so stdout holds one
-//! value.
+//! `reef symbols index`, `upload`, `list` and `search` (R2.14, R3.38): the
+//! symbol index of a revision. The daemon extracts tags for Python,
+//! TypeScript, TSX, JavaScript, Go and Rust itself; `upload` sends a SCIP
+//! index an indexer wrote, each document checked against the file it
+//! describes. `search` finds definitions whose name starts with a text,
+//! ASCII case ignored. `index` and `upload` exit non-zero when the tree is
+//! still indexing or nothing was accepted; with JSON they then print only
+//! the error, so stdout holds one value.
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -13,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reef_api::v1::{
-    IndexSymbolsRequest, ListSymbolsRequest, ScipDocument, ScipTool, SymbolIndexState, SymbolRole,
-    SymbolSource, UploadScipDocumentsRequest,
+    IndexSymbolsRequest, ListSymbolsRequest, ScipDocument, ScipTool, SearchSymbolsRequest,
+    SymbolIndexState, SymbolRole, SymbolSource, UploadScipDocumentsRequest,
 };
 use reef_client::json::{self, SymbolOccurrence, SymbolStatus, SymbolUpload, UploadProblem};
 use reef_client::scip;
@@ -82,6 +83,33 @@ enum SymbolsCommand {
         after_help = "Example: reef symbols list --name parse --references"
     )]
     List(ListArgs),
+    /// Find definitions whose name starts with a text, case ignored.
+    #[command(after_help = "Example: reef symbols search parse -r 'trunk()'")]
+    Search(SearchArgs),
+}
+
+/// `reef symbols search`.
+#[derive(Debug, clap::Args)]
+struct SearchArgs {
+    /// The start of a name; ASCII case is ignored.
+    #[arg(value_name = "TEXT")]
+    query: String,
+    /// Only under this file or directory, relative to the current directory.
+    #[arg(long, value_name = "PATH")]
+    path: Option<String>,
+    /// The revision; default `@` in a workspace, else `trunk()`.
+    #[arg(short = 'r', long, value_name = "REV")]
+    revision: Option<String>,
+    /// Only this kind (function, method, class, ...); repeatable.
+    #[arg(long, value_name = "KIND")]
+    kind: Vec<String>,
+    /// At most this many, up to 200.
+    #[arg(long, value_name = "N", default_value_t = 50)]
+    limit: u32,
+    #[command(flatten)]
+    read: ReadArgs,
+    #[command(flatten)]
+    scope: ScopeArgs,
 }
 
 /// `reef symbols list`.
@@ -137,7 +165,27 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             scope,
         } => upload(ctx, &file, revision, root, prefix, no_snapshot, &scope).await,
         SymbolsCommand::List(args) => list(ctx, args).await,
+        SymbolsCommand::Search(args) => search(ctx, args).await,
     }
+}
+
+/// The kinds `--kind` names, each a known kind's API value.
+fn kinds_of(kinds: &[String]) -> Result<Vec<i32>, CliError> {
+    kinds
+        .iter()
+        .map(|k| {
+            json::symbol_kind_of(k)
+                .map(|k| k as i32)
+                .ok_or_else(|| CliError::Precheck {
+                    kind: ErrorKind::InvalidArgument,
+                    reason: reef_api::error::INVALID_SYMBOL_QUERY,
+                    message: format!("{k} is not a symbol kind"),
+                    advice: Advice::hint(
+                        "Kinds: module, class, struct, interface, enum, type, function, method, field, variable, constant, macro.",
+                    ),
+                })
+        })
+        .collect()
 }
 
 async fn list(ctx: &Ctx, args: ListArgs) -> Result<(), CliError> {
@@ -162,19 +210,7 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<(), CliError> {
         None if name.is_some() || symbol.is_some() => String::new(),
         None => scope::default_list_path(&scope)?,
     };
-    let kinds = kind
-        .iter()
-        .map(|k| {
-            json::symbol_kind_of(k).map(|k| k as i32).ok_or_else(|| CliError::Precheck {
-                kind: ErrorKind::InvalidArgument,
-                reason: reef_api::error::INVALID_SYMBOL_QUERY,
-                message: format!("{k} is not a symbol kind"),
-                advice: Advice::hint(
-                    "Kinds: module, class, struct, interface, enum, type, function, method, field, variable, constant, macro.",
-                ),
-            })
-        })
-        .collect::<Result<_, _>>()?;
+    let kinds = kinds_of(&kind)?;
     let roles = match (definitions, references) {
         (true, _) => vec![SymbolRole::Definition as i32],
         (_, true) => vec![SymbolRole::Reference as i32],
@@ -224,6 +260,52 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<(), CliError> {
     };
     ctx.out.object(&SymbolLines(
         symbols.iter().map(SymbolOccurrence::from).collect(),
+    ))
+}
+
+async fn search(ctx: &Ctx, args: SearchArgs) -> Result<(), CliError> {
+    let SearchArgs {
+        query,
+        path,
+        revision,
+        kind,
+        limit,
+        read,
+        scope,
+    } = args;
+    let scope = scope::resolve(ctx, &scope).await?;
+    let path = match path {
+        Some(path) => scope::given_paths(&scope, &[path])?
+            .pop()
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let revision = revision.unwrap_or_else(|| {
+        if scope.workspace.is_some() {
+            "@".to_owned()
+        } else {
+            "trunk()".to_owned()
+        }
+    });
+    let request = SearchSymbolsRequest {
+        repo: scope.repo_id.clone(),
+        workspace: scope.workspace_id(),
+        revision,
+        at_operation: read.at_operation(ctx, &scope).await?,
+        skip_snapshot: read.no_snapshot,
+        query,
+        path,
+        kinds: kinds_of(&kind)?,
+        limit,
+    };
+    let found = ctx.call(ctx.client.search_symbols(request)).await?;
+    if found.truncated {
+        ctx.out.note(
+            "reef: more definitions match; narrow the text, --path or --kind, or raise --limit",
+        );
+    }
+    ctx.out.object(&SymbolLines(
+        found.symbols.iter().map(SymbolOccurrence::from).collect(),
     ))
 }
 

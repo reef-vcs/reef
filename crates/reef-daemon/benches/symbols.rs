@@ -10,6 +10,8 @@
 //!   (the first in one of its Python files, its count printed), every page;
 //! - `symbols/<preset>/list_name_deep`: one page of 10 of that name, 40
 //!   pages in (R2.16);
+//! - `symbols/<preset>/search_prefix` and `search_one_letter`: the first
+//!   three characters of that name and its first (R3.38);
 //! - `symbols/<preset>/diff_one_file`, beside `diff_one_file_plain`:
 //!   `GetDiff` with symbols of a child that rewrites one Python file with
 //!   20 definitions, warm, call sites 10 (R2.15);
@@ -41,7 +43,8 @@ use std::time::{Duration, Instant};
 use criterion::{Criterion, criterion_group, criterion_main};
 use reef_api::v1::{
     DiffFormat, EditFilesRequest, FileEdit, GetDiffRequest, IndexSymbolsRequest, ListFilesRequest,
-    ListSymbolsRequest, ListSymbolsResponse, SymbolIndexState, edit_files_request, file_edit,
+    ListSymbolsRequest, ListSymbolsResponse, SearchSymbolsRequest, SymbolIndexState,
+    edit_files_request, file_edit,
 };
 use reef_daemon::testing::{SyntheticRepo, TestDaemon};
 use reef_testing::synth::Preset;
@@ -173,6 +176,18 @@ impl Bench {
             .symbols
             .len()
     }
+
+    /// The definitions `request` finds (R3.38).
+    fn search(&self, request: SearchSymbolsRequest) -> usize {
+        self.rt
+            .block_on(self.daemon.client.search_symbols(SearchSymbolsRequest {
+                repo: self.repo.id.clone(),
+                ..request
+            }))
+            .unwrap()
+            .symbols
+            .len()
+    }
 }
 
 fn symbols(c: &mut Criterion) {
@@ -279,9 +294,40 @@ fn symbols(c: &mut Criterion) {
             })
         });
     });
+    search_benches(&mut group, &bench, main, &lookup);
     group.finish();
     list_name_deep(c, &bench, main, &lookup);
     diffs(c, &bench, main, &listing.entries, &python, &lookup);
+}
+
+/// R3.38's two search benches: a three-character prefix and one letter of
+/// the name `list_name` uses.
+fn search_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    bench: &Bench,
+    main: &str,
+    lookup: &str,
+) {
+    let prefix: String = lookup.chars().take(3).collect();
+    let letter: String = lookup.chars().take(1).collect();
+    group.bench_function("search_prefix", |b| {
+        b.iter(|| {
+            bench.search(SearchSymbolsRequest {
+                revision: main.to_owned(),
+                query: prefix.clone(),
+                ..SearchSymbolsRequest::default()
+            })
+        });
+    });
+    group.bench_function("search_one_letter", |b| {
+        b.iter(|| {
+            bench.search(SearchSymbolsRequest {
+                revision: main.to_owned(),
+                query: letter.clone(),
+                ..SearchSymbolsRequest::default()
+            })
+        });
+    });
 }
 
 /// R2.16's later page: page 40 of `lookup`, by pages of 10, from the token

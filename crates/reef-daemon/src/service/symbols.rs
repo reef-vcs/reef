@@ -1,5 +1,6 @@
 //! `reef.api.v1.SymbolService` (R2.14, ADR 0042): `IndexSymbols`,
-//! `UploadScipDocuments` and `ListSymbols` over [`crate::symbols`].
+//! `UploadScipDocuments`, `ListSymbols` and `SearchSymbols` over
+//! [`crate::symbols`].
 //!
 //! Revisions resolve as every read's do, snapshotting a workspace first
 //! when they use `@`. Passes and uploads run on the blocking pool;
@@ -14,8 +15,8 @@ use prost::Message as _;
 use reef_api::v1::symbol_service_server::SymbolService;
 use reef_api::v1::{
     self, IndexSymbolsRequest, IndexSymbolsResponse, ListSymbolsRequest, ListSymbolsResponse,
-    ScipDocumentRejection, SymbolIndexStatus, SymbolLanguageCount, SymbolSkipCount,
-    UploadScipDocumentsRequest, UploadScipDocumentsResponse,
+    ScipDocumentRejection, SearchSymbolsRequest, SearchSymbolsResponse, SymbolIndexStatus,
+    SymbolLanguageCount, SymbolSkipCount, UploadScipDocumentsRequest, UploadScipDocumentsResponse,
 };
 use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::files;
@@ -36,6 +37,13 @@ use crate::symbols::upload::{self, MAX_DOCUMENTS};
 use crate::symbols::{IndexStatus, MAX_WAIT, State, SymbolError};
 
 const LIST_SYMBOLS: &str = "/reef.api.v1.SymbolService/ListSymbols";
+
+/// `SearchSymbols` definitions when the request does not say.
+const SEARCH_DEFAULT: u32 = 50;
+/// The most `SearchSymbols` returns.
+const SEARCH_MAX: u32 = 200;
+/// The longest `SearchSymbols` query, in bytes.
+const QUERY_MAX_BYTES: usize = 200;
 
 /// How long `IndexSymbols` waits when the request does not say.
 const DEFAULT_WAIT: Duration = Duration::from_secs(10);
@@ -153,6 +161,20 @@ fn parse_cursor(cursor: &str) -> Option<(String, u32)> {
     Some((path.to_owned(), seq.parse().ok()?))
 }
 
+/// The kinds a request names, each a known [`Kind`].
+fn kinds_of(kinds: &[i32]) -> Result<Vec<Kind>, Status> {
+    kinds
+        .iter()
+        .map(|&kind| {
+            u8::try_from(kind)
+                .ok()
+                .and_then(Kind::from_u8)
+                .filter(|k| *k != Kind::Unspecified)
+                .ok_or_else(|| invalid_query("kinds", format!("{kind} is not a symbol kind")))
+        })
+        .collect()
+}
+
 /// The filters of a listing request.
 fn filters(request: &ListSymbolsRequest) -> Result<Filters, Status> {
     let roles = request
@@ -165,17 +187,7 @@ fn filters(request: &ListSymbolsRequest) -> Result<Filters, Status> {
                 .ok_or_else(|| invalid_query("roles", format!("{role} is not a symbol role")))
         })
         .collect::<Result<_, _>>()?;
-    let kinds = request
-        .kinds
-        .iter()
-        .map(|&kind| {
-            u8::try_from(kind)
-                .ok()
-                .and_then(Kind::from_u8)
-                .filter(|k| *k != Kind::Unspecified)
-                .ok_or_else(|| invalid_query("kinds", format!("{kind} is not a symbol kind")))
-        })
-        .collect::<Result<_, _>>()?;
+    let kinds = kinds_of(&request.kinds)?;
     let source = match v1::SymbolSource::try_from(request.source) {
         Ok(v1::SymbolSource::Tags) => Some(Source::Tags),
         Ok(v1::SymbolSource::Scip) => Some(Source::Scip),
@@ -478,6 +490,74 @@ impl SymbolService for SymbolsHandler {
         Ok(Response::new(ListSymbolsResponse {
             symbols,
             next_page_token,
+            commit_id: commit.to_string(),
+            at_operation: at,
+            status: Some(status_message(&tree_status)),
+        }))
+    }
+
+    #[tracing::instrument(skip_all, fields(repo, workspace_id))]
+    async fn search_symbols(
+        &self,
+        request: Request<SearchSymbolsRequest>,
+    ) -> Result<Response<SearchSymbolsResponse>, Status> {
+        self.enabled()?;
+        let agent = super::caller_of(&request)?;
+        let request = request.into_inner();
+        let query = request.query.clone();
+        if query.is_empty() {
+            return Err(invalid_query("query", "give the start of a name"));
+        }
+        if query.len() > QUERY_MAX_BYTES {
+            return Err(invalid_query("query", "at most 200 bytes"));
+        }
+        let limit = match request.limit {
+            0 => SEARCH_DEFAULT,
+            limit if limit > SEARCH_MAX => {
+                return Err(invalid_query("limit", "at most 200"));
+            }
+            limit => limit,
+        };
+        if !request.path.is_empty() {
+            files::check_path(&request.path, false).map_err(status)?;
+        }
+        let kinds = kinds_of(&request.kinds)?;
+        let state = &self.state;
+        let target = target(state, &request.repo, &request.workspace)?;
+        let (commit, at) = resolve(
+            state,
+            &target,
+            &request.revision,
+            &request.at_operation,
+            None,
+            request.skip_snapshot,
+            agent,
+        )
+        .await?;
+        let index = Arc::clone(&state.symbols);
+        let store = index.store(target.repo.id).map_err(status)?;
+        let head = state.reads.current(&target.handle).await.map_err(status)?;
+        let repo_id = target.repo.id;
+        let dir = request.path.clone();
+        let read_commit = commit.clone();
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let (found, tree_status) = state
+            .reads
+            .run(&target.handle, move || async move {
+                let tree = files::commit_tree(&head, &read_commit).await?;
+                let key = files::tree_key(&tree);
+                let tree_status = index.status_of(&store, repo_id, &key, read_commit.as_str())?;
+                let found =
+                    query::search(&store, &tree, &tree_status, &query, &dir, &kinds, limit)?;
+                Ok::<_, SymbolError>((found, tree_status))
+            })
+            .await
+            .map_err(status)?
+            .map_err(status)?;
+        Ok(Response::new(SearchSymbolsResponse {
+            symbols: found.items.iter().map(occurrence).collect(),
+            truncated: found.truncated,
+            names: u32::try_from(found.names).unwrap_or(u32::MAX),
             commit_id: commit.to_string(),
             at_operation: at,
             status: Some(status_message(&tree_status)),

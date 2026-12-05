@@ -688,6 +688,10 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "tools/list is at its budget; R2.15 decides symbol tools (R2.14)",
     ),
     (
+        "/reef.api.v1.SymbolService/SearchSymbols",
+        "tools/list is at its budget; agents search with `reef symbols search` (R3.38)",
+    ),
+    (
         "/reef.api.v1.EvidenceService/AddEvidence",
         "evidence comes from executors and scripts, signed with a key a tool call should not hold (R3.01)",
     ),

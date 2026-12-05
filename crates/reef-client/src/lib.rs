@@ -119,8 +119,8 @@ use reef_api::v1::{
 use reef_api::v1::{
     ExplainChangesRequest, ExplainChangesResponse, ExplainLinesRequest, ExplainLinesResponse,
     IndexSymbolsRequest, IndexSymbolsResponse, ListSymbolsRequest, ListSymbolsResponse,
-    QueryChangesRequest, QueryChangesResponse, UploadScipDocumentsRequest,
-    UploadScipDocumentsResponse,
+    QueryChangesRequest, QueryChangesResponse, SearchSymbolsRequest, SearchSymbolsResponse,
+    UploadScipDocumentsRequest, UploadScipDocumentsResponse,
 };
 use reef_api::v1::{
     GetChangeRequest, GetChangeResponse, GetDiffRequest, GetDiffResponse, GetOperationRequest,
@@ -1848,6 +1848,17 @@ impl Client {
             whole.next_page_token = next.next_page_token;
         }
         Ok(whole)
+    }
+
+    /// `SymbolService.SearchSymbols` (R3.38).
+    pub async fn search_symbols(
+        &self,
+        request: SearchSymbolsRequest,
+    ) -> Result<SearchSymbolsResponse, ClientError> {
+        let mut client =
+            SymbolServiceClient::with_interceptor(self.channel.clone(), self.agent.clone());
+        self.call("SearchSymbols", client.search_symbols(request))
+            .await
     }
 
     /// `EvidenceService.AddEvidence` (R3.01): stores an envelope the
