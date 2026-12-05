@@ -28,7 +28,14 @@ import {
   GetDiffResponseSchema,
   SymbolChangeKind,
   SymbolCoverage,
+  TestChangesSchema,
+  TestLineKind,
+  TestPathSource,
+  TestPolicySchema,
+  TestPolicyState,
+  TestScan,
 } from "../gen/reef/api/v1/diff_pb";
+import { FileChangeKind } from "../gen/reef/api/v1/files_pb";
 import { LifecycleState, TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import {
   PolicyDecision,
@@ -902,6 +909,119 @@ describe("the proposal page", () => {
     expect(within(rows).getByText("ci")).toBeTruthy();
     expect(screen.queryByText(/409 unchanged/)).toBeNull();
     expect(screen.queryByRole("list", { name: "Test outcome changes" })).toBeNull();
+  });
+
+  it("sits between Evidence and What changed", async () => {
+    installAuthenticator();
+    await open(daemonWithDiff());
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
+    expect(headings.slice(0, 4)).toEqual(["Intent", "Evidence", "Tests", "What changed"]);
+  });
+
+  it("calls out removed assertions and skips", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.tests = create(TestChangesSchema, {
+      filesTotal: 3,
+      modified: 1,
+      deleted: 1,
+      inline: 1,
+      assertionsRemoved: 4,
+      assertionsAdded: 1,
+      skipsAdded: 1,
+      files: [
+        {
+          path: "tests/lease.rs",
+          kind: FileChangeKind.MODIFIED,
+          source: TestPathSource.CONVENTION,
+          pattern: "**/tests/**",
+          language: "rust",
+          scan: TestScan.SCANNED,
+          linesAdded: 2,
+          linesRemoved: 2,
+          assertionsRemoved: 2,
+          assertionsAdded: 1,
+          removedAssertions: [
+            { line: 1, text: "assert!(ok());", kind: TestLineKind.ASSERTION },
+            { line: 2, text: "assert_eq!(n, 1);", kind: TestLineKind.ASSERTION },
+          ],
+        },
+        {
+          path: "web/a.test.ts",
+          kind: FileChangeKind.DELETED,
+          source: TestPathSource.CONVENTION,
+          pattern: "**/*.{test,spec}.{js,jsx,mjs,cjs,ts,tsx,mts,cts}",
+          language: "javascript",
+          scan: TestScan.SCANNED,
+          assertionsRemoved: 1,
+          removedAssertions: [
+            { line: 1, text: "expect(x).toBe(1);", kind: TestLineKind.ASSERTION },
+          ],
+        },
+        {
+          path: "src/lib.rs",
+          source: TestPathSource.INLINE,
+          scan: TestScan.SCANNED,
+          assertionsRemoved: 1,
+          skipsAdded: 1,
+          skips: [{ line: 10, text: "#[ignore]", kind: TestLineKind.SKIP }],
+        },
+      ],
+      policy: create(TestPolicySchema, {
+        state: TestPolicyState.NO_POLICY,
+        commitId: "a".repeat(40),
+      }),
+    });
+    await open(daemon);
+    const note = screen.getByRole("note", { name: "Removed assertions and skips" });
+    expect(within(note).getByText("tests/lease.rs:1")).toBeTruthy();
+    expect(within(note).getByText("assert!(ok());")).toBeTruthy();
+    expect(within(note).getByText("#[ignore]")).toBeTruthy();
+    expect(within(note).getByText("skip added")).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Test files" }).children).toHaveLength(3);
+    const read = daemon.diffs.find((request) => request.tests);
+    expect(read).toMatchObject({
+      tests: true,
+      testPolicyRevision: "main",
+      toRevision: COMMIT,
+    });
+  });
+
+  it("escapes hidden characters in the Tests section", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.tests = create(TestChangesSchema, {
+      filesTotal: 1,
+      modified: 1,
+      assertionsRemoved: 1,
+      files: [
+        {
+          path: "tests/a\u202Eb.rs",
+          source: TestPathSource.CONVENTION,
+          pattern: "**/tests/**",
+          scan: TestScan.SCANNED,
+          removedAssertions: [
+            { line: 3, text: "assert!(x)\u2028done", kind: TestLineKind.ASSERTION },
+          ],
+        },
+      ],
+      policy: create(TestPolicySchema, {}),
+    });
+    await open(daemon);
+    const note = screen.getByRole("note", { name: "Removed assertions and skips" });
+    expect(within(note).getByText("tests/a\\u{202E}b.rs:3")).toBeTruthy();
+    expect(within(note).getByText("assert!(x)\\u{2028}done")).toBeTruthy();
+  });
+
+  it("a failed test read stays in its section", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.testsFailure = new Error("the daemon did not answer");
+    await open(daemon);
+    const section = screen.getByRole("region", { name: "Tests" });
+    expect(within(section).getByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Evidence" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "What changed" })).toBeTruthy();
   });
 
   it("says which earlier version a behavioral diff on an earlier tree is about", async () => {

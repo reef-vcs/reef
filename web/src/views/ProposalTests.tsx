@@ -4,7 +4,7 @@
 // text (S-358), then the test files by kind and why each is one. "Approve,
 // not read": most proposals are judged here, and the lines are one click
 // away.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { client, type Connection } from "../api/connection";
 import { isSessionInvalid, reefError, type ReefError } from "../api/errors";
 import { useAgain } from "../api/streams";
@@ -96,31 +96,36 @@ function Line({ path, line }: { path: string; line: TestLine }) {
   );
 }
 
+/** One file's rows of `lines`, and how many more the file has than it lists. */
+function rows(file: TestFileChange, lines: TestLine[], total: number, side: string): ReactNode[] {
+  const more = total - lines.length;
+  return [
+    ...lines.map((line, index) => (
+      <Line key={`${file.path}:${side}:${String(index)}`} path={file.path} line={line} />
+    )),
+    ...(more > 0
+      ? [
+          <li key={`${file.path}:${side}:more`} className="secondary">
+            and {String(more)} more in this file
+          </li>,
+        ]
+      : []),
+  ];
+}
+
 /** The removed assertions and added skips, called out above the files. */
 function Callout({ tests }: { tests: TestChanges }) {
-  const more = (file: TestFileChange) =>
-    file.assertionsRemoved + file.skipsAdded - file.removedAssertions.length - file.skips.length;
+  const listed = tests.files.filter(callsOut);
   return (
     <div className="test-callout" role="note" aria-label="Removed assertions and skips">
       <p>
         <strong>{calloutWords(tests)}</strong>
       </p>
       <ul className="rules test-lines">
-        {tests.files.filter(callsOut).flatMap((file) => [
-          ...file.removedAssertions.map((line, index) => (
-            <Line key={`${file.path}:removed:${String(index)}`} path={file.path} line={line} />
-          )),
-          ...file.skips.map((line, index) => (
-            <Line key={`${file.path}:skip:${String(index)}`} path={file.path} line={line} />
-          )),
-          ...(more(file) > 0
-            ? [
-                <li key={`${file.path}:more`} className="secondary">
-                  and {String(more(file))} more in this file
-                </li>,
-              ]
-            : []),
-        ])}
+        {listed.flatMap((file) =>
+          rows(file, file.removedAssertions, file.assertionsRemoved, "removed"),
+        )}
+        {listed.flatMap((file) => rows(file, file.skips, file.skipsAdded, "skip"))}
       </ul>
     </div>
   );
