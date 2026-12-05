@@ -1,5 +1,6 @@
 //! Lookups for `ListSymbols`, and for R2.15, R2.16 and R3.38: a path's
-//! occurrences, and a name's or symbol's across a tree.
+//! occurrences, a name's or symbol's across a tree, and a name prefix's
+//! definitions (`search`).
 //!
 //! Each file answers from one source: its SCIP entry when an upload covers
 //! its exact content, else its tags, unless the caller forces one. A tags
@@ -287,6 +288,85 @@ pub(crate) fn by_lookup(
         Ok(true)
     })?;
     Ok(page)
+}
+
+/// Names [`search`] reads at most.
+pub(crate) const MAX_SEARCH_NAMES: usize = 1_000;
+
+/// What [`search`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Searched {
+    /// The definitions, in name order then path order.
+    pub items: Vec<Listed>,
+    /// More definitions, or more names, matched than were read.
+    pub truncated: bool,
+    /// Names matched, at most [`MAX_SEARCH_NAMES`].
+    pub names: usize,
+}
+
+/// Definitions in `tree` whose name starts with `query`, ASCII case
+/// ignored, under `dir`, of `kinds`, at most `limit` (R3.38). Needs the tree
+/// complete (`status`), as [`by_lookup`] does.
+pub(crate) fn search(
+    store: &Store,
+    tree: &Tree,
+    status: &IndexStatus,
+    query: &str,
+    dir: &str,
+    kinds: &[Kind],
+    limit: usize,
+) -> Result<Searched, SymbolError> {
+    if status.state != State::Complete {
+        return Err(SymbolError::NotIndexed {
+            commit_id: status.commit_id.clone(),
+            missing: missing(store, tree)?,
+        });
+    }
+    let names = store.names_matching(query, MAX_SEARCH_NAMES + 1)?;
+    let mut found = Searched {
+        truncated: names.len() > MAX_SEARCH_NAMES,
+        names: names.len().min(MAX_SEARCH_NAMES),
+        items: Vec::new(),
+    };
+    let mut current = Current::new(store, tree);
+    for name in names.iter().take(MAX_SEARCH_NAMES) {
+        let mut full = false;
+        store.find_ordered::<SymbolError>(
+            RefKey::Name(name),
+            &Ordered {
+                dir,
+                roles: &[Role::Definition],
+                kinds,
+                source: None,
+                after: None,
+            },
+            |hit| {
+                // The store kept the file's own source and current
+                // extractor; the tree decides the rest.
+                if !current.holds(&hit)? {
+                    return Ok(true);
+                }
+                if found.items.len() == limit {
+                    found.truncated = true;
+                    full = true;
+                    return Ok(false);
+                }
+                found.items.push(Listed {
+                    path: hit.entry.path,
+                    seq: hit.seq,
+                    occurrence: hit.occurrence,
+                    enclosing_symbol: hit.enclosing_symbol,
+                    source: hit.entry.source,
+                    language: hit.entry.language,
+                });
+                Ok(true)
+            },
+        )?;
+        if full {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 /// Which stored occurrences belong to a tree: the file id at each path,
