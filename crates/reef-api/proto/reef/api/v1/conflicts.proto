@@ -144,6 +144,10 @@ enum ConflictKind {
   // its current commit (R3.11, ADR 0084): derived from the stack and the
   // lifecycle on every read.
   CONFLICT_KIND_MISSING_DEPENDENCY = 2;
+  // A change an undo rebased because it was built on what the undo took
+  // back, owned by someone other than the undoer (R3.26): derived from the
+  // daemon's record on every read, until its owner proposes it again.
+  CONFLICT_KIND_UNDONE_OPERATION = 3;
 }
 
 // A term's place in jj's merge.
@@ -362,6 +366,8 @@ message Conflict {
   ConflictAssignment assignment = 11;
   // MISSING_DEPENDENCY: the change below it that left review (R3.11).
   MissingDependency dependency = 12;
+  // UNDONE_OPERATION: what was undone under it (R3.26).
+  UndoneOperation undone = 13;
 }
 
 // A resolver assignment (R3.27): one change that introduces a conflict, and

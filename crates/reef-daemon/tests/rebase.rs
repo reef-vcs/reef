@@ -286,6 +286,7 @@ async fn from_a_workspace() {
             workspace: ws.id.clone(),
             operation_id: op.id.clone(),
             presence: None,
+            actor: 0,
         })
         .await
         .unwrap();

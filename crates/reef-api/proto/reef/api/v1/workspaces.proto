@@ -471,6 +471,9 @@ message Workspace {
   // With step DEPENDENCY: the change below that left review, and how to
   // move off it (R3.11).
   MissingDependency missing_dependency = 33;
+  // The change's newest open UNDONE_OPERATION conflict (R3.26): it was
+  // built on what an undo took back. Set where `missing_dependency` is.
+  UndoneOperation undone_operation = 34;
 }
 
 // Another open change that changes a path a workspace's change changes

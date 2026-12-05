@@ -115,12 +115,13 @@ struct ShowArgs {
     scope: ScopeArgs,
 }
 
-/// A conflict's kind: `tree` (jj's stored conflict) or `missing_dependency`
-/// (R3.11).
+/// A conflict's kind: `tree` (jj's stored conflict), `missing_dependency`
+/// (R3.11) or `undone_operation` (R3.26).
 pub(crate) fn kind_name(kind: i32) -> Option<&'static str> {
     match v1::ConflictKind::try_from(kind) {
         Ok(v1::ConflictKind::Tree) => Some("tree"),
         Ok(v1::ConflictKind::MissingDependency) => Some("missing_dependency"),
+        Ok(v1::ConflictKind::UndoneOperation) => Some("undone_operation"),
         Ok(v1::ConflictKind::Unspecified) => None,
         Err(_) => Some(json::UNKNOWN),
     }

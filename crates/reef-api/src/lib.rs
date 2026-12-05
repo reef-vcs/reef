@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 63;
+pub const API_REVISION: u32 = 64;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -257,6 +257,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.23: GetDiffRequest.tests and test_policy_revision,
     // GetDiffResponse.tests, TestChanges.
     "400a730fa4d6c9695252135931bf223c9bd14283efbca92ab60b37f3d3974213",
+    // R3.26: undo's actor and dependents, UNDONE_OPERATION.
+    "019a7c005ef19e6b5376af180fcb6a23f2ac8494dcfb6a0af05353da18dfd78e",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -407,6 +409,12 @@ pub mod error {
     /// Something the operation changed has changed again since, so it
     /// cannot be undone exactly. Metadata: `operation_id`.
     pub const OPERATION_SUPERSEDED: &str = "OPERATION_SUPERSEDED";
+    /// An operation the caller may not undo (R3.26): an agent's of another
+    /// workspace, a person's or nobody's, an agent's naming no workspace,
+    /// or a token's another token recorded. Metadata: `operation_id`,
+    /// `owner` (`workspace`, `token`, `person` or `unowned`), `workspace_id`
+    /// for `workspace`, and `caller` (`agent` or `token`).
+    pub const OPERATION_NOT_OWNED: &str = "OPERATION_NOT_OWNED";
     /// Nothing is at the path (R2.04). Metadata: `path`, and `commit_id`
     /// for a read or `edit_index` for an edit.
     pub const PATH_NOT_FOUND: &str = "PATH_NOT_FOUND";

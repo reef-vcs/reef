@@ -3214,6 +3214,7 @@ fn web_undo(
         workspace: String::new(),
         operation_id: operation.to_owned(),
         presence,
+        actor: 0,
     }
 }
 

@@ -1754,6 +1754,7 @@ tool!(undo_operation, args::UndoOperation, |call, args| {
             workspace: scope.workspace_id(),
             operation_id: args.operation_id,
             presence: None,
+            actor: v1::TransitionActor::Unspecified.into(),
         }))
         .await?;
     let workspace = workspace_after(ctx, scope.workspace_ref()).await;

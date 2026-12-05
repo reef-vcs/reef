@@ -82,8 +82,31 @@ service OperationService {
   // UNDO) in a new operation of kind UNDO; undoing a change's first
   // proposal returns it to DRAFT. One no longer the latest is
   // OPERATION_SUPERSEDED. An observed landing is OPERATION_NOT_UNDOABLE.
-  // Through the remote listener, only the token that recorded a transition
-  // undoes it (PERMISSION_DENIED, reason REMOTE_PROPOSAL_NOT_OWNED).
+  //
+  // Who may undo it (R3.26): a person undoes any operation, through the web
+  // UI or a socket call that declares HUMAN or names no agent. An agent
+  // undoes only operations recorded for the workspace it names, or for
+  // another workspace of the same identity with the same declared client
+  // session, as one `reef ws run` follows another; anything else is
+  // refused with PERMISSION_DENIED, reason OPERATION_NOT_OWNED, whose
+  // `next` asks a person. Through the remote listener the caller is its
+  // token's, and a token undoes only operations it recorded or that were
+  // recorded for a workspace it created, naming only its own workspace. An
+  // operation recorded for no workspace and by no token, such as another jj
+  // client's, is a person's. The `reef-agent` name never decides: it is
+  // display text shared by every instance of a harness. On the socket this
+  // keeps agents from mistakes; it does not stop another process of the
+  // same user, which can declare a person.
+  //
+  // A change built on what the undo takes back is rebased as an amend of
+  // the change below would, keeping its change id, its own diff and its
+  // workspace (ADR 0031, ADR 0039), and holds jj's conflict when it no
+  // longer applies; `dependents` lists each one. A dependent whose owner is
+  // not the caller carries an UNDONE_OPERATION conflict until its owner
+  // proposes it again, and its proposal cannot land before that. A change
+  // the undone operation itself rebased comes back exactly; one its owner
+  // wrote since is refused, as above. An undo that would rebase more than
+  // 256 changes is OPERATION_NOT_UNDOABLE before anything is written.
   //
   // Through the web UI's listener (R3.47), an undo names no `workspace` and
   // carries `presence`, checked as RemovePasskey checks its assertion;
@@ -105,7 +128,10 @@ service OperationService {
   // OPERATION_SUPERSEDED) is refused rather than merged, so an undo never
   // leaves a change divergent; undo the later ones first, newest first.
   //
-  // Errors: as for GetOperation, and FAILED_PRECONDITION with reason
+  // Errors: as for GetOperation, and PERMISSION_DENIED with reason
+  // OPERATION_NOT_OWNED (metadata `operation_id`, `owner` `workspace`,
+  // `token`, `person` or `unowned`, `workspace_id` for `workspace`, and
+  // `caller` `agent` or `token`); FAILED_PRECONDITION with reason
   // OPERATION_NOT_IN_HISTORY (not an ancestor of the head) or
   // OPERATION_SUPERSEDED (metadata `operation_id` for these and
   // OPERATION_NOT_UNDOABLE), for a `workspace` that is not active, or with
@@ -470,6 +496,11 @@ message UndoOperationRequest {
   // default person identity (R3.47). Required through the web UI's listener;
   // refused elsewhere.
   PasskeyAssertion presence = 4;
+  // Who undoes it: HUMAN or AGENT; UNSPECIFIED is AGENT when the call
+  // carries an agent name and HUMAN otherwise, as for TransitionChange.
+  // Through the web listener it is a person's whatever it says; through the
+  // remote listener a token's. DAEMON is read as UNSPECIFIED (R3.26).
+  TransitionActor actor = 5;
 }
 
 // What an undo recorded.
@@ -480,6 +511,26 @@ message UndoOperationResponse {
   Operation snapshot = 2;
   // The operation undone, full hex.
   string undone_operation_id = 3;
+  // The changes built on it that the undo rebased, keeping their ids and
+  // their own diffs; each one whose owner is not the caller got an
+  // UNDONE_OPERATION conflict (R3.26). Empty when none.
+  repeated UndoneDependent dependents = 4;
+}
+
+// A change the undo rebased because it was built on what it took back.
+message UndoneDependent {
+  // The change, in hex.
+  string change_id = 1;
+  // The nearest change the undone operation wrote, below it, in hex.
+  string below_change_id = 2;
+  // Its commit before the undo.
+  string from_commit_id = 3;
+  // Its commit after it.
+  string to_commit_id = 4;
+  // It no longer applies: jj's conflict in `to_commit_id`.
+  bool conflicted = 5;
+  // It got an UNDONE_OPERATION conflict (false: the caller's own).
+  bool marked = 6;
 }
 
 // Follow the operation log.

@@ -263,6 +263,7 @@ pub(crate) async fn undo(ctx: &Ctx, args: UndoArgs) -> Result<(), CliError> {
             workspace: scope.workspace_id(),
             operation_id: operation,
             presence: None,
+            actor: v1::TransitionActor::Unspecified.into(),
         }))
         .await
         .map_err(|error| advice.refine(error))?;

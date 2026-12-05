@@ -288,6 +288,8 @@ impl From<WorkspaceView<'_>> for v1::Workspace {
             conflict_assignment_id: String::new(),
             conflict_block_reason: v1::ConflictAssignmentReason::Unspecified.into(),
             missing_dependency: None,
+            // Set by GetWorkspace and GetStatus (R3.26 PR 2).
+            undone_operation: None,
         }
     }
 }

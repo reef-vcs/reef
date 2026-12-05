@@ -319,6 +319,7 @@ async fn ring_and_log_send_the_same_frames() {
             workspace: ws.id.clone(),
             operation_id: described.id.clone(),
             presence: None,
+            actor: 0,
         })
         .await
         .unwrap();

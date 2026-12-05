@@ -1263,6 +1263,7 @@ async fn edits_are_tagged_and_undoable() {
             workspace: w.id.clone(),
             operation_id: rewrote_op.id.clone(),
             presence: None,
+            actor: 0,
         })
         .await
         .unwrap();
@@ -1275,6 +1276,7 @@ async fn edits_are_tagged_and_undoable() {
             workspace: String::new(),
             operation_id: made_op.id.clone(),
             presence: None,
+            actor: 0,
         })
         .await
         .unwrap();
@@ -1308,6 +1310,7 @@ async fn edits_are_tagged_and_undoable() {
             workspace: w.id.clone(),
             operation_id: first.id,
             presence: None,
+            actor: 0,
         })
         .await
         .unwrap_err();
@@ -1417,6 +1420,7 @@ async fn edit_carries_late_edits() {
         workspace: w.id.clone(),
         operation_id: operation_id.to_owned(),
         presence: None,
+        actor: 0,
     };
     let error = client.undo_operation(undo(&edit_op.id)).await.unwrap_err();
     assert_eq!(

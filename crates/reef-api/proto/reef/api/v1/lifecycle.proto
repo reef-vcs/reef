@@ -234,3 +234,36 @@ message MissingDependency {
   // destination's bookmark when it sits on the destination.
   string move_onto = 5;
 }
+
+// A change an undo rebased because it was built on what the undo took back
+// (R3.26), owned by someone other than the undoer. An UNDONE_OPERATION
+// conflict carries it, and so does a workspace whose change is such a
+// dependent.
+message UndoneOperation {
+  // The undo's record, `und_` and 16 hex digits.
+  string undo_id = 1;
+  // The operation undone, full hex.
+  string operation_id = 2;
+  // The undo, full hex.
+  string undo_operation_id = 3;
+  // The change whose commit it took back, in hex.
+  string below_change_id = 4;
+  // The dependent's commit before the undo.
+  string from_commit_id = 5;
+  // And after it.
+  string to_commit_id = 6;
+  // It no longer applies: jj's conflict in `to_commit_id`.
+  bool conflicted = 7;
+  // Who undid it: HUMAN or AGENT.
+  TransitionActor actor = 8;
+  // Its declared agent: untrusted text.
+  string agent = 9;
+  // The workspace it named, if any.
+  string workspace_id = 10;
+  // Through the web UI, with a passkey touch.
+  bool web = 11;
+  // Through the remote listener: the token's name.
+  string remote_token_name = 12;
+  // When.
+  google.protobuf.Timestamp undone_at = 13;
+}

@@ -199,6 +199,8 @@ async fn undo_transitions(
         operation,
         snapshot,
         undone_operation_id: entry.id.to_string(),
+        // The dependents arrive with R3.26 PR 2.
+        dependents: Vec::new(),
     }))
 }
 
@@ -269,6 +271,8 @@ async fn undo_now(
             .undone
             .map(|id| id.to_string())
             .unwrap_or_default(),
+        // The dependents arrive with R3.26 PR 2.
+        dependents: Vec::new(),
     }))
 }
 
