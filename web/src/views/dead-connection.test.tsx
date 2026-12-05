@@ -422,8 +422,10 @@ describe("a page that failed and holds that", () => {
   });
 
   it.each([
-    ["a proposal's diff", pages.proposal, "getDiff"],
-    ["a change's files", pages.smartlog, "getDiff"],
+    // The proposal page reads getDiff for its test report as well as for
+    // its diff (R3.23), so two readers retry once each.
+    ["a proposal's diff", pages.proposal, "getDiff", 2],
+    ["a change's files", pages.smartlog, "getDiff", 1],
     [
       "an operation",
       (): Pick<Page, "connection" | "show"> => ({
@@ -450,27 +452,31 @@ describe("a page that failed and holds that", () => {
           ),
       }),
       "getOperation",
+      1,
     ],
-  ])("%s, which does not change: reads again once, until it has it", async (_, made, method) => {
-    const page = made?.();
-    if (!page) throw new Error("no page");
-    const line = new Dying(page.connection);
-    line.state = "failing";
-    line.only = method;
-    page.show(line.connection);
-    await flush();
-    expect(screen.getByText("Load failed")).toBeTruthy();
-    const reads = () => line.calls.filter((call) => call === method).length;
-    expect(reads()).toBe(1);
-    line.state = "alive";
-    line.back();
-    await flush();
-    expect(screen.queryByText("Load failed")).toBeNull();
-    expect(reads()).toBe(2);
-    line.back();
-    await flush();
-    expect(reads()).toBe(2);
-  });
+  ])(
+    "%s, which does not change: reads again once, until it has it",
+    async (_, made, method, start) => {
+      const page = made?.();
+      if (!page) throw new Error("no page");
+      const line = new Dying(page.connection);
+      line.state = "failing";
+      line.only = method;
+      page.show(line.connection);
+      await flush();
+      expect(screen.getAllByText("Load failed").length).toBeGreaterThan(0);
+      const reads = () => line.calls.filter((call) => call === method).length;
+      expect(reads()).toBe(start);
+      line.state = "alive";
+      line.back();
+      await flush();
+      expect(screen.queryByText("Load failed")).toBeNull();
+      expect(reads()).toBe(start * 2);
+      line.back();
+      await flush();
+      expect(reads()).toBe(start * 2);
+    },
+  );
 
   it("workspaces of a repository that was not known, once it is", async () => {
     const daemon = new FakeFleetDaemon();

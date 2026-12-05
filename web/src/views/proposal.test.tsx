@@ -270,7 +270,7 @@ describe("the proposal page", () => {
     );
     expect(screen.getByText("Needs a sign-off.")).toBeTruthy();
     const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
-    expect(headings).toEqual(["Intent", "Evidence", "What changed", "Comments"]);
+    expect(headings).toEqual(["Intent", "Evidence", "Tests", "What changed", "Comments"]);
     expect(screen.getByText("Renew before the grace ends.")).toBeTruthy();
     expect(screen.getByText("The policy blocks it.")).toBeTruthy();
     expect(screen.getByText(/sign-offs 0 of 1, user verified/)).toBeTruthy();
@@ -279,7 +279,12 @@ describe("the proposal page", () => {
     const files = screen.getAllByRole("region").filter((r) => r.classList.contains("diff-file"));
     expect(files.map((f) => f.getAttribute("aria-label"))).toEqual(["src/lease.rs", "README.md"]);
     expect(within(files[1] ?? document.body).getByText(/By lines: no symbol index/)).toBeTruthy();
-    expect(daemon.diffs[0]).toMatchObject({ symbols: true, maxCallSites: 0, toRevision: COMMIT });
+    // The Tests section reads getDiff too (R3.23), so pick the diff's read.
+    expect(daemon.diffs.find((request) => request.symbols)).toMatchObject({
+      symbols: true,
+      maxCallSites: 0,
+      toRevision: COMMIT,
+    });
 
     await act(() => {
       within(files[0] ?? document.body)
@@ -287,7 +292,7 @@ describe("the proposal page", () => {
         ?.click();
     });
     await flush();
-    expect(daemon.diffs[1]).toMatchObject({
+    expect(daemon.diffs.find((request) => request.expandSymbols.length > 0)).toMatchObject({
       paths: ["src/lease.rs"],
       expandSymbols: ["rust . . Lease#renew()."],
     });

@@ -1884,6 +1884,20 @@ button.copy .icon {
   padding-left: var(--space-5);
 }
 
+/* R3.23: removed assertions and added skips, called out above the test files. */
+.test-callout {
+  padding: var(--space-3) var(--space-4);
+  margin: var(--space-2) 0 var(--space-4);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+/* A space at a wrap stays visible, so two lines never draw alike (#484). */
+.test-lines bdi.mono {
+  white-space: break-spaces;
+}
+
 .stack li[aria-current] {
   font-weight: 500;
 }
