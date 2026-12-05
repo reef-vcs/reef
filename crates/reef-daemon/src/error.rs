@@ -177,6 +177,8 @@ pub fn advice_of(error: &(dyn Error + 'static)) -> Option<Advice> {
             rewrite_advice(error)
         } else if let Some(error) = error.downcast_ref::<UndoError>() {
             undo_advice(error)
+        } else if let Some(error) = error.downcast_ref::<crate::undo::scope::UndoScopeError>() {
+            Some(error.advice())
         } else if let Some(error) = error.downcast_ref::<FileError>() {
             file_advice(error)
         } else if let Some(error) = error.downcast_ref::<AnnotateError>() {
@@ -803,6 +805,9 @@ fn reason_and_metadata(
             rewrite_reason(error)
         } else if let Some(error) = error.downcast_ref::<UndoError>() {
             undo_reason(error)
+        } else if let Some(error) = error.downcast_ref::<crate::undo::scope::UndoScopeError>() {
+            let (reason, pairs) = error.reason();
+            Some((reason, meta(&pairs)))
         } else if let Some(error) = error.downcast_ref::<FileError>() {
             file_reason(error)
         } else if let Some(error) = error.downcast_ref::<AnnotateError>() {

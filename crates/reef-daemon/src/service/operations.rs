@@ -102,9 +102,10 @@ async fn comment_operation(target: &super::reading::Target, text: &str) -> Optio
         .flatten()
 }
 
-/// The full id of the operation `text` names, as the undo will resolve it
-/// (R3.47): what a web undo's passkey touch must approve.
-async fn full_operation_id(target: &super::reading::Target, text: &str) -> Result<String, Status> {
+/// The operation `text` names, as the undo resolves it: every channel
+/// undoes this entry's full id, and a web undo's passkey touch approves it
+/// (R3.26, R3.47).
+async fn operation_entry(target: &super::reading::Target, text: &str) -> Result<OpEntry, Status> {
     use futures::FutureExt as _;
     let text = text.to_owned();
     target
@@ -115,7 +116,7 @@ async fn full_operation_id(target: &super::reading::Target, text: &str) -> Resul
                 let operation = oplog::resolve_operation(&repo, &text)
                     .await
                     .map_err(status)?;
-                Ok::<_, Status>(oplog::entry(&operation).id.to_string())
+                Ok::<_, Status>(oplog::entry(&operation))
             }
             .boxed_local()
         })
@@ -157,6 +158,8 @@ async fn undo_transitions(
     agent: Option<String>,
     remote: Option<(String, String)>,
     (entry, view): (&OpEntry, bool),
+    actor: crate::lifecycle::Actor,
+    record: oplog::UndoAttr,
 ) -> Result<Response<UndoOperationResponse>, Status> {
     let snapshot = super::reading::snapshot_first(
         state,
@@ -174,6 +177,8 @@ async fn undo_transitions(
         agent.clone(),
         remote,
         (entry.id.clone(), view),
+        actor,
+        record,
     )
     .await
     .map_err(status)?;
@@ -213,6 +218,7 @@ fn refused_before_writing(error: &Status) -> bool {
             reason::OPERATION_SUPERSEDED,
             reason::OPERATION_NOT_UNDOABLE,
             reason::OPERATION_NOT_IN_HISTORY,
+            reason::OPERATION_NOT_OWNED,
             reason::SNAPSHOT_FAILED,
         ]
         .contains(&detail.reason.as_str())
@@ -228,6 +234,8 @@ async fn undo_now(
     agent: Option<String>,
     remote: Option<(String, String)>,
     operation_id: String,
+    actor: crate::lifecycle::Actor,
+    record: oplog::UndoAttr,
 ) -> Result<Response<UndoOperationResponse>, Status> {
     if let Some(entry) = comment_operation(target, &operation_id).await {
         // A delivered instruction cannot be unsent, nor a note unsaid
@@ -238,11 +246,12 @@ async fn undo_now(
         }));
     }
     if let Some((entry, view)) = lifecycle_operation(target, &operation_id).await {
-        return undo_transitions(state, target, agent, remote, (&entry, view)).await;
+        return undo_transitions(state, target, agent, remote, (&entry, view), actor, record).await;
     }
     let write = crate::workspace::Write::Undo {
         operation: operation_id,
         transitions: Vec::new(),
+        record,
     };
     let (rewritten, operation) =
         super::changes::write_change(state, target, agent.clone(), write, v1::OperationKind::Undo)
@@ -671,14 +680,45 @@ impl OperationService for OperationsHandler {
         if request.get_ref().presence.is_some() {
             crate::identity::passkeys::web_only(&channel, "UndoOperation").map_err(status)?;
         }
-        let mut request = request.into_inner();
         let state = &self.state;
-        let target = target(state, &request.repo, &request.workspace)?;
+        let request_ref = request.get_ref();
+        let target = target(state, &request_ref.repo, &request_ref.workspace)?;
+        // R3.26: every channel checks who may undo the operation, over the
+        // entry it resolved before writing anything.
+        let entry = operation_entry(&target, &request_ref.operation_id).await?;
+        if let Some(record) = &target.workspace {
+            // A token names only a workspace it created, as ReleaseWorkspace
+            // does (R3.26 decision 3).
+            crate::remote::rules::check_owned(super::remote_of(&request), record)?;
+        }
+        let actor = crate::lifecycle::messages::actor_of(request_ref.actor);
+        let (name, _, web) = crate::lifecycle::caller_parts(agent.as_deref());
+        let caller = if let Some((id, _)) = &remote {
+            crate::undo::scope::UndoCaller::Token {
+                id: id.clone(),
+                workspace: target.workspace.as_ref().map(|record| record.id),
+            }
+        } else if crate::lifecycle::person_caller(actor, name.as_deref(), web.is_some()) {
+            crate::undo::scope::UndoCaller::Person
+        } else {
+            crate::undo::scope::UndoCaller::Agent {
+                workspace: target.workspace.as_ref().map(|record| record.id),
+            }
+        };
+        let owner = crate::undo::scope::OpOwner::of(&entry);
+        let facts = crate::undo::scope::facts(state, &owner, &caller).map_err(status)?;
+        let scope = crate::undo::scope::check(&entry.id.to_string(), &owner, &caller, &facts)
+            .map_err(|refusal| status(refusal.in_repo(target.repo.id)))?;
+        let actor = match (&caller, scope) {
+            (crate::undo::scope::UndoCaller::Person, _) => crate::lifecycle::Actor::Human,
+            _ => crate::lifecycle::Actor::Agent,
+        };
+        let record = oplog::UndoAttr::new(actor.as_str(), scope.as_str());
+        let request = request.into_inner();
         let mut spent = None;
         if let crate::identity::issue::Channel::Web { session } = &channel {
             // The touch approves one operation by its full id, and the undo
             // undoes that id, never a prefix resolved again later.
-            let operation = full_operation_id(&target, &request.operation_id).await?;
             let origin = state.web.origin().unwrap_or_default();
             spent = state
                 .identity
@@ -686,13 +726,21 @@ impl OperationService for OperationsHandler {
                     session,
                     origin,
                     &target.repo.id.as_hex(),
-                    &operation,
+                    &entry.id.to_string(),
                     request.presence.as_ref(),
                 )
                 .map_err(status)?;
-            request.operation_id = operation;
         }
-        let result = undo_now(state, &target, agent, remote, request.operation_id).await;
+        let result = undo_now(
+            state,
+            &target,
+            agent,
+            remote,
+            entry.id.to_string(),
+            actor,
+            record,
+        )
+        .await;
         if let (Err(refused), Some(spent)) = (&result, spent)
             && refused_before_writing(refused)
         {
