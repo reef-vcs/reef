@@ -121,3 +121,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0107](0107-landed-history-and-web-undo.md) | Landed history, undo and revert in the web UI: the destination's history at the scrubbed operation, an undo with a passkey touch, and a revert that lands under the policy | accepted |
 | [0108](0108-test-changes.md) | Test changes: a report over the whole diff, by path and line pattern, computed by the daemon | accepted |
 | [0109](0109-file-browser-and-symbol-search.md) | File browser with time axis and symbol search: a Files page over the existing reads at the scrubber's operation, and a prefix search of definitions as a new READ RPC | accepted |
+| [0110](0110-agent-scoped-undo.md) | Agent-scoped undo: whose operation it is, a person's undo as approval, and dependents rebased with an undone_operation conflict | accepted |

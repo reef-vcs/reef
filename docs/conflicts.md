@@ -19,7 +19,7 @@ A commit whose parent is conflicted carries the same conflict until someone reso
 | Field | Means |
 | --- | --- |
 | `id` | `cfl_` and 32 hex digits: SHA-256 over the change id and each file's id. A describe, or an edit to a path that does not conflict, leaves it; a change to a conflicted path's sides changes it. |
-| `kind` | `tree`: jj's stored conflict. `missing_dependency`: an open proposal whose stack holds a change declined or withdrawn at its current commit (R3.11, below). R3.26 adds a dependent of an undone operation. |
+| `kind` | `tree`: jj's stored conflict. `missing_dependency`: an open proposal whose stack holds a change declined or withdrawn at its current commit (R3.11, below). R3.26 adds a dependent of an undone operation ([undo](undo.md)). |
 | `change` | The conflicted commit, as `reef show` prints it. |
 | `arity` | The number of sides. |
 | `terms` | Every term, in jj's order: `index`, `role` (`side` or `base`), jj's `label` verbatim, `origin` (the label's last parenthesized part, such as `rebase destination`), `source` (below), and for a side, `provenance` (below). |
