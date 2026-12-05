@@ -119,4 +119,5 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0105](0105-behavioral-diff-evidence.md) | Behavioral diff evidence: a base tree per job, outcomes parsed from a declared JUnit report, the diff signed in the predicate's behavior and counted only against the evaluation's base | accepted |
 | [0106](0106-evidence-across-edits.md) | Evidence and sign-offs across an edit: a change's earlier versions count where its own tree is judged when its diff is unchanged, by the destination's rules | accepted |
 | [0107](0107-landed-history-and-web-undo.md) | Landed history, undo and revert in the web UI: the destination's history at the scrubbed operation, an undo with a passkey touch, and a revert that lands under the policy | accepted |
+| [0108](0108-test-changes.md) | Test changes: a report over the whole diff, by path and line pattern, computed by the daemon | accepted |
 | [0109](0109-file-browser-and-symbol-search.md) | File browser with time axis and symbol search: a Files page over the existing reads at the scrubber's operation, and a prefix search of definitions as a new READ RPC | accepted |

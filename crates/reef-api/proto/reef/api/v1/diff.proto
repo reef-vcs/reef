@@ -423,11 +423,13 @@ message TestFileChange {
   string language = 6;
   // Whether its lines were read; the counts below are zero otherwise.
   TestScan scan = 7;
-  // Lines added and removed (within the inline tests, for INLINE).
+  // Lines added (within the inline tests, for INLINE).
   uint32 lines_added = 8;
+  // Lines removed (within the inline tests, for INLINE).
   uint32 lines_removed = 9;
-  // Assertions removed and added, net of assertions moved within the diff.
+  // Assertions removed, net of assertions moved within the diff.
   uint32 assertions_removed = 10;
+  // Assertions added, net of assertions moved within the diff.
   uint32 assertions_added = 11;
   // The first 20 removed assertions, in line order.
   repeated TestLine removed_assertions = 12;
@@ -461,13 +463,19 @@ message TestChanges {
   // Test files by kind (a copy is added); files with inline tests are
   // counted in `inline` only.
   uint32 added = 3;
+  // Test files changed.
   uint32 modified = 4;
+  // Test files deleted.
   uint32 deleted = 5;
+  // Test files renamed.
   uint32 renamed = 6;
+  // Files whose inline tests changed.
   uint32 inline = 7;
-  // Over every file found.
+  // Over every file found: assertions removed, net of moves.
   uint32 assertions_removed = 8;
+  // Over every file found: assertions added, net of moves.
   uint32 assertions_added = 9;
+  // Over every file found: skips and focuses added.
   uint32 skips_added = 10;
   // Test files not read (scan other than SCANNED and NO_RULES).
   uint32 not_scanned = 11;
