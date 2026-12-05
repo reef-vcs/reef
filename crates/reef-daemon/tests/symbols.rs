@@ -11,6 +11,7 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1125,7 +1126,7 @@ async fn search_caps() {
 
     let mut source = String::new();
     for i in 0..=1000 {
-        source.push_str(&format!("def f{i:04}():\n    pass\n\n"));
+        write!(source, "def f{i:04}():\n    pass\n\n").unwrap();
     }
     let many = fx.commit(&fx.main, &[("many.py", source.as_bytes())]).await;
     fx.index(&many).await;
