@@ -45,6 +45,7 @@ pub mod input;
 pub mod origin;
 pub mod priority;
 pub mod schema;
+pub mod test_code;
 
 pub use conflict::{ConflictDecision, DEFAULT_ANCESTORS};
 pub use eval::{
@@ -61,6 +62,7 @@ pub use input::{
 };
 pub use origin::Origin;
 pub use priority::PriorityDecision;
+pub use test_code::{LineKind, TestLanguage, TestPathReason, TestPaths};
 
 /// Where a tree's policy file is: at its root.
 pub const POLICY_PATH: &str = "reef-policy.toml";

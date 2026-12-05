@@ -83,6 +83,15 @@ impl Patterns {
     pub fn matches(&self, path: &str) -> bool {
         self.len > 0 && self.set.is_match(path)
     }
+
+    /// The first pattern that matches `path`, by its place in the list
+    /// (R3.23).
+    pub fn first_match(&self, path: &str) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        self.set.matches(path).into_iter().min()
+    }
 }
 
 /// `paths` and `except`: what a table applies to.
