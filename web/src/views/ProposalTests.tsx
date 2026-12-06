@@ -25,6 +25,7 @@ import { shownName } from "./proposal-behavior";
 import {
   calloutWords,
   callsOut,
+  hasOldPath,
   kindWords,
   lineWords,
   policyWords,
@@ -74,8 +75,10 @@ function useTestChanges(
       current = false;
     };
   }, [connection, again, repo, commit, destination, key, onSessionInvalid]);
+  const current = read?.key === key ? read : null;
   return {
-    tests: read?.key === key ? read.tests : null,
+    ready: current !== null,
+    tests: current?.tests ?? null,
     error: error?.key === key ? error.error : null,
   };
 }
@@ -116,6 +119,7 @@ function rows(file: TestFileChange, lines: TestLine[], total: number, side: stri
 /** The removed assertions and added skips, called out above the files. */
 function Callout({ tests }: { tests: TestChanges }) {
   const listed = tests.files.filter(callsOut);
+  if (listed.length === 0) return null;
   return (
     <div className="test-callout" role="note" aria-label="Removed assertions and skips">
       <p>
@@ -139,7 +143,13 @@ function Files({ tests }: { tests: TestChanges }) {
         const scan = scanWords(file.scan);
         return (
           <li key={file.path}>
-            {kindWords(file)} <bdi className="mono">{shownName(file.path)}</bdi>{" "}
+            {kindWords(file)}{" "}
+            {hasOldPath(file) && (
+              <>
+                <bdi className="mono">{shownName(file.oldPath)}</bdi>{" "}
+              </>
+            )}
+            <bdi className="mono">{shownName(file.path)}</bdi>{" "}
             <span className="secondary">{sourceWords(file)}</span>
             {file.scan === TestScan.SCANNED ? (
               <span className="secondary"> {lineCounts(file.linesAdded, file.linesRemoved)}</span>
@@ -173,19 +183,27 @@ export function ProposalTests({
   onSessionInvalid: () => void;
 }) {
   const dev = useDevMode();
-  const { tests, error } = useTestChanges(connection, repo, commit, destination, onSessionInvalid);
+  const { ready, tests, error } = useTestChanges(
+    connection,
+    repo,
+    commit,
+    destination,
+    onSessionInvalid,
+  );
   const command = `reef diff -r ${commit} --tests`;
   return (
     <section className="proposal-section" aria-labelledby="proposal-tests">
       <h3 id="proposal-tests">Tests</h3>
       {error ? (
         <ErrorView error={error} />
-      ) : !tests ? (
+      ) : !ready ? (
         <p className="secondary">Reading the test changes.</p>
+      ) : !tests ? (
+        <p className="secondary">The test changes could not be read.</p>
       ) : (
         <>
           <p>{summaryWords(tests)}</p>
-          {(tests.assertionsRemoved > 0 || tests.skipsAdded > 0) && <Callout tests={tests} />}
+          {tests.files.some(callsOut) && <Callout tests={tests} />}
           {tests.files.length > 0 && <Files tests={tests} />}
           {tests.filesTotal > tests.files.length && (
             <p className="secondary">

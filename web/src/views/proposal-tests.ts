@@ -81,7 +81,7 @@ export function lineWords(kind: TestLineKind): string {
   }
 }
 
-/** How a file differs, in words. */
+/** How a file differs, in words; a rename's or copy's old path follows it. */
 export function kindWords(file: TestFileChange): string {
   if (file.source === TestPathSource.INLINE) return "inline tests";
   switch (file.kind) {
@@ -90,21 +90,26 @@ export function kindWords(file: TestFileChange): string {
     case FileChangeKind.DELETED:
       return "deleted";
     case FileChangeKind.RENAMED:
-      return `renamed from ${shownName(file.oldPath)}`;
+      return "renamed from";
     case FileChangeKind.COPIED:
-      return `copied from ${shownName(file.oldPath)}`;
+      return "copied from";
     default:
       return "changed";
   }
+}
+
+/** Whether the file's old path names where it came from. */
+export function hasOldPath(file: TestFileChange): boolean {
+  return file.kind === FileChangeKind.RENAMED || file.kind === FileChangeKind.COPIED;
 }
 
 /** Why a file is a test path. */
 export function sourceWords(file: TestFileChange): string {
   switch (file.source) {
     case TestPathSource.CONVENTION:
-      return `by convention ${file.pattern}`;
+      return `by convention ${shownName(file.pattern)}`;
     case TestPathSource.POLICY:
-      return `named by the policy's ${file.pattern}`;
+      return `named by the policy's ${shownName(file.pattern)}`;
     case TestPathSource.INLINE:
       return "tests inside a code file";
     default:

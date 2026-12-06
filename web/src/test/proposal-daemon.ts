@@ -110,8 +110,9 @@ export class ProposalDaemon extends IdentityDaemon {
   evaluation: PolicyEvaluation = create(PolicyEvaluationSchema, {});
   /** The symbol diff `GetDiff` answers with, and the hunks an expansion gets. */
   diff: GetDiffResponse = create(GetDiffResponseSchema, {});
-  /** The test report `GetDiff { tests }` answers with, and its failure. */
-  tests: TestChanges = create(TestChangesSchema, {});
+  /** The test report `GetDiff { tests }` answers with (unset: a read that
+   * returned no report), and its failure. */
+  tests: TestChanges | undefined = create(TestChangesSchema, {});
   testsFailure: Error | undefined;
   expand: (request: GetDiffRequest) => GetDiffResponse = () => create(GetDiffResponseSchema, {});
   readonly failures: Partial<Record<Method, Error>> = {};

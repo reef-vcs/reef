@@ -991,8 +991,8 @@ describe("the proposal page", () => {
     installAuthenticator();
     const daemon = daemonWithDiff();
     daemon.tests = create(TestChangesSchema, {
-      filesTotal: 1,
-      modified: 1,
+      filesTotal: 2,
+      modified: 2,
       assertionsRemoved: 1,
       files: [
         {
@@ -1004,6 +1004,14 @@ describe("the proposal page", () => {
             { line: 3, text: "assert!(x)\u2028done", kind: TestLineKind.ASSERTION },
           ],
         },
+        {
+          path: "src/a.rs",
+          kind: FileChangeKind.RENAMED,
+          oldPath: "tests/a\u202Eb.rs",
+          source: TestPathSource.POLICY,
+          pattern: "checks\u202E",
+          scan: TestScan.SCANNED,
+        },
       ],
       policy: create(TestPolicySchema, {}),
     });
@@ -1011,6 +1019,34 @@ describe("the proposal page", () => {
     const note = screen.getByRole("note", { name: "Removed assertions and skips" });
     expect(within(note).getByText("tests/a\\u{202E}b.rs:3")).toBeTruthy();
     expect(within(note).getByText("assert!(x)\\u{2028}done")).toBeTruthy();
+    const files = screen.getByRole("list", { name: "Test files" });
+    // The first file's path and the renamed file's old path.
+    expect(within(files).getAllByText("tests/a\\u{202E}b.rs")).toHaveLength(2);
+    expect(within(files).getByText("named by the policy's checks\\u{202E}")).toBeTruthy();
+  });
+
+  it("says when a read returned no report", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.tests = undefined;
+    await open(daemon);
+    expect(screen.getByText("The test changes could not be read.")).toBeTruthy();
+    expect(screen.queryByText("Reading the test changes.")).toBeNull();
+  });
+
+  it("calls out nothing when no listed file has a removed assertion or skip", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    // The totals count files past the 200-file listing cap.
+    daemon.tests = create(TestChangesSchema, {
+      filesTotal: 201,
+      modified: 201,
+      assertionsRemoved: 3,
+      skipsAdded: 1,
+    });
+    await open(daemon);
+    expect(screen.queryByRole("note", { name: "Removed assertions and skips" })).toBeNull();
+    expect(screen.getByText(/3 assertions removed, 1 skip added, by pattern/)).toBeTruthy();
   });
 
   it("a failed test read stays in its section", async () => {
