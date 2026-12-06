@@ -17,6 +17,8 @@ An operation something later changed again is `OPERATION_SUPERSEDED`: undo the l
 
 ## Whose operations you may undo
 
+A workspace's operations outlive it. The owner's newest session, ended included, follows the agent to its next workspace: a transition, describe or edit recorded for a released workspace undoes from that agent's later workspace with the same identity and declared client session. A snapshot tied to the released working copy is refused `OPERATION_SUPERSEDED`, because releasing moved that working copy.
+
 An operation belongs to whoever Reef recorded making it:
 
 - a web UI session's, which is a person's;
@@ -31,9 +33,9 @@ An operation belongs to whoever Reef recorded making it:
 | a person (the web UI, or a terminal that declares `human` or names no agent) | any operation |
 | an agent, naming a workspace | operations recorded for that workspace, or for another workspace of the same identity with the same declared client session (the same agent in a later `reef ws run`) |
 | an agent, naming no workspace | nothing: name the workspace, or run the command in it |
-| a remote `write` token | operations it recorded, or that were recorded for a workspace it created, naming only its own workspace |
+| a remote `write` token | operations it recorded, or that were recorded for a workspace it created while the daemon still holds its row, naming only its own workspace |
 
-Anything else is `PERMISSION_DENIED`, reason `OPERATION_NOT_OWNED`, with the operation's owner and the workspace it was recorded for. Through the socket this keeps agents from mistakes; it is not authentication, since a process of the same user can declare a person (ADR 0027). Through a remote token it is enforced.
+Anything else is `PERMISSION_DENIED`, reason `OPERATION_NOT_OWNED`, with the operation's owner and, when a workspace owns it, the workspace it was recorded for. Through the socket this keeps agents from mistakes; it is not authentication, since a process of the same user can declare a person (ADR 0027). Through a remote token it is enforced.
 
 ## Undoing another agent's or a person's operation
 
@@ -41,14 +43,14 @@ Ask a person. An agent's refusal carries a `next` that is a help request (`reef 
 
 ## Changes built on what was undone
 
-An undo rebases a change that was built on a commit the operation made, as an amend of the change below would: the change keeps its id and its own diff, and its workspace follows with its edits (ADR 0031, ADR 0039). The response lists each such change; more than 256 refuse the undo before anything is written.
+An undo rebases a change that was built on a commit the operation made, as an amend of the change below would: the change keeps its id and its own diff, and its workspace follows with its edits (ADR 0031, ADR 0039). R3.26's second pull request lists each such change in the response and refuses more than 256 before anything is written; this pull request returns none.
 
-A rebased change's owner other than the undoer gets an `undone_operation` conflict naming the undone operation, the undo and both commits, an assignment to solve it, and, if it was proposed, an instruction. Its proposal is not carried and cannot land until its owner proposes it again. An undo of the undo clears the mark, and so does abandoning the change.
+With R3.26's second pull request, a rebased change's owner other than the undoer gets an `undone_operation` conflict naming the undone operation, the undo and both commits, an assignment to solve it, and, if it was proposed, an instruction. Its proposal is not carried and cannot land until its owner proposes it again. An undo of the undo clears the mark, and so does abandoning the change.
 
-The mark arrives with R3.26's second pull request. Until it lands, an undo lists the changes it rebased but does not mark them.
+Until that pull request lands, an undo lists no dependent and marks none.
 
 A change the undone operation itself rebased comes back exactly. One its owner wrote since is still `OPERATION_SUPERSEDED`.
 
 ## Reading who did what
 
-`reef op show <op>` prints each operation's `reef.undo` attribute: `{"format":1,"actor":"human"|"agent","scope":"own"|"person"}`. An undone transition records the actor too, so `reef proposal show` says who took a proposal back.
+`reef op show -o json <op>` prints each operation's `reef.undo` attribute: `{"format":1,"actor":"human"|"agent","scope":"own"|"person"}`. An undone transition records the actor too, so `reef proposal show` says who took a proposal back.

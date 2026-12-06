@@ -379,6 +379,10 @@ async fn unowned_operations_need_a_person() {
 
 // 16
 #[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one token's own undo, every refusal of another's, and a socket-recorded transition"
+)]
 async fn remote_tokens_undo_their_own() {
     let (daemon, repo, addr, fingerprint) = remote_fixture().await;
     let target = |token: &str| RemoteTarget {
