@@ -244,6 +244,10 @@ names_schema! {
     symbol_role_name_schema_or_null = symbol_role_name, true;
     symbol_skip_reason_name_schema_or_null = symbol_skip_reason_name, true;
     symbol_source_name_schema_or_null = symbol_source_name, true;
+    test_line_kind_name_schema_or_null = test_line_kind_name, true;
+    test_path_source_name_schema_or_null = test_path_source_name, true;
+    test_policy_state_name_schema_or_null = test_policy_state_name, true;
+    test_scan_name_schema_or_null = test_scan_name, true;
     touch_state_name_schema_or_null = touch_state_name, true;
     watch_state_name_schema_or_null = watch_state_name, true;
     watcher_name_schema = watcher_name, false;
@@ -3548,6 +3552,9 @@ pub struct Diff {
     /// The symbol changes, with `--symbols` (R2.15); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_summary: Option<SymbolDiffSummary>,
+    /// The test changes, with `--tests` (R3.23); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestChanges>,
 }
 
 impl From<&v1::GetDiffResponse> for Diff {
@@ -3559,8 +3566,220 @@ impl From<&v1::GetDiffResponse> for Diff {
             total_files: diff.total_files,
             files: diff.files.iter().map(FileDiff::from).collect(),
             symbol_summary: diff.symbol_summary.as_ref().map(SymbolDiffSummary::from),
+            tests: diff.tests.as_ref().map(TestChanges::from),
         }
     }
+}
+
+/// A diff's test changes (R3.23), by path and line pattern, not a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TestChanges {
+    /// Test files, then files with inline tests, in path order: the first
+    /// 200.
+    pub files: Vec<TestFileChange>,
+    /// Files found, listed or not.
+    pub files_total: u32,
+    /// Test files added.
+    pub added: u32,
+    /// Test files changed.
+    pub modified: u32,
+    /// Test files deleted.
+    pub deleted: u32,
+    /// Test files renamed.
+    pub renamed: u32,
+    /// Files whose inline tests changed.
+    pub inline: u32,
+    /// Assertions removed, over every file found, net of moves.
+    pub assertions_removed: u32,
+    /// Assertions added, over every file found, net of moves.
+    pub assertions_added: u32,
+    /// Skips and focuses added, over every file found.
+    pub skips_added: u32,
+    /// Test files not read, for a reason `scan` gives.
+    pub not_scanned: u32,
+    /// Rust files not read for inline tests: the read limit was spent.
+    pub inline_unread: u32,
+    /// More than 1,000 files differ: nothing was looked at.
+    pub diff_too_large: bool,
+    /// The policy that named test paths.
+    pub policy: Option<TestPolicy>,
+}
+
+impl From<&v1::TestChanges> for TestChanges {
+    fn from(tests: &v1::TestChanges) -> Self {
+        Self {
+            files: tests.files.iter().map(TestFileChange::from).collect(),
+            files_total: tests.files_total,
+            added: tests.added,
+            modified: tests.modified,
+            deleted: tests.deleted,
+            renamed: tests.renamed,
+            inline: tests.inline,
+            assertions_removed: tests.assertions_removed,
+            assertions_added: tests.assertions_added,
+            skips_added: tests.skips_added,
+            not_scanned: tests.not_scanned,
+            inline_unread: tests.inline_unread,
+            diff_too_large: tests.diff_too_large,
+            policy: tests.policy.as_ref().map(TestPolicy::from),
+        }
+    }
+}
+
+/// One test file, or one Rust file's inline tests, that differs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TestFileChange {
+    /// The path in the new tree (the old one for a deletion).
+    pub path: String,
+    /// `added`, `modified`, `deleted`, `renamed` or `copied`.
+    #[schemars(schema_with = "file_change_kind_name_schema_or_null")]
+    pub kind: Option<String>,
+    /// Where a rename or copy came from.
+    pub old_path: Option<String>,
+    /// `convention`, `policy` or `inline`.
+    #[schemars(schema_with = "test_path_source_name_schema_or_null")]
+    pub source: Option<String>,
+    /// The convention's glob or the policy entry's name; absent for inline.
+    pub pattern: Option<String>,
+    /// `rust`, `python`, `javascript` or `go`; absent for none.
+    pub language: Option<String>,
+    /// `scanned`, `too_large`, `binary`, `not_a_file`, `cut` or
+    /// `no_rules`.
+    #[schemars(schema_with = "test_scan_name_schema_or_null")]
+    pub scan: Option<String>,
+    /// Lines added (within the inline tests, for `inline`).
+    pub lines_added: u32,
+    /// Lines removed (within the inline tests, for `inline`).
+    pub lines_removed: u32,
+    /// Net of assertions moved within the diff.
+    pub assertions_removed: u32,
+    /// Net of assertions moved within the diff.
+    pub assertions_added: u32,
+    /// The first 20 removed assertions, in line order.
+    pub removed_assertions: Vec<TestLine>,
+    /// The first 20 skips and focuses added, in line order.
+    pub skips: Vec<TestLine>,
+    /// Skips and focuses added, all of them.
+    pub skips_added: u32,
+    /// Renamed from a test path to a path that is not one.
+    pub moved_out: bool,
+}
+
+impl From<&v1::TestFileChange> for TestFileChange {
+    fn from(file: &v1::TestFileChange) -> Self {
+        Self {
+            path: file.path.clone(),
+            kind: name(file_change_kind_name(file.kind)),
+            old_path: text(&file.old_path),
+            source: name(test_path_source_name(file.source)),
+            pattern: text(&file.pattern),
+            language: text(&file.language),
+            scan: name(test_scan_name(file.scan)),
+            lines_added: file.lines_added,
+            lines_removed: file.lines_removed,
+            assertions_removed: file.assertions_removed,
+            assertions_added: file.assertions_added,
+            removed_assertions: file.removed_assertions.iter().map(TestLine::from).collect(),
+            skips: file.skips.iter().map(TestLine::from).collect(),
+            skips_added: file.skips_added,
+            moved_out: file.moved_out,
+        }
+    }
+}
+
+/// One line of a test file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TestLine {
+    /// Its line, from 1.
+    pub line: u32,
+    /// Its text, trimmed, at most 200 characters.
+    pub text: String,
+    /// `text` was cut.
+    pub cut: bool,
+    /// `assertion`, `skip` or `only`.
+    #[schemars(schema_with = "test_line_kind_name_schema_or_null")]
+    pub kind: Option<String>,
+}
+
+impl From<&v1::TestLine> for TestLine {
+    fn from(line: &v1::TestLine) -> Self {
+        Self {
+            line: line.line,
+            text: line.text.clone(),
+            cut: line.cut,
+            kind: name(test_line_kind_name(line.kind)),
+        }
+    }
+}
+
+/// The policy that named test paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TestPolicy {
+    /// `no_policy`, `no_entries`, `loaded` or `invalid`.
+    #[schemars(schema_with = "test_policy_state_name_schema_or_null")]
+    pub state: Option<String>,
+    /// The commit the policy revision resolved to.
+    pub commit_id: String,
+    /// Its `[[independent_tests]]` entries' names, in file order.
+    pub entries: Vec<String>,
+}
+
+impl From<&v1::TestPolicy> for TestPolicy {
+    fn from(policy: &v1::TestPolicy) -> Self {
+        Self {
+            state: name(test_policy_state_name(policy.state)),
+            commit_id: policy.commit_id.clone(),
+            entries: policy.entries.clone(),
+        }
+    }
+}
+
+fn test_path_source_name(source: i32) -> Option<&'static str> {
+    let name = match v1::TestPathSource::try_from(source) {
+        Ok(v1::TestPathSource::Unspecified) => return None,
+        Ok(v1::TestPathSource::Convention) => "convention",
+        Ok(v1::TestPathSource::Policy) => "policy",
+        Ok(v1::TestPathSource::Inline) => "inline",
+        Err(_) => UNKNOWN,
+    };
+    Some(name)
+}
+
+fn test_scan_name(scan: i32) -> Option<&'static str> {
+    let name = match v1::TestScan::try_from(scan) {
+        Ok(v1::TestScan::Unspecified) => return None,
+        Ok(v1::TestScan::Scanned) => "scanned",
+        Ok(v1::TestScan::TooLarge) => "too_large",
+        Ok(v1::TestScan::Binary) => "binary",
+        Ok(v1::TestScan::NotAFile) => "not_a_file",
+        Ok(v1::TestScan::Cut) => "cut",
+        Ok(v1::TestScan::NoRules) => "no_rules",
+        Err(_) => UNKNOWN,
+    };
+    Some(name)
+}
+
+fn test_line_kind_name(kind: i32) -> Option<&'static str> {
+    let name = match v1::TestLineKind::try_from(kind) {
+        Ok(v1::TestLineKind::Unspecified) => return None,
+        Ok(v1::TestLineKind::Assertion) => "assertion",
+        Ok(v1::TestLineKind::Skip) => "skip",
+        Ok(v1::TestLineKind::Only) => "only",
+        Err(_) => UNKNOWN,
+    };
+    Some(name)
+}
+
+fn test_policy_state_name(state: i32) -> Option<&'static str> {
+    let name = match v1::TestPolicyState::try_from(state) {
+        Ok(v1::TestPolicyState::Unspecified) => return None,
+        Ok(v1::TestPolicyState::NoPolicy) => "no_policy",
+        Ok(v1::TestPolicyState::NoEntries) => "no_entries",
+        Ok(v1::TestPolicyState::Loaded) => "loaded",
+        Ok(v1::TestPolicyState::Invalid) => "invalid",
+        Err(_) => UNKNOWN,
+    };
+    Some(name)
 }
 
 /// `reef show`: a change and the paths it changes.

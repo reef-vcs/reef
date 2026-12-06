@@ -93,6 +93,7 @@ pub(crate) const REQUIRES: &[(&[&str], &str, &[&str])] = &[
     (&["comment", "add"], "old", &["path"]),
     (&["diff"], "call_sites", &["symbols", "expand"]),
     (&["diff"], "source", &["symbols", "expand"]),
+    (&["diff"], "test_policy", &["tests"]),
     (&["evidence", "add"], "envelope", &["public_key"]),
     (&["evidence", "add"], "public_key", &["envelope"]),
     (&["evidence", "add"], "oidc_token_file", &["keyless"]),

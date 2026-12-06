@@ -336,7 +336,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         name: "get_diff",
         title: "Get diff",
         rpc: "/reef.api.v1.DiffService/GetDiff",
-        description: "A change's diff against its parents, or two revisions' diff, a page of files at a time. Returns {from_commit_ids, to_commit_id, files, symbol_summary, next_page_token}.",
+        description: "A change's diff against its parents, or two revisions' diff, a page of files at a time. Returns {from_commit_ids, to_commit_id, files, symbol_summary, tests, next_page_token}.",
         destructive: false,
         idempotent: false,
         schema: schema::<args::GetDiff>,
@@ -1161,6 +1161,7 @@ tool!(get_diff, args::GetDiff, |call, args| {
             paths,
             format: v1::DiffFormat::from(format).into(),
             symbols: matches!(format, args::Format::Symbols),
+            tests: matches!(format, args::Format::Tests),
             expand_symbols: args.expand.unwrap_or_default(),
             context_lines: args.context_lines,
             max_lines_per_file: args.max_lines_per_file.unwrap_or(0),
@@ -2111,7 +2112,7 @@ mod tests {
         let diff = schema::<args::GetDiff>();
         assert_eq!(
             diff["properties"]["format"]["enum"],
-            serde_json::json!(["summary", "stat", "hunks", "symbols"]),
+            serde_json::json!(["summary", "stat", "hunks", "symbols", "tests"]),
             "{diff:?}"
         );
         assert!(diff["properties"]["page_size"].get("format").is_none());

@@ -15,6 +15,10 @@ use super::{CliError, Ctx};
 
 /// `reef diff`.
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a view the command has: lines, stat, symbols or tests"
+)]
 pub(crate) struct Args {
     /// Diff this revision against its parents [default: the workspace's change].
     #[arg(short = 'r', long, value_name = "REV", conflicts_with_all = ["from", "to"])]
@@ -31,6 +35,12 @@ pub(crate) struct Args {
     /// Only which paths changed, and how.
     #[arg(long)]
     summary: bool,
+    /// Test changes: removed assertions, added skips.
+    #[arg(long, conflicts_with_all = ["stat", "summary", "symbols", "expand", "call_sites", "source"])]
+    tests: bool,
+    /// More test paths from this revision's policy [default: `trunk()`].
+    #[arg(long, value_name = "REV", requires = "tests", conflicts_with_all = ["stat", "summary", "symbols", "expand", "call_sites", "source"])]
+    test_policy: Option<String>,
     /// Each file's added, removed, changed and moved symbols, with their call sites.
     #[arg(long, group = "symbol_view")]
     symbols: bool,
@@ -40,7 +50,7 @@ pub(crate) struct Args {
     /// Call sites listed per symbol, 0 for none [default: 10].
     #[arg(long, value_name = "N", requires = "symbol_view")]
     call_sites: Option<u32>,
-    /// Answer from this symbol source for every file.
+    /// The symbol source for every file.
     #[arg(long, value_name = "SOURCE", value_parser = ["tags", "scip"], requires = "symbol_view")]
     source: Option<String>,
     /// Lines of context around each change [default: 3].
@@ -71,7 +81,9 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
         (None, None, to) => (String::new(), to.unwrap_or_default()),
     };
     let symbols = args.symbols || !args.expand.is_empty();
-    let format = if !args.expand.is_empty() {
+    let format = if args.tests {
+        DiffFormat::Summary
+    } else if !args.expand.is_empty() {
         DiffFormat::Hunks
     } else if args.stat {
         DiffFormat::Stat
@@ -94,6 +106,8 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
         at_operation,
         skip_snapshot: args.read.no_snapshot,
         symbols: args.symbols,
+        tests: args.tests,
+        test_policy_revision: args.test_policy.clone().unwrap_or_default(),
         max_call_sites: args.call_sites,
         expand_symbols: args.expand.clone(),
         symbol_source: match args.source.as_deref() {
@@ -117,6 +131,11 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             diff,
             format,
             symbols: args.symbols,
+            tests: args.tests,
+            policy_revision: args
+                .test_policy
+                .clone()
+                .unwrap_or_else(|| "trunk()".to_owned()),
             named,
         },
         |text| {

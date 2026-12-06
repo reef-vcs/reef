@@ -25,8 +25,10 @@ import {
 import {
   DiffService,
   GetDiffResponseSchema,
+  TestChangesSchema,
   type GetDiffRequest,
   type GetDiffResponse,
+  type TestChanges,
 } from "../gen/reef/api/v1/diff_pb";
 import {
   LandingOutcome,
@@ -108,6 +110,10 @@ export class ProposalDaemon extends IdentityDaemon {
   evaluation: PolicyEvaluation = create(PolicyEvaluationSchema, {});
   /** The symbol diff `GetDiff` answers with, and the hunks an expansion gets. */
   diff: GetDiffResponse = create(GetDiffResponseSchema, {});
+  /** The test report `GetDiff { tests }` answers with (unset: a read that
+   * returned no report), and its failure. */
+  tests: TestChanges | undefined = create(TestChangesSchema, {});
+  testsFailure: Error | undefined;
   expand: (request: GetDiffRequest) => GetDiffResponse = () => create(GetDiffResponseSchema, {});
   readonly failures: Partial<Record<Method, Error>> = {};
   readonly declined: TransitionChangeRequest[] = [];
@@ -187,6 +193,10 @@ export class ProposalDaemon extends IdentityDaemon {
         getDiff: (request) => {
           if (this.failures.getDiff) throw this.failures.getDiff;
           this.diffs.push(request);
+          if (request.tests) {
+            if (this.testsFailure) throw this.testsFailure;
+            return create(GetDiffResponseSchema, { tests: this.tests });
+          }
           return request.symbols ? this.diff : this.expand(request);
         },
       });

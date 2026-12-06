@@ -569,6 +569,8 @@ pub struct Diff<'a> {
     files: Vec<FileDiff<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol_summary: Option<&'a SymbolDiffSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tests: Option<&'a json::TestChanges>,
 }
 
 impl<'a> From<&'a json::Diff> for Diff<'a> {
@@ -580,6 +582,7 @@ impl<'a> From<&'a json::Diff> for Diff<'a> {
             total_files: diff.total_files,
             files: diff.files.iter().map(FileDiff::from).collect(),
             symbol_summary: diff.symbol_summary.as_ref(),
+            tests: diff.tests.as_ref(),
         }
     }
 }
@@ -994,6 +997,7 @@ mod tests {
                 file_diff(file_change("new.rs", "added", None, Some("file")), true),
             ],
             symbol_summary: None,
+            tests: None,
         }
     }
 

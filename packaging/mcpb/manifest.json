@@ -51,7 +51,7 @@
     },
     {
       "name": "get_diff",
-      "description": "A change's diff against its parents, or two revisions' diff, a page of files at a time. Returns {from_commit_ids, to_commit_id, files, symbol_summary, next_page_token}."
+      "description": "A change's diff against its parents, or two revisions' diff, a page of files at a time. Returns {from_commit_ids, to_commit_id, files, symbol_summary, tests, next_page_token}."
     },
     {
       "name": "list_operations",

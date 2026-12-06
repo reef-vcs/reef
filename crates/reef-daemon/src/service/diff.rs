@@ -16,7 +16,9 @@ use reef_api::v1::diff_service_server::DiffService;
 use reef_api::v1::{self, GetDiffRequest, GetDiffResponse};
 use reef_lib::jj::diff::{self, DiffBase, DiffFormat, DiffOptions};
 use reef_lib::jj::files;
-use reef_lib::jj::revset::{self, RevisionError};
+use reef_lib::jj::revset::{self, RevisionError, RevsetScope};
+use reef_lib::jj::{CommitIdHex, ReadonlyRepo};
+use reef_policy::TestPaths;
 use tonic::{Request, Response, Status};
 
 use super::convert::{self, known};
@@ -236,6 +238,7 @@ impl DiffService for DiffHandler {
         };
         let format = known("format", request.format).map_err(status)?;
         let symbols = symbol_request(&request, format)?;
+        let wants_tests = request.tests && page.cursor().is_none();
         if symbols.is_some() && !state.symbols.enabled() {
             return Err(status(SymbolError::Disabled));
         }
@@ -257,7 +260,7 @@ impl DiffService for DiffHandler {
                 .map_err(|_| bad_token())?
                 .and_then(|mut paths| paths.pop()),
             limit: page.size(),
-            pairs: symbols.is_some(),
+            pairs: symbols.is_some() || wants_tests,
             sizes: false,
         };
         if page.pinned().is_none() && request.at_operation.is_empty() && !request.skip_snapshot {
@@ -277,7 +280,9 @@ impl DiffService for DiffHandler {
         let symbol_options = options.clone();
         let from_text = request.from_revision.clone();
         let at_operation = request.at_operation.clone();
-        let (mut found, at) = state
+        let policies = Arc::clone(&state.policy);
+        let test_policy_revision = request.test_policy_revision.clone();
+        let (mut found, at, tests) = state
             .reads
             .run(&target.handle, move || async move {
                 let target = read_target;
@@ -305,7 +310,21 @@ impl DiffService for DiffHandler {
                     diff::diff_page(&repo, &from, &to.commit_id, &options, &|| stop.requested())
                         .await
                         .map_err(status)?;
-                Ok::<_, Status>((found, op_id(&repo)))
+                let tests = if wants_tests {
+                    tests_report(
+                        &policies,
+                        &repo,
+                        &scope,
+                        &test_policy_revision,
+                        &to.commit_id,
+                        found.pairs.as_deref(),
+                        &|| stop.requested(),
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                Ok::<_, Status>((found, op_id(&repo), tests))
             })
             .await
             .map_err(status)??;
@@ -350,6 +369,10 @@ impl DiffService for DiffHandler {
             Some(last) if found.more || trimmed => page.token_at(last, &at),
             _ => String::new(),
         };
+        let mut tests = tests;
+        if let Some(tests) = &mut tests {
+            trim_report(tests, bytes);
+        }
         Ok(Response::new(GetDiffResponse {
             files,
             next_page_token,
@@ -358,7 +381,101 @@ impl DiffService for DiffHandler {
             at_operation: at,
             total_files: u32::try_from(found.total).unwrap_or(u32::MAX),
             symbol_summary: symbol_diff.as_ref().map(summary_message),
+            tests,
         }))
+    }
+}
+
+/// Bytes a page keeps for everything but its files and their report: the
+/// token, the commit ids and the symbol summary, which the files' own check
+/// already leaves outside its count.
+const TEST_REPORT_RESERVE: usize = 64 << 10;
+
+/// Trims `tests`' listed files, from the end, until the page's files and the
+/// report fit `MAX_PAGE_BYTES`. `files_total` and each listed file's counts
+/// stay, so a trimmed list is detectable (R3.23).
+fn trim_report(tests: &mut v1::TestChanges, page_bytes: usize) {
+    let room = MAX_PAGE_BYTES
+        .saturating_sub(page_bytes)
+        .saturating_sub(TEST_REPORT_RESERVE);
+    let mut excess = tests.encoded_len().saturating_sub(room);
+    while excess > 0 {
+        let Some(file) = tests.files.pop() else {
+            break;
+        };
+        excess = excess.saturating_sub(encoded_file_len(&file));
+    }
+}
+
+/// One listed file's bytes in the encoded `TestChanges.files` field: its
+/// payload, the field's tag and its length prefix.
+fn encoded_file_len(file: &v1::TestFileChange) -> usize {
+    let payload = file.encoded_len();
+    let prefix = match payload {
+        0..=127 => 1,
+        128..=16_383 => 2,
+        16_384..=2_097_151 => 3,
+        _ => 4,
+    };
+    payload + 1 + prefix
+}
+
+/// The diff's test report (R3.23): the policy at `revision`, then the
+/// report over `pairs` through the new side's tree. A read failure leaves
+/// the report unset, as a failed symbol diff leaves files skipped; a
+/// revision that does not resolve is the request's error.
+async fn tests_report(
+    policies: &crate::policy::Policies,
+    repo: &ReadonlyRepo,
+    scope: &RevsetScope<'_>,
+    revision: &str,
+    to: &CommitIdHex,
+    pairs: Option<&[diff::DiffPair]>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<v1::TestChanges>, Status> {
+    let revision = if revision.trim().is_empty() {
+        "trunk()"
+    } else {
+        revision
+    };
+    let (commit_id, file) = super::policy::policy_at(repo, scope, revision).await?;
+    let mut state = v1::TestPolicyState::NoPolicy;
+    let mut loaded = None;
+    let mut entries = Vec::new();
+    if let Some(file) = file {
+        match &file.bytes {
+            Err(_) => state = v1::TestPolicyState::Invalid,
+            Ok(bytes) => match &*policies.load(bytes) {
+                crate::policy::Loaded::Policy(policy) => {
+                    entries = policy
+                        .independent_test_names()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    state = if entries.is_empty() {
+                        v1::TestPolicyState::NoEntries
+                    } else {
+                        v1::TestPolicyState::Loaded
+                    };
+                    loaded = Some(Arc::clone(policy));
+                }
+                crate::policy::Loaded::Invalid(_) => state = v1::TestPolicyState::Invalid,
+            },
+        }
+    }
+    let message = v1::TestPolicy {
+        state: state.into(),
+        commit_id,
+        entries,
+    };
+    let paths = TestPaths::new(loaded.as_deref());
+    let tree = files::commit_tree(repo, to).await.map_err(status)?;
+    match crate::test_changes::report(&tree, pairs, &paths, message, stop).await {
+        Ok(report) => Ok(Some(report)),
+        Err(error) => {
+            tracing::warn!(%to, error = %error, "test changes failed");
+            Ok(None)
+        }
     }
 }
 

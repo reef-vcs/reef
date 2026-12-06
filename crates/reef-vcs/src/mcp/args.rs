@@ -137,7 +137,7 @@ pub(super) struct GetDiff {
     pub(super) to_revision: Option<String>,
     /// Only these paths, repository-relative or absolute inside the scope.
     pub(super) paths: Option<Vec<String>>,
-    /// `hunks`, `stat` (line counts), `summary` (paths) or `symbols` (symbols, call sites) [default: hunks].
+    /// `hunks`, `stat` (line counts), `summary` (paths), `symbols` (symbols, call sites) or `tests` (test files, removed assertions) [default: hunks].
     pub(super) format: Option<Format>,
     /// Only these symbols' lines.
     pub(super) expand: Option<Vec<String>>,
@@ -163,12 +163,13 @@ pub(super) enum Format {
     Stat,
     Hunks,
     Symbols,
+    Tests,
 }
 
 impl From<Format> for v1::DiffFormat {
     fn from(format: Format) -> Self {
         match format {
-            Format::Summary | Format::Symbols => Self::Summary,
+            Format::Summary | Format::Symbols | Format::Tests => Self::Summary,
             Format::Stat => Self::Stat,
             Format::Hunks => Self::Hunks,
         }

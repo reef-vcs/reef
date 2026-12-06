@@ -65,6 +65,7 @@ import { earlierFrom, type DiffBase } from "./proposal-behavior";
 import { ProposalBehavior } from "./ProposalBehavior";
 import { ProposalComments, type RunAction } from "./ProposalComments";
 import { ProposalDiff, type LineAnchor } from "./ProposalDiff";
+import { ProposalTests } from "./ProposalTests";
 import { pinWords, presenceWords, useSigner } from "./SignOff";
 
 /** The commit and tree the person is reviewing. */
@@ -646,6 +647,13 @@ export function Proposal({
       {action.kind === "failed" && <FailureView failure={action.failure} />}
       <Intent repo={repo} read={read} />
       <EvidenceSection read={read} />
+      <ProposalTests
+        connection={connection}
+        repo={repoId}
+        commit={reviewed.commitId}
+        destination={entry.lifecycle?.destination ?? ""}
+        onSessionInvalid={onSessionInvalid}
+      />
       <ProposalDiff
         connection={connection}
         repo={repoId}

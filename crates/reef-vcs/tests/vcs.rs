@@ -2179,6 +2179,47 @@ async fn diff_symbols_cli() {
     }
 }
 
+// 21 (R3.23)
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_tests_cli() {
+    let (daemon, repo) = fixture().await;
+    let base = create(&daemon, &repo).await;
+    write(&base, "tests/a.rs", "assert!(ok());\nassert!(done());\n");
+    ok(&daemon, &path(&base), &["status"]).await;
+    let ws = create_on(&daemon, &repo, &base).await;
+    write(&ws, "tests/a.rs", "assert!(done());\n");
+    let dir = path(&ws);
+
+    let text = run_in(&daemon, &dir, &["diff", "--tests", "-o", "text"]).await;
+    assert!(text.status.success(), "{}", stderr(&text));
+    let text = stdout(&text);
+    assert!(
+        text.contains("modified  tests/a.rs  -1  convention **/tests/**\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  removed assertion  tests/a.rs:1  assert!(ok());\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 test file (1 modified): 1 assertion removed, by pattern\n"),
+        "{text}"
+    );
+    assert!(text.contains("test paths: conventions; trunk() "), "{text}");
+
+    // The brief JSON a pipe gets, and the full JSON, both carry it.
+    let brief = ok(&daemon, &dir, &["diff", "--tests"]).await;
+    assert_eq!(brief["tests"]["assertions_removed"], 1, "{brief}");
+    assert_eq!(brief["tests"]["files"][0]["source"], "convention");
+    let full = ok(&daemon, &dir, &["diff", "--tests", "-o", "json"]).await;
+    assert_eq!(full["tests"]["files"][0]["source"], "convention", "{full}");
+    assert_eq!(full["tests"]["policy"]["state"], "no_policy", "{full}");
+
+    let usage = run_in(&daemon, &dir, &["diff", "--test-policy", "main"]).await;
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(stderr(&usage).contains("--tests"), "{}", stderr(&usage));
+}
+
 /// R2.16 test 22: `reef history`'s JSON and text, its filters and time
 /// forms, grouping, the limit, and paths from a subdirectory.
 #[tokio::test(flavor = "multi_thread")]

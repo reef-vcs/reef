@@ -450,6 +450,18 @@ impl Policy {
         &self.history
     }
 
+    /// The names of the `[[independent_tests]]` entries, in file order
+    /// (R3.23).
+    pub fn independent_test_names(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::IndependentTests(independent) => Some(independent.name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The evidence kinds that count as a sign-off: `[owners]`' and every
     /// `[[signoff]]`'s. A stack's sign-offs reach the changes below them
     /// (R3.10, ADR 0078).
