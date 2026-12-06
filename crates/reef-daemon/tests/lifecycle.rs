@@ -1663,7 +1663,9 @@ async fn remote() {
         ),
         (
             Code::PermissionDenied,
-            "REMOTE_PROPOSAL_NOT_OWNED".to_owned()
+            // R3.26: a token's undo of another token's operation is the same
+            // refusal as any other (S-367), not the lifecycle's own.
+            "OPERATION_NOT_OWNED".to_owned()
         )
     );
     alpha

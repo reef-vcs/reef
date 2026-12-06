@@ -102,8 +102,9 @@ mod tests {
         // since #262's finishing path (ADR 0080 amends them again); 1,960
         // and 1,940 since R3.37's explain line (ADR 0101 amends ADR 0080's
         // numbers).
-        assert!(GUIDE.len() <= 1960, "{} bytes", GUIDE.len());
-        assert!(long().len() <= 1940, "{} bytes", long().len());
+        // R3.26's "your own operations" line grows both forms.
+        assert!(GUIDE.len() <= 1980, "{} bytes", GUIDE.len());
+        assert!(long().len() <= 1980, "{} bytes", long().len());
         assert!(GUIDE.contains(LONG_MARKER));
         assert!(short().lines().count() <= 40, "{}", short());
         for line in GUIDE.lines() {

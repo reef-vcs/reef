@@ -1775,8 +1775,8 @@ fn no_args_prints_guide_and_exits_zero() {
     output.clone().assert().success();
     let text = stdout(&output);
     assert!(text.starts_with("# Reef\n"), "{text}");
-    // The long form's budget (`cli/guide.rs`), 1,940 since R3.37's explain line.
-    assert!(text.len() <= 1940, "{} bytes", text.len());
+    // The long form's budget (`cli/guide.rs`), 1,960 since R3.26's undo line.
+    assert!(text.len() <= 1960, "{} bytes", text.len());
     assert!(!text.contains("reef:long"), "{text}");
     assert!(text.contains("reef ws run -- <command>"), "{text}");
     for args in [&["guide"][..], &["agent-guide"], &["gui"]] {

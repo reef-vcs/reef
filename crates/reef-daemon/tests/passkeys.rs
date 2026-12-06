@@ -27,13 +27,14 @@ use reef_api::v1::landing_service_client::LandingServiceClient;
 use reef_api::v1::operation_service_client::OperationServiceClient;
 use reef_api::v1::{
     self, AddEvidenceRequest, ApprovalState, CreateIdentityRequest, CreateWebSessionResponse,
-    DescribeChangeRequest, EditFilesRequest, EvaluatePolicyRequest, FileEdit, GetApprovalRequest,
-    GetChangeRequest, IdentityKind as Kind, LandChangeRequest, LandingOutcome, LandingReason,
-    LifecycleState, ListPasskeysRequest, ListTransitionsRequest, PasskeyAssertion,
-    RebaseChangeRequest, RegisterPasskeyRequest, RemoteScope, RemovePasskeyRequest,
-    RequestApprovalRequest, ResetPasskeysRequest, ResolveApprovalRequest, RevertChangeRequest,
-    SessionPresence, StartPasskeyRegistrationRequest, TransitionActor, TransitionChangeRequest,
-    UndoOperationRequest, edit_files_request, file_edit, resolve_approval_request,
+    CreateWorkspaceRequest, DescribeChangeRequest, EditFilesRequest, EvaluatePolicyRequest,
+    FileEdit, GetApprovalRequest, GetChangeRequest, IdentityKind as Kind, LandChangeRequest,
+    LandingOutcome, LandingReason, LifecycleState, ListPasskeysRequest, ListTransitionsRequest,
+    PasskeyAssertion, RebaseChangeRequest, RegisterPasskeyRequest, RemoteScope,
+    RemovePasskeyRequest, RequestApprovalRequest, ResetPasskeysRequest, ResolveApprovalRequest,
+    RevertChangeRequest, SessionPresence, StartPasskeyRegistrationRequest, TransitionActor,
+    TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
+    resolve_approval_request,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
@@ -3214,6 +3215,7 @@ fn web_undo(
         workspace: String::new(),
         operation_id: operation.to_owned(),
         presence,
+        actor: 0,
     }
 }
 
@@ -3367,6 +3369,58 @@ async fn a_web_undo_takes_a_passkey_touch() {
     assert!(
         hidden(client, &repo.id, &change.commit_id).await,
         "the describe is back"
+    );
+    daemon.stop().await;
+}
+
+// R3.26 test 18: a web undo is a person's, whatever the operation's
+// owner, and records `reef.undo` with scope `person`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_undo_is_a_persons() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    let registered = register(&page, &mut passkey, "", None).await.unwrap();
+    assert!(registered.created_web_session.is_some());
+
+    let agent = client.clone().with_agent("agent-a").unwrap();
+    let workspace = agent
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: "agent-a@test".to_owned(),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::write(std::path::Path::new(&workspace.path).join("a.txt"), "one\n").unwrap();
+    let op = agent
+        .snapshot_workspace("", &workspace.id, "")
+        .await
+        .unwrap()
+        .operation
+        .unwrap()
+        .id;
+
+    let touch = assertion(
+        &mut passkey,
+        &page.origin,
+        &reef_evidence::webauthn::undo_challenge(&repo.id, &op),
+    );
+    let undone = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op, Some(touch)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(undone.undone_operation_id, op);
+    let operation = undone.operation.unwrap();
+    assert_eq!(operation.kind(), v1::OperationKind::Undo);
+    assert_eq!(
+        operation.attributes.get("reef.undo").map(String::as_str),
+        Some(r#"{"format":1,"actor":"human","scope":"person"}"#)
     );
     daemon.stop().await;
 }

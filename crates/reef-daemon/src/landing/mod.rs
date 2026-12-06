@@ -1342,7 +1342,12 @@ fn declared_actor(request: &LandRequest, agent: Option<&str>) -> Actor {
 /// rule as [`Requester::is_person`] (R3.21).
 fn person_request(request: &LandRequest) -> bool {
     let (agent, _, web) = crate::lifecycle::caller_parts(request.agent.as_deref());
-    web.is_some() || declared_actor(request, agent.as_deref()) == Actor::Human
+    let actor = if request.remote.is_some() {
+        Some(Actor::Agent)
+    } else {
+        request.actor
+    };
+    crate::lifecycle::person_caller(actor, agent.as_deref(), web.is_some())
 }
 
 /// Who `request` is, as a landing records it.

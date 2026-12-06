@@ -39,9 +39,12 @@ pub(crate) enum Rule {
     /// A lifecycle transition (R3.09), decided by the handler per target:
     /// any token proposes a draft; only the token that proposed a change
     /// proposes it again, withdraws or supersedes it; nobody declines
-    /// (`crate::lifecycle::transition`). An undo of a transition needs the
-    /// token that recorded it (`crate::lifecycle::undo`).
+    /// (`crate::lifecycle::transition`).
     Lifecycle,
+    /// An undo (R3.26): only operations the token recorded, or that were
+    /// recorded for a workspace it created, naming only its own workspace;
+    /// decided by the handler (`crate::undo::scope`).
+    OwnOperation,
     /// Comments and instructions (R3.12), decided by the handler per call
     /// (`crate::comments`): any token writes a note; an instruction, and a
     /// claim that takes another session's, need a token linked to an
@@ -186,7 +189,10 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         "/reef.api.v1.ChangeService/TransitionChange",
         Rule::Lifecycle,
     ),
-    ("/reef.api.v1.OperationService/UndoOperation", Rule::None),
+    (
+        "/reef.api.v1.OperationService/UndoOperation",
+        Rule::OwnOperation,
+    ),
     ("/reef.api.v1.FileService/EditFiles", Rule::None),
     ("/reef.api.v1.PresenceService/ReportPresence", Rule::None),
     ("/reef.api.v1.PresenceService/ClearPresence", Rule::None),

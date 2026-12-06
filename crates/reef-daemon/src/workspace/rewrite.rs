@@ -92,6 +92,8 @@ pub enum Write {
         /// operation: a supersede that moved its dependents (R3.11). Only
         /// the daemon's lifecycle undo sets them.
         transitions: Vec<TransitionRecord>,
+        /// Who undid it and on whose authority, for `reef.undo` (R3.26).
+        record: oplog::UndoAttr,
     },
     /// Land a queued change on its destination bookmark (R3.13): rebase
     /// it onto the bookmark's head when needed, give workspaces on it a new
@@ -799,6 +801,7 @@ async fn plan(
         Write::Undo {
             operation,
             transitions,
+            ..
         } => {
             let repo = head.refresh().await?;
             let op = oplog::resolve_operation(&repo, operation).await?;
@@ -1075,6 +1078,7 @@ async fn commit(
         Write::Undo {
             operation,
             transitions,
+            record,
         } => {
             let undone = match &target.undone {
                 Some(undone) => undone.clone(),
@@ -1082,6 +1086,7 @@ async fn commit(
             };
             meta.description = format!("{}{undone}", oplog::REVERT_PREFIX);
             meta.transitions.clone_from(transitions);
+            meta.undo = Some(record.clone());
             let landings = match &target.landings {
                 Some((db, repo)) => db.undo_landings(*repo)?,
                 None => undo::Landings::default(),

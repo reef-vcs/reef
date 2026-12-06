@@ -219,6 +219,38 @@ async fn same_change(
         .unwrap()
 }
 
+/// `commit` rewritten with `files` as its tree, as an amend does: the change
+/// is kept and the old commit hidden.
+async fn amend(
+    tx: &mut Transaction,
+    commit: &Commit,
+    files: &[(&str, &str)],
+    description: &str,
+) -> Commit {
+    let tree = tree(tx, files).await;
+    tx.repo_mut()
+        .rewrite_commit(commit)
+        .set_tree(tree)
+        .set_description(description)
+        .write()
+        .await
+        .unwrap()
+}
+
+/// The value of `path` in `commit`'s tree, to compare two commits' content.
+async fn file_value(
+    fx: &Fixture,
+    commit: &CommitIdHex,
+    path: &str,
+) -> jj_lib::merge::Merge<Option<jj_lib::backend::TreeValue>> {
+    let commit = fx.get(commit).await;
+    commit
+        .tree()
+        .path_value(jj_lib::repo_path::RepoPath::from_internal_string(path).unwrap())
+        .await
+        .unwrap()
+}
+
 /// A commit of `change` on `parent` whose committer time is `millis`.
 async fn at_time(
     tx: &mut Transaction,
@@ -740,6 +772,102 @@ async fn revert_operation() {
     fx.revert(&resolved.op_id).await.unwrap().unwrap();
     assert!(fx.visible(theirs.id()));
     assert_eq!(fx.wc("reef-b").as_ref(), Some(theirs.id()));
+}
+
+// R3.26 step 0: today's undo rebases a change built on what it takes back,
+// with nothing telling its owner. PR 2 reports such a change as a
+// dependent; this pins what happens until then.
+#[tokio::test]
+async fn undo_today_rebases_a_change_built_on_it() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    fx.commit(tx, "a").await;
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let mut tx = fx.tx();
+    let b = new_commit(&mut tx, &[&a1], &[("a", "1"), ("b", "1")], "b").await;
+    fx.commit(tx, "b on a").await;
+    let b_before = b.id().clone();
+    assert_eq!(fx.wc_free_head_of(b.change_id()), b_before);
+
+    fx.revert(&rewrite).await.unwrap().unwrap();
+
+    // The change the operation rewrote is back at its old commit.
+    assert!(fx.visible(a0.id()));
+    assert!(!fx.visible(a1.id()));
+    // The change built on it was rebased onto the restored commit: a new
+    // commit, with A0 as its parent.
+    let b_after = fx.wc_free_head_of(b.change_id());
+    assert_ne!(b_after, b_before);
+    let b_after_commit = fx.get(&b_after.hex().parse().unwrap()).await;
+    assert_eq!(b_after_commit.parent_ids(), [a0.id().clone()]);
+    // Its own diff is kept, and it lost what the undone operation wrote.
+    let (b_before, b_after): (CommitIdHex, CommitIdHex) = (
+        b_before.hex().parse().unwrap(),
+        b_after.hex().parse().unwrap(),
+    );
+    let a0_hex: CommitIdHex = a0.id().hex().parse().unwrap();
+    assert_eq!(
+        file_value(&fx, &b_after, "b").await,
+        file_value(&fx, &b_before, "b").await
+    );
+    assert_eq!(
+        file_value(&fx, &b_after, "a").await,
+        file_value(&fx, &a0_hex, "a").await
+    );
+}
+
+// R3.26 step 0: an operation that rebased a change itself, which its owner
+// then wrote, is refused as superseded. This stays true after PR 2.
+#[tokio::test]
+async fn undo_today_refuses_a_rebased_change_written_since() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    let b0 = new_commit(&mut tx, &[&a0], &[("a", "0"), ("b", "0")], "b").await;
+    fx.commit(tx, "a and b").await;
+
+    // One operation rewrites a and rebases b onto it.
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let b1 = fx.wc_free_head_of(b0.change_id());
+    let b1_commit = fx.get(&b1.hex().parse().unwrap()).await;
+    assert_eq!(b1_commit.parent_ids(), [a1.id().clone()]);
+
+    // Its owner writes it since.
+    let mut tx = fx.tx();
+    amend(&mut tx, &b1_commit, &[("a", "1"), ("b", "2")], "b, changed").await;
+    fx.commit(tx, "rewrite b").await;
+
+    match fx.revert(&rewrite).await.unwrap_err() {
+        UndoError::Superseded { what, .. } => {
+            assert_eq!(what, format!("commit {} it made visible", b1.hex()));
+        }
+        error => panic!("{error:?}"),
+    }
+}
+
+// R3.26: an undo's operation records who undid it and on whose authority.
+#[tokio::test]
+async fn an_undo_records_who_undid_it() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
+    fx.commit(tx, "setup").await;
+    let described = fx.describe(&a, "renamed").await.unwrap();
+    let undo = meta(OpKind::Undo).undo(oplog::UndoAttr::new("agent", "own"));
+    fx.repo
+        .revert_operation(&described.op_id, &undo, &Landings::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fx.attributes().get(oplog::ATTR_UNDO).map(String::as_str),
+        Some(r#"{"format":1,"actor":"agent","scope":"own"}"#)
+    );
 }
 
 // 7

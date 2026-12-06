@@ -305,6 +305,26 @@ impl Db {
         })
     }
 
+    /// The newest provenance session of `workspace_id`, live or ended
+    /// (R3.26's owner facts): its last identity and declared client session.
+    pub fn newest_provenance_session(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<ProvenanceSessionRow>, DbError> {
+        self.with(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {SESSION_COLUMNS} FROM provenance_sessions
+                     WHERE workspace_id = ?1
+                     ORDER BY started_at DESC, session_id DESC LIMIT 1"
+                ),
+                [workspace_id],
+                session_from_row,
+            )
+            .optional()
+        })
+    }
+
     /// The provenance session `session_id`.
     pub fn provenance_session(
         &self,

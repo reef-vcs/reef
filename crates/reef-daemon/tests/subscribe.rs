@@ -304,6 +304,7 @@ async fn every_write_path_wakes(served: Served) {
             workspace: ws.id.clone(),
             operation_id: described.id.clone(),
             presence: None,
+            actor: 0,
         })
         .await
         .unwrap();

@@ -142,6 +142,7 @@ fn undo(repo: &SyntheticRepo, ws: Option<&v1::Workspace>, op: &str) -> UndoOpera
         workspace: ws.map(|ws| ws.id.clone()).unwrap_or_default(),
         operation_id: op.to_owned(),
         presence: None,
+        actor: 0,
     }
 }
 

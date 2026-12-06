@@ -425,7 +425,7 @@ impl Advise for LifecycleError {
                 ["reef", "proposal", "withdraw", change.as_str()],
             )),
             Self::RemoteNotOwned { .. } => Some(Advice::hint(
-                "Through the remote listener, only the token that proposed a change proposes it again, withdraws, supersedes or undoes it.",
+                "Through the remote listener, only the token that proposed a change proposes it again, withdraws or supersedes it.",
             )),
             Self::RemoteHuman => Some(Advice::hint(
                 "Decline on the daemon's machine; a remote human can decline once R3.43 verifies them.",
@@ -1388,6 +1388,19 @@ fn plan_member(
     }))
 }
 
+/// Whether a call is a person's: through the web UI, or declaring `human`,
+/// or declaring nothing with no agent name, the same rule as
+/// [`Requester::is_person`](crate::landing::Requester) (R3.21). `actor` is
+/// the resolved actor, a remote call's already an agent's.
+pub(crate) fn person_caller(actor: Option<Actor>, agent: Option<&str>, web: bool) -> bool {
+    let actor = actor.unwrap_or(if agent.is_some() {
+        Actor::Agent
+    } else {
+        Actor::Human
+    });
+    web || actor == Actor::Human
+}
+
 /// The parts of a call's marked agent (`oplog::unmark`) a row records: the
 /// agent, the remote token's name, and the web UI session.
 pub(crate) fn caller_parts(
@@ -1591,7 +1604,13 @@ pub struct UndoOutcome {
 /// `undo`; see `UndoOperation`. With `view`, the operation also changed the
 /// view (a supersede that moved its dependents, R3.11), and the same
 /// operation reverts that too, its workspaces following. `remote` is the
-/// caller's token id through the remote listener.
+/// caller's token id through the remote listener; `actor` is the resolved
+/// actor, which each inverse transition records (#244), and `record` is the
+/// undo's `reef.undo` attribute (R3.26).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the caller's resolved actor and its undo record sit beside the operation"
+)]
 pub async fn undo(
     state: &Arc<AppState>,
     repo: RepoId,
@@ -1599,6 +1618,8 @@ pub async fn undo(
     agent: Option<String>,
     remote: Option<(String, String)>,
     (op_id, view): (OperationIdHex, bool),
+    actor: Actor,
+    undo_attr: oplog::UndoAttr,
 ) -> Result<UndoOutcome, LifecycleError> {
     let state = Arc::clone(state);
     let span = tracing::Span::current();
@@ -1610,6 +1631,8 @@ pub async fn undo(
                 workspace.as_ref(),
                 (agent, remote),
                 (&op_id, view),
+                actor,
+                undo_attr,
             )
             .await
         }
@@ -1630,6 +1653,8 @@ async fn undo_inner(
     workspace: Option<&WorkspaceRecord>,
     (agent, remote): (Option<String>, Option<(String, String)>),
     (op_id, view): (&OperationIdHex, bool),
+    actor: Actor,
+    undo_attr: oplog::UndoAttr,
 ) -> Result<UndoOutcome, LifecycleError> {
     let create_lock = state.manager.repo_lock(repo);
     let shared = Arc::new(create_lock.read_owned().await);
@@ -1665,13 +1690,6 @@ async fn undo_inner(
                     "the landing service returned the change to proposed; land it again with `reef land`"
                 }
             }));
-        }
-        if let Some((token, _)) = &remote
-            && row.remote_token.as_deref() != Some(token.as_str())
-        {
-            return Err(LifecycleError::RemoteNotOwned {
-                change: row.change_id.clone(),
-            });
         }
         let history = state.db.transition_page(
             repo,
@@ -1730,13 +1748,7 @@ async fn undo_inner(
                 operation_id: None,
                 operation_collected: false,
                 agent: unmarked.clone(),
-                actor: if remote.is_some() || unmarked.is_some() {
-                    Actor::Agent
-                } else {
-                    Actor::Human
-                }
-                .as_str()
-                .to_owned(),
+                actor: actor.as_str().to_owned(),
                 identity_id: None,
                 identity_name: None,
                 session_id: None,
@@ -1762,6 +1774,7 @@ async fn undo_inner(
             write: Write::Undo {
                 operation: op_id.to_string(),
                 transitions: planned.iter().map(Planned::record).collect(),
+                record: undo_attr,
             },
         };
         let (recorded, _) = record_in_write(state, repo, &planned, request, shared).await?;
@@ -1772,6 +1785,7 @@ async fn undo_inner(
     let mut meta = OpMeta::new(OpKind::Undo, format!("{}{op_id}", oplog::REVERT_PREFIX));
     meta.workspace = workspace.map(|record| record.id.as_hex());
     meta.agent = agent;
+    meta.undo = Some(undo_attr);
     let recorded = record(state, repo, planned, meta).await?;
     Ok(UndoOutcome {
         op_id: recorded.op_id,
