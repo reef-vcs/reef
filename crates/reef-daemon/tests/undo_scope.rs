@@ -440,6 +440,24 @@ async fn remote_tokens_undo_their_own() {
     assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
     assert_eq!(metadata(&error, "owner"), "token");
     assert_eq!(metadata(&error, "caller"), "token");
+    let advice = error.advice().unwrap();
+    assert!(
+        advice.hint.contains("Through the remote listener"),
+        "{advice:?}"
+    );
+    assert_eq!(
+        advice.next[..4],
+        [
+            "reef".to_owned(),
+            "ask".to_owned(),
+            "--reason".to_owned(),
+            "decision".to_owned()
+        ]
+    );
+    assert!(
+        advice.next[5].contains("another remote token"),
+        "{advice:?}"
+    );
     let error = u
         .undo_operation(undo(&repo.id, &workspace.id, &first))
         .await
@@ -479,6 +497,120 @@ async fn remote_tokens_undo_their_own() {
         .unwrap_err();
     assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
     assert_eq!(metadata(&error, "owner"), "token");
+
+    // A socket call transitions a change naming T's workspace: the
+    // operation is recorded for the workspace with no token, and the scope
+    // rule alone lets T undo it, with no row to re-check.
+    let socket_change = commit_on(
+        &daemon.client,
+        &repo.id,
+        &base.commit_id,
+        &[("s.txt", "s\n")],
+    )
+    .await;
+    let by_socket = daemon
+        .client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            revision: socket_change.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let undone = t
+        .undo_operation(undo(&repo.id, &workspace.id, &by_socket.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        reef_undo(&undone.operation.unwrap()),
+        r#"{"format":1,"actor":"agent","scope":"own"}"#
+    );
+    let error = u
+        .undo_operation(undo(&repo.id, "", &by_socket.id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+    assert_eq!(metadata(&error, "owner"), "workspace");
+    daemon.stop().await;
+}
+
+// 2. A released workspace's session has ended; the same agent's next
+// workspace with the same declared client session still undoes a transition
+// recorded for it. A snapshot tied to the released working copy stays
+// OPERATION_SUPERSEDED (the jj rule), and another session is still another
+// agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_workspaces_transition_follows_the_same_agent() {
+    let (daemon, repo) = fixture().await;
+    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+    let base = commit_on(
+        &daemon.client,
+        &repo.id,
+        "root()",
+        &[("base.txt", "base\n")],
+    )
+    .await;
+    bookmark(&repo, "main", &base.commit_id).await;
+
+    let a1 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
+    let snapshot = write(&alpha, &a1, "a.txt", "one\n").await;
+    let change = alpha
+        .get_workspace(v1::GetWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: a1.id.clone(),
+            ..v1::GetWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    let proposal = alpha
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            workspace: a1.id.clone(),
+            revision: change.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    daemon
+        .client
+        .release_workspace(&repo.id, &a1.id, false, false)
+        .await
+        .unwrap();
+
+    let a2 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
+    // The snapshot moved the released working copy, so jj still refuses it.
+    let error = alpha
+        .undo_operation(undo(&repo.id, &a2.id, &snapshot))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), "OPERATION_SUPERSEDED");
+    // The transition did not move it, so the ended session's operation
+    // follows the same agent to its next workspace.
+    let undone = alpha
+        .undo_operation(undo(&repo.id, &a2.id, &proposal.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        reef_undo(&undone.operation.unwrap()),
+        r#"{"format":1,"actor":"agent","scope":"own"}"#
+    );
+
+    let a3 = create_as(&alpha, &repo.id, "agent-a@test", Some("s2"), None).await;
+    let error = alpha
+        .undo_operation(undo(&repo.id, &a3.id, &proposal.id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+    assert_eq!(metadata(&error, "owner"), "workspace");
     daemon.stop().await;
 }
 

@@ -296,7 +296,6 @@ impl UndoScopeError {
 
     /// The hint and the command that follows it.
     pub fn advice(&self) -> Advice {
-        let short: String = self.operation.chars().take(12).collect();
         if matches!(self.caller, UndoCaller::Agent { workspace: None }) {
             let mut next = vec![
                 "reef".to_owned(),
@@ -315,33 +314,21 @@ impl UndoScopeError {
             );
         }
         if let UndoCaller::Token { .. } = &self.caller {
-            return self.ask(&format!(
-                "Operation {short} was recorded for another token, so only a person can undo it."
-            ));
+            // The brief's sentence for a token, whichever owner it met.
+            return self.ask(
+                "Through the remote listener, a token undoes only the operations it recorded or \
+                 that were recorded for a workspace it created. A person undoes others from the \
+                 web UI."
+                    .to_owned(),
+            );
         }
-        match &self.owner {
-            OpOwner::Workspace(_) => self.ask(&format!(
-                "Operation {short} was recorded for another workspace, so only a person can \
-                 undo it."
-            )),
-            OpOwner::Person => self.ask(&format!(
-                "Operation {short} was made by a person, so only a person can undo it."
-            )),
-            OpOwner::Token { .. } => self.ask(&format!(
-                "Operation {short} was made through another remote token, so only a person can \
-                 undo it."
-            )),
-            OpOwner::Unowned => self.ask(&format!(
-                "Operation {short} was made by no workspace, so only a person can undo it."
-            )),
-        }
+        self.ask(self.agent_hint())
     }
 
-    /// The `reef ask` a refused agent runs: a help request to a person, with
-    /// what it tried and its question.
-    fn ask(&self, message: &str) -> Advice {
+    /// The hint a refused agent reads, by the operation's owner.
+    fn agent_hint(&self) -> String {
         let short: String = self.operation.chars().take(12).collect();
-        let hint = match &self.owner {
+        match &self.owner {
             OpOwner::Workspace(workspace) => format!(
                 "Operation {short} was recorded for workspace {workspace}, not yours: an agent \
                  undoes only its own operations. Ask a person to undo it: from the web UI's \
@@ -357,6 +344,28 @@ impl UndoScopeError {
             OpOwner::Token { .. } => format!(
                 "Operation {short} was made through a remote token, so only a person undoes it."
             ),
+        }
+    }
+
+    /// The `reef ask` a refused caller runs, with `hint`: a help request to a
+    /// person, what it tried, and its question.
+    fn ask(&self, hint: String) -> Advice {
+        let short: String = self.operation.chars().take(12).collect();
+        let message = match &self.owner {
+            OpOwner::Workspace(_) => format!(
+                "Operation {short} was recorded for another workspace, so only a person can \
+                 undo it."
+            ),
+            OpOwner::Person => {
+                format!("Operation {short} was made by a person, so only a person can undo it.")
+            }
+            OpOwner::Token { .. } => format!(
+                "Operation {short} was made through another remote token, so only a person can \
+                 undo it."
+            ),
+            OpOwner::Unowned => {
+                format!("Operation {short} was made by no workspace, so only a person can undo it.")
+            }
         };
         Advice::run(
             hint,
@@ -366,7 +375,7 @@ impl UndoScopeError {
                 "--reason",
                 "decision",
                 "-m",
-                message,
+                &message,
                 "--tried",
                 &format!("reef undo {}", safe_id(&self.operation)),
                 "--question",

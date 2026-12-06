@@ -1691,13 +1691,6 @@ async fn undo_inner(
                 }
             }));
         }
-        if let Some((token, _)) = &remote
-            && row.remote_token.as_deref() != Some(token.as_str())
-        {
-            return Err(LifecycleError::RemoteNotOwned {
-                change: row.change_id.clone(),
-            });
-        }
         let history = state.db.transition_page(
             repo,
             &TransitionFilter {
