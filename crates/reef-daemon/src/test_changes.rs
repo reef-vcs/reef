@@ -25,8 +25,10 @@ pub const MAX_LISTED_LINES: usize = 20;
 /// A side larger than this is not read: the file's scan is `TOO_LARGE`.
 pub const MAX_SIDE_BYTES: u64 = 1 << 20;
 /// Once this many bytes were read for one request, no further file is
-/// read: its scan is `CUT`. A file started is read whole, so a request
-/// reads at most this plus two sides.
+/// read: its scan is `CUT`. A side over [`MAX_SIDE_BYTES`] is charged that
+/// limit plus one, because the probe read that much before giving up, so
+/// many oversized files cannot slip past the limit. A file started is read
+/// whole, so a request reads at most this plus two sides.
 pub const MAX_READ_BYTES: u64 = 16 << 20;
 /// Characters of a line's text in the report; a longer one is cut.
 pub const MAX_TEXT_CHARS: usize = 200;
@@ -77,7 +79,12 @@ pub(crate) async fn report(
         let sides = match sides(tree, &candidate, &mut read).await? {
             Ok(sides) => sides,
             Err(scan) => {
-                if !is_inline {
+                // An inline candidate that could not be read is listed when
+                // the reason is one a person must see: a file replaced by a
+                // symlink, or grown past the side limit, may have lost its
+                // tests, and dropping it would read as an all-clear. A binary
+                // candidate is dropped, as the brief says.
+                if !is_inline || matches!(scan, Scan::TooLarge | Scan::NotAFile) {
                     found.push(listed(candidate, scan, Some(language)));
                 }
                 continue;
@@ -138,7 +145,9 @@ fn classify<'a>(
             test_files.push(Candidate {
                 pair,
                 source: Source::Path(reason),
-                moved_out: own.is_none(),
+                // A rename out of the test paths stops its tests running; a
+                // copy leaves the source in place.
+                moved_out: own.is_none() && pair.kind == ChangeKind::Renamed,
             });
         } else if TestLanguage::of_path(&pair.path) == Some(TestLanguage::Rust) {
             inline.push(Candidate {
@@ -264,6 +273,11 @@ async fn sides(
         };
         let problem = read_side(tree, file, bytes).await?;
         *read = read.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if matches!(problem, Some(SideProblem::TooLarge)) {
+            // `read_file_id` read the limit plus one before returning `None`;
+            // charge that to the request, or oversized files evade the limit.
+            *read = read.saturating_add(MAX_SIDE_BYTES.saturating_add(1));
+        }
         if let Some(problem) = problem {
             return Ok(Err(match problem {
                 SideProblem::NotAFile => Scan::NotAFile,
@@ -674,6 +688,33 @@ mod tests {
         net_moves(&mut found);
         assert_eq!(found[0].assertions_removed, 1);
         assert_eq!(found[1].assertions_added, 0);
+    }
+
+    /// Low 6 of the review: a copy out of the test paths leaves its source
+    /// running, so only a rename is `moved_out`.
+    #[test]
+    fn a_copy_out_of_the_test_paths_is_not_moved_out() {
+        use reef_lib::jj::diff::EntryKind;
+        let side = |path: &str| TreeFile {
+            path: path.to_owned(),
+            kind: EntryKind::File,
+            file_id: vec![1],
+        };
+        let pair = |kind| DiffPair {
+            path: "src/a.rs".to_owned(),
+            kind,
+            old: Some(side("tests/a.rs")),
+            new: Some(side("src/a.rs")),
+        };
+        let paths = TestPaths::new(None);
+        let copies = [pair(ChangeKind::Copied)];
+        let (found, _) = classify(&copies, &paths);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].moved_out);
+        let renames = [pair(ChangeKind::Renamed)];
+        let (found, _) = classify(&renames, &paths);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].moved_out);
     }
 
     /// Test 12 of R3.23: a line's text is cut at 200 characters.

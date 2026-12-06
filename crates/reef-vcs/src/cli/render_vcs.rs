@@ -420,12 +420,19 @@ fn test_file(w: &mut dyn Write, file: &reef_client::json::TestFileChange) -> io:
         line.push_str("  moved out of the test paths");
     }
     writeln!(w, "{line}")?;
+    // A removed assertion's line is the old side's, and so is the path of a
+    // rename or copy; an added skip's line is the new side's.
+    let from = matches!(file.kind.as_deref(), Some("renamed" | "copied"));
+    let removed_path = match (from, file.old_path.as_deref()) {
+        (true, Some(old)) => old,
+        _ => &file.path,
+    };
     for assertion in &file.removed_assertions {
         writeln!(
             w,
             "  {:<17}  {}:{}  {}{}",
             "removed assertion",
-            file.path,
+            removed_path,
             assertion.line,
             assertion.text,
             if assertion.cut { "…" } else { "" }
@@ -1199,6 +1206,69 @@ mod tests {
                 format!("At operation 9e9e9e9e9e9e\n{head}")
             );
         }
+    }
+
+    // Low 5 of the review: a rename's removed assertion prints the old path,
+    // where its line is; a skip added prints the new path.
+    #[test]
+    fn test_changes_label_a_renames_old_side() {
+        let diff = v1::GetDiffResponse {
+            total_files: 1,
+            files: vec![v1::FileDiff {
+                change: Some(v1::FileChange {
+                    path: "src/old.rs".into(),
+                    kind: v1::FileChangeKind::Renamed.into(),
+                    old_path: "tests/old.rs".into(),
+                    ..v1::FileChange::default()
+                }),
+                ..v1::FileDiff::default()
+            }],
+            tests: Some(v1::TestChanges {
+                files_total: 1,
+                renamed: 1,
+                assertions_removed: 1,
+                skips_added: 1,
+                files: vec![v1::TestFileChange {
+                    path: "src/old.rs".into(),
+                    kind: v1::FileChangeKind::Renamed.into(),
+                    old_path: "tests/old.rs".into(),
+                    source: v1::TestPathSource::Convention.into(),
+                    pattern: "**/tests/**".into(),
+                    scan: v1::TestScan::Scanned.into(),
+                    removed_assertions: vec![v1::TestLine {
+                        line: 5,
+                        text: "assert!(x);".into(),
+                        kind: v1::TestLineKind::Assertion.into(),
+                        ..v1::TestLine::default()
+                    }],
+                    skips: vec![v1::TestLine {
+                        line: 9,
+                        text: "#[ignore]".into(),
+                        kind: v1::TestLineKind::Skip.into(),
+                        ..v1::TestLine::default()
+                    }],
+                    ..v1::TestFileChange::default()
+                }],
+                ..v1::TestChanges::default()
+            }),
+            ..v1::GetDiffResponse::default()
+        };
+        let text = render(&DiffText {
+            diff: Diff::from(&diff),
+            format: DiffFormat::Summary,
+            symbols: false,
+            tests: true,
+            policy_revision: "trunk()".to_owned(),
+            named: false,
+        });
+        assert!(
+            text.contains("  removed assertion  tests/old.rs:5  assert!(x);\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  skip added         src/old.rs:9  #[ignore]\n"),
+            "{text}"
+        );
     }
 
     #[test]

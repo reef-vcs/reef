@@ -16,7 +16,9 @@ service DiffService {
   // hunks or line counts on request. Renames and copies are detected when
   // at most 1,000 files differ, as git's default `diff.renameLimit`; past
   // that, files are added and deleted. A page stops before its response
-  // passes 3 MiB, so it may hold fewer than `page_size` files.
+  // passes 3 MiB, so it may hold fewer than `page_size` files. With
+  // `tests`, the report shares that bound: its listed files are trimmed
+  // from the end, while `files_total` and each file's counts stay.
   //
   // With `symbols`, each file also carries its symbol changes, matched
   // across the whole diff by symbol string, when at most 1,000 files
@@ -456,7 +458,7 @@ message TestPolicy {
 // running anything: an assertion behind a helper is not seen.
 message TestChanges {
   // Test files, then files with inline tests, in path order: the first
-  // 200.
+  // 200, trimmed further to keep the response under 3 MiB.
   repeated TestFileChange files = 1;
   // Files found, listed or not.
   uint32 files_total = 2;

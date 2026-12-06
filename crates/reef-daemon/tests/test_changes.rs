@@ -10,10 +10,14 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use prost::Message as _;
 use reef_api::v1::{
-    self, DiffFormat, EditFilesRequest, FileChangeKind, FileEdit, GetDiffRequest, GetDiffResponse,
-    IfNotJj, TestLineKind, TestPathSource, TestPolicyState, TestScan, edit_files_request,
-    file_edit,
+    self, CreateWorkspaceRequest, DiffFormat, EditFilesRequest, FileChangeKind, FileEdit,
+    GetDiffRequest, GetDiffResponse, IfNotJj, TestLineKind, TestPathSource, TestPolicyState,
+    TestScan, create_workspace_request, edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::testing::{TestDaemon, no_automatic_snapshots};
@@ -108,6 +112,33 @@ impl Fixture {
                 .collect(),
         )
         .await
+    }
+
+    /// A new commit on `on` with `path` a symlink to `target`, made in a
+    /// workspace because `EditFiles` writes bytes only; its commit id.
+    async fn symlink(&self, on: &str, path: &str, target: &str) -> String {
+        let created = self
+            .client()
+            .create_workspace(CreateWorkspaceRequest {
+                repo: self.repo.clone(),
+                owner: "test@host".to_owned(),
+                start: Some(create_workspace_request::Start::NewOn(on.to_owned())),
+                ..CreateWorkspaceRequest::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        let file = std::path::PathBuf::from(&created.path).join(path);
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(target, &file).unwrap();
+        let snapshot = self
+            .client()
+            .snapshot_workspace(&self.repo, &created.id, "a symlink")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
+        snapshot.commit_id
     }
 
     /// The test report of `from` against `to`, with `policy` naming the
@@ -514,6 +545,137 @@ async fn a_large_diff_reports_too_large() {
     let tests = fixture.tests(&fixture.main, &head).await;
     assert!(tests.diff_too_large);
     assert_eq!(tests.files.len(), 0);
+}
+
+/// Blocker 1 of the review: a side over the per-side limit is charged the
+/// probe's bytes, so 20 oversized test files cannot read past the request
+/// limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_large_sides_count_against_the_read_limit() {
+    let fixture = start().await;
+    let big = vec![b'a'; usize::try_from(reef_daemon::test_changes::MAX_SIDE_BYTES).unwrap() + 1];
+    let paths: Vec<String> = (0..20)
+        .map(|index| format!("tests/f{index:02}.rs"))
+        .collect();
+    let mut commit = fixture.main.clone();
+    for chunk in paths.chunks(3) {
+        let edits = chunk
+            .iter()
+            .map(|path| Edit::Write(path, big.clone()))
+            .collect();
+        commit = fixture.edit(&commit, edits).await;
+    }
+    let started = Instant::now();
+    let tests = fixture.tests(&fixture.main, &commit).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(120),
+        "the request read every oversized file"
+    );
+    for index in 0..16 {
+        let path = format!("tests/f{index:02}.rs");
+        assert_eq!(
+            TestScan::try_from(file(&tests, &path).scan),
+            Ok(TestScan::TooLarge),
+            "{path}"
+        );
+    }
+    for index in 16..20 {
+        let path = format!("tests/f{index:02}.rs");
+        assert_eq!(
+            TestScan::try_from(file(&tests, &path).scan),
+            Ok(TestScan::Cut),
+            "{path}"
+        );
+    }
+    assert_eq!(tests.not_scanned, 20);
+}
+
+/// Blocker 2 of the review: the report shares the page's byte bound, so a
+/// worst-case report trims its file list instead of making the response
+/// larger than the daemon can send.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_is_byte_bounded() {
+    const PAGE_BYTES: usize = 3 << 20;
+    let fixture = start().await;
+    let long = "\u{6e2c}".repeat(200);
+    let mut base = fixture.main.clone();
+    let paths: Vec<String> = (0..200)
+        .map(|index| format!("tests/f{index:03}.ts"))
+        .collect();
+    let mut assertion = String::new();
+    for path in paths.chunks(40) {
+        let mut edits = Vec::new();
+        for name in path {
+            assertion.clear();
+            for line in 0..20 {
+                writeln!(assertion, "expect(\"{long}\").toBe({line});").unwrap();
+            }
+            edits.push(Edit::Write(name, assertion.as_bytes().to_vec()));
+        }
+        base = fixture.edit(&base, edits).await;
+    }
+    let mut head = base.clone();
+    for path in paths.chunks(40) {
+        let mut edits = Vec::new();
+        for name in path {
+            assertion.clear();
+            for line in 0..20 {
+                writeln!(assertion, "it.skip(\"{long} {line}\", () => {{}});").unwrap();
+            }
+            edits.push(Edit::Write(name, assertion.as_bytes().to_vec()));
+        }
+        head = fixture.edit(&head, edits).await;
+    }
+    let response = fixture.report(&base, &head, "").await.unwrap();
+    assert!(
+        response.encoded_len() <= PAGE_BYTES,
+        "{} bytes",
+        response.encoded_len()
+    );
+    let tests = response.tests.as_ref().expect("the first page carries it");
+    assert_eq!(tests.files_total, 200);
+    assert!(
+        tests.files.len() < 200,
+        "the report listed {} files",
+        tests.files.len()
+    );
+    assert_eq!(tests.assertions_removed, 4_000);
+    assert_eq!(tests.skips_added, 4_000);
+}
+
+/// Blocker 3 of the review: an inline candidate replaced by a symlink, or
+/// grown past the side limit, is listed with why rather than dropped into an
+/// all-clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inline_file_that_could_not_be_read_is_listed() {
+    let fixture = start().await;
+    let src = "fn f() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(true);\n    }\n}\n";
+    let base = fixture
+        .write(&fixture.main, &[("src/lib.rs", src.as_bytes())])
+        .await;
+
+    let big = vec![b'a'; usize::try_from(reef_daemon::test_changes::MAX_SIDE_BYTES).unwrap() + 1];
+    let head = fixture
+        .edit(&base, vec![Edit::Write("src/lib.rs", big)])
+        .await;
+    let tests = fixture.tests(&base, &head).await;
+    let listed = file(&tests, "src/lib.rs");
+    assert_eq!(
+        TestPathSource::try_from(listed.source),
+        Ok(TestPathSource::Inline)
+    );
+    assert_eq!(TestScan::try_from(listed.scan), Ok(TestScan::TooLarge));
+    assert_eq!((tests.files_total, tests.inline), (1, 1));
+
+    let link = fixture.symlink(&base, "src/lib.rs", "elsewhere.rs").await;
+    let tests = fixture.tests(&base, &link).await;
+    let listed = file(&tests, "src/lib.rs");
+    assert_eq!(
+        TestPathSource::try_from(listed.source),
+        Ok(TestPathSource::Inline)
+    );
+    assert_eq!(TestScan::try_from(listed.scan), Ok(TestScan::NotAFile));
+    assert_eq!((tests.files_total, tests.inline), (1, 1));
 }
 
 fn code(error: &ClientError) -> tonic::Code {

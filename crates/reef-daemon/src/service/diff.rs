@@ -369,6 +369,10 @@ impl DiffService for DiffHandler {
             Some(last) if found.more || trimmed => page.token_at(last, &at),
             _ => String::new(),
         };
+        let mut tests = tests;
+        if let Some(tests) = &mut tests {
+            trim_report(tests, bytes);
+        }
         Ok(Response::new(GetDiffResponse {
             files,
             next_page_token,
@@ -380,6 +384,40 @@ impl DiffService for DiffHandler {
             tests,
         }))
     }
+}
+
+/// Bytes a page keeps for everything but its files and their report: the
+/// token, the commit ids and the symbol summary, which the files' own check
+/// already leaves outside its count.
+const TEST_REPORT_RESERVE: usize = 64 << 10;
+
+/// Trims `tests`' listed files, from the end, until the page's files and the
+/// report fit `MAX_PAGE_BYTES`. `files_total` and each listed file's counts
+/// stay, so a trimmed list is detectable (R3.23).
+fn trim_report(tests: &mut v1::TestChanges, page_bytes: usize) {
+    let room = MAX_PAGE_BYTES
+        .saturating_sub(page_bytes)
+        .saturating_sub(TEST_REPORT_RESERVE);
+    let mut excess = tests.encoded_len().saturating_sub(room);
+    while excess > 0 {
+        let Some(file) = tests.files.pop() else {
+            break;
+        };
+        excess = excess.saturating_sub(encoded_file_len(&file));
+    }
+}
+
+/// One listed file's bytes in the encoded `TestChanges.files` field: its
+/// payload, the field's tag and its length prefix.
+fn encoded_file_len(file: &v1::TestFileChange) -> usize {
+    let payload = file.encoded_len();
+    let prefix = match payload {
+        0..=127 => 1,
+        128..=16_383 => 2,
+        16_384..=2_097_151 => 3,
+        _ => 4,
+    };
+    payload + 1 + prefix
 }
 
 /// The diff's test report (R3.23): the policy at `revision`, then the

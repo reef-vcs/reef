@@ -103,6 +103,11 @@ export function hasOldPath(file: TestFileChange): boolean {
   return file.kind === FileChangeKind.RENAMED || file.kind === FileChangeKind.COPIED;
 }
 
+/** The path a listed line is in: a removed assertion's is the old side's. */
+export function linePath(file: TestFileChange, removed: boolean): string {
+  return removed && hasOldPath(file) ? file.oldPath : file.path;
+}
+
 /** Why a file is a test path. */
 export function sourceWords(file: TestFileChange): string {
   switch (file.source) {
@@ -137,11 +142,11 @@ export function scanWords(scan: TestScan): string | undefined {
 
 /** The policy that named test paths, and whether it loaded. */
 export function policyWords(policy: TestPolicy | undefined, destination: string): string {
-  const at = destination || "the destination";
+  const at = shownName(destination || "the destination");
   if (!policy) return "Test paths: Reef's conventions.";
   switch (policy.state) {
     case TestPolicyState.LOADED:
-      return `Test paths: Reef's conventions and the policy's ${policy.entries.join(", ")} at ${at}.`;
+      return `Test paths: Reef's conventions and the policy's ${policy.entries.map(shownName).join(", ")} at ${at}.`;
     case TestPolicyState.NO_POLICY:
       return `Test paths: Reef's conventions; ${at} has no reef-policy.toml.`;
     case TestPolicyState.NO_ENTRIES:

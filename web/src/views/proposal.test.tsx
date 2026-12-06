@@ -1025,6 +1025,35 @@ describe("the proposal page", () => {
     expect(within(files).getByText("named by the policy's checks\\u{202E}")).toBeTruthy();
   });
 
+  it("labels a rename's removed assertion with the old path", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.tests = create(TestChangesSchema, {
+      filesTotal: 1,
+      renamed: 1,
+      assertionsRemoved: 1,
+      files: [
+        {
+          path: "src/old.rs",
+          kind: FileChangeKind.RENAMED,
+          oldPath: "tests/old.rs",
+          source: TestPathSource.CONVENTION,
+          pattern: "**/tests/**",
+          scan: TestScan.SCANNED,
+          assertionsRemoved: 1,
+          removedAssertions: [{ line: 5, text: "assert!(x);", kind: TestLineKind.ASSERTION }],
+        },
+      ],
+      policy: create(TestPolicySchema, {}),
+    });
+    await open(daemon);
+    const note = screen.getByRole("note", { name: "Removed assertions and skips" });
+    expect(within(note).getByText("tests/old.rs:5")).toBeTruthy();
+    const files = screen.getByRole("list", { name: "Test files" });
+    expect(within(files).getByText("src/old.rs")).toBeTruthy();
+    expect(within(files).getByText("tests/old.rs")).toBeTruthy();
+  });
+
   it("says when a read returned no report", async () => {
     installAuthenticator();
     const daemon = daemonWithDiff();

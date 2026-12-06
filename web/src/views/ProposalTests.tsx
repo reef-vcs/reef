@@ -27,6 +27,7 @@ import {
   callsOut,
   hasOldPath,
   kindWords,
+  linePath,
   lineWords,
   policyWords,
   scanWords,
@@ -102,9 +103,10 @@ function Line({ path, line }: { path: string; line: TestLine }) {
 /** One file's rows of `lines`, and how many more the file has than it lists. */
 function rows(file: TestFileChange, lines: TestLine[], total: number, side: string): ReactNode[] {
   const more = total - lines.length;
+  const path = linePath(file, side === "removed");
   return [
     ...lines.map((line, index) => (
-      <Line key={`${file.path}:${side}:${String(index)}`} path={file.path} line={line} />
+      <Line key={`${file.path}:${side}:${String(index)}`} path={path} line={line} />
     )),
     ...(more > 0
       ? [

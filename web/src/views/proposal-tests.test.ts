@@ -16,6 +16,7 @@ import {
 import {
   calloutWords,
   kindWords,
+  linePath,
   lineWords,
   policyWords,
   scanWords,
@@ -133,6 +134,33 @@ describe("every state has words", () => {
       });
       expect(policyWords(policy, "main"), String(state)).toContain("Test paths:");
     }
+  });
+
+  it("escapes the policy's entries and the destination", () => {
+    const policy = create(TestPolicySchema, {
+      state: TestPolicyState.LOADED,
+      commitId: "a".repeat(40),
+      entries: ["ch\u202Ecks"],
+    });
+    const words = policyWords(policy, "ma\u202Ein");
+    expect(words).toContain("ch\\u{202E}cks");
+    expect(words).toContain("ma\\u{202E}in");
+  });
+
+  it("labels a removed assertion with the old path of a rename", () => {
+    const file = create(TestFileChangeSchema, {
+      path: "src/old.rs",
+      kind: FileChangeKind.RENAMED,
+      oldPath: "tests/old.rs",
+    });
+    expect(linePath(file, true)).toBe("tests/old.rs");
+    expect(linePath(file, false)).toBe("src/old.rs");
+    const copy = create(TestFileChangeSchema, {
+      path: "src/new.rs",
+      kind: FileChangeKind.COPIED,
+      oldPath: "tests/new.rs",
+    });
+    expect(linePath(copy, true)).toBe("tests/new.rs");
   });
 
   it("each line kind", () => {
