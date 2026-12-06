@@ -425,7 +425,7 @@ impl Advise for LifecycleError {
                 ["reef", "proposal", "withdraw", change.as_str()],
             )),
             Self::RemoteNotOwned { .. } => Some(Advice::hint(
-                "Through the remote listener, only the token that proposed a change proposes it again, withdraws, supersedes or undoes it.",
+                "Through the remote listener, only the token that proposed a change proposes it again, withdraws or supersedes it.",
             )),
             Self::RemoteHuman => Some(Advice::hint(
                 "Decline on the daemon's machine; a remote human can decline once R3.43 verifies them.",

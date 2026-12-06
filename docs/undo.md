@@ -17,7 +17,7 @@ An operation something later changed again is `OPERATION_SUPERSEDED`: undo the l
 
 ## Whose operations you may undo
 
-A workspace's operations outlive it. The owner's newest session, ended included, follows the agent to its next workspace: a transition, describe or edit recorded for a released workspace undoes from that agent's later workspace with the same identity and declared client session. A snapshot tied to the released working copy is refused `OPERATION_SUPERSEDED`, because releasing moved that working copy.
+A workspace's operations outlive it. The owner's newest session, ended included, follows the agent to its next workspace: a transition recorded for a released workspace undoes from that agent's later workspace with the same identity and declared client session, and so does a describe or edit that did not rewrite the released workspace's own commit. A snapshot, or a describe or edit of the released workspace's `@`, is refused `OPERATION_SUPERSEDED`, because releasing moved that working copy.
 
 An operation belongs to whoever Reef recorded making it:
 
