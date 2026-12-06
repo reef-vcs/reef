@@ -250,6 +250,10 @@ describe("Activity", () => {
     expect(change.getAttribute("href")).toBe(
       `/repos/${REPO}/smartlog?change=zyxwvutsrqponmlk&at=${snap.id}`,
     );
+    // R3.38 test 13: the change's tree at this operation.
+    expect(within(pane).getByRole("link", { name: "files" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/files?rev=zyxwvutsrqponmlk&at=${snap.id}`,
+    );
     expect(within(pane).getByText("and 2 more")).toBeTruthy();
     expect(rows()[2]?.getAttribute("aria-current")).toBe("true");
   });
@@ -271,6 +275,8 @@ describe("Activity", () => {
     expect(within(pane).getByRole("link", { name: "zyxwvuts" }).getAttribute("href")).toContain(
       `at=${op.parentIds[0] ?? ""}`,
     );
+    // Its tree at this operation does not exist.
+    expect(within(pane).queryByRole("link", { name: "files" })).toBeNull();
   });
 
   it("shows the feed at a point: the banner and the point's ancestors", async () => {

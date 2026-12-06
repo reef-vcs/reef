@@ -33,6 +33,7 @@ const REPO_PAGES: [string, RepoPage][] = [
   ["/repos/:repo/workspaces", "workspaces"],
   ["/repos/:repo/activity", "activity"],
   ["/repos/:repo/landed", "landed"],
+  ["/repos/:repo/files", "files"],
   ["/repos/:repo/landing", "landing"],
   ["/repos/:repo/conflicts", "conflicts"],
   ["/repos/:repo/conflicts/:change", "conflict"],

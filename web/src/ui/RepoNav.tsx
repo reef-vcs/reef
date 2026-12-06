@@ -1,20 +1,23 @@
 // The repository pages' tabs (R2.20; in the app bar since the design pass):
 // Smartlog, Workspaces, Activity, Landing (R3.34), Conflicts (R3.35), Audit
-// (R3.37) and Inbox (R3.33, in place of R3.31's Proposals), the current one
-// marked; a proposal's page is under the Inbox, a conflict's under
-// Conflicts, and a landed history is under Activity (R3.47). A read at an operation keeps its `at` across the first three;
-// the Landing, Conflicts and Audit tabs read live, and the inbox is live and
-// first on a phone (R3.40), where the row scrolls, with Landing second.
-// Conflicts and Audit are on a computer only.
+// (R3.37), Files (R3.38) and Inbox (R3.33, in place of R3.31's Proposals),
+// the current one marked; a proposal's page is under the Inbox, a conflict's
+// under Conflicts, and a landed history is under Activity (R3.47). A read at
+// an operation keeps its `at` across Smartlog, Workspaces, Activity, the
+// landed history and Files; the Landing, Conflicts and Audit tabs read live,
+// and the inbox is live and first on a phone (R3.40), where the row scrolls,
+// with Landing second. Conflicts, Audit and Files are on a computer only.
 import { activityHref } from "../views/activity-route";
 import { auditHref } from "../views/audit-route";
 import { conflictsHref } from "../views/conflict-route";
+import { filesHref } from "../views/files-route";
 import { fleetHref } from "../views/fleet-route";
 import { pipelineHref } from "../views/pipeline-route";
 import { smartlogHref } from "../views/smartlog-route";
 import { inboxHref } from "../views/inbox-route";
 import {
   ConflictIcon,
+  FolderIcon,
   GraphIcon,
   HistoryIcon,
   InboxIcon,
@@ -34,6 +37,7 @@ export type RepoPage =
   | "conflicts"
   | "conflict"
   | "audit"
+  | "files"
   | "inbox"
   | "proposal";
 
@@ -102,6 +106,15 @@ export function RepoNav({
         <PulseIcon />
         Activity
       </Link>
+      {!narrow && (
+        <Link
+          to={filesHref({ repo, at: at ?? "" })}
+          current={current === "files" ? "page" : undefined}
+        >
+          <FolderIcon />
+          Files
+        </Link>
+      )}
       {!narrow && landing}
       {!narrow && (
         <Link

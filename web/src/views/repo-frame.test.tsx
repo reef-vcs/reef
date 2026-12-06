@@ -4,6 +4,7 @@
 import type { DescMethod, DescService } from "@bufbuild/protobuf";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Connection } from "../api/connection";
+import { FileService } from "../gen/reef/api/v1/files_pb";
 import { OperationService } from "../gen/reef/api/v1/operations_pb";
 import { RepositoryService } from "../gen/reef/api/v1/repositories_pb";
 import { InboxReason } from "../gen/reef/api/v1/inbox_pb";
@@ -14,6 +15,7 @@ import type { Live } from "../live/share";
 import { immediateFrames, operationsFrame, presenceFrame, settle } from "../test/fakes";
 import { FakeFleetDaemon, workspace } from "../test/fleet-daemon";
 import { FakeOplog, REPO, T } from "../test/oplog-daemon";
+import { FakeRepoDaemon } from "../test/smartlog-daemon";
 import { InboxDaemon, proposalItem, section } from "../test/inbox-daemon";
 import { narrow } from "../test/narrow";
 import { act, cleanup, render, screen, within } from "../test/testing-library";
@@ -42,11 +44,17 @@ function setup() {
   for (let i = 0; i < 3; i++) oplog.add({ endedAt: T + i * 60_000, workspaceId: "w1000000" });
   const fleet = new FakeFleetDaemon();
   fleet.workspaces = [workspace("w1000000", "c1".padEnd(32, "0"))];
-  // The workspaces page's reads from one fake, the log's from the other.
+  // The workspaces page's reads from one fake, the log's from another, and
+  // the Files page's from a third.
+  const files = new FakeRepoDaemon();
+  files.tree = { "lib.py": { content: "x = 1\n" } };
   const fromOplog = [OperationService, RepositoryService] as DescService[];
+  const fromFiles = [FileService] as DescService[];
   const log = oplog.connection().transport;
   const workspaces = fleet.connection().transport;
-  const pick = (method: DescMethod) => (fromOplog.includes(method.parent) ? log : workspaces);
+  const tree = files.connection().transport;
+  const pick = (method: DescMethod) =>
+    fromOplog.includes(method.parent) ? log : fromFiles.includes(method.parent) ? tree : workspaces;
   const connection: Connection = {
     transport: {
       unary: (method, ...rest) => pick(method).unary(method, ...rest),
@@ -109,6 +117,7 @@ describe("RepoFrame", () => {
       "Smartlog",
       "Workspaces",
       "Activity",
+      "Files",
       "Landing",
       "Conflicts",
       "Audit",
@@ -118,6 +127,7 @@ describe("RepoFrame", () => {
       null,
       null,
       "page",
+      null,
       null,
       null,
       null,
@@ -211,6 +221,7 @@ describe("RepoFrame", () => {
       null,
       null,
       null,
+      null,
       "page",
       null,
     ]);
@@ -228,7 +239,7 @@ describe("RepoFrame", () => {
         .getAllByRole("link")
         .filter((l) => l.getAttribute("aria-current") === "page")
         .map((l) => l.textContent);
-    expect(within(nav()).getAllByRole("link")).toHaveLength(7);
+    expect(within(nav()).getAllByRole("link")).toHaveLength(8);
     expect(current()).toEqual(["Activity"]);
     expect(screen.getByRole("slider")).toBeTruthy();
     expect(document.title).toMatch(/ · Landed history — Reef$/);
@@ -238,6 +249,36 @@ describe("RepoFrame", () => {
     await flush();
     expect(within(nav()).getAllByRole("link")).toHaveLength(5);
     expect(current()).toEqual(["Activity"]);
+  });
+
+  // R3.38 test 12: the file browser is a tab at an operation, and on a
+  // computer only.
+  it("opens the files page from its tab, with the scrubber, keeping `at`", async () => {
+    window.history.replaceState(null, "", `/repos/${REPO}/files`);
+    const { oplog } = setup();
+    await flush();
+    const current = () =>
+      within(nav())
+        .getAllByRole("link")
+        .filter((l) => l.getAttribute("aria-current") === "page")
+        .map((l) => l.textContent);
+    expect(current()).toEqual(["Files"]);
+    expect(screen.getByRole("slider")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "lib.py" })).toBeTruthy();
+    expect(document.title).toMatch(/ · Files — Reef$/);
+    const op = oplog.walk()[1]?.id ?? "";
+    await act(async () => {
+      navigate(`/repos/${REPO}/files?at=${op}`);
+      await settle(300);
+    });
+    expect(within(nav()).getByRole("link", { name: "Files" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/files?at=${op}`,
+    );
+    cleanup();
+    narrow();
+    setup();
+    await flush();
+    expect(within(nav()).queryByRole("link", { name: "Files" })).toBeNull();
   });
 
   it("replaces the window when the repository changes", async () => {

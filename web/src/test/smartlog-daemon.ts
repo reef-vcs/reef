@@ -3,7 +3,7 @@
 // record of every request.
 import { create } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
-import { createRouterTransport } from "@connectrpc/connect";
+import { Code, createRouterTransport } from "@connectrpc/connect";
 import type { Connection } from "../api/connection";
 import {
   ChangeSchema,
@@ -23,7 +23,18 @@ import {
   type GetDiffRequest,
 } from "../gen/reef/api/v1/diff_pb";
 import { EvidenceService, ListEvidenceResponseSchema } from "../gen/reef/api/v1/evidence_pb";
-import { FileChangeKind, FileChangeSchema } from "../gen/reef/api/v1/files_pb";
+import {
+  EntryType,
+  FileChangeKind,
+  FileChangeSchema,
+  FileEntrySchema,
+  FileService,
+  ListFilesResponseSchema,
+  ReadFileResponseSchema,
+  type FileEntry,
+  type ListFilesRequest,
+  type ReadFileRequest,
+} from "../gen/reef/api/v1/files_pb";
 import {
   ChangeActivitySchema,
   ChangeExplanationSchema,
@@ -64,9 +75,20 @@ import {
   StatusService,
   type GetStatusRequest,
 } from "../gen/reef/api/v1/status_pb";
+import {
+  IndexSymbolsResponseSchema,
+  SearchSymbolsResponseSchema,
+  SymbolIndexState,
+  SymbolIndexStatusSchema,
+  SymbolService,
+  type IndexSymbolsRequest,
+  type SearchSymbolsRequest,
+  type SymbolIndexStatus,
+  type SymbolOccurrence,
+} from "../gen/reef/api/v1/symbols_pb";
 import { WorkspaceSchema } from "../gen/reef/api/v1/workspaces_pb";
 import { dag } from "./dag";
-import { operation } from "./fakes";
+import { daemonError, operation } from "./fakes";
 
 export const REPO = "a3dda866c7e8f343";
 
@@ -164,6 +186,9 @@ export type ChangeFields = Partial<
   >
 >;
 
+/** A path of the Files fakes' tree: its type, bytes, or blob id. */
+export type FakeTree = Record<string, { type?: EntryType; content?: string; fileId?: string }>;
+
 /**
  * Log entries from test/dag.ts's text. Change ids are hex (`hexId`), commit
  * ids are the names; `fields` adds to a change by commit name.
@@ -212,6 +237,62 @@ export class FakeRepoDaemon {
   /** `GetOperation` answers with no operation. */
   noOperation = false;
   readonly workspaces = [create(WorkspaceSchema, { id: "ws00000000000001", owner: "agent-a" })];
+  /** The Files page's tree: a path, and what it is. A path ending in `/` is a directory. */
+  tree: FakeTree = {};
+  /** The commit `ListFiles` and `ReadFile` answer with. */
+  treeCommit = "c".repeat(32);
+  /** Entries one `ListFiles` page holds. */
+  filePage = 1000;
+  failFiles: Error | undefined;
+  /** Holds the next `ListFiles` call's answer until it resolves. */
+  holdFiles: Promise<void> | undefined;
+  readonly fileCalls: ListFilesRequest[] = [];
+  readonly readCalls: ReadFileRequest[] = [];
+  readonly searchCalls: SearchSymbolsRequest[] = [];
+  /** What `SearchSymbols` finds. */
+  searchAnswer: SymbolOccurrence[] = [];
+  searchTruncated = false;
+  failSearch: Error | undefined;
+  failIndex: Error | undefined;
+  /** One `IndexSymbols` status per call; the last repeats. */
+  indexStatuses: SymbolIndexStatus[] = [];
+  readonly indexCalls: IndexSymbolsRequest[] = [];
+  /** Called after an `IndexSymbols` call is recorded, with its number. */
+  onIndex: ((call: number) => void) | undefined;
+  /** Holds every `IndexSymbols` call after the first until it resolves. */
+  holdIndex: Promise<void> | undefined;
+
+  private typeOf(path: string, info: FakeTree[string]): EntryType {
+    return info.type ?? (path.endsWith("/") ? EntryType.DIRECTORY : EntryType.FILE);
+  }
+
+  /** The entries directly under `dir`, in path order. */
+  private children(dir: string): FileEntry[] {
+    const prefix = dir === "" ? "" : `${dir}/`;
+    const entries: FileEntry[] = [];
+    for (const [path, info] of Object.entries(this.tree)) {
+      if (!path.startsWith(prefix)) continue;
+      const rest = path.slice(prefix.length);
+      if (rest === "") continue;
+      const type = this.typeOf(path, info);
+      if (type === EntryType.DIRECTORY) {
+        if (!rest.endsWith("/") || rest.slice(0, -1).includes("/")) continue;
+      } else if (rest.includes("/")) continue;
+      const named = path.endsWith("/") ? path.slice(0, -1) : path;
+      entries.push(
+        create(FileEntrySchema, {
+          path: named,
+          type,
+          fileId:
+            type === EntryType.DIRECTORY || type === EntryType.CONFLICT
+              ? ""
+              : (info.fileId ?? hexId(info.content ?? named)),
+        }),
+      );
+    }
+    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return entries;
+  }
 
   connection(): Connection {
     const transport = createRouterTransport(({ service }) => {
@@ -360,6 +441,101 @@ export class FakeRepoDaemon {
       });
       service(EvidenceService, {
         listEvidence: () => create(ListEvidenceResponseSchema, {}),
+      });
+      service(FileService, {
+        listFiles: async (request) => {
+          this.fileCalls.push(request);
+          if (this.failFiles) throw this.failFiles;
+          const held = this.tree[request.path];
+          if (held && this.typeOf(request.path, held) !== EntryType.DIRECTORY) {
+            throw daemonError(
+              Code.FailedPrecondition,
+              {
+                reason: "NOT_A_DIRECTORY",
+                metadata: { path: request.path, type: "ENTRY_TYPE_FILE" },
+              },
+              `${request.path} is not a directory`,
+            );
+          }
+          const entries = this.children(request.path);
+          const skip = request.pageToken ? Number(request.pageToken) : 0;
+          const size = Math.min(request.pageSize || 100, this.filePage);
+          const page = entries.slice(skip, skip + size);
+          const next = skip + page.length;
+          const answer = create(ListFilesResponseSchema, {
+            entries: page,
+            nextPageToken: next < entries.length ? String(next) : "",
+            commitId: this.treeCommit,
+            atOperation: request.atOperation,
+          });
+          if (this.holdFiles) {
+            const held = this.holdFiles;
+            this.holdFiles = undefined;
+            await held;
+          }
+          return answer;
+        },
+        readFile: (request) => {
+          this.readCalls.push(request);
+          if (this.failFiles) throw this.failFiles;
+          const info = this.tree[request.path];
+          if (!info) {
+            throw daemonError(
+              Code.NotFound,
+              { reason: "PATH_NOT_FOUND", metadata: { path: request.path } },
+              `${request.path} is not in the tree`,
+            );
+          }
+          const type = this.typeOf(request.path, info);
+          if (type === EntryType.DIRECTORY || type === EntryType.SUBMODULE) {
+            throw daemonError(
+              Code.FailedPrecondition,
+              {
+                reason: "NOT_A_FILE",
+                metadata: { path: request.path, type: `ENTRY_TYPE_${EntryType[type]}` },
+              },
+              `${request.path} is not a file`,
+            );
+          }
+          const content = new TextEncoder().encode(info.content ?? "");
+          const offset = Number(request.offset);
+          const limit =
+            request.limit === 0n || request.limit > 1_048_576n ? 1_048_576 : Number(request.limit);
+          return create(ReadFileResponseSchema, {
+            entry: create(FileEntrySchema, {
+              path: request.path,
+              type,
+              fileId: info.fileId ?? hexId(info.content ?? request.path),
+            }),
+            content: content.slice(offset, offset + limit),
+            size: BigInt(content.length),
+            commitId: this.treeCommit,
+            atOperation: request.atOperation,
+          });
+        },
+      });
+      service(SymbolService, {
+        searchSymbols: (request) => {
+          this.searchCalls.push(request);
+          if (this.failSearch) throw this.failSearch;
+          return create(SearchSymbolsResponseSchema, {
+            symbols: this.searchAnswer,
+            truncated: this.searchTruncated,
+            commitId: this.treeCommit,
+            atOperation: request.atOperation,
+          });
+        },
+        indexSymbols: async (request) => {
+          this.indexCalls.push(request);
+          this.onIndex?.(this.indexCalls.length);
+          if (this.failIndex) throw this.failIndex;
+          if (this.holdIndex && this.indexCalls.length > 1) await this.holdIndex;
+          const status =
+            this.indexStatuses[
+              Math.min(this.indexCalls.length - 1, this.indexStatuses.length - 1)
+            ] ?? create(SymbolIndexStatusSchema, { state: SymbolIndexState.NOT_INDEXED });
+          return create(IndexSymbolsResponseSchema, { status, atOperation: request.atOperation });
+        },
       });
       service(OperationService, {
         getOperation: (request) => {

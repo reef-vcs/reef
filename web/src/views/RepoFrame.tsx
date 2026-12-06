@@ -1,7 +1,8 @@
 // The repository pages' frame: one operation window per repository, the
 // shared header over it, and the page (the conflicts list and a conflict's
-// page since R3.35, the landed history since R3.47). Keyed by the repository alone, so the
-// window survives moving between the pages and moving `at`.
+// page since R3.35, the landed history since R3.47, the file browser since
+// R3.38). Keyed by the repository alone, so the window survives moving
+// between the pages and moving `at`.
 import { useEffect, useState } from "react";
 import type { Connection } from "../api/connection";
 import type { FrameScheduler } from "../live/frame";
@@ -15,6 +16,8 @@ import { Audit } from "./Audit";
 import { auditParams } from "./audit-route";
 import { ConflictPage } from "./Conflict";
 import { ConflictList } from "./Conflicts";
+import { Files } from "./Files";
+import { filesParams } from "./files-route";
 import { Fleet } from "./Fleet";
 import { fleetParams } from "./fleet-route";
 import { Inbox } from "./Inbox";
@@ -76,6 +79,9 @@ export function RepoFrame({
     const params = landedParams(repo, search);
     // A new point or destination is a new read; a new selection is not.
     body = <Landed key={`${params.at}\n${params.dest}`} {...shared} params={params} />;
+  } else if (page === "files") {
+    // No key: the file cache is kept across scrub steps.
+    body = <Files {...shared} window={win} params={filesParams(repo, search)} />;
   } else if (page === "audit") {
     body = <Audit {...shared} window={win} params={auditParams(repo, search)} />;
   } else if (page === "inbox") {

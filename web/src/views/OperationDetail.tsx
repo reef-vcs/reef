@@ -24,6 +24,7 @@ import { Time } from "../ui/TimeLabel";
 import { capitalize, operationSentence } from "../ui/words";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { activityHref } from "./activity-route";
+import { filesHref } from "./files-route";
 import { fleetHref } from "./fleet-route";
 import { smartlogHref } from "./smartlog-route";
 import { UndoSection } from "./UndoSection";
@@ -88,6 +89,17 @@ function ChangeItem({
       >
         <span className="mono">{shortId(reverseHex(effect.changeId))}</span>
       </Link>
+      {effect.kind !== ChangeEffectKind.ABANDONED && (
+        <>
+          {" "}
+          <Link
+            to={filesHref({ repo, rev: reverseHex(effect.changeId), at: operation.id })}
+            title="The change's files at this operation"
+          >
+            files
+          </Link>
+        </>
+      )}
     </li>
   );
 }
