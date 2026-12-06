@@ -1,27 +1,34 @@
 //! Undoing operations: [`Repo::revert_operation`] reverts exactly one
 //! operation onto the head, as `jj op revert` does, refusing what it
-//! cannot revert exactly (R2.03, ADR 0031); [`Repo::undo_last`] is Phase
-//! 1's restore of the head's parent, kept for the spike's tests.
+//! cannot revert exactly (R2.03, ADR 0031). Changes built on what it takes
+//! back are rebased as an amend of the change below would, keeping their
+//! ids and their own diffs, and reported in [`Reverted`] (R3.26).
+//! [`Repo::undo_last`] is Phase 1's restore of the head's parent, kept for
+//! the spike's tests.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use jj_lib::backend::{BackendError, CommitId};
+use jj_lib::backend::{BackendError, CommitId, TreeId};
 use jj_lib::index::ChangeIdIndex;
+use jj_lib::merge::Merge;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_store::{OpStoreError, RefTarget, View};
 use jj_lib::op_walk::closest_common_ancestors;
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoaderError};
-use jj_lib::revset::ResolvedRevsetExpression;
+use jj_lib::revset::{ResolvedRevsetExpression, RevsetExpression};
+use jj_lib::rewrite::{RebaseOptions, RebasedCommit};
 use jj_lib::transaction::TransactionCommitError;
 use jj_lib::working_copy::CheckoutError;
 
 use super::effects::{bookmarks_of, visible_difference};
-use super::oplog::{OpKind, OpLogError, OpMeta, classify, entry};
-use super::repo::{CommitIdHex, OperationIdHex, ReadError, Repo};
+use super::oplog::{ATTR_UNDO, OpKind, OpLogError, OpMeta, UndoAttr, classify, entry};
+
+pub use super::oplog::UndoneDependent;
+use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, ReadError, Repo};
 use super::revset;
 use super::snapshot::SnapshotError;
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -143,6 +150,32 @@ impl Classify for UndoError {
     }
 }
 
+/// How many changes an undo rebases built on what it takes back, at most:
+/// more is refused before it writes (`OPERATION_NOT_UNDOABLE`).
+pub const MAX_DEPENDENTS: usize = 256;
+
+/// What [`Repo::revert_operation`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reverted {
+    /// The operation that records the undo.
+    pub op_id: OperationIdHex,
+    /// The changes built on what it took back that it rebased, parents
+    /// before the changes above them.
+    pub dependents: Vec<UndoneDependent>,
+}
+
+/// A commit the rebase moved, as its callback saw it.
+struct Moved {
+    old: CommitId,
+    change: ChangeIdHex,
+    /// The old commit's parents, before the rebase.
+    parents: Vec<CommitId>,
+    /// The old commit's tree.
+    tree: Merge<TreeId>,
+    new: CommitId,
+    conflicted: bool,
+}
+
 /// What [`Repo::revert_operation`] needs to know before it writes: the
 /// jj workspaces the revert would move.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +196,8 @@ struct Changed {
     added: Vec<CommitId>,
     /// Commits visible before it and not after.
     removed: Vec<CommitId>,
+    /// The change of each commit it added or removed, by commit id.
+    changes: HashMap<CommitId, ChangeIdHex>,
     /// The bookmarks it moved.
     bookmarks: Vec<MovedBookmark>,
     /// `(name, target after)` of the local tags it moved.
@@ -311,16 +346,14 @@ async fn changed(head: &ReadonlyRepo, op: Operation) -> Result<Changed, UndoErro
     let (after, before) = (after_view.store_view(), before_view.store_view());
     let heads = |view: &View| view.head_ids.iter().cloned().collect::<Vec<_>>();
     let (after_heads, before_heads) = (heads(after), heads(before));
-    let added = visible_difference(head, &after_heads, &before_heads)
-        .await?
-        .into_iter()
-        .map(|(commit, _)| commit)
-        .collect();
-    let removed = visible_difference(head, &before_heads, &after_heads)
-        .await?
-        .into_iter()
-        .map(|(commit, _)| commit)
-        .collect();
+    let added = visible_difference(head, &after_heads, &before_heads).await?;
+    let removed = visible_difference(head, &before_heads, &after_heads).await?;
+    let mut changes = HashMap::new();
+    for (commit, change) in added.iter().chain(&removed) {
+        changes.insert(commit.clone(), ChangeIdHex::of(change));
+    }
+    let added = added.into_iter().map(|(commit, _)| commit).collect();
+    let removed = removed.into_iter().map(|(commit, _)| commit).collect();
     let absent = RefTarget::absent();
     let (after_refs, before_refs) = (bookmarks_of(after), bookmarks_of(before));
     let mut bookmarks = Vec::new();
@@ -364,6 +397,7 @@ async fn changed(head: &ReadonlyRepo, op: Operation) -> Result<Changed, UndoErro
         parent,
         added,
         removed,
+        changes,
         bookmarks,
         tags,
         working_copies,
@@ -641,8 +675,17 @@ impl Repo {
     /// back to its parent, descendants rebased. What it created is
     /// abandoned or rewritten back, what it hid comes back, and the
     /// bookmarks and working copies it moved go back; later operations
-    /// stay. Returns the new operation, `None` when there was nothing to
-    /// revert.
+    /// stay. Returns the new operation with the changes built on what it
+    /// took back that it rebased, `None` when there was nothing to revert.
+    ///
+    /// A change created on one of the operation's commits afterwards is a
+    /// *dependent*: it keeps its change id and its own diff, jj's conflict
+    /// in its tree when the diff no longer applies, and is listed in
+    /// [`Reverted`] and in the operation's `meta.undo`. A change the
+    /// operation rebased itself comes back exactly and is not one; nor is
+    /// an empty change (its tree equals its parent's), which moves with no
+    /// mark. More than [`MAX_DEPENDENTS`] are refused before anything is
+    /// written ([`UndoError::NotUndoable`]).
     ///
     /// Refuses an operation that is not [`undoable`] (with transitions when
     /// `meta` records some), not in the head's
@@ -657,7 +700,7 @@ impl Repo {
         op_id: &OperationIdHex,
         meta: &OpMeta,
         landings: &Landings,
-    ) -> Result<Option<OperationIdHex>, UndoError> {
+    ) -> Result<Option<Reverted>, UndoError> {
         let op = load_revertible(&self.repo, op_id, !meta.transitions.is_empty()).await?;
         let changed = changed(&self.repo, op).await?;
         refuse_landed(&self.repo, &changed, landings).await?;
@@ -672,12 +715,40 @@ impl Repo {
         let at_parent = loader.load_at(&changed.parent).await?;
         let mut tx = self.repo.start_transaction();
         tx.repo_mut().merge(&at_op, &at_parent).await?;
-        tx.repo_mut().rebase_descendants().await?;
+        let mut moved = Vec::new();
+        tx.repo_mut()
+            .rebase_descendants_with_options(
+                &RevsetExpression::none(),
+                &RebaseOptions::default(),
+                |old, rebased| {
+                    let RebasedCommit::Rewritten(new) = rebased else {
+                        // `EmptyBehavior::Keep` keeps every moved commit.
+                        return;
+                    };
+                    moved.push(Moved {
+                        parents: old.parent_ids().to_vec(),
+                        tree: old.tree_ids().clone(),
+                        change: ChangeIdHex::of(old.change_id()),
+                        old: old.id().clone(),
+                        new: new.id().clone(),
+                        conflicted: new.has_conflict(),
+                    });
+                },
+            )
+            .await?;
+        let dependents = dependents_of(tx.repo().store(), &changed, &moved, op_id).await?;
         if !tx.repo().has_changes() {
             return Ok(None);
         }
+        let mut meta = meta.clone();
+        if let Some(undo) = &mut meta.undo {
+            undo.dependents.clone_from(&dependents);
+        }
         self.repo = meta.commit(tx).await?;
-        Ok(Some(OperationIdHex::of(self.repo.op_id())))
+        Ok(Some(Reverted {
+            op_id: OperationIdHex::of(self.repo.op_id()),
+            dependents,
+        }))
     }
 
     /// Snapshots the working copy, then restores the view of the head
@@ -755,6 +826,120 @@ impl Repo {
             new_op: OperationIdHex::of(self.repo.op_id()),
         })
     }
+}
+
+/// The changes among `moved` that were built on what `changed` took back:
+/// not changes `changed` wrote, not empty, each with the nearest change it
+/// wrote below it, parents first. More than [`MAX_DEPENDENTS`] refuses.
+async fn dependents_of(
+    store: &Arc<jj_lib::store::Store>,
+    changed: &Changed,
+    moved: &[Moved],
+    op_id: &OperationIdHex,
+) -> Result<Vec<UndoneDependent>, UndoError> {
+    let written: HashSet<ChangeIdHex> = changed.changes.values().cloned().collect();
+    let mut below_of: HashMap<CommitId, ChangeIdHex> = HashMap::new();
+    let mut seen: HashSet<ChangeIdHex> = HashSet::new();
+    let mut dependents = Vec::new();
+    for moved in moved {
+        if written.contains(&moved.change) {
+            continue;
+        }
+        let Some(first) = moved.parents.first() else {
+            continue;
+        };
+        let below = changed
+            .changes
+            .get(first)
+            .cloned()
+            .or_else(|| {
+                moved
+                    .parents
+                    .iter()
+                    .find_map(|parent| below_of.get(parent).cloned())
+            })
+            .or_else(|| {
+                moved
+                    .parents
+                    .iter()
+                    .find_map(|parent| changed.changes.get(parent).cloned())
+            });
+        let Some(below) = below else {
+            tracing::debug!(
+                commit_id = %moved.old.hex(),
+                "a rebased commit names no change the operation wrote below it"
+            );
+            continue;
+        };
+        // An empty change moves with no mark, but a change above it still
+        // names this one as the nearest written change below.
+        below_of.insert(moved.old.clone(), below.clone());
+        if moved.parents.len() == 1 {
+            let parent = store.get_commit_async(first).await?;
+            if parent.tree_ids() == &moved.tree {
+                continue;
+            }
+        }
+        // A divergent change can move twice; the record is one row per
+        // change.
+        if !seen.insert(moved.change.clone()) {
+            continue;
+        }
+        dependents.push(UndoneDependent {
+            change: moved.change.to_string(),
+            below: below.to_string(),
+            from: CommitIdHex::of(&moved.old).to_string(),
+            to: CommitIdHex::of(&moved.new).to_string(),
+            conflicted: moved.conflicted,
+        });
+        if dependents.len() > MAX_DEPENDENTS {
+            return Err(UndoError::NotUndoable {
+                op: op_id.clone(),
+                why: "it would rebase more than 256 changes built on it",
+            });
+        }
+    }
+    Ok(dependents)
+}
+
+/// The operations, among `repo`'s head and its ancestors that ended at or
+/// after `not_before`, whose `reef.undo` attribute names one of `ids`: the
+/// record ids the daemon wrote pending and confirms at start (R3.26). The
+/// walk
+/// goes newest first and stops at the first operation older than
+/// `not_before`, as `find_transitions` does.
+pub async fn find_undos(
+    repo: &ReadonlyRepo,
+    ids: &BTreeSet<String>,
+    not_before: std::time::SystemTime,
+) -> Result<HashMap<String, (OperationIdHex, UndoAttr)>, UndoError> {
+    let mut found = HashMap::new();
+    if ids.is_empty() {
+        return Ok(found);
+    }
+    let mut ops = std::pin::pin!(jj_lib::op_walk::walk_ancestors(std::slice::from_ref(
+        repo.operation()
+    )));
+    while let Some(op) = ops.next().await {
+        let entry = entry(&op?);
+        if entry.end < not_before {
+            break;
+        }
+        let attr = entry
+            .attributes
+            .get(ATTR_UNDO)
+            .and_then(|value| UndoAttr::decode(value));
+        if let Some(attr) = attr
+            && let Some(id) = &attr.id
+            && ids.contains(id)
+        {
+            found.insert(id.clone(), (entry.id.clone(), attr));
+        }
+        if found.len() == ids.len() {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 /// jj-cli's `view_with_desired_portions_restored` with its default of

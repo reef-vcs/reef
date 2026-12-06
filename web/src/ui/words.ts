@@ -1,10 +1,19 @@
 // The human vocabulary (the design pass), used outside developer mode. The
 // API's words (`operationLabel`, lease health words) stay what developer mode
 // shows, so a page can be checked against `reef` output.
+import { ConflictKind } from "../gen/reef/api/v1/conflicts_pb";
 import { EvidenceResult } from "../gen/reef/api/v1/evidence_pb";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import { OperationKind, SnapshotKind, type Operation } from "../gen/reef/api/v1/operations_pb";
 import type { HealthWord } from "../fleet/lease";
+
+/** What kind of conflict a change carries (R3.25, R3.11, R3.26). */
+export const CONFLICT_KIND_WORDS: Record<ConflictKind, string> = {
+  [ConflictKind.UNSPECIFIED]: "unknown",
+  [ConflictKind.TREE]: "sides that do not agree",
+  [ConflictKind.MISSING_DEPENDENCY]: "a change below it left review",
+  [ConflictKind.UNDONE_OPERATION]: "an undone operation below it",
+};
 
 /** An evidence result in people's words; UNSPECIFIED has none. */
 export const RESULT_WORDS: Partial<Record<EvidenceResult, string>> = {

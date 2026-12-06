@@ -1597,6 +1597,9 @@ fn hidden_change(
 pub struct UndoOutcome {
     /// The operation recording the inverse transitions.
     pub op_id: OperationIdHex,
+    /// The changes built on what it took back that it rebased, when it
+    /// reverted the view too (R3.26).
+    pub dependents: Vec<reef_lib::jj::undo::UndoneDependent>,
 }
 
 /// Reverts the transitions the operation `op_id` recorded, each still its
@@ -1777,9 +1780,10 @@ async fn undo_inner(
                 record: undo_attr,
             },
         };
-        let (recorded, _) = record_in_write(state, repo, &planned, request, shared).await?;
+        let (recorded, written) = record_in_write(state, repo, &planned, request, shared).await?;
         return Ok(UndoOutcome {
             op_id: recorded.op_id,
+            dependents: written.dependents,
         });
     }
     let mut meta = OpMeta::new(OpKind::Undo, format!("{}{op_id}", oplog::REVERT_PREFIX));
@@ -1789,6 +1793,7 @@ async fn undo_inner(
     let recorded = record(state, repo, planned, meta).await?;
     Ok(UndoOutcome {
         op_id: recorded.op_id,
+        dependents: Vec::new(),
     })
 }
 

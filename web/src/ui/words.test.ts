@@ -1,8 +1,23 @@
 // R3.09: a transition's sentence names what it did to the change.
 import { describe, expect, it } from "vitest";
+import { ConflictKind } from "../gen/reef/api/v1/conflicts_pb";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import { OperationKind, SnapshotKind } from "../gen/reef/api/v1/operations_pb";
-import { operationSentence } from "./words";
+import { CONFLICT_KIND_WORDS, operationSentence } from "./words";
+
+describe("conflict kinds", () => {
+  it("names an undone operation's mark", () => {
+    expect(CONFLICT_KIND_WORDS[ConflictKind.UNDONE_OPERATION]).toBe("an undone operation below it");
+    for (const kind of [
+      ConflictKind.UNSPECIFIED,
+      ConflictKind.TREE,
+      ConflictKind.MISSING_DEPENDENCY,
+      ConflictKind.UNDONE_OPERATION,
+    ]) {
+      expect(CONFLICT_KIND_WORDS[kind]).toBeTruthy();
+    }
+  });
+});
 
 describe("operationSentence for transitions", () => {
   const base = { kind: OperationKind.TRANSITION, snapshotKind: SnapshotKind.UNSPECIFIED };

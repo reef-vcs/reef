@@ -95,9 +95,10 @@ struct ListArgs {
 /// `reef conflict show`.
 #[derive(Debug, clap::Args)]
 struct ShowArgs {
-    /// The kind to show: `tree` (jj's stored conflict) or `dependency`
-    /// (`missing_dependency`: a change below it was declined or withdrawn).
-    #[arg(long, value_name = "KIND", default_value = "tree", value_parser = ["tree", "dependency", "missing_dependency"])]
+    /// The kind to show: `tree` (jj's stored conflict), `dependency`
+    /// (`missing_dependency`: a change below it was declined or withdrawn),
+    /// or `undone_operation` (an undo rebased it).
+    #[arg(long, value_name = "KIND", default_value = "tree", value_parser = ["tree", "dependency", "missing_dependency", "undone_operation"])]
     kind: String,
     /// The conflicted revision [default: the workspace's change].
     #[arg(short = 'r', long = "revision", value_name = "REV")]
@@ -350,6 +351,9 @@ pub(crate) struct Conflict {
     /// withdrawn, and the command that moves off it (R3.11).
     #[serde(skip_serializing_if = "Option::is_none")]
     dependency: Option<json::MissingDependency>,
+    /// `undone_operation`: what was undone under it (R3.26).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undone: Option<json::UndoneOperation>,
 }
 
 pub(crate) fn provenance_of(summary: &v1::ConflictSideProvenance) -> ConflictSideProvenance {
@@ -452,6 +456,7 @@ impl From<&v1::Conflict> for Conflict {
                 .dependency
                 .as_ref()
                 .map(json::MissingDependency::from),
+            undone: conflict.undone.as_ref().map(json::UndoneOperation::from),
         }
     }
 }
@@ -492,6 +497,9 @@ pub(crate) struct BriefConflict<'a> {
     /// that moves off it.
     #[serde(skip_serializing_if = "Option::is_none")]
     dependency: Option<&'a str>,
+    /// `undone_operation` (R3.26): the operation undone under it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undone: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<&'a [String]>,
 }
@@ -520,6 +528,10 @@ impl<'a> From<&'a Conflict> for BriefConflict<'a> {
                 .dependency
                 .as_ref()
                 .map(|missing| missing.change_id.as_str()),
+            undone: conflict
+                .undone
+                .as_ref()
+                .map(|undone| undone.operation_id.as_str()),
             next: conflict
                 .dependency
                 .as_ref()
@@ -702,9 +714,51 @@ impl Conflict {
     }
 }
 
+/// An `undone_operation` conflict: what was undone, by whom, and what the
+/// dependent's owner does (R3.26).
+fn render_undone(
+    conflict: &Conflict,
+    undone: &json::UndoneOperation,
+    w: &mut dyn Write,
+) -> io::Result<()> {
+    writeln!(
+        w,
+        "conflict {}  change {}  undone operation: {} was undone by {} {} ({})",
+        conflict.id,
+        conflict
+            .change
+            .as_ref()
+            .map_or_else(String::new, |change| short_change(&change.change_id)),
+        short(&undone.operation_id),
+        undone.actor.as_deref().unwrap_or("someone"),
+        clean(
+            undone
+                .agent
+                .as_deref()
+                .or(undone.remote_token_name.as_deref())
+                .unwrap_or("")
+        ),
+        undone.undone_at.as_deref().unwrap_or(""),
+    )?;
+    writeln!(
+        w,
+        "  it was rebased onto change {} without what it did{}",
+        short_change(&undone.below_change_id),
+        if undone.conflicted {
+            ", and it no longer applies"
+        } else {
+            ""
+        }
+    )?;
+    writeln!(w, "  propose it again to clear this (reef propose)")
+}
+
 impl TextRender for Conflict {
     fn render(&self, w: &mut dyn Write) -> io::Result<()> {
         let change = self.change.as_ref();
+        if let Some(undone) = &self.undone {
+            return render_undone(self, undone, w);
+        }
         if let Some(missing) = &self.dependency {
             let transition = missing.transition.as_ref();
             writeln!(
@@ -910,10 +964,10 @@ async fn show(ctx: &Ctx, args: ShowArgs) -> Result<(), CliError> {
             paths: args.paths,
             hunks: args.hunks,
             policy_input: args.policy_input,
-            kind: if args.kind == "tree" {
-                v1::ConflictKind::Tree.into()
-            } else {
-                v1::ConflictKind::MissingDependency.into()
+            kind: match args.kind.as_str() {
+                "tree" => v1::ConflictKind::Tree.into(),
+                "undone_operation" => v1::ConflictKind::UndoneOperation.into(),
+                _ => v1::ConflictKind::MissingDependency.into(),
             },
             ..GetConflictRequest::default()
         })))

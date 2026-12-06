@@ -51,6 +51,7 @@ mod remote_tokens;
 mod repositories;
 mod reverts;
 mod stores;
+pub(crate) mod undo;
 pub(crate) mod workspace_disk;
 mod workspaces;
 
@@ -93,6 +94,7 @@ pub use leases::Renewal;
 pub use lifecycle::{
     LifecycleFilter, LifecycleRow, LifecycleUpdate, TransitionFilter, TransitionRow,
 };
+pub use undo::{UndoDependentRow, UndoRecordRow};
 
 /// The migrations, in number order. A migration's number is fixed by the
 /// Phase 1 plan, not by landing order: `0002_base_cache` (R1.02),
@@ -112,7 +114,9 @@ pub use lifecycle::{
 /// `0032_paired_devices` (R3.40), `0033_landing_priority` (R3.21),
 /// `0036_explain_indexes` (R3.37; `0034` and `0035` are the sibling tickets'
 /// slots), `0038_compute_charges` (R3.20), `0039_assignment_web_session`
-/// (R3.35), `0040_job_base` (R3.22) and `0041_reverts` (R3.47).
+/// (R3.35), `0040_job_base` (R3.22), `0041_reverts` (R3.47) and
+/// `0044_undo_records` (R3.26; `0042` and `0043` are the sibling tickets'
+/// slots).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -242,6 +246,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/0040_job_base.sql"),
     ),
     ("0041_reverts", include_str!("migrations/0041_reverts.sql")),
+    (
+        "0044_undo_records",
+        include_str!("migrations/0044_undo_records.sql"),
+    ),
 ];
 
 /// The schema version (`user_version`) of a fully migrated database: the
@@ -1036,7 +1044,8 @@ mod tests {
                 "0038_compute_charges",
                 "0039_assignment_web_session",
                 "0040_job_base",
-                "0041_reverts"
+                "0041_reverts",
+                "0044_undo_records"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1101,7 +1110,8 @@ mod tests {
                 "0038_compute_charges",
                 "0039_assignment_web_session",
                 "0040_job_base",
-                "0041_reverts"
+                "0041_reverts",
+                "0044_undo_records"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

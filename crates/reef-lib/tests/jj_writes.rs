@@ -140,9 +140,10 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn revert(&mut self, op: &OperationIdHex) -> Result<Option<OperationIdHex>, UndoError> {
+    async fn revert(&mut self, op: &OperationIdHex) -> Result<Option<undo::Reverted>, UndoError> {
+        let meta = meta(OpKind::Undo).undo(oplog::UndoAttr::new("agent", "own"));
         self.repo
-            .revert_operation(op, &meta(OpKind::Undo), &Landings::default())
+            .revert_operation(op, &meta, &Landings::default())
             .await
     }
 
@@ -741,13 +742,13 @@ async fn revert_operation() {
         "the later describe stays"
     );
     // Reverting the revert re-applies; reverting it again is superseded.
-    fx.revert(&reverted).await.unwrap().unwrap();
+    fx.revert(&reverted.op_id).await.unwrap().unwrap();
     let again = fx.wc("reef-1").unwrap();
     assert_eq!(
         fx.get(&again.hex().parse().unwrap()).await.description(),
         "renamed\n"
     );
-    let error = fx.revert(&reverted).await.unwrap_err();
+    let error = fx.revert(&reverted.op_id).await.unwrap_err();
     assert!(matches!(error, UndoError::Superseded { .. }), "{error:?}");
 
     // A plain abandon, reverted, brings the commit back (the describes
@@ -774,11 +775,9 @@ async fn revert_operation() {
     assert_eq!(fx.wc("reef-b").as_ref(), Some(theirs.id()));
 }
 
-// R3.26 step 0: today's undo rebases a change built on what it takes back,
-// with nothing telling its owner. PR 2 reports such a change as a
-// dependent; this pins what happens until then.
+// 19
 #[tokio::test]
-async fn undo_today_rebases_a_change_built_on_it() {
+async fn revert_reports_dependents_built_on_it() {
     let mut fx = Fixture::new().await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
@@ -792,7 +791,7 @@ async fn undo_today_rebases_a_change_built_on_it() {
     let b_before = b.id().clone();
     assert_eq!(fx.wc_free_head_of(b.change_id()), b_before);
 
-    fx.revert(&rewrite).await.unwrap().unwrap();
+    let reverted = fx.revert(&rewrite).await.unwrap().unwrap();
 
     // The change the operation rewrote is back at its old commit.
     assert!(fx.visible(a0.id()));
@@ -817,6 +816,275 @@ async fn undo_today_rebases_a_change_built_on_it() {
         file_value(&fx, &b_after, "a").await,
         file_value(&fx, &a0_hex, "a").await
     );
+    // It is reported, named with the change below it and both commits, and
+    // the undo's attribute lists it.
+    assert_eq!(reverted.dependents.len(), 1, "{:?}", reverted.dependents);
+    let dependent = &reverted.dependents[0];
+    assert_eq!(dependent.change, b.change_id().hex());
+    assert_eq!(dependent.below, a0.change_id().hex());
+    assert_eq!(dependent.from, b_before.to_string());
+    assert_eq!(dependent.to, b_after.to_string());
+    assert!(!dependent.conflicted);
+    let attributes = fx.attributes();
+    let attr = attributes
+        .get(oplog::ATTR_UNDO)
+        .and_then(|value| oplog::UndoAttr::decode(value));
+    assert_eq!(attr.map(|attr| attr.dependents), Some(reverted.dependents));
+}
+
+// 20
+#[tokio::test]
+async fn revert_restores_what_it_rebased_itself() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    let b0 = new_commit(&mut tx, &[&a0], &[("a", "0"), ("b", "0")], "b").await;
+    fx.commit(tx, "a and b").await;
+    // One operation rewrites a and rebases b onto it.
+    let mut tx = fx.tx();
+    amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    assert_ne!(fx.wc_free_head_of(b0.change_id()), b0.id().clone());
+
+    let reverted = fx.revert(&rewrite).await.unwrap().unwrap();
+
+    assert_eq!(fx.wc_free_head_of(b0.change_id()), b0.id().clone());
+    assert!(reverted.dependents.is_empty(), "{:?}", reverted.dependents);
+}
+
+// 22
+#[tokio::test]
+async fn empty_children_are_not_dependents() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    fx.commit(tx, "a").await;
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let mut tx = fx.tx();
+    let empty = new_commit(&mut tx, &[&a1], &[("a", "1")], "empty").await;
+    fx.commit(tx, "empty on a").await;
+
+    let reverted = fx.revert(&rewrite).await.unwrap().unwrap();
+
+    assert_ne!(fx.wc_free_head_of(empty.change_id()), empty.id().clone());
+    assert!(reverted.dependents.is_empty(), "{:?}", reverted.dependents);
+}
+
+// An empty change moves with no mark, and a change above it still names
+// the nearest written change below.
+#[tokio::test]
+async fn empty_children_pass_their_below_up() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    fx.commit(tx, "a").await;
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let mut tx = fx.tx();
+    let empty = new_commit(&mut tx, &[&a1], &[("a", "1")], "empty").await;
+    let c = new_commit(&mut tx, &[&empty], &[("a", "1"), ("c", "1")], "c").await;
+    fx.commit(tx, "empty and c on a").await;
+    let c_before = c.id().clone();
+
+    let reverted = fx.revert(&rewrite).await.unwrap().unwrap();
+
+    let below: Vec<(String, String)> = reverted
+        .dependents
+        .iter()
+        .map(|dependent| (dependent.change.clone(), dependent.below.clone()))
+        .collect();
+    assert_eq!(
+        below,
+        [(c.change_id().hex(), a0.change_id().hex())],
+        "only C is a dependent, below A"
+    );
+    let c_after = fx.wc_free_head_of(c.change_id());
+    assert_ne!(c_after, c_before);
+    let (c_before, c_after): (CommitIdHex, CommitIdHex) = (
+        c_before.hex().parse().unwrap(),
+        c_after.hex().parse().unwrap(),
+    );
+    assert_eq!(
+        file_value(&fx, &c_after, "c").await,
+        file_value(&fx, &c_before, "c").await,
+        "C keeps its own diff"
+    );
+    let a0_hex: CommitIdHex = a0.id().hex().parse().unwrap();
+    assert_eq!(
+        file_value(&fx, &c_after, "a").await,
+        file_value(&fx, &a0_hex, "a").await,
+        "C loses what the undo took back"
+    );
+    assert!(
+        reverted
+            .dependents
+            .iter()
+            .all(|dependent| dependent.change != empty.change_id().hex())
+    );
+}
+
+// 23
+#[tokio::test]
+async fn dependents_name_the_nearest_written_change() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    fx.commit(tx, "a").await;
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let mut tx = fx.tx();
+    let b = new_commit(&mut tx, &[&a1], &[("a", "1"), ("b", "1")], "b").await;
+    let c = new_commit(&mut tx, &[&b], &[("a", "1"), ("b", "1"), ("c", "1")], "c").await;
+    fx.commit(tx, "b and c on a").await;
+
+    let reverted = fx.revert(&rewrite).await.unwrap().unwrap();
+
+    let below: Vec<(String, String)> = reverted
+        .dependents
+        .iter()
+        .map(|dependent| (dependent.change.clone(), dependent.below.clone()))
+        .collect();
+    assert_eq!(
+        below,
+        [
+            (b.change_id().hex(), a0.change_id().hex()),
+            (c.change_id().hex(), a0.change_id().hex()),
+        ]
+    );
+}
+
+// A divergent change moves twice; it is one dependent, so the record's
+// one row per change holds.
+#[tokio::test]
+async fn a_divergent_change_is_one_dependent() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    fx.commit(tx, "a").await;
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let mut tx = fx.tx();
+    let b = new_commit(&mut tx, &[&a1], &[("a", "1"), ("b", "1")], "b").await;
+    let second = same_change(
+        &mut tx,
+        b.change_id(),
+        &a1,
+        &[("a", "1"), ("b", "2")],
+        "b, divergent",
+    )
+    .await;
+    fx.commit(tx, "divergent b on a").await;
+    assert!(fx.visible(b.id()) && fx.visible(second.id()));
+
+    let reverted = fx.revert(&rewrite).await.unwrap().unwrap();
+
+    assert_eq!(reverted.dependents.len(), 1, "{:?}", reverted.dependents);
+    assert_eq!(reverted.dependents[0].change, b.change_id().hex());
+    assert_eq!(reverted.dependents[0].below, a0.change_id().hex());
+}
+
+// 24
+#[tokio::test]
+async fn a_dependent_that_no_longer_applies_is_conflicted() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    fx.commit(tx, "a").await;
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let mut tx = fx.tx();
+    new_commit(&mut tx, &[&a1], &[("a", "2")], "b edits a").await;
+    fx.commit(tx, "b on a").await;
+
+    let reverted = fx.revert(&rewrite).await.unwrap().unwrap();
+
+    assert_eq!(reverted.dependents.len(), 1);
+    let dependent = &reverted.dependents[0];
+    assert!(dependent.conflicted);
+    let commit = fx.get(&dependent.to.parse().unwrap()).await;
+    assert!(commit.has_conflict());
+}
+
+// 25
+#[tokio::test]
+async fn too_many_dependents_is_refused() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
+    fx.commit(tx, "a").await;
+    let mut tx = fx.tx();
+    let a1 = amend(&mut tx, &a0, &[("a", "1")], "a, changed").await;
+    let rewrite = fx.commit(tx, "rewrite a").await;
+    let mut tx = fx.tx();
+    for n in 0..=undo::MAX_DEPENDENTS {
+        let file = format!("f{n}");
+        new_commit(
+            &mut tx,
+            &[&a1],
+            &[("a", "1"), (file.as_str(), "x")],
+            "child",
+        )
+        .await;
+    }
+    fx.commit(tx, "children").await;
+    let before = fx.op();
+
+    match fx.revert(&rewrite).await.unwrap_err() {
+        UndoError::NotUndoable { why, .. } => {
+            assert_eq!(why, "it would rebase more than 256 changes built on it");
+        }
+        error => panic!("{error:?}"),
+    }
+    assert_eq!(fx.op(), before, "the refusal wrote no operation");
+    assert!(fx.visible(a1.id()), "nothing was taken back");
+}
+
+// 26
+#[tokio::test]
+async fn find_undos_finds_by_id() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
+    let other = new_commit(&mut tx, &[], &[("o", "1")], "other").await;
+    fx.commit(tx, "setup").await;
+    let described = fx.describe(&a, "renamed").await.unwrap();
+    let other_described = fx.describe(&other, "other renamed").await.unwrap();
+    let mut found = BTreeSet::new();
+    for (op, id) in [
+        (&described.op_id, "und_0123456789abcdef"),
+        (&other_described.op_id, "und_fedcba9876543210"),
+    ] {
+        found.insert(id.to_owned());
+        let undo =
+            meta(OpKind::Undo).undo(oplog::UndoAttr::new("agent", "own").with_id(id.to_owned()));
+        fx.repo
+            .revert_operation(op, &undo, &Landings::default())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    found.insert("und_00000000000000ff".to_owned());
+
+    let undos = undo::find_undos(&fx.head(), &found, SystemTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+
+    assert_eq!(undos.len(), 2);
+    assert_eq!(
+        undos["und_0123456789abcdef"].1.id.as_deref(),
+        Some("und_0123456789abcdef")
+    );
+    assert_eq!(
+        undos["und_fedcba9876543210"].1.id.as_deref(),
+        Some("und_fedcba9876543210")
+    );
+    assert_eq!(undos["und_0123456789abcdef"].1.actor, "agent");
 }
 
 // R3.26 step 0: an operation that rebased a change itself, which its owner

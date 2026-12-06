@@ -1,6 +1,6 @@
 # Undo
 
-`reef undo <op>` reverts exactly one operation, as `jj op revert` does: what it created is abandoned or rewritten back, what it hid comes back, and the bookmarks and working copies it moved go back. Later operations stay. It records a new operation of kind `undo`, whose `reef.undo` attribute names who undid it and on whose authority.
+`reef undo <op>` reverts exactly one operation, as `jj op revert` does: what it created is abandoned or rewritten back, what it hid comes back, and the bookmarks and working copies it moved go back. Later operations stay. It records a new operation of kind `undo`, whose `reef.undo` attribute names who undid it, on whose authority, the daemon's record of it (`und_…`) and the changes it rebased.
 
 An operation that recorded lifecycle transitions is undone in the daemon's records instead: each transition still its change's latest is reverted by an inverse transition with cause `undo`, and undoing a first proposal returns the change to `draft`. Undo the later transitions first.
 
@@ -43,14 +43,18 @@ Ask a person. An agent's refusal carries a `next` that is a help request (`reef 
 
 ## Changes built on what was undone
 
-An undo rebases a change that was built on a commit the operation made, as an amend of the change below would: the change keeps its id and its own diff, and its workspace follows with its edits (ADR 0031, ADR 0039). R3.26's second pull request lists each such change in the response and refuses more than 256 before anything is written; this pull request returns none.
+A **dependent** of an undo is a change the undo's rebase moved that the undone operation did not write, whose commit was not empty. The undo rebases it as an amend of the change below would: it keeps its id and its own diff, its workspace follows with its edits (ADR 0031, ADR 0039), and it carries jj's conflict where its diff no longer applies. `reef undo` lists every dependent, and marks those whose owner is not the undoer with an `undone_operation` conflict naming the undone operation, the undo, the change below and both commits; `reef conflict list` and `reef conflict show --kind undone_operation` read it, and `reef here`, `reef status` and the workspace's page say which operation was undone under it.
 
-With R3.26's second pull request, a rebased change's owner other than the undoer gets an `undone_operation` conflict naming the undone operation, the undo and both commits, an assignment to solve it, and, if it was proposed, an instruction. Its proposal is not carried and cannot land until its owner proposes it again. An undo of the undo clears the mark, and so does abandoning the change.
+The mark waits for its owner:
 
-Until that pull request lands, an undo lists no dependent and marks none.
+- An assignment of kind `undone` goes to the change's owner, like a conflict's, with no tier and no attempt cap.
+- If the change was proposed, an instruction tells the session that proposed it; R3.11's carry does not carry the proposal over the undo, so it reads `amended` and `reef land` refuses it `PROPOSAL_AMENDED` until its owner proposes it again. Any proposal by a caller other than the daemon clears the mark, in the same transaction that records it.
+- An undo of the undo restores the dependent exactly and clears the mark (`redone`); abandoning the change clears it too, and GC deletes rows whose change is gone.
 
-A change the undone operation itself rebased comes back exactly. One its owner wrote since is still `OPERATION_SUPERSEDED`.
+A change the undone operation itself rebased comes back exactly, and is not a dependent. One its owner wrote since is still `OPERATION_SUPERSEDED`. More than 256 dependents refuses the undo with `OPERATION_NOT_UNDOABLE`, "it would rebase more than 256 changes built on it", before anything is written.
+
+The daemon keeps one record of each undo it writes (`undo_records`) and one row per marked change (`undo_dependents`), confirmed at the next start if the daemon stopped between the undo's operation and its record, and mapped through GC like the lifecycle's rows.
 
 ## Reading who did what
 
-`reef op show -o json <op>` prints each operation's `reef.undo` attribute: `{"format":1,"actor":"human"|"agent","scope":"own"|"person"}`. An undone transition records the actor too, so `reef proposal show` says who took a proposal back.
+`reef op show -o json <op>` prints each operation's `reef.undo` attribute: `{"format":1,"actor":"human"|"agent","scope":"own"|"person","id":"und_…","dependents":[…]}`; the id and the dependents are present once the daemon has recorded them, and the dependents are omitted when there are none. An undone transition records the actor too, so `reef proposal show` says who took a proposal back.

@@ -14,6 +14,7 @@ import {
   OperationKind,
   OperationSchema,
   UndoOperationResponseSchema,
+  UndoneDependentSchema,
   type Operation,
 } from "../gen/reef/api/v1/operations_pb";
 import { OperationStore } from "../live/operations";
@@ -167,6 +168,24 @@ describe("Undo", () => {
     expect(within(pane()).getByRole("link", { name: "Open the undo" }).getAttribute("href")).toBe(
       `/repos/${REPO}/activity?op=undone0000000001`,
     );
+  });
+
+  it("says what it rebased", async () => {
+    installAuthenticator();
+    await setup((oplog) => {
+      withPasskey(oplog);
+      oplog.undo = create(UndoOperationResponseSchema, {
+        operation: create(OperationSchema, { id: "undone0000000001", repoId: REPO }),
+        dependents: [
+          create(UndoneDependentSchema, { changeId: "c1".padEnd(32, "0"), marked: true }),
+          create(UndoneDependentSchema, { changeId: "c2".padEnd(32, "0"), marked: true }),
+        ],
+      });
+    });
+    await clickUndo();
+    expect(
+      within(pane()).getByText(/Rebased 2 changes built on it; their owners were told\./),
+    ).toBeTruthy();
   });
 
   it("nothing to undo", async () => {

@@ -494,16 +494,19 @@ impl ConflictService for ConflictHandler {
         };
         // R3.11: a proposal's missing dependency, derived from its stack and
         // the lifecycle, on the first page of a read at head of every open
-        // proposal (the default revset).
-        let mut dependencies = if wants(v1::ConflictKind::MissingDependency)
-            && page.cursor().is_none()
+        // proposal (the default revset). R3.26: then each open
+        // undone-operation mark.
+        let first_page = page.cursor().is_none()
             && request.at_operation.is_empty()
-            && request.revset.trim().is_empty()
-        {
+            && request.revset.trim().is_empty();
+        let mut dependencies = if wants(v1::ConflictKind::MissingDependency) && first_page {
             dependency_conflicts(state, &target, None).await?
         } else {
             Vec::new()
         };
+        if wants(v1::ConflictKind::UndoneOperation) && first_page {
+            dependencies.extend(undone_conflicts(state, &target, None).await?);
+        }
         if !wants(v1::ConflictKind::Tree) {
             return Ok(Response::new(ListConflictsResponse {
                 conflicts: dependencies,
@@ -689,6 +692,9 @@ impl ConflictService for ConflictHandler {
         };
         if request.kind() == v1::ConflictKind::MissingDependency {
             return dependency_conflict(state, &target, &revision).await;
+        }
+        if request.kind() == v1::ConflictKind::UndoneOperation {
+            return undone_conflict(state, &target, &revision).await;
         }
         if request.max_file_bytes > MAX_FILE_BYTES {
             return Err(status(ConflictReadError::MaxFileBytes {
@@ -929,8 +935,8 @@ async fn dependency_conflicts(
     }
     held.sort_by(|a, b| a.0.cmp(&b.0));
     held.truncate(200);
-    let rows: Vec<crate::db::LifecycleRow> = held.iter().map(|(_, (_, row))| row.clone()).collect();
-    let mut changes = super::changes::changes_at_head(state, target, &rows).await?;
+    let ids: Vec<String> = held.iter().map(|(change, _)| change.clone()).collect();
+    let mut changes = super::changes::changes_at_head(state, target, &ids).await?;
     crate::lifecycle::messages::fill(state, repo, changes.values_mut(), None).await;
     let mut conflicts: Vec<v1::Conflict> = held
         .iter()
@@ -974,6 +980,85 @@ async fn dependency_conflict(
         .map_err(status)?;
     let only = [resolved.change_id.to_string()];
     let conflict = dependency_conflicts(state, target, Some(&only))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            status(conflict::ConflictError::NotConflicted {
+                commit_id: resolved.commit_id.clone(),
+            })
+        })?;
+    Ok(Response::new(GetConflictResponse {
+        conflict: Some(conflict),
+        next_page_token: String::new(),
+        ..GetConflictResponse::default()
+    }))
+}
+
+/// The `undone_operation` conflicts of `target`'s open marks (of `only`,
+/// full change ids), by change, at most 200, each with its assignment
+/// (R3.26).
+async fn undone_conflicts(
+    state: &Arc<AppState>,
+    target: &super::reading::Target,
+    only: Option<&[String]>,
+) -> Result<Vec<v1::Conflict>, Status> {
+    let repo = target.repo.id;
+    let mut held = crate::undo::dependents::held(state, repo, only).await;
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    held.sort_by(|a, b| a.dependent.change_id.cmp(&b.dependent.change_id));
+    held.truncate(200);
+    let ids: Vec<String> = held
+        .iter()
+        .map(|held| held.dependent.change_id.clone())
+        .collect();
+    let mut changes = super::changes::changes_at_head(state, target, &ids).await?;
+    crate::lifecycle::messages::fill(state, repo, changes.values_mut(), None).await;
+    let mut conflicts: Vec<v1::Conflict> = held
+        .iter()
+        .filter_map(|held| {
+            let mut conflict = v1::Conflict {
+                id: crate::undo::dependents::conflict_id(
+                    &held.dependent.change_id,
+                    &held.record.id,
+                ),
+                change: Some(changes.remove(&held.dependent.change_id)?),
+                undone: Some(crate::undo::dependents::undone_message(held)),
+                ..v1::Conflict::default()
+            };
+            conflict.set_kind(v1::ConflictKind::UndoneOperation);
+            Some(conflict)
+        })
+        .collect();
+    if let Err(error) = crate::assign::look(state, repo).await {
+        tracing::warn!(error = %reef_lib::error::ErrorChain(&error), "cannot bring conflict assignments up to date");
+    }
+    super::assignments::fill(state, repo, &mut conflicts);
+    Ok(conflicts)
+}
+
+/// `GetConflict` of kind `UNDONE_OPERATION`: `revision`'s change's, or
+/// `NOT_CONFLICTED` (R3.26).
+async fn undone_conflict(
+    state: &Arc<AppState>,
+    target: &super::reading::Target,
+    revision: &str,
+) -> Result<Response<GetConflictResponse>, Status> {
+    let head = state.reads.current(&target.handle).await.map_err(status)?;
+    let read_target = target.clone();
+    let revision = revision.to_owned();
+    let resolved = state
+        .reads
+        .run(&target.handle, move || async move {
+            revset::resolve_revision(&head, &revision, &read_target.scope()).await
+        })
+        .await
+        .map_err(status)?
+        .map_err(status)?;
+    let only = [resolved.change_id.to_string()];
+    let conflict = undone_conflicts(state, target, Some(&only))
         .await?
         .into_iter()
         .next()

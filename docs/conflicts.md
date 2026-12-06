@@ -19,7 +19,7 @@ A commit whose parent is conflicted carries the same conflict until someone reso
 | Field | Means |
 | --- | --- |
 | `id` | `cfl_` and 32 hex digits: SHA-256 over the change id and each file's id. A describe, or an edit to a path that does not conflict, leaves it; a change to a conflicted path's sides changes it. |
-| `kind` | `tree`: jj's stored conflict. `missing_dependency`: an open proposal whose stack holds a change declined or withdrawn at its current commit (R3.11, below). R3.26 adds a dependent of an undone operation ([undo](undo.md)). |
+| `kind` | `tree`: jj's stored conflict. `missing_dependency`: an open proposal whose stack holds a change declined or withdrawn at its current commit (R3.11, below). `undone_operation`: a change an undo rebased because it was built on what the undo took back (R3.26, below). |
 | `change` | The conflicted commit, as `reef show` prints it. |
 | `arity` | The number of sides. |
 | `terms` | Every term, in jj's order: `index`, `role` (`side` or `base`), jj's `label` verbatim, `origin` (the label's last parenthesized part, such as `rebase destination`), `source` (below), and for a side, `provenance` (below). |
@@ -80,6 +80,12 @@ Through the API, `ListConflicts` reads the conflicted commits of a revset in its
 ## Missing dependencies
 
 A `missing_dependency` conflict ([ADR 0084](adr/0084-dependent-change-lifecycle.md)) is not in any tree: it says an open proposal cannot land because a change below it in its stack was declined or withdrawn at its current commit. It is derived on every read from the stack and the lifecycle, has no terms or files, and carries `dependency`: the lowest such change, its state, the transition that took it out (who, when and why; the reason is untrusted text), and how to move off it. `reef conflict list` prints these first; `reef conflict show --kind dependency` reads one. Its id changes when the change is declined again after a new proposal, not when a rewrite below moves it. It goes away when the missing change is proposed again, the dependent is moved off it, or the dependent leaves review. Its assignment has kind `dependency` and follows the owner rules below, with no tier and no attempt cap: there are no files for a policy to judge.
+
+## Undone operations
+
+An `undone_operation` conflict ([undo](undo.md)) is not in any tree either: it says the change was built on a commit an undo took back, so it was rebased without what that operation wrote. It is derived on every read from the daemon's record of the undo and its open dependent row, has no terms or files, and carries `undone`: the record (`und_…`), the operation undone and the undo, the change below whose commit was taken back, the dependent's commit before and after, `conflicted`, and who undid it (`actor`, `agent` as untrusted text, `web`, `remote_token_name`) and when. `reef conflict list` puts these after the missing-dependency ones on a list's first page, at most 200; `reef conflict show --kind undone_operation -r <change>` reads one. Its id is a digest of the change and the undo's record, so a later undo of the same change is a new conflict. Its assignment has kind `undone` and follows the owner rules below, with no tier and no attempt cap.
+
+It goes away when its owner proposes the change again (in the same transaction as the proposal), when the undo is undone (`redone`), or when the change is abandoned or lands; GC deletes the rows. Nothing else clears it: `reef conflict list` and the workspace page say so. A proposal it holds reads `amended`, and `reef land` refuses it `PROPOSAL_AMENDED` until its owner proposes it again.
 
 ## Who resolves a conflict
 
@@ -210,7 +216,7 @@ A resolution moved into another change (the conflicted change abandoned and its 
 
 A conflicted commit is a legal parent, so without a limit agents would keep starting work on a pile of conflicts nobody has resolved, and every resolution below would rewrite the work above it. Backpressure stops that ([ADR 0098](adr/0098-conflict-backpressure.md)): a change may rest on at most `[conflicts] ancestors` unresolved conflicts through Reef, from 0 to 32, default 1 even with no policy file, and 0 when the policy at `trunk()` does not load ([policy](policy.md#building-on-conflicts)). One unresolved conflict below a change is allowed; a second needs the policy to allow it.
 
-**What is counted.** A commit in the base's mutable ancestry, the base included, that *introduces* a conflict jj stores: a conflicted path no parent carries with the same file id ([Reading conflicts](#reading-conflicts), R3.25). A change that only inherits a conflict counts nothing, so one conflict under a stack of five counts once, and the change the operation names is never counted: its own conflict is its own work. A branch-mode rebase also counts its own stack below the change, as it is before the rebase. The assignment does not matter: an `unowned`, `assigned`, `queued`, `blocked` or `taken` conflict all count, and a resolved commit stops counting. R3.11's `missing_dependency` conflicts are not trees and never count.
+**What is counted.** A commit in the base's mutable ancestry, the base included, that *introduces* a conflict jj stores: a conflicted path no parent carries with the same file id ([Reading conflicts](#reading-conflicts), R3.25). A change that only inherits a conflict counts nothing, so one conflict under a stack of five counts once, and the change the operation names is never counted: its own conflict is its own work. A branch-mode rebase also counts its own stack below the change, as it is before the rebase. The assignment does not matter: an `unowned`, `assigned`, `queued`, `blocked` or `taken` conflict all count, and a resolved commit stops counting. R3.11's `missing_dependency` conflicts and R3.26's `undone_operation` conflicts are not trees and never count.
 
 **The four operations.** Each is refused when the base brings at least one conflict and the total is more than the limit:
 
@@ -240,7 +246,7 @@ The page has six parts, in this order:
 5. Files: each conflicted path with its kind; a content or add-add file folds the lines every side agrees on and shows each conflicted hunk's text per term, and a file with no hunks (binary, too large, a mode or type conflict) shows each term's value and the `reef file read` for each side. Past 20 files it gives the command for the rest.
 6. History, folded: the assignment's events newest first, 20 at a time, each with its move, reason, owner, who made it, whether it came through the web UI, and its note.
 
-A resolved conflict still shows its sides, read at its last conflicted commit, which is what a reviewer of a resolution needs. A `LABEL` side or an unknown one says that nothing checked it and shows jj's label as text; nothing agent-written is rendered as HTML (S-335). A `MISSING_DEPENDENCY` assignment shows what the change waits on and the `reef rebase` that moves it, in place of the sides and files.
+A resolved conflict still shows its sides, read at its last conflicted commit, which is what a reviewer of a resolution needs. A `LABEL` side or an unknown one says that nothing checked it and shows jj's label as text; nothing agent-written is rendered as HTML (S-335). A `MISSING_DEPENDENCY` assignment shows what the change waits on and the `reef rebase` that moves it, in place of the sides and files; an `UNDONE_OPERATION` one says who undid what under it, links both operations, and says its owner clears it by proposing the change again.
 
 A person takes it over, gives the go-ahead, allows more attempts, queues an unowned conflict, or gives back a takeover from here: one API call each through the web listener, a person's, at the conflict the page showed, with no passkey. A paired phone shows the page and reads it, with no buttons. A refused write shows the daemon's hint; a conflict that changed since the read says so and the page reads again.
 

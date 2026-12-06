@@ -676,6 +676,8 @@ async fn bring_up(state: &Arc<AppState>) -> Result<UnixListener, StartError> {
     //    Then commit or drop the lifecycle transitions a crash left pending
     //    between their row and their operation (R3.09).
     crate::lifecycle::resolve_pending(state).await;
+    //    And the undo records (R3.26).
+    crate::undo::records::resolve_pending(state).await;
     //    And the comment events (R3.12).
     crate::comments::resolve_pending(state).await;
 

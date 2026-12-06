@@ -178,10 +178,13 @@ export function UndoSection({
     );
     if (state.kind === "done") {
       const undone = state.response.operation;
+      const dependents = state.response.dependents.length;
       body = undone ? (
         <p role="status">
           Undone. <Link to={activityHref({ repo, op: undone.id })}>Open the undo</Link>.
           {at && " It is in the live feed."}
+          {dependents > 0 &&
+            ` Rebased ${String(dependents)} ${dependents === 1 ? "change" : "changes"} built on it; their owners were told.`}
         </p>
       ) : (
         <p role="status">Nothing to undo: it is already reverted.</p>

@@ -682,6 +682,7 @@ impl WorkspaceService for WorkspacesService {
                     workspace.set_conflict_block_reason(reason);
                 }
                 workspace.missing_dependency = stepped.missing_dependency.map(Box::new);
+                workspace.undone_operation = stepped.undone_operation.map(Box::new);
             }
         }
         Ok(Response::new(GetWorkspaceResponse {

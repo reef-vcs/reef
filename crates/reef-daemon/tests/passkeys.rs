@@ -3418,10 +3418,16 @@ async fn a_web_undo_is_a_persons() {
     assert_eq!(undone.undone_operation_id, op);
     let operation = undone.operation.unwrap();
     assert_eq!(operation.kind(), v1::OperationKind::Undo);
+    let attr = operation
+        .attributes
+        .get("reef.undo")
+        .and_then(|value| reef_lib::jj::oplog::UndoAttr::decode(value))
+        .expect("a reef.undo attribute");
     assert_eq!(
-        operation.attributes.get("reef.undo").map(String::as_str),
-        Some(r#"{"format":1,"actor":"human","scope":"person"}"#)
+        (attr.actor.as_str(), attr.scope.as_str()),
+        ("human", "person")
     );
+    assert!(attr.id.as_deref().is_some_and(|id| id.starts_with("und_")));
     daemon.stop().await;
 }
 

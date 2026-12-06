@@ -7,6 +7,7 @@ import {
   ChangeStep,
   LifecycleState,
   type MissingDependency as Missing,
+  type UndoneOperation as Undone,
 } from "../gen/reef/api/v1/lifecycle_pb";
 import type { Presence } from "../gen/reef/api/v1/presence_pb";
 import {
@@ -78,6 +79,25 @@ function MissingDependency({ repo, missing }: { repo: string; missing: Missing }
       , was {word}
       {missing.transition?.reason ? `: ${missing.transition.reason}` : ""}. Move off it with{" "}
       <code>{command}</code> <Copy text={command} />
+    </p>
+  );
+}
+
+/** The undone operation the change was built on (R3.26). */
+function UndoneNote({ repo, undone }: { repo: string; undone: Undone }) {
+  const who = undone.agent || undone.remoteTokenName || (undone.web ? "the web UI" : "a person");
+  return (
+    <p>
+      The operation{" "}
+      <Link to={activityHref({ repo, op: undone.operationId })}>
+        <span className="mono">{undone.operationId.slice(0, 12)}</span>
+      </Link>{" "}
+      below it was undone by {who}, so it was rebased onto{" "}
+      <Link to={proposalHref({ repo, change: undone.belowChangeId })}>
+        <span className="mono">{shortId(reverseHex(undone.belowChangeId))}</span>
+      </Link>{" "}
+      without what the operation did
+      {undone.conflicted ? ", and it no longer applies" : ""}. Propose it again to clear this.
     </p>
   );
 }
@@ -405,6 +425,9 @@ export function WorkspaceDetail({
           )}
           {response.workspace?.missingDependency && (
             <MissingDependency repo={repo} missing={response.workspace.missingDependency} />
+          )}
+          {response.workspace?.undoneOperation && (
+            <UndoneNote repo={repo} undone={response.workspace.undoneOperation} />
           )}
           {(response.workspace?.behindTrunk ?? 0) > 0 && (
             <p>

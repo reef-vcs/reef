@@ -317,9 +317,9 @@ pub const ATTR_CONFLICT: &str = "reef.conflict";
 pub const ATTR_UNDO: &str = "reef.undo";
 
 /// An operation's [`ATTR_UNDO`] value (R3.26): the format, the actor and
-/// the scope of the undo. PR 2 adds the record's id and the dependents it
-/// rebased. Unknown keys are ignored, and another format is unreadable, as
-/// for [`LifecycleRecord`](super::lifecycle::LifecycleRecord).
+/// the scope of the undo, the daemon's record of it, and the changes built
+/// on what it took back. Unknown keys are ignored, and another format is
+/// unreadable, as for [`LifecycleRecord`](super::lifecycle::LifecycleRecord).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoAttr {
     /// 1.
@@ -329,6 +329,29 @@ pub struct UndoAttr {
     /// On whose authority: `own` (its own operation) or `person` (a
     /// person's undo).
     pub scope: String,
+    /// The daemon's record of the undo (`und_<16 hex>`), when it made one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The changes built on it that the undo rebased (R3.26), omitted when
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependents: Vec<UndoneDependent>,
+}
+
+/// A change an undo rebased because it was built on what the undo took
+/// back (R3.26), as [`UndoAttr`] records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoneDependent {
+    /// The change, in hex.
+    pub change: String,
+    /// The nearest change the undone operation wrote, below it, in hex.
+    pub below: String,
+    /// Its commit before the undo.
+    pub from: String,
+    /// And after it.
+    pub to: String,
+    /// It no longer applies: jj's conflict in `to`.
+    pub conflicted: bool,
 }
 
 impl UndoAttr {
@@ -341,7 +364,16 @@ impl UndoAttr {
             format: Self::FORMAT,
             actor: actor.into(),
             scope: scope.into(),
+            id: None,
+            dependents: Vec::new(),
         }
+    }
+
+    /// With the daemon's record of the undo.
+    #[must_use]
+    pub fn with_id(mut self, id: impl Into<String>) -> UndoAttr {
+        self.id = Some(id.into());
+        self
     }
 
     /// `self` as the attribute's value.
@@ -1670,13 +1702,13 @@ mod tests {
             r#"{"format":1,"actor":"agent","scope":"own"}"#
         );
         assert_eq!(UndoAttr::decode(&attr.encode()), Some(attr.clone()));
-        // Unknown keys are ignored, so PR 2's id and dependents do not make
-        // this build refuse a newer record.
+        // The record's id and the dependents are read; unknown keys are
+        // ignored.
         assert_eq!(
             UndoAttr::decode(
                 r#"{"format":1,"actor":"human","scope":"person","id":"und_0123456789abcdef"}"#
             ),
-            Some(UndoAttr::new("human", "person"))
+            Some(UndoAttr::new("human", "person").with_id("und_0123456789abcdef"))
         );
         // Another format, or nonsense, reads as none.
         assert_eq!(
@@ -1695,6 +1727,8 @@ mod tests {
                 format: 1,
                 actor: "agent".to_owned(),
                 scope: "own".to_owned(),
+                id: None,
+                dependents: Vec::new(),
             })
         );
         assert_eq!(OpMeta::new(OpKind::Undo, "test: undo").undo, None);

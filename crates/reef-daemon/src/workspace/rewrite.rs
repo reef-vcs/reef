@@ -251,6 +251,9 @@ pub struct Rewritten {
     pub abandoned: Option<CommitIdHex>,
     /// For an undo, the operation reverted, in full.
     pub undone: Option<OperationIdHex>,
+    /// For an undo, the changes built on what it took back that it rebased
+    /// (R3.26).
+    pub dependents: Vec<undo::UndoneDependent>,
     /// For a land, each change as it landed, in order (R3.14).
     pub landed: Vec<LandedMember>,
     /// For a start on landed commits, each jj workspace given a new change
@@ -287,6 +290,7 @@ struct Written {
     op_id: Option<OperationIdHex>,
     change: Option<ChangeInfo>,
     abandoned: Option<CommitIdHex>,
+    dependents: Vec<undo::UndoneDependent>,
     landed: Vec<LandedMember>,
     started: Vec<(String, CommitIdHex)>,
     rebase: Option<RebaseOutcome>,
@@ -455,6 +459,7 @@ impl Manager {
             change: written.change,
             abandoned: written.abandoned,
             undone: planned.undone,
+            dependents: written.dependents,
             landed: written.landed,
             started: written.started,
             rebase: written.rebase,
@@ -1026,6 +1031,7 @@ async fn commit(
         op_id: None,
         change: None,
         abandoned: None,
+        dependents: Vec::new(),
         landed: Vec::new(),
         started: Vec::new(),
         rebase: None,
@@ -1091,10 +1097,14 @@ async fn commit(
                 Some((db, repo)) => db.undo_landings(*repo)?,
                 None => undo::Landings::default(),
             };
-            written.op_id = head
+            let reverted = head
                 .repo
                 .revert_operation(&undone, &meta, &landings)
                 .await?;
+            if let Some(reverted) = reverted {
+                written.op_id = Some(reverted.op_id);
+                written.dependents = reverted.dependents;
+            }
         }
         Write::Land {
             plan,
