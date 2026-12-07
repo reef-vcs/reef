@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-11-20
 - Ticket: R3.31 ([brief](../dev-tickets/phase-3/R3.31-proposal-view.md))
+- Amended by: [0112](0112-signoff-binds-reviewed-diff.md) (the web landing's touch is on the commit it lands)
 - Amends: [0085](0085-verified-human-presence.md) (decision 7: the allowlist gains four rows; decision 8: the web UI session is recorded on transitions, comments, comment events, landings and operations), [0047](0047-web-ui-transport-and-local-listener.md) (the app gains the Proposals tab and the proposal page)
 
 ## Context
