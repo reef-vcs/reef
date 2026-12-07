@@ -476,6 +476,7 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
         )?;
     }
     render_earlier(w, evaluation)?;
+    render_unbound(w, evaluation)?;
     for diagnostic in &evaluation.diagnostics {
         writeln!(w, "warning: {diagnostic}")?;
     }
@@ -487,6 +488,35 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
 pub(crate) fn render_earlier(w: &mut dyn Write, evaluation: &Evaluation) -> io::Result<()> {
     for version in &evaluation.earlier {
         writeln!(w, "{}", earlier_line(evaluation, version))?;
+    }
+    Ok(())
+}
+
+/// One line per person's pass on the judged tree that did not count, and how
+/// many more there were (#477).
+pub(crate) fn render_unbound(w: &mut dyn Write, evaluation: &Evaluation) -> io::Result<()> {
+    for unbound in &evaluation.unbound {
+        let given = match unbound.why.as_str() {
+            "diff" => format!(", given on {}, whose diff differs", short(&unbound.commit)),
+            "base_unknown" => format!(
+                ", given on {}, from before Reef recorded its base",
+                short(&unbound.commit)
+            ),
+            _ => ", stored without this change".to_owned(),
+        };
+        writeln!(
+            w,
+            "not counted: {} by {}{given}",
+            unbound.kind, unbound.identity
+        )?;
+    }
+    let listed = i64::try_from(evaluation.unbound.len()).unwrap_or(i64::MAX);
+    if evaluation.unbound_total > listed {
+        writeln!(
+            w,
+            "not counted: and {} more",
+            evaluation.unbound_total - listed
+        )?;
     }
     Ok(())
 }
@@ -1634,6 +1664,42 @@ mod tests {
             unbound: Vec::new(),
             unbound_total: 0,
         }
+    }
+
+    // #477 test 13: a person's pass on the tree that did not count, per
+    // `why`, then how many more there were.
+    #[test]
+    fn renders_unbound() {
+        let entry = |why: &str| Unbound {
+            evidence_id: "e1".to_owned(),
+            kind: "signoff".to_owned(),
+            identity: "alice".to_owned(),
+            commit: "1a2b3c4d5e6f7a8b".to_owned(),
+            why: why.to_owned(),
+        };
+        let mut evaluation = unsatisfied(Vec::new(), Vec::new());
+        evaluation.unbound = vec![entry("diff"), entry("base_unknown"), entry("no_link")];
+        evaluation.unbound_total = 5;
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(
+                "not counted: signoff by alice, given on 1a2b3c4d5e6f, whose diff differs"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "not counted: signoff by alice, given on 1a2b3c4d5e6f, from before Reef recorded its base"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("not counted: signoff by alice, stored without this change"),
+            "{text}"
+        );
+        assert!(text.contains("and 2 more"), "{text}");
     }
 
     // 21.

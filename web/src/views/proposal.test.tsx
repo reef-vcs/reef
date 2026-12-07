@@ -43,6 +43,7 @@ import {
   PolicyRuleKind,
   PolicyRuleResultSchema,
   PolicyRuleStatus,
+  PolicyUnboundEvidenceSchema,
 } from "../gen/reef/api/v1/policy_pb";
 import { PresenceKind } from "../gen/reef/api/v1/presence_pb";
 import { OperationStore } from "../live/operations";
@@ -664,6 +665,27 @@ describe("the proposal page", () => {
       `/repos/${REPO}/proposals/${below}`,
     );
     expect(button(/^Accept with the 1 change below$/)).toBeTruthy();
+  });
+
+  it("says a sign-off on another diff does not count", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const commit = "1a2b3c4d".repeat(5);
+    daemon.evaluation.unbound = [
+      create(PolicyUnboundEvidenceSchema, {
+        evidenceId: "e9",
+        kind: "signoff",
+        identity: "alice",
+        commitId: commit,
+        why: "diff",
+      }),
+    ];
+    await open(daemon);
+    expect(
+      screen.getByText(
+        "alice's signoff on this tree was given on 1a2b3c4d, whose diff differs from this version's. It does not count here.",
+      ),
+    ).toBeTruthy();
   });
 
   it("an earlier version says what counts here", async () => {

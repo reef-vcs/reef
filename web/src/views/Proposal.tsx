@@ -60,6 +60,7 @@ import {
   earlierWords,
   ruleCarriedWords,
   transitionWords,
+  unboundWords,
 } from "./proposal-words";
 import { earlierFrom, type DiffBase } from "./proposal-behavior";
 import { ProposalBehavior } from "./ProposalBehavior";
@@ -306,6 +307,11 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
           ))}
         </ul>
       )}
+      {(evaluation?.unbound ?? []).map((unbound) => (
+        <p key={unbound.evidenceId} className="secondary">
+          {unboundWords(unbound)}
+        </p>
+      ))}
       {(evaluation?.earlier ?? []).map((version) => (
         <p key={version.commitId} className="secondary">
           {earlierWords(version, evaluation?.rules ?? [])}

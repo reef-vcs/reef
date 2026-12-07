@@ -20,6 +20,7 @@ import {
   type PolicyEarlierVersion,
   type PolicyEvidenceNeed,
   type PolicyRuleResult,
+  type PolicyUnboundEvidence,
 } from "../gen/reef/api/v1/policy_pb";
 import { reverseHex, shortId } from "../ui/ids";
 import { plural } from "../ui/words";
@@ -207,6 +208,21 @@ export function earlierWords(version: PolicyEarlierVersion, rules: PolicyRuleRes
     counts = "Its sign-offs and checks do not count here.";
   }
   return `Earlier version ${shortId(version.commitId)}: ${edit}. ${counts}`;
+}
+
+/** Why a person's pass on this tree did not count (#477). */
+export function unboundWords(unbound: PolicyUnboundEvidence): string {
+  const who = unbound.identity;
+  const commit = shortId(unbound.commitId);
+  const kind = `${who}'s ${unbound.kind} on this tree`;
+  switch (unbound.why) {
+    case "diff":
+      return `${kind} was given on ${commit}, whose diff differs from this version's. It does not count here.`;
+    case "base_unknown":
+      return `${kind} was given on ${commit} before Reef recorded what it reviewed. It does not count here.`;
+    default:
+      return `${kind} was added without this change. It does not count here.`;
+  }
 }
 
 /** What a rule took from earlier versions: "signoff (rebased)", per version. */

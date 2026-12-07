@@ -1583,6 +1583,38 @@ mod tests {
         assert_eq!(reef_policy::BEHAVIORAL_DIFF, reef_evidence::BEHAVIORAL_DIFF);
     }
 
+    /// #477: `evaluation_message` carries the person's passes on the judged
+    /// tree that did not count, and their total.
+    #[test]
+    fn unbound_passes_are_reported() {
+        let input = Input::default();
+        let mut evaluation = Evaluation::no_policy(&input);
+        evaluation.unbound = vec![reef_policy::Unbound {
+            evidence_id: "e1".to_owned(),
+            kind: "signoff".to_owned(),
+            identity: "alice".to_owned(),
+            commit: "c1".to_owned(),
+            why: "diff".to_owned(),
+        }];
+        evaluation.unbound_total = 3;
+        let message = evaluation_message(&evaluation);
+        let unbound: Vec<(&str, &str, &str, &str, &str)> = message
+            .unbound
+            .iter()
+            .map(|unbound| {
+                (
+                    unbound.evidence_id.as_str(),
+                    unbound.kind.as_str(),
+                    unbound.identity.as_str(),
+                    unbound.commit_id.as_str(),
+                    unbound.why.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(unbound, [("e1", "signoff", "alice", "c1", "diff")]);
+        assert_eq!(message.unbound_total, 3);
+    }
+
     /// Invalid signatures join the rejected objects of a missing need of
     /// their kind and target, first, and nothing else (R3.13).
     #[test]
