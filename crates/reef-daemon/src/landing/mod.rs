@@ -955,9 +955,24 @@ pub(crate) async fn judge_with(
     // evaluator decides what counts.
     let transfer = match &context.transfer {
         Some(offered) if change.tree_id.as_deref() == Some(offered.tree.as_str()) => {
-            let read = policy_input::read_evidence(state, repo, &offered.tree)
+            let mut read = policy_input::read_evidence(state, repo, &offered.tree)
                 .await
                 .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+            // The offered tree is the judged one, so these are the objects
+            // `evidence` holds: bind them the same way (`unbound` is already
+            // reported from that read).
+            let _ = policy_input::bind(
+                state,
+                repo,
+                &policy_input::Judged {
+                    change: &change.change.id,
+                    commit: &change.change.commit,
+                    base_tree: change.base_tree.as_deref(),
+                },
+                &mut read,
+            )
+            .await
+            .map_err(|status| LandingError::Input(status.message().to_owned()))?;
             reef_policy::Transfer {
                 evidence: read.evidence,
                 ..offered.clone()
