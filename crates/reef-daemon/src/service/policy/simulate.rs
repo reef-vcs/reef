@@ -26,8 +26,8 @@ use super::super::reading::{
 use super::targets::{loaded, read_targets};
 use super::{
     ChangeRead, EvidenceRead, Judged as PolicyJudged, Loaded, PolicyError, PolicyFile,
-    PolicyHandler, Source, bind, evaluate_source, evaluation_message, policy_at, proposed_policy,
-    read_change, report_unbound, rule_kind, source_message, task,
+    PolicyHandler, Source, UnboundPass, bind, evaluate_source, evaluation_message, policy_at,
+    proposed_policy, read_change, report_unbound, rule_kind, source_message, task,
 };
 use crate::error::status;
 
@@ -192,7 +192,7 @@ fn judge(
     proposed: &reef_policy::Policy,
     baseline: Option<Source<'_>>,
     include_evaluations: bool,
-    unbound: Vec<reef_policy::Unbound>,
+    unbound: Vec<UnboundPass>,
 ) -> Judged {
     let ChangeRead {
         change,

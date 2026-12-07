@@ -234,6 +234,16 @@ fn person_pass(evidence: &input::Evidence) -> bool {
     evidence.result == "pass" && evidence.key.actor == "human"
 }
 
+/// A person's pass that did not count, and the target it was about
+/// (#477). `reef_policy::Unbound` is the public shape; the target stays in
+/// the daemon so a missing need matches it as `reef-policy` matches any
+/// evidence object.
+#[derive(Clone)]
+pub(crate) struct UnboundPass {
+    pub(crate) unbound: reef_policy::Unbound,
+    pub(crate) target: String,
+}
+
 /// A commit as a message names it: the first 12 hex digits.
 fn short_commit(commit: &str) -> String {
     commit.chars().take(12).collect()
@@ -249,7 +259,7 @@ pub(crate) async fn bind(
     repo: crate::model::RepoId,
     judged: &Judged<'_>,
     read: &mut EvidenceRead,
-) -> Result<Vec<reef_policy::Unbound>, Status> {
+) -> Result<Vec<UnboundPass>, Status> {
     let persons: Vec<usize> = read
         .evidence
         .iter()
@@ -283,16 +293,19 @@ pub(crate) async fn bind(
             },
         };
         keep[*at] = false;
-        unbound.push(reef_policy::Unbound {
-            evidence_id: evidence.id.clone(),
-            kind: evidence.kind.clone(),
-            identity: if evidence.key.identity.is_empty() {
-                evidence.key.identity_id.clone()
-            } else {
-                evidence.key.identity.clone()
+        unbound.push(UnboundPass {
+            unbound: reef_policy::Unbound {
+                evidence_id: evidence.id.clone(),
+                kind: evidence.kind.clone(),
+                identity: if evidence.key.identity.is_empty() {
+                    evidence.key.identity_id.clone()
+                } else {
+                    evidence.key.identity.clone()
+                },
+                commit,
+                why: why.to_owned(),
             },
-            commit,
-            why: why.to_owned(),
+            target: evidence.target.clone(),
         });
     }
     let mut kept = Vec::with_capacity(read.evidence.len());
@@ -309,11 +322,7 @@ pub(crate) async fn bind(
 /// evaluation's `unbound`, and, for each unsatisfied rule with a sign-off
 /// need whose kinds include one, in its message, once per identity; and as
 /// a rejected object of a missing need of its kind.
-pub(crate) fn report_unbound(
-    evaluation: &mut Evaluation,
-    unbound: Vec<reef_policy::Unbound>,
-    commit: &str,
-) {
+pub(crate) fn report_unbound(evaluation: &mut Evaluation, unbound: Vec<UnboundPass>, commit: &str) {
     if unbound.is_empty() {
         return;
     }
@@ -327,13 +336,13 @@ pub(crate) fn report_unbound(
             let mut seen: Vec<&str> = Vec::new();
             let mut more = 0;
             for entry in &unbound {
-                if !signoff.kinds.iter().any(|kind| kind == &entry.kind) {
+                if !signoff.kinds.iter().any(|kind| kind == &entry.unbound.kind) {
                     continue;
                 }
-                let who = if entry.identity.is_empty() {
-                    entry.evidence_id.as_str()
+                let who = if entry.unbound.identity.is_empty() {
+                    entry.unbound.evidence_id.as_str()
                 } else {
-                    entry.identity.as_str()
+                    entry.unbound.identity.as_str()
                 };
                 if seen.contains(&who) {
                     continue;
@@ -343,19 +352,19 @@ pub(crate) fn report_unbound(
                     more += 1;
                     continue;
                 }
-                let given = short_commit(&entry.commit);
-                lines.push(match entry.why.as_str() {
+                let given = short_commit(&entry.unbound.commit);
+                lines.push(match entry.unbound.why.as_str() {
                     "diff" => format!(
                         "{who}'s {} on this tree was given on commit {given}, whose diff differs: sign off again on {again}",
-                        entry.kind
+                        entry.unbound.kind
                     ),
                     "base_unknown" => format!(
                         "{who}'s {} on this tree was given on commit {given}, from before Reef recorded what it reviewed: sign off again on {again}",
-                        entry.kind
+                        entry.unbound.kind
                     ),
                     _ => format!(
                         "{who}'s {} on this tree was stored without this change's revision: sign off again with -r {again}",
-                        entry.kind
+                        entry.unbound.kind
                     ),
                 });
             }
@@ -368,11 +377,16 @@ pub(crate) fn report_unbound(
             rule.message.push_str(&lines.join("; "));
         }
         for need in &mut rule.missing {
+            // As `reef-policy`'s `covers`: a whole-check object covers any
+            // target; a per-target one covers its own.
             let found: Vec<reef_policy::Rejected> = unbound
                 .iter()
-                .filter(|entry| entry.kind == need.kind)
+                .filter(|entry| {
+                    entry.unbound.kind == need.kind
+                        && (entry.target == need.target || entry.target.is_empty())
+                })
                 .map(|entry| reef_policy::Rejected {
-                    evidence_id: entry.evidence_id.clone(),
+                    evidence_id: entry.unbound.evidence_id.clone(),
                     why: "unbound".to_owned(),
                 })
                 .collect();
@@ -388,7 +402,11 @@ pub(crate) fn report_unbound(
             need.rejected = rejected;
         }
     }
-    evaluation.unbound = unbound.into_iter().take(reef_policy::MAX_UNBOUND).collect();
+    evaluation.unbound = unbound
+        .into_iter()
+        .take(reef_policy::MAX_UNBOUND)
+        .map(|entry| entry.unbound)
+        .collect();
 }
 
 /// `change`'s lifecycle state as the policy input names it: its row's, or
@@ -1613,6 +1631,56 @@ mod tests {
             .collect();
         assert_eq!(unbound, [("e1", "signoff", "alice", "c1", "diff")]);
         assert_eq!(message.unbound_total, 3);
+    }
+
+    /// #477: an unbound pass joins the rejected objects of a missing need
+    /// only when it covers that need's target, as `reef-policy`'s `covers`
+    /// reads it: its own target, or none (a whole check).
+    #[test]
+    fn an_unbound_pass_matches_a_needs_target() {
+        let input = Input::default();
+        let mut evaluation = Evaluation::no_policy(&input);
+        evaluation.rules.push(reef_policy::RuleResult {
+            name: "review".to_owned(),
+            kind: RuleKind::Require,
+            status: RuleStatus::Unsatisfied,
+            message: String::new(),
+            paths: Vec::new(),
+            paths_total: 0,
+            missing: vec![reef_policy::Need {
+                kind: "review".to_owned(),
+                target: "a".to_owned(),
+                ..reef_policy::Need::default()
+            }],
+            failed: Vec::new(),
+            signoff: None,
+            evidence_ids: Vec::new(),
+            transferred: Vec::new(),
+        });
+        let pass = |id: &str, target: &str| UnboundPass {
+            unbound: reef_policy::Unbound {
+                evidence_id: id.to_owned(),
+                kind: "review".to_owned(),
+                identity: "alice".to_owned(),
+                commit: "c1".to_owned(),
+                why: "diff".to_owned(),
+            },
+            target: target.to_owned(),
+        };
+        report_unbound(
+            &mut evaluation,
+            vec![pass("other", "b"), pass("mine", "a"), pass("whole", "")],
+            "c2",
+        );
+        let need = &evaluation.rules[0].missing[0];
+        let rejected: Vec<&str> = need
+            .rejected
+            .iter()
+            .map(|rejected| rejected.evidence_id.as_str())
+            .collect();
+        assert_eq!(rejected, ["mine", "whole"]);
+        assert_eq!(need.rejected_total, 2);
+        assert_eq!(evaluation.unbound.len(), 3, "the public list keeps all");
     }
 
     /// Invalid signatures join the rejected objects of a missing need of
