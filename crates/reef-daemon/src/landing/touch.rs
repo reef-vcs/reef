@@ -264,11 +264,16 @@ pub(crate) async fn require(
         }
         None => Vec::new(),
     };
-    match pinned(
+    // #477: the touch must have been given on this change at this commit,
+    // as the revert gate reads it, not on any change at the same tree.
+    let touches = linked_here(
         state,
-        policy,
+        repo,
+        info.change_id.as_str(),
+        info.commit_id.as_str(),
         found.iter().filter(|evidence| touched(evidence)),
-    )? {
+    )?;
+    match pinned(state, policy, touches.into_iter())? {
         Ok(()) => Ok(()),
         Err(missing) => refuse(missing),
     }
