@@ -92,7 +92,7 @@ One request explains at most 100 changes, and each explanation re-verifies at mo
 
 ## The web page
 
-`/repos/<id>/audit?path=&lines=&rev=` shows a file's spans; `?symbol=&by=&model=&since=` lists a symbol's changes. Selecting a span opens its change's card beside the table, or below it on a phone: outcome, agent and identity, model, harness, task, each instruction with the comment's text, the landing with a link to its operation in the activity feed, and the pinned evidence. A selected change's files link here, and R3.38's file browser links each file the same way.
+`/repos/<id>/audit?path=&lines=&rev=` shows a file's spans; `?symbol=&by=&model=&since=` lists a symbol's changes. Selecting a span opens its change's card beside the table, or below it on a phone: outcome, agent and identity, model, harness, task, each instruction with the comment's text, the landing with a link to its operation in the activity feed, and the pinned evidence. A selected change's files link here, and [the file browser](files.md) links each file the same way.
 
 ## History in the web UI
 

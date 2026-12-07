@@ -355,6 +355,21 @@ describe("Smartlog", () => {
     expect(screen.getByText(/^reef diff .* --stat --at-op abcd-full$/)).toBeTruthy();
   });
 
+  // R3.38 test 13: the change's tree, at the point when frozen.
+  it("links the selected change's files, at the point when frozen", async () => {
+    setup(withLog(LOG), { query: `change=${reverseHex(hexId("a2"))}` });
+    await flush();
+    expect(screen.getByRole("link", { name: "Browse files" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/files?rev=${reverseHex(hexId("a2"))}`,
+    );
+    cleanup();
+    setup(withLog(LOG), { query: `change=${reverseHex(hexId("a2"))}&at=abcd` });
+    await flush();
+    expect(screen.getByRole("link", { name: "Browse files" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/files?rev=${reverseHex(hexId("a2"))}&at=abcd-full`,
+    );
+  });
+
   it("labels an agent and its owner once, and links them from the pane, not the rows (R2.20 test 10)", async () => {
     setup(withLog(LOG, { a2: { workspaceIds: ["ws00000000000001"] } }), {
       query: `change=${reverseHex(hexId("a2"))}`,

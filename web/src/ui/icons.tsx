@@ -39,6 +39,14 @@ export function HistoryIcon() {
   );
 }
 
+export function FolderIcon() {
+  return (
+    <Icon>
+      <path d="M2 4.5a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
+    </Icon>
+  );
+}
+
 export function GraphIcon() {
   return (
     <Icon>

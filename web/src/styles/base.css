@@ -2211,7 +2211,8 @@ textarea {
   padding: var(--space-4);
 }
 
-.audit-form {
+.audit-form,
+.files-form {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-3);
@@ -2219,16 +2220,23 @@ textarea {
   grid-column: 1 / -1;
 }
 
-.audit-form label {
+.audit-form label,
+.files-form label {
   display: grid;
   gap: var(--space-1);
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
-.audit-form input {
+.audit-form input,
+.files-form input {
   min-width: 10rem;
   padding: var(--space-1) var(--space-2);
+}
+
+.audit-browse {
+  margin: 0;
+  grid-column: 1 / -1;
 }
 
 .audit-lines {
@@ -2496,4 +2504,111 @@ textarea {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+/* ------------------------------------------------- files (R3.38) */
+.files {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-4);
+}
+
+.files-revision,
+.files-crumbs {
+  margin: 0;
+}
+
+.files-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.files-panes {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.files-side,
+.files-file {
+  min-width: 0;
+}
+
+.files-list h3,
+.files-file h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-md);
+}
+
+.files-entries,
+.files-symbols {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.files-entries li,
+.files-symbols li {
+  padding: var(--space-1) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* A file of 256 KiB is several thousand rows: it scrolls inside its pane,
+   and a long line scrolls sideways inside it, never the page. */
+.files-code {
+  max-height: 70vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.files-code table {
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.files-code td {
+  padding: 0 var(--space-2);
+  vertical-align: top;
+}
+
+.files-code .lineno {
+  text-align: right;
+  user-select: none;
+  color: var(--text-secondary);
+  border-right: 1px solid var(--border);
+}
+
+.files-code .lineno a {
+  color: inherit;
+}
+
+.files-code tr[aria-selected="true"] {
+  background: var(--surface-raised);
+}
+
+.files-code tr.has-hidden td:first-child {
+  border-left: 2px solid var(--state-conflicted);
+}
+
+/* A character a reader cannot see, drawn where it is and never zero-width. */
+.hidden-char {
+  display: inline-block;
+  padding: 0 0.2em;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 0.9em;
+}
+
+@media (min-width: 900px) {
+  .files-panes {
+    grid-template-columns: minmax(0, 22rem) minmax(0, 1fr);
+    align-items: start;
+  }
 }

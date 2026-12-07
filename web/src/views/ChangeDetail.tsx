@@ -33,6 +33,7 @@ import { Time } from "../ui/TimeLabel";
 import { operationSentence } from "../ui/words";
 import { activityHref } from "./activity-route";
 import { auditHref } from "./audit-route";
+import { filesHref } from "./files-route";
 import { fleetHref } from "./fleet-route";
 import { conflictHref } from "./conflict-route";
 import { proposalHref } from "./proposal-route";
@@ -433,6 +434,11 @@ export function ChangeDetail({
           <Link to={conflictHref({ repo, change: change.changeId })}>Open the conflict</Link>
         </p>
       )}
+      <p>
+        <Link to={filesHref({ repo, rev: reverseHex(change.changeId), at: frozen ? at : "" })}>
+          Browse files
+        </Link>
+      </p>
       {rows.length > 1 && (
         <section>
           <p>This change is divergent: it has {rows.length} commits in this view.</p>

@@ -15,8 +15,10 @@ import { useDevMode } from "../ui/dev-mode";
 import { ErrorView } from "../ui/ErrorView";
 import { shortId } from "../ui/ids";
 import { Link, navigate } from "../ui/router";
+import { Visible } from "../ui/visible";
 import { type AuditAnswer, readLines, readSymbol } from "./audit-model";
 import { type AuditParams, auditHref } from "./audit-route";
+import { filesHref } from "./files-route";
 import { Explanation } from "./Explanation";
 
 function useAudit(
@@ -207,6 +209,13 @@ export function Audit({
   return (
     <section className="audit">
       <Form params={params} />
+      {params.path && (
+        <p className="audit-browse">
+          <Link to={filesHref({ repo: params.repo, path: params.path, rev: params.rev })}>
+            Browse
+          </Link>
+        </p>
+      )}
       {error && <ErrorView error={error} />}
       {!answer && !error && <p className="secondary">Reading.</p>}
       {answer?.kind === "lines" && (
@@ -242,7 +251,9 @@ export function Audit({
                           : String(span.startLine)}
                       </td>
                       <td>
-                        <pre className="mono">{span.text}</pre>
+                        <pre className="mono">
+                          <Visible text={span.text} />
+                        </pre>
                       </td>
                       <td>
                         <span className="mono">{shortId(span.changeId)}</span> {row?.subject ?? ""}

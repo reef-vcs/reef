@@ -1,7 +1,8 @@
 // The header of the repository pages (R2.21, in the app bar since the design
 // pass): the repository's name and the tabs in the bar, and, on a page that
 // reads at an operation, the scrubber in the strip below it, over the
-// repository's operation window.
+// repository's operation window. The file browser is one of those pages
+// (R3.38).
 import { useEffect, useSyncExternalStore } from "react";
 import type { Connection } from "../api/connection";
 import type { Live } from "../live/share";
@@ -23,16 +24,18 @@ const PAGE_TITLES: Record<RepoPage, string> = {
   conflicts: "Conflicts",
   conflict: "Conflict",
   audit: "Audit",
+  files: "Files",
   inbox: "Inbox",
   proposal: "Proposal",
 };
 
-/** The pages that read at an operation, the landed history among them (R3.47); landing, audit, the inbox, a proposal and the conflicts pages are live (R3.34, R3.37, R3.40, R3.35). */
+/** The pages that read at an operation, the landed history and the file browser among them (R3.47, R3.38); landing, audit, the inbox, a proposal and the conflicts pages are live (R3.34, R3.37, R3.40, R3.35). */
 const AT_OPERATION: ReadonlySet<RepoPage> = new Set([
   "smartlog",
   "workspaces",
   "activity",
   "landed",
+  "files",
 ]);
 
 /** A repository's name: the last component of its root. */
