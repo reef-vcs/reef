@@ -329,6 +329,7 @@ async fn each_source_in_its_bucket() {
             repo: repo.id.clone(),
             envelope: signed.envelope,
             public_key: signed.public_key,
+            revision: proposed.commit_id.clone(),
             ..v1::AddEvidenceRequest::default()
         })
         .await

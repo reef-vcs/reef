@@ -108,20 +108,6 @@ async fn change_at_ws(client: &Client, repo: &str, workspace: &str, revision: &s
         .unwrap()
 }
 
-async fn change_at(client: &Client, repo: &str, revision: &str) -> v1::Change {
-    client
-        .get_change(GetChangeRequest {
-            repo: repo.to_owned(),
-            revision: revision.to_owned(),
-            skip_snapshot: true,
-            ..GetChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .change
-        .unwrap()
-}
-
 async fn commit_on(
     client: &Client,
     repo: &str,
@@ -262,7 +248,7 @@ async fn finished(client: &Client, repo: &str, change: &str) -> v1::Landing {
     }
 }
 
-async fn sign_off(client: &Client, repo: &str, tree: &str) {
+async fn sign_off(client: &Client, repo: &str, at: &v1::Change) {
     let key: SigningKey = client
         .issue_session_key("alice", Actor::Human, None, "")
         .await
@@ -283,11 +269,11 @@ async fn sign_off(client: &Client, repo: &str, tree: &str) {
             repo: repo.to_owned(),
             workspace: String::new(),
             envelope: claim
-                .sign(&TreeDigest::git(tree).unwrap(), &key)
+                .sign(&TreeDigest::git(&at.tree_id).unwrap(), &key)
                 .unwrap()
                 .to_bytes(),
             public_key: key.public_key().spki().to_vec(),
-            revision: String::new(),
+            revision: at.commit_id.clone(),
         })
         .await
         .unwrap();
@@ -403,8 +389,7 @@ async fn scene(daemon: &TestDaemon, repo: &SyntheticRepo) -> Scene {
     let x_ws = workspace(client, &repo.id, "main", "m-x", "T-1").await;
     write_workspace(client, &x_ws, X_CONTENT).await;
     let x = describe(client, &repo.id, &x_ws, "strip x").await;
-    let x_tree = change_at(client, &repo.id, &x.commit_id).await.tree_id;
-    sign_off(client, &repo.id, &x_tree).await;
+    sign_off(client, &repo.id, &x).await;
     land(client, &repo.id, &x.commit_id).await;
     let x_landed = finished(client, &repo.id, &x.change_id).await;
     let x_commit = x_landed
@@ -442,8 +427,7 @@ async fn scene(daemon: &TestDaemon, repo: &SyntheticRepo) -> Scene {
     write_workspace(client, &y_ws, Y_MIDDLE).await;
     write_workspace(client, &y_ws, Y_CONTENT).await;
     let y = describe(client, &repo.id, &y_ws, "handle None").await;
-    let y_tree = change_at(client, &repo.id, &y.commit_id).await.tree_id;
-    sign_off(client, &repo.id, &y_tree).await;
+    sign_off(client, &repo.id, &y).await;
     land(client, &repo.id, &y.commit_id).await;
     let y_landed = finished(client, &repo.id, &y.change_id).await;
     let y_commit = y_landed

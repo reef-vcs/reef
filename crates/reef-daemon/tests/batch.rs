@@ -996,7 +996,7 @@ async fn a_signoff_makes_a_person_wait() {
             workspace: String::new(),
             envelope: evidence.envelope,
             public_key: evidence.public_key,
-            revision: String::new(),
+            revision: change.commit_id.clone(),
         })
         .await
         .unwrap();
@@ -1682,7 +1682,7 @@ async fn formed_behind_c0(
                 workspace: String::new(),
                 envelope: evidence.envelope,
                 public_key: evidence.public_key,
-                revision: String::new(),
+                revision: change.commit_id.clone(),
             })
             .await
             .unwrap();

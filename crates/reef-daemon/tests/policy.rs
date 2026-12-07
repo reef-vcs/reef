@@ -257,6 +257,33 @@ async fn add_outcome(
         .unwrap()
 }
 
+/// [`add`], linked to `change` at its commit: how a person's pass is added
+/// (#477).
+async fn add_linked(
+    client: &Client,
+    repo: &str,
+    change: &v1::Change,
+    kind: &str,
+    key: &SigningKey,
+) -> v1::Evidence {
+    let envelope = claim(kind, Outcome::Pass)
+        .sign(&TreeDigest::git(&change.tree_id).unwrap(), key)
+        .unwrap()
+        .to_bytes();
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope,
+            public_key: key.public_key().spki().to_vec(),
+            revision: change.commit_id.clone(),
+        })
+        .await
+        .unwrap()
+        .evidence
+        .unwrap()
+}
+
 async fn evaluated(client: &Client, request: EvaluatePolicyRequest) -> v1::PolicyEvaluation {
     client
         .evaluate_policy(request)
@@ -564,14 +591,7 @@ async fn sources() {
         .issue_session_key("alice", Actor::Human, None, "")
         .await
         .unwrap();
-    add(
-        client,
-        &repo.id,
-        &weaker.tree_id,
-        "signoff",
-        &alice.signing_key,
-    )
-    .await;
+    add_linked(client, &repo.id, &weaker, "signoff", &alice.signing_key).await;
     let signed = evaluated(client, on(&repo.id, &weaker.commit_id)).await;
     let owners = rule(&signed, "builtin:owners");
     assert_eq!(owners.status(), PolicyRuleStatus::Satisfied, "{signed:#?}");

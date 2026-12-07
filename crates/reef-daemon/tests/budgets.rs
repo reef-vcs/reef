@@ -263,7 +263,7 @@ async fn raise(client: &Client, repo: &str, change: &v1::Change, key: &SigningKe
             workspace: String::new(),
             envelope: signed.envelope,
             public_key: signed.public_key,
-            revision: String::new(),
+            revision: change.commit_id.clone(),
         })
         .await
         .unwrap();
