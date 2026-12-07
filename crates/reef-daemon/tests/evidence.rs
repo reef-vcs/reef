@@ -329,6 +329,132 @@ fn conflicted_commit(root: &Path, on: &str) -> String {
     merge.id().hex()
 }
 
+/// A clean merge of two sides of `on`, made outside the daemon as a user's
+/// `jj` would, and the tree its parents merge to. The merge's own tree adds
+/// a file, so it differs from that base; `(merge, base)`.
+fn merge_commit(root: &Path, on: &str) -> (String, String) {
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::default_backend_factories::{
+        default_backend_factories, default_working_copy_factories,
+    };
+    use jj_lib::object_id::ObjectId;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPathBuf;
+    let settings = test_settings();
+    let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+        .create(root)
+        .unwrap()
+        .load(
+            &settings,
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .unwrap();
+    let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let base = store
+        .get_commit(&jj_lib::backend::CommitId::try_from_hex(on).unwrap())
+        .unwrap();
+    let mut sides = Vec::new();
+    for (path, text) in [("left.txt", "l\n"), ("right.txt", "r\n")] {
+        let path = RepoPathBuf::from_internal_string(path).unwrap();
+        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(base.tree());
+        builder.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+        let tree = pollster::block_on(builder.write_tree()).unwrap();
+        sides.push(
+            pollster::block_on(
+                tx.repo_mut()
+                    .new_commit(vec![base.id().clone()], tree)
+                    .set_description(text.trim())
+                    .write(),
+            )
+            .unwrap(),
+        );
+    }
+    let merged =
+        pollster::block_on(jj_lib::rewrite::merge_commit_trees(tx.repo(), &sides)).unwrap();
+    let base_tree_id = merged.tree_ids().as_resolved().map(ObjectId::hex).unwrap();
+    let path = RepoPathBuf::from_internal_string("merge.txt").unwrap();
+    let id = pollster::block_on(store.write_file(&path, &mut b"m\n".as_slice())).unwrap();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(merged);
+    builder.set_or_remove(
+        path,
+        Some(TreeValue::File {
+            id,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        }),
+    );
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let merge = pollster::block_on(
+        tx.repo_mut()
+            .new_commit(sides.iter().map(|c| c.id().clone()).collect(), tree)
+            .set_description("merge")
+            .write(),
+    )
+    .unwrap();
+    pollster::block_on(tx.commit("merge")).unwrap();
+    (merge.id().hex(), base_tree_id)
+}
+
+// #477 test 10: an add with a revision records the linked commit's parents'
+// merged tree, which is the diff a person's pass was given on; one with no
+// revision records no link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_records_the_commits_base() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let ws = create(client, &repo.id).await;
+    let at = edit(client, &ws, "a.txt", "a\n").await;
+    let (merge, base) = merge_commit(&repo.root, &at.commit_id);
+    let merged = change(client, &ws, &merge).await;
+    let signer = key(1);
+    let bytes = envelope(
+        &claim("signoff", Outcome::Pass, None),
+        &merged.tree_id,
+        &signer,
+    );
+    let added = add(client, &ws, bytes, &signer, &merge).await;
+    let id = added.evidence.unwrap().evidence_id;
+    let links = daemon
+        .handle
+        .state()
+        .db
+        .first_add_links(repo.id.parse().unwrap(), &merged.change_id, &[&id])
+        .unwrap();
+    assert_eq!(
+        links[&id],
+        reef_daemon::db::FirstLink {
+            commit_id: merged.commit_id.clone(),
+            base_tree_id: Some(base),
+        }
+    );
+
+    let bytes = envelope(&claim("signoff", Outcome::Pass, None), &at.tree_id, &signer);
+    let added = add(client, &ws, bytes, &signer, "").await;
+    let unlinked = added.evidence.unwrap().evidence_id;
+    let links = daemon
+        .handle
+        .state()
+        .db
+        .links_of(repo.id.parse().unwrap(), &[&unlinked])
+        .unwrap();
+    assert!(
+        links.is_empty(),
+        "an add by tree alone records no link: {links:?}"
+    );
+    daemon.stop().await;
+}
+
 // 10
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "every refusal in turn")]

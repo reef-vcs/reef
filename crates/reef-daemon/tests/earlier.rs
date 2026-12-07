@@ -1,5 +1,5 @@
-//! Evidence and sign-offs across an edit (R3.48): earlier versions at the
-//! gate, at landing and in `EvaluatePolicy`.
+//! Evidence and sign-offs across an edit (R3.48), and a person's sign-off
+//! bound to the diff it was given on (#477).
 
 #![allow(
     clippy::unwrap_used,
@@ -882,6 +882,58 @@ async fn a_signoff_added_again_for_another_change_does_not_carry() {
         (v1::PolicyRuleStatus::Unsatisfied, Vec::new()),
         "{evaluation:#?}"
     );
+    daemon.stop().await;
+}
+
+// #477, the issue's reproduction: the reverted commit has the tree alice
+// signed off, but its own diff reverts main's fix, so her sign-off does not
+// count for it. The check still does: it describes the tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_on_the_reviewed_tree_does_not_approve_another_diff() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x).await;
+    let (_fixed, reverted) = reverted_on_main(client, &repo, &main, &x).await;
+    assert_eq!(reverted.tree_id, x.tree_id);
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        rule(&evaluation, "review").status(),
+        v1::PolicyRuleStatus::Unsatisfied,
+        "{evaluation:#?}"
+    );
+    assert_eq!(
+        rule(&evaluation, "checks").status(),
+        v1::PolicyRuleStatus::Satisfied,
+        "a check describes the tree: {evaluation:#?}"
+    );
+    assert!(
+        rule(&evaluation, "review")
+            .message
+            .contains(&x.commit_id[..12]),
+        "the rule's message names the commit the sign-off was given on: {evaluation:#?}"
+    );
+
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(
+        (landing.outcome(), landing.reason()),
+        (Outcome::Blocked, Reason::Policy),
+        "{landing:#?}"
+    );
+    assert!(
+        landing.message.contains(&reverted.commit_id[..12]),
+        "the landing names the commit to sign: {landing:#?}"
+    );
+    assert_eq!(read_at(client, &repo.id, "main", "b.txt").await, "b2\n");
+
+    review(client, &repo.id, &reverted).await;
+    let response = land(client, &repo.id, &x.change_id).await;
+    let landing = response.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
     daemon.stop().await;
 }
 

@@ -270,7 +270,10 @@ fn given_on(
         if e.result != "pass" {
             true
         } else if signoffs.contains(e.kind.as_str()) {
-            e.added_at >= version.since && linked.get(&e.id) == Some(&version.commit)
+            e.added_at >= version.since
+                && linked
+                    .get(&e.id)
+                    .is_some_and(|link| link.commit_id == version.commit)
         } else {
             version
                 .proposed

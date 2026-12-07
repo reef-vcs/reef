@@ -377,6 +377,32 @@ fn live(state: &AppState, evidence: &Evidence) -> Result<bool, LandingError> {
     }))
 }
 
+/// The touches whose first add linked them to `change` at `commit` (#477):
+/// a touch on another change, or on another commit at the same tree, is
+/// not a person's presence for this landing.
+pub(super) fn linked_here<'a>(
+    state: &AppState,
+    repo: RepoId,
+    change: &str,
+    commit: &str,
+    touches: impl IntoIterator<Item = &'a Evidence>,
+) -> Result<Vec<&'a Evidence>, LandingError> {
+    let touches: Vec<&Evidence> = touches.into_iter().collect();
+    let ids: Vec<&str> = touches
+        .iter()
+        .map(|evidence| evidence.id.as_str())
+        .collect();
+    let links = state.db.first_add_links(repo, change, &ids)?;
+    Ok(touches
+        .into_iter()
+        .filter(|evidence| {
+            links
+                .get(&evidence.id)
+                .is_some_and(|link| link.commit_id == commit)
+        })
+        .collect())
+}
+
 /// Whether `evidence`, read with its signature valid, is a person's touch:
 /// a passing sign-off by a person's key, bound when it was witnessed, whose
 /// certificate a passkey approved for this statement and change. A read
