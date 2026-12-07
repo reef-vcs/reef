@@ -341,6 +341,27 @@ message PolicyEvaluation {
   // The change's earlier versions this evaluation was offered, newest first
   // (R3.48). Empty where none were offered.
   repeated PolicyEarlierVersion earlier = 13;
+  // A person's passes on the judged tree that did not count (#477): newest
+  // first, at most 20.
+  repeated PolicyUnboundEvidence unbound = 14;
+  // How many there were.
+  uint32 unbound_total = 15;
+}
+
+// A person's pass on the judged tree that did not count, because it was not
+// given on the judged commit's diff (#477).
+message PolicyUnboundEvidence {
+  // The evidence id.
+  string evidence_id = 1;
+  // The evidence kind.
+  string kind = 2;
+  // The signer's identity name (its id when it has none).
+  string identity = 3;
+  // The commit of this change the add that first stored it linked it to;
+  // empty when that add linked it to no change or another change.
+  string commit_id = 4;
+  // `diff`, `base_unknown` or `no_link`.
+  string why = 5;
 }
 
 // An evidence object signed by a `user_verified` key (R3.43).

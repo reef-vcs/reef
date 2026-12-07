@@ -50,7 +50,7 @@ pub mod test_code;
 pub use conflict::{ConflictDecision, DEFAULT_ANCESTORS};
 pub use eval::{
     Decision, EarlierRule, EarlierVersion, Evaluation, InputSummary, Need, Rejected, RuleKind,
-    RuleResult, SignoffNeed, Status, Transferred, Unpinned, VerifiedSigner,
+    RuleResult, SignoffNeed, Status, Transferred, Unbound, Unpinned, VerifiedSigner,
 };
 pub use format::{
     BUDGET_SPAN, Budgets, Cap, Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER,
@@ -133,6 +133,10 @@ pub const MAX_REJECTED: usize = 20;
 
 /// The earlier versions of a change an evaluation reads (R3.48).
 pub const MAX_EARLIER: usize = 8;
+
+/// The most person's passes an evaluation lists as unbound (#477);
+/// `unbound_total` counts them all.
+pub const MAX_UNBOUND: usize = 20;
 
 /// The SHA-256 of `bytes`, as lowercase hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {

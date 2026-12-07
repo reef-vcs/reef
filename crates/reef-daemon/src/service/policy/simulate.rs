@@ -25,8 +25,9 @@ use super::super::reading::{
 };
 use super::targets::{loaded, read_targets};
 use super::{
-    ChangeRead, Loaded, PolicyError, PolicyFile, PolicyHandler, Source, evaluate_source,
-    evaluation_message, policy_at, proposed_policy, read_change, rule_kind, source_message, task,
+    ChangeRead, EvidenceRead, Judged as PolicyJudged, Loaded, PolicyError, PolicyFile,
+    PolicyHandler, Source, bind, evaluate_source, evaluation_message, policy_at, proposed_policy,
+    read_change, report_unbound, rule_kind, source_message, task,
 };
 use crate::error::status;
 
@@ -191,6 +192,7 @@ fn judge(
     proposed: &reef_policy::Policy,
     baseline: Option<Source<'_>>,
     include_evaluations: bool,
+    unbound: Vec<reef_policy::Unbound>,
 ) -> Judged {
     let ChangeRead {
         change,
@@ -198,6 +200,7 @@ fn judge(
         proposed: own_file,
         committed_at,
         base,
+        base_tree: _,
     } = read;
     let input = reef_policy::Input {
         change,
@@ -216,9 +219,14 @@ fn judge(
         budget: reef_policy::Budget::default(),
         behavior_base: base.map(|base| base.tree).unwrap_or_default(),
     };
-    let evaluation = proposed.evaluate(&input);
+    let mut evaluation = proposed.evaluate(&input);
+    report_unbound(&mut evaluation, unbound.clone(), &input.change.commit);
     // As `EvaluatePolicy` evaluates it, through the cache.
-    let baseline_evaluation = baseline.map(|source| evaluate_source(state, source, &input));
+    let baseline_evaluation = baseline.map(|source| {
+        let mut evaluation = evaluate_source(state, source, &input);
+        report_unbound(&mut evaluation, unbound, &input.change.commit);
+        evaluation
+    });
     let decision = |decision: Decision| -> i32 {
         match decision {
             Decision::Allow => v1::PolicyDecision::Allow,
@@ -632,10 +640,30 @@ pub(super) async fn simulate(
             read.change.conflicted,
         )
         .map_err(status)?;
-        let (evidence, evidence_ignored) = match &read.tree_id {
+        let mut evidence_read = match &read.tree_id {
             Some(tree) => handler.evidence(repo_id, tree).await?,
-            None => (Vec::new(), 0),
+            None => EvidenceRead {
+                evidence: Vec::new(),
+                ignored: 0,
+                invalid: Vec::new(),
+            },
         };
+        let unbound = bind(
+            state,
+            repo_id,
+            &PolicyJudged {
+                change: &read.change.id,
+                commit: &read.change.commit,
+                base_tree: read.base_tree.as_deref(),
+            },
+            &mut evidence_read,
+        )
+        .await?;
+        let EvidenceRead {
+            evidence,
+            ignored: evidence_ignored,
+            invalid: _,
+        } = evidence_read;
         let (provenance, provenance_ignored) = handler.provenance(repo_id, &read.change.id).await?;
         let targets = match &read.tree_id {
             Some(tree) => read_targets(state, repo_id, tree, &target_policies).await,
@@ -665,6 +693,7 @@ pub(super) async fn simulate(
                 policy,
                 baseline.as_deref().map(|file| Source::File(file.as_ref())),
                 include_evaluations,
+                unbound,
             )
         })
         .await

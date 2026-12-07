@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use reef_api::v1::{self, EvaluatePolicyRequest, ReadFileRequest};
 use reef_policy::{
     Case, ConflictDecision, Decision, Diagnostic, EarlierRule, EarlierVersion, Evaluation,
-    InputSummary, Need, Policy, RuleKind, RuleResult, SignoffNeed, Status, Transferred,
+    InputSummary, Need, Policy, RuleKind, RuleResult, SignoffNeed, Status, Transferred, Unbound,
     VerifiedSigner,
 };
 use schemars::JsonSchema;
@@ -927,6 +927,18 @@ pub(crate) fn evaluation_of(message: &v1::PolicyEvaluation) -> Evaluation {
                     .collect(),
             })
             .collect(),
+        unbound: message
+            .unbound
+            .iter()
+            .map(|unbound| Unbound {
+                evidence_id: unbound.evidence_id.clone(),
+                kind: unbound.kind.clone(),
+                identity: unbound.identity.clone(),
+                commit: unbound.commit_id.clone(),
+                why: unbound.why.clone(),
+            })
+            .collect(),
+        unbound_total: i64::from(message.unbound_total),
     }
 }
 
@@ -1619,6 +1631,8 @@ mod tests {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            unbound: Vec::new(),
+            unbound_total: 0,
         }
     }
 

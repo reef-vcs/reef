@@ -53,6 +53,29 @@ identities = ["alice"]
     )
 }
 
+/// A policy whose `review` rule asks for a person's `review` pass.
+fn human_required() -> String {
+    r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[landing]
+checks = "proposal"
+
+[attestors.people]
+identities = ["alice"]
+actors = ["human"]
+
+[[require]]
+name = "review"
+kinds = ["review"]
+attestors = ["people"]
+"#
+    .to_owned()
+}
+
 const REVIEWED: &str = r#"
 [[transfer]]
 name = "reviewed"
@@ -309,6 +332,20 @@ async fn review_as(client: &Client, repo: &str, at: &v1::Change, linked: bool) {
 
 async fn review(client: &Client, repo: &str, at: &v1::Change) {
     review_as(client, repo, at, true).await;
+}
+
+async fn describe(client: &Client, repo: &str, revision: &str, description: &str) -> v1::Change {
+    client
+        .describe_change(v1::DescribeChangeRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            description: description.to_owned(),
+            ..v1::DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
 }
 
 async fn evaluate(client: &Client, repo: &str, revision: &str) -> v1::PolicyEvaluation {
@@ -910,6 +947,18 @@ async fn a_signoff_on_the_reviewed_tree_does_not_approve_another_diff() {
         v1::PolicyRuleStatus::Satisfied,
         "a check describes the tree: {evaluation:#?}"
     );
+    assert_eq!(evaluation.unbound.len(), 1, "{evaluation:#?}");
+    let unbound = &evaluation.unbound[0];
+    assert_eq!(
+        (
+            unbound.kind.as_str(),
+            unbound.identity.as_str(),
+            unbound.commit_id.as_str(),
+            unbound.why.as_str()
+        ),
+        ("signoff", "alice", x.commit_id.as_str(), "diff")
+    );
+    assert_eq!(evaluation.unbound_total, 1);
     assert!(
         rule(&evaluation, "review")
             .message
@@ -934,6 +983,242 @@ async fn a_signoff_on_the_reviewed_tree_does_not_approve_another_diff() {
     let response = land(client, &repo.id, &x.change_id).await;
     let landing = response.landing.unwrap();
     assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    daemon.stop().await;
+}
+
+// #477: a describe rewrites the commit and keeps the tree and the parent,
+// so the own diff is the one alice read and her sign-off still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_counts_on_a_rewrite_with_the_same_diff() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x).await;
+    let described = describe(client, &repo.id, &x.change_id, "x, described").await;
+    assert_ne!(described.commit_id, x.commit_id);
+    assert_eq!(described.tree_id, x.tree_id);
+    propose(client, &repo.id, &x.change_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        rule(&evaluation, "review").status(),
+        v1::PolicyRuleStatus::Satisfied,
+        "{evaluation:#?}"
+    );
+    assert!(evaluation.unbound.is_empty(), "{evaluation:#?}");
+    let response = land(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        response.landing.as_ref().unwrap().outcome(),
+        Outcome::Landed,
+        "{response:#?}"
+    );
+    daemon.stop().await;
+}
+
+// #477 decision 5: a person's pass stored by tree alone names no diff, so
+// it counts toward no rule; a check still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_by_tree_alone_counts_nowhere() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review_as(client, &repo.id, &x, false).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        review_and_checks(&evaluation).0,
+        v1::PolicyRuleStatus::Unsatisfied,
+        "{evaluation:#?}"
+    );
+    assert_eq!(evaluation.unbound.len(), 1, "{evaluation:#?}");
+    let unbound = &evaluation.unbound[0];
+    assert_eq!(
+        (
+            unbound.kind.as_str(),
+            unbound.commit_id.as_str(),
+            unbound.why.as_str()
+        ),
+        ("signoff", "", "no_link")
+    );
+    assert_eq!(
+        rule(&evaluation, "checks").status(),
+        v1::PolicyRuleStatus::Satisfied,
+        "the lint describes the tree: {evaluation:#?}"
+    );
+    daemon.stop().await;
+}
+
+// #477 decision 1: a pass first added for another change is that adder's
+// word about this diff, not the signer's, so it counts nowhere here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signoff_linked_to_another_change_counts_nowhere() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let read = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    assert_eq!(read.tree_id, x.tree_id);
+    assert_ne!(read.change_id, x.change_id);
+    propose(client, &repo.id, &x.change_id).await;
+    let person = client
+        .issue_session_key("alice", Actor::Human, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let signoff = signed("signoff", &x.tree_id, &person);
+    add(client, &repo.id, signoff.clone(), &read.commit_id).await;
+    add(client, &repo.id, signoff, &x.commit_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        review_and_checks(&evaluation).0,
+        v1::PolicyRuleStatus::Unsatisfied,
+        "{evaluation:#?}"
+    );
+    assert_eq!(evaluation.unbound.len(), 1, "{evaluation:#?}");
+    assert_eq!(
+        (
+            evaluation.unbound[0].why.as_str(),
+            evaluation.unbound[0].commit_id.as_str()
+        ),
+        ("no_link", "")
+    );
+    daemon.stop().await;
+}
+
+// #477 decision 4: a link written before Reef recorded the base counts only
+// on its exact commit; a rewrite at the same tree needs a new sign-off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_link_binds_only_its_commit() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x).await;
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    conn.execute("UPDATE evidence_links SET base_tree_id = NULL", [])
+        .unwrap();
+    drop(conn);
+    let described = describe(client, &repo.id, &x.change_id, "x, described").await;
+    assert_eq!(described.tree_id, x.tree_id);
+    assert_ne!(described.commit_id, x.commit_id);
+    propose(client, &repo.id, &x.change_id).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        review_and_checks(&evaluation).0,
+        v1::PolicyRuleStatus::Unsatisfied,
+        "{evaluation:#?}"
+    );
+    assert_eq!(evaluation.unbound.len(), 1, "{evaluation:#?}");
+    assert_eq!(
+        (
+            evaluation.unbound[0].why.as_str(),
+            evaluation.unbound[0].commit_id.as_str()
+        ),
+        ("base_unknown", x.commit_id.as_str())
+    );
+
+    daemon.stop().await;
+
+    // The same steps without the describe: the link's own commit is the
+    // judged one, so it counts. A fresh repository, since the same person
+    // signing the same tree again is the same object, which one change's
+    // first add already owns.
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x).await;
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    conn.execute("UPDATE evidence_links SET base_tree_id = NULL", [])
+        .unwrap();
+    drop(conn);
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    assert_eq!(
+        review_and_checks(&evaluation).0,
+        v1::PolicyRuleStatus::Satisfied,
+        "{evaluation:#?}"
+    );
+    assert!(evaluation.unbound.is_empty(), "{evaluation:#?}");
+    daemon.stop().await;
+}
+
+// #477 decision 3: every pass by a person's key is bound, whatever its
+// kind, so a `[[require]]` with human attestors cannot count one given on
+// another diff either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_require_pass_is_bound_too() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &human_required()).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    let person = client
+        .issue_session_key("alice", Actor::Human, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let pass = signed("review", &x.tree_id, &person);
+    add(client, &repo.id, pass, &x.commit_id).await;
+    let (_fixed, _reverted) = reverted_on_main(client, &repo, &main, &x).await;
+
+    let evaluation = evaluate(client, &repo.id, &x.change_id).await;
+    let requirement = rule(&evaluation, "review");
+    assert_eq!(
+        requirement.status(),
+        v1::PolicyRuleStatus::Unsatisfied,
+        "{evaluation:#?}"
+    );
+    let rejected: Vec<(&str, &str)> = requirement.missing[0]
+        .rejected
+        .iter()
+        .map(|rejected| (rejected.evidence_id.as_str(), rejected.why.as_str()))
+        .collect();
+    assert_eq!(rejected.len(), 1, "{evaluation:#?}");
+    assert_eq!(rejected[0].1, "unbound");
+    assert_eq!(evaluation.unbound.len(), 1, "{evaluation:#?}");
+    assert_eq!(evaluation.unbound[0].kind, "review");
+    daemon.stop().await;
+}
+
+// #477: an unbound pass is not in the input at all, so neither a CEL
+// expression nor R3.21's priority rule can see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unbound_pass_is_not_in_the_input() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("")).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "x\n")]).await;
+    propose(client, &repo.id, &x.change_id).await;
+    review(client, &repo.id, &x).await;
+    let (_fixed, _reverted) = reverted_on_main(client, &repo, &main, &x).await;
+
+    let evaluation = client
+        .evaluate_policy(EvaluatePolicyRequest {
+            repo: repo.id.clone(),
+            revision: x.change_id.clone(),
+            include_input: true,
+            skip_snapshot: true,
+            ..EvaluatePolicyRequest::default()
+        })
+        .await
+        .unwrap()
+        .evaluation
+        .unwrap();
+    let input: reef_policy::Input = serde_json::from_str(&evaluation.input_json).unwrap();
+    let kinds: Vec<&str> = input
+        .evidence
+        .iter()
+        .map(|evidence| evidence.kind.as_str())
+        .collect();
+    assert_eq!(kinds, ["lint"], "{input:#?}");
     daemon.stop().await;
 }
 

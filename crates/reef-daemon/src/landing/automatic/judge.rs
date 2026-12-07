@@ -622,7 +622,7 @@ impl Judging<'_> {
             if found.failed.is_empty() && !found.other && !found.missing.is_empty() {
                 return Verdict::Lacks(found.missing, judged.base.clone());
             }
-            status.message = policy_message(&judged.evaluation);
+            status.message = policy_message(&judged.evaluation, commit);
             status.next = vec![
                 "reef".into(),
                 "policy".into(),
