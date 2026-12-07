@@ -778,6 +778,18 @@ fn commit_transition_in(
         params![repo, id],
         transition_from_row,
     )?;
+    // R3.26: a proposal by anyone but the daemon clears the change's open
+    // undone-operation mark, in the same transaction as the transition.
+    if row.to_state == "proposed" && row.cause == "request" && row.actor != "daemon" {
+        super::undo::close_undone_for_change_in(
+            tx,
+            repo,
+            &row.change_id,
+            "proposed",
+            &row.id,
+            recorded_at,
+        )?;
+    }
     match update {
         LifecycleUpdate::Set(state) => {
             tx.execute(

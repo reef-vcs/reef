@@ -934,6 +934,22 @@ impl TextRender for Inside {
         if let Some(push) = &self.push {
             pairs.push(("push", push.text()));
         }
+        if let Some(undone) = &ws.undone_operation {
+            let conflicted = if undone.conflicted {
+                ", and it no longer applies"
+            } else {
+                ""
+            };
+            pairs.push((
+                "undone",
+                format!(
+                    "operation {} was undone{}; it was rebased onto change {} without what it did: propose it again to clear this (reef propose)",
+                    undone.operation_id.chars().take(OP_WIDTH).collect::<String>(),
+                    conflicted,
+                    undone.below_change_id_reverse_hex,
+                ),
+            ));
+        }
         if let Some(first) = ws.overlaps.first() {
             let mut line = super::render::overlap_line(first);
             match ws.overlap_count.saturating_sub(1) {

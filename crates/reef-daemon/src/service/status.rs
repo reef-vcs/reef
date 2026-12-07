@@ -356,6 +356,13 @@ impl StatusService for StatusHandler {
                 if let Some(workspace) = workspace.as_mut() {
                     (workspace.overlaps, workspace.overlap_count) =
                         crate::overlap::messages(state, target.repo.id, read.overlaps);
+                    // R3.26: the change's open undone-operation mark.
+                    let only = [record.change_id.clone()];
+                    workspace.undone_operation =
+                        crate::undo::dependents::held(state, target.repo.id, Some(&only))
+                            .await
+                            .pop()
+                            .map(|held| Box::new(crate::undo::dependents::undone_message(&held)));
                 }
                 let (source, walk_reason) = match &snapshot {
                     Some(taken) => taken.status_source(),

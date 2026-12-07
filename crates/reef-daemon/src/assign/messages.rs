@@ -6,7 +6,7 @@ use reef_api::v1;
 use reef_lib::jj::assignment::AssignmentNotice;
 use reef_lib::jj::oplog::OpEntry;
 
-use super::{KIND_DEPENDENCY, KIND_TREE, Reason, State};
+use super::{KIND_DEPENDENCY, KIND_TREE, KIND_UNDONE, Reason, State};
 use crate::daemon::AppState;
 use crate::db::{AssignmentEventRow, AssignmentRow, OwnerColumns, TierColumns};
 use crate::model::Timestamp;
@@ -217,6 +217,7 @@ pub fn assignment_message(
     message.set_kind(match row.kind.as_str() {
         KIND_TREE => v1::ConflictKind::Tree,
         KIND_DEPENDENCY => v1::ConflictKind::MissingDependency,
+        KIND_UNDONE => v1::ConflictKind::UndoneOperation,
         _ => v1::ConflictKind::Unspecified,
     });
     message.set_state(state_message(&row.state));

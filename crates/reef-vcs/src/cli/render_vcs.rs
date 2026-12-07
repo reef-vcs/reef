@@ -131,13 +131,44 @@ impl TextRender for StatusText {
     }
 }
 
+/// A workspace carrying an undone-operation mark (R3.26), in one line.
+fn undone_line(undone: &reef_client::json::UndoneOperation) -> String {
+    format!(
+        "Undone: operation {} below it was undone by {} {}{}; it was rebased onto change {} without what it did: propose it again to clear this",
+        &undone.operation_id[..undone.operation_id.len().min(12)],
+        undone.actor.as_deref().unwrap_or("someone"),
+        undone
+            .agent
+            .as_deref()
+            .or(undone.remote_token_name.as_deref())
+            .unwrap_or(""),
+        if undone.conflicted {
+            " (it no longer applies)"
+        } else {
+            ""
+        },
+        undone.below_change_id_reverse_hex,
+    )
+}
+
 impl TextRender for RepoStatus {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one workspace's facts, in the order a reader needs them"
+    )]
     fn render(&self, w: &mut dyn Write) -> io::Result<()> {
         if let Some(ws) = &self.workspace_status {
             let id = ws.workspace.as_ref().map_or("-", |ws| ws.id.as_str());
             match &ws.working_copy {
                 Some(change) => writeln!(w, "Workspace {id} on {}", change_line(change))?,
                 None => writeln!(w, "Workspace {id}")?,
+            }
+            if let Some(undone) = ws
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.undone_operation.as_deref())
+            {
+                writeln!(w, "{}", undone_line(undone))?;
             }
             for parent in &ws.parents {
                 writeln!(w, "Parent {}", change_line(parent))?;

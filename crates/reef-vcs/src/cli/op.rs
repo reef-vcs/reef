@@ -7,6 +7,7 @@
 //! `SubscribeOperations`, and always ends by itself unless `--follow`: an
 //! agent's command must return (ADR 0025).
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use reef_api::v1::subscribe_operations_request::Start;
@@ -15,7 +16,7 @@ use reef_api::v1::{
     SubscribeOperationsResponse, UndoOperationRequest,
 };
 use reef_client::ClientError;
-use reef_client::json::{Operation, Undone};
+use reef_client::json::{Operation, Undone, reverse_hex};
 use reef_error::{Advice, ErrorKind};
 use tokio::time::Instant;
 
@@ -273,7 +274,7 @@ pub(crate) async fn undo(ctx: &Ctx, args: UndoArgs) -> Result<(), CliError> {
         .map_err(|error| advice.refine(error))?;
     let workspace = workspace_after(ctx, scope.workspace_ref()).await;
     let undone = Undone::from_response(&response, workspace);
-    let note = match &undone.operation {
+    let mut note = match &undone.operation {
         Some(op) => format!(
             "undid {} as {}",
             short(&undone.undone_operation_id),
@@ -281,6 +282,44 @@ pub(crate) async fn undo(ctx: &Ctx, args: UndoArgs) -> Result<(), CliError> {
         ),
         None => format!("nothing to undo in {}", short(&undone.undone_operation_id)),
     };
+    if !undone.dependents.is_empty() {
+        let marked: Vec<String> = undone
+            .dependents
+            .iter()
+            .filter(|dependent| dependent.marked)
+            .map(|dependent| {
+                let id = short(&reverse_hex(&dependent.change_id));
+                if dependent.conflicted {
+                    format!("{id} (conflicted)")
+                } else {
+                    id
+                }
+            })
+            .collect();
+        let own: Vec<String> = undone
+            .dependents
+            .iter()
+            .filter(|dependent| !dependent.marked)
+            .map(|dependent| short(&reverse_hex(&dependent.change_id)))
+            .collect();
+        let count = undone.dependents.len();
+        let mut part = format!(
+            "; rebased {count} change{} built on it",
+            if count == 1 { "" } else { "s" }
+        );
+        if !marked.is_empty() {
+            let _ = write!(part, ": {}; their owners were told", marked.join(", "));
+        }
+        if !own.is_empty() {
+            let _ = write!(
+                part,
+                "{}yours: {}",
+                if marked.is_empty() { ": " } else { "; " },
+                own.join(", ")
+            );
+        }
+        note.push_str(&part);
+    }
     ctx.out.done(&undone, &note)?;
     note_divergence(ctx, undone.workspace.as_ref());
     Ok(())

@@ -69,9 +69,9 @@ pub fn limit(row: &AssignmentRow) -> u32 {
 
 /// Why `row` cannot start a new attempt, if it cannot.
 pub fn blocked(row: &AssignmentRow) -> Option<Block> {
-    // A missing dependency has no files and no sides: no tier, no cap
-    // (R3.11).
-    if row.kind == super::KIND_DEPENDENCY {
+    // A missing dependency and an undone operation have no files and no
+    // sides: no tier, no cap (R3.11, R3.26).
+    if row.kind == super::KIND_DEPENDENCY || row.kind == super::KIND_UNDONE {
         return None;
     }
     if tier_of(row) == Tier::Ask && row.go_ahead_at.is_none() {

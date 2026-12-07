@@ -148,6 +148,14 @@ async fn lifecycle_operation(
         .flatten()
 }
 
+/// What an undo wrote: its response, its own operation, and the changes it
+/// rebased because they were built on what it took back.
+struct UndoneWrite {
+    response: UndoOperationResponse,
+    operation_id: Option<String>,
+    dependents: Vec<reef_lib::jj::undo::UndoneDependent>,
+}
+
 /// `UndoOperation` of an operation that recorded lifecycle transitions
 /// (R3.09): the named workspace snapshotted first, as every undo does, then
 /// the inverse transitions, with the view reverted too when the operation
@@ -160,7 +168,7 @@ async fn undo_transitions(
     (entry, view): (&OpEntry, bool),
     actor: crate::lifecycle::Actor,
     record: oplog::UndoAttr,
-) -> Result<Response<UndoOperationResponse>, Status> {
+) -> Result<UndoneWrite, Status> {
     let snapshot = super::reading::snapshot_first(
         state,
         target,
@@ -200,13 +208,16 @@ async fn undo_transitions(
         },
     )
     .await?;
-    Ok(Response::new(UndoOperationResponse {
-        operation,
-        snapshot,
-        undone_operation_id: entry.id.to_string(),
-        // The dependents arrive with R3.26 PR 2.
-        dependents: Vec::new(),
-    }))
+    Ok(UndoneWrite {
+        response: UndoOperationResponse {
+            operation,
+            snapshot,
+            undone_operation_id: entry.id.to_string(),
+            dependents: Vec::new(),
+        },
+        operation_id: Some(op_id),
+        dependents: undone.dependents,
+    })
 }
 
 /// Whether an undo's error is one of its refusals, all made before it
@@ -236,7 +247,7 @@ async fn undo_now(
     operation_id: String,
     actor: crate::lifecycle::Actor,
     record: oplog::UndoAttr,
-) -> Result<Response<UndoOperationResponse>, Status> {
+) -> Result<UndoneWrite, Status> {
     if let Some(entry) = comment_operation(target, &operation_id).await {
         // A delivered instruction cannot be unsent, nor a note unsaid
         // (R3.12).
@@ -273,16 +284,19 @@ async fn undo_now(
         },
     )
     .await?;
-    Ok(Response::new(UndoOperationResponse {
-        operation,
-        snapshot,
-        undone_operation_id: rewritten
-            .undone
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
-        // The dependents arrive with R3.26 PR 2.
-        dependents: Vec::new(),
-    }))
+    Ok(UndoneWrite {
+        response: UndoOperationResponse {
+            operation,
+            snapshot,
+            undone_operation_id: rewritten
+                .undone
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            dependents: Vec::new(),
+        },
+        operation_id: rewritten.op_id.clone(),
+        dependents: rewritten.dependents,
+    })
 }
 
 /// A change id prefix in hex: hex as given, reverse hex (`z` to `k`)
@@ -718,7 +732,6 @@ impl OperationService for OperationsHandler {
             (crate::undo::scope::UndoCaller::Person, _) => crate::lifecycle::Actor::Human,
             _ => crate::lifecycle::Actor::Agent,
         };
-        let record = oplog::UndoAttr::new(actor.as_str(), scope.as_str());
         let request = request.into_inner();
         let mut spent = None;
         if let crate::identity::issue::Channel::Web { session } = &channel {
@@ -736,7 +749,31 @@ impl OperationService for OperationsHandler {
                 )
                 .map_err(status)?;
         }
-        let result = undo_now(
+        // R3.26: the record of the undo, pending before its operation and
+        // carrying its id in the operation's `reef.undo` attribute.
+        let pending = match crate::undo::records::begin(
+            state,
+            target.repo.id,
+            &entry.id.to_string(),
+            actor.as_str(),
+            scope.as_str(),
+            name.as_deref(),
+            target.workspace.as_ref().map(|record| record.id),
+            remote
+                .as_ref()
+                .map(|(id, name)| (id.as_str(), name.as_str())),
+            web.as_deref(),
+        ) {
+            Ok(pending) => pending,
+            Err(error) => {
+                if let Some(spent) = spent {
+                    state.identity.unspend(spent);
+                }
+                return Err(status(error));
+            }
+        };
+        let record = crate::undo::records::attribute(&pending);
+        let written = undo_now(
             state,
             &target,
             agent,
@@ -746,13 +783,48 @@ impl OperationService for OperationsHandler {
             record,
         )
         .await;
-        if let (Err(refused), Some(spent)) = (&result, spent)
-            && refused_before_writing(refused)
-        {
-            // Nothing was undone: the approval stays the person's to use.
-            state.identity.unspend(spent);
-        }
-        result
+        let written = match written {
+            Ok(written) => written,
+            Err(refused) => {
+                if refused_before_writing(&refused) {
+                    // Nothing was undone: the record goes, and the
+                    // approval stays the person's to use.
+                    crate::undo::records::abandon(state, target.repo.id, &pending);
+                    if let Some(spent) = spent {
+                        state.identity.unspend(spent);
+                    }
+                }
+                return Err(refused);
+            }
+        };
+        let mut response = written.response;
+        let marked = if let Some(operation_id) = written.operation_id {
+            crate::undo::records::confirm(
+                state,
+                target.repo.id,
+                &pending,
+                &operation_id,
+                &written.dependents,
+            )
+            .await
+        } else {
+            // Nothing to revert: no operation, no record.
+            crate::undo::records::abandon(state, target.repo.id, &pending);
+            std::collections::HashSet::new()
+        };
+        response.dependents = written
+            .dependents
+            .iter()
+            .map(|dependent| v1::UndoneDependent {
+                change_id: dependent.change.clone(),
+                below_change_id: dependent.below.clone(),
+                from_commit_id: dependent.from.clone(),
+                to_commit_id: dependent.to.clone(),
+                conflicted: dependent.conflicted,
+                marked: marked.contains(&dependent.change),
+            })
+            .collect();
+        Ok(Response::new(response))
     }
 
     #[tracing::instrument(skip_all)]

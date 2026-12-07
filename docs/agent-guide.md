@@ -37,7 +37,8 @@ Errors: `{"error": {kind, reason, message, hint, next}}`. Exit 0 ok,
 ## Changes
 
 `reef status`, `log`, `show`, `diff`, `describe -m <text>`, `undo <op>` (your own
-operations; `op log`).
+operations; `op log`). An undo that rebases a change you built on marks it for you; propose it
+again to clear the mark.
 Revisions are jj revsets. To finish, follow `reef here`'s `next`: describe it, then
 `reef propose` and `reef land` where a policy lands changes, else `reef publish` to a git
 branch. `reef rebase` brings it onto trunk; `reef conflict show` explains a conflict.

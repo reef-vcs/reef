@@ -875,6 +875,7 @@ mod tests {
             lifecycle: None,
             conflicted_path_count: 0,
             missing_dependency: None,
+            undone_operation: None,
         }
     }
 

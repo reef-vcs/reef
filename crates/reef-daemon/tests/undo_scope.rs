@@ -144,13 +144,15 @@ fn code(error: &reef_daemon::client::ClientError) -> tonic::Code {
     }
 }
 
-/// The undo operation's `reef.undo` attribute.
-fn reef_undo(operation: &v1::Operation) -> String {
-    operation
+/// The undo's `(actor, scope)`, decoded from `reef.undo`; the record's id
+/// is checked separately.
+fn reef_undo(operation: &v1::Operation) -> (String, String) {
+    let attr = operation
         .attributes
         .get("reef.undo")
-        .cloned()
-        .unwrap_or_default()
+        .and_then(|value| reef_lib::jj::oplog::UndoAttr::decode(value))
+        .expect("a reef.undo attribute");
+    (attr.actor, attr.scope)
 }
 
 /// Sets the local bookmark `name` to `commit`, as a user's `jj bookmark set`
@@ -202,8 +204,14 @@ async fn an_agent_undoes_its_own_snapshot() {
     assert_eq!(operation.kind(), v1::OperationKind::Undo);
     assert_eq!(
         reef_undo(&operation),
-        r#"{"format":1,"actor":"agent","scope":"own"}"#
+        ("agent".to_owned(), "own".to_owned())
     );
+    let attr = operation
+        .attributes
+        .get("reef.undo")
+        .and_then(|value| reef_lib::jj::oplog::UndoAttr::decode(value))
+        .expect("a reef.undo attribute");
+    assert!(attr.id.as_deref().is_some_and(|id| id.starts_with("und_")));
     daemon.stop().await;
 }
 
@@ -283,7 +291,7 @@ async fn the_same_agent_in_a_later_workspace() {
         .unwrap();
     assert_eq!(
         reef_undo(&undone.operation.unwrap()),
-        r#"{"format":1,"actor":"agent","scope":"own"}"#
+        ("agent".to_owned(), "own".to_owned())
     );
 
     // Another declared session is another agent.
@@ -316,7 +324,7 @@ async fn a_person_undoes_anything() {
         .unwrap();
     assert_eq!(
         reef_undo(&undone.operation.unwrap()),
-        r#"{"format":1,"actor":"human","scope":"person"}"#
+        ("human".to_owned(), "person".to_owned())
     );
 
     // An agent that declares HUMAN is a person's too.
@@ -325,7 +333,7 @@ async fn a_person_undoes_anything() {
     let undone = beta.undo_operation(human).await.unwrap();
     assert_eq!(
         reef_undo(&undone.operation.unwrap()),
-        r#"{"format":1,"actor":"human","scope":"person"}"#
+        ("human".to_owned(), "person".to_owned())
     );
     daemon.stop().await;
 }
@@ -372,7 +380,7 @@ async fn unowned_operations_need_a_person() {
         .unwrap();
     assert_eq!(
         reef_undo(&undone.operation.unwrap()),
-        r#"{"format":1,"actor":"human","scope":"person"}"#
+        ("human".to_owned(), "person".to_owned())
     );
     daemon.stop().await;
 }
@@ -432,7 +440,7 @@ async fn remote_tokens_undo_their_own() {
         .unwrap();
     assert_eq!(
         reef_undo(&undone.operation.unwrap()),
-        r#"{"format":1,"actor":"agent","scope":"own"}"#
+        ("agent".to_owned(), "own".to_owned())
     );
 
     // U may not undo T's operation, nor name T's workspace.
@@ -531,7 +539,7 @@ async fn remote_tokens_undo_their_own() {
         .unwrap();
     assert_eq!(
         reef_undo(&undone.operation.unwrap()),
-        r#"{"format":1,"actor":"agent","scope":"own"}"#
+        ("agent".to_owned(), "own".to_owned())
     );
     let error = u
         .undo_operation(undo(&repo.id, "", &by_socket.id))
@@ -605,7 +613,7 @@ async fn a_released_workspaces_transition_follows_the_same_agent() {
         .unwrap();
     assert_eq!(
         reef_undo(&undone.operation.unwrap()),
-        r#"{"format":1,"actor":"agent","scope":"own"}"#
+        ("agent".to_owned(), "own".to_owned())
     );
 
     let a3 = create_as(&alpha, &repo.id, "agent-a@test", Some("s2"), None).await;

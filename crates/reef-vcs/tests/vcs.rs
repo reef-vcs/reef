@@ -23,6 +23,7 @@ use std::time::Duration;
 use assert_cmd::Command;
 use assert_cmd::assert::OutputAssertExt as _;
 use reef_api::v1::{self, CreateWorkspaceRequest, RemoteScope, create_workspace_request};
+use reef_client::json::reverse_hex;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
 use reef_testing::synth::Preset;
 use serde_json::Value;
@@ -690,6 +691,93 @@ async fn undo() {
         next_of(&error),
         ["reef", "op", "log", "--repo", repo.id.as_str()]
     );
+}
+
+// R3.26 PR 2: an undo that rebases a dependent says so; the conflict lists
+// and reads by kind, and `reef here` names the undone operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_dependents_are_shown() {
+    let (daemon, repo) = fixture().await;
+    let a = create(&daemon, &repo).await;
+    write(&a, "a.txt", "a\n");
+    let x = daemon
+        .client
+        .snapshot_workspace(&repo.id, &a.id, "")
+        .await
+        .unwrap()
+        .operation
+        .unwrap()
+        .id;
+    let b = create_on(&daemon, &repo, &a).await;
+    write(&b, "b.txt", "b\n");
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &b.id, "")
+        .await
+        .unwrap();
+
+    let output = run_in(&daemon, &path(&a), &["undo", &x, "-o", "text"]).await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    let short = &reverse_hex(&b.change_id)[..12];
+    assert!(note.contains("rebased 1 change built on it"), "{note}");
+    assert!(note.contains(short), "{note}");
+
+    let listed = ok(&daemon, &path(&b), &["conflict", "list"]).await;
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["change_id"] == b.change_id.as_str())
+        .expect("the undone conflict");
+    assert_eq!(row["undone"], x.as_str());
+    let listed_text = run_in(&daemon, &path(&b), &["conflict", "list", "-o", "text"]).await;
+    listed_text.clone().assert().success();
+    assert!(
+        stdout(&listed_text).contains(short),
+        "{}",
+        stdout(&listed_text)
+    );
+    let shown = run_in(
+        &daemon,
+        &path(&b),
+        &[
+            "conflict",
+            "show",
+            "-r",
+            &b.change_id,
+            "--kind",
+            "undone_operation",
+            "-o",
+            "text",
+        ],
+    )
+    .await;
+    shown.clone().assert().success();
+    let text = stdout(&shown);
+    assert!(text.contains("undone operation"), "{text}");
+    assert!(text.contains("propose it again"), "{text}");
+    let json = ok(
+        &daemon,
+        &path(&b),
+        &[
+            "conflict",
+            "show",
+            "-r",
+            &b.change_id,
+            "--kind",
+            "undone_operation",
+        ],
+    )
+    .await;
+    assert_eq!(json["undone"], x.as_str());
+
+    let here = run_in(&daemon, &path(&b), &["here", "-o", "text"]).await;
+    here.clone().assert().success();
+    let text = stdout(&here);
+    assert!(text.contains("was undone"), "{text}");
+    assert!(text.contains("propose it again"), "{text}");
+    daemon.stop().await;
 }
 
 // R3.26: `reef undo` from a harness's session is an agent's, so another

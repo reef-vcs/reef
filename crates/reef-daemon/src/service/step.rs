@@ -40,6 +40,9 @@ pub(crate) struct Stepped {
     /// With step `DEPENDENCY`, the change below that left review and how
     /// to move off it (R3.11).
     pub(crate) missing_dependency: Option<v1::MissingDependency>,
+    /// The change's newest open undone-operation mark (R3.26), a note under
+    /// the step.
+    pub(crate) undone_operation: Option<v1::UndoneOperation>,
 }
 
 /// What a person holds a change for, as [`step`] ranks it: a help request
@@ -163,6 +166,11 @@ pub(crate) async fn of_workspace(
     } else {
         None
     };
+    let only = [change.change_id.clone()];
+    let undone_operation = crate::undo::dependents::held(state, repo, Some(&only))
+        .await
+        .pop()
+        .map(|held| crate::undo::dependents::undone_message(&held));
     let next = step(
         &change,
         &lifecycle,
@@ -192,6 +200,7 @@ pub(crate) async fn of_workspace(
             .map(|row| crate::assign::messages::reason_message(&row.reason)),
         conflict_assignment_id: blocked.map(|row| row.id),
         missing_dependency: missing_dependency.filter(|_| next == ChangeStep::Dependency),
+        undone_operation,
         step: next,
         lifecycle,
         changed_file_count: changed,

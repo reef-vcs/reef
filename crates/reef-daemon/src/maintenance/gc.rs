@@ -481,6 +481,8 @@ async fn run_repo(
     // still under the create lock, so no transition records meanwhile.
     if !jj.rewritten.is_empty() {
         crate::lifecycle::map_operations(state, id, &jj.rewritten);
+        // And the undo records' (R3.26).
+        crate::undo::records::map_operations(state, id, &jj.rewritten);
         // And the comments' (R3.12).
         crate::comments::map_operations(state, id, &jj.rewritten);
     }
@@ -601,6 +603,16 @@ async fn run_repo(
             }
             Err(error) => {
                 tracing::warn!(error = %error, "the conflict assignment step of GC stopped short");
+            }
+        }
+        // The undo records' closed marks and orphaned records (R3.26).
+        match crate::undo::records::gc(state, id, Timestamp::from(keep_newer)).await {
+            Ok((rows, records)) if rows + records > 0 => {
+                tracing::info!(rows, records, "closed undo marks deleted");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %ErrorChain(&error), "the undo record step of GC stopped short");
             }
         }
     }

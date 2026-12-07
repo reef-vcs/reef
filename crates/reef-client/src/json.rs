@@ -495,6 +495,10 @@ pub struct Workspace {
     /// withdrawn, and the command that moves off it (R3.11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_dependency: Option<Box<MissingDependency>>,
+    /// The change's newest open undone-operation mark (R3.26): it was built
+    /// on what an undo took back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undone_operation: Option<Box<UndoneOperation>>,
 }
 
 /// Another open change that changes a path a workspace's change changes
@@ -829,6 +833,10 @@ impl From<&v1::Workspace> for Workspace {
                 .missing_dependency
                 .as_deref()
                 .map(|missing| Box::new(MissingDependency::from(missing))),
+            undone_operation: ws
+                .undone_operation
+                .as_deref()
+                .map(|undone| Box::new(UndoneOperation::from(undone))),
         }
     }
 }
@@ -2562,6 +2570,62 @@ pub fn missing_dependency_next(missing: &v1::MissingDependency) -> Vec<String> {
     ]
     .map(str::to_owned)
     .to_vec()
+}
+
+/// A change an undo rebased because it was built on what it took back
+/// (R3.26).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct UndoneOperation {
+    /// The undo's record, `und_` and 16 hex digits.
+    pub undo_id: String,
+    /// The operation undone, full hex.
+    pub operation_id: String,
+    /// The undo, full hex.
+    pub undo_operation_id: String,
+    /// The change whose commit it took back, in hex.
+    pub below_change_id: String,
+    /// The same, in jj's reverse hex.
+    pub below_change_id_reverse_hex: String,
+    /// The dependent's commit before the undo.
+    pub from_commit_id: String,
+    /// And after it.
+    pub to_commit_id: String,
+    /// It no longer applies: jj's conflict in `to_commit_id`.
+    pub conflicted: bool,
+    /// Who undid it: `human` or `agent`.
+    #[schemars(schema_with = "transition_actor_name_schema_or_null")]
+    pub actor: Option<String>,
+    /// Its declared agent: untrusted text.
+    pub agent: Option<String>,
+    /// The workspace it named, if any.
+    pub workspace_id: Option<String>,
+    /// Through the web UI, with a passkey touch.
+    pub web: bool,
+    /// Through the remote listener: the token's name.
+    pub remote_token_name: Option<String>,
+    /// When.
+    pub undone_at: Option<String>,
+}
+
+impl From<&v1::UndoneOperation> for UndoneOperation {
+    fn from(undone: &v1::UndoneOperation) -> Self {
+        Self {
+            undo_id: undone.undo_id.clone(),
+            operation_id: undone.operation_id.clone(),
+            undo_operation_id: undone.undo_operation_id.clone(),
+            below_change_id: undone.below_change_id.clone(),
+            below_change_id_reverse_hex: reverse_hex(&undone.below_change_id),
+            from_commit_id: undone.from_commit_id.clone(),
+            to_commit_id: undone.to_commit_id.clone(),
+            conflicted: undone.conflicted,
+            actor: name(transition_actor_name(undone.actor)),
+            agent: text(&undone.agent),
+            workspace_id: text(&undone.workspace_id),
+            web: undone.web,
+            remote_token_name: text(&undone.remote_token_name),
+            undone_at: time(undone.undone_at.as_ref()),
+        }
+    }
 }
 
 /// A change a proposal depends on (R3.11).

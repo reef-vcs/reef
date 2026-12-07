@@ -28,7 +28,7 @@ use reef_lib::error::ErrorChain;
 use reef_lib::jj::lifecycle::{
     DependencyEvent, LifecycleState, NotCarried, TransitionCause, Verdicts as Known, carries,
 };
-use reef_lib::jj::{ChangeIdHex, CommitIdHex, OpKind, OpMeta};
+use reef_lib::jj::{ChangeIdHex, CommitIdHex, OpKind, OpMeta, oplog};
 
 use super::{Actor, LifecycleError, Planned, record};
 use crate::daemon::AppState;
@@ -85,7 +85,7 @@ async fn look(state: &Arc<AppState>, seen: &mut HashMap<RepoId, String>) {
         let Some(tip) = state.events.tip(repo) else {
             continue;
         };
-        let op = reef_lib::jj::oplog::entry(tip.operation()).id.to_string();
+        let op = oplog::entry(tip.operation()).id.to_string();
         if seen.get(&repo) == Some(&op) {
             continue;
         }
@@ -244,7 +244,11 @@ pub(crate) async fn carry_because(
         changes: only.map(<[String]>::to_vec).unwrap_or_default(),
         agents: Vec::new(),
     };
-    let rows = state.db.lifecycle_page(repo, &filter, None, 1000)?;
+    let mut rows = state.db.lifecycle_page(repo, &filter, None, 1000)?;
+    // R3.26: a dependent of an undone operation waits for its owner's
+    // proposal, not carried (ADR 0084), so it reads `amended`.
+    let undone = carried_undone(state, repo).await;
+    rows.retain(|row| !undone.contains(&row.change_id));
     if rows.is_empty() {
         return Ok(Carry::default());
     }
@@ -314,6 +318,56 @@ pub(crate) async fn carry_because(
         Locks::Held => None,
     };
     record_carries(state, repo, (&rows, because), &found, more).await
+}
+
+/// The changes R3.26 keeps the carry follower from carrying: those with an
+/// open undone-operation row, and, before the rows are committed, those a
+/// pending undo's attribute names whose owner is not the undoer. Pending
+/// records are read before the rows, because a record is pending (no rows)
+/// or committed (rows) in one transaction: a `confirm` between the two
+/// reads is seen in the rows. The head operation's attribute covers an
+/// operation the head has since moved past, or a second undo.
+async fn carried_undone(state: &Arc<AppState>, repo: RepoId) -> HashSet<String> {
+    let mut undone = HashSet::new();
+    for (record, _, attr) in crate::undo::records::pending_operations(state, repo).await {
+        add_foreign_dependents(state, repo, &record, &attr, &mut undone);
+    }
+    match state.db.open_undone_changes(repo) {
+        Ok(open) => undone.extend(open),
+        Err(error) => {
+            tracing::warn!(%repo, error = %ErrorChain(&error), "cannot read undone operations; carrying every proposal");
+        }
+    }
+    if let Some(tip) = state.events.tip(repo)
+        && let Some(attr) = oplog::entry(tip.operation())
+            .attributes
+            .get(oplog::ATTR_UNDO)
+            .and_then(|value| oplog::UndoAttr::decode(value))
+        && let Some(id) = &attr.id
+        && let Ok(Some(record)) = state.db.undo_record(repo, id)
+    {
+        add_foreign_dependents(state, repo, &record, &attr, &mut undone);
+    }
+    undone
+}
+
+/// Adds each of `attr`'s dependents whose owner is not the undoer to
+/// `undone`.
+fn add_foreign_dependents(
+    state: &AppState,
+    repo: RepoId,
+    record: &crate::db::UndoRecordRow,
+    attr: &oplog::UndoAttr,
+    undone: &mut HashSet<String>,
+) {
+    for dependent in &attr.dependents {
+        let owner = crate::assign::default_owner(state, repo, &dependent.change)
+            .ok()
+            .flatten();
+        if !crate::undo::records::is_the_callers(record, owner.as_ref()) {
+            undone.insert(dependent.change.clone());
+        }
+    }
 }
 
 /// Records the carries of `found`, read from `rows`, each checked again

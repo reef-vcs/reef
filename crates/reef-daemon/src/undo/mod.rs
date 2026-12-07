@@ -22,6 +22,15 @@
 //! (R3.32), whose `next` the refusal builds.
 //!
 //! Every undo the daemon writes records `reef.undo`
-//! ([`reef_lib::jj::oplog::UndoAttr`]): its actor and its scope. PR 2 adds the
-//! dependents an undo rebased.
+//! ([`reef_lib::jj::oplog::UndoAttr`]): its actor, its scope, the daemon's
+//! record of it, and the changes built on what it took back.
+//!
+//! A change built on what an undo takes back is rebased as an amend of the
+//! change below would be, keeping its id and its own diff. Unless its owner
+//! is the undoer, it gets a row in [`records`] and a derived
+//! `undone_operation` conflict ([`dependents`]), an assignment of kind
+//! `undone`, and an instruction when it is proposed; its proposal is not
+//! carried until its owner proposes it again.
+pub mod dependents;
+pub mod records;
 pub mod scope;

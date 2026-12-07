@@ -42,6 +42,7 @@ import { StateBadge } from "../state/StateBadge";
 import { Copy } from "../ui/Copy";
 import { ErrorView } from "../ui/ErrorView";
 import { Fold } from "../ui/Fold";
+import { activityHref } from "./activity-route";
 import { fleetHref } from "./fleet-route";
 import { reverseHex } from "../ui/ids";
 import { Link } from "../ui/router";
@@ -541,6 +542,41 @@ function MissingDependencyCard({ conflict }: { conflict: Conflict | null }) {
   );
 }
 
+/** What an UNDONE_OPERATION mark says (R3.26). */
+function UndoneOperationCard({ repo, conflict }: { repo: string; conflict: Conflict | null }) {
+  const undone = conflict?.undone;
+  if (!undone) return null;
+  const who = undone.agent || undone.remoteTokenName || ACTOR_WORDS[undone.actor] || "someone";
+  const operation = (id: string) => (
+    <Link to={activityHref({ repo, op: id })}>
+      <span className="mono">{id.slice(0, 12)}</span>
+    </Link>
+  );
+  return (
+    <section aria-label="Undone" className="card">
+      <p>
+        {"It was built on "}
+        {operation(undone.operationId)}
+        {", which was undone by "}
+        {who} <Time at={undone.undoneAt} />
+        {undone.web ? " from the web UI" : ""}.
+      </p>
+      <p>
+        {"It was rebased onto "}
+        <Link to={proposalHref({ repo, change: undone.belowChangeId })}>
+          <span className="mono">{changeLabel(undone.belowChangeId)}</span>
+        </Link>
+        {" without what the operation did"}
+        {undone.conflicted ? ", and it no longer applies" : ""}. Its owner clears this by proposing
+        it again.
+      </p>
+      <p className="secondary">
+        The undo is {operation(undone.undoOperationId)} ({undone.undoId}).
+      </p>
+    </section>
+  );
+}
+
 /** One event of the history. */
 function EventLine({ event }: { event: ConflictAssignmentEvent }) {
   const from =
@@ -604,6 +640,9 @@ export function ConflictPage({
   const stage = assignmentStage(assignment, conflict !== null);
   const description = conflict?.change?.description.split("\n")[0] ?? "";
   const missing = assignment?.kind === ConflictKind.MISSING_DEPENDENCY;
+  const undoneMark =
+    assignment?.kind === ConflictKind.UNDONE_OPERATION ||
+    conflict?.kind === ConflictKind.UNDONE_OPERATION;
   const events = read ? newestEvents(read.events, EVENTS_SHOWN, all) : [];
   return (
     <div className="conflict">
@@ -652,7 +691,9 @@ export function ConflictPage({
             model={model}
             at={at}
           />
-          {missing ? (
+          {undoneMark ? (
+            <UndoneOperationCard repo={repo} conflict={conflict} />
+          ) : missing ? (
             <MissingDependencyCard conflict={conflict} />
           ) : (
             <>

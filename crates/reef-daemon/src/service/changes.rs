@@ -580,7 +580,8 @@ impl ChangeService for ChangesHandler {
             .map_err(status)?;
         let mut more = rows.len() > size;
         rows.truncate(size);
-        let changes = changes_at_head(state, &target, &rows).await?;
+        let ids: Vec<String> = rows.iter().map(|row| row.change_id.clone()).collect();
+        let changes = changes_at_head(state, &target, &ids).await?;
         let mut dependencies =
             crate::lifecycle::dependents::dependencies(state, target.repo.id, &rows).await;
         let mut entries = Vec::with_capacity(rows.len());
@@ -749,10 +750,10 @@ fn change_prefixes(changes: &[String]) -> Result<Vec<String>, Status> {
 pub(super) async fn changes_at_head(
     state: &AppState,
     target: &super::reading::Target,
-    rows: &[crate::db::LifecycleRow],
+    ids: &[String],
 ) -> Result<std::collections::HashMap<String, v1::Change>, Status> {
     let head = state.reads.current(&target.handle).await.map_err(status)?;
-    let ids: Vec<String> = rows.iter().map(|row| row.change_id.clone()).collect();
+    let ids: Vec<String> = ids.to_vec();
     let read_target = target.clone();
     state
         .reads

@@ -60,6 +60,9 @@ pub const KIND_TREE: &str = "tree";
 /// The kind of a proposal whose stack holds a change that left review
 /// (R3.11), as rows name it.
 pub const KIND_DEPENDENCY: &str = "dependency";
+/// The kind of a change an undo rebased because it was built on what the
+/// undo took back (R3.26), as rows name it.
+pub const KIND_UNDONE: &str = "undone";
 /// How long an ended owner keeps its assignment before it is queued, unless
 /// it is followed first.
 pub const OWNER_GRACE: Duration = Duration::from_mins(5);
@@ -1191,7 +1194,11 @@ async fn look_at(
             Some(announced.after(&op).unwrap_or(op))
         };
     }
-    let changes = blocking(state, move |state| liveness(state, repo, now)).await?;
+    let mut changes = blocking(state, move |state| liveness(state, repo, now)).await?;
+    // R3.26: an undo's record is committed after its operation, so its
+    // rows may arrive at a head the follower has already looked at: they
+    // are read every look, not only when the head moves.
+    changes.extend(look_undone(state, repo, now).await?);
     let announced = record_and_announce(state, repo, changes, None, None, unblocked).await?;
     if let Some(head) = looked.op.clone()
         && let Some(after) = announced.after(&head)
@@ -1453,6 +1460,120 @@ fn dependencies(
         let mut next = moved(row, State::Closed, reason, row.owner.clone(), now);
         next.closed_at = Some(now);
         next.closed_commit_id = lifecycle.map(|row| row.commit_id);
+        changes.push((
+            next.clone(),
+            event_of(Some(row), &next, reason, None, &daemon, now),
+        ));
+    }
+    Ok(changes)
+}
+
+/// [`undone`], from the open undone-operation marks now. A failed read
+/// changes nothing: it never closes a row (R3.26).
+async fn look_undone(
+    state: &Arc<AppState>,
+    repo: RepoId,
+    now: Timestamp,
+) -> Result<Vec<Change>, AssignError> {
+    let open: Vec<AssignmentRow> = state
+        .db
+        .open_assignments(repo)?
+        .into_iter()
+        .filter(|row| row.kind == KIND_UNDONE)
+        .collect();
+    // The open rows' changes too: a row an owner's proposal just closed
+    // must still be read as visible, not abandoned.
+    let changes: Vec<String> = open.iter().map(|row| row.change_id.clone()).collect();
+    let Some(read) = crate::undo::dependents::try_held(state, repo, None, &changes).await else {
+        return Ok(Vec::new());
+    };
+    blocking(state, move |state| undone(state, repo, &open, &read, now)).await
+}
+
+/// The `undone` assignments a look opens, changes and closes (R3.26): one
+/// open per change with a held mark, owned as a tree conflict's would be,
+/// tierless like `dependency`. Blocking.
+fn undone(
+    state: &AppState,
+    repo: RepoId,
+    open: &[AssignmentRow],
+    read: &crate::undo::dependents::UndoneRead,
+    now: Timestamp,
+) -> Result<Vec<Change>, AssignError> {
+    let daemon = Caller::daemon();
+    let mut changes = Vec::new();
+    for (change, held) in &read.held {
+        let conflict_id = crate::undo::dependents::conflict_id(change, &held.record.id);
+        let commit = held.dependent.to_commit_id.clone();
+        match open.iter().find(|row| &row.change_id == change) {
+            Some(row) if row.conflict_id == conflict_id => {}
+            Some(row) => {
+                let mut next = row.clone();
+                next.conflict_id = conflict_id;
+                next.commit_id = commit;
+                next.conflict_changed_at = now;
+                next.events = row.events.saturating_add(1);
+                next.updated_at = now;
+                changes.push((
+                    next.clone(),
+                    event_of(Some(row), &next, Reason::Changed, None, &daemon, now),
+                ));
+            }
+            None => {
+                let owner = default_owner(state, repo, change)?;
+                let (next_state, reason) = match &owner {
+                    Some(_) => (State::Assigned, Reason::Default),
+                    None => (State::Unowned, Reason::NoOwner),
+                };
+                let row = AssignmentRow {
+                    repo_id: repo,
+                    id: crate::identity::new_id("asg_"),
+                    change_id: change.clone(),
+                    kind: KIND_UNDONE.to_owned(),
+                    commit_id: commit,
+                    conflict_id: conflict_id.clone(),
+                    first_conflict_id: conflict_id,
+                    introduced: 0,
+                    files_total: 0,
+                    state: next_state.as_str().to_owned(),
+                    reason: reason.as_str().to_owned(),
+                    owner: owner.unwrap_or_default(),
+                    priority: 0,
+                    queued_at: None,
+                    claims: 0,
+                    events: 1,
+                    opened_at: now,
+                    updated_at: now,
+                    conflict_changed_at: now,
+                    closed_at: None,
+                    closed_commit_id: None,
+                    resolved_session_id: None,
+                    tier: TierColumns::default(),
+                    attempts: u32::from(next_state == State::Assigned),
+                    granted: 0,
+                    go_ahead_identity_id: None,
+                    go_ahead_at: None,
+                    approval: false,
+                };
+                let event = event_of(None, &row, reason, None, &daemon, now);
+                changes.push((row, event));
+            }
+        }
+    }
+    for row in open
+        .iter()
+        .filter(|row| !read.held.contains_key(&row.change_id))
+    {
+        let reason = if read.immutable.contains(&row.change_id) {
+            Reason::Immutable
+        } else if !read.visible.contains(&row.change_id) {
+            Reason::Abandoned
+        } else {
+            Reason::Resolved
+        };
+        let mut next = moved(row, State::Closed, reason, row.owner.clone(), now);
+        next.closed_at = Some(now);
+        next.closed_commit_id = Some(row.commit_id.clone());
         changes.push((
             next.clone(),
             event_of(Some(row), &next, reason, None, &daemon, now),

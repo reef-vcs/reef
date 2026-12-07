@@ -537,11 +537,12 @@ pub(super) fn fill(state: &AppState, repo: RepoId, conflicts: &mut [v1::Conflict
     }
 }
 
-/// The assignment kind a conflict's kind is assigned under (R3.11).
+/// The assignment kind a conflict's kind is assigned under (R3.11,
+/// R3.26).
 fn kind_of(conflict: &v1::Conflict) -> &'static str {
-    if conflict.kind() == v1::ConflictKind::MissingDependency {
-        assign::KIND_DEPENDENCY
-    } else {
-        assign::KIND_TREE
+    match conflict.kind() {
+        v1::ConflictKind::MissingDependency => assign::KIND_DEPENDENCY,
+        v1::ConflictKind::UndoneOperation => assign::KIND_UNDONE,
+        _ => assign::KIND_TREE,
     }
 }
