@@ -810,8 +810,14 @@ impl Judging<'_> {
             let ours: Vec<&JobRow> = jobs
                 .iter()
                 .filter(|job| {
+                    // R3.18: a wider job of the kind, or a whole check of
+                    // it, is the job asked for too. R3.15's narrower job no
+                    // longer matches when the need grew. The behavioral
+                    // diff's base still has to be ours.
                     job.kinds == [kind.clone()]
-                        && job.targets == targets
+                        && (job.targets.is_empty()
+                            || (!targets.is_empty()
+                                && targets.iter().all(|target| job.targets.contains(target))))
                         && (kind != reef_evidence::BEHAVIORAL_DIFF
                             || job.base_tree_id.as_deref() == base.map(|b| b.tree.as_str()))
                 })

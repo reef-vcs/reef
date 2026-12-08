@@ -191,8 +191,9 @@ message PolicyRejectedEvidence {
 
 // Evidence a rule took from another tree than the judged one under a
 // `[[transfer]]` rule: a `[[require]]` pair a landing's tested evaluation
-// took from the change's submitted tree (R3.15), or a pair or a sign-off
-// carried from an earlier version of the change (R3.48).
+// took from the change's submitted tree (R3.15), a pair or a sign-off
+// carried from an earlier version of the change (R3.48), or a pair reused
+// from a related tree for a target the change cannot affect (R3.18).
 message PolicyTransferredEvidence {
   // The evidence kind.
   string kind = 1;
@@ -200,17 +201,25 @@ message PolicyTransferredEvidence {
   string target = 2;
   // The evidence object that satisfied it, on `tree_id`.
   string evidence_id = 3;
-  // The tree the object is about: the submitted tree, or the earlier
-  // version's.
+  // The tree the object is about: the submitted tree, the earlier
+  // version's, or the related tree it was reused from.
   string tree_id = 4;
   // The `[[transfer]]` rule that took it.
   string rule = 5;
-  // The earlier version's commit, for a pair or sign-off carried across the
-  // change's own edit (R3.48); empty for a landing's submitted tree.
+  // The earlier version's commit, or the cached tree's, for a pair or
+  // sign-off carried across an edit or reused from a related tree; empty
+  // for a landing's submitted tree.
   string commit_id = 6;
   // How the change got from that version to the judged one: `rebased`,
   // `carried` (an R3.11 carry) or `amended`; empty for a submitted tree.
   string edit = 7;
+  // Where it came from: `submitted` (R3.15), `earlier` (R3.48) or
+  // `unaffected` (R3.18); empty in an evaluation stored before revision 66,
+  // where an empty commit_id means submitted.
+  string from = 8;
+  // For `unaffected`, how the cached tree relates to the judged one:
+  // `parent`, `trial`, `member`, `version` or `destination`.
+  string relation = 9;
 }
 
 // An earlier version of the change an evaluation was offered, and what each
@@ -242,6 +251,59 @@ message PolicyEarlierRule {
   string why = 3;
   // For `edited` and `moved`, the first such path.
   string path = 4;
+}
+
+// A cached tree an evaluation was offered, and what each
+// `from = "unaffected"` rule made of it (R3.18).
+message PolicyCachedTree {
+  // A commit with the tree.
+  string commit_id = 1;
+  // The tree.
+  string tree_id = 2;
+  // `parent`, `trial`, `member`, `version` or `destination`.
+  string relation = 3;
+  // One per rule and kind, in file order.
+  repeated PolicySelection selections = 4;
+}
+
+// One rule's selection for one kind against one cached tree (R3.18).
+message PolicySelection {
+  // The `[[transfer]]` rule.
+  string rule = 1;
+  // The evidence kind.
+  string kind = 2;
+  // `enforce` or `report`.
+  string mode = 3;
+  // Whether the rule applies.
+  bool applies = 4;
+  // Why not: `condition`, `error` or `input`; empty when it applies.
+  string why = 5;
+  // Why every target is affected: `unread`, `unchanged`, `outside`,
+  // `whole`, or the symbol state (`not_indexed`, `disabled`,
+  // `too_many_files`, `capped`, `failed`); empty when the selection
+  // narrowed.
+  string full = 6;
+  // For `unchanged`, `outside` and `whole`, the first such path.
+  string path = 7;
+  // The kind's targets on the judged tree.
+  uint32 targets_total = 8;
+  // The affected targets, at most 20.
+  repeated PolicyAffectedTarget affected = 9;
+  // How many are affected.
+  uint32 affected_total = 10;
+  // Pairs this tree's evidence satisfied under the rule, or would have in
+  // report mode.
+  uint32 reused = 11;
+}
+
+// An affected target and why (R3.18).
+message PolicyAffectedTarget {
+  // The target.
+  string target = 1;
+  // `path`, `calls` or `uses`.
+  string why = 2;
+  // The path, the name called, or the target it uses.
+  string via = 3;
 }
 
 // A sign-off a rule needs, and what it has.
@@ -285,9 +347,10 @@ message PolicyRuleResult {
   // The evidence that satisfied it.
   repeated string evidence_ids = 10;
   // The pairs taken from the submitted tree, in a landing's tested
-  // evaluation (R3.15), and the pairs and sign-offs carried from an earlier
-  // version of the change where its own tree is judged (R3.48); their
-  // objects are in evidence_ids too.
+  // evaluation (R3.15), the pairs and sign-offs carried from an earlier
+  // version of the change where its own tree is judged (R3.48), and the
+  // pairs reused from a cached tree for a target the change cannot affect
+  // (R3.18); their objects are in evidence_ids too.
   repeated PolicyTransferredEvidence transferred = 11;
 }
 
@@ -346,6 +409,9 @@ message PolicyEvaluation {
   repeated PolicyUnboundEvidence unbound = 14;
   // How many there were.
   uint32 unbound_total = 15;
+  // The trees whose checks this evaluation could reuse for targets the
+  // change cannot affect, and what each rule made of them (R3.18).
+  repeated PolicyCachedTree cached = 16;
 }
 
 // A person's pass on the judged tree that did not count, because it was not

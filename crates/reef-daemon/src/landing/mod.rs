@@ -736,6 +736,10 @@ pub(crate) struct JudgeContext {
     /// judgments, when the policy has `[budgets]` or reads `budget`; false
     /// in a batch's evaluations, which finish whatever was spent.
     pub(crate) budget: bool,
+    /// A batch's tested evaluation's other candidate trees, by relation
+    /// (R3.18): its other trials, then its members' queued commits. Empty
+    /// everywhere else.
+    pub(crate) cached: Vec<(String, &'static str)>,
 }
 
 impl JudgeContext {
@@ -1038,6 +1042,41 @@ pub(crate) async fn judge_with(
     } else {
         reef_policy::Budget::default()
     };
+    // R3.18: the trees whose checks may stand for targets this change
+    // cannot affect. A batch's tested evaluation judges the trial commit;
+    // every other judgment the change's own.
+    let (cached_commit, cached_tree) = if context.evidence_tree.is_some() {
+        (
+            context.batch.commit.clone(),
+            context.evidence_tree.clone().unwrap_or_default(),
+        )
+    } else {
+        (
+            change.change.commit.clone(),
+            change.tree_id.clone().unwrap_or_default(),
+        )
+    };
+    let cached = if cached_commit.is_empty() || cached_tree.is_empty() {
+        Vec::new()
+    } else {
+        policy_input::cached::offer(
+            state,
+            &policy_input::cached::Offer {
+                repo,
+                policy: policy_bytes,
+                commit: &cached_commit,
+                tree: &cached_tree,
+                change: context
+                    .judges_own_tree()
+                    .then_some(change.change.id.as_str()),
+                destination: Some(&target.bookmark),
+                destination_commit: None,
+                extra: &context.cached,
+                wait: state.policy.select_wait(),
+            },
+        )
+        .await
+    };
     let tree = change.tree_id.clone();
     let commit = change.change.commit.clone();
     let landing = context
@@ -1071,7 +1110,7 @@ pub(crate) async fn judge_with(
                 },
                 transfer,
                 earlier,
-                cached: Vec::new(),
+                cached,
                 targets,
                 budget,
                 behavior_base,

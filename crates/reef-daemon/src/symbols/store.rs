@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -226,6 +227,11 @@ pub(crate) struct Store {
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
     max_readers: usize,
+    /// Random at every open, so a rebuilt store's writes never look like a
+    /// newer version of the one they replaced (R3.18).
+    instance: u64,
+    /// How many writes have committed; [`Store::generation`] reads it.
+    writes: AtomicU64,
 }
 
 fn opened(path: &Path) -> rusqlite::Result<Connection> {
@@ -304,6 +310,8 @@ impl Store {
             writer: Mutex::new(conn),
             readers: Mutex::new(Vec::new()),
             max_readers,
+            instance: rand::random(),
+            writes: AtomicU64::new(0),
         })
     }
 
@@ -395,7 +403,16 @@ impl Store {
         let tx = conn.transaction().map_err(|e| self.sqlite(e))?;
         let out = write(&tx).map_err(|e| self.sqlite(e))?;
         tx.commit().map_err(|e| self.sqlite(e))?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(out)
+    }
+
+    /// The store's identity and how many writes have committed (R3.18): a
+    /// fact computed under one generation is not reused under another. The
+    /// instance is random at every open, so a rebuilt store is a new
+    /// generation even when its write count restarts.
+    pub(crate) fn generation(&self) -> (u64, u64) {
+        (self.instance, self.writes.load(Ordering::Relaxed))
     }
 
     /// The file's size in bytes, the WAL included.
@@ -1315,6 +1332,30 @@ mod tests {
         let path = dir.join("symbols.sqlite3");
         let store = Store::open(&path, 2, extractors).unwrap();
         (dir, store)
+    }
+
+    /// A store's generation moves with every committed write, and a store
+    /// opened again is a new generation (R3.18).
+    #[test]
+    fn a_generation_moves_with_each_commit() {
+        let (dir, store) = temp_store("generation", "tags/1/python/0.25.0");
+        let (instance, writes) = store.generation();
+        store.put(&[entry("a.py", 1, 1)]).unwrap();
+        assert_eq!(store.generation(), (instance, writes + 1));
+        let failed = store.write(|tx| {
+            tx.execute("INSERT INTO meta (key, value) VALUES ('format', 'x')", [])
+                .map(|_| 0)
+        });
+        assert!(failed.is_err(), "the key exists");
+        assert_eq!(
+            store.generation(),
+            (instance, writes + 1),
+            "a rollback writes nothing"
+        );
+        drop(store);
+        let again = Store::open(&dir.join("symbols.sqlite3"), 2, "tags/1/python/0.25.0").unwrap();
+        assert_ne!(again.generation().0, instance, "a new open, a new instance");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn entry(path: &str, id: u8, occurrences: usize) -> NewEntry {

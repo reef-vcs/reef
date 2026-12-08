@@ -116,6 +116,38 @@ pub(crate) struct SymbolChange {
     old_pair: Option<usize>,
 }
 
+#[cfg(test)]
+impl SymbolChange {
+    /// A change for tests that read no diff.
+    pub(crate) fn sample(
+        kind: ChangeKind,
+        name: &str,
+        symbol: &str,
+        nested_only: bool,
+    ) -> SymbolChange {
+        SymbolChange {
+            kind,
+            symbol: symbol.to_owned(),
+            old_symbol: None,
+            name: name.to_owned(),
+            symbol_kind: Kind::Function,
+            enclosing_symbol: None,
+            old_path: None,
+            old_range: None,
+            new_range: None,
+            lines_added: 0,
+            lines_removed: 0,
+            nested_only,
+            call_status: CallStatus::NotLooked,
+            call_count: 0,
+            call_sites: Vec::new(),
+            name_definitions: 0,
+            lookup: None,
+            old_pair: None,
+        }
+    }
+}
+
 /// One page file's symbol changes.
 #[derive(Debug, Clone)]
 pub(crate) struct FileSymbols {

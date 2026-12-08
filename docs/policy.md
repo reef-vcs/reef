@@ -408,7 +408,7 @@ Two diagnostics catch a wrong table:
 
 A failure never reuses, a newer fail beats an older pass, and the judged tree's own verdict always decides. A sign-off kind and `behavioral-diff` are load errors: a sign-off is a person's reading of one tree, and a behavioral diff is measured against a base its requester chose.
 
-The daemon offers cached trees from R3.18's second pull request; until then, `reef policy check --input FILE` evaluates the rule offline. A `reef-policy.toml` with `from = "unaffected"` is `invalid_policy` to an older daemon.
+A `reef-policy.toml` with `from = "unaffected"` is `invalid_policy` to an older daemon.
 
 ## Targets
 

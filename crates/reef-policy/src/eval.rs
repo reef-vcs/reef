@@ -1764,8 +1764,10 @@ impl Policy {
         // and they never count toward the judged tree's cap.
         let mut cached_of = BTreeMap::new();
         let unaffected = self.unaffected_kinds();
-        // The judged tree is the tested tree in a batch's tested evaluation.
-        let judged_tree = if input.transfer.tree.is_empty() {
+        // The judged tree is the tested tree in a batch's tested evaluation,
+        // and the change's own tree otherwise. `batch.tree` is set by the
+        // judgment that tests a batch, never by the change's own.
+        let judged_tree = if input.batch.tree.is_empty() {
             input.change.tree.clone()
         } else {
             input.batch.tree.clone()
@@ -2385,7 +2387,7 @@ impl Policy {
         }
         // The judged tree is the tested tree in a batch's tested evaluation,
         // and the change's own tree otherwise; a cached tree is never it.
-        let judged = if evaluator.input.transfer.tree.is_empty() {
+        let judged = if evaluator.input.batch.tree.is_empty() {
             evaluator.input.change.tree.clone()
         } else {
             evaluator.input.batch.tree.clone()
