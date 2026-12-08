@@ -922,7 +922,7 @@ pub(crate) async fn judge_with(
     // #477: a person's pass on the tree counts only when it was given on
     // the judged commit's own diff; the rest leave the input here, before
     // anything reads it.
-    let unbound = policy_input::bind(
+    let mut unbound = policy_input::bind(
         state,
         repo,
         &policy_input::Judged {
@@ -958,10 +958,10 @@ pub(crate) async fn judge_with(
             let mut read = policy_input::read_evidence(state, repo, &offered.tree)
                 .await
                 .map_err(|status| LandingError::Input(status.message().to_owned()))?;
-            // The offered tree is the judged one, so these are the objects
-            // `evidence` holds: bind them the same way (`unbound` is already
-            // reported from that read).
-            let _ = policy_input::bind(
+            // The offered tree is the change's own; a batch's tested tree is
+            // another, so its persons' passes are reported here too. The
+            // dedupe below keeps one line when the two reads are one tree.
+            let hidden = policy_input::bind(
                 state,
                 repo,
                 &policy_input::Judged {
@@ -973,6 +973,7 @@ pub(crate) async fn judge_with(
             )
             .await
             .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+            unbound.extend(hidden);
             reef_policy::Transfer {
                 evidence: read.evidence,
                 ..offered.clone()
@@ -1006,6 +1007,21 @@ pub(crate) async fn judge_with(
             }
         }
     }
+    // A sign-off that reaches down from a member above joins the input
+    // again, so it is not unbound for this judgment even though the judged
+    // change's own link dropped it. Keep one line per object, and only for
+    // an object no rule can see (#477 review).
+    let in_input: HashSet<&str> = evidence
+        .evidence
+        .iter()
+        .map(|known| known.id.as_str())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    unbound.retain(|entry| {
+        !in_input.contains(entry.unbound.evidence_id.as_str())
+            && seen.insert(entry.unbound.evidence_id.clone())
+    });
+    drop(in_input);
     let (provenance, provenance_ignored) =
         policy_input::read_provenance(state, repo, &change.change.id)
             .await
