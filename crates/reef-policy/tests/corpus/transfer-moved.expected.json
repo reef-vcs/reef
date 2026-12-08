@@ -115,6 +115,7 @@
       "transferred": [
         {
           "evidence_id": "ev-lint",
+          "from": "submitted",
           "kind": "lint",
           "rule": "cheap",
           "target": "",

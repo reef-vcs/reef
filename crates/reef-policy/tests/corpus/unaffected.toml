@@ -1,0 +1,34 @@
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[targets]
+test = ["crates/*/Cargo.toml"]
+
+[[require]]
+name = "tests"
+kinds = ["test"]
+attestors = ["ci"]
+
+[[transfer]]
+name = "unaffected-crates"
+from = "unaffected"
+kinds = ["test"]
+
+[transfer.uses]
+"crates/*" = []
+
+[[transfer]]
+name = "report-crates"
+from = "unaffected"
+mode = "report"
+kinds = ["test"]
+ignore = ["**/*.md"]
+
+[transfer.uses]
+"crates/*" = []

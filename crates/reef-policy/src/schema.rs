@@ -60,7 +60,9 @@ struct File {
     rule: Vec<Rule>,
     /// What the landing queue's priority adds (R3.21).
     priority: Option<PriorityTable>,
-    /// Evidence a batch takes from the submitted tree (R3.15).
+    /// Evidence a rule takes from another tree: a batch's submitted tree
+    /// (R3.15), a change's earlier version (R3.48), or a related tree for
+    /// each unaffected target (R3.18).
     #[serde(default)]
     transfer: Vec<Transfer>,
     /// Evidence kinds checked per target (R3.19): kind to marker-file
@@ -124,21 +126,32 @@ struct Transfer {
     /// The rule's name; unique in the file.
     name: String,
     /// `submitted` (default, R3.15): a change's submitted tree, for its
-    /// batch's tested tree; or `earlier` (R3.48): a change's earlier
-    /// versions, wherever its own tree is judged.
+    /// batch's tested tree; `earlier` (R3.48): a change's earlier versions,
+    /// wherever its own tree is judged; or `unaffected` (R3.18): a related
+    /// tree, for each target the diff between the trees cannot affect.
     from: Option<String>,
     /// The evidence kinds whose verdict on the submitted tree counts on
     /// the batch's tree, never a sign-off kind; with `from = "earlier"`,
-    /// whose verdict or sign-off on an earlier version counts.
+    /// whose verdict or sign-off on an earlier version counts; with
+    /// `from = "unaffected"`, whose verdict on a related tree counts for an
+    /// unaffected target.
     kinds: Vec<String>,
     /// Path patterns that must also be the same on both trees: the check's
     /// configuration.
     #[serde(default)]
     unchanged: Vec<String>,
-    /// With `from = "earlier"` and no sign-off kind: paths whose edits do
-    /// not stop the rule.
+    /// With `from = "earlier"` or `"unaffected"` and no sign-off kind:
+    /// paths whose edits do not stop the rule.
     #[serde(default)]
     ignore: Vec<String>,
+    /// With `from = "unaffected"`: each target pattern's dependencies, the
+    /// target patterns it uses. A target no key matches depends on every
+    /// target.
+    #[serde(default)]
+    uses: BTreeMap<String, Vec<String>>,
+    /// With `from = "unaffected"`: `enforce` (default) reuses pairs, and
+    /// `report` computes and reports the selection without reusing any.
+    mode: Option<String>,
     /// A CEL condition over `change`, `evidence`, `provenance`, `landing`,
     /// `batch`, `stack` and `groups`.
     when: Option<String>,

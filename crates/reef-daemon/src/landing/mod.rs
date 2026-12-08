@@ -1071,6 +1071,7 @@ pub(crate) async fn judge_with(
                 },
                 transfer,
                 earlier,
+                cached: Vec::new(),
                 targets,
                 budget,
                 behavior_base,

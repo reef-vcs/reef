@@ -66,6 +66,12 @@ pub struct Input {
     /// CEL does not read it; the evaluator moves the evidence it offers into
     /// `evidence`.
     pub earlier: Vec<Earlier>,
+    /// Trees related to the judged one whose checks may stand for the
+    /// targets the diff between them cannot affect (R3.18): filled where the
+    /// destination's policy has a `[[transfer]]` rule with
+    /// `from = "unaffected"`; empty in simulation and at an older operation.
+    /// CEL does not read it.
+    pub cached: Vec<Cached>,
     /// The targets of each `[targets]` kind on the tree the evidence is
     /// about (R3.19), found by the daemon. CEL does not read it; the
     /// evaluator uses a set only when its kind and patterns are the
@@ -273,6 +279,60 @@ pub struct Earlier {
     /// the daemon stored it while this version was the change's proposed
     /// commit.
     pub evidence: Vec<Evidence>,
+}
+
+/// A tree related to the judged one (R3.18): how they differ, what the
+/// symbol index found calling what changed, and its evidence of the kinds
+/// `from = "unaffected"` rules name. The daemon fills it; the evaluator
+/// decides which targets it may stand for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Cached")]
+pub struct Cached {
+    /// A commit with the tree.
+    pub commit: String,
+    /// The tree.
+    pub tree: String,
+    /// `parent`, `trial`, `member`, `version` or `destination`.
+    pub relation: String,
+    /// The two trees were compared whole.
+    pub complete: bool,
+    /// Paths whose entry differs between the two trees; sorted, at most
+    /// [`crate::MAX_CACHED_PATHS`].
+    pub changed: Vec<String>,
+    /// How many there are.
+    pub changed_total: i64,
+    /// What the symbol index found.
+    pub symbols: CachedSymbols,
+    /// The verified evidence on `tree` of the kinds the rules name.
+    pub evidence: Vec<Evidence>,
+}
+
+/// The symbol index's cross-check for one cached tree (R3.18).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.CachedSymbols")]
+pub struct CachedSymbols {
+    /// `followed`, or why not: `not_indexed`, `disabled`, `too_many_files`,
+    /// `capped`, `failed`. Empty reads as `not_indexed`.
+    pub state: String,
+    /// Files of the judged tree with a recorded call site of a definition
+    /// the diff adds, removes, changes or moves; sorted by path then name,
+    /// at most [`crate::MAX_CALLERS`].
+    pub callers: Vec<Caller>,
+}
+
+/// One file calling a changed definition, by name (R3.18).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Caller")]
+pub struct Caller {
+    /// The calling file, on the judged tree.
+    pub path: String,
+    /// The name called.
+    pub name: String,
+    /// The file the changed definition is in.
+    pub defined_in: String,
 }
 
 /// The targets of one `[targets]` kind on a tree (R3.19), as the daemon

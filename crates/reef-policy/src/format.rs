@@ -336,6 +336,9 @@ struct RawTransfer {
     unchanged: List,
     #[serde(default)]
     ignore: List,
+    #[serde(default)]
+    uses: BTreeMap<String, Spanned<List>>,
+    mode: Option<Text>,
     when: Option<Text>,
 }
 
@@ -479,6 +482,21 @@ impl Policy {
     /// (R3.48): without one, a judgment offers no earlier versions.
     pub fn has_earlier(&self) -> bool {
         self.rules_from(TransferFrom::Earlier).next().is_some()
+    }
+
+    /// Whether the policy has `[[transfer]]` rules with
+    /// `from = "unaffected"` (R3.18): without one, a judgment offers no
+    /// cached trees.
+    pub fn has_unaffected(&self) -> bool {
+        self.rules_from(TransferFrom::Unaffected).next().is_some()
+    }
+
+    /// The evidence kinds some `from = "unaffected"` rule names: what a
+    /// judgment reads from each cached tree (R3.18).
+    pub fn unaffected_kinds(&self) -> BTreeSet<&str> {
+        self.rules_from(TransferFrom::Unaffected)
+            .flat_map(|rule| rule.kinds.iter().map(String::as_str))
+            .collect()
     }
 
     /// Whether some `from = "earlier"` rule has `unchanged` patterns: the
@@ -893,13 +911,15 @@ pub(crate) struct PriorityRule {
 pub(crate) enum TransferFrom {
     Submitted,
     Earlier,
+    Unaffected,
 }
 
 /// A `[[transfer]]` rule: kinds whose verdict on a change's submitted tree
-/// may stand on its batch's tested tree (R3.15), or, with
-/// `from = "earlier"`, whose verdict or sign-off on an earlier version of
-/// the change may stand on its current one (R3.48); the paths whose change
-/// stops it, and when it applies.
+/// may stand on its batch's tested tree (R3.15), whose verdict or sign-off
+/// on an earlier version of the change may stand on its current one
+/// (R3.48), or whose verdict on a related tree may stand for each target
+/// the diff between the trees cannot affect (R3.18); the paths whose change
+/// stops it, its targets' declared dependencies, and when it applies.
 #[derive(Debug)]
 pub(crate) struct TransferRule {
     pub(crate) name: String,
@@ -907,6 +927,12 @@ pub(crate) struct TransferRule {
     pub(crate) kinds: Vec<String>,
     pub(crate) unchanged: Patterns,
     pub(crate) ignore: Patterns,
+    /// `[transfer.uses]` (R3.18): target pattern to the target patterns it
+    /// depends on.
+    pub(crate) uses: Vec<(Patterns, Patterns)>,
+    /// `mode = "report"` (R3.18): compute and report the selection, never
+    /// reuse a pair.
+    pub(crate) report: bool,
     pub(crate) when: Option<Expression>,
 }
 
@@ -1363,6 +1389,60 @@ impl Loader<'_> {
             }
         }
         Patterns::new(ok).unwrap_or_else(|_| Patterns::empty())
+    }
+
+    /// `[transfer.uses]` (R3.18): each key a target pattern, each value the
+    /// target patterns it depends on.
+    fn uses(
+        &mut self,
+        rule: &str,
+        at: usize,
+        uses: &BTreeMap<String, Spanned<List>>,
+    ) -> Vec<(Patterns, Patterns)> {
+        if uses.len() > crate::MAX_USES {
+            self.at(
+                rule,
+                "uses",
+                at,
+                format!(
+                    "{} keys; [transfer.uses] has at most {}",
+                    uses.len(),
+                    crate::MAX_USES
+                ),
+            );
+        }
+        let patterns = uses.len()
+            + uses
+                .values()
+                .map(|list| list.get_ref().len())
+                .sum::<usize>();
+        if patterns > crate::MAX_USES_PATTERNS {
+            self.at(
+                rule,
+                "uses",
+                at,
+                format!(
+                    "{patterns} patterns; [transfer.uses] has at most {}",
+                    crate::MAX_USES_PATTERNS
+                ),
+            );
+        }
+        let mut compiled = Vec::new();
+        for (key, values) in uses {
+            let key_ok = match crate::glob::compile(key) {
+                Ok(_) => true,
+                Err(error) => {
+                    self.at(rule, "uses", at, format!("target pattern {key:?}: {error}"));
+                    false
+                }
+            };
+            let values = self.patterns(rule, "uses", values.get_ref());
+            if key_ok {
+                let key = Patterns::new([key.as_str()]).unwrap_or_else(|_| Patterns::empty());
+                compiled.push((key, values));
+            }
+        }
+        compiled
     }
 
     fn filter(&mut self, rule: &str, paths: &[Text], except: &[Text]) -> PathFilter {
@@ -2423,6 +2503,7 @@ impl Loader<'_> {
             landing.checks,
             (&signoffs, &carried_signoffs),
             &required,
+            &raw.targets,
         );
         let targets = self.targets(&raw.targets, &signoffs, &required);
         let budgets = self.budgets(raw.budgets.as_ref(), &passkeys, landing.checks);
@@ -2626,6 +2707,7 @@ impl Loader<'_> {
         checks: Checks,
         (signoffs, carried_signoffs): (&BTreeSet<&str>, &BTreeSet<&str>),
         required: &BTreeSet<&str>,
+        targets: &BTreeMap<String, Spanned<List>>,
     ) -> Vec<TransferRule> {
         let mut transfers = Vec::new();
         let mut warned_proposal = false;
@@ -2641,12 +2723,13 @@ impl Loader<'_> {
             {
                 None | Some(("submitted", _)) => TransferFrom::Submitted,
                 Some(("earlier", _)) => TransferFrom::Earlier,
+                Some(("unaffected", _)) => TransferFrom::Unaffected,
                 Some((_, from)) => {
                     self.at(
                         &name,
                         "from",
                         from.span().start,
-                        "from must be \"submitted\" (R3.15) or \"earlier\" (R3.48)",
+                        "from must be \"submitted\" (R3.15), \"earlier\" (R3.48) or \"unaffected\" (R3.18)",
                     );
                     TransferFrom::Submitted
                 }
@@ -2657,6 +2740,107 @@ impl Loader<'_> {
                 rule.kinds.get_ref(),
                 rule.kinds.span().start,
             );
+            if from == TransferFrom::Unaffected {
+                let report = match rule
+                    .mode
+                    .as_ref()
+                    .map(|mode| (mode.get_ref().as_str(), mode))
+                {
+                    None | Some(("enforce", _)) => false,
+                    Some(("report", _)) => true,
+                    Some((text, mode)) => {
+                        self.at(
+                            &name,
+                            "mode",
+                            mode.span().start,
+                            format!("{text:?} is not a mode: enforce or report"),
+                        );
+                        false
+                    }
+                };
+                for kind in rule.kinds.get_ref() {
+                    let text = kind.get_ref();
+                    if signoffs.contains(text.as_str()) {
+                        self.at(
+                            &name,
+                            "kinds",
+                            kind.span().start,
+                            format!(
+                                "{text:?} is a sign-off kind: a sign-off is a person's reading of one tree, so it never stands for another"
+                            ),
+                        );
+                    } else if text == crate::BEHAVIORAL_DIFF {
+                        self.at(
+                            &name,
+                            "kinds",
+                            kind.span().start,
+                            format!(
+                                "{text:?} is measured against a base its requester chose, so it never stands for another tree"
+                            ),
+                        );
+                    } else {
+                        if !required.contains(text.as_str()) {
+                            let warning = self.diagnostic(
+                                &name,
+                                "kinds",
+                                kind.span().start,
+                                format!(
+                                    "no [[require]] names kind {text:?}: this rule {} nothing",
+                                    if report { "would reuse" } else { "reuses" }
+                                ),
+                            );
+                            self.warnings.push(warning);
+                        }
+                        if !targets.contains_key(text.as_str()) && rule.ignore.is_empty() {
+                            let warning = self.diagnostic(
+                                &name,
+                                "kinds",
+                                kind.span().start,
+                                format!(
+                                    "kind {text:?} is checked whole: this rule reuses it only across changes ignore covers"
+                                ),
+                            );
+                            self.warnings.push(warning);
+                        }
+                    }
+                }
+                let unchanged = self.patterns(&name, "unchanged", &rule.unchanged);
+                let ignore = self.patterns(&name, "ignore", &rule.ignore);
+                let uses = self.uses(&name, at, &rule.uses);
+                let (when, _) = self.when(&name, rule.when.as_ref(), Scope::Change);
+                transfers.push(TransferRule {
+                    name,
+                    from,
+                    kinds,
+                    unchanged,
+                    ignore,
+                    uses,
+                    report,
+                    when,
+                });
+                continue;
+            }
+            if !rule.uses.is_empty() {
+                let offset = rule
+                    .uses
+                    .values()
+                    .next()
+                    .map_or(at, |list| list.span().start);
+                self.at(
+                    &name,
+                    "uses",
+                    offset,
+                    "uses applies only to from = \"unaffected\"",
+                );
+            }
+            if let Some(mode) = &rule.mode {
+                self.at(
+                    &name,
+                    "mode",
+                    mode.span().start,
+                    "mode applies only to from = \"unaffected\"",
+                );
+            }
             if from == TransferFrom::Earlier {
                 for kind in rule.kinds.get_ref() {
                     let signoff = signoffs.contains(kind.get_ref().as_str());
@@ -2704,6 +2888,8 @@ impl Loader<'_> {
                     kinds,
                     unchanged,
                     ignore,
+                    uses: Vec::new(),
+                    report: false,
                     when,
                 });
                 continue;
@@ -2758,6 +2944,8 @@ impl Loader<'_> {
                 kinds,
                 unchanged,
                 ignore: Patterns::empty(),
+                uses: Vec::new(),
+                report: false,
                 when,
             });
         }
