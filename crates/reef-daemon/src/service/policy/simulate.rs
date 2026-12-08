@@ -215,6 +215,7 @@ fn judge(
         stack: reef_policy::Stack::default(),
         transfer: reef_policy::Transfer::default(),
         earlier: Vec::new(),
+        cached: Vec::new(),
         targets,
         budget: reef_policy::Budget::default(),
         behavior_base: base.map(|base| base.tree).unwrap_or_default(),

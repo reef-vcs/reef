@@ -1,0 +1,117 @@
+{
+  "change": {
+    "id": "c0ffee",
+    "commit": "k2",
+    "tree": "c2",
+    "paths": [
+      "docs/x.md"
+    ],
+    "files": [
+      {
+        "path": "docs/x.md",
+        "status": "modified",
+        "lines_added": 1,
+        "size": 10
+      }
+    ],
+    "lines_added": 1
+  },
+  "cached": [
+    {
+      "commit": "k1",
+      "tree": "c1",
+      "relation": "parent",
+      "complete": true,
+      "changed": [
+        "docs/x.md"
+      ],
+      "changed_total": 1,
+      "symbols": {
+        "state": "followed",
+        "callers": []
+      },
+      "evidence": [
+        {
+          "id": "ta",
+          "kind": "test",
+          "result": "pass",
+          "target": "crates/a",
+          "started_at": 990,
+          "finished_at": 995,
+          "added_at": 1000,
+          "key": {
+            "id": "key-ci",
+            "status": "bound",
+            "identity": "ci-main",
+            "identity_id": "idn_00000000000000c1",
+            "identity_kind": "ci",
+            "actor": "executor",
+            "session": "ses_ci",
+            "presence": "none",
+            "custody": "client",
+            "authority": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issuer_kind": "reef-daemon"
+          }
+        },
+        {
+          "id": "tb",
+          "kind": "test",
+          "result": "pass",
+          "target": "crates/b",
+          "started_at": 990,
+          "finished_at": 995,
+          "added_at": 1000,
+          "key": {
+            "id": "key-ci",
+            "status": "bound",
+            "identity": "ci-main",
+            "identity_id": "idn_00000000000000c1",
+            "identity_kind": "ci",
+            "actor": "executor",
+            "session": "ses_ci",
+            "presence": "none",
+            "custody": "client",
+            "authority": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issuer_kind": "reef-daemon"
+          }
+        },
+        {
+          "id": "tc",
+          "kind": "test",
+          "result": "pass",
+          "target": "crates/c",
+          "started_at": 990,
+          "finished_at": 995,
+          "added_at": 1000,
+          "key": {
+            "id": "key-ci",
+            "status": "bound",
+            "identity": "ci-main",
+            "identity_id": "idn_00000000000000c1",
+            "identity_kind": "ci",
+            "actor": "executor",
+            "session": "ses_ci",
+            "presence": "none",
+            "custody": "client",
+            "authority": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issuer_kind": "reef-daemon"
+          }
+        }
+      ]
+    }
+  ],
+  "targets": [
+    {
+      "kind": "test",
+      "patterns": [
+        "crates/*/Cargo.toml"
+      ],
+      "targets": [
+        "crates/a",
+        "crates/b",
+        "crates/c"
+      ],
+      "cut": false
+    }
+  ]
+}

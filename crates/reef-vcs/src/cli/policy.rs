@@ -412,23 +412,46 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
             } else {
                 format!(":{}", transferred.target)
             };
-            if transferred.commit.is_empty() {
-                writeln!(
+            match transferred.from.as_str() {
+                "unaffected" => writeln!(
+                    w,
+                    "  reused: {}{target} from {} {} ({})",
+                    transferred.kind,
+                    transferred.relation,
+                    short(&transferred.commit),
+                    transferred.rule
+                )?,
+                "submitted" => writeln!(
                     w,
                     "  transferred: {}{target} from the submitted tree {} ({})",
                     transferred.kind,
                     short(&transferred.tree),
                     transferred.rule
-                )?;
-            } else {
-                writeln!(
+                )?,
+                "earlier" => writeln!(
                     w,
                     "  transferred: {}{target} from earlier {}, {} ({})",
                     transferred.kind,
                     short(&transferred.commit),
                     transferred.edit,
                     transferred.rule
-                )?;
+                )?,
+                // An evaluation stored before revision 65 has no `from`.
+                _ if transferred.commit.is_empty() => writeln!(
+                    w,
+                    "  transferred: {}{target} from the submitted tree {} ({})",
+                    transferred.kind,
+                    short(&transferred.tree),
+                    transferred.rule
+                )?,
+                _ => writeln!(
+                    w,
+                    "  transferred: {}{target} from earlier {}, {} ({})",
+                    transferred.kind,
+                    short(&transferred.commit),
+                    transferred.edit,
+                    transferred.rule
+                )?,
             }
         }
         if let Some(signoff) = &rule.signoff
@@ -895,8 +918,10 @@ fn rule_of(rule: &v1::PolicyRuleResult) -> RuleResult {
                 evidence_id: t.evidence_id.clone(),
                 tree: t.tree_id.clone(),
                 rule: t.rule.clone(),
+                from: String::new(),
                 commit: t.commit_id.clone(),
                 edit: t.edit.clone(),
+                relation: String::new(),
             })
             .collect(),
     }
@@ -957,6 +982,7 @@ pub(crate) fn evaluation_of(message: &v1::PolicyEvaluation) -> Evaluation {
                     .collect(),
             })
             .collect(),
+        cached: Vec::new(),
         unbound: message
             .unbound
             .iter()
@@ -1661,9 +1687,35 @@ mod tests {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            cached: Vec::new(),
             unbound: Vec::new(),
             unbound_total: 0,
         }
+    }
+
+    #[test]
+    fn renders_a_reused_pair() {
+        let mut evaluation = unsatisfied(Vec::new(), Vec::new());
+        evaluation.rules[0].transferred = vec![Transferred {
+            kind: "test".to_owned(),
+            target: "crates/b".to_owned(),
+            evidence_id: "tb".to_owned(),
+            tree: "c1".to_owned(),
+            rule: "unaffected-crates".to_owned(),
+            from: "unaffected".to_owned(),
+            commit: "1a2b3c4d5e6f7a8b".to_owned(),
+            edit: String::new(),
+            relation: "parent".to_owned(),
+        }];
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("reused: test:crates/b from parent 1a2b3c4d5e6f (unaffected-crates)"),
+            "{text}"
+        );
+        assert!(!text.contains("from earlier"), "{text}");
+        assert!(!text.contains("from the submitted tree"), "{text}");
     }
 
     // #477 test 13: a person's pass on the tree that did not count, per
@@ -1793,8 +1845,10 @@ mod tests {
                 evidence_id: "l1".to_owned(),
                 tree: "c1".to_owned(),
                 rule: "reviewed".to_owned(),
+                from: String::new(),
                 commit: rebased.to_owned(),
                 edit: "rebased".to_owned(),
+                relation: String::new(),
             }]
         );
         assert_eq!(evaluation.earlier.len(), 2);

@@ -49,8 +49,9 @@ pub mod test_code;
 
 pub use conflict::{ConflictDecision, DEFAULT_ANCESTORS};
 pub use eval::{
-    Decision, EarlierRule, EarlierVersion, Evaluation, InputSummary, Need, Rejected, RuleKind,
-    RuleResult, SignoffNeed, Status, Transferred, Unbound, Unpinned, VerifiedSigner,
+    AffectedTarget, CachedTree, Decision, EarlierRule, EarlierVersion, Evaluation, InputSummary,
+    Need, Rejected, RuleKind, RuleResult, Selection, SignoffNeed, Status, Transferred, Unbound,
+    Unpinned, VerifiedSigner,
 };
 pub use format::{
     BUDGET_SPAN, Budgets, Cap, Checks, DEFAULT_ATTEMPTS, DEFAULT_HUMAN_PRIORITY, DEFAULT_TIER,
@@ -58,7 +59,8 @@ pub use format::{
     Presence, Tier, TrailerSet, VERSION, target_dir, valid_remote_name,
 };
 pub use input::{
-    Batch, Budget, Case, ConflictInput, Earlier, Input, Stack, StackChange, TargetSet, Transfer,
+    Batch, Budget, Cached, CachedSymbols, Caller, Case, ConflictInput, Earlier, Input, Stack,
+    StackChange, TargetSet, Transfer,
 };
 pub use origin::Origin;
 pub use priority::PriorityDecision;
@@ -133,6 +135,21 @@ pub const MAX_REJECTED: usize = 20;
 
 /// The earlier versions of a change an evaluation reads (R3.48).
 pub const MAX_EARLIER: usize = 8;
+
+/// The cached trees an evaluation reads (R3.18).
+pub const MAX_CACHED: usize = 8;
+
+/// The changed paths listed per cached tree; more is `unread` (R3.18).
+pub const MAX_CACHED_PATHS: usize = 10_000;
+
+/// The most callers a cached tree lists (R3.18).
+pub const MAX_CALLERS: usize = 10_000;
+
+/// The most `[transfer.uses]` keys a rule may have (R3.18).
+pub const MAX_USES: usize = 1_000;
+
+/// The most `uses` patterns a rule may have in all (R3.18).
+pub const MAX_USES_PATTERNS: usize = 10_000;
 
 /// The most person's passes an evaluation lists as unbound (#477);
 /// `unbound_total` counts them all.

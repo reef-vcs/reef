@@ -1,0 +1,171 @@
+{
+  "cached": [
+    {
+      "commit": "k1",
+      "relation": "parent",
+      "selections": [
+        {
+          "affected": [],
+          "affected_total": 0,
+          "applies": true,
+          "full": "outside",
+          "kind": "test",
+          "mode": "enforce",
+          "path": "docs/x.md",
+          "reused": 0,
+          "rule": "unaffected-crates",
+          "targets_total": 3,
+          "why": ""
+        },
+        {
+          "affected": [],
+          "affected_total": 0,
+          "applies": true,
+          "full": "",
+          "kind": "test",
+          "mode": "report",
+          "path": "",
+          "reused": 3,
+          "rule": "report-crates",
+          "targets_total": 3,
+          "why": ""
+        }
+      ],
+      "tree": "c1"
+    }
+  ],
+  "cost": 0,
+  "decision": "block",
+  "diagnostics": [],
+  "input": {
+    "conflicted": false,
+    "evidence": 0,
+    "evidence_ignored": 0,
+    "lines_added": 1,
+    "lines_removed": 0,
+    "paths": 1,
+    "provenance": 0,
+    "resolutions": 0
+  },
+  "rules": [
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:input",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:conflicts",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "satisfied"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:description",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:policy-file",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:owners",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "builtin",
+      "message": "",
+      "missing": [],
+      "name": "builtin:resolution",
+      "paths": [],
+      "paths_total": 0,
+      "signoff": null,
+      "status": "not_applicable"
+    },
+    {
+      "evidence_ids": [],
+      "failed": [],
+      "kind": "require",
+      "message": "needs passing test (crates/a), test (crates/b), test (crates/c) from ci",
+      "missing": [
+        {
+          "attestors": [
+            "ci"
+          ],
+          "evidence_ids": [],
+          "kind": "test",
+          "rejected": [],
+          "rejected_total": 0,
+          "target": "crates/a"
+        },
+        {
+          "attestors": [
+            "ci"
+          ],
+          "evidence_ids": [],
+          "kind": "test",
+          "rejected": [],
+          "rejected_total": 0,
+          "target": "crates/b"
+        },
+        {
+          "attestors": [
+            "ci"
+          ],
+          "evidence_ids": [],
+          "kind": "test",
+          "rejected": [],
+          "rejected_total": 0,
+          "target": "crates/c"
+        }
+      ],
+      "name": "tests",
+      "paths": [
+        "docs/x.md"
+      ],
+      "paths_total": 1,
+      "signoff": null,
+      "status": "unsatisfied"
+    }
+  ],
+  "sha256": "a913374fe20707b046f3492079e9127b7069a662e56d743faec5367493923911",
+  "version": 1
+}

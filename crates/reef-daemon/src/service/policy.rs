@@ -1543,6 +1543,7 @@ impl PolicyService for PolicyHandler {
                 stack,
                 transfer: reef_policy::Transfer::default(),
                 earlier,
+                cached: Vec::new(),
                 targets,
                 budget,
                 behavior_base: base.map(|base| base.tree).unwrap_or_default(),

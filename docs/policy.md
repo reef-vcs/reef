@@ -289,7 +289,7 @@ Trusted means the requirement's own attestor sets, read as they are on the teste
 
 Each satisfied pair records its evidence, tree and rule in the evaluation's `transferred`, and `reef landing show` prints `transferred` for a landed change. The evaluation's `input.evidence` counts only the objects on the judged tree: a transferred object is in the rule's `evidence_ids` and `transferred`, not in that count. Several rules may name one kind; the first that applies, in file order, is recorded. A kind no `[[require]]` names, and a `[[transfer]]` under `checks = "proposal"`, load with a warning.
 
-Do not name a type check, a build or a test suite. Their verdicts depend on other files, which the tested tree may have moved, and the change's files can be unchanged while what they depend on is not (S-309). To try a rule offline, run `reef policy check --input FILE` with a `transfer` object in the input, as `reef schema policy input` describes.
+Do not name a type check, a build or a test suite. Their verdicts depend on other files, which the tested tree may have moved, and the change's files can be unchanged while what they depend on is not (S-309). For a build or a test suite, use `from = "unaffected"` instead ([Unaffected targets](#unaffected-targets)). To try a rule offline, run `reef policy check --input FILE` with a `transfer` object in the input, as `reef schema policy input` describes.
 
 ### Across an edit
 
@@ -340,7 +340,75 @@ Only a version some rule's paths allow is read, and only the kinds of those rule
 - **The record.** Each carried pair or sign-off is in its rule's `transferred` with the version's `commit` and its `edit` (`rebased`, `carried`, `amended`), and the evaluation's `earlier` lists every version offered with each `from = "earlier"` rule's verdict and why not: `unread`, `edited` (the diff differs at `path`), `moved` (`path`, which `unchanged` matches, differs), `condition`, `error` or `input`. `reef policy eval` and `reef land` print one line per version, such as `earlier 1a2b3c4d5e6f (rebased): reviewed carried signoff, lint`, and the proposal view says, for each version, whether its sign-offs and checks count here and why.
 - **Several rules** may name a kind; for each version, the first that applies, in file order, is recorded. A kind no `[[require]]` or sign-off rule counts loads with a warning.
 
-The comparison covers the change's own files, not what they call (S-344). Name only per-file checks, and sign-offs where the owners accept a review of the diff alone. Do not name a build, a test suite or a type check: their verdicts depend on the base, which a rebase moves. A rule cannot name R3.22's `behavioral-diff`, which is a load error: its requester chooses its base, so a diff of an earlier version's tree against the judged commit's parent would read as on the judged base. Leave a sign-off kind out where the owners want a person to look again after any rebase.
+The comparison covers the change's own files, not what they call (S-344). Name only per-file checks, and sign-offs where the owners accept a review of the diff alone. Do not name a build, a test suite or a type check: their verdicts depend on the base, which a rebase moves. A rule cannot name R3.22's `behavioral-diff`, which is a load error: its requester chooses its base, so a diff of an earlier version's tree against the judged commit's parent would read as on the judged base. Leave a sign-off kind out where the owners want a person to look again after any rebase. For a build or a test suite, whose verdict depends on the base and other targets, use `from = "unaffected"` instead ([Unaffected targets](#unaffected-targets)).
+
+### Unaffected targets
+
+A `[[transfer]]` rule with `from = "unaffected"` (R3.18) lets a trusted pass on a related tree stand for each target the diff between that tree and the judged one cannot affect. It is for builds and test suites, whose verdicts depend on other targets, and for the price of that soundness it asks the owners to declare what each target depends on.
+
+```toml
+[targets]
+test = ["crates/*/Cargo.toml"]
+
+[[require]]
+name = "tests"
+kinds = ["test"]
+attestors = ["ci"]
+
+[[transfer]]
+name = "unaffected-crates"
+from = "unaffected"
+kinds = ["test"]
+unchanged = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"]   # optional: a change here runs every target
+ignore = ["**/*.md", "docs/**", ".github/**"]                     # optional: a change here affects no target
+mode = "enforce"                                                   # optional; "report" computes and counts nothing
+when = '!change.paths.exists(p, p.startsWith("crates/reef-testing/"))'   # optional
+
+[transfer.uses]                        # target pattern -> the target patterns it depends on
+"crates/reef-api" = []
+"crates/reef-lib" = ["crates/reef-api"]
+"crates/reef-daemon" = ["crates/reef-lib", "crates/reef-api", "crates/reef-symbols"]
+"crates/reef-vcs" = ["crates/reef-daemon", "crates/reef-client"]   # its tests start the daemon
+```
+
+**What a target is affected by.** For one rule, kind and related tree:
+
+1. A target is affected when a changed path lies in it. A target's directory is a component prefix of the path, ASCII case ignored; `.` contains every path, and a path in nested targets affects each of them.
+2. A target is affected when a file inside it holds a recorded call site of a definition the change added, removed, changed or moved. The symbol index supplies these; it can only add a target, never remove one.
+3. A target is affected when it uses an affected target, to a fixed point. `[transfer.uses]` is that declaration: a target's dependencies are the values of every key it matches. A target no key matches depends on every target, so a rule with no table reuses only when no path changes at all.
+4. Every target is affected when the two trees were not compared whole, a changed path matches `unchanged`, a changed path that is not `ignore`d lies in no target, the kind is a whole check and anything not ignored changed, or the symbol index could not answer.
+
+A change to `crates/reef-lib` therefore runs `reef-lib`, every target whose `uses` reaches it, and any other target that recorded a call to what it changed. A recorded call from a target whose `uses` entry does not name the callee's target adds a diagnostic naming both, so the owners can fix the table.
+
+**The symbol index's part.** The index gates reuse, and it never decides it alone. Its state for the judged tree is one of:
+
+| State | When | Result |
+| --- | --- | --- |
+| `followed` | the tree's index is `COMPLETE`, at most 1,000 files differ, every changed name's lookup fit | callers listed; reuse may happen |
+| `not_indexed` | the index did not reach `COMPLETE` within the wait | the full set |
+| `disabled` | `[symbols] enabled = false` | the full set |
+| `too_many_files` | more than 1,000 files differ | the full set |
+| `capped` | a name or symbol has more references than Reef reads, more than 5,000 names, or more than 10,000 callers | the full set |
+| `failed` | the index or a blob read failed | the full set |
+
+The index records calls by name, method, macro use, `new`, `extends` and type identifiers, but not calls inside a macro's arguments, a function passed as a value, an import, a JSX element or handler, a decorator's effect, or a call across a process boundary. Most Rust test assertions call the code under test inside `assert!` macros, so the index would miss them. That is why changed paths and `uses` decide, and the index only adds targets: over-matching costs runs, never soundness.
+
+**Writing `uses`.** For Cargo, list each crate's path dependencies and dev-dependencies, as `cargo metadata --no-deps` reports them. A test that starts another crate's binary, reads its files or calls a service needs an entry too: `crates/reef-vcs` depends on `crates/reef-daemon` because its tests start the daemon. Start with `mode = "report"` to see what the table would reuse before it counts, and watch for the missed diagnostic below.
+
+**`ignore` and `unchanged`** mean what they mean for `from = "earlier"`: an `ignore`d path affects no target, and a changed `unchanged` path (a lockfile, the toolchain, a build configuration) affects every target. A path in both stops the rule: `unchanged` wins, so `ignore` can never hide a lockfile or toolchain change. A `mode = "report"` rule computes and reports its selection, counts its would-be reuses, and never satisfies a pair, so the evaluation still asks the executor for every affected target.
+
+**Which trees are offered.** The daemon offers at most eight related trees, deduplicated by tree and never the judged one: each parent of the judged commit; a batch's other trials and its members' submitted trees; the commits the change's own proposal round recorded; the destination's head and its newest landed heads. A target reused at one landing has no evidence on that landing's tree, so a target untouched for many landings runs again at least once per eight landed heads of its destination.
+
+**The record.** Nothing is copied or re-signed: the object stays on its own tree. Each reused pair is in its rule's `transferred` with `from = "unaffected"`, the tree, the commit, the relation (`parent`, `trial`, `member`, `version` or `destination`) and the rule, and its object is in the rule's `evidence_ids`. The evaluation's `cached` lists each tree offered and, per rule and kind, its selection: how many targets, which are affected and why (`path`, `calls` or `uses`), why every target is (`full`, with `unread`, `unchanged`, `outside`, `whole` or the symbol state), and how many pairs it reused. Cached objects never count toward the judged tree's 10,000 trusted objects nor an earlier version's budget; they have a budget of their own across all cached trees.
+
+Two diagnostics catch a wrong table:
+
+- A recorded call from a target whose `uses` entry does not name the callee's target names the target, the name and the callee's target, and asks for the entry.
+- When the judged tree's own run fails a pair that a related tree's newest verdict passed, the diagnostic names the target and the tree, because a dependency is missing from the table or that pass was flaky. It fires in both modes.
+
+A failure never reuses, a newer fail beats an older pass, and the judged tree's own verdict always decides. A sign-off kind and `behavioral-diff` are load errors: a sign-off is a person's reading of one tree, and a behavioral diff is measured against a base its requester chose.
+
+The daemon offers cached trees from R3.18's second pull request; until then, `reef policy check --input FILE` evaluates the rule offline. A `reef-policy.toml` with `from = "unaffected"` is `invalid_policy` to an older daemon.
 
 ## Targets
 
@@ -866,9 +934,41 @@ when = 'size(change.parents) != 1'
 groups = ["maintainers"]
 ```
 
+A Rust workspace where a crate's tests run only when it or a crate it uses changed: the owners declare the edges and start in report mode.
+
+```toml policy
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.ci]
+identities = ["ci-main"]
+identity_kinds = ["ci"]
+
+[targets]
+test = ["crates/*/Cargo.toml"]
+
+[[require]]
+name = "tests"
+kinds = ["test"]
+attestors = ["ci"]
+
+[[transfer]]
+name = "unaffected-crates"
+from = "unaffected"
+kinds = ["test"]
+mode = "report"
+
+[transfer.uses]
+"crates/reef-api" = []
+"crates/reef-lib" = ["crates/reef-api"]
+"crates/reef-daemon" = ["crates/reef-lib", "crates/reef-api"]
+```
+
 ## Upgrading
 
-The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's `[budgets]`, R3.48's `from` and `ignore` in `[[transfer]]`) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies. R3.22's `behavior` is an input field, so a policy that reads `e.behavior` is `invalid_policy` to an older daemon.
+The format is versioned by `version`; this Reef reads 1 and reports any other as `invalid_policy` ("this Reef reads policy version 1"). Later tickets add tables (R3.43's `[passkeys]`, R3.15's `[[transfer]]`, R3.19's `[targets]`, R3.20's `[budgets]`, R3.48's `from` and `ignore` in `[[transfer]]`, R3.18's `from = "unaffected"`, `uses` and `mode`) and input fields to version 1, additively; a daemon older than the policy then reports it `invalid_policy`, which blocks every landing. That is intended: a daemon must never land a change under rules it cannot read. Upgrade daemons before policies. R3.22's `behavior` is an input field, so a policy that reads `e.behavior` is `invalid_policy` to an older daemon.
 
 **A person's sign-off binds to a diff (#477, schema 38, API revision 65).** A sign-off added without `-r` (`reef evidence add --envelope` without `-r`) now counts toward no rule, and one added before this upgrade counts only on the exact commit it was added for, so a change described or rewritten since needs a new sign-off. `reef evidence add` and the web UI already link the commit they sign.
 

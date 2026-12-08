@@ -6,7 +6,7 @@
 //! sign) and their cost is linear. Every rule is evaluated and reported;
 //! one that is unsatisfied or errors blocks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cel::Context;
 use schemars::JsonSchema;
@@ -140,8 +140,9 @@ pub struct Rejected {
 
 /// Evidence a rule took from another tree than the judged one under a
 /// `[[transfer]]` rule: a `[[require]]` pair a landing's tested evaluation
-/// took from the change's submitted tree (R3.15), or a pair or a sign-off
-/// carried from an earlier version of the change (R3.48).
+/// took from the change's submitted tree (R3.15), a pair or a sign-off
+/// carried from an earlier version of the change (R3.48), or a pair reused
+/// from a related tree for a target the change cannot affect (R3.18).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(rename = "policy.Transferred")]
@@ -152,19 +153,29 @@ pub struct Transferred {
     pub target: String,
     /// The evidence object that satisfied it, on `tree`.
     pub evidence_id: String,
-    /// The tree the object is about: the submitted tree, or the earlier
-    /// version's.
+    /// The tree the object is about: the submitted tree, the earlier
+    /// version's, or the related tree it was reused from.
     pub tree: String,
     /// The `[[transfer]]` rule that took it.
     pub rule: String,
-    /// The earlier version's commit, for a pair or sign-off carried across
-    /// an edit (R3.48); empty for a landing's submitted tree.
+    /// Where it came from: `submitted` (R3.15), `earlier` (R3.48) or
+    /// `unaffected` (R3.18); empty in an evaluation stored before revision
+    /// 65, where an empty `commit` means submitted.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
+    /// The earlier version's commit, or the cached tree's, for a pair or
+    /// sign-off carried across an edit or reused from a related tree; empty
+    /// for a landing's submitted tree.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub commit: String,
     /// How the change got from that version to the judged one: `rebased`,
     /// `carried` or `amended`; empty for a submitted tree.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub edit: String,
+    /// For `unaffected`, how the cached tree relates to the judged one:
+    /// `parent`, `trial`, `member`, `version` or `destination`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub relation: String,
 }
 
 /// An earlier version of the change an evaluation was offered, and what
@@ -206,6 +217,68 @@ pub struct EarlierRule {
     pub why: String,
     /// For `edited` and `moved`, the first such path.
     pub path: String,
+}
+
+/// A cached tree an evaluation was offered, and what each
+/// `from = "unaffected"` rule made of it (R3.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.CachedTree")]
+pub struct CachedTree {
+    /// A commit with the tree.
+    pub commit: String,
+    /// The tree.
+    pub tree: String,
+    /// `parent`, `trial`, `member`, `version` or `destination`.
+    pub relation: String,
+    /// One per rule and kind, in file order.
+    pub selections: Vec<Selection>,
+}
+
+/// One rule's selection for one kind against one cached tree (R3.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Selection")]
+pub struct Selection {
+    /// The `[[transfer]]` rule.
+    pub rule: String,
+    /// The evidence kind.
+    pub kind: String,
+    /// `enforce` or `report`.
+    pub mode: String,
+    /// Whether the rule applies.
+    pub applies: bool,
+    /// Why not: `condition`, `error` or `input`; empty when it applies.
+    pub why: String,
+    /// Why every target is affected: `unread`, `unchanged`, `outside`,
+    /// `whole`, or the symbol state (`not_indexed`, `disabled`,
+    /// `too_many_files`, `capped`, `failed`); empty when the selection
+    /// narrowed.
+    pub full: String,
+    /// For `unchanged`, `outside` and `whole`, the first such path.
+    pub path: String,
+    /// The kind's targets on the judged tree.
+    pub targets_total: i64,
+    /// The affected targets, at most [`crate::MAX_REPORTED_PATHS`].
+    pub affected: Vec<AffectedTarget>,
+    /// How many are affected.
+    pub affected_total: i64,
+    /// Pairs this tree's evidence satisfied under the rule, or would have
+    /// in report mode.
+    pub reused: i64,
+}
+
+/// An affected target and why (R3.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.AffectedTarget")]
+pub struct AffectedTarget {
+    /// The target.
+    pub target: String,
+    /// `path`, `calls` or `uses`.
+    pub why: String,
+    /// The path, the name called, or the target it uses.
+    pub via: String,
 }
 
 /// An evidence object signed by a key whose certificate says
@@ -430,6 +503,11 @@ pub struct Evaluation {
     /// (R3.48).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<EarlierVersion>,
+    /// The related trees whose checks this evaluation could reuse for
+    /// targets the change cannot affect, and what each
+    /// `from = "unaffected"` rule made of them (R3.18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached: Vec<CachedTree>,
     /// A person's passes on the judged tree that did not count, because
     /// they were not given on the judged commit's diff (#477): newest
     /// first, at most [`crate::MAX_UNBOUND`].
@@ -462,6 +540,7 @@ impl Evaluation {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            cached: Vec::new(),
             unbound: Vec::new(),
             unbound_total: 0,
         }
@@ -479,6 +558,7 @@ impl Evaluation {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            cached: Vec::new(),
             unbound: Vec::new(),
             unbound_total: 0,
         }
@@ -526,6 +606,13 @@ pub(crate) struct Evaluator {
     /// Each earlier object taken into `input.evidence`, by id: the index in
     /// `input.earlier` of the version that offered it (R3.48).
     earlier_of: BTreeMap<String, usize>,
+    /// The cached trees' evidence (R3.18), kept apart from `input.evidence`
+    /// so CEL never reads it and it never counts toward the judged tree's
+    /// cap nor R3.48's budget.
+    cached: Vec<Evidence>,
+    /// Each cached object's tree, by id: the index in `input.cached` it came
+    /// from (R3.18).
+    cached_of: BTreeMap<String, usize>,
     sizes: Sizes,
     context: Context<'static, 'static>,
     total: u64,
@@ -713,7 +800,8 @@ enum Source<'a> {
 }
 
 impl Source<'_> {
-    /// Whether `e` is an object of this source.
+    /// Whether `e` is an object of this source (no source reads the pair's
+    /// target; a cached object is matched by [`newest_cached`] instead).
     fn holds(self, e: &Evidence) -> bool {
         match self {
             Source::Judged => e.transferred_from.is_empty(),
@@ -758,6 +846,33 @@ struct Carry {
     edit: Edit,
 }
 
+/// Where a transferred pair came from (R3.15, R3.48, R3.18), owned so it
+/// outlives the borrow of the evaluation it was found in.
+struct TransferredOrigin {
+    from: &'static str,
+    rule: String,
+    tree: String,
+    commit: String,
+    edit: String,
+    relation: String,
+}
+
+impl TransferredOrigin {
+    fn record(&self, kind: &str, evidence: &Evidence) -> Transferred {
+        Transferred {
+            kind: kind.to_owned(),
+            target: evidence.target.clone(),
+            evidence_id: evidence.id.clone(),
+            tree: self.tree.clone(),
+            rule: self.rule.clone(),
+            from: self.from.to_owned(),
+            commit: self.commit.clone(),
+            edit: self.edit.clone(),
+            relation: self.relation.clone(),
+        }
+    }
+}
+
 impl Versions {
     fn record(&self, kind: &str, evidence: &Evidence, rule: &str) -> Transferred {
         let (commit, edit) = self
@@ -772,9 +887,162 @@ impl Versions {
             evidence_id: evidence.id.clone(),
             tree: evidence.transferred_from.clone(),
             rule: rule.to_owned(),
+            from: "earlier".to_owned(),
             commit,
             edit: edit.to_owned(),
+            relation: String::new(),
         }
+    }
+}
+
+/// What each `from = "unaffected"` rule made of each cached tree (R3.18).
+#[derive(Default)]
+struct Selections {
+    /// The report, in input order, at most [`crate::MAX_CACHED`].
+    trees: Vec<CachedTree>,
+    /// `input.cached`'s index to `trees`'s index, for the trees read.
+    index: Vec<Option<usize>>,
+    /// Each applying selection, in tree order then file order: what it
+    /// allows for reuse.
+    allowed: Vec<Allowed>,
+}
+
+/// One applying selection's allowed targets (R3.18).
+struct Allowed {
+    /// The index in [`Selections::trees`].
+    tree: usize,
+    /// The index of the selection in that tree's `selections`.
+    selection: usize,
+    /// Every path was ignored: any pair of the kind may reuse.
+    empty: bool,
+    /// The unaffected targets, when `empty` is false.
+    targets: BTreeSet<String>,
+}
+
+impl Selections {
+    /// The input trees whose selections allow `target` of `kind`; with
+    /// `enforce`, only rules that reuse (R3.18).
+    fn allowers(&self, kind: &str, target: &str, enforce: bool) -> Vec<(usize, usize)> {
+        self.allowed
+            .iter()
+            .filter(|allowed| {
+                let selection = &self.trees[allowed.tree].selections[allowed.selection];
+                selection.kind == kind
+                    && (!enforce || selection.mode == "enforce")
+                    && (allowed.empty || allowed.targets.contains(target))
+            })
+            .map(|allowed| (allowed.tree, allowed.selection))
+            .collect()
+    }
+
+    /// Records a reuse under `(tree, selection)` and returns where the pair
+    /// came from.
+    fn reuse(&mut self, tree: usize, selection: usize) -> TransferredOrigin {
+        self.trees[tree].selections[selection].reused += 1;
+        let entry = &self.trees[tree];
+        TransferredOrigin {
+            from: "unaffected",
+            rule: entry.selections[selection].rule.clone(),
+            tree: entry.tree.clone(),
+            commit: entry.commit.clone(),
+            edit: String::new(),
+            relation: entry.relation.clone(),
+        }
+    }
+
+    /// "Would reuse" in report mode: the first allowed selection on the
+    /// tree that holds the newest pass (R3.18).
+    fn count_report(&mut self, tree: usize, selection: usize) {
+        self.trees[tree].selections[selection].reused += 1;
+    }
+
+    /// A pair an enforcing rule's cached tree decides with a trusted pass
+    /// (R3.18), and the record of where it came from. A newer fail in the
+    /// pool stops it.
+    fn reuse_pair<'a>(
+        &mut self,
+        evaluator: &'a Evaluator,
+        require: &Require,
+        kind: &str,
+        target: &str,
+    ) -> Option<(&'a Evidence, TransferredOrigin)> {
+        let allowers = self.allowers(kind, target, true);
+        if allowers.is_empty() {
+            return None;
+        }
+        let trees: BTreeSet<usize> = allowers.iter().map(|(tree, _)| *tree).collect();
+        let (tree, evidence) = newest_cached(evaluator, require, kind, target, self, &trees)?;
+        if evidence.result != "pass" {
+            return None;
+        }
+        let (tree, selection) = *allowers.iter().find(|(at, _)| *at == tree)?;
+        Some((evidence, self.reuse(tree, selection)))
+    }
+
+    /// Counts a report rule's "would reuse" for a pair nothing decided
+    /// (R3.18); it never satisfies the pair.
+    fn would_reuse(
+        &mut self,
+        evaluator: &Evaluator,
+        require: &Require,
+        kind: &str,
+        target: &str,
+    ) -> bool {
+        let allowers = self.allowers(kind, target, false);
+        if allowers.is_empty() {
+            return false;
+        }
+        let trees: BTreeSet<usize> = allowers.iter().map(|(tree, _)| *tree).collect();
+        let Some((tree, evidence)) = newest_cached(evaluator, require, kind, target, self, &trees)
+        else {
+            return false;
+        };
+        if evidence.result != "pass" {
+            return false;
+        }
+        let Some(&(tree, selection)) = allowers.iter().find(|(at, _)| *at == tree) else {
+            return false;
+        };
+        self.count_report(tree, selection);
+        true
+    }
+
+    /// The missed diagnostic (R3.18): the judged tree failed a pair whose
+    /// pool's newest verdict is a pass, so a dependency is missing from the
+    /// table, or that pass was flaky.
+    fn missed(
+        &self,
+        evaluator: &Evaluator,
+        require: &Require,
+        kind: &str,
+        target: &str,
+    ) -> Option<Diagnostic> {
+        let allowers = self.allowers(kind, target, false);
+        if allowers.is_empty() {
+            return None;
+        }
+        let trees: BTreeSet<usize> = allowers.iter().map(|(tree, _)| *tree).collect();
+        let (tree, evidence) = newest_cached(evaluator, require, kind, target, self, &trees)?;
+        if evidence.result != "pass" {
+            return None;
+        }
+        let &(tree, selection) = allowers.iter().find(|(at, _)| *at == tree)?;
+        let entry = &self.trees[tree];
+        let selection = &entry.selections[selection];
+        let what = if target.is_empty() {
+            kind.to_owned()
+        } else {
+            format!("{kind} ({target})")
+        };
+        Some(Diagnostic {
+            rule: selection.rule.clone(),
+            field: "uses".to_owned(),
+            message: format!(
+                "{what} fails on this tree, but [[transfer]] {} found it unaffected since {} {}, where it passed: a dependency is missing from [transfer.uses], or the pass there was flaky",
+                selection.rule, entry.relation, entry.commit
+            ),
+            ..Diagnostic::default()
+        })
     }
 }
 
@@ -865,6 +1133,244 @@ fn earlier_versions(input: &Input) -> Vec<usize> {
         .collect()
 }
 
+/// Whether the lowercase `path` lies in the lowercase `target` (R3.18):
+/// `target`'s directory is a component prefix of the path; `.` contains
+/// every path.
+fn in_lower_target(target: &str, path: &str) -> bool {
+    target == "."
+        || path == target
+        || (path.len() > target.len()
+            && path.starts_with(target)
+            && path.as_bytes().get(target.len()) == Some(&b'/'))
+}
+
+/// Whether `path` lies in `target` (R3.18), ASCII case ignored.
+fn in_target(target: &str, path: &str) -> bool {
+    in_lower_target(&target.to_ascii_lowercase(), &path.to_ascii_lowercase())
+}
+
+/// The targets of `targets` that contain `path`, in their order (R3.18).
+fn targets_of<'a>(targets: &'a [String], path: &str) -> impl Iterator<Item = &'a str> {
+    targets
+        .iter()
+        .filter(move |target| in_target(target, path))
+        .map(String::as_str)
+}
+
+/// The most specific target containing `path`: the longest match, so a
+/// definition in a nested target names that target (R3.18).
+fn deepest_target<'a>(targets: &'a [String], path: &str) -> Option<&'a str> {
+    targets
+        .iter()
+        .filter(|target| in_target(target, path))
+        .max_by_key(|target| target.len())
+        .map(String::as_str)
+}
+
+/// Each target's declared dependencies under a rule's `[transfer.uses]`
+/// (R3.18): the values of every key it matches, or every target when no key
+/// matches it.
+fn dependencies<'a>(
+    rule: &crate::format::TransferRule,
+    targets: &'a [String],
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    targets
+        .iter()
+        .map(|target| {
+            let keys: Vec<&Patterns> = rule
+                .uses
+                .iter()
+                .filter(|(key, _)| key.matches(target))
+                .map(|(_, values)| values)
+                .collect();
+            let deps: BTreeSet<&str> = if keys.is_empty() {
+                targets.iter().map(String::as_str).collect()
+            } else {
+                targets
+                    .iter()
+                    .filter(|other| keys.iter().any(|values| values.matches(other)))
+                    .map(String::as_str)
+                    .collect()
+            };
+            (target.as_str(), deps)
+        })
+        .collect()
+}
+
+/// The unaffected targets a selection allows (R3.18): `None` for a full
+/// selection, else whether every path was ignored and the targets left.
+type AllowedTargets = Option<(bool, BTreeSet<String>)>;
+
+/// One rule's selection for one kind against one cached tree (R3.18), with
+/// what it allows for reuse and the diagnostics the cross-check adds.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over the facts, then the reasons and the cross-check"
+)]
+fn select(
+    rule: &crate::format::TransferRule,
+    kind: &str,
+    cached: &crate::input::Cached,
+    targets: &[String],
+    lower_targets: &[String],
+    deps: &BTreeMap<&str, BTreeSet<&str>>,
+) -> (Selection, AllowedTargets, Vec<Diagnostic>) {
+    let mode = if rule.report { "report" } else { "enforce" };
+    let mut selection = Selection {
+        rule: rule.name.clone(),
+        kind: kind.to_owned(),
+        mode: mode.to_owned(),
+        applies: true,
+        targets_total: len(targets.len()),
+        ..Selection::default()
+    };
+    let mut diagnostics = Vec::new();
+    let changed = &cached.changed;
+    if !cached.complete
+        || cached.changed_total != len(changed.len())
+        || changed.len() > crate::MAX_CACHED_PATHS
+    {
+        "unread".clone_into(&mut selection.full);
+        return (selection, None, diagnostics);
+    }
+    // R3.48's order: `ignore` drops a path from what affects a target, but
+    // never hides a path `unchanged` names (a lockfile is a lockfile).
+    if let Some(path) = changed.iter().find(|path| rule.unchanged.matches(path)) {
+        "unchanged".clone_into(&mut selection.full);
+        selection.path.clone_from(path);
+        return (selection, None, diagnostics);
+    }
+    let kept: Vec<(&String, String)> = changed
+        .iter()
+        .filter(|path| !rule.ignore.matches(path))
+        .map(|path| (path, path.to_ascii_lowercase()))
+        .collect();
+    if kept.is_empty() {
+        return (selection, Some((true, BTreeSet::new())), diagnostics);
+    }
+    if targets.is_empty() {
+        "whole".clone_into(&mut selection.full);
+        selection.path.clone_from(kept[0].0);
+        return (selection, None, diagnostics);
+    }
+    if let Some((path, _)) = kept.iter().find(|(_, lower)| {
+        !lower_targets
+            .iter()
+            .any(|target| in_lower_target(target, lower))
+    }) {
+        "outside".clone_into(&mut selection.full);
+        selection.path.clone_from(*path);
+        return (selection, None, diagnostics);
+    }
+    let state = if cached.symbols.state.is_empty() {
+        "not_indexed"
+    } else {
+        cached.symbols.state.as_str()
+    };
+    if state != "followed" {
+        state.clone_into(&mut selection.full);
+        return (selection, None, diagnostics);
+    }
+    if cached.symbols.callers.len() > crate::MAX_CALLERS {
+        "capped".clone_into(&mut selection.full);
+        return (selection, None, diagnostics);
+    }
+    // Affected by path, then by a recorded call; a target hit by both keeps
+    // the path, which is the more precise reason.
+    let mut affected: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    for (index, target) in lower_targets.iter().enumerate() {
+        if let Some((path, _)) = kept
+            .iter()
+            .find(|(_, lower)| in_lower_target(target, lower))
+        {
+            affected.insert(targets[index].clone(), ("path", (*path).clone()));
+        }
+    }
+    for caller in &cached.symbols.callers {
+        let lower = caller.path.to_ascii_lowercase();
+        for (index, target) in lower_targets.iter().enumerate() {
+            if in_lower_target(target, &lower) {
+                affected
+                    .entry(targets[index].clone())
+                    .or_insert_with(|| ("calls", caller.name.clone()));
+            }
+        }
+    }
+    // The declared dependencies, closed from the affected targets along the
+    // reverse edges.
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (target, uses) in deps {
+        for used in uses {
+            dependents.entry(used).or_default().push(target);
+        }
+    }
+    let mut queue: VecDeque<String> = affected.keys().cloned().collect();
+    while let Some(used) = queue.pop_front() {
+        for target in dependents.get(used.as_str()).into_iter().flatten() {
+            if !affected.contains_key(*target) {
+                affected.insert((*target).to_owned(), ("uses", used.clone()));
+                queue.push_back((*target).to_owned());
+            }
+        }
+    }
+    // A recorded call from a target whose `uses` entry does not name the
+    // changed definition's target names a missing edge (decision 1, step 9).
+    for (target, (why, _)) in &affected {
+        if *why != "calls" {
+            continue;
+        }
+        let keys: Vec<&Patterns> = rule
+            .uses
+            .iter()
+            .filter(|(key, _)| key.matches(target))
+            .map(|(_, values)| values)
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let Some(deps) = deps.get(target.as_str()) else {
+            continue;
+        };
+        let caller = cached.symbols.callers.iter().find(|caller| {
+            targets_of(targets, &caller.path).any(|hit| hit == target.as_str())
+                && deepest_target(targets, &caller.defined_in)
+                    .is_some_and(|defined| !deps.contains(defined))
+        });
+        if let Some(caller) = caller {
+            let defined = deepest_target(targets, &caller.defined_in).unwrap_or(".");
+            diagnostics.push(Diagnostic {
+                rule: rule.name.clone(),
+                field: "uses".to_owned(),
+                message: format!(
+                    "{target} calls {}, which this change changes in {defined}, but [[transfer]] {} does not say {target} uses {defined}: add it to [transfer.uses]",
+                    caller.name, rule.name
+                ),
+                ..Diagnostic::default()
+            });
+            if diagnostics.len() >= crate::MAX_MESSAGE_NEEDS {
+                break;
+            }
+        }
+    }
+    let affected_total = len(affected.len());
+    selection.affected_total = affected_total;
+    selection.affected = affected
+        .iter()
+        .take(crate::MAX_REPORTED_PATHS)
+        .map(|(target, (why, via))| AffectedTarget {
+            target: target.clone(),
+            why: (*why).to_owned(),
+            via: via.clone(),
+        })
+        .collect();
+    let allowed = targets
+        .iter()
+        .filter(|target| !affected.contains_key(*target))
+        .cloned()
+        .collect();
+    (selection, Some((false, allowed)), diagnostics)
+}
+
 /// Whether `e` speaks for the pair's `target` (R3.19): an object of that
 /// target, or a whole-check object, which stands for every target.
 fn covers(e: &Evidence, target: &str) -> bool {
@@ -901,12 +1407,42 @@ fn describe(needs: &[Need]) -> String {
 }
 
 /// What decides one (kind, target) pair of a `[[require]]` (R3.19): the
-/// newest object that covers it, and the `[[transfer]]` rule an object on a
-/// submitted tree passed under.
+/// newest object that covers it, and where a `[[transfer]]` rule took it
+/// from.
 struct Verdict<'a> {
     kind: &'a str,
     evidence: &'a Evidence,
-    transfer: Option<&'a str>,
+    origin: Option<TransferredOrigin>,
+}
+
+/// The newest trusted `pass` or `fail` of `kind` and `target` on the cached
+/// trees in `trees`, with the tree's index (R3.18): witness time, a failure
+/// winning a tie, as on the judged tree.
+fn newest_cached<'a>(
+    evaluator: &'a Evaluator,
+    require: &Require,
+    kind: &str,
+    target: &str,
+    selections: &Selections,
+    trees: &BTreeSet<usize>,
+) -> Option<(usize, &'a Evidence)> {
+    evaluator
+        .cached
+        .iter()
+        .filter_map(|e| {
+            let input = *evaluator.cached_of.get(&e.id)?;
+            let tree = selections.index.get(input).copied().flatten()?;
+            (trees.contains(&tree)
+                && e.kind == kind
+                && covers(e, target)
+                && on_base(e, &evaluator.input)
+                && (e.result == "pass" || e.result == "fail")
+                && e.attestors
+                    .iter()
+                    .any(|set| require.attestors.contains(set)))
+            .then_some((tree, e))
+        })
+        .max_by_key(|(_, e)| (e.added_at, e.result == "fail"))
 }
 
 impl Policy {
@@ -982,6 +1518,7 @@ impl Policy {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            cached: Vec::new(),
             unbound: Vec::new(),
             unbound_total: 0,
         })
@@ -1033,6 +1570,7 @@ impl Policy {
         let transfers = self.transferable(&mut evaluator);
         let versions = self.versions(&mut evaluator);
         let targets = self.target_pairs(&mut evaluator);
+        let mut selections = self.selections(&mut evaluator, &targets);
         let mut rules = Vec::new();
         rules.push(match &evaluator.input_problem {
             None => RuleResult::new("builtin:input", RuleKind::Builtin, Status::Satisfied),
@@ -1057,9 +1595,14 @@ impl Policy {
         rules.extend(budget(self, &evaluator));
         for entry in &self.entries {
             let result = match entry {
-                Entry::Require(require) => {
-                    self.require(&mut evaluator, require, &transfers, &versions, &targets)
-                }
+                Entry::Require(require) => self.require(
+                    &mut evaluator,
+                    require,
+                    &transfers,
+                    &versions,
+                    &targets,
+                    &mut selections,
+                ),
                 Entry::Limits(limits) => limits_result(&evaluator.input, limits),
                 Entry::Forbid(forbid) => {
                     let covered: Vec<String> = forbid
@@ -1146,6 +1689,7 @@ impl Policy {
             cost: evaluator.total,
             verified: self.verified(input),
             earlier: versions.report,
+            cached: std::mem::take(&mut selections.trees),
             unbound: Vec::new(),
             unbound_total: 0,
         }
@@ -1215,6 +1759,33 @@ impl Policy {
         for version in &mut input.earlier {
             version.evidence.clear();
         }
+        // R3.18: a cached tree's objects join `evidence` for presence, self
+        // and attestor marking, then are kept apart; CEL never reads them,
+        // and they never count toward the judged tree's cap.
+        let mut cached_of = BTreeMap::new();
+        let unaffected = self.unaffected_kinds();
+        // The judged tree is the tested tree in a batch's tested evaluation.
+        let judged_tree = if input.transfer.tree.is_empty() {
+            input.change.tree.clone()
+        } else {
+            input.batch.tree.clone()
+        };
+        let mut known: BTreeSet<String> = input.evidence.iter().map(|e| e.id.clone()).collect();
+        for (index, cached) in input.cached.iter_mut().enumerate() {
+            let tree = cached.tree.clone();
+            for mut e in std::mem::take(&mut cached.evidence) {
+                if index < crate::MAX_CACHED
+                    && unaffected.contains(e.kind.as_str())
+                    && !tree.is_empty()
+                    && tree != judged_tree
+                    && known.insert(e.id.clone())
+                {
+                    e.transferred_from.clone_from(&tree);
+                    cached_of.insert(e.id.clone(), index);
+                    input.evidence.push(e);
+                }
+            }
+        }
         let mut problems = Vec::new();
         input.change.paths.sort();
         input.change.paths.dedup();
@@ -1283,6 +1854,8 @@ impl Policy {
             input_problem: None,
             input,
             earlier_of,
+            cached: Vec::new(),
+            cached_of,
         };
 
         // Attestor sets: the declared keys first, then each set's `when`,
@@ -1370,6 +1943,41 @@ impl Policy {
                     is_signer(spec, e) && (e.result != "pass" || is_signoff(self, spec, e))
                 })
         };
+        // R3.18: the cached trees' objects have a budget of their own, across
+        // every tree, so they never push the judged tree's out of view; past
+        // it none is read, since keeping some could hide a newer failure.
+        let cached_trusted = evaluator
+            .input
+            .evidence
+            .iter()
+            .filter(|e| evaluator.cached_of.contains_key(&e.id) && counts(e))
+            .count();
+        let keep_cached = cached_trusted <= crate::EVIDENCE_TRUSTED_MAX;
+        if !keep_cached {
+            evaluator.diagnostics.push(Diagnostic {
+                rule: "transfer".to_owned(),
+                field: "from".to_owned(),
+                message: format!(
+                    "cached trees offer {cached_trusted} evidence objects that count under this policy; over {}, none is read",
+                    crate::EVIDENCE_TRUSTED_MAX
+                ),
+                ..Diagnostic::default()
+            });
+        }
+        let marked = std::mem::take(&mut evaluator.input.evidence);
+        let mut judged = Vec::with_capacity(marked.len());
+        let mut cached = Vec::new();
+        for e in marked {
+            if evaluator.cached_of.contains_key(&e.id) {
+                if keep_cached && counts(&e) {
+                    cached.push(e);
+                }
+            } else {
+                judged.push(e);
+            }
+        }
+        evaluator.input.evidence = judged;
+        evaluator.cached = cached;
         // R3.48: an earlier version's objects have a budget of their own, so
         // they never push the judged tree's out of view; past it, none is
         // read, since keeping some could hide a newer failure.
@@ -1754,6 +2362,126 @@ impl Policy {
         pairs
     }
 
+    /// What each `from = "unaffected"` rule makes of each cached tree
+    /// (R3.18): its `when` once, then the selection per kind in "The
+    /// evaluator". The facts are the input's; the decisions are here.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass over the trees, then the rules and kinds side by side"
+    )]
+    fn selections(
+        &self,
+        evaluator: &mut Evaluator,
+        targets: &BTreeMap<String, Vec<String>>,
+    ) -> Selections {
+        let rules: Vec<&crate::format::TransferRule> =
+            self.rules_from(TransferFrom::Unaffected).collect();
+        let mut selections = Selections {
+            index: vec![None; evaluator.input.cached.len()],
+            ..Selections::default()
+        };
+        if rules.is_empty() || evaluator.input.cached.is_empty() {
+            return selections;
+        }
+        // The judged tree is the tested tree in a batch's tested evaluation,
+        // and the change's own tree otherwise; a cached tree is never it.
+        let judged = if evaluator.input.transfer.tree.is_empty() {
+            evaluator.input.change.tree.clone()
+        } else {
+            evaluator.input.batch.tree.clone()
+        };
+        let problem = evaluator.input_problem.is_some();
+        let mut states: Vec<(&'static str, bool)> = Vec::with_capacity(rules.len());
+        for rule in &rules {
+            let state = if problem {
+                ("input", false)
+            } else {
+                match evaluator.condition(rule.when.as_ref()) {
+                    Ok(true) => ("", true),
+                    Ok(false) => ("condition", false),
+                    Err(message) => {
+                        evaluator.diagnostics.push(Diagnostic {
+                            rule: rule.name.clone(),
+                            field: "when".to_owned(),
+                            message,
+                            ..Diagnostic::default()
+                        });
+                        ("error", false)
+                    }
+                }
+            };
+            states.push(state);
+        }
+        for (index, cached) in evaluator
+            .input
+            .cached
+            .iter()
+            .enumerate()
+            .take(crate::MAX_CACHED)
+        {
+            if cached.tree.is_empty() || cached.tree == judged {
+                continue;
+            }
+            selections.index[index] = Some(selections.trees.len());
+            selections.trees.push(CachedTree {
+                commit: cached.commit.clone(),
+                tree: cached.tree.clone(),
+                relation: cached.relation.clone(),
+                selections: Vec::new(),
+            });
+        }
+        let mut diagnostics = Vec::new();
+        for (rule_index, rule) in rules.iter().enumerate() {
+            let (why, applies) = states[rule_index];
+            for kind in &rule.kinds {
+                let kind_targets = targets.get(kind.as_str()).cloned().unwrap_or_default();
+                let lower_targets: Vec<String> = kind_targets
+                    .iter()
+                    .map(|target| target.to_ascii_lowercase())
+                    .collect();
+                let deps = dependencies(rule, &kind_targets);
+                for (index, cached) in evaluator
+                    .input
+                    .cached
+                    .iter()
+                    .enumerate()
+                    .take(crate::MAX_CACHED)
+                {
+                    let Some(tree) = selections.index[index] else {
+                        continue;
+                    };
+                    let at = selections.trees[tree].selections.len();
+                    if !applies {
+                        selections.trees[tree].selections.push(Selection {
+                            rule: rule.name.clone(),
+                            kind: kind.clone(),
+                            mode: if rule.report { "report" } else { "enforce" }.to_owned(),
+                            applies: false,
+                            why: why.to_owned(),
+                            targets_total: len(kind_targets.len()),
+                            ..Selection::default()
+                        });
+                        continue;
+                    }
+                    let (selection, allowed, found) =
+                        select(rule, kind, cached, &kind_targets, &lower_targets, &deps);
+                    selections.trees[tree].selections.push(selection);
+                    if let Some((empty, allowed)) = allowed {
+                        selections.allowed.push(Allowed {
+                            tree,
+                            selection: at,
+                            empty,
+                            targets: allowed,
+                        });
+                    }
+                    diagnostics.extend(found);
+                }
+            }
+        }
+        evaluator.diagnostics.extend(diagnostics);
+        selections
+    }
+
     /// The newest object of `kind` and `target` that counts for `require`
     /// on `source`: a `pass` or `fail` from the rule's attestor sets, by
     /// witness time, a failure winning a tie (review finding 12).
@@ -1792,6 +2520,7 @@ impl Policy {
         transfers: &BTreeMap<String, String>,
         versions: &Versions,
         targets: &BTreeMap<String, Vec<String>>,
+        selections: &mut Selections,
     ) -> RuleResult {
         let covered: Vec<String> = require
             .filter
@@ -1834,6 +2563,7 @@ impl Policy {
             });
         }
         let mut verdicts = Vec::new();
+        let mut missed = Vec::new();
         for kind in &require.kinds {
             let needed: Vec<&str> = if require.targets.is_empty() {
                 match targets.get(kind.as_str()) {
@@ -1853,7 +2583,14 @@ impl Policy {
                                 verdicts.push(Verdict {
                                     kind,
                                     evidence,
-                                    transfer: Some(rule),
+                                    origin: Some(TransferredOrigin {
+                                        from: "submitted",
+                                        rule: rule.clone(),
+                                        tree: evaluator.input.transfer.tree.clone(),
+                                        commit: String::new(),
+                                        edit: String::new(),
+                                        relation: String::new(),
+                                    }),
                                 });
                                 continue;
                             }
@@ -1861,21 +2598,48 @@ impl Policy {
                         let source = Source::Earlier(&versions.allowed);
                         let offered = Self::newest(evaluator, require, kind, target, source);
                         if let Some(evidence) = offered.filter(|e| e.result == "pass") {
+                            let carry = &versions.allowed[&evidence.id];
                             verdicts.push(Verdict {
                                 kind,
                                 evidence,
-                                transfer: Some(&versions.allowed[&evidence.id].rule),
+                                origin: Some(TransferredOrigin {
+                                    from: "earlier",
+                                    rule: carry.rule.clone(),
+                                    tree: evidence.transferred_from.clone(),
+                                    commit: carry.commit.clone(),
+                                    edit: carry.edit.as_str().to_owned(),
+                                    relation: String::new(),
+                                }),
                             });
                             continue;
                         }
+                        if let Some((evidence, origin)) =
+                            selections.reuse_pair(evaluator, require, kind, target)
+                        {
+                            verdicts.push(Verdict {
+                                kind,
+                                evidence,
+                                origin: Some(origin),
+                            });
+                            continue;
+                        }
+                        selections.would_reuse(evaluator, require, kind, target);
                         let missing = self.missing(evaluator, require, kind, target);
                         result.missing.push(missing);
                     }
-                    Some(evidence) => verdicts.push(Verdict {
-                        kind,
-                        evidence,
-                        transfer: None,
-                    }),
+                    Some(evidence) => {
+                        if evidence.result == "fail"
+                            && let Some(diagnostic) =
+                                selections.missed(evaluator, require, kind, target)
+                        {
+                            missed.push(diagnostic);
+                        }
+                        verdicts.push(Verdict {
+                            kind,
+                            evidence,
+                            origin: None,
+                        });
+                    }
                 }
             }
         }
@@ -1887,11 +2651,11 @@ impl Policy {
             if !decided.insert(evidence.id.as_str()) {
                 continue;
             }
-            if let Some(rule) = verdict.transfer {
+            if let Some(origin) = verdict.origin {
                 result.evidence_ids.push(evidence.id.clone());
                 result
                     .transferred
-                    .push(versions.record(verdict.kind, evidence, rule));
+                    .push(origin.record(verdict.kind, evidence));
             } else if evidence.result == "fail" {
                 result.failed.push(Need {
                     kind: verdict.kind.to_owned(),
@@ -1904,6 +2668,7 @@ impl Policy {
                 result.evidence_ids.push(evidence.id.clone());
             }
         }
+        evaluator.diagnostics.extend(missed);
         if !result.missing.is_empty() || !result.failed.is_empty() {
             result.status = Status::Unsatisfied;
             result.message = if require.message.is_empty() {
