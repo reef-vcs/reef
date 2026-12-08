@@ -229,6 +229,8 @@ export function unboundWords(unbound: PolicyUnboundEvidence): string {
 export function ruleCarriedWords(rule: PolicyRuleResult): string {
   const byVersion = new Map<string, { kinds: Set<string>; edit: string }>();
   for (const transferred of rule.transferred) {
+    // A reused pair (R3.18) is not carried from an earlier version.
+    if (transferred.from === "unaffected") continue;
     if (!transferred.commitId) continue;
     const entry = byVersion.get(transferred.commitId) ?? {
       kinds: new Set<string>(),

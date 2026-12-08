@@ -5,14 +5,19 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use reef_policy::{Diagnostic, Policy};
+use reef_policy::{Cached, Diagnostic, Policy};
 
 /// How many compiled policies a daemon keeps.
 pub const CACHE_ENTRIES: usize = 16;
 
 /// Target sets kept, by repository, tree and policy (R3.19).
 pub const TARGET_CACHE_ENTRIES: usize = 256;
+
+/// Selections kept, by repository, the candidate and judged commits, and
+/// the symbol store's generation (R3.18).
+pub const SELECTION_CACHE_ENTRIES: usize = 128;
 
 /// A policy file, loaded or not.
 #[derive(Debug)]
@@ -53,6 +58,17 @@ pub struct Policies {
     targets: Mutex<VecDeque<(String, Arc<[reef_policy::TargetSet]>)>>,
     /// How many target sets this daemon has read from a tree.
     walks: AtomicU64,
+    /// Each cached tree's facts without their evidence, by repository, the
+    /// candidate and judged commits and the symbol store's generation
+    /// (R3.18). A key that outlives any of them misses.
+    selections: Mutex<VecDeque<(String, Arc<Cached>)>>,
+    /// How many cached trees' facts this daemon has computed: what a cache
+    /// hit does not add to.
+    selections_computed: AtomicU64,
+    /// How long a judgment waits for the judged tree's symbol index
+    /// (R3.18); only tests change it.
+    #[doc(hidden)]
+    pub select_wait: AtomicU64,
     /// One permit per evaluation running. The permit is moved into the
     /// blocking task that evaluates, so a caller that goes away does not
     /// free it while the evaluation still runs.
@@ -82,6 +98,12 @@ impl Default for Policies {
             compiles: AtomicU64::default(),
             targets: Mutex::default(),
             walks: AtomicU64::default(),
+            selections: Mutex::default(),
+            selections_computed: AtomicU64::default(),
+            select_wait: AtomicU64::new(
+                u64::try_from(crate::service::policy::cached::SELECT_WAIT.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
             turns: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_EVALUATIONS)),
             simulations: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_SIMULATIONS)),
             page_cost: AtomicU64::new(MAX_PAGE_COST),
@@ -163,5 +185,58 @@ impl Policies {
     /// hit does not add to.
     pub fn target_walks(&self) -> u64 {
         self.walks.load(Ordering::Relaxed)
+    }
+
+    /// The facts computed for one candidate tree, under `key`, moved to
+    /// the front (R3.18). A key is the symbol store's generation when the
+    /// facts started, so a store write during them misses.
+    pub fn cached_selection(&self, key: &str) -> Option<Arc<Cached>> {
+        let mut cache = self
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = cache.iter().position(|(k, _)| k == key)?;
+        let entry = cache.remove(at).unwrap_or_else(|| unreachable!());
+        let facts = Arc::clone(&entry.1);
+        cache.push_front(entry);
+        Some(facts)
+    }
+
+    /// Caches one candidate tree's facts under `key`, dropping the oldest
+    /// past [`SELECTION_CACHE_ENTRIES`].
+    pub fn cache_selection(&self, key: String, facts: Arc<Cached>) {
+        let mut cache = self
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|(k, _)| *k != key);
+        cache.push_front((key, facts));
+        cache.truncate(SELECTION_CACHE_ENTRIES);
+    }
+
+    /// Counts one candidate tree's computed facts (R3.18): what a cache hit
+    /// does not add to.
+    pub(crate) fn count_selection(&self) {
+        self.selections_computed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many candidate trees' facts this daemon has computed (R3.18).
+    pub fn selections_computed(&self) -> u64 {
+        self.selections_computed.load(Ordering::Relaxed)
+    }
+
+    /// How long a judgment waits for the judged tree's symbol index
+    /// (R3.18).
+    pub fn select_wait(&self) -> Duration {
+        Duration::from_millis(self.select_wait.load(Ordering::Relaxed))
+    }
+
+    /// Sets [`Policies::select_wait`]. Only tests call it.
+    #[doc(hidden)]
+    pub fn set_select_wait(&self, wait: Duration) {
+        self.select_wait.store(
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 }

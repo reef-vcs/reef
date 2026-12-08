@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 use reef_api::v1::{self, EvaluatePolicyRequest, ReadFileRequest};
 use reef_policy::{
-    Case, ConflictDecision, Decision, Diagnostic, EarlierRule, EarlierVersion, Evaluation,
-    InputSummary, Need, Policy, RuleKind, RuleResult, SignoffNeed, Status, Transferred, Unbound,
-    VerifiedSigner,
+    AffectedTarget, CachedTree, Case, ConflictDecision, Decision, Diagnostic, EarlierRule,
+    EarlierVersion, Evaluation, InputSummary, Need, Policy, RuleKind, RuleResult, Selection,
+    SignoffNeed, Status, Transferred, Unbound, VerifiedSigner,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -406,53 +406,19 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
                 rule.failed.len() - MAX_NEED_LINES
             )?;
         }
-        for transferred in &rule.transferred {
-            let target = if transferred.target.is_empty() {
-                String::new()
-            } else {
-                format!(":{}", transferred.target)
-            };
-            match transferred.from.as_str() {
-                "unaffected" => writeln!(
-                    w,
-                    "  reused: {}{target} from {} {} ({})",
-                    transferred.kind,
-                    transferred.relation,
-                    short(&transferred.commit),
-                    transferred.rule
-                )?,
-                "submitted" => writeln!(
-                    w,
-                    "  transferred: {}{target} from the submitted tree {} ({})",
-                    transferred.kind,
-                    short(&transferred.tree),
-                    transferred.rule
-                )?,
-                "earlier" => writeln!(
-                    w,
-                    "  transferred: {}{target} from earlier {}, {} ({})",
-                    transferred.kind,
-                    short(&transferred.commit),
-                    transferred.edit,
-                    transferred.rule
-                )?,
-                // An evaluation stored before revision 65 has no `from`.
-                _ if transferred.commit.is_empty() => writeln!(
-                    w,
-                    "  transferred: {}{target} from the submitted tree {} ({})",
-                    transferred.kind,
-                    short(&transferred.tree),
-                    transferred.rule
-                )?,
-                _ => writeln!(
-                    w,
-                    "  transferred: {}{target} from earlier {}, {} ({})",
-                    transferred.kind,
-                    short(&transferred.commit),
-                    transferred.edit,
-                    transferred.rule
-                )?,
-            }
+        for transferred in rule
+            .transferred
+            .iter()
+            .filter(|transferred| transferred.from != "unaffected")
+        {
+            writeln!(w, "{}", transferred_line(transferred))?;
+        }
+        let (reused, more) = reused_lines(rule.transferred.iter());
+        for line in &reused {
+            writeln!(w, "  reused: {line}")?;
+        }
+        if more > 0 {
+            writeln!(w, "  ... {more} more reused")?;
         }
         if let Some(signoff) = &rule.signoff
             && signoff.have < signoff.count
@@ -499,11 +465,207 @@ pub(crate) fn render_rules(w: &mut dyn Write, evaluation: &Evaluation) -> io::Re
         )?;
     }
     render_earlier(w, evaluation)?;
+    render_cached(w, evaluation)?;
     render_unbound(w, evaluation)?;
     for diagnostic in &evaluation.diagnostics {
         writeln!(w, "warning: {diagnostic}")?;
     }
     Ok(())
+}
+
+/// The most pairs one `reused:` line names before the rest are counted
+/// (R3.18): enough to see what was reused, short enough to read.
+const MAX_REUSED_PAIRS: usize = 10;
+
+/// One `transferred:` line: from the submitted tree (R3.15), an earlier
+/// version (R3.48), or one stored before revision 66, which has no `from`
+/// and reads by `commit` (empty: submitted, set: earlier).
+fn transferred_line(transferred: &Transferred) -> String {
+    let target = if transferred.target.is_empty() {
+        String::new()
+    } else {
+        format!(":{}", transferred.target)
+    };
+    match transferred.from.as_str() {
+        "submitted" => format!(
+            "  transferred: {}{target} from the submitted tree {} ({})",
+            transferred.kind,
+            short(&transferred.tree),
+            transferred.rule
+        ),
+        "earlier" => format!(
+            "  transferred: {}{target} from earlier {}, {} ({})",
+            transferred.kind,
+            short(&transferred.commit),
+            transferred.edit,
+            transferred.rule
+        ),
+        // An evaluation stored before revision 66 has no `from`.
+        _ if transferred.commit.is_empty() => format!(
+            "  transferred: {}{target} from the submitted tree {} ({})",
+            transferred.kind,
+            short(&transferred.tree),
+            transferred.rule
+        ),
+        _ => format!(
+            "  transferred: {}{target} from earlier {}, {} ({})",
+            transferred.kind,
+            short(&transferred.commit),
+            transferred.edit,
+            transferred.rule
+        ),
+    }
+}
+
+/// The pairs a rule reused from a related tree (R3.18), grouped by the tree
+/// and rule they came from: `test:crates/b, test:crates/c from parent
+/// 1a2b3c4d5e6f (unaffected-crates)`. At most [`MAX_REUSED_PAIRS`] pairs are
+/// named; the rest are counted.
+pub(crate) fn reused_lines<'a>(
+    transferred: impl IntoIterator<Item = &'a Transferred>,
+) -> (Vec<String>, i64) {
+    type Group<'a> = ((&'a str, &'a str, &'a str), Vec<String>);
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for transferred in transferred
+        .into_iter()
+        .filter(|transferred| transferred.from == "unaffected")
+    {
+        let name = if transferred.target.is_empty() {
+            transferred.kind.clone()
+        } else {
+            format!("{}:{}", transferred.kind, transferred.target)
+        };
+        match groups.last_mut() {
+            Some(((relation, commit, rule), names))
+                if *relation == transferred.relation.as_str()
+                    && *commit == transferred.commit.as_str()
+                    && *rule == transferred.rule.as_str() =>
+            {
+                names.push(name);
+            }
+            _ => groups.push((
+                (
+                    transferred.relation.as_str(),
+                    transferred.commit.as_str(),
+                    transferred.rule.as_str(),
+                ),
+                vec![name],
+            )),
+        }
+    }
+    let mut lines = Vec::new();
+    let mut named = 0usize;
+    let mut more = 0i64;
+    for ((relation, commit, rule), names) in groups {
+        let room = MAX_REUSED_PAIRS.saturating_sub(named);
+        let taken = names.len().min(room);
+        more += i64::try_from(names.len() - taken).unwrap_or(i64::MAX);
+        if taken == 0 {
+            continue;
+        }
+        named += taken;
+        lines.push(format!(
+            "{} from {relation} {} ({rule})",
+            names[..taken].join(", "),
+            short(commit)
+        ));
+    }
+    (lines, more)
+}
+
+/// One line per related tree an evaluation was offered (R3.18), and what
+/// each rule and kind made of its checks: how many targets run and which,
+/// with why, or why every target does.
+pub(crate) fn render_cached(w: &mut dyn Write, evaluation: &Evaluation) -> io::Result<()> {
+    for tree in &evaluation.cached {
+        for selection in &tree.selections {
+            writeln!(w, "{}", selection_line(tree, selection))?;
+        }
+    }
+    Ok(())
+}
+
+/// The words for why every target of a kind is affected.
+fn full_words(tree: &CachedTree, selection: &Selection) -> String {
+    match selection.full.as_str() {
+        "unread" => "the trees could not be compared whole".to_owned(),
+        "unchanged" => format!(
+            "{} changed, which the rule's unchanged names",
+            selection.path
+        ),
+        "outside" => format!("{} is in no target", selection.path),
+        "whole" => format!(
+            "{} is checked whole and {} changed",
+            selection.kind, selection.path
+        ),
+        "not_indexed" => format!(
+            "the symbol index has not indexed this tree yet (`reef symbols index -r {}`)",
+            short(&tree.commit)
+        ),
+        "disabled" => "the symbol index is off".to_owned(),
+        "too_many_files" => "more than 1,000 files differ".to_owned(),
+        "capped" => "a changed name has more call sites than Reef reads".to_owned(),
+        "failed" => "the symbol index failed (see the daemon log)".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// The words for why one target is affected: `crates/a (touched
+/// crates/a/src/lib.rs)`, `crates/c (calls helper_b)`, `crates/c (uses
+/// crates/b)`.
+fn affected_words(affected: &AffectedTarget) -> String {
+    let why = match affected.why.as_str() {
+        "path" => format!("touched {}", affected.via),
+        "calls" => format!("calls {}", affected.via),
+        "uses" => format!("uses {}", affected.via),
+        other => format!("{other} {}", affected.via),
+    };
+    format!("{} ({why})", affected.target)
+}
+
+/// `cached parent 1a2b3c4d5e6f: unaffected-crates test runs 1 of 3 targets:
+/// crates/a (touched crates/a/src/lib.rs)`, or why every target runs, or
+/// that the rule does not apply, with `(report: would reuse 2)` in report
+/// mode.
+fn selection_line(tree: &CachedTree, selection: &Selection) -> String {
+    let head = format!(
+        "cached {} {}: {} {}",
+        tree.relation,
+        short(&tree.commit),
+        selection.rule,
+        selection.kind
+    );
+    let report = if selection.mode == "report" {
+        format!(" (report: would reuse {})", selection.reused)
+    } else {
+        String::new()
+    };
+    if !selection.applies {
+        return format!("{head} does not apply ({})", selection.why);
+    }
+    if !selection.full.is_empty() {
+        return format!(
+            "{head} runs every target: {}{report}",
+            full_words(tree, selection)
+        );
+    }
+    let listed = i64::try_from(selection.affected.len()).unwrap_or(i64::MAX);
+    let more = (selection.affected_total - listed).max(0);
+    let names: Vec<String> = selection.affected.iter().map(affected_words).collect();
+    let listed_names = if names.is_empty() {
+        String::new()
+    } else {
+        let rest = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
+        format!(": {}{rest}", names.join(", "))
+    };
+    format!(
+        "{head} runs {} of {} targets{listed_names}{report}",
+        selection.affected_total, selection.targets_total
+    )
 }
 
 /// One line per earlier version of the change (R3.48), and what each
@@ -918,10 +1080,10 @@ fn rule_of(rule: &v1::PolicyRuleResult) -> RuleResult {
                 evidence_id: t.evidence_id.clone(),
                 tree: t.tree_id.clone(),
                 rule: t.rule.clone(),
-                from: String::new(),
+                from: t.from.clone(),
                 commit: t.commit_id.clone(),
                 edit: t.edit.clone(),
-                relation: String::new(),
+                relation: t.relation.clone(),
             })
             .collect(),
     }
@@ -982,7 +1144,40 @@ pub(crate) fn evaluation_of(message: &v1::PolicyEvaluation) -> Evaluation {
                     .collect(),
             })
             .collect(),
-        cached: Vec::new(),
+        cached: message
+            .cached
+            .iter()
+            .map(|tree| CachedTree {
+                commit: tree.commit_id.clone(),
+                tree: tree.tree_id.clone(),
+                relation: tree.relation.clone(),
+                selections: tree
+                    .selections
+                    .iter()
+                    .map(|selection| Selection {
+                        rule: selection.rule.clone(),
+                        kind: selection.kind.clone(),
+                        mode: selection.mode.clone(),
+                        applies: selection.applies,
+                        why: selection.why.clone(),
+                        full: selection.full.clone(),
+                        path: selection.path.clone(),
+                        targets_total: i64::from(selection.targets_total),
+                        affected: selection
+                            .affected
+                            .iter()
+                            .map(|affected| AffectedTarget {
+                                target: affected.target.clone(),
+                                why: affected.why.clone(),
+                                via: affected.via.clone(),
+                            })
+                            .collect(),
+                        affected_total: i64::from(selection.affected_total),
+                        reused: i64::from(selection.reused),
+                    })
+                    .collect(),
+            })
+            .collect(),
         unbound: message
             .unbound
             .iter()
@@ -1716,6 +1911,199 @@ mod tests {
         );
         assert!(!text.contains("from earlier"), "{text}");
         assert!(!text.contains("from the submitted tree"), "{text}");
+    }
+
+    // 31: the conversion carries `from` and `relation`, and a rule's reused
+    // pairs print with the tree and rule they came from.
+    #[test]
+    fn a_reused_pair_prints_its_relation_and_tree() {
+        let parent = "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d";
+        let pair = |target: &str| v1::PolicyTransferredEvidence {
+            kind: "test".to_owned(),
+            target: target.to_owned(),
+            evidence_id: format!("e-{target}"),
+            tree_id: "c1".to_owned(),
+            rule: "unaffected-crates".to_owned(),
+            commit_id: parent.to_owned(),
+            from: "unaffected".to_owned(),
+            relation: "parent".to_owned(),
+            ..v1::PolicyTransferredEvidence::default()
+        };
+        let message = v1::PolicyEvaluation {
+            rules: vec![v1::PolicyRuleResult {
+                name: "checks".to_owned(),
+                kind: v1::PolicyRuleKind::Require.into(),
+                status: v1::PolicyRuleStatus::Unsatisfied.into(),
+                transferred: vec![pair("crates/b"), pair("crates/c")],
+                ..v1::PolicyRuleResult::default()
+            }],
+            ..v1::PolicyEvaluation::default()
+        };
+        let evaluation = evaluation_of(&message);
+        assert_eq!(evaluation.rules[0].transferred[0].from, "unaffected");
+        assert_eq!(evaluation.rules[0].transferred[0].relation, "parent");
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.lines().any(|line| line
+                == "  reused: test:crates/b, test:crates/c from parent 1a2b3c4d5e6f (unaffected-crates)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_long_reused_list_is_cut() {
+        let mut evaluation = unsatisfied(Vec::new(), Vec::new());
+        evaluation.rules[0].transferred = (0..12)
+            .map(|index| Transferred {
+                kind: "test".to_owned(),
+                target: format!("crates/c{index:02}"),
+                evidence_id: format!("e{index}"),
+                tree: "c1".to_owned(),
+                rule: "unaffected-crates".to_owned(),
+                from: "unaffected".to_owned(),
+                commit: "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d".to_owned(),
+                edit: String::new(),
+                relation: "parent".to_owned(),
+            })
+            .collect();
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("test:crates/c00, test:crates/c01"), "{text}");
+        assert!(!text.contains("crates/c10"), "{text}");
+        assert!(text.contains("  ... 2 more reused"), "{text}");
+    }
+
+    /// A selection as an evaluation's cached tree carries one.
+    fn cached_selection(full: &str, path: &str) -> Selection {
+        Selection {
+            rule: "unaffected-crates".to_owned(),
+            kind: "test".to_owned(),
+            mode: "enforce".to_owned(),
+            applies: true,
+            why: String::new(),
+            full: full.to_owned(),
+            path: path.to_owned(),
+            targets_total: 3,
+            affected: Vec::new(),
+            affected_total: 0,
+            reused: 0,
+        }
+    }
+
+    fn cached_at(target: &str, why: &str, via: &str) -> AffectedTarget {
+        AffectedTarget {
+            target: target.to_owned(),
+            why: why.to_owned(),
+            via: via.to_owned(),
+        }
+    }
+
+    /// An evaluation offering `parent 1a2b3c4d5e6f` with `selections`.
+    fn cached_tree(selections: Vec<Selection>) -> Evaluation {
+        let mut evaluation = unsatisfied(Vec::new(), Vec::new());
+        evaluation.cached = vec![CachedTree {
+            commit: "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d".to_owned(),
+            tree: "c1".to_owned(),
+            relation: "parent".to_owned(),
+            selections,
+        }];
+        evaluation
+    }
+
+    // 31: a narrowed selection names the targets that run and why, the rest
+    // are counted, report mode says "would reuse", and a rule that does not
+    // apply says so.
+    #[test]
+    fn renders_a_cached_selection() {
+        let many = (0..20)
+            .map(|index| {
+                cached_at(
+                    &format!("crates/t{index:02}"),
+                    "path",
+                    &format!("crates/t{index:02}/src/lib.rs"),
+                )
+            })
+            .collect();
+        let evaluation = cached_tree(vec![
+            Selection {
+                affected: vec![
+                    cached_at("crates/a", "path", "crates/a/src/lib.rs"),
+                    cached_at("crates/c", "calls", "helper_b"),
+                    cached_at("crates/d", "uses", "crates/a"),
+                ],
+                affected_total: 3,
+                ..cached_selection("", "")
+            },
+            Selection {
+                targets_total: 30,
+                affected: many,
+                affected_total: 22,
+                ..cached_selection("", "")
+            },
+            Selection {
+                mode: "report".to_owned(),
+                affected: vec![cached_at("crates/a", "path", "crates/a/src/lib.rs")],
+                affected_total: 1,
+                reused: 2,
+                ..cached_selection("", "")
+            },
+            Selection {
+                applies: false,
+                why: "condition".to_owned(),
+                ..cached_selection("", "")
+            },
+        ]);
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for line in [
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs 3 of 3 targets: crates/a (touched crates/a/src/lib.rs), crates/c (calls helper_b), crates/d (uses crates/a)",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs 1 of 3 targets: crates/a (touched crates/a/src/lib.rs) (report: would reuse 2)",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test does not apply (condition)",
+        ] {
+            assert!(text.lines().any(|got| got == line), "{line:?} in\n{text}");
+        }
+        assert!(
+            text.lines().any(
+                |line| line.ends_with("crates/t19 (touched crates/t19/src/lib.rs), and 2 more")
+            ),
+            "{text}"
+        );
+    }
+
+    // 31: every reason the whole kind is affected.
+    #[test]
+    fn renders_every_full_reason() {
+        let evaluation = cached_tree(vec![
+            cached_selection("unread", ""),
+            cached_selection("unchanged", "Cargo.lock"),
+            cached_selection("outside", "scripts/x.sh"),
+            cached_selection("whole", "crates/a/src/lib.rs"),
+            cached_selection("not_indexed", ""),
+            cached_selection("disabled", ""),
+            cached_selection("too_many_files", ""),
+            cached_selection("capped", ""),
+            cached_selection("failed", ""),
+        ]);
+        let mut out = Vec::new();
+        render_rules(&mut out, &evaluation).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for line in [
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: the trees could not be compared whole",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: Cargo.lock changed, which the rule's unchanged names",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: scripts/x.sh is in no target",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: test is checked whole and crates/a/src/lib.rs changed",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: the symbol index has not indexed this tree yet (`reef symbols index -r 1a2b3c4d5e6f`)",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: the symbol index is off",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: more than 1,000 files differ",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: a changed name has more call sites than Reef reads",
+            "cached parent 1a2b3c4d5e6f: unaffected-crates test runs every target: the symbol index failed (see the daemon log)",
+        ] {
+            assert!(text.lines().any(|got| got == line), "{line:?} in\n{text}");
+        }
     }
 
     // #477 test 13: a person's pass on the tree that did not count, per

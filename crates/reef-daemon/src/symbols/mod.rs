@@ -23,6 +23,7 @@ pub(crate) mod diff;
 pub(crate) mod gc;
 pub(crate) mod index;
 pub(crate) mod query;
+pub(crate) mod select;
 pub mod store;
 pub(crate) mod upload;
 

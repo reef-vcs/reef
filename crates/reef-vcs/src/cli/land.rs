@@ -23,7 +23,7 @@ use serde::Serialize;
 use super::advice::AdviceCtx;
 use super::changes::short;
 use super::out::{TextRender, TextRow, block};
-use super::policy::{PolicySource, evaluation_of, render_earlier, render_rules};
+use super::policy::{PolicySource, evaluation_of, render_earlier, render_rules, reused_lines};
 use super::proposal::{ActorArg, declared_actor};
 use super::scope::{self, ScopeArgs};
 use super::{CliError, Ctx};
@@ -204,8 +204,12 @@ pub(crate) struct LandedChange {
     pub(crate) change_id_reverse_hex: String,
     /// The commit it was queued at: the one judged.
     pub(crate) queued_commit_id: String,
+    /// That commit's tree.
+    pub(crate) queued_tree_id: String,
     /// The commit now on the destination; `null` unless it landed.
     pub(crate) landed_commit_id: Option<String>,
+    /// Its tree on the destination; `null` unless it landed.
+    pub(crate) landed_tree_id: Option<String>,
     /// Whether it was rebased onto the destination.
     pub(crate) rebased: bool,
     /// Paths both the change and the destination changed since its parents.
@@ -563,7 +567,9 @@ pub(crate) fn landing_of(message: &v1::Landing) -> Landing {
                 change_id: change.change_id.clone(),
                 change_id_reverse_hex: reverse_hex(&change.change_id),
                 queued_commit_id: change.queued_commit_id.clone(),
+                queued_tree_id: change.queued_tree_id.clone(),
                 landed_commit_id: some(&change.landed_commit_id),
+                landed_tree_id: some(&change.landed_tree_id),
                 rebased: change.rebased,
                 overlap: change.overlap.clone(),
                 overlap_total: change.overlap_total,
@@ -1005,7 +1011,12 @@ impl TextRender for Landing {
             let Some(evaluation) = &change.tested_evaluation else {
                 continue;
             };
-            for t in evaluation.rules.iter().flat_map(|rule| &rule.transferred) {
+            for t in evaluation
+                .rules
+                .iter()
+                .flat_map(|rule| &rule.transferred)
+                .filter(|t| t.from != "unaffected")
+            {
                 let target = if t.target.is_empty() {
                     String::new()
                 } else {
@@ -1027,6 +1038,33 @@ impl TextRender for Landing {
                     short(&tree)
                 ),
             ));
+        }
+        // A pair reused from a related tree (R3.18) is not a transfer: it
+        // stays on its own tree, and the tested evaluation and the gate's
+        // each say so (R3.18).
+        for change in &self.changes {
+            for (label, evaluation) in [
+                ("reused", change.tested_evaluation.as_ref()),
+                ("reused at the gate", change.evaluation.as_ref()),
+            ] {
+                let Some(evaluation) = evaluation else {
+                    continue;
+                };
+                let (lines, more) = reused_lines(
+                    evaluation
+                        .rules
+                        .iter()
+                        .flat_map(|rule| rule.transferred.iter()),
+                );
+                if lines.is_empty() && more == 0 {
+                    continue;
+                }
+                let mut text = lines.join(", ");
+                if more > 0 {
+                    text = format!("{text}, and {more} more");
+                }
+                pairs.push((label, text));
+            }
         }
         if let Some(batch) = &self.batch_id {
             let position = self
@@ -1448,6 +1486,59 @@ mod tests {
         let evaluation = landing.changes[0].tested_evaluation.as_ref().unwrap();
         let json = serde_json::to_string(evaluation).unwrap();
         assert!(json.contains("\"transferred\""), "{json}");
+    }
+
+    // 30: an `unaffected` pair prints as reused, from its related tree, and
+    // never as "from the submitted tree"; R3.15's line is unchanged.
+    #[test]
+    fn an_unaffected_pair_prints_reused() {
+        let tested = "24e853a656d18e6a56efc15c600e50f10a87fe66";
+        let parent = "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d";
+        let reused = |target: &str| v1::PolicyTransferredEvidence {
+            kind: "test".to_owned(),
+            target: target.to_owned(),
+            tree_id: "8f2c0b7d5e4a39182736455463728190a1b2c3d4".to_owned(),
+            rule: "unaffected-crates".to_owned(),
+            commit_id: parent.to_owned(),
+            from: "unaffected".to_owned(),
+            relation: "parent".to_owned(),
+            ..v1::PolicyTransferredEvidence::default()
+        };
+        let evaluation = |transferred| v1::PolicyEvaluation {
+            rules: vec![v1::PolicyRuleResult {
+                name: "checks".to_owned(),
+                kind: v1::PolicyRuleKind::Require.into(),
+                status: v1::PolicyRuleStatus::Satisfied.into(),
+                transferred,
+                ..v1::PolicyRuleResult::default()
+            }],
+            ..v1::PolicyEvaluation::default()
+        };
+        let landing = landing_of(&v1::Landing {
+            id: "lnd_0000000000000001".to_owned(),
+            destination: "main".to_owned(),
+            outcome: v1::LandingOutcome::Landed.into(),
+            changes: vec![v1::LandedChange {
+                change_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                tested_tree_id: tested.to_owned(),
+                tested_evaluation: Some(evaluation(vec![reused("crates/b")])),
+                evaluation: Some(evaluation(vec![reused("crates/c")])),
+                ..v1::LandedChange::default()
+            }],
+            ..v1::Landing::default()
+        });
+        let mut text = Vec::new();
+        landing.render(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        for line in [
+            "reused:",
+            "test:crates/b from parent 1a2b3c4d5e6f (unaffected-crates)",
+            "reused at the gate:",
+            "test:crates/c from parent 1a2b3c4d5e6f (unaffected-crates)",
+        ] {
+            assert!(text.contains(line), "{line:?} in\n{text}");
+        }
+        assert!(!text.contains("from the submitted tree"), "{text}");
     }
 
     #[test]

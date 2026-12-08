@@ -76,6 +76,11 @@ fn short(change: &str) -> String {
     json::reverse_hex(change).chars().take(12).collect()
 }
 
+/// A tree id, whose hex is not reversed as a change's is.
+fn short_tree(tree: &str) -> &str {
+    &tree[..tree.len().min(12)]
+}
+
 /// One span, in JSON.
 #[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct Span {
@@ -540,10 +545,45 @@ impl TextRender for Explained {
                 writeln!(w, "  evidence: none pinned")?;
             } else {
                 writeln!(w, "  evidence:")?;
+                // The change's own trees: an object about another tree was
+                // reused from it (R3.18), not given on this change.
+                let own_trees: Vec<&str> = change
+                    .landing
+                    .as_ref()
+                    .map(|landing| {
+                        landing
+                            .changes
+                            .iter()
+                            .flat_map(|landed| {
+                                [
+                                    Some(landed.queued_tree_id.as_str()),
+                                    landed.tested_tree_id.as_deref(),
+                                    landed.landed_tree_id.as_deref(),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .filter(|tree| !tree.is_empty())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 for evidence in &change.evidence {
+                    let target = evidence
+                        .target
+                        .as_deref()
+                        .filter(|target| !target.is_empty())
+                        .map(|target| format!("{target} "))
+                        .unwrap_or_default();
+                    let reused = if evidence.tree_id.is_empty()
+                        || own_trees.contains(&evidence.tree_id.as_str())
+                    {
+                        String::new()
+                    } else {
+                        format!("  reused from tree {}", short_tree(&evidence.tree_id))
+                    };
                     writeln!(
                         w,
-                        "    {} {} {}",
+                        "    {} {target}{} {}{reused}",
                         evidence.kind,
                         evidence.result.as_deref().unwrap_or(""),
                         evidence
@@ -783,4 +823,74 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             .note("reef: more changes touched it; raise --limit or narrow with --since");
     }
     ctx.out.object_with(&answer.explained, BriefExplained::of)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 32: an evidence line names its target, and an object about a tree
+    // other than the change's queued, tested or landed tree says the tree it
+    // was reused from.
+    #[test]
+    fn evidence_names_its_target_and_reused_tree() {
+        let queued = "1111111111111111111111111111111111111111";
+        let tested = "2222222222222222222222222222222222222222";
+        let landed = "3333333333333333333333333333333333333333";
+        let parent = "8f2c0b7d5e4a39182736455463728190a1b2c3d4";
+        let evidence = |tree: &str, target: &str| v1::Evidence {
+            evidence_id: format!("e-{target}"),
+            tree_id: tree.to_owned(),
+            kind: "test".to_owned(),
+            result: v1::EvidenceResult::Pass.into(),
+            target: target.to_owned(),
+            identity: Some(v1::KeyIdentity {
+                key: Some(v1::SessionKey {
+                    identity: "ci".to_owned(),
+                    ..v1::SessionKey::default()
+                }),
+                ..v1::KeyIdentity::default()
+            }),
+            ..v1::Evidence::default()
+        };
+        let message = v1::ChangeExplanation {
+            change_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            commit_id: "4444444444444444444444444444444444444444".to_owned(),
+            outcome: v1::ChangeOutcome::Landed.into(),
+            provenance: Some(v1::ConflictSideProvenance::default()),
+            landing: Some(v1::Landing {
+                changes: vec![v1::LandedChange {
+                    change_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    queued_tree_id: queued.to_owned(),
+                    tested_tree_id: tested.to_owned(),
+                    landed_tree_id: landed.to_owned(),
+                    ..v1::LandedChange::default()
+                }],
+                ..v1::Landing::default()
+            }),
+            evidence: vec![evidence(tested, "crates/a"), evidence(parent, "crates/b")],
+            ..v1::ChangeExplanation::default()
+        };
+        let explained = Explained {
+            commit_id: None,
+            path: None,
+            line_count: None,
+            spans: Vec::new(),
+            spans_truncated: false,
+            symbol: None,
+            changes: vec![explanation_of(&message, Vec::new())],
+            changes_total: 1,
+            coverage: None,
+            at_operation: None,
+        };
+        let mut out = Vec::new();
+        explained.render(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for line in [
+            "    test crates/a pass ci",
+            "    test crates/b pass ci  reused from tree 8f2c0b7d5e4a",
+        ] {
+            assert!(text.lines().any(|got| got == line), "{line:?} in\n{text}");
+        }
+    }
 }

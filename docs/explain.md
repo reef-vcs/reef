@@ -30,6 +30,8 @@ Each change's answer joins what Reef recorded, which no single store holds:
 
 A record whose signature does not verify never names an instruction: a record that does not verify never speaks for a side. A comment found by hash is a **match of declared hashes**, not proof: the client declares the hash into provenance, and Reef never verifies the declaration. A prompt a person gave a harness is never in Reef, so its instruction has no text (S-319, S-320).
 
+An evidence line names its target, when it has one, and an object about a tree other than the change's queued, tested or landed tree ends `reused from tree 1a2b3c4d5e6f`: the landing counted a trusted verdict from a related tree for the targets the change cannot affect ([policy](policy.md#unaffected-targets), R3.18). The JSON answer already carries `tree_id` and `target`.
+
 An abandoned change and an id Reef never saw look the same from here: neither has a visible commit, so both are explained as `ABANDONED` from whatever records Reef holds (none, for an unknown id).
 
 ## A worked example

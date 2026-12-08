@@ -9,6 +9,7 @@
 //! landings with the same reads, in [`simulate`]. The `targets` module reads
 //! and caches each policy's `[targets]` sets on a tree.
 
+pub(crate) mod cached;
 pub(crate) mod earlier;
 pub mod simulate;
 mod targets;
@@ -1208,6 +1209,8 @@ pub(crate) fn evaluation_message(evaluation: &Evaluation) -> v1::PolicyEvaluatio
                         rule: t.rule.clone(),
                         commit_id: t.commit.clone(),
                         edit: t.edit.clone(),
+                        from: t.from.clone(),
+                        relation: t.relation.clone(),
                     })
                     .collect(),
             })
@@ -1268,6 +1271,40 @@ pub(crate) fn evaluation_message(evaluation: &Evaluation) -> v1::PolicyEvaluatio
             })
             .collect(),
         unbound_total: count(evaluation.unbound_total),
+        cached: evaluation
+            .cached
+            .iter()
+            .map(|tree| v1::PolicyCachedTree {
+                commit_id: tree.commit.clone(),
+                tree_id: tree.tree.clone(),
+                relation: tree.relation.clone(),
+                selections: tree
+                    .selections
+                    .iter()
+                    .map(|selection| v1::PolicySelection {
+                        rule: selection.rule.clone(),
+                        kind: selection.kind.clone(),
+                        mode: selection.mode.clone(),
+                        applies: selection.applies,
+                        why: selection.why.clone(),
+                        full: selection.full.clone(),
+                        path: selection.path.clone(),
+                        targets_total: count(selection.targets_total),
+                        affected: selection
+                            .affected
+                            .iter()
+                            .map(|target| v1::PolicyAffectedTarget {
+                                target: target.target.clone(),
+                                why: target.why.clone(),
+                                via: target.via.clone(),
+                            })
+                            .collect(),
+                        affected_total: count(selection.affected_total),
+                        reused: count(selection.reused),
+                    })
+                    .collect(),
+            })
+            .collect(),
         ..v1::PolicyEvaluation::default()
     }
 }
@@ -1375,12 +1412,6 @@ impl PolicyService for PolicyHandler {
         if request.stack {
             return evaluate_stack(state, request, agent).await;
         }
-        // Owned, and moved into the blocking task below: a caller that goes
-        // away does not free the turn while its evaluation still runs.
-        let turn = Arc::clone(&state.policy.turns)
-            .acquire_owned()
-            .await
-            .map_err(|error| status(PolicyError::Task(error.to_string())))?;
         let target = target(state, &request.repo, &request.workspace)?;
         let revision = match request.revision.trim() {
             "" if target.workspace.is_some() => "@".to_owned(),
@@ -1508,6 +1539,34 @@ impl PolicyService for PolicyHandler {
         } else {
             Vec::new()
         };
+        // R3.18: the trees a check may be reused from. `EvaluatePolicy`
+        // offers the change's parents and versions, and the policy
+        // revision's commit as `destination`; an older operation offers
+        // none.
+        let cached = if at_head {
+            match read.tree_id.as_deref() {
+                Some(tree) => {
+                    cached::offer(
+                        state,
+                        &cached::Offer {
+                            repo: repo_id,
+                            policy: target_bytes,
+                            commit: &read.change.commit,
+                            tree,
+                            change: Some(&read.change.id),
+                            destination: None,
+                            destination_commit: Some(source_commit.as_str()),
+                            extra: &[],
+                            wait: state.symbols.call_site_wait(),
+                        },
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         let state = Arc::clone(&self.state);
         let request_policy = request.policy.clone();
         let include_input = request.include_input;
@@ -1529,6 +1588,14 @@ impl PolicyService for PolicyHandler {
                 entry
             }],
         };
+        // Owned, and moved into the blocking task below: a caller that goes
+        // away does not free the turn while its evaluation still runs. The
+        // cached trees above are read before it, since they may wait for
+        // the symbol index (R3.18, S-374).
+        let turn = Arc::clone(&self.state.policy.turns)
+            .acquire_owned()
+            .await
+            .map_err(|error| status(PolicyError::Task(error.to_string())))?;
         let evaluation = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let input = Input {
@@ -1543,7 +1610,7 @@ impl PolicyService for PolicyHandler {
                 stack,
                 transfer: reef_policy::Transfer::default(),
                 earlier,
-                cached: Vec::new(),
+                cached,
                 targets,
                 budget,
                 behavior_base: base.map(|base| base.tree).unwrap_or_default(),

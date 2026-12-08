@@ -12,6 +12,7 @@ import {
   SymbolCoverage,
 } from "../gen/reef/api/v1/diff_pb";
 import { LandChangeResponseSchema, LandingOutcome } from "../gen/reef/api/v1/landing_pb";
+import { PolicyRuleResultSchema } from "../gen/reef/api/v1/policy_pb";
 import {
   ChangeTransitionSchema,
   DependencyEvent,
@@ -29,7 +30,13 @@ import {
 import { diffFiles, nest } from "./proposal-diff";
 import { estimateWords } from "./ProposalComments";
 import { hunkLines } from "./ProposalDiff";
-import { automaticWords, heldWords, needWords, transitionWords } from "./proposal-words";
+import {
+  automaticWords,
+  heldWords,
+  needWords,
+  ruleCarriedWords,
+  transitionWords,
+} from "./proposal-words";
 
 const symbol = (name: string, enclosing = "", kind = SymbolChangeKind.CHANGED) =>
   create(SymbolChangeSchema, {
@@ -246,5 +253,42 @@ describe("a need in words", () => {
     expect(needWords({ kind: "signoff", target: "" })).toBe("a sign-off");
     expect(needWords({ kind: "rule", target: "no-vendor" })).toBe("no-vendor to pass");
     expect(needWords({ kind: "test", target: "src/lib.rs" })).toBe("test of src/lib.rs");
+  });
+});
+
+describe("what a rule carried", () => {
+  // 34: a pair reused from a related tree (R3.18) is not carried from an
+  // earlier version.
+  it("never shows a reused pair as carried", () => {
+    const rule = create(PolicyRuleResultSchema, {
+      transferred: [
+        {
+          evidenceId: "e1",
+          kind: "test",
+          commitId: "9f8e7d6c".repeat(5),
+          from: "unaffected",
+          relation: "parent",
+        },
+        {
+          evidenceId: "e2",
+          kind: "signoff",
+          commitId: "1a2b3c4d".repeat(5),
+          edit: "rebased",
+          from: "earlier",
+        },
+      ],
+    });
+    expect(ruleCarriedWords(rule)).toBe(" · carried from an earlier version: signoff (rebased)");
+    const reuseOnly = create(PolicyRuleResultSchema, {
+      transferred: [
+        {
+          evidenceId: "e1",
+          kind: "test",
+          commitId: "9f8e7d6c".repeat(5),
+          from: "unaffected",
+        },
+      ],
+    });
+    expect(ruleCarriedWords(reuseOnly)).toBe("");
   });
 });

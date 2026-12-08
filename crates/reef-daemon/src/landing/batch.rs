@@ -110,6 +110,10 @@ pub(crate) struct Settings {
     loaded: Option<Arc<Loaded>>,
     /// The destination's policy when it has `[[transfer]]` rules (R3.15).
     transfer: Option<Arc<Policy>>,
+    /// Whether the destination's policy reuses checks for unaffected
+    /// targets (R3.18): the trial commit is then written before the first
+    /// round, so a judgment has a commit to index and compare.
+    unaffected: bool,
     /// The destination's head the policy was read at.
     pub(crate) commit: Option<String>,
     sha256: Option<String>,
@@ -174,6 +178,7 @@ impl Member {
             stack: self.stack.clone(),
             transfer: None,
             budget: false,
+            cached: Vec::new(),
         }
     }
 }
@@ -199,6 +204,10 @@ struct Formed {
     pushes: bool,
     /// The destination's policy when it has `[[transfer]]` rules (R3.15).
     transfer: Option<Arc<Policy>>,
+    /// Whether the destination's policy reuses checks for unaffected
+    /// targets (R3.18): the trial commit is then written before the first
+    /// round, so a judgment has a commit to index and compare.
+    unaffected: bool,
 }
 
 impl Formed {
@@ -375,6 +384,7 @@ pub(crate) async fn settings(
         wait: Duration::ZERO,
         loaded: None,
         transfer: None,
+        unaffected: false,
         commit: None,
         sha256: None,
     };
@@ -393,6 +403,7 @@ pub(crate) async fn settings(
             settings.max = usize::try_from(table.batch_max).unwrap_or(1).max(1);
             settings.wait = table.batch_wait;
             settings.transfer = policy.has_transfers().then(|| Arc::clone(policy));
+            settings.unaffected = policy.has_unaffected();
         }
         settings.loaded = Some(loaded);
     }
@@ -855,6 +866,7 @@ async fn form(
         history: settings.history.clone(),
         pushes: settings.push.is_some(),
         transfer: settings.transfer.clone(),
+        unaffected: settings.unaffected,
     };
     for (index, member) in formed.members.iter_mut().enumerate() {
         member.landing.row.destination_before = Some(base.as_str().to_owned());
@@ -1228,6 +1240,12 @@ async fn test(
     batch.save(state)?;
     let trial_index = batch.stored.trials.len() - 1;
     let offered = transfers(state, repo, batch, k, &tree).await;
+    // R3.18: the trial commit is written before the first round, so a
+    // judgment of it has a commit whose tree the index can read and whose
+    // parent it can compare with.
+    if batch.unaffected {
+        trial_commit(state, repo, batch, trial_index, k).await?;
+    }
     let mut round: Vec<String> = Vec::new();
     loop {
         if state.shutdown.is_cancelled() {
@@ -1250,10 +1268,12 @@ async fn test(
             ended(state, &round)?
         };
         let trial = batch.stored.trials[trial_index].clone();
+        let cached = cached_candidates(batch, k);
         let mut evaluations = Vec::with_capacity(k);
         for (index, member) in batch.members.iter().take(k).enumerate() {
             let mut context = member.context(batch.input(index, Some(&trial)), Some(tree.clone()));
             context.transfer = offered.get(&index).cloned();
+            context.cached = cached.clone();
             match judge_with(state, repo, &member.target, &context).await? {
                 Verdict::Allow(judged)
                 | Verdict::Block {
@@ -1407,6 +1427,30 @@ async fn transfers(
         }
     }
     offers
+}
+
+/// The trees a batch's tested evaluation offers besides its parents
+/// (R3.18): its other trials with a commit, newest first, then the first
+/// `k` members' queued commits. The judged trial's own commit is dropped
+/// by [`judge_with`]'s offer, which never offers the judged tree.
+fn cached_candidates(batch: &Formed, k: usize) -> Vec<(String, &'static str)> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for trial in batch.stored.trials.iter().rev() {
+        let Some(commit) = &trial.commit_id else {
+            continue;
+        };
+        if seen.insert(commit.clone()) {
+            out.push((commit.clone(), "trial"));
+        }
+    }
+    for member in batch.members.iter().take(k) {
+        let commit = member.target.commit.as_str().to_owned();
+        if seen.insert(commit.clone()) {
+            out.push((commit, "member"));
+        }
+    }
+    out
 }
 
 /// Sets trial `index`'s result and needs.
