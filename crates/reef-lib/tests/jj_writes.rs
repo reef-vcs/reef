@@ -2127,6 +2127,63 @@ async fn single_parent_names_the_base() {
     assert_eq!(single_parent(&repo, &hex(&base)).await.unwrap(), None);
 }
 
+// #477: a commit's own diff starts at its parents' merged tree, which a
+// single parent, a merge, a commit on the root and a conflicted merge each
+// name as the diff does.
+#[tokio::test(flavor = "multi_thread")]
+async fn parents_tree_id_names_the_merged_parents() {
+    use jj_lib::object_id::ObjectId;
+    use reef_lib::jj::files::parents_tree_id;
+
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1\n")], "base").await;
+    let one = new_commit(&mut tx, &[&base], &[("a", "2\n")], "one").await;
+    let two = new_commit(&mut tx, &[&base], &[("a", "1\n"), ("b", "b")], "two").await;
+    let clean = new_commit(
+        &mut tx,
+        &[&one, &two],
+        &[("a", "2\n"), ("b", "b"), ("c", "c")],
+        "clean merge",
+    )
+    .await;
+    let parents_alone = new_commit(
+        &mut tx,
+        &[&one, &two],
+        &[("a", "2\n"), ("b", "b")],
+        "parents alone",
+    )
+    .await;
+    let left = new_commit(&mut tx, &[&base], &[("a", "3\n")], "left").await;
+    let right = new_commit(&mut tx, &[&base], &[("a", "4\n")], "right").await;
+    let conflicted = new_commit(
+        &mut tx,
+        &[&left, &right],
+        &[("a", "3\n")],
+        "conflicted merge",
+    )
+    .await;
+    fx.commit(tx, "setup").await;
+    let repo = fx.head();
+    let tree_of = |commit: &Commit| commit.tree_ids().as_resolved().map(ObjectId::hex).unwrap();
+    assert_eq!(
+        parents_tree_id(&repo, &hex(&one)).await.unwrap(),
+        Some(tree_of(&base))
+    );
+    assert_eq!(
+        parents_tree_id(&repo, &hex(&clean)).await.unwrap(),
+        Some(tree_of(&parents_alone))
+    );
+    assert_eq!(
+        parents_tree_id(&repo, &hex(&base)).await.unwrap(),
+        Some(repo.store().empty_tree_id().hex())
+    );
+    assert_eq!(
+        parents_tree_id(&repo, &hex(&conflicted)).await.unwrap(),
+        None
+    );
+}
+
 // R3.19: the files of a tree below a filter's directories that its `keep`
 // accepts, and the cap.
 #[tokio::test(flavor = "multi_thread")]

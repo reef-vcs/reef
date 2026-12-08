@@ -779,14 +779,15 @@ async fn revision_tree(
 
 /// What `revision` names for evidence about `tree`, read at the head of
 /// `target` without a snapshot: `TREE_NOT_FOUND` when the repository holds
-/// no tree `tree`; with a revision, its change (hex) and commit, whose tree
-/// must be `tree`. `None` for an empty revision.
+/// no tree `tree`; with a revision, its change (hex), commit and the
+/// commit's parents' merged tree (#477), whose own tree must be `tree`.
+/// `None` for an empty revision.
 pub(super) async fn link_of(
     state: &AppState,
     target: &Target,
     tree: String,
     revision: String,
-) -> Result<Option<(String, String)>, Status> {
+) -> Result<Option<(String, String, Option<String>)>, Status> {
     let head = state.reads.current(&target.handle).await.map_err(status)?;
     let read_target = target.clone();
     state
@@ -821,7 +822,12 @@ pub(super) async fn link_of(
                         commit_tree_id,
                     }))
                 }
-                Some(_) => Ok(Some((change.to_string(), commit_id))),
+                Some(_) => {
+                    let base_tree_id = files::parents_tree_id(&head, &resolved.commit_id)
+                        .await
+                        .map_err(status)?;
+                    Ok(Some((change.to_string(), commit_id, base_tree_id)))
+                }
             }
         })
         .await
@@ -863,7 +869,7 @@ async fn presence_key(
     state: &AppState,
     verified: &Verified,
     repo: crate::model::RepoId,
-    link: Option<&(String, String)>,
+    link: Option<(&str, &str)>,
     web: bool,
 ) -> Result<bool, Status> {
     let rows = state
@@ -892,9 +898,9 @@ async fn presence_key(
     // record of the approval does, while it holds it.
     let resolved =
         approval_id.and_then(|id| state.identity.approved_revision(&id, verified.key_id()));
-    if resolved.is_none_or(|resolved| {
-        resolved.repo_id != repo.to_string() || resolved.commit_id != *commit
-    }) {
+    if resolved
+        .is_none_or(|resolved| resolved.repo_id != repo.to_string() || resolved.commit_id != commit)
+    {
         return Err(status(EvidenceError::PresenceMismatch { field: "commit" }));
     }
     Ok(true)
@@ -929,7 +935,8 @@ impl EvidenceService for EvidenceHandler {
             state,
             &verified,
             target.repo.id,
-            link.as_ref(),
+            link.as_ref()
+                .map(|(change, commit, _)| (change.as_str(), commit.as_str())),
             web.is_some(),
         )
         .await?;
@@ -937,10 +944,11 @@ impl EvidenceService for EvidenceHandler {
         let repo_id = target.repo.id;
         let (key, row, digests) =
             evidence_rows(&verified, repo_id, agent, remote_token_id, web, now);
-        let link = link.map(|(change_id, commit_id)| EvidenceLinkRow {
+        let link = link.map(|(change_id, commit_id, base_tree_id)| EvidenceLinkRow {
             change_id,
             evidence_id: verified.id.clone(),
             commit_id,
+            base_tree_id,
             linked_at: now,
         });
         // One transaction writes and reads it back: a GC deleting old

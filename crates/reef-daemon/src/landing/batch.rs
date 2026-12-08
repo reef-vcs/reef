@@ -146,9 +146,10 @@ struct Member {
     /// The members of its stack below it in the batch, in order (R3.10):
     /// its preview rebases them first.
     below: Vec<LandTarget>,
-    /// The submitted trees of its stack's members above it in the batch
-    /// that have it as an ancestor, whose sign-offs count for it (R3.10).
-    above: Vec<String>,
+    /// The members of its stack above it in the batch that have it as an
+    /// ancestor, whose sign-offs count for it when given on the commit the
+    /// batch lands them at (R3.10, #477).
+    above: Vec<super::AboveMember>,
     /// The `stack` input's changes (R3.24), read once for its group in
     /// formation; `None` judges the member as a stack of one.
     stack: Option<Arc<[reef_policy::input::StackChange]>>,
@@ -175,6 +176,16 @@ impl Member {
             budget: false,
         }
     }
+}
+
+/// A queued member of a stack group, as formation reads it before judging
+/// it (#477): the tree it was queued at, its change and that commit, and
+/// the group members that have it as an ancestor.
+struct GroupMember {
+    tree: Option<String>,
+    change: String,
+    commit: String,
+    ancestors: HashSet<String>,
 }
 
 /// A batch being driven.
@@ -513,17 +524,20 @@ async fn form(
         {
             break;
         }
-        let trees: Vec<(String, Option<String>, HashSet<String>)> = group
+        let trees: Vec<GroupMember> = group
             .iter()
             .map(|(landing, ancestors)| {
-                (
-                    landing.row.id.clone(),
-                    landing
-                        .changes
-                        .first()
-                        .and_then(|first| first.queued_tree.clone()),
-                    ancestors.clone(),
-                )
+                let first = landing.changes.first();
+                GroupMember {
+                    tree: first.and_then(|first| first.queued_tree.clone()),
+                    change: change_hex(first.map_or("", |first| first.change_id.as_str()))
+                        .map(|change| change.as_str().to_owned())
+                        .unwrap_or_default(),
+                    commit: commit_hex(first.map_or("", |first| first.queued_commit.as_str()))
+                        .map(|commit| commit.as_str().to_owned())
+                        .unwrap_or_default(),
+                    ancestors: ancestors.clone(),
+                }
             })
             .collect();
         let stack = super::stack_input::read(
@@ -613,10 +627,16 @@ async fn form(
                 continue;
             }
             let below: Vec<LandTarget> = added.iter().map(|member| member.target.clone()).collect();
-            let above: Vec<String> = trees
+            let above: Vec<super::AboveMember> = trees
                 .iter()
-                .filter(|(_, _, theirs)| theirs.contains(&landing.row.id))
-                .filter_map(|(_, tree, _)| tree.clone())
+                .filter(|member| member.ancestors.contains(&landing.row.id))
+                .filter_map(|member| {
+                    member.tree.clone().map(|tree| super::AboveMember {
+                        change: member.change.clone(),
+                        commit: member.commit.clone(),
+                        tree,
+                    })
+                })
                 .collect();
             let context = JudgeContext {
                 below: below.clone(),

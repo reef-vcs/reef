@@ -139,6 +139,8 @@ export class ProposalDaemon extends IdentityDaemon {
                   rules: this.evaluation.rules,
                   verified: this.verified,
                   earlier: this.evaluation.earlier,
+                  unbound: this.evaluation.unbound,
+                  unboundTotal: this.evaluation.unboundTotal,
                 }),
               }),
         }),

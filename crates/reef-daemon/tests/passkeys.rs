@@ -2369,6 +2369,55 @@ async fn land_from_page(ui: &Ui, repo: &str, change: &v1::Change) -> Result<v1::
         .map(|response| response.into_inner().landing.unwrap())
 }
 
+// #477 (S-258): the web landing's touch is a person's presence for the
+// commit landed, not for any change at its tree, so a touch given on
+// another change there does not let this one through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_landing_needs_a_touch_on_its_commit() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    let registered = register(&page, &mut passkey, "alice", None).await.unwrap();
+    let main = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[(
+            "reef-policy.toml",
+            &pinning(&registered.fingerprint, &page.site()),
+        )],
+    )
+    .await;
+    set_main(&repo, &main.commit_id).await;
+    let other = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    assert_eq!(other.tree_id, x.tree_id);
+    assert_ne!(other.change_id, x.change_id);
+    propose(client, &repo.id, &x).await;
+
+    accept_signoff(client, &page, &repo.id, &other, &mut passkey).await;
+    let refused = page
+        .landing()
+        .land_change(web_land(&repo.id, &x))
+        .await
+        .unwrap_err();
+    assert_needs_touch(&refused, &x);
+
+    accept_signoff(client, &page, &repo.id, &x, &mut passkey).await;
+    let landed = page
+        .landing()
+        .land_change(web_land(&repo.id, &x))
+        .await
+        .unwrap()
+        .into_inner()
+        .landing
+        .unwrap();
+    assert_eq!(landed.outcome(), LandingOutcome::Landed, "{landed:#?}");
+    daemon.stop().await;
+}
+
 // R3.31 (ADR 0086 decision 2): through the web UI a landing needs a person's
 // touch with a passkey `main` pins, under a policy that asks for no sign-off.
 // The page's `LandChange` is refused until such a sign-off is on the tree of
@@ -4279,16 +4328,11 @@ async fn a_web_revert_lands_only_on_its_own_accept() {
         .unwrap()
         .into_inner();
     let change = reverted.change.unwrap();
-    let blocked = land_from_page(&page, &repo.id, &change).await.unwrap();
-    assert_eq!(blocked.outcome(), LandingOutcome::Blocked, "{blocked:#?}");
-    assert_eq!(blocked.reason(), LandingReason::Revert);
-    assert!(
-        blocked
-            .message
-            .contains("it has none: a sign-off on its tree from before the revert does not count"),
-        "{}",
-        blocked.message
-    );
+    // #477: the revert's tree carries the first change's touch, which was
+    // given on another change, so the web landing asks for a touch on this
+    // one before the revert gate is reached.
+    let refused = land_from_page(&page, &repo.id, &change).await.unwrap_err();
+    assert_needs_touch(&refused, &change);
     assert_eq!(main_of(client, &repo.id).await, head);
 
     accept_signoff(client, &page, &repo.id, &change, &mut passkey).await;

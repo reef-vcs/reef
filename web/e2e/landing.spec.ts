@@ -62,6 +62,10 @@ async function ready(
 ) {
   await reef.edit(ws, { [file]: `${description}\n` });
   await reef.reef(["describe", "--workspace", ws.id, "-m", description], { agent: AGENT });
+  // A machine check, not a person's pass: since #477 a human's pass binds to
+  // the diff of the commit it was given on, and a batch's tested tree has no
+  // link, so a human `test` pass never counts there. The attestor set admits
+  // agents.
   await reef.reef(
     [
       "evidence",
@@ -71,7 +75,7 @@ async function ready(
       "--result",
       "pass",
       "--actor",
-      "human",
+      "agent",
       "--workspace",
       ws.id,
     ],
@@ -260,7 +264,7 @@ test("the landing pipeline: queued, batched, testing, bisecting, landed", async 
         "--result",
         "pass",
         "--actor",
-        "human",
+        "agent",
         "--repo",
         reef.repo,
         "-r",

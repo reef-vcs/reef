@@ -248,32 +248,24 @@ fn signed(
     }
 }
 
-async fn add(client: &Client, repo: &str, evidence: SignedEvidence) {
+/// Alice's sign-off on `at`'s tree, linked to its commit.
+async fn sign_off(client: &Client, repo: &str, at: &v1::Change) {
+    let key = client
+        .issue_session_key("alice", Actor::Human, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let evidence = signed("signoff", Verdict::Pass, None, &at.tree_id, &key);
     client
         .add_evidence(AddEvidenceRequest {
             repo: repo.to_owned(),
             workspace: String::new(),
             envelope: evidence.envelope,
             public_key: evidence.public_key,
-            revision: String::new(),
+            revision: at.commit_id.clone(),
         })
         .await
         .unwrap();
-}
-
-/// Alice's sign-off on `tree`, as a person.
-async fn sign_off(client: &Client, repo: &str, tree: &str) {
-    let key = client
-        .issue_session_key("alice", Actor::Human, None, "")
-        .await
-        .unwrap()
-        .signing_key;
-    add(
-        client,
-        repo,
-        signed("signoff", Verdict::Pass, None, tree, &key),
-    )
-    .await;
 }
 
 /// The change's latest landing, once it is no longer queued.
@@ -429,7 +421,7 @@ trailers = ["change", "signoffs"]
     let main = setup(client, &repo, &text).await;
     let (_, tests) = code_then_tests(client, &repo, &main, "s1", "s1").await;
     propose_stack(client, &repo.id, &tests.commit_id).await;
-    sign_off(client, &repo.id, &tests.tree_id).await;
+    sign_off(client, &repo.id, &tests).await;
     let response = client
         .land_change(land(&repo.id, &tests.commit_id, 60_000))
         .await

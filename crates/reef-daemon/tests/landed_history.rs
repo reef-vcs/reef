@@ -235,8 +235,8 @@ async fn finished(client: &Client, repo: &str, change: &str) -> v1::Landing {
     }
 }
 
-/// Alice's sign-off on `tree`, as a person.
-async fn sign_off(client: &Client, repo: &str, tree: &str) {
+/// Alice's sign-off on `at`'s tree, linked to its commit.
+async fn sign_off(client: &Client, repo: &str, at: &v1::Change) {
     let key: SigningKey = client
         .issue_session_key("alice", Actor::Human, None, "")
         .await
@@ -257,11 +257,11 @@ async fn sign_off(client: &Client, repo: &str, tree: &str) {
             repo: repo.to_owned(),
             workspace: String::new(),
             envelope: claim
-                .sign(&TreeDigest::git(tree).unwrap(), &key)
+                .sign(&TreeDigest::git(&at.tree_id).unwrap(), &key)
                 .unwrap()
                 .to_bytes(),
             public_key: key.public_key().spki().to_vec(),
-            revision: String::new(),
+            revision: at.commit_id.clone(),
         })
         .await
         .unwrap();
@@ -426,7 +426,7 @@ async fn batch_projection() {
         "Signed",
     )
     .await;
-    sign_off(client, &repo.id, &signed.tree_id).await;
+    sign_off(client, &repo.id, &signed).await;
     for change in [&agents, &plain, &signed] {
         let queued = land(client, &repo.id, &change.commit_id, 0).await;
         assert_eq!(queued.outcome(), Outcome::Queued, "{queued:#?}");
@@ -563,7 +563,7 @@ async fn history_after_gc() {
         "From a workspace",
     )
     .await;
-    sign_off(client, &repo.id, &change.tree_id).await;
+    sign_off(client, &repo.id, &change).await;
     let landing = land(client, &repo.id, &change.commit_id, 60_000).await;
     assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
     assert!(landing.changes[0].summarized);

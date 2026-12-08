@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-11-18
 - Ticket: R3.10 ([brief](../dev-tickets/phase-3/R3.10-stacks.md))
+- Amended by: [0112](0112-signoff-binds-reviewed-diff.md) (decision 5: a sign-off reaches down only from the exact commit the stack lands)
 
 ## Context
 

@@ -1454,6 +1454,22 @@ pub async fn single_parent(
     Ok(tree.map(|tree| (CommitIdHex::of(parent), tree)))
 }
 
+/// The git tree id of `commit`'s parents, merged (#477): the tree its own
+/// diff starts at, whether it has one parent or is a merge. `None` when
+/// the parents' trees merge with a conflict.
+pub async fn parents_tree_id(
+    repo: &ReadonlyRepo,
+    commit: &CommitIdHex,
+) -> Result<Option<String>, FileError> {
+    let commit = commit_of(repo, commit).await?;
+    Ok(commit
+        .parent_tree(repo.index())
+        .await?
+        .tree_ids()
+        .as_resolved()
+        .map(ObjectId::hex))
+}
+
 /// The visible commits, in lowercase hex, of each of `changes` (full
 /// lowercase hex) in `repo`'s view: an index lookup per change, no revset
 /// walk. A change with none (abandoned, undone away, or unknown) maps to an

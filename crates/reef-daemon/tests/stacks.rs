@@ -22,8 +22,8 @@ use reef_api::v1::{
     self, AddEvidenceRequest, ClaimJobRequest, CompleteJobRequest, CreateIdentityRequest,
     EditFilesRequest, ExecutorInfo, FileEdit, GetLandingRequest, IdentityKind as Kind, JobOutcome,
     LandChangeRequest, LandingOutcome as Outcome, LandingReason as Reason, LifecycleState as State,
-    OperationKind, ReadFileRequest, SignedEvidence, TransitionChangeRequest, UndoOperationRequest,
-    edit_files_request, file_edit,
+    OperationKind, ReadFileRequest, RebaseChangeRequest, SignedEvidence, TransitionChangeRequest,
+    UndoOperationRequest, edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
@@ -288,19 +288,69 @@ async fn add(client: &Client, repo: &str, evidence: SignedEvidence) {
         .unwrap();
 }
 
-/// Alice's sign-off on `tree`, as a person.
-async fn sign_off(client: &Client, repo: &str, tree: &str) {
+/// Alice's sign-off on `at`'s tree, linked to its change at its commit as
+/// `reef evidence add -r` links it (#477).
+async fn sign_off(client: &Client, repo: &str, at: &v1::Change) {
     let key = client
         .issue_session_key("alice", Actor::Human, None, "")
         .await
         .unwrap()
         .signing_key;
-    add(
-        client,
-        repo,
-        signed("signoff", Verdict::Pass, None, tree, &key),
-    )
-    .await;
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope: signed("signoff", Verdict::Pass, None, &at.tree_id, &key).envelope,
+            public_key: key.public_key().spki().to_vec(),
+            revision: at.commit_id.clone(),
+        })
+        .await
+        .unwrap();
+}
+
+/// `revision` rebased onto `main`.
+async fn rebase(client: &Client, repo: &str, revision: &str) -> v1::Change {
+    client
+        .rebase_change(RebaseChangeRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            onto: "main".to_owned(),
+            skip_fetch: true,
+            ..RebaseChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// The change `revision` names, without a snapshot.
+async fn change(client: &Client, repo: &str, revision: &str) -> v1::Change {
+    client
+        .get_change(v1::GetChangeRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            skip_snapshot: true,
+            ..v1::GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// The bytes of `path` at `revision`.
+async fn read_at(client: &Client, repo: &str, revision: &str, path: &str) -> String {
+    let read = client
+        .read_file(ReadFileRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            path: path.to_owned(),
+            ..ReadFileRequest::default()
+        })
+        .await
+        .unwrap();
+    String::from_utf8(read.content).unwrap()
 }
 
 /// The change's latest landing, once it is no longer queued.
@@ -508,7 +558,7 @@ async fn gate_lands_the_signed_prefix() {
     let main = setup(client, &repo, &policy(REVIEWED)).await;
     let stack = stack_on(client, &repo.id, &main.commit_id, &["a", "b", "c", "d"]).await;
     propose_stack(client, &repo.id, &stack[3].commit_id).await;
-    sign_off(client, &repo.id, &stack[1].tree_id).await;
+    sign_off(client, &repo.id, &stack[1]).await;
     let response = client
         .land_change(land(&repo.id, &stack[3].commit_id, 60_000))
         .await
@@ -534,7 +584,7 @@ async fn gate_lands_the_signed_prefix() {
     );
     assert_eq!(head_of(client, &repo.id, "main").await, stack[1].commit_id);
     // A sign-off on the head accepts what is left.
-    sign_off(client, &repo.id, &stack[3].tree_id).await;
+    sign_off(client, &repo.id, &stack[3]).await;
     let rest = client
         .land_change(land(&repo.id, &stack[3].commit_id, 60_000))
         .await
@@ -740,7 +790,7 @@ async fn policy_change_ends_the_prefix() {
     .await;
     let c = commit_on(client, &repo.id, &p.commit_id, &[("c.txt", "c\n")]).await;
     // The owners sign the policy change off.
-    sign_off(client, &repo.id, &p.tree_id).await;
+    sign_off(client, &repo.id, &p).await;
     propose_stack(client, &repo.id, &c.commit_id).await;
     let response = client
         .land_change(land(&repo.id, &c.commit_id, 60_000))
@@ -920,7 +970,7 @@ async fn signoff_reaches_only_ancestors() {
     let y = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
     let merged = merge_of(client, &repo, &x.commit_id, &y.commit_id).await;
     propose_stack(client, &repo.id, &merged.commit_id).await;
-    sign_off(client, &repo.id, &y.tree_id).await;
+    sign_off(client, &repo.id, &y).await;
     let response = client
         .land_change(land(&repo.id, &merged.commit_id, 60_000))
         .await
@@ -934,6 +984,106 @@ async fn signoff_reaches_only_ancestors() {
         x_landing.outcome(),
         Outcome::Blocked,
         "y's sign-off does not accept x: {response:#?}"
+    );
+    daemon.stop().await;
+}
+
+// #477 (S-377, the ticket's second spike): a sign-off on a stack's top
+// reaches down only from the exact commit the stack lands. A member below
+// rebased and set back to its first tree gets its own diff reverted, while
+// the top's tree and own diff stay the same, so comparing the top's own
+// diff would not catch it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_top_signoff_does_not_reach_a_reverting_change_below() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy(REVIEWED)).await;
+    let x = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[(
+            "x.txt", "x
+",
+        )],
+    )
+    .await;
+    let y = commit_on(
+        client,
+        &repo.id,
+        &x.commit_id,
+        &[(
+            "y.txt", "y
+",
+        )],
+    )
+    .await;
+    propose_stack(client, &repo.id, &y.commit_id).await;
+    sign_off(client, &repo.id, &y).await;
+    let executor = client
+        .issue_session_key("alice", Actor::Executor, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    for tree in [&x.tree_id, &y.tree_id] {
+        add(
+            client,
+            &repo.id,
+            signed("lint", Verdict::Pass, None, tree, &executor),
+        )
+        .await;
+    }
+
+    // main's fix; x rebased and set back to its first tree, so its own diff
+    // now takes the fix away. y rebases with it, back to its own first tree.
+    let moved = commit_on(client, &repo.id, &main.commit_id, &[("b.txt", "b2\n")]).await;
+    bookmark(&repo, "main", Some(&moved.commit_id)).await;
+    let rebased = rebase(client, &repo.id, &x.change_id).await;
+    assert_ne!(rebased.tree_id, x.tree_id);
+    client
+        .edit_files(EditFilesRequest {
+            repo: repo.id.clone(),
+            target: Some(edit_files_request::Target::Revision(rebased.commit_id)),
+            edits: vec![FileEdit {
+                path: "b.txt".to_owned(),
+                action: Some(file_edit::Action::Delete(v1::FileDelete {})),
+                executable: None,
+            }],
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap();
+    let x_now = change(client, &repo.id, &x.change_id).await;
+    let y_now = change(client, &repo.id, &y.change_id).await;
+    assert_eq!(x_now.tree_id, x.tree_id, "x is back at its first tree");
+    assert_eq!(y_now.tree_id, y.tree_id, "so y's own diff is unchanged");
+    propose_stack(client, &repo.id, &y_now.commit_id).await;
+
+    let response = client
+        .land_change(land(&repo.id, &y_now.commit_id, 60_000))
+        .await
+        .unwrap();
+    let below = response
+        .stack
+        .iter()
+        .find(|landing| landing.changes[0].change_id == x.change_id)
+        .unwrap();
+    assert_eq!(below.outcome(), Outcome::Blocked, "{response:#?}");
+    assert_eq!(below.reason(), Reason::Policy, "{response:#?}");
+    assert_eq!(read_at(client, &repo.id, "main", "b.txt").await, "b2\n");
+
+    sign_off(client, &repo.id, &y_now).await;
+    let response = client
+        .land_change(land(&repo.id, &y_now.commit_id, 60_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcomes(&response),
+        [
+            (Outcome::Landed, Reason::Unspecified),
+            (Outcome::Landed, Reason::Unspecified)
+        ],
+        "{response:#?}"
     );
     daemon.stop().await;
 }
@@ -1022,7 +1172,7 @@ async fn queued_policy_change_holds_the_changes_above() {
         signed("test", Verdict::Pass, None, &p.tree_id, &key),
     )
     .await;
-    sign_off(client, &repo.id, &p.tree_id).await;
+    sign_off(client, &repo.id, &p).await;
     propose_stack(client, &repo.id, &p.commit_id).await;
     let queued = client
         .land_change(land(&repo.id, &p.commit_id, 0))

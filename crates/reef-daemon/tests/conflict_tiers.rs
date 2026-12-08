@@ -424,7 +424,7 @@ async fn resolution_rule(client: &Client, repo: &str, revision: &str) -> RuleSta
 }
 
 /// A person's (`who`'s, actor `actor`) sign-off on `tree`.
-async fn sign_off(client: &Client, repo: &str, who: &str, actor: Actor, tree: &str) {
+async fn sign_off(client: &Client, repo: &str, who: &str, actor: Actor, at: &v1::Change) {
     let key = client
         .issue_session_key(who, actor, None, "")
         .await
@@ -446,7 +446,7 @@ async fn sign_off(client: &Client, repo: &str, who: &str, actor: Actor, tree: &s
     };
     let evidence = SignedEvidence {
         envelope: claim
-            .sign(&TreeDigest::git(tree).unwrap(), &key)
+            .sign(&TreeDigest::git(&at.tree_id).unwrap(), &key)
             .unwrap()
             .to_bytes(),
         public_key: key.public_key().spki().to_vec(),
@@ -456,6 +456,7 @@ async fn sign_off(client: &Client, repo: &str, who: &str, actor: Actor, tree: &s
             repo: repo.to_owned(),
             envelope: evidence.envelope,
             public_key: evidence.public_key,
+            revision: at.commit_id.clone(),
             ..AddEvidenceRequest::default()
         })
         .await
@@ -602,13 +603,13 @@ async fn resolutions_follow_their_tier() {
         resolution_rule(client, &repo.id, &resolved.commit_id).await,
         RuleStatus::Unsatisfied
     );
-    sign_off(client, &repo.id, "alice", Actor::Agent, &resolved.tree_id).await;
+    sign_off(client, &repo.id, "alice", Actor::Agent, &resolved).await;
     assert_eq!(
         resolution_rule(client, &repo.id, &resolved.commit_id).await,
         RuleStatus::Unsatisfied,
         "an agent's sign-off does not approve"
     );
-    sign_off(client, &repo.id, "alice", Actor::Human, &resolved.tree_id).await;
+    sign_off(client, &repo.id, "alice", Actor::Human, &resolved).await;
     assert_eq!(
         resolution_rule(client, &repo.id, &resolved.commit_id).await,
         RuleStatus::Satisfied

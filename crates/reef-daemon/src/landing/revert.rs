@@ -13,8 +13,6 @@
 //! keeps, which an undo cannot reuse, and which is recorded before the
 //! revert's operation.
 
-use reef_policy::input::Evidence;
-
 use super::LandingError;
 use super::touch::{Missing, Unpinned, pinned, pinning, touched};
 use crate::daemon::AppState;
@@ -50,18 +48,14 @@ pub(super) async fn unaccepted(
         }
         None => Vec::new(),
     };
-    let touches: Vec<&Evidence> = found.iter().filter(|evidence| touched(evidence)).collect();
-    let ids: Vec<&str> = touches
-        .iter()
-        .map(|evidence| evidence.id.as_str())
-        .collect();
-    let links = state.db.first_add_links(repo, change, &ids)?;
-    let own = touches.into_iter().filter(|evidence| {
-        links
-            .get(&evidence.id)
-            .is_some_and(|linked| linked == commit)
-    });
-    Ok(pinned(state, policy, own)?.err())
+    let own = super::touch::linked_here(
+        state,
+        repo,
+        change,
+        commit,
+        found.iter().filter(|evidence| touched(evidence)),
+    )?;
+    Ok(pinned(state, policy, own.into_iter())?.err())
 }
 
 /// The refusal's message: the revert at `commit` lacks what `missing`

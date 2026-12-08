@@ -264,11 +264,16 @@ pub(crate) async fn require(
         }
         None => Vec::new(),
     };
-    match pinned(
+    // #477: the touch must have been given on this change at this commit,
+    // as the revert gate reads it, not on any change at the same tree.
+    let touches = linked_here(
         state,
-        policy,
+        repo,
+        info.change_id.as_str(),
+        info.commit_id.as_str(),
         found.iter().filter(|evidence| touched(evidence)),
-    )? {
+    )?;
+    match pinned(state, policy, touches.into_iter())? {
         Ok(()) => Ok(()),
         Err(missing) => refuse(missing),
     }
@@ -375,6 +380,32 @@ fn live(state: &AppState, evidence: &Evidence) -> Result<bool, LandingError> {
             && row.identity_id == key.identity_id
             && row.fingerprint == key.passkey
     }))
+}
+
+/// The touches whose first add linked them to `change` at `commit` (#477):
+/// a touch on another change, or on another commit at the same tree, is
+/// not a person's presence for this landing.
+pub(super) fn linked_here<'a>(
+    state: &AppState,
+    repo: RepoId,
+    change: &str,
+    commit: &str,
+    touches: impl IntoIterator<Item = &'a Evidence>,
+) -> Result<Vec<&'a Evidence>, LandingError> {
+    let touches: Vec<&Evidence> = touches.into_iter().collect();
+    let ids: Vec<&str> = touches
+        .iter()
+        .map(|evidence| evidence.id.as_str())
+        .collect();
+    let links = state.db.first_add_links(repo, change, &ids)?;
+    Ok(touches
+        .into_iter()
+        .filter(|evidence| {
+            links
+                .get(&evidence.id)
+                .is_some_and(|link| link.commit_id == commit)
+        })
+        .collect())
 }
 
 /// Whether `evidence`, read with its signature valid, is a person's touch:

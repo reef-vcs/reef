@@ -128,8 +128,25 @@ pub struct EvidenceLinkRow {
     pub evidence_id: String,
     /// The commit the change's revision resolved to when it was linked.
     pub commit_id: String,
+    /// The tree of that commit's parents, merged, as the add read it
+    /// (#477): the tree the linked commit's own diff starts at. `None` for
+    /// a link written before the column, a landing's pin, or a commit
+    /// whose parents merge with a conflict.
+    pub base_tree_id: Option<String>,
     /// When.
     pub linked_at: Timestamp,
+}
+
+/// The link the add that first stored an object wrote (R3.48, #477): the
+/// commit it linked the object to for this change, and that commit's
+/// parents' merged tree as the add read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstLink {
+    /// The commit the first add named.
+    pub commit_id: String,
+    /// The tree of its parents, merged; `None` when the link predates the
+    /// column or the parents merge with a conflict.
+    pub base_tree_id: Option<String>,
 }
 
 /// What an insert did.
@@ -324,13 +341,15 @@ pub fn insert_evidence_in(
     }
     if let Some(link) = link {
         tx.execute(
-            "INSERT INTO evidence_links(repo_id, change_id, evidence_id, commit_id, linked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+            "INSERT INTO evidence_links(repo_id, change_id, evidence_id, commit_id, base_tree_id,
+                                        linked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
             params![
                 row.repo_id,
                 link.change_id,
                 link.evidence_id,
                 link.commit_id,
+                link.base_tree_id,
                 link.linked_at
             ],
         )?;
@@ -723,24 +742,29 @@ impl Db {
         repo: RepoId,
         change: &str,
         ids: &[&str],
-    ) -> Result<std::collections::HashMap<String, String>, DbError> {
+    ) -> Result<std::collections::HashMap<String, FirstLink>, DbError> {
         let mut links = std::collections::HashMap::new();
         if ids.is_empty() {
             return Ok(links);
         }
         self.with(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT l.commit_id FROM evidence_links l
+                "SELECT l.commit_id, l.base_tree_id FROM evidence_links l
                  JOIN evidence e ON e.repo_id = l.repo_id AND e.id = l.evidence_id
                  WHERE l.repo_id = ?1 AND l.change_id = ?2 AND l.evidence_id = ?3
                    AND l.linked_at = e.added_at",
             )?;
             for id in ids {
-                if let Some(commit) = stmt
-                    .query_row(params![repo, change, id], |row| row.get::<_, String>(0))
+                if let Some(link) = stmt
+                    .query_row(params![repo, change, id], |row| {
+                        Ok(FirstLink {
+                            commit_id: row.get(0)?,
+                            base_tree_id: row.get(1)?,
+                        })
+                    })
                     .optional()?
                 {
-                    links.insert((*id).to_owned(), commit);
+                    links.insert((*id).to_owned(), link);
                 }
             }
             Ok(())
@@ -829,6 +853,7 @@ pub(crate) mod tests {
             change_id: "c1".into(),
             evidence_id: "e1".into(),
             commit_id: "d1".into(),
+            base_tree_id: Some("t1".into()),
             linked_at: Timestamp(5),
         };
         let first = db
@@ -856,30 +881,85 @@ pub(crate) mod tests {
         let db = Db::open_in_memory().unwrap();
         let record = repo("aaaa000000000001", "/src/app");
         db.insert_repository(&record).unwrap();
-        let link = |change: &str, evidence: &str, commit: &str, at: i64| EvidenceLinkRow {
-            change_id: change.into(),
-            evidence_id: evidence.into(),
-            commit_id: commit.into(),
-            linked_at: Timestamp(at),
+        let link = |change: &str, evidence: &str, commit: &str, base: Option<&str>, at: i64| {
+            EvidenceLinkRow {
+                change_id: change.into(),
+                evidence_id: evidence.into(),
+                commit_id: commit.into(),
+                base_tree_id: base.map(str::to_owned),
+                linked_at: Timestamp(at),
+            }
         };
         let add = |id: &str, at: i64, with: Option<EvidenceLinkRow>| {
             db.insert_evidence(&key("k1"), &row(record.id, id, at), with.as_ref())
                 .unwrap();
         };
-        add("e1", 100, Some(link("c1", "e1", "d1", 100)));
-        add("e1", 200, Some(link("c1", "e1", "d2", 200)));
-        add("e1", 300, Some(link("c2", "e1", "d3", 300)));
+        add("e1", 100, Some(link("c1", "e1", "d1", Some("t1"), 100)));
+        add("e1", 200, Some(link("c1", "e1", "d2", Some("t2"), 200)));
+        add("e1", 300, Some(link("c2", "e1", "d3", None, 300)));
         add("e2", 100, None);
-        add("e2", 400, Some(link("c1", "e2", "d4", 400)));
+        add("e2", 400, Some(link("c1", "e2", "d4", None, 400)));
         let first = |change: &str| {
             db.first_add_links(record.id, change, &["e1", "e2"])
                 .unwrap()
         };
-        assert_eq!(first("c1"), [("e1".to_owned(), "d1".to_owned())].into());
+        assert_eq!(
+            first("c1"),
+            [(
+                "e1".to_owned(),
+                FirstLink {
+                    commit_id: "d1".to_owned(),
+                    base_tree_id: Some("t1".to_owned())
+                }
+            )]
+            .into()
+        );
         assert_eq!(first("c2"), std::collections::HashMap::new());
         assert_eq!(
             db.first_add_links(record.id, "c1", &[]).unwrap(),
             std::collections::HashMap::new()
+        );
+    }
+
+    // #477: a link records the tree the linked commit's own diff starts
+    // at, and a link written without one reads back as before.
+    #[test]
+    fn a_link_records_its_base() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        let with = EvidenceLinkRow {
+            change_id: "c1".into(),
+            evidence_id: "e1".into(),
+            commit_id: "d1".into(),
+            base_tree_id: Some("t1".into()),
+            linked_at: Timestamp(100),
+        };
+        let without = EvidenceLinkRow {
+            change_id: "c1".into(),
+            evidence_id: "e2".into(),
+            commit_id: "d2".into(),
+            base_tree_id: None,
+            linked_at: Timestamp(100),
+        };
+        db.insert_evidence(&key("k1"), &row(record.id, "e1", 100), Some(&with))
+            .unwrap();
+        db.insert_evidence(&key("k1"), &row(record.id, "e2", 100), Some(&without))
+            .unwrap();
+        let links = db.first_add_links(record.id, "c1", &["e1", "e2"]).unwrap();
+        assert_eq!(
+            links["e1"],
+            FirstLink {
+                commit_id: "d1".to_owned(),
+                base_tree_id: Some("t1".to_owned())
+            }
+        );
+        assert_eq!(
+            links["e2"],
+            FirstLink {
+                commit_id: "d2".to_owned(),
+                base_tree_id: None
+            }
         );
     }
 

@@ -50,6 +50,32 @@ checks = "proposal"
 message = "summary"
 "#;
 
+/// `main`'s policy: a lint from alice's executor keys and alice's sign-off,
+/// both needed to land (#477 test 12).
+const REVIEWED: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.local]
+identities = ["alice"]
+actors = ["executor"]
+
+[[require]]
+name = "checks"
+kinds = ["lint"]
+attestors = ["local"]
+
+[[signoff]]
+name = "review"
+paths = ["**"]
+identities = ["alice"]
+
+[landing]
+checks = "proposal"
+"#;
+
 /// A policy with no requirement, batching two changes.
 const BATCH: &str = r#"
 version = 1
@@ -252,6 +278,100 @@ async fn land_one(
     let head = head_of(client, repo, "main").await;
     let change = commit_on(client, repo, &head, files, description).await;
     land_change(client, repo, &change).await
+}
+
+/// Passing `lint` evidence on `tree`, from alice's executor key.
+async fn add_lint(client: &Client, repo: &str, tree: &str) {
+    let key: SigningKey = client
+        .issue_session_key("alice", Actor::Executor, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    let claim = Claim {
+        kind: "lint".to_owned(),
+        result: Verdict::Pass,
+        target: None,
+        started_on: at(1_793_872_800),
+        finished_on: at(1_793_872_872),
+        artifacts: Vec::new(),
+        annotations: Map::new(),
+    };
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope: claim
+                .sign(&TreeDigest::git(tree).unwrap(), &key)
+                .unwrap()
+                .to_bytes(),
+            public_key: key.public_key().spki().to_vec(),
+            revision: String::new(),
+        })
+        .await
+        .unwrap();
+}
+
+/// Alice's sign-off on `change`'s tree, linked to its commit, as
+/// `reef evidence add -r` links it.
+async fn add_signoff(client: &Client, repo: &str, change: &v1::Change) {
+    let key: SigningKey = client
+        .issue_session_key("alice", Actor::Human, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    let claim = Claim {
+        kind: "signoff".to_owned(),
+        result: Verdict::Pass,
+        target: None,
+        started_on: at(1_793_872_800),
+        finished_on: at(1_793_872_872),
+        artifacts: Vec::new(),
+        annotations: Map::new(),
+    };
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope: claim
+                .sign(&TreeDigest::git(&change.tree_id).unwrap(), &key)
+                .unwrap()
+                .to_bytes(),
+            public_key: key.public_key().spki().to_vec(),
+            revision: change.commit_id.clone(),
+        })
+        .await
+        .unwrap();
+}
+
+/// Lands a change on `main`'s head writing `files`, with a lint and alice's
+/// linked sign-off; its landed commit.
+async fn land_reviewed(
+    client: &Client,
+    repo: &str,
+    files: &[(&str, &str)],
+    description: &str,
+) -> String {
+    let head = head_of(client, repo, "main").await;
+    let change = commit_on(client, repo, &head, files, description).await;
+    add_lint(client, repo, &change.tree_id).await;
+    add_signoff(client, repo, &change).await;
+    propose(
+        client,
+        repo,
+        &change.commit_id,
+        v1::TransitionActor::Unspecified,
+    )
+    .await;
+    let landing = client
+        .land_change(land(repo, &change.commit_id, 60_000))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    landing.changes[0].landed_commit_id.clone()
 }
 
 /// Lands `change` with passing tests; its landed commit.
@@ -880,5 +1000,88 @@ async fn the_newest_landings_revert_does_not_land_on_old_evidence() {
             .as_deref(),
         Some("fix\n")
     );
+    daemon.stop().await;
+}
+
+// #477 (S-354, the issue's comment): a revert built by hand is an ordinary
+// change, so any sign-off its policy asks for must be given on its own diff.
+// Its own tree is the newest landing's predecessor, which carries that
+// landing's sign-off and lint: the lint counts, its sign-off was never given
+// on this change. On `main` this test landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_landings_hand_built_revert_needs_a_new_signoff() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    setup(client, &repo, REVIEWED, &[]).await;
+    let w = land_reviewed(client, &repo.id, &[("a.txt", "a\n")], "W").await;
+    let x = land_reviewed(client, &repo.id, &[("x.txt", "x\n")], "X").await;
+    let w_tree = change_at(client, &repo.id, &w).await.tree_id;
+
+    // The revert, built by hand on x's landed commit: it restores the files
+    // x changed, so its tree is w's landed tree.
+    let revert = client
+        .edit_files(EditFilesRequest {
+            repo: repo.id.clone(),
+            target: Some(edit_files_request::Target::NewOn(x.clone())),
+            edits: vec![FileEdit {
+                path: "x.txt".to_owned(),
+                action: Some(file_edit::Action::Delete(v1::FileDelete {})),
+                executable: None,
+            }],
+            description: Some("Revert \"X\" by hand".to_owned()),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(revert.tree_id, w_tree, "the revert is at w's tree");
+    assert_eq!(head_of(client, &repo.id, "main").await, x);
+    propose(
+        client,
+        &repo.id,
+        &revert.commit_id,
+        v1::TransitionActor::Unspecified,
+    )
+    .await;
+
+    let landing = client
+        .land_change(land(&repo.id, &revert.commit_id, 60_000))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(landing.outcome(), Outcome::Blocked, "{landing:#?}");
+    assert_eq!(landing.reason(), Reason::Policy, "{landing:#?}");
+    let evaluation = landing.changes[0].evaluation.as_ref().unwrap();
+    assert_eq!(
+        evaluation
+            .rules
+            .iter()
+            .find(|rule| rule.name == "review")
+            .map(v1::PolicyRuleResult::status),
+        Some(v1::PolicyRuleStatus::Unsatisfied),
+        "{evaluation:#?}"
+    );
+    assert_eq!(
+        evaluation
+            .rules
+            .iter()
+            .find(|rule| rule.name == "checks")
+            .map(v1::PolicyRuleResult::status),
+        Some(v1::PolicyRuleStatus::Satisfied),
+        "w's lint describes the tree: {evaluation:#?}"
+    );
+    let unbound = &evaluation.unbound[0];
+    assert_eq!(
+        (
+            unbound.kind.as_str(),
+            unbound.commit_id.as_str(),
+            unbound.why.as_str()
+        ),
+        ("signoff", "", "no_link"),
+        "w's sign-off was linked to w: {evaluation:#?}"
+    );
+    assert_eq!(head_of(client, &repo.id, "main").await, x);
     daemon.stop().await;
 }

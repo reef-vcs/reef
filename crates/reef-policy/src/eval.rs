@@ -99,6 +99,28 @@ pub struct Need {
     pub rejected_total: i64,
 }
 
+/// A person's pass on the judged tree that did not count, because it was
+/// not given on the judged commit's diff (#477). It is left out of the
+/// input, so no rule, expression or priority rule sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "policy.Unbound")]
+pub struct Unbound {
+    /// The evidence id.
+    pub evidence_id: String,
+    /// The evidence kind.
+    pub kind: String,
+    /// The signer's identity name (its id when it has none).
+    pub identity: String,
+    /// The commit of this change the add that first stored it linked it
+    /// to; empty when that add linked it to no change or another change.
+    pub commit: String,
+    /// Why it did not count: `diff` (given on another diff of this
+    /// change), `base_unknown` (an old link, from before Reef recorded the
+    /// base) or `no_link` (stored without this change's revision).
+    pub why: String,
+}
+
 /// An evidence object that did not count for a need, and why (R3.13).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -408,6 +430,23 @@ pub struct Evaluation {
     /// (R3.48).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<EarlierVersion>,
+    /// A person's passes on the judged tree that did not count, because
+    /// they were not given on the judged commit's diff (#477): newest
+    /// first, at most [`crate::MAX_UNBOUND`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unbound: Vec<Unbound>,
+    /// How many person's passes on the judged tree did not count.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unbound_total: i64,
+}
+
+/// Whether `n` is zero, for a field skipped when it is.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 impl Evaluation {
@@ -423,6 +462,8 @@ impl Evaluation {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            unbound: Vec::new(),
+            unbound_total: 0,
         }
     }
 
@@ -438,6 +479,8 @@ impl Evaluation {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            unbound: Vec::new(),
+            unbound_total: 0,
         }
     }
 
@@ -939,6 +982,8 @@ impl Policy {
             cost: 0,
             verified: Vec::new(),
             earlier: Vec::new(),
+            unbound: Vec::new(),
+            unbound_total: 0,
         })
     }
 
@@ -1101,6 +1146,8 @@ impl Policy {
             cost: evaluator.total,
             verified: self.verified(input),
             earlier: versions.report,
+            unbound: Vec::new(),
+            unbound_total: 0,
         }
     }
 

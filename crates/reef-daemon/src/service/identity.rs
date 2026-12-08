@@ -942,7 +942,7 @@ impl IdentityService for IdentityHandler {
             )));
         }
         let target = super::reading::target(state, &request.repo, &request.workspace)?;
-        let (change_id, commit_id) = link_of(
+        let (change_id, commit_id, _) = link_of(
             state,
             &target,
             index.tree_id.clone(),

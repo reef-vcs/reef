@@ -105,7 +105,7 @@ sh sign.sh ~/.config/reef/ci.pem "$tree" lint pass > envelope.json
 reef evidence add --envelope envelope.json --public-key ~/.config/reef/ci.pem.pub -r @
 ```
 
-With `-r`, the evidence is linked to that change as well as to its tree, and Reef refuses it when the revision's tree is not the subject. Without `-r`, it is added by tree alone, as an executor adds it. The API is `EvidenceService.AddEvidence`: the envelope's bytes, the public key's DER, and an optional revision.
+With `-r`, the evidence is linked to that change as well as to its tree, and Reef refuses it when the revision's tree is not the subject. Without `-r`, it is added by tree alone, as an executor adds it. A person's pass added so counts toward no policy rule: a sign-off binds to the diff of the commit it is linked to ([policy](policy.md#sign-offs-bind-to-a-diff)). The API is `EvidenceService.AddEvidence`: the envelope's bytes, the public key's DER, and an optional revision.
 
 ### A verified sign-off
 

@@ -66,7 +66,7 @@ pub use conflict_assignments::{
 };
 pub use evidence::{
     AddedEvidence, EVIDENCE_ID_LEN, EvidenceFilter, EvidenceKeyRow, EvidenceLinkRow, EvidenceRow,
-    Inserted, LIVE_PINNED, PINNED, StoredEvidence, add_evidence_in, insert_evidence_in,
+    FirstLink, Inserted, LIVE_PINNED, PINNED, StoredEvidence, add_evidence_in, insert_evidence_in,
 };
 pub use identity::{
     AuthorityRow, IdentityRow, InTheWay, Inserted as KeyInserted, KeyRecords, OidcMatchRow,
@@ -116,7 +116,7 @@ pub use undo::{UndoDependentRow, UndoRecordRow};
 /// slots), `0038_compute_charges` (R3.20), `0039_assignment_web_session`
 /// (R3.35), `0040_job_base` (R3.22), `0041_reverts` (R3.47) and
 /// `0044_undo_records` (R3.26; `0042` and `0043` are the sibling tickets'
-/// slots).
+/// slots) and `0046_evidence_link_base` (#477; `0045` is R3.18's slot).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -249,6 +249,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0044_undo_records",
         include_str!("migrations/0044_undo_records.sql"),
+    ),
+    (
+        "0046_evidence_link_base",
+        include_str!("migrations/0046_evidence_link_base.sql"),
     ),
 ];
 
@@ -1045,7 +1049,8 @@ mod tests {
                 "0039_assignment_web_session",
                 "0040_job_base",
                 "0041_reverts",
-                "0044_undo_records"
+                "0044_undo_records",
+                "0046_evidence_link_base"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1111,7 +1116,8 @@ mod tests {
                 "0039_assignment_web_session",
                 "0040_job_base",
                 "0041_reverts",
-                "0044_undo_records"
+                "0044_undo_records",
+                "0046_evidence_link_base"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

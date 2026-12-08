@@ -153,6 +153,19 @@ pub(crate) struct ChangeRead {
     /// Its single parent: `None` for a merge, a change on the root, or a
     /// parent with a conflicted tree.
     pub(crate) base: Option<Base>,
+    /// The tree of its parents, merged (#477): the tree its own diff
+    /// starts at. `None` when they merge with a conflict.
+    pub(crate) base_tree: Option<String>,
+}
+
+/// The commit a judgment is about (#477): its change, its commit and that
+/// commit's parents' merged tree, which a person's pass on its tree must
+/// have been given on to count.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Judged<'a> {
+    pub(crate) change: &'a str,
+    pub(crate) commit: &'a str,
+    pub(crate) base_tree: Option<&'a str>,
 }
 
 /// A change's single parent and its git tree (R3.22): the base of its
@@ -213,6 +226,187 @@ pub(crate) fn reject_invalid(evaluation: &mut Evaluation, invalid: &[InvalidEvid
             need.rejected = rejected;
         }
     }
+}
+
+/// A person's pass (#477, decision 3): a `pass` whose key's actor is
+/// `human`, whatever its kind, key status or presence.
+fn person_pass(evidence: &input::Evidence) -> bool {
+    evidence.result == "pass" && evidence.key.actor == "human"
+}
+
+/// A person's pass that did not count, and the target it was about
+/// (#477). `reef_policy::Unbound` is the public shape; the target stays in
+/// the daemon so a missing need matches it as `reef-policy` matches any
+/// evidence object.
+#[derive(Clone)]
+pub(crate) struct UnboundPass {
+    pub(crate) unbound: reef_policy::Unbound,
+    pub(crate) target: String,
+}
+
+/// A commit as a message names it: the first 12 hex digits.
+fn short_commit(commit: &str) -> String {
+    commit.chars().take(12).collect()
+}
+
+/// Takes each person's pass in `read` out of it unless the add that first
+/// stored it linked it to `judged`'s change at `judged`'s commit, or at a
+/// commit of that change whose recorded base is `judged`'s parents' tree:
+/// the same own diff, so the same diff the person read (#477). Returns what
+/// it took out, newest first.
+pub(crate) async fn bind(
+    state: &AppState,
+    repo: crate::model::RepoId,
+    judged: &Judged<'_>,
+    read: &mut EvidenceRead,
+) -> Result<Vec<UnboundPass>, Status> {
+    let persons: Vec<usize> = read
+        .evidence
+        .iter()
+        .enumerate()
+        .filter(|(_, evidence)| person_pass(evidence))
+        .map(|(at, _)| at)
+        .collect();
+    if persons.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<String> = persons
+        .iter()
+        .map(|at| read.evidence[*at].id.clone())
+        .collect();
+    let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let links = state
+        .db
+        .first_add_links(repo, judged.change, &wanted)
+        .map_err(status)?;
+    let mut unbound = Vec::new();
+    let mut keep = vec![true; read.evidence.len()];
+    for (at, id) in persons.iter().zip(&ids) {
+        let evidence = &read.evidence[*at];
+        let (why, commit) = match links.get(id) {
+            None => ("no_link", String::new()),
+            Some(link) if link.commit_id == judged.commit => continue,
+            Some(link) => match &link.base_tree_id {
+                Some(base) if Some(base.as_str()) == judged.base_tree => continue,
+                Some(_) => ("diff", link.commit_id.clone()),
+                None => ("base_unknown", link.commit_id.clone()),
+            },
+        };
+        keep[*at] = false;
+        unbound.push(UnboundPass {
+            unbound: reef_policy::Unbound {
+                evidence_id: evidence.id.clone(),
+                kind: evidence.kind.clone(),
+                identity: if evidence.key.identity.is_empty() {
+                    evidence.key.identity_id.clone()
+                } else {
+                    evidence.key.identity.clone()
+                },
+                commit,
+                why: why.to_owned(),
+            },
+            target: evidence.target.clone(),
+        });
+    }
+    let mut kept = Vec::with_capacity(read.evidence.len());
+    for (at, evidence) in std::mem::take(&mut read.evidence).into_iter().enumerate() {
+        if keep[at] {
+            kept.push(evidence);
+        }
+    }
+    read.evidence = kept;
+    Ok(unbound)
+}
+
+/// Reports the person's passes [`bind`] took out (#477): in the
+/// evaluation's `unbound`, and, for each unsatisfied rule with a sign-off
+/// need whose kinds include one, in its message, once per identity; and as
+/// a rejected object of a missing need of its kind.
+pub(crate) fn report_unbound(evaluation: &mut Evaluation, unbound: Vec<UnboundPass>, commit: &str) {
+    if unbound.is_empty() {
+        return;
+    }
+    evaluation.unbound_total = i64::try_from(unbound.len()).unwrap_or(i64::MAX);
+    let again = short_commit(commit);
+    for rule in &mut evaluation.rules {
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(signoff) = &rule.signoff
+            && matches!(rule.status, RuleStatus::Unsatisfied | RuleStatus::Error)
+        {
+            let mut seen: Vec<&str> = Vec::new();
+            let mut more = 0;
+            for entry in &unbound {
+                if !signoff.kinds.iter().any(|kind| kind == &entry.unbound.kind) {
+                    continue;
+                }
+                let who = if entry.unbound.identity.is_empty() {
+                    entry.unbound.evidence_id.as_str()
+                } else {
+                    entry.unbound.identity.as_str()
+                };
+                if seen.contains(&who) {
+                    continue;
+                }
+                seen.push(who);
+                if lines.len() >= 3 {
+                    more += 1;
+                    continue;
+                }
+                let given = short_commit(&entry.unbound.commit);
+                lines.push(match entry.unbound.why.as_str() {
+                    "diff" => format!(
+                        "{who}'s {} on this tree was given on commit {given}, whose diff differs: sign off again on {again}",
+                        entry.unbound.kind
+                    ),
+                    "base_unknown" => format!(
+                        "{who}'s {} on this tree was given on commit {given}, from before Reef recorded what it reviewed: sign off again on {again}",
+                        entry.unbound.kind
+                    ),
+                    _ => format!(
+                        "{who}'s {} on this tree was stored without this change's revision: sign off again with -r {again}",
+                        entry.unbound.kind
+                    ),
+                });
+            }
+            if more > 0 {
+                lines.push(format!("and {more} more"));
+            }
+        }
+        if !lines.is_empty() {
+            rule.message.push_str("; ");
+            rule.message.push_str(&lines.join("; "));
+        }
+        for need in &mut rule.missing {
+            // As `reef-policy`'s `covers`: a whole-check object covers any
+            // target; a per-target one covers its own.
+            let found: Vec<reef_policy::Rejected> = unbound
+                .iter()
+                .filter(|entry| {
+                    entry.unbound.kind == need.kind
+                        && (entry.target == need.target || entry.target.is_empty())
+                })
+                .map(|entry| reef_policy::Rejected {
+                    evidence_id: entry.unbound.evidence_id.clone(),
+                    why: "unbound".to_owned(),
+                })
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            need.rejected_total = need
+                .rejected_total
+                .saturating_add(i64::try_from(found.len()).unwrap_or(i64::MAX));
+            let mut rejected = found;
+            rejected.append(&mut need.rejected);
+            rejected.truncate(reef_policy::MAX_REJECTED);
+            need.rejected = rejected;
+        }
+    }
+    evaluation.unbound = unbound
+        .into_iter()
+        .take(reef_policy::MAX_UNBOUND)
+        .map(|entry| entry.unbound)
+        .collect();
 }
 
 /// `change`'s lifecycle state as the policy input names it: its row's, or
@@ -342,12 +536,14 @@ pub(crate) async fn read_change(
             commit: commit.as_str().to_owned(),
             tree,
         });
+    let base_tree = files::parents_tree_id(repo, commit).await.map_err(status)?;
     Ok(ChangeRead {
         change,
         tree_id: info.tree_id,
         proposed,
         committed_at: info.committer.at,
         base,
+        base_tree,
     })
 }
 
@@ -605,15 +801,13 @@ fn all_annotations(envelope: &[u8]) -> BTreeMap<String, serde_json::Value> {
 }
 
 impl PolicyHandler {
-    /// The evidence on `tree` whose signature verifies, and how many rows
-    /// were left out.
+    /// The evidence on `tree`, read as an evaluation reads it.
     async fn evidence(
         &self,
         repo: crate::model::RepoId,
         tree: &str,
-    ) -> Result<(Vec<input::Evidence>, i64), Status> {
-        let read = read_evidence(&self.state, repo, tree).await?;
-        Ok((read.evidence, read.ignored))
+    ) -> Result<EvidenceRead, Status> {
+        read_evidence(&self.state, repo, tree).await
     }
 
     /// Every provenance record of `change`, checked again at this read.
@@ -1062,6 +1256,18 @@ pub(crate) fn evaluation_message(evaluation: &Evaluation) -> v1::PolicyEvaluatio
                     .collect(),
             })
             .collect(),
+        unbound: evaluation
+            .unbound
+            .iter()
+            .map(|unbound| v1::PolicyUnboundEvidence {
+                evidence_id: unbound.evidence_id.clone(),
+                kind: unbound.kind.clone(),
+                identity: unbound.identity.clone(),
+                commit_id: unbound.commit.clone(),
+                why: unbound.why.clone(),
+            })
+            .collect(),
+        unbound_total: count(evaluation.unbound_total),
         ..v1::PolicyEvaluation::default()
     }
 }
@@ -1248,11 +1454,7 @@ impl PolicyService for PolicyHandler {
             read.change.conflicted,
         )
         .map_err(status)?;
-        let EvidenceRead {
-            evidence,
-            ignored,
-            invalid,
-        } = match &read.tree_id {
+        let mut evidence_read = match &read.tree_id {
             Some(tree) => read_evidence(state, repo_id, tree).await?,
             None => EvidenceRead {
                 evidence: Vec::new(),
@@ -1260,6 +1462,22 @@ impl PolicyService for PolicyHandler {
                 invalid: Vec::new(),
             },
         };
+        let unbound = bind(
+            state,
+            repo_id,
+            &Judged {
+                change: &read.change.id,
+                commit: &read.change.commit,
+                base_tree: read.base_tree.as_deref(),
+            },
+            &mut evidence_read,
+        )
+        .await?;
+        let EvidenceRead {
+            evidence,
+            ignored,
+            invalid,
+        } = evidence_read;
         let target_bytes = if from_request {
             Some(request.policy.as_slice())
         } else {
@@ -1336,6 +1554,7 @@ impl PolicyService for PolicyHandler {
             };
             let mut evaluation = evaluate_source(&state, policy, &input);
             reject_invalid(&mut evaluation, &invalid);
+            report_unbound(&mut evaluation, unbound, &input.change.commit);
             let mut message = evaluation_message(&evaluation);
             message.source = Some(source_message(
                 &policy_revision,
@@ -1380,6 +1599,88 @@ mod tests {
     #[test]
     fn the_kind_is_one() {
         assert_eq!(reef_policy::BEHAVIORAL_DIFF, reef_evidence::BEHAVIORAL_DIFF);
+    }
+
+    /// #477: `evaluation_message` carries the person's passes on the judged
+    /// tree that did not count, and their total.
+    #[test]
+    fn unbound_passes_are_reported() {
+        let input = Input::default();
+        let mut evaluation = Evaluation::no_policy(&input);
+        evaluation.unbound = vec![reef_policy::Unbound {
+            evidence_id: "e1".to_owned(),
+            kind: "signoff".to_owned(),
+            identity: "alice".to_owned(),
+            commit: "c1".to_owned(),
+            why: "diff".to_owned(),
+        }];
+        evaluation.unbound_total = 3;
+        let message = evaluation_message(&evaluation);
+        let unbound: Vec<(&str, &str, &str, &str, &str)> = message
+            .unbound
+            .iter()
+            .map(|unbound| {
+                (
+                    unbound.evidence_id.as_str(),
+                    unbound.kind.as_str(),
+                    unbound.identity.as_str(),
+                    unbound.commit_id.as_str(),
+                    unbound.why.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(unbound, [("e1", "signoff", "alice", "c1", "diff")]);
+        assert_eq!(message.unbound_total, 3);
+    }
+
+    /// #477: an unbound pass joins the rejected objects of a missing need
+    /// only when it covers that need's target, as `reef-policy`'s `covers`
+    /// reads it: its own target, or none (a whole check).
+    #[test]
+    fn an_unbound_pass_matches_a_needs_target() {
+        let input = Input::default();
+        let mut evaluation = Evaluation::no_policy(&input);
+        evaluation.rules.push(reef_policy::RuleResult {
+            name: "review".to_owned(),
+            kind: RuleKind::Require,
+            status: RuleStatus::Unsatisfied,
+            message: String::new(),
+            paths: Vec::new(),
+            paths_total: 0,
+            missing: vec![reef_policy::Need {
+                kind: "review".to_owned(),
+                target: "a".to_owned(),
+                ..reef_policy::Need::default()
+            }],
+            failed: Vec::new(),
+            signoff: None,
+            evidence_ids: Vec::new(),
+            transferred: Vec::new(),
+        });
+        let pass = |id: &str, target: &str| UnboundPass {
+            unbound: reef_policy::Unbound {
+                evidence_id: id.to_owned(),
+                kind: "review".to_owned(),
+                identity: "alice".to_owned(),
+                commit: "c1".to_owned(),
+                why: "diff".to_owned(),
+            },
+            target: target.to_owned(),
+        };
+        report_unbound(
+            &mut evaluation,
+            vec![pass("other", "b"), pass("mine", "a"), pass("whole", "")],
+            "c2",
+        );
+        let need = &evaluation.rules[0].missing[0];
+        let rejected: Vec<&str> = need
+            .rejected
+            .iter()
+            .map(|rejected| rejected.evidence_id.as_str())
+            .collect();
+        assert_eq!(rejected, ["mine", "whole"]);
+        assert_eq!(need.rejected_total, 2);
+        assert_eq!(evaluation.unbound.len(), 3, "the public list keeps all");
     }
 
     /// Invalid signatures join the rejected objects of a missing need of

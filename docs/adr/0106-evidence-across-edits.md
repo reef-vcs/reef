@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-03
 - Ticket: R3.48 ([brief](../dev-tickets/phase-3/R3.48-evidence-across-edits.md))
+- Amended by: [0112](0112-signoff-binds-reviewed-diff.md) (decision 2: a person's pass on the judged tree binds to its diff too)
 - Amends: [0085](0085-verified-human-presence.md) (decision 6: a passkey-approved sign-off is added with the commit its approval named)
 
 ## Context

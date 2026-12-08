@@ -678,6 +678,8 @@ pub(crate) struct PolicyUsed {
 pub(crate) struct Judged {
     pub(crate) preview: Preview,
     pub(crate) tree: Option<String>,
+    /// The commit judged; a person's pass binds to its diff (#477).
+    pub(crate) commit: String,
     pub(crate) evaluation: Evaluation,
     pub(crate) policy: PolicyUsed,
     /// The change's touched paths (R3.14: `[landing] alone`).
@@ -687,6 +689,16 @@ pub(crate) struct Judged {
     /// The change's single parent: the base the landing asks a behavioral
     /// diff of its own tree against (R3.22).
     pub(crate) base: Option<policy_input::Base>,
+}
+
+/// A change above one in a stack being judged (#477): its change, the
+/// commit the stack lands it at, and its submitted tree. A pass on it
+/// counts below only when its first add linked it to that commit.
+#[derive(Clone, Debug)]
+pub(crate) struct AboveMember {
+    pub(crate) change: String,
+    pub(crate) commit: String,
+    pub(crate) tree: String,
 }
 
 /// What a judgment sees beyond the change itself (R3.14): the `landing`
@@ -704,7 +716,7 @@ pub(crate) struct JudgeContext {
     pub(crate) batch: reef_policy::Batch,
     pub(crate) evidence_tree: Option<String>,
     pub(crate) below: Vec<LandTarget>,
-    pub(crate) above: Vec<String>,
+    pub(crate) above: Vec<AboveMember>,
     /// A policy file's bytes to judge with instead of the destination's
     /// (R3.45: `EvaluatePolicy` over a stack with `policy`).
     pub(crate) policy: Option<Vec<u8>>,
@@ -907,6 +919,21 @@ pub(crate) async fn judge_with(
             invalid: Vec::new(),
         },
     };
+    // #477: a person's pass on the tree counts only when it was given on
+    // the judged commit's own diff; the rest leave the input here, before
+    // anything reads it.
+    let mut unbound = policy_input::bind(
+        state,
+        repo,
+        &policy_input::Judged {
+            change: &change.change.id,
+            commit: &change.change.commit,
+            base_tree: change.base_tree.as_deref(),
+        },
+        &mut evidence,
+    )
+    .await
+    .map_err(|status| LandingError::Input(status.message().to_owned()))?;
     let policy_file = match &context.policy {
         Some(bytes) => Some(policy_input::PolicyFile {
             blob_id: String::new(),
@@ -928,9 +955,25 @@ pub(crate) async fn judge_with(
     // evaluator decides what counts.
     let transfer = match &context.transfer {
         Some(offered) if change.tree_id.as_deref() == Some(offered.tree.as_str()) => {
-            let read = policy_input::read_evidence(state, repo, &offered.tree)
+            let mut read = policy_input::read_evidence(state, repo, &offered.tree)
                 .await
                 .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+            // The offered tree is the change's own; a batch's tested tree is
+            // another, so its persons' passes are reported here too. The
+            // dedupe below keeps one line when the two reads are one tree.
+            let hidden = policy_input::bind(
+                state,
+                repo,
+                &policy_input::Judged {
+                    change: &change.change.id,
+                    commit: &change.change.commit,
+                    base_tree: change.base_tree.as_deref(),
+                },
+                &mut read,
+            )
+            .await
+            .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+            unbound.extend(hidden);
             reef_policy::Transfer {
                 evidence: read.evidence,
                 ..offered.clone()
@@ -964,6 +1007,21 @@ pub(crate) async fn judge_with(
             }
         }
     }
+    // A sign-off that reaches down from a member above joins the input
+    // again, so it is not unbound for this judgment even though the judged
+    // change's own link dropped it. Keep one line per object, and only for
+    // an object no rule can see (#477 review).
+    let in_input: HashSet<&str> = evidence
+        .evidence
+        .iter()
+        .map(|known| known.id.as_str())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    unbound.retain(|entry| {
+        !in_input.contains(entry.unbound.evidence_id.as_str())
+            && seen.insert(entry.unbound.evidence_id.clone())
+    });
+    drop(in_input);
     let (provenance, provenance_ignored) =
         policy_input::read_provenance(state, repo, &change.change.id)
             .await
@@ -981,6 +1039,7 @@ pub(crate) async fn judge_with(
         reef_policy::Budget::default()
     };
     let tree = change.tree_id.clone();
+    let commit = change.change.commit.clone();
     let landing = context
         .landing
         .clone()
@@ -1018,6 +1077,7 @@ pub(crate) async fn judge_with(
             };
             let mut evaluation = evaluate_file(&policies, policy_file.as_ref(), &input);
             policy_input::reject_invalid(&mut evaluation, &evidence.invalid);
+            policy_input::report_unbound(&mut evaluation, unbound, &input.change.commit);
             let decision = match &policy_file {
                 Some(file) => match &file.bytes {
                     Ok(bytes) => match &*policies.load(bytes) {
@@ -1047,6 +1107,7 @@ pub(crate) async fn judge_with(
     let judged = Box::new(Judged {
         preview: preview.clone(),
         tree,
+        commit,
         evaluation: evaluated,
         policy,
         paths,
@@ -1073,7 +1134,7 @@ pub(crate) async fn judge_with(
             problem: None,
         });
     }
-    let message = policy_message(&judged.evaluation);
+    let message = policy_message(&judged.evaluation, &judged.commit);
     Ok(Verdict::Block {
         reason: Reason::Policy,
         message,
@@ -1084,15 +1145,17 @@ pub(crate) async fn judge_with(
     })
 }
 
-/// The sign-offs on `trees`, the submitted trees of the changes above one
-/// in its stack (R3.10): the verified evidence of a kind `policy` counts as
-/// a sign-off. A reviewer reads a stack as one diff, so accepting a change
-/// accepts the changes below it.
+/// The sign-offs given on `above`, the changes above one in its stack
+/// (R3.10, #477): the verified evidence of a kind `policy` counts as a
+/// sign-off, kept only when its first add linked it to that change at the
+/// commit the stack lands. A reviewer reads a stack as one diff, so
+/// accepting a change accepts the changes below it, as that commit pins
+/// them.
 async fn signoffs_above(
     state: &AppState,
     repo: RepoId,
     policy: Option<&policy_input::PolicyFile>,
-    trees: &[String],
+    above: &[AboveMember],
 ) -> Result<Vec<reef_policy::input::Evidence>, LandingError> {
     use crate::policy::Loaded;
     let Some(Ok(bytes)) = policy.map(|file| &file.bytes) else {
@@ -1104,15 +1167,25 @@ async fn signoffs_above(
     };
     let kinds = policy.signoff_kinds();
     let mut found = Vec::new();
-    for tree in trees {
-        let read = policy_input::read_evidence(state, repo, tree)
+    for member in above {
+        let read = policy_input::read_evidence(state, repo, &member.tree)
             .await
             .map_err(|status| LandingError::Input(status.message().to_owned()))?;
-        found.extend(
-            read.evidence
-                .into_iter()
-                .filter(|evidence| kinds.contains(evidence.kind.as_str())),
-        );
+        let signoffs: Vec<_> = read
+            .evidence
+            .into_iter()
+            .filter(|evidence| kinds.contains(evidence.kind.as_str()))
+            .collect();
+        let ids: Vec<&str> = signoffs
+            .iter()
+            .map(|evidence| evidence.id.as_str())
+            .collect();
+        let links = state.db.first_add_links(repo, &member.change, &ids)?;
+        found.extend(signoffs.into_iter().filter(|evidence| {
+            links
+                .get(&evidence.id)
+                .is_some_and(|link| link.commit_id == member.commit)
+        }));
     }
     Ok(found)
 }
@@ -1178,8 +1251,9 @@ fn evaluate_file(
     }
 }
 
-/// A one-line summary of why `evaluation` is not `ALLOW`.
-pub(crate) fn policy_message(evaluation: &Evaluation) -> String {
+/// A one-line summary of why `evaluation` is not `ALLOW`, naming `commit`
+/// when a person's sign-off on the tree was given on another diff (#477).
+pub(crate) fn policy_message(evaluation: &Evaluation, commit: &str) -> String {
     match evaluation.decision {
         Decision::Allow => String::new(),
         Decision::NoPolicy => {
@@ -1200,7 +1274,15 @@ pub(crate) fn policy_message(evaluation: &Evaluation) -> String {
                 })
                 .map(|rule| rule.name.as_str())
                 .collect();
-            format!("blocked by {}", names.join(", "))
+            let again = commit.chars().take(12).collect::<String>();
+            let unbound = if evaluation.unbound.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (a person's sign-off on this tree was given on another diff: sign off again on {again})"
+                )
+            };
+            format!("blocked by {}{unbound}", names.join(", "))
         }
     }
 }
@@ -1840,7 +1922,13 @@ pub(crate) async fn judge_slots(
                 .iter()
                 .enumerate()
                 .filter(|(at, _)| ancestors[*at].contains(&index))
-                .filter_map(|(_, above)| above.tree.clone())
+                .filter_map(|(_, above)| {
+                    above.tree.clone().map(|tree| AboveMember {
+                        change: above.target.change.as_str().to_owned(),
+                        commit: above.target.commit.as_str().to_owned(),
+                        tree,
+                    })
+                })
                 .collect(),
             ..base_context.clone()
         };
