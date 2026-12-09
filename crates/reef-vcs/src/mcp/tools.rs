@@ -14,11 +14,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reef_api::v1::{
     self, AbandonChangeRequest, CreateWorkspaceRequest, DescribeChangeRequest, EditFilesRequest,
-    GetChangeRequest, GetDiffRequest, GetStatusRequest, GetWorkspaceRequest, ListChangesRequest,
-    ListFilesRequest, ListOperationsRequest, ListRepositoriesRequest, ListWorkspacesRequest,
-    MoveWorkspaceRequest, OperationFilter, PublishChangeRequest, QueryChangesRequest,
-    ReadFileRequest, UndoOperationRequest, create_workspace_request, edit_files_request, file_edit,
-    move_workspace_request,
+    GetChangeRequest, GetDiffRequest, GetStatusRequest, GetWorkspaceMapRequest,
+    GetWorkspaceRequest, ListChangesRequest, ListFilesRequest, ListOperationsRequest,
+    ListRepositoriesRequest, ListWorkspacesRequest, MoveWorkspaceRequest, OperationFilter,
+    PublishChangeRequest, QueryChangesRequest, ReadFileRequest, UndoOperationRequest,
+    create_workspace_request, edit_files_request, file_edit, move_workspace_request,
 };
 use reef_client::brief;
 use reef_client::json::{
@@ -298,6 +298,17 @@ pub(super) const TOOLS: &[ToolDef] = &[
         schema: schema::<args::GetWorkspace>,
         output: output::<Inspected>,
         call: get_workspace,
+    },
+    ToolDef {
+        name: "get_workspace_map",
+        title: "Get workspace map",
+        rpc: "/reef.api.v1.WorkspaceService/GetWorkspaceMap",
+        description: "Show where active workspaces work: the paths each changes, which change the same files, and what landed in the last hour. Returns {workspaces, landed}.",
+        destructive: false,
+        idempotent: false,
+        schema: schema::<args::GetWorkspaceMap>,
+        output: output::<brief::WorkspaceMap<'static>>,
+        call: get_workspace_map,
     },
     ToolDef {
         name: "get_status",
@@ -1073,6 +1084,19 @@ tool!(get_workspace, args::GetWorkspace, |call, args| {
         call.server.showed(ws);
     }
     to_value(&Inspected::from_response(&response).ok_or_else(|| missing("workspace"))?)
+});
+
+tool!(get_workspace_map, args::GetWorkspaceMap, |call, args| {
+    let ctx = call.ctx;
+    let repo = call.scope(args.repo.as_ref(), None).await?.repo_id;
+    let response = ctx
+        .call(ctx.client.get_workspace_map(GetWorkspaceMapRequest {
+            repo,
+            path: args.path.unwrap_or_default(),
+        }))
+        .await?;
+    let map = json::WorkspaceMap::from(&response);
+    to_value(&brief::WorkspaceMap::from(&map))
 });
 
 tool!(get_status, args::GetStatus, |call, args| {
@@ -2041,7 +2065,7 @@ mod tests {
             method(path);
         }
         let names: BTreeSet<&str> = TOOLS.iter().map(|tool| tool.name).collect();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 29);
     }
 
     #[test]

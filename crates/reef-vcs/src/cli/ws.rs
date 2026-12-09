@@ -1,14 +1,15 @@
-//! `reef ws create | list | inspect | snapshot | renew | release | move | run | provider | gc`.
+//! `reef ws create | list | map | inspect | snapshot | renew | release | move | run | provider | gc`.
 
 use std::future::Future;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use reef_api::v1::MissingStores;
 use reef_api::v1::{
-    CreateWorkspaceRequest, CreateWorkspaceResponse, GetWorkspaceRequest, GetWorkspaceResponse,
-    ListWorkspacesRequest, WorkspaceState, create_workspace_request,
+    CreateWorkspaceRequest, CreateWorkspaceResponse, GetWorkspaceMapRequest, GetWorkspaceRequest,
+    GetWorkspaceResponse, ListWorkspacesRequest, WorkspaceState, create_workspace_request,
 };
 use reef_client::ROOT_CHECKOUT;
 use reef_client::brief;
@@ -58,6 +59,20 @@ enum WsCommand {
         limit: usize,
         #[command(flatten)]
         at: scope::AtArgs,
+    },
+    /// Show where active workspaces are working, and which change the same files.
+    ///
+    /// Each one's changed paths, rolled up to at most 100 areas, and its
+    /// overlaps: the other open changes that change a path it changes, as
+    /// `reef status` names them. Trunk's paths changed in the last hour
+    /// follow, when there are any.
+    #[command(after_help = "Example: reef ws map crates/reef-web")]
+    Map {
+        /// Only under this file or directory, relative to where you are.
+        path: Option<String>,
+        /// Only this repository's (id, id prefix, or path).
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
     },
     /// Show one workspace, after a snapshot of its files.
     Inspect {
@@ -258,6 +273,7 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
             limit,
             at,
         } => list(ctx, repo, all, limit, &at).await,
+        WsCommand::Map { path, repo } => map(ctx, path, repo).await,
         WsCommand::Inspect {
             workspace,
             no_snapshot,
@@ -486,6 +502,106 @@ async fn list(
     })
 }
 
+/// Areas one line of `reef ws map` shows.
+const SHOWN_AREAS: usize = 5;
+
+/// `reef ws map` (R3.36): where active workspaces are working, at head.
+async fn map(ctx: &Ctx, path: Option<String>, repo: Option<String>) -> Result<(), CliError> {
+    let scope = scope::resolve_repo_only(ctx, repo.as_deref()).await?;
+    let path = match path {
+        Some(path) => scope::given_paths(&scope, &[path])?
+            .pop()
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let map = ctx
+        .call(ctx.client.get_workspace_map(GetWorkspaceMapRequest {
+            repo: scope.repo_id.clone(),
+            path,
+        }))
+        .await?;
+    let map = json::WorkspaceMap::from(&map);
+    if (map.workspace_count as usize) > map.workspaces.len() {
+        ctx.out.note(&format!(
+            "reef: {} of {} workspaces shown; narrow with a PATH",
+            map.workspaces.len(),
+            map.workspace_count
+        ));
+    }
+    ctx.out.object_with(&map, brief::WorkspaceMap::from)
+}
+
+/// An area as text shows it: its file count after a directory's path.
+fn area_text(area: &json::MapArea) -> String {
+    if area.path.ends_with('/') {
+        format!("{} ({})", area.path, area.files)
+    } else {
+        area.path.clone()
+    }
+}
+
+/// Areas as one line: at most [`SHOWN_AREAS`], then `(+N more)`.
+fn areas_text(areas: &[json::MapArea]) -> String {
+    let mut parts: Vec<String> = areas.iter().take(SHOWN_AREAS).map(area_text).collect();
+    let more = areas.len().saturating_sub(parts.len());
+    if more > 0 {
+        parts.push(format!("(+{more} more)"));
+    }
+    parts.join(", ")
+}
+
+impl TextRender for json::WorkspaceMap {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        if self.workspaces.is_empty() {
+            if self.path.is_empty() {
+                writeln!(w, "No active workspace changes files in this repository.")?;
+            } else {
+                writeln!(w, "No active workspace changes files under {}.", self.path)?;
+            }
+        }
+        for workspace in &self.workspaces {
+            writeln!(
+                w,
+                "{}  {}  {} files: {}",
+                short(&workspace.workspace_id),
+                workspace.owner,
+                workspace.path_count,
+                areas_text(&workspace.areas),
+            )?;
+            for line in super::render::overlap_lines(&workspace.overlaps, workspace.overlap_count) {
+                writeln!(w, "  {line}")?;
+            }
+        }
+        // The areas are under the request's PATH while the count is the
+        // repository's: a filtered read prints the line only when something
+        // landed under it. With no PATH, the count stands alone when the
+        // commits net to no tree change.
+        if self.landed_commit_count > 0 && (!self.landed.is_empty() || self.path.is_empty()) {
+            let count = self.landed_commit_count;
+            let commits = if self.landed_cut {
+                format!("{count}+")
+            } else {
+                count.to_string()
+            };
+            let noun = if count == 1 && !self.landed_cut {
+                "commit"
+            } else {
+                "commits"
+            };
+            if self.landed.is_empty() {
+                writeln!(w, "Landed in the last hour ({commits} {noun}).")?;
+            } else {
+                writeln!(
+                    w,
+                    "Landed in the last hour ({commits} {noun}): {}",
+                    areas_text(&self.landed)
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `reef ws release`.
 async fn release(ctx: &Ctx, workspace: &str, no_snapshot: bool) -> Result<(), CliError> {
     let response = ctx
@@ -674,7 +790,7 @@ async fn build_env(ctx: &Ctx, workspace: Option<&str>) -> Result<(), CliError> {
 pub(crate) struct BuildEnv(json::BuildEnvironment);
 
 impl TextRender for BuildEnv {
-    fn render(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
         for (name, value) in &self.0.variables {
             writeln!(
                 w,
@@ -923,5 +1039,52 @@ mod tests {
         let value = noted(async { 7 }, Duration::from_secs(10), || count += 1).await;
         assert_eq!(value, 7);
         assert_eq!(count, 0);
+    }
+
+    /// The landed line keeps the count when the whole tree changed no paths,
+    /// and stays off a PATH filter that nothing landed under (R3.36 review).
+    #[test]
+    fn landed_line_keeps_the_count_without_paths() {
+        let map =
+            |path: &str, landed: Vec<json::MapArea>, count: u32, cut: bool| json::WorkspaceMap {
+                repo_id: "repo".to_owned(),
+                at_operation: "op".to_owned(),
+                trunk_commit_id: None,
+                path: path.to_owned(),
+                workspaces: Vec::new(),
+                workspace_count: 0,
+                landed,
+                landed_commit_count: count,
+                landed_since: None,
+                landed_cut: cut,
+            };
+        let text = |map: &json::WorkspaceMap| {
+            let mut out = Vec::new();
+            map.render(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(
+            text(&map("", Vec::new(), 2, false)).contains("Landed in the last hour (2 commits).")
+        );
+        assert!(
+            text(&map("", Vec::new(), 1, false)).contains("Landed in the last hour (1 commit).")
+        );
+        assert!(
+            text(&map("", Vec::new(), 200, true))
+                .contains("Landed in the last hour (200+ commits).")
+        );
+        assert!(!text(&map("docs", Vec::new(), 2, false)).contains("Landed in the last hour"));
+        assert!(
+            text(&map(
+                "",
+                vec![json::MapArea {
+                    path: "src/a.rs".to_owned(),
+                    files: 1,
+                }],
+                2,
+                false,
+            ))
+            .contains("Landed in the last hour (2 commits): src/a.rs")
+        );
     }
 }

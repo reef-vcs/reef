@@ -175,6 +175,8 @@ pub struct AppState {
     pub build: Arc<crate::build::BuildLimit>,
     /// Changed paths by commit, for overlaps (#263).
     pub overlaps: reef_lib::jj::overlap::PathCache,
+    /// The map's landed paths by trunk and base commit (R3.36).
+    pub map_landed: crate::map::LandedCache,
     /// The board `WatchInbox` streams read (#372).
     pub inbox: crate::service::inbox::watch::InboxWatch,
 }
@@ -490,6 +492,7 @@ impl Daemon {
             assignments: Arc::new(crate::assign::Assignments::default()),
             build,
             overlaps: reef_lib::jj::overlap::PathCache::default(),
+            map_landed: crate::map::LandedCache::default(),
             inbox: crate::service::inbox::watch::InboxWatch::default(),
         });
 

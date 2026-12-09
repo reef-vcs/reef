@@ -399,6 +399,7 @@ async fn outputs_match_their_schemas() {
     script.run(&root, &["ws", "create"]).await;
     let c = script.json(&root, &["ws", "create"]).await;
     script.both(&root, &["ws", "list"]).await;
+    script.both(&root, &["ws", "map"]).await;
     script.both(&root, &["ws", "inspect", &a_id]).await;
     std::fs::create_dir_all(a_dir.join("py")).unwrap();
     std::fs::write(a_dir.join("py/a.py"), "def f():\n    return 1\n\nf()\n").unwrap();

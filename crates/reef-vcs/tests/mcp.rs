@@ -25,10 +25,11 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 /// The tools, in `tools/list`'s order.
-const TOOLS: [&str; 28] = [
+const TOOLS: [&str; 29] = [
     "list_repositories",
     "list_workspaces",
     "get_workspace",
+    "get_workspace_map",
     "get_status",
     "list_changes",
     "get_change",
@@ -236,9 +237,13 @@ async fn handshake_and_tools() {
     // and opt-in `text` (so the tool does not return a file's lines unless
     // asked) took it to 27,355. R3.23's `tests` format took it to 27,412:
     // without it an MCP agent reviewing a change cannot see the assertions
-    // it removes without paging every test file's hunks. Raising it again
-    // needs the same argument in that ticket's brief.
-    assert!(bytes <= 27_460, "tools/list is {bytes} bytes");
+    // it removes without paging every test file's hunks. R3.36's
+    // `get_workspace_map` took it to 27,971: without it an MCP agent cannot
+    // see where other agents are working, or what just landed, before it
+    // starts on a directory, except through `reef ws map` in a shell (the
+    // user's decision 6). Raising it again needs the same argument in that
+    // ticket's brief.
+    assert!(bytes <= 28_000, "tools/list is {bytes} bytes");
 }
 
 // 3
@@ -280,7 +285,7 @@ async fn starts_without_a_daemon() {
     command.env_remove("REEF_STATE_DIR");
     let mut mcp = Mcp::start(command).await;
     let listed = mcp.request("tools/list", json!({})).await;
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 29);
     let error = mcp.err("get_status", json!({})).await;
     assert_eq!(error["kind"], "unavailable", "{error}");
     assert_eq!(
@@ -1513,6 +1518,7 @@ async fn every_tool_result_matches_its_output_schema() {
     call(&mut mcp, "snapshot_workspace", json!({"workspace": ws})).await;
     call(&mut mcp, "list_workspaces", json!({})).await;
     call(&mut mcp, "get_workspace", json!({})).await;
+    call(&mut mcp, "get_workspace_map", json!({})).await;
     call(&mut mcp, "get_status", json!({})).await;
     call(&mut mcp, "list_changes", json!({"page_size": 2})).await;
     call(&mut mcp, "get_change", json!({})).await;
@@ -2073,4 +2079,58 @@ async fn mcp_propose_and_land_declare_agent() {
         v1::TransitionActor::Agent,
         "{landings:?}"
     );
+}
+
+// R3.36 12a
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_map_lists_the_pair_and_filters_a_path() {
+    let (daemon, repo) = fixture().await;
+    let mut root = server(&daemon, &repo.root).await;
+    let a = create(&mut root).await;
+    let b = create(&mut root).await;
+    write(&a, "src/shared.rs", "a\n");
+    write(&b, "src/shared.rs", "b\n");
+    for created in [&a, &b] {
+        root.ok("snapshot_workspace", json!({"workspace": id(created)}))
+            .await;
+    }
+
+    let mut mcp = server(&daemon, &path(&a)).await;
+    let map = mcp.ok("get_workspace_map", json!({})).await;
+    assert_eq!(map["workspace_count"], 2, "{map}");
+    let mut ids: Vec<&str> = map["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|workspace| workspace["workspace_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    let mut expected = vec![id(&a), id(&b)];
+    expected.sort();
+    assert_eq!(ids, expected, "{map}");
+
+    let entries = map["workspaces"].as_array().unwrap();
+    let mine = entries
+        .iter()
+        .find(|workspace| workspace["workspace_id"] == id(&a).as_str())
+        .unwrap();
+    assert_eq!(
+        mine["areas"],
+        json!([{"path": "src/shared.rs", "files": 1}])
+    );
+    assert_eq!(mine["path_count"], 1);
+    assert_eq!(mine["overlap_count"], 1, "{mine}");
+    assert_eq!(mine["overlaps"][0]["workspace_id"], id(&b).as_str());
+    assert_eq!(mine["overlaps"][0]["paths"], json!(["src/shared.rs"]));
+    for workspace in entries {
+        // The brief view drops the ids and times.
+        assert!(workspace.get("commit_id").is_none(), "{workspace}");
+        assert!(workspace.get("change_id").is_none(), "{workspace}");
+        assert!(workspace.get("written_at").is_none(), "{workspace}");
+    }
+
+    // A directory neither writes lists nothing.
+    let none = mcp.ok("get_workspace_map", json!({"path": "docs"})).await;
+    assert_eq!(none["workspace_count"], 0, "{none}");
+    assert_eq!(none["workspaces"], json!([]));
 }

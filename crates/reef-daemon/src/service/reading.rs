@@ -26,13 +26,13 @@ use crate::workspace::{ReadSnapshot, ReadSource};
 
 /// The repository and workspace a read names.
 #[derive(Clone, Debug)]
-pub(super) struct Target {
-    pub(super) repo: RepositoryRecord,
+pub(crate) struct Target {
+    pub(crate) repo: RepositoryRecord,
     pub(super) workspace: Option<WorkspaceRecord>,
     /// The workspace's jj name, `reef-<id>`.
     pub(super) jj_workspace: Option<String>,
-    pub(super) handle: RepoHandle,
-    pub(super) user_email: String,
+    pub(crate) handle: RepoHandle,
+    pub(crate) user_email: String,
 }
 
 impl Target {

@@ -198,6 +198,11 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
         list::<Workspace>,
         list::<brief::Workspace<'static>>,
     ),
+    view(
+        &["ws", "map"],
+        object::<json::WorkspaceMap>,
+        object::<brief::WorkspaceMap<'static>>,
+    ),
     row(&["ws", "inspect"], object::<Inspected>),
     row(&["ws", "snapshot"], object::<Snapshotted>),
     OutputRow {

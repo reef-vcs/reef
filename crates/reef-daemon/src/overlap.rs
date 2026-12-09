@@ -4,6 +4,8 @@
 //! this module applies `[overlaps] max_age`, names the workspaces on each
 //! change from the database, and builds the messages. Best effort: a
 //! failure is logged and leaves the list empty, never failing the read.
+//! The map (R3.36) reads every active workspace's overlaps through one
+//! active set.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -24,7 +26,7 @@ fn reef_workspace(name: &str) -> Option<WorkspaceId> {
 }
 
 /// `repo_id`'s active workspaces; none when they cannot be read.
-fn active(state: &AppState, repo_id: RepoId) -> Vec<WorkspaceRecord> {
+pub(crate) fn active(state: &AppState, repo_id: RepoId) -> Vec<WorkspaceRecord> {
     state
         .db
         .workspaces(Some(repo_id), &[WorkspaceState::Active])
@@ -44,12 +46,24 @@ pub(crate) async fn find(
     scope: &RevsetScope<'_>,
     should_stop: &dyn Fn() -> bool,
 ) -> Found {
+    let live: HashSet<WorkspaceId> = active(state, repo_id).iter().map(|row| row.id).collect();
+    find_with(state, repo, scope, &live, should_stop).await
+}
+
+/// [`find`] with `live` the repository's active workspaces already read: the
+/// map reads them once for every workspace's find (R3.36).
+pub(crate) async fn find_with(
+    state: &AppState,
+    repo: &ReadonlyRepo,
+    scope: &RevsetScope<'_>,
+    live: &HashSet<WorkspaceId>,
+    should_stop: &dyn Fn() -> bool,
+) -> Found {
     let since = SystemTime::now()
         .checked_sub(state.config.file.overlaps.max_age)
         .unwrap_or(UNIX_EPOCH);
     // A `reef-<id>` working copy whose workspace is no longer active (a
     // forced release whose forget failed) does not count as active.
-    let live: HashSet<WorkspaceId> = active(state, repo_id).iter().map(|row| row.id).collect();
     let is_active_workspace =
         |name: &str| reef_workspace(name).is_some_and(|id| live.contains(&id));
     let policy = Policy {
@@ -68,9 +82,8 @@ pub(crate) async fn find(
 /// active one whose working copy is on the change in the view read, else
 /// the newest one ever on it; else by the commit's author.
 pub(crate) fn messages(state: &AppState, repo: RepoId, found: Found) -> (Vec<v1::Overlap>, u32) {
-    let count = u32::try_from(found.count).unwrap_or(u32::MAX);
     if found.overlaps.is_empty() {
-        return (Vec::new(), count);
+        return (Vec::new(), u32::try_from(found.count).unwrap_or(u32::MAX));
     }
     let ids: Vec<&str> = found
         .overlaps
@@ -85,6 +98,48 @@ pub(crate) fn messages(state: &AppState, repo: RepoId, found: Found) -> (Vec<v1:
             Vec::new()
         });
     let active = active(state, repo);
+    messages_with(found, &active, &rows)
+}
+
+/// Every `founds` entry as messages, from one query for the workspaces on
+/// all their overlapping changes: the map's read names them once for every
+/// workspace (R3.36).
+pub(crate) fn messages_all(
+    state: &AppState,
+    repo_id: RepoId,
+    founds: Vec<Found>,
+    active: &[WorkspaceRecord],
+) -> Vec<(Vec<v1::Overlap>, u32)> {
+    let ids: Vec<&str> = founds
+        .iter()
+        .flat_map(|found| found.overlaps.iter().map(|found| found.change_id.as_str()))
+        .collect();
+    let rows = if ids.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .db
+            .workspaces_on_changes(repo_id, &ids)
+            .unwrap_or_else(|error| {
+                tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(&error), "cannot name the workspaces on overlapping changes");
+                Vec::new()
+            })
+    };
+    founds
+        .into_iter()
+        .map(|found| messages_with(found, active, &rows))
+        .collect()
+}
+
+/// [`messages`] with `active` the repository's active workspaces and `rows`
+/// what `workspaces_on_changes` holds for its overlaps, both already read:
+/// the map reads them once for every workspace's overlaps (R3.36).
+pub(crate) fn messages_with(
+    found: Found,
+    active: &[WorkspaceRecord],
+    rows: &[WorkspaceRecord],
+) -> (Vec<v1::Overlap>, u32) {
+    let count = u32::try_from(found.count).unwrap_or(u32::MAX);
     let messages = found
         .overlaps
         .into_iter()

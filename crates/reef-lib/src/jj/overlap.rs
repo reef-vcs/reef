@@ -55,6 +55,16 @@ pub struct ChangedPaths {
 }
 
 impl ChangedPaths {
+    /// The stored paths, in jj's path order.
+    pub fn paths(&self) -> &[RepoPathBuf] {
+        &self.paths
+    }
+
+    /// Whether there are more paths than the list holds.
+    pub fn cut(&self) -> bool {
+        self.cut
+    }
+
     fn is_empty(&self) -> bool {
         !self.cut && self.paths.is_empty()
     }
@@ -83,6 +93,88 @@ impl ChangedPaths {
             .iter()
             .map(AsRef::as_ref)
             .filter(move |path| last.is_some_and(|last| *path > last.as_ref()))
+    }
+}
+
+/// One working copy as the map reads it (R3.36).
+#[derive(Clone, Debug)]
+pub struct WorkingCopyCommit {
+    /// Its change.
+    pub change_id: ChangeIdHex,
+    /// Its committer time: when a snapshot last changed it.
+    pub written_at: SystemTime,
+    /// What it changes against its parents merged, from the cache.
+    pub paths: Arc<ChangedPaths>,
+}
+
+/// Where trunk started changing paths since `since` (R3.36's map): its
+/// first-parent chain walked from `trunk`, newest first, for at most
+/// `max_commits` commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrunkSince {
+    /// The newest commit written before `since`: the root commit when the
+    /// walk reached it, else the last commit read's first parent when
+    /// `cut`. Diff `trunk` against it for the paths trunk changed.
+    pub base: CommitIdHex,
+    /// Trunk commits written since `since`.
+    pub commits: usize,
+    /// The walk stopped at `max_commits`: `base` is one commit older than
+    /// the window.
+    pub cut: bool,
+}
+
+/// [`TrunkSince`] for `repo`'s `trunk`; `None` when `should_stop` asked
+/// the read to end, which is checked between commit loads, so it ends within
+/// one.
+pub async fn trunk_since(
+    repo: &ReadonlyRepo,
+    trunk: &CommitIdHex,
+    since: SystemTime,
+    max_commits: usize,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Option<TrunkSince>, OverlapError> {
+    let store = repo.store();
+    let mut id = trunk.to_id();
+    let mut commits = 0;
+    if max_commits == 0 {
+        return Ok(Some(TrunkSince {
+            base: trunk.clone(),
+            commits: 0,
+            cut: false,
+        }));
+    }
+    loop {
+        if should_stop() {
+            return Ok(None);
+        }
+        let commit = store.get_commit_async(&id).await?;
+        if system_time(commit.committer().timestamp) < since {
+            return Ok(Some(TrunkSince {
+                base: CommitIdHex::of(&id),
+                commits,
+                cut: false,
+            }));
+        }
+        commits += 1;
+        let parent = commit.parent_ids().first().cloned();
+        if commits >= max_commits {
+            // The cap: the base is the last counted commit's first parent.
+            return Ok(Some(TrunkSince {
+                base: CommitIdHex::of(&parent.unwrap_or_else(|| store.root_commit_id().clone())),
+                commits,
+                cut: true,
+            }));
+        }
+        match parent {
+            Some(parent) => id = parent,
+            None => {
+                return Ok(Some(TrunkSince {
+                    base: CommitIdHex::of(store.root_commit_id()),
+                    commits,
+                    cut: false,
+                }));
+            }
+        }
     }
 }
 
@@ -162,7 +254,9 @@ impl PathCache {
         self.len() == 0
     }
 
-    async fn paths(
+    /// What `commit` changes against its parents merged, from the cache
+    /// (R3.36 reads it for the map).
+    pub async fn changed(
         &self,
         repo: &ReadonlyRepo,
         commit: &Commit,
@@ -202,6 +296,23 @@ impl PathCache {
         {
             inner.total += size;
         }
+        Ok(found)
+    }
+
+    /// `commit` as the map reads a workspace's working copy (R3.36): its
+    /// change, its committer time, and what it changes against its parents
+    /// merged, from the cache.
+    pub async fn working_copy(
+        &self,
+        repo: &ReadonlyRepo,
+        commit: &CommitIdHex,
+    ) -> Result<WorkingCopyCommit, DiffError> {
+        let commit = repo.store().get_commit_async(&commit.to_id()).await?;
+        let found = WorkingCopyCommit {
+            change_id: ChangeIdHex::of(commit.change_id()),
+            written_at: system_time(commit.committer().timestamp),
+            paths: self.changed(repo, &commit).await?,
+        };
         Ok(found)
     }
 
@@ -335,7 +446,7 @@ pub async fn find(
     if candidates.is_empty() {
         return Ok(found);
     }
-    let my_paths = cache.paths(repo, &mine).await?;
+    let my_paths = cache.changed(repo, &mine).await?;
     if my_paths.is_empty() {
         return Ok(found);
     }
@@ -355,7 +466,7 @@ pub async fn find(
         if should_stop() {
             break;
         }
-        let theirs = cache.paths(repo, &candidate.commit).await?;
+        let theirs = cache.changed(repo, &candidate.commit).await?;
         if theirs.is_empty() {
             continue;
         }
@@ -536,7 +647,7 @@ async fn candidate_landed(
         }
         for trunk in &head.trunks {
             let trunk = repo.store().get_commit_async(trunk).await?;
-            let cover = cache.paths(repo, &trunk).await?;
+            let cover = cache.changed(repo, &trunk).await?;
             if paths.covered_by(&cover) {
                 return Ok(true);
             }

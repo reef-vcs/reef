@@ -6212,3 +6212,151 @@ async fn rebase_cli() {
         "{value}"
     );
 }
+
+/// Opens `root` at its head with jj-lib.
+fn load_repo(root: &Path) -> std::sync::Arc<jj_lib::repo::ReadonlyRepo> {
+    use jj_lib::default_backend_factories::{
+        default_backend_factories, default_working_copy_factories,
+    };
+    let settings = reef_daemon::testing::test_settings();
+    let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+        .create(root)
+        .unwrap()
+        .load(
+            &settings,
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .unwrap();
+    pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap()
+}
+
+/// Points `main` at a new commit on the head writing `files`, as a landing
+/// would; its id.
+fn land(root: &Path, files: &[(&str, &str)]) -> String {
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::{RefName, WorkspaceName};
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPathBuf;
+    let repo = load_repo(root);
+    let head = repo
+        .view()
+        .get_wc_commit_id(WorkspaceName::DEFAULT)
+        .unwrap()
+        .clone();
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let parent = pollster::block_on(store.get_commit_async(&head)).unwrap();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(parent.tree());
+    for (file, text) in files {
+        let path = RepoPathBuf::from_internal_string(*file).unwrap();
+        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        builder.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let commit = pollster::block_on(
+        tx.repo_mut()
+            .new_commit(vec![parent.id().clone()], tree)
+            .set_description("landed")
+            .write(),
+    )
+    .unwrap();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
+    pollster::block_on(tx.commit("landed")).unwrap();
+    commit.id().hex()
+}
+
+// R3.36 11
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_map_names_the_pair_and_the_landing() {
+    let (daemon, repo) = fixture().await;
+    let a = create(&daemon, &repo).await;
+    let b = create(&daemon, &repo).await;
+    let c = create(&daemon, &repo).await;
+    write(&a, "src/shared.rs", "a\n");
+    write(&a, "docs/a.md", "# a\n");
+    write(&b, "src/shared.rs", "b\n");
+    write(&c, "docs/c.md", "# c\n");
+    // The map never snapshots, so the test snapshots each workspace first.
+    for ws in [&a, &b, &c] {
+        daemon
+            .client
+            .snapshot_workspace("", &ws.id, "")
+            .await
+            .unwrap();
+    }
+
+    let text = stdout(&run_in(&daemon, &path(&a), &["-o", "text", "ws", "map"]).await);
+    for ws in [&a, &b] {
+        assert!(text.contains(&ws.id[..8]), "{text}");
+    }
+    assert!(text.contains("Also changing src/shared.rs"), "{text}");
+    assert!(!text.contains("Landed in the last hour"), "{text}");
+
+    // `-o json`: the full view.
+    let full = ok(&daemon, &path(&a), &["-o", "json", "ws", "map"]).await;
+    assert_eq!(full["workspace_count"], 3, "{full}");
+    let listed = full["workspaces"].as_array().unwrap();
+    let mine = listed
+        .iter()
+        .find(|workspace| workspace["workspace_id"] == a.id.as_str())
+        .unwrap();
+    assert_eq!(
+        mine["areas"],
+        serde_json::json!([
+            {"path": "docs/a.md", "files": 1},
+            {"path": "src/shared.rs", "files": 1},
+        ]),
+        "{mine}"
+    );
+    assert_eq!(mine["change_id_reverse_hex"], reverse_hex(&a.change_id));
+    assert_eq!(mine["overlaps"][0]["workspace_id"], b.id.as_str());
+    assert!(mine["commit_id"].is_string(), "{mine}");
+
+    // A pipe without `-o`: the brief view.
+    let brief = json(&run_in(&daemon, &path(&a), &["ws", "map"]).await);
+    assert_eq!(brief["workspace_count"], 3, "{brief}");
+    let listed = brief["workspaces"].as_array().unwrap();
+    let mine = listed
+        .iter()
+        .find(|workspace| workspace["workspace_id"] == a.id.as_str())
+        .unwrap();
+    assert!(mine.get("commit_id").is_none(), "{mine}");
+    assert_eq!(mine["overlap_count"], 1, "{mine}");
+    let quiet = listed
+        .iter()
+        .find(|workspace| workspace["workspace_id"] == c.id.as_str())
+        .unwrap();
+    assert!(quiet.get("overlaps").is_none(), "{quiet}");
+    assert!(quiet.get("overlap_count").is_none(), "{quiet}");
+
+    // Only under a directory.
+    let docs = json(&run_in(&daemon, &path(&a), &["ws", "map", "docs"]).await);
+    assert_eq!(docs["workspace_count"], 2, "{docs}");
+    let under: Vec<&str> = docs["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|workspace| workspace["workspace_id"].as_str().unwrap())
+        .collect();
+    assert!(!under.contains(&b.id.as_str()), "{docs}");
+
+    // A landing in the hour.
+    land(&repo.root, &[("LANDED.md", "landed\n")]);
+    let text = stdout(&run_in(&daemon, &path(&a), &["-o", "text", "ws", "map"]).await);
+    assert!(text.contains("Landed in the last hour ("), "{text}");
+    let full = ok(&daemon, &path(&a), &["-o", "json", "ws", "map"]).await;
+    assert!(full["landed_commit_count"].as_u64().unwrap() >= 1, "{full}");
+    assert!(!full["landed"].as_array().unwrap().is_empty(), "{full}");
+    daemon.stop().await;
+}

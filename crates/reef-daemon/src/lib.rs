@@ -32,6 +32,7 @@ pub mod limits;
 pub mod lock;
 pub mod logging;
 pub mod maintenance;
+mod map;
 pub mod model;
 pub mod offline;
 pub mod overlap;

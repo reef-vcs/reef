@@ -77,6 +77,7 @@ const BRIEF_NOTE: &str = "Which keys this view keeps may change in a minor relea
 fn full_types() -> Map<String, Value> {
     let mut generator = settings().into_generator();
     generator.subschema_for::<json::Workspace>();
+    generator.subschema_for::<json::WorkspaceMap>();
     generator.subschema_for::<json::Diff>();
     generator.subschema_for::<json::RepoStatus>();
     generator.subschema_for::<json::Evidence>();

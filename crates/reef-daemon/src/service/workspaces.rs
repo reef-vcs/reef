@@ -9,13 +9,14 @@ use std::time::Duration;
 use reef_api::v1::workspace_service_server::WorkspaceService;
 use reef_api::v1::{
     self, CreateWorkspaceRequest, CreateWorkspaceResponse, GetBuildEnvironmentRequest,
-    GetBuildEnvironmentResponse, GetWorkspaceRequest, GetWorkspaceResponse, ListWorkspacesRequest,
-    ListWorkspacesResponse, MoveWorkspaceRequest, MoveWorkspaceResponse, OperationKind,
-    ReleaseWorkspaceRequest, ReleaseWorkspaceResponse, RenewLeaseRequest, RenewLeaseResponse,
-    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, Workspace, create_workspace_request,
-    move_workspace_request,
+    GetBuildEnvironmentResponse, GetWorkspaceMapRequest, GetWorkspaceMapResponse,
+    GetWorkspaceRequest, GetWorkspaceResponse, ListWorkspacesRequest, ListWorkspacesResponse,
+    MoveWorkspaceRequest, MoveWorkspaceResponse, OperationKind, ReleaseWorkspaceRequest,
+    ReleaseWorkspaceResponse, RenewLeaseRequest, RenewLeaseResponse, SnapshotWorkspaceRequest,
+    SnapshotWorkspaceResponse, Workspace, create_workspace_request, move_workspace_request,
 };
 use reef_lib::jj::diff::{self, DiffBase, DiffFormat, DiffOptions};
+use reef_lib::jj::files;
 use reef_lib::jj::revset::{self, RevisionError, RevsetScope};
 use tonic::{Request, Response, Status};
 
@@ -703,6 +704,28 @@ impl WorkspaceService for WorkspacesService {
             at_operation: String::new(),
             disk_status: disk_status(&self.state).await,
         }))
+    }
+
+    #[tracing::instrument(skip_all, fields(repo))]
+    async fn get_workspace_map(
+        &self,
+        request: Request<GetWorkspaceMapRequest>,
+    ) -> Result<Response<GetWorkspaceMapResponse>, Status> {
+        let request = request.into_inner();
+        let target = super::reading::target(&self.state, &request.repo, "")?;
+        let text = request.path.trim_end_matches('/');
+        let dir = if text.is_empty() {
+            None
+        } else {
+            Some(
+                files::check_path(text, false)
+                    .map_err(status)?
+                    .as_internal_file_string()
+                    .to_owned(),
+            )
+        };
+        let response = crate::map::read(&self.state, &target, dir).await?;
+        Ok(Response::new(response))
     }
 
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
