@@ -60,8 +60,12 @@ enum WsCommand {
         #[command(flatten)]
         at: scope::AtArgs,
     },
-    /// Show where active workspaces are working: the paths each one's
-    /// change changes, and which of them change the same files.
+    /// Show where active workspaces are working, and which change the same files.
+    ///
+    /// Each one's changed paths, rolled up to at most 100 areas, and its
+    /// overlaps: the other open changes that change a path it changes, as
+    /// `reef status` names them. Trunk's paths changed in the last hour
+    /// follow, when there are any.
     #[command(after_help = "Example: reef ws map crates/reef-web")]
     Map {
         /// Only under this file or directory, relative to where you are.
@@ -524,8 +528,7 @@ async fn map(ctx: &Ctx, path: Option<String>, repo: Option<String>) -> Result<()
             map.workspace_count
         ));
     }
-    ctx.out
-        .object_with(&map, |map| brief::WorkspaceMap::from(map))
+    ctx.out.object_with(&map, brief::WorkspaceMap::from)
 }
 
 /// An area as text shows it: its file count after a directory's path.

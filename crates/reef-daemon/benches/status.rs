@@ -15,7 +15,9 @@
 //! - `skip_snapshot`: `skip_snapshot`, the floor;
 //! - `index_clean_open_changes`: `index_clean` with 20 other workspaces'
 //!   open changes sharing a path with this one, each named as an overlap
-//!   (#263).
+//!   (#263);
+//! - `map_open_changes`: `GetWorkspaceMap` over the same 21 workspaces
+//!   (R3.36), each listed with its 20 overlaps from a warm cache.
 //!
 //! An `index_*` call that answers other than `index` panics: that is Phase
 //! 2's "without a tree walk", checked on every run. Results are in
@@ -37,7 +39,8 @@ use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use reef_api::v1::{
-    CreateWorkspaceRequest, GetStatusRequest, StatusSource, StatusWalkReason, WorkspaceStatus,
+    CreateWorkspaceRequest, GetStatusRequest, GetWorkspaceMapRequest, StatusSource,
+    StatusWalkReason, WorkspaceStatus,
 };
 use reef_daemon::config::WatcherBackend;
 use reef_daemon::testing::TestDaemon;
@@ -236,6 +239,34 @@ fn bench(c: &mut Criterion) {
                 index(&answer, "index_clean_open_changes");
                 let workspace = answer.workspace.as_ref().unwrap();
                 assert_eq!(workspace.overlap_count as usize, OPEN_CHANGES);
+            }
+            total
+        });
+    });
+    // The map over the same fleet (R3.36): one read job, every active
+    // workspace's paths and 20 overlaps each, warm.
+    group.bench_function("map_open_changes", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let begun = Instant::now();
+                let answer = rt
+                    .block_on(daemon.client.get_workspace_map(GetWorkspaceMapRequest {
+                        repo: repo.id.clone(),
+                        path: String::new(),
+                    }))
+                    .unwrap();
+                total += begun.elapsed();
+                assert_eq!(answer.workspace_count as usize, OPEN_CHANGES + 1);
+                assert!(
+                    answer
+                        .workspaces
+                        .iter()
+                        .all(|workspace| workspace.overlap_count as usize == OPEN_CHANGES),
+                    "{} workspaces, not {} overlaps each",
+                    answer.workspaces.len(),
+                    OPEN_CHANGES
+                );
             }
             total
         });

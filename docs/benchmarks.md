@@ -568,6 +568,14 @@ No row moved by more than its run-to-run spread. With nothing to find, a status'
 
 **Landed-line cache (#398, 2026-11-27).** A probe with a 1,000-commit trunk, one live overlap and one `PathCache`, release build, timed the second `overlap::find` at the same operation. At `278ef963` (no landed cache) it took 33–43 ms; at `22d197a2` it took 0.33–1.63 ms, about 100× faster. The first call still pays 43–57 ms while it builds the path and landed caches, so the fix is the warm-call cache. The shallow `status/large/index_clean_open_changes` bench is within its run-to-run noise on both sides (11.0–12.3 ms, gate < 15 ms) and does not exercise the 1,000-commit walk, so it is not evidence for the cache either way.
 
+**Workspace map (R3.36, 2026-12-09).** `map_open_changes` is the same fleet as `index_clean_open_changes` (21 active workspaces, each changing `bench-shared.txt` against the other 20) read through `GetWorkspaceMap` with a warm path cache: one job on the read pool, one database read of the active set, one cache lookup per workspace, 21 warm `overlap::find` calls sharing the landed-line cache, and the landed walk, which stops at the first trunk commit older than the hour. Release build on the M2 Max, one run each.
+
+| `status/<preset>/…` | `medium` (10,014 files) | `large` (100,014 files) | Target, `large` |
+| --- | ---: | ---: | --- |
+| `map_open_changes`: 21 workspaces, 20 overlaps each, warm | 5.46 ms (5.39–5.53) | 5.57 ms (5.49–5.63) | < 50 ms, warm |
+
+The cost is per workspace, not per file: the two presets differ by 0.1 ms. At the 200-workspace cap, 21 warm finds' few milliseconds become some tens; the page paces its reads by four times the last one ([ADR 0113](adr/0113-workspace-map.md)). The fixture's trunk is older than an hour, so this row measures the walk's early stop; the one tree diff a new landing costs is covered by `workspace_map::landed_paths_cover_the_last_hour`.
+
 
 ## Evidence (R3.01)
 

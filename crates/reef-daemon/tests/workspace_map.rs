@@ -53,11 +53,7 @@ fn init_main(root: &Path) {
         .get_wc_commit_id(jj_lib::ref_name::WorkspaceName::DEFAULT)
         .unwrap()
         .clone();
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        - 2 * 60 * 60;
+    let at = seconds_since_epoch() - 2 * 60 * 60;
     let signature = Signature {
         name: "Reef Test".to_owned(),
         email: "reef-test@example.com".to_owned(),
@@ -154,6 +150,17 @@ fn overlap_workspace_ids(workspace: &v1::MappedWorkspace) -> Vec<&str> {
         .iter()
         .map(|overlap| overlap.workspace_id.as_str())
         .collect()
+}
+
+/// Unix seconds now.
+fn seconds_since_epoch() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
 }
 
 fn reason(error: &ClientError) -> (Code, String) {
@@ -295,7 +302,7 @@ async fn lists_each_workspaces_areas_and_overlaps() {
     assert_eq!(found.trunk_commit_id, trunk(&repo.root).await);
     assert_eq!(found.path, "");
     assert_eq!(found.landed_commit_count, 0);
-    assert!(found.landed.is_empty());
+    assert_eq!(found.landed.len(), 0);
     assert!(!found.landed_cut);
 
     // Newest written first, ties by workspace id.
@@ -303,7 +310,7 @@ async fn lists_each_workspaces_areas_and_overlaps() {
         .workspaces
         .iter()
         .map(|workspace| {
-            let at = workspace.written_at.clone().unwrap();
+            let at = workspace.written_at.unwrap();
             (at.seconds, at.nanos, workspace.workspace_id.clone())
         })
         .collect();
@@ -329,7 +336,7 @@ async fn lists_each_workspaces_areas_and_overlaps() {
         [a.id.as_str()],
         "b's list names a"
     );
-    assert!(of(&found, &c).overlaps.is_empty());
+    assert_eq!(of(&found, &c).overlaps.len(), 0);
     assert_eq!(of(&found, &c).overlap_count, 0);
     daemon.stop().await;
 }
@@ -603,11 +610,7 @@ async fn landed_paths_cover_the_last_hour() {
     let a = create(client, &repo.id, "agent-a", None).await;
     write(client, &a, "mine.txt", "a\n").await;
 
-    let two_hours_ago = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        - 2 * 60 * 60;
+    let two_hours_ago = seconds_since_epoch() - 2 * 60 * 60;
     let root = &repo.root;
     let base = trunk(root).await;
     let base = commit_outside_at(
@@ -632,12 +635,8 @@ async fn landed_paths_cover_the_last_hour() {
     );
     assert_eq!(found.landed_commit_count, 2);
     assert!(!found.landed_cut);
-    let since = found.landed_since.clone().unwrap();
-    let expected = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        - 60 * 60;
+    let since = found.landed_since.unwrap();
+    let expected = seconds_since_epoch() - 60 * 60;
     assert!(
         (since.seconds - expected).abs() <= 5,
         "{since:?} against {expected}"
@@ -662,11 +661,7 @@ async fn landed_paths_cover_the_last_hour() {
 async fn no_landing_in_the_hour() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
-    let two_hours_ago = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        - 2 * 60 * 60;
+    let two_hours_ago = seconds_since_epoch() - 2 * 60 * 60;
     let base = trunk(&repo.root).await;
     commit_outside_at(
         &repo.root,
@@ -677,13 +672,13 @@ async fn no_landing_in_the_hour() {
     );
 
     let first = map(client, &repo.id, "").await;
-    assert!(first.landed.is_empty(), "{first:?}");
+    assert_eq!(first.landed.len(), 0, "{first:?}");
     assert_eq!(first.landed_commit_count, 0);
     assert!(!first.landed_cut);
     let cache = &daemon.handle.state().map_landed;
     let hits = cache.hits();
     let second = map(client, &repo.id, "").await;
-    assert!(second.landed.is_empty());
+    assert_eq!(second.landed.len(), 0);
     assert_eq!(second.landed_commit_count, 0);
     assert_eq!(cache.hits(), hits + 1, "the second read diffs nothing");
     daemon.stop().await;
