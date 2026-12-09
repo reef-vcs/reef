@@ -183,6 +183,24 @@ describe("rows", () => {
     expect(found.find((row) => row.path === "")?.now).toBe("about to edit");
   });
 
+  it("puts editing before landed when a daemon's entry names a path in a landed directory", () => {
+    const painted: Heat[] = [
+      {
+        path: "src/a.rs",
+        declared: false,
+        agents: ["ann"],
+        workspaceId: "aaaa00000000000a",
+        updatedAt: T,
+      },
+    ];
+    const found = rows("", [], [area("src/", 2)], [], painted, []).rows;
+    expect(found.find((row) => row.path === "src/")).toMatchObject({
+      path: "src/",
+      now: "editing",
+      also: ["landed"],
+    });
+  });
+
   it("marks the landings of the last hour, a landed directory holding a file row too", () => {
     const landed = [area("README.md"), area("src/", 2)];
     const found = rows("", [], landed, [], [], []).rows;

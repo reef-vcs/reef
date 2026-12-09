@@ -171,6 +171,24 @@ describe("WorkspaceMap", () => {
     expect(within(detail()).getByRole("heading", { name: "Workspaces here" })).toBeTruthy();
   });
 
+  it("names the repository on the root's focus row", async () => {
+    setup("");
+    await flush();
+    const first = mustRow("reef");
+    expect(first).toBe(within(table()).getAllByRole("row")[1]);
+    expect(within(first).getByRole("link", { name: "reef" }).getAttribute("title")).toBe("reef");
+  });
+
+  it("names the detail's workspace by identity and short id alone", async () => {
+    setup("?sel=src/lib.rs");
+    await flush();
+    const line = (detail().querySelector(".map-here") as HTMLElement).querySelector(
+      "li",
+    ) as HTMLElement;
+    expect(within(line).getByRole("link", { name: shortId(A) }).textContent).toBe(shortId(A));
+    expect(line.textContent).not.toContain("(ann@host)");
+  });
+
   it("shows no Same files region without a pair", async () => {
     const daemon = daemonWithPair();
     daemon.map = {

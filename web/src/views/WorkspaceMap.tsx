@@ -114,13 +114,29 @@ function areasUnder(workspace: MappedWorkspace, path: string): { areas: MapArea[
 }
 
 /** "1a2b3c4d (ann@host)": a workspace's short id, linking to the Workspaces page. */
-function WorkspaceLink({ repo, id, owner }: { repo: string; id: string; owner: string }) {
+function WorkspaceLink({
+  repo,
+  id,
+  owner,
+  showOwner = true,
+}: {
+  repo: string;
+  id: string;
+  owner: string;
+  /** Whether to name the owner beside the id; the detail draws it first. */
+  showOwner?: boolean;
+}) {
   return (
     <>
       <Link className="mono" to={fleetHref({ repo, workspace: id })}>
         {shortId(id)}
-      </Link>{" "}
-      (<Visible text={owner} />)
+      </Link>
+      {showOwner && (
+        <>
+          {" "}
+          (<Visible text={owner} />)
+        </>
+      )}
     </>
   );
 }
@@ -341,6 +357,7 @@ export function WorkspaceMap({
                   return `${owner}, workspace ${shortId(id)}`;
                 });
                 const title = nowTitle(candidate, view.painted, stamped);
+                const rootFocus = candidate.path === focus && focus === "";
                 return (
                   <tr
                     key={candidate.path}
@@ -361,10 +378,14 @@ export function WorkspaceMap({
                           sel: candidate.path,
                         })}
                         replace
-                        title={candidate.path}
+                        title={rootFocus ? name : candidate.path}
                       >
                         <Visible
-                          text={`${candidate.name}${candidate.dir && candidate.name !== "" ? "/" : ""}`}
+                          text={
+                            rootFocus
+                              ? name
+                              : `${candidate.name}${candidate.dir && candidate.name !== "" ? "/" : ""}`
+                          }
                         />
                       </Link>
                       {candidate.marked && (
@@ -560,7 +581,12 @@ function RowDetail({
                 <li key={workspace.workspaceId}>
                   <p>
                     <Identity identity={workspace.owner} />{" "}
-                    <WorkspaceLink repo={repo} id={workspace.workspaceId} owner={workspace.owner} />{" "}
+                    <WorkspaceLink
+                      repo={repo}
+                      id={workspace.workspaceId}
+                      owner={workspace.owner}
+                      showOwner={false}
+                    />{" "}
                     <Time at={workspace.writtenAt} />
                   </p>
                   {workspace.purpose !== "" && (
