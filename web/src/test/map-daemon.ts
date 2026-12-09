@@ -18,16 +18,62 @@ import {
   RepositoryService,
   type GetRepositoryRequest,
 } from "../gen/reef/api/v1/repositories_pb";
+import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import {
   GetWorkspaceMapResponseSchema,
+  MapAreaSchema,
+  MappedWorkspaceSchema,
+  OverlapSchema,
   WorkspaceService,
   type GetWorkspaceMapRequest,
+  type MapArea,
+  type MappedWorkspace,
+  type Overlap,
 } from "../gen/reef/api/v1/workspaces_pb";
 import { daemonError } from "./fakes";
 import type { FakeTree } from "./smartlog-daemon";
 
 export const REPO = "a3dda866c7e8f343";
 export const TRUNK = "c".repeat(32);
+/** The fixture's time, for what a workspace was written. */
+export const T = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+/** An area of a change: a file, or a directory ending in `/` holding `files` of them. */
+export function mapArea(path: string, files = 1): MapArea {
+  return create(MapAreaSchema, { path, files });
+}
+
+/** A workspace on the map, as `GetWorkspaceMap` lists one. */
+export function mapped(
+  id: string,
+  init: MessageInitShape<typeof MappedWorkspaceSchema> = {},
+): MappedWorkspace {
+  return create(MappedWorkspaceSchema, {
+    workspaceId: id,
+    owner: "ann@host",
+    purpose: "fix the parser",
+    changeId: `${id.slice(0, 8)}${"0".repeat(24)}`,
+    commitId: `${id.slice(0, 8)}${"c".repeat(32)}`,
+    writtenAt: timestampFromMs(T),
+    ...init,
+  });
+}
+
+/** An overlap of another workspace, active unless told otherwise. */
+export function overlapOf(
+  other: string,
+  paths: string[],
+  init: { active?: boolean; pathCount?: number } = {},
+): Overlap {
+  return create(OverlapSchema, {
+    changeId: `${other.slice(0, 8)}${"0".repeat(24)}`,
+    workspaceId: other,
+    owner: "bob@host",
+    active: init.active ?? true,
+    paths,
+    pathCount: init.pathCount ?? paths.length,
+  });
+}
 
 export class FakeMapDaemon {
   /** What `GetWorkspaceMap` answers; the test may set any field. */

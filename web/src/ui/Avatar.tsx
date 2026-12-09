@@ -16,22 +16,25 @@ export function Avatar({ name, size = "md" }: { name: string; size?: AvatarSize 
   );
 }
 
-/** Up to `max` avatars, overlapping, each named in `title`, then "+n". */
+/** Up to `max` avatars, overlapping, each named in `title` (its own, or its `name`), then "+n". */
 export function AvatarStack({
   names,
   max = 3,
   size = "sm",
+  titles,
 }: {
   names: string[];
   max?: number;
   size?: AvatarSize;
+  /** One title per name, in the same order: the map names each one's workspace. */
+  titles?: string[];
 }) {
   if (names.length === 0) return null;
   const shown = names.slice(0, max);
   return (
     <span className="avatar-stack">
-      {shown.map((name) => (
-        <span key={name} title={name}>
+      {shown.map((name, at) => (
+        <span key={`${name}\n${String(at)}`} title={titles?.[at] ?? name}>
           <Avatar name={name} size={size} />
         </span>
       ))}

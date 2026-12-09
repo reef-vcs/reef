@@ -47,6 +47,14 @@ export function FolderIcon() {
   );
 }
 
+export function MapIcon() {
+  return (
+    <Icon>
+      <path d="M2 4 6 2.5l4 1.5 4-1.5V12l-4 1.5L6 12l-4 1.5zM6 2.5V12M10 4v9.5" />
+    </Icon>
+  );
+}
+
 export function GraphIcon() {
   return (
     <Icon>

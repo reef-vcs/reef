@@ -15,6 +15,7 @@ import type { Live } from "../live/share";
 import { immediateFrames, operationsFrame, presenceFrame, settle } from "../test/fakes";
 import { FakeFleetDaemon, workspace } from "../test/fleet-daemon";
 import { FakeOplog, REPO, T } from "../test/oplog-daemon";
+import { FakeMapDaemon } from "../test/map-daemon";
 import { FakeRepoDaemon } from "../test/smartlog-daemon";
 import { InboxDaemon, proposalItem, section } from "../test/inbox-daemon";
 import { narrow } from "../test/narrow";
@@ -48,13 +49,21 @@ function setup() {
   // the Files page's from a third.
   const files = new FakeRepoDaemon();
   files.tree = { "lib.py": { content: "x = 1\n" } };
+  const map = new FakeMapDaemon();
   const fromOplog = [OperationService, RepositoryService] as DescService[];
   const fromFiles = [FileService] as DescService[];
   const log = oplog.connection().transport;
   const workspaces = fleet.connection().transport;
   const tree = files.connection().transport;
+  const mapView = map.connection().transport;
   const pick = (method: DescMethod) =>
-    fromOplog.includes(method.parent) ? log : fromFiles.includes(method.parent) ? tree : workspaces;
+    method.localName === "getWorkspaceMap"
+      ? mapView
+      : fromOplog.includes(method.parent)
+        ? log
+        : fromFiles.includes(method.parent)
+          ? tree
+          : workspaces;
   const connection: Connection = {
     transport: {
       unary: (method, ...rest) => pick(method).unary(method, ...rest),
@@ -116,6 +125,7 @@ describe("RepoFrame", () => {
     expect(links.map((l) => l.textContent)).toEqual([
       "Smartlog",
       "Workspaces",
+      "Map",
       "Activity",
       "Files",
       "Landing",
@@ -124,6 +134,7 @@ describe("RepoFrame", () => {
       "Inbox 1",
     ]);
     expect(links.map((l) => l.getAttribute("aria-current"))).toEqual([
+      null,
       null,
       null,
       "page",
@@ -222,6 +233,7 @@ describe("RepoFrame", () => {
       null,
       null,
       null,
+      null,
       "page",
       null,
     ]);
@@ -239,7 +251,7 @@ describe("RepoFrame", () => {
         .getAllByRole("link")
         .filter((l) => l.getAttribute("aria-current") === "page")
         .map((l) => l.textContent);
-    expect(within(nav()).getAllByRole("link")).toHaveLength(8);
+    expect(within(nav()).getAllByRole("link")).toHaveLength(9);
     expect(current()).toEqual(["Activity"]);
     expect(screen.getByRole("slider")).toBeTruthy();
     expect(document.title).toMatch(/ · Landed history — Reef$/);
@@ -279,6 +291,40 @@ describe("RepoFrame", () => {
     setup();
     await flush();
     expect(within(nav()).queryByRole("link", { name: "Files" })).toBeNull();
+  });
+
+  // R3.36 test 16: the map is a tab read live, with no scrubber, and on a
+  // computer only.
+  it("opens the map from its tab, live and without the scrubber, dropping `at`", async () => {
+    window.history.replaceState(null, "", `/repos/${REPO}/map`);
+    setup();
+    await flush();
+    const current = () =>
+      within(nav())
+        .getAllByRole("link")
+        .filter((l) => l.getAttribute("aria-current") === "page")
+        .map((l) => l.textContent);
+    expect(current()).toEqual(["Map"]);
+    expect(screen.queryByRole("slider")).toBeNull();
+    expect(await screen.findByRole("table", { name: "Map" })).toBeTruthy();
+    expect(document.title).toMatch(/ · Map — Reef$/);
+    expect(within(nav()).getByRole("link", { name: "Map" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/map`,
+    );
+    await act(async () => {
+      navigate(`/repos/${REPO}/map?at=op-1`);
+      await settle(300);
+    });
+    expect(within(nav()).getByRole("link", { name: "Map" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/map`,
+    );
+    expect(screen.queryByRole("slider")).toBeNull();
+    expect(screen.getByRole("table", { name: "Map" })).toBeTruthy();
+    cleanup();
+    narrow();
+    setup();
+    await flush();
+    expect(within(nav()).queryByRole("link", { name: "Map" })).toBeNull();
   });
 
   it("replaces the window when the repository changes", async () => {

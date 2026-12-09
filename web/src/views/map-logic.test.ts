@@ -5,49 +5,8 @@ import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { describe, expect, it } from "vitest";
 import { PresenceKind, PresenceSchema, type Presence } from "../gen/reef/api/v1/presence_pb";
-import {
-  MapAreaSchema,
-  MappedWorkspaceSchema,
-  OverlapSchema,
-  type MapArea,
-  type MappedWorkspace,
-} from "../gen/reef/api/v1/workspaces_pb";
+import { T, mapArea as area, mapped as workspace, overlapOf as overlap } from "../test/map-daemon";
 import { MAX_ROWS, heat, isUnder, pairs, rows, type Heat } from "./map-logic";
-
-const T = Date.UTC(2026, 11, 1, 12, 0, 0);
-
-function area(path: string, files = 1): MapArea {
-  return create(MapAreaSchema, { path, files });
-}
-
-function workspace(
-  id: string,
-  init: MessageInitShape<typeof MappedWorkspaceSchema> = {},
-): MappedWorkspace {
-  return create(MappedWorkspaceSchema, {
-    workspaceId: id,
-    owner: "ann@host",
-    changeId: `${id.slice(0, 8)}${"0".repeat(24)}`,
-    commitId: `${id.slice(0, 8)}${"c".repeat(32)}`,
-    writtenAt: timestampFromMs(T),
-    ...init,
-  });
-}
-
-/** An overlap of `other`, active unless told otherwise. */
-function overlap(
-  other: string,
-  paths: string[],
-  init: { active?: boolean; pathCount?: number } = {},
-) {
-  return create(OverlapSchema, {
-    changeId: "c".repeat(32),
-    workspaceId: other,
-    active: init.active ?? true,
-    paths,
-    pathCount: init.pathCount ?? paths.length,
-  });
-}
 
 function presence(id: string, init: MessageInitShape<typeof PresenceSchema> = {}): Presence {
   return create(PresenceSchema, {

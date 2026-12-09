@@ -1,16 +1,18 @@
 // The repository pages' tabs (R2.20; in the app bar since the design pass):
-// Smartlog, Workspaces, Activity, Landing (R3.34), Conflicts (R3.35), Audit
-// (R3.37), Files (R3.38) and Inbox (R3.33, in place of R3.31's Proposals),
-// the current one marked; a proposal's page is under the Inbox, a conflict's
-// under Conflicts, and a landed history is under Activity (R3.47). A read at
-// an operation keeps its `at` across Smartlog, Workspaces, Activity, the
-// landed history and Files; the Landing, Conflicts and Audit tabs read live,
-// and the inbox is live and first on a phone (R3.40), where the row scrolls,
-// with Landing second. Conflicts, Audit and Files are on a computer only.
+// Smartlog, Workspaces, Map (R3.36), Activity, Landing (R3.34), Conflicts
+// (R3.35), Audit (R3.37), Files (R3.38) and Inbox (R3.33, in place of
+// R3.31's Proposals), the current one marked; a proposal's page is under the
+// Inbox, a conflict's under Conflicts, and a landed history is under Activity
+// (R3.47). A read at an operation keeps its `at` across Smartlog, Workspaces,
+// Activity, the landed history and Files; the map, the Landing, Conflicts and
+// Audit tabs read live, and the inbox is live and first on a phone (R3.40),
+// where the row scrolls, with Landing second. The map, Conflicts, Audit and
+// Files are on a computer only.
 import { activityHref } from "../views/activity-route";
 import { auditHref } from "../views/audit-route";
 import { conflictsHref } from "../views/conflict-route";
 import { filesHref } from "../views/files-route";
+import { mapHref } from "../views/map-route";
 import { fleetHref } from "../views/fleet-route";
 import { pipelineHref } from "../views/pipeline-route";
 import { smartlogHref } from "../views/smartlog-route";
@@ -18,6 +20,7 @@ import { inboxHref } from "../views/inbox-route";
 import {
   ConflictIcon,
   FolderIcon,
+  MapIcon,
   GraphIcon,
   HistoryIcon,
   InboxIcon,
@@ -31,6 +34,7 @@ import { Link } from "./router";
 export type RepoPage =
   | "smartlog"
   | "workspaces"
+  | "map"
   | "activity"
   | "landed"
   | "landing"
@@ -99,6 +103,12 @@ export function RepoNav({
         <LayersIcon />
         Workspaces
       </Link>
+      {!narrow && (
+        <Link to={mapHref({ repo })} current={current === "map" ? "page" : undefined}>
+          <MapIcon />
+          Map
+        </Link>
+      )}
       <Link
         to={activityHref({ repo, at: at ?? "" })}
         current={current === "activity" || current === "landed" ? "page" : undefined}
