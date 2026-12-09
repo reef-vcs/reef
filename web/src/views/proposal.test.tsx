@@ -38,11 +38,14 @@ import {
 import { FileChangeKind } from "../gen/reef/api/v1/files_pb";
 import { LifecycleState, TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import {
+  PolicyCachedTreeSchema,
   PolicyDecision,
+  PolicyDiagnosticSchema,
   PolicyEarlierVersionSchema,
   PolicyRuleKind,
   PolicyRuleResultSchema,
   PolicyRuleStatus,
+  PolicySelectionSchema,
   PolicyUnboundEvidenceSchema,
 } from "../gen/reef/api/v1/policy_pb";
 import { PresenceKind } from "../gen/reef/api/v1/presence_pb";
@@ -755,6 +758,122 @@ describe("the proposal page", () => {
         normalizer: (text) => text,
       }),
     ).toBeTruthy();
+  });
+
+  it("shows the targets a reuse skips, the pairs it took, and a contradiction", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const commit = "1a2b3c4d".repeat(5);
+    daemon.evaluation.rules = [
+      create(PolicyRuleResultSchema, {
+        name: "unaffected-crates",
+        kind: PolicyRuleKind.REQUIRE,
+        status: PolicyRuleStatus.SATISFIED,
+        transferred: [
+          {
+            kind: "test",
+            target: "crates/b",
+            evidenceId: "e1",
+            treeId: "t1",
+            rule: "unaffected-crates",
+            commitId: commit,
+            from: "unaffected",
+            relation: "parent",
+          },
+          {
+            kind: "test",
+            target: "crates/c",
+            evidenceId: "e2",
+            treeId: "t1",
+            rule: "unaffected-crates",
+            commitId: commit,
+            from: "unaffected",
+            relation: "parent",
+          },
+        ],
+      }),
+    ];
+    const destination = "9f8e7d6c".repeat(5);
+    daemon.evaluation.cached = [
+      create(PolicyCachedTreeSchema, {
+        commitId: commit,
+        treeId: "t1",
+        relation: "parent",
+        selections: [
+          create(PolicySelectionSchema, {
+            rule: "unaffected-crates",
+            kind: "test",
+            mode: "enforce",
+            applies: true,
+            targetsTotal: 3,
+            affectedTotal: 1,
+            affected: [{ target: "crates/a", why: "path", via: "crates/a/src/lib.rs" }],
+            reused: 2,
+          }),
+        ],
+      }),
+      create(PolicyCachedTreeSchema, {
+        commitId: destination,
+        treeId: "t2",
+        relation: "destination",
+        selections: [
+          create(PolicySelectionSchema, {
+            rule: "unaffected-crates",
+            kind: "test",
+            mode: "enforce",
+            applies: true,
+            full: "outside",
+            path: "scripts/x.sh",
+            targetsTotal: 3,
+            affectedTotal: 3,
+          }),
+        ],
+      }),
+    ];
+    const missed =
+      "crates/c calls parse, but [[transfer]] unaffected-crates does not say crates/c uses crates/b: add it to [transfer.uses] <b>";
+    daemon.evaluation.diagnostics = [
+      create(PolicyDiagnosticSchema, {
+        rule: "unaffected-crates",
+        field: "uses",
+        message: missed,
+      }),
+      create(PolicyDiagnosticSchema, {
+        rule: "transfer",
+        field: "from",
+        message: "the budget is spent",
+      }),
+    ];
+    await open(daemon);
+    const sentence =
+      "test: 1 of 3 targets run on this tree; 2 reused from parent 1a2b3c4d, which this change cannot affect (unaffected-crates). Runs crates/a: touched crates/a/src/lib.rs.";
+    const line = screen.getByText(sentence);
+    expect(line.closest("p")?.textContent).toBe(sentence);
+    // A selection whose sentence names no tree leads with it instead.
+    const full = "test: every target runs on this tree: scripts/x.sh is in no target.";
+    expect(screen.getByText(full).closest("p")?.textContent).toBe(`destination 9f8e7d6c · ${full}`);
+    expect(
+      screen.getByText(" · reused for unaffected targets: test (2)", {
+        normalizer: (text) => text,
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/carried from an earlier version/)).toBeNull();
+    const summary = screen.getByText("Reused checks");
+    const details = summary.closest("details");
+    if (!details) throw new Error("no reused checks");
+    expect(
+      within(details)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "test crates/b · from parent 1a2b3c4d (unaffected-crates)",
+      "test crates/c · from parent 1a2b3c4d (unaffected-crates)",
+    ]);
+    const notice = screen.getByText(missed);
+    expect(notice.tagName).toBe("P");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(document.querySelector("b")).toBeNull();
+    expect(screen.queryByText("the budget is spent")).toBeNull();
   });
 
   it("shows a behavioral diff's outcome changes under its evidence", async () => {

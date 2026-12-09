@@ -12,7 +12,11 @@ import {
   SymbolCoverage,
 } from "../gen/reef/api/v1/diff_pb";
 import { LandChangeResponseSchema, LandingOutcome } from "../gen/reef/api/v1/landing_pb";
-import { PolicyRuleResultSchema } from "../gen/reef/api/v1/policy_pb";
+import {
+  PolicyCachedTreeSchema,
+  PolicyRuleResultSchema,
+  PolicySelectionSchema,
+} from "../gen/reef/api/v1/policy_pb";
 import {
   ChangeTransitionSchema,
   DependencyEvent,
@@ -35,6 +39,8 @@ import {
   heldWords,
   needWords,
   ruleCarriedWords,
+  ruleReusedWords,
+  selectionWords,
   transitionWords,
 } from "./proposal-words";
 
@@ -290,5 +296,172 @@ describe("what a rule carried", () => {
       ],
     });
     expect(ruleCarriedWords(reuseOnly)).toBe("");
+  });
+});
+
+describe("a reused check in words (R3.18)", () => {
+  const parent = "1a2b3c4d".repeat(5);
+
+  const tree = (relation = "parent", commitId = parent) =>
+    create(PolicyCachedTreeSchema, { commitId, treeId: "t1", relation });
+
+  const selection = (fields: {
+    rule?: string;
+    kind?: string;
+    mode?: string;
+    applies?: boolean;
+    why?: string;
+    full?: string;
+    path?: string;
+    targetsTotal?: number;
+    affectedTotal?: number;
+    reused?: number;
+    affected?: { target: string; why: string; via: string }[];
+  }) =>
+    create(PolicySelectionSchema, {
+      rule: "unaffected-crates",
+      kind: "test",
+      mode: "enforce",
+      applies: true,
+      ...fields,
+    });
+
+  const narrowedFields = {
+    targetsTotal: 3,
+    affectedTotal: 1,
+    affected: [{ target: "crates/a", why: "path", via: "crates/a/src/lib.rs" }],
+    reused: 2,
+  };
+  const narrowed = (fields: { mode?: string } = {}) => selection({ ...narrowedFields, ...fields });
+
+  it("names the counts, the relation, the short tree, the rule and each target", () => {
+    expect(selectionWords(tree(), narrowed())).toBe(
+      "test: 1 of 3 targets run on this tree; 2 reused from parent 1a2b3c4d, which this change cannot affect (unaffected-crates). Runs crates/a: touched crates/a/src/lib.rs.",
+    );
+  });
+
+  it("words each affected target's reason, and counts the ones cut", () => {
+    const words = selectionWords(
+      tree(),
+      selection({
+        targetsTotal: 24,
+        affectedTotal: 22,
+        affected: [
+          { target: "crates/a", why: "path", via: "crates/a/src/lib.rs" },
+          { target: "crates/c", why: "calls", via: "helper_b" },
+          { target: "crates/d", why: "uses", via: "crates/b" },
+        ],
+        reused: 2,
+      }),
+    );
+    expect(words).toBe(
+      "test: 22 of 24 targets run on this tree; 2 reused from parent 1a2b3c4d, which this change cannot affect (unaffected-crates). Runs crates/a: touched crates/a/src/lib.rs, crates/c: calls helper_b, crates/d: uses crates/b, and 19 more.",
+    );
+  });
+
+  it.each([
+    [
+      "unread",
+      "",
+      "",
+      "test: every target runs on this tree: the trees could not be compared whole.",
+    ],
+    [
+      "unchanged",
+      "Cargo.lock",
+      "",
+      "test: every target runs on this tree: Cargo.lock changed, which the rule's unchanged names.",
+    ],
+    [
+      "outside",
+      "scripts/x.sh",
+      "",
+      "test: every target runs on this tree: scripts/x.sh is in no target.",
+    ],
+    [
+      "whole",
+      "scripts/x.sh",
+      "lint",
+      "lint: every target runs on this tree: lint is checked whole and scripts/x.sh changed.",
+    ],
+    [
+      "not_indexed",
+      "",
+      "",
+      "test: every target runs on this tree: the symbol index has not indexed this tree yet (reef symbols index -r 1a2b3c4d).",
+    ],
+    ["disabled", "", "", "test: every target runs on this tree: the symbol index is off."],
+    [
+      "too_many_files",
+      "",
+      "",
+      "test: every target runs on this tree: more than 1,000 files differ.",
+    ],
+    [
+      "capped",
+      "",
+      "",
+      "test: every target runs on this tree: a changed name has more call sites than Reef reads.",
+    ],
+    [
+      "failed",
+      "",
+      "",
+      "test: every target runs on this tree: the symbol index failed (see the daemon log).",
+    ],
+  ])("says why every target runs on a %s tree", (full, path, kind, words) => {
+    expect(selectionWords(tree(), selection({ full, path, ...(kind ? { kind } : {}) }))).toBe(
+      words,
+    );
+  });
+
+  it("says a rule that does not apply, and why", () => {
+    expect(selectionWords(tree(), selection({ applies: false, why: "condition" }))).toBe(
+      "test: unaffected-crates does not apply (condition).",
+    );
+    expect(selectionWords(tree(), selection({ applies: false }))).toBe(
+      "test: unaffected-crates does not apply.",
+    );
+  });
+
+  it("says what report mode would reuse, and never says it reused", () => {
+    const words = selectionWords(tree(), narrowed({ mode: "report" }));
+    expect(words).toContain("(report: would reuse 2)");
+    expect(words).not.toContain("reused from");
+  });
+
+  it("counts a rule's reused pairs by kind, not its objects", () => {
+    const object = (kind: string, target: string) => ({
+      kind,
+      target,
+      evidenceId: "e1",
+      commitId: parent,
+      rule: "unaffected-crates",
+      relation: "parent",
+      from: "unaffected",
+    });
+    // One whole-check object stands for every target: the rule line counts
+    // the pairs the selection reused, not the one object that decided them.
+    const rule = create(PolicyRuleResultSchema, {
+      name: "unaffected-crates",
+      transferred: [object("test", "")],
+    });
+    const cached = (...selections: ReturnType<typeof selection>[]) => [
+      create(PolicyCachedTreeSchema, { selections }),
+    ];
+    expect(ruleReusedWords(rule, cached(selection({ kind: "test", reused: 3 })))).toBe(
+      " · reused for unaffected targets: test (3)",
+    );
+    expect(
+      ruleReusedWords(
+        rule,
+        cached(selection({ kind: "test", reused: 2 }), selection({ kind: "lint", reused: 1 })),
+      ),
+    ).toBe(" · reused for unaffected targets: test (2), lint (1)");
+    // Report mode counts nothing, and a tree with no selection adds nothing.
+    expect(
+      ruleReusedWords(rule, cached(selection({ kind: "test", mode: "report", reused: 2 }))),
+    ).toBe("");
+    expect(ruleReusedWords(rule, [])).toBe("");
   });
 });

@@ -141,6 +141,8 @@ export class ProposalDaemon extends IdentityDaemon {
                   earlier: this.evaluation.earlier,
                   unbound: this.evaluation.unbound,
                   unboundTotal: this.evaluation.unboundTotal,
+                  cached: this.evaluation.cached,
+                  diagnostics: this.evaluation.diagnostics,
                 }),
               }),
         }),

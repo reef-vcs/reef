@@ -19,6 +19,7 @@ import { ChangeService, type ProposalEntry } from "../gen/reef/api/v1/changes_pb
 import { LifecycleState, TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import {
   PolicyRuleStatus,
+  type PolicyCachedTree,
   type PolicyEvaluation,
   type PolicyRuleResult,
   type PolicyVerifiedSigner,
@@ -59,6 +60,9 @@ import {
   RULE_WORDS,
   earlierWords,
   ruleCarriedWords,
+  ruleReusedWords,
+  selectionNamesTree,
+  selectionWords,
   transitionWords,
   unboundWords,
 } from "./proposal-words";
@@ -200,9 +204,10 @@ function Intent({ repo, read }: { repo: string; read: ProposalRead }) {
 
 // ---- evidence ----
 
-function Rule({ rule }: { rule: PolicyRuleResult }) {
+function Rule({ rule, cached }: { rule: PolicyRuleResult; cached: PolicyCachedTree[] }) {
   const signoff = rule.signoff;
   const carried = ruleCarriedWords(rule);
+  const reused = ruleReusedWords(rule, cached);
   return (
     <li className={`rule ${rule.status === PolicyRuleStatus.SATISFIED ? "met" : "unmet"}`}>
       <span className="mono">{rule.name}</span>{" "}
@@ -223,6 +228,7 @@ function Rule({ rule }: { rule: PolicyRuleResult }) {
         <span className="secondary"> · failed {rule.failed.map(needWords).join(", ")}</span>
       )}
       {carried && <span className="secondary">{carried}</span>}
+      {reused && <span className="secondary">{reused}</span>}
     </li>
   );
 }
@@ -265,6 +271,7 @@ function EvidenceRow({
 }
 
 function EvidenceSection({ read }: { read: ProposalRead }) {
+  const dev = useDevMode();
   // A stack the gate stops below this change has no evaluation of its own:
   // the change that stops it is what the person needs to see.
   const stopped = read.evaluation ? undefined : read.members.find((member) => !member.passes);
@@ -274,6 +281,12 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
   const earlier = read.evidence.filter((e) => !e.current);
   const rules = (evaluation?.rules ?? []).filter(
     (rule) => rule.status !== PolicyRuleStatus.NOT_APPLICABLE,
+  );
+  const reused = (evaluation?.rules ?? []).flatMap((rule) =>
+    rule.transferred.filter((transferred) => transferred.from === "unaffected"),
+  );
+  const usesDiagnostics = (evaluation?.diagnostics ?? []).filter(
+    (diagnostic) => diagnostic.field === "uses",
   );
   return (
     <section className="proposal-section" aria-labelledby="proposal-evidence">
@@ -289,7 +302,7 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
       {rules.length > 0 && (
         <ul className="rules">
           {rules.map((rule) => (
-            <Rule key={rule.name} rule={rule} />
+            <Rule key={rule.name} rule={rule} cached={evaluation?.cached ?? []} />
           ))}
         </ul>
       )}
@@ -315,6 +328,51 @@ function EvidenceSection({ read }: { read: ProposalRead }) {
       {(evaluation?.earlier ?? []).map((version) => (
         <p key={version.commitId} className="secondary">
           {earlierWords(version, evaluation?.rules ?? [])}
+        </p>
+      ))}
+      {(evaluation?.cached ?? []).flatMap((tree) =>
+        tree.selections
+          .filter((selection) => selection.applies)
+          .map((selection) => (
+            <p key={`${tree.treeId}:${selection.rule}:${selection.kind}`} className="secondary">
+              {!selectionNamesTree(selection) && (
+                <>
+                  <span className="mono">
+                    {tree.relation} {shortId(tree.commitId)}
+                  </span>
+                  {" · "}
+                </>
+              )}
+              <span>{selectionWords(tree, selection)}</span>
+            </p>
+          )),
+      )}
+      {reused.length > 0 && (
+        <details>
+          <summary>Reused checks</summary>
+          <ul className="activity">
+            {reused.map((transferred) => {
+              const command = `reef evidence show ${transferred.evidenceId}`;
+              return (
+                <li key={`${transferred.evidenceId}:${transferred.target}`}>
+                  <span className="mono">{transferred.kind}</span>
+                  {transferred.target && <span className="mono"> {transferred.target}</span>} · from{" "}
+                  {transferred.relation} {shortId(transferred.commitId)} ({transferred.rule})
+                  {dev && (
+                    <span className="command">
+                      {" "}
+                      <code>{command}</code> <Copy text={command} />
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
+      {usesDiagnostics.map((diagnostic, index) => (
+        <p key={`${diagnostic.rule}:${String(index)}`} className="notice" role="status">
+          {diagnostic.message}
         </p>
       ))}
       {earlier.length > 0 && (
