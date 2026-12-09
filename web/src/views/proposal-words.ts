@@ -17,9 +17,11 @@ import {
 import {
   PolicyDecision,
   PolicyRuleStatus,
+  type PolicyCachedTree,
   type PolicyEarlierVersion,
   type PolicyEvidenceNeed,
   type PolicyRuleResult,
+  type PolicySelection,
   type PolicyUnboundEvidence,
 } from "../gen/reef/api/v1/policy_pb";
 import { reverseHex, shortId } from "../ui/ids";
@@ -243,4 +245,92 @@ export function ruleCarriedWords(rule: PolicyRuleResult): string {
     ({ kinds, edit }) => `${[...kinds].join(", ")} (${edit})`,
   );
   return parts.length > 0 ? ` · carried from an earlier version: ${parts.join("; ")}` : "";
+}
+
+/** Why every target of a kind runs on a related tree, in the words the CLI shares. */
+export const SELECTION_FULL_WORDS: Record<string, string> = {
+  unread: "the trees could not be compared whole",
+  unchanged: "which the rule's unchanged names",
+  outside: "in no target",
+  whole: "checked whole",
+  not_indexed: "the symbol index has not indexed this tree yet",
+  disabled: "the symbol index is off",
+  too_many_files: "more than 1,000 files differ",
+  capped: "a changed name has more call sites than Reef reads",
+  failed: "the symbol index failed (see the daemon log)",
+};
+
+/** Why a target is in a selection's affected list, in words. */
+export const AFFECTED_WORDS: Record<string, string> = {
+  path: "touched",
+  calls: "calls",
+  uses: "uses",
+};
+
+function fullWord(reason: string): string {
+  return SELECTION_FULL_WORDS[reason] ?? reason;
+}
+
+/** Why every target runs on this tree, for the one selection that says so. */
+function fullWords(tree: PolicyCachedTree, selection: PolicySelection): string {
+  switch (selection.full) {
+    case "unchanged":
+      return `${selection.path} changed, ${fullWord("unchanged")}`;
+    case "outside":
+      return `${selection.path} is ${fullWord("outside")}`;
+    case "whole":
+      return `${selection.kind} is ${fullWord("whole")} and ${selection.path} changed`;
+    case "not_indexed":
+      return `${fullWord("not_indexed")} (reef symbols index -r ${shortId(tree.commitId)})`;
+    default:
+      return fullWord(selection.full);
+  }
+}
+
+/** Whether the sentence itself names the tree it is about (R3.18). */
+export function selectionNamesTree(selection: PolicySelection): boolean {
+  return selection.mode !== "report" && selection.reused > 0;
+}
+
+/** One rule's selection for one kind against one related tree, as a sentence. */
+export function selectionWords(tree: PolicyCachedTree, selection: PolicySelection): string {
+  const kind = selection.kind;
+  if (!selection.applies) {
+    return `${kind}: ${selection.rule} does not apply${selection.why ? ` (${selection.why})` : ""}.`;
+  }
+  const report = selection.mode === "report" ? ` (report: would reuse ${selection.reused})` : "";
+  if (selection.full) {
+    return `${kind}: every target runs on this tree: ${fullWords(tree, selection)}${report}.`;
+  }
+  const reuse = selectionNamesTree(selection)
+    ? `; ${selection.reused} reused from ${tree.relation} ${shortId(tree.commitId)}, which this change cannot affect (${selection.rule})`
+    : "";
+  const listed = selection.affected.map(
+    (affected) =>
+      `${affected.target}: ${AFFECTED_WORDS[affected.why] ?? affected.why} ${affected.via}`,
+  );
+  const more =
+    selection.affectedTotal > listed.length
+      ? `, and ${selection.affectedTotal - listed.length} more`
+      : "";
+  const runs = listed.length > 0 ? `. Runs ${listed.join(", ")}${more}` : "";
+  return `${kind}: ${selection.affectedTotal} of ${selection.targetsTotal} targets run on this tree${reuse}${runs}${report}.`;
+}
+
+/** The pairs a rule reused for unaffected targets: " · reused for unaffected targets: test (2)". */
+export function ruleReusedWords(
+  rule: PolicyRuleResult,
+  cached: readonly PolicyCachedTree[],
+): string {
+  const counts = new Map<string, number>();
+  for (const tree of cached) {
+    for (const selection of tree.selections) {
+      if (selection.rule !== rule.name || selection.mode === "report" || selection.reused === 0) {
+        continue;
+      }
+      counts.set(selection.kind, (counts.get(selection.kind) ?? 0) + selection.reused);
+    }
+  }
+  const parts = [...counts].map(([kind, count]) => `${kind} (${count})`);
+  return parts.length > 0 ? ` · reused for unaffected targets: ${parts.join(", ")}` : "";
 }
