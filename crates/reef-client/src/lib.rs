@@ -92,13 +92,14 @@ use reef_api::v1::{
     CollectGarbageResponse, CreateWebSessionRequest, CreateWebSessionResponse,
     CreateWorkspaceRequest, CreateWorkspaceResponse, ForgetRepositoryRequest,
     ForgetRepositoryResponse, GetDaemonStatusRequest, GetDaemonStatusResponse,
-    GetRepositoryRequest, GetRepositoryResponse, GetWorkspaceRequest, GetWorkspaceResponse,
-    IfNotJj, ListRepositoriesRequest, ListRepositoriesResponse, ListStoresRequest,
-    ListStoresResponse, ListWorkspacesRequest, ListWorkspacesResponse, MoveWorkspaceRequest,
-    MoveWorkspaceResponse, QuiesceRequest, QuiesceResponse, RegisterRepositoryRequest,
-    RegisterRepositoryResponse, ReleaseWorkspaceRequest, ReleaseWorkspaceResponse,
-    RenewLeaseRequest, RenewLeaseResponse, Repository, ResumeRequest, ResumeResponse,
-    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, StoreInfo, Workspace,
+    GetRepositoryRequest, GetRepositoryResponse, GetWorkspaceMapRequest, GetWorkspaceMapResponse,
+    GetWorkspaceRequest, GetWorkspaceResponse, IfNotJj, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListStoresRequest, ListStoresResponse, ListWorkspacesRequest,
+    ListWorkspacesResponse, MoveWorkspaceRequest, MoveWorkspaceResponse, QuiesceRequest,
+    QuiesceResponse, RegisterRepositoryRequest, RegisterRepositoryResponse,
+    ReleaseWorkspaceRequest, ReleaseWorkspaceResponse, RenewLeaseRequest, RenewLeaseResponse,
+    Repository, ResumeRequest, ResumeResponse, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse,
+    StoreInfo, Workspace,
 };
 use reef_api::v1::{
     ClearPresenceRequest, ReportPresenceRequest, ReportPresenceResponse, SubscribePresenceRequest,
@@ -993,6 +994,18 @@ impl Client {
     ) -> Result<GetWorkspaceResponse, ClientError> {
         self.call("GetWorkspace", self.workspaces().get_workspace(request))
             .await
+    }
+
+    /// `WorkspaceService.GetWorkspaceMap` (R3.36).
+    pub async fn get_workspace_map(
+        &self,
+        request: GetWorkspaceMapRequest,
+    ) -> Result<GetWorkspaceMapResponse, ClientError> {
+        self.call(
+            "GetWorkspaceMap",
+            self.workspaces().get_workspace_map(request),
+        )
+        .await
     }
 
     /// `WorkspaceService.GetBuildEnvironment` (#271): the environment that

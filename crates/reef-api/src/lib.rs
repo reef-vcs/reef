@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 66;
+pub const API_REVISION: u32 = 67;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -264,6 +264,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.18: PolicyEvaluation.cached, PolicyTransferredEvidence.from and
     // relation.
     "43f50cce56da6e787e325e19b060cc43c2f6e0d900ee6d967c55e9cf21f1ca6a",
+    // R3.36: WorkspaceService.GetWorkspaceMap, MappedWorkspace, MapArea, landed paths.
+    "ed9d1ca00aa11449202f71cab879035fa6d2ae0cead43decc18387e27f24b84c",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

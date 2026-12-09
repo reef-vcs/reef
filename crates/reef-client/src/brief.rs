@@ -1675,3 +1675,65 @@ impl<'a> From<&'a json::Job> for Job<'a> {
         }
     }
 }
+
+/// Where a repository's active workspaces are (R3.36). Always `workspaces`
+/// and `workspace_count`; `landed` when trunk changed paths in the last
+/// hour, `landed_commit_count` when it is not 0. Dropped: `repo_id`,
+/// `at_operation`, `trunk_commit_id`, `path`, `landed_since`, `landed_cut`;
+/// `reef ws map -o json` has them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "brief.WorkspaceMap")]
+pub struct WorkspaceMap<'a> {
+    workspaces: Vec<MappedWorkspace<'a>>,
+    workspace_count: u32,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    landed: &'a [json::MapArea],
+    #[serde(skip_serializing_if = "is_zero")]
+    landed_commit_count: u32,
+}
+
+impl<'a> From<&'a json::WorkspaceMap> for WorkspaceMap<'a> {
+    fn from(map: &'a json::WorkspaceMap) -> Self {
+        Self {
+            workspaces: map.workspaces.iter().map(MappedWorkspace::from).collect(),
+            workspace_count: map.workspace_count,
+            landed: &map.landed,
+            landed_commit_count: map.landed_commit_count,
+        }
+    }
+}
+
+/// One active workspace on the map (R3.36). Always `workspace_id`, `owner`,
+/// `change_id_reverse_hex`, `areas` and `path_count`; `paths_cut` when set;
+/// `overlaps` when there are any, `overlap_count` when it is not 0.
+/// Dropped: `purpose`, `change_id`, `commit_id`, `written_at`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "brief.MappedWorkspace")]
+pub struct MappedWorkspace<'a> {
+    workspace_id: &'a str,
+    owner: &'a str,
+    change_id_reverse_hex: &'a str,
+    areas: &'a [json::MapArea],
+    path_count: u32,
+    #[serde(skip_serializing_if = "is_false")]
+    paths_cut: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    overlaps: Vec<Overlap<'a>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    overlap_count: u32,
+}
+
+impl<'a> From<&'a json::MappedWorkspace> for MappedWorkspace<'a> {
+    fn from(mapped: &'a json::MappedWorkspace) -> Self {
+        Self {
+            workspace_id: &mapped.workspace_id,
+            owner: &mapped.owner,
+            change_id_reverse_hex: &mapped.change_id_reverse_hex,
+            areas: &mapped.areas,
+            path_count: mapped.path_count,
+            paths_cut: mapped.paths_cut,
+            overlaps: mapped.overlaps.iter().map(Overlap::from).collect(),
+            overlap_count: mapped.overlap_count,
+        }
+    }
+}

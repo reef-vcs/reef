@@ -80,6 +80,21 @@ service WorkspaceService {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = IDEMPOTENT;
   }
+  // Where a repository's active workspaces are (R3.36, ADR 0113): for each,
+  // the paths its change changes, rolled up to at most 100 areas, and its
+  // overlaps as GetWorkspace gives them (#263, ADR 0079), all read from one
+  // view at head, with the paths trunk changed in the last hour. Never
+  // snapshots: each workspace is as of its last recorded snapshot. At most
+  // 200 workspaces, newest written first; `workspace_count` says how many
+  // matched.
+  //
+  // Errors: INVALID_ARGUMENT with reason INVALID_PATH (metadata `path`);
+  // NOT_FOUND with reason REPOSITORY_NOT_FOUND (metadata `repo`) or
+  // REPOSITORY_NOT_REGISTERED (metadata `path`).
+  rpc GetWorkspaceMap(GetWorkspaceMapRequest) returns (GetWorkspaceMapResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
   // Takes a final snapshot, forgets the jj workspace, and removes the
   // directory. The record stays, as WORKSPACE_STATE_RELEASED. The same
   // pipeline reclaims a workspace whose lease expired.
@@ -836,6 +851,84 @@ message GetWorkspaceResponse {
   string at_operation = 7;
   // The machine's disk level and figures (#272); unset at an operation.
   DiskStatus disk_status = 8;
+}
+
+// Ask where a repository's active workspaces are (R3.36).
+message GetWorkspaceMapRequest {
+  // The repository: id, unique prefix, or a path in it. Required.
+  string repo = 1;
+  // A file or directory, relative to the repository's root, by whole
+  // components: only workspaces whose change changes a path under it are
+  // listed, and their areas are under it. Empty for the whole tree.
+  string path = 2;
+}
+
+// Where a repository's active workspaces are.
+message GetWorkspaceMapResponse {
+  // The repository's full id.
+  string repo_id = 1;
+  // The operation read: the head when the read began.
+  string at_operation = 2;
+  // `trunk()`'s commit in that view; empty when the repository has none.
+  string trunk_commit_id = 3;
+  // `path` as read: without a trailing slash, empty for the whole tree.
+  string path = 4;
+  // The active workspaces whose change changes a path under `path`, newest
+  // written first (their commit's committer time), at most 200.
+  repeated MappedWorkspace workspaces = 5;
+  // Such workspaces, in all.
+  uint32 workspace_count = 6;
+  // Where trunk changed paths under `path` in the last hour: trunk's tree
+  // against the tree of its newest commit written before `landed_since`,
+  // rolled up as a workspace's areas are. Empty without a trunk, or when no
+  // trunk commit was written since.
+  repeated MapArea landed = 7;
+  // Trunk commits written since `landed_since`, at most 200.
+  uint32 landed_commit_count = 8;
+  // The start of the hour: the read's time less one hour.
+  google.protobuf.Timestamp landed_since = 9;
+  // More than 200 trunk commits were written since `landed_since`: `landed`
+  // covers the newest 200.
+  bool landed_cut = 10;
+}
+
+// One active workspace on the map.
+message MappedWorkspace {
+  // 16 hex characters.
+  string workspace_id = 1;
+  // Who holds it.
+  string owner = 2;
+  // Its purpose; empty if not given.
+  string purpose = 3;
+  // Its change, in hex, as the view holds its working copy.
+  string change_id = 4;
+  // Its working-copy commit in the view read.
+  string commit_id = 5;
+  // That commit's committer time: when a snapshot last changed it.
+  google.protobuf.Timestamp written_at = 6;
+  // Where its change changes paths under the request's `path`, in jj's path
+  // order: each path itself when there are at most 100, else directories
+  // (decision: `areas` in ADR 0113).
+  repeated MapArea areas = 7;
+  // Paths its change changes under `path`, at most 10,000.
+  uint32 path_count = 8;
+  // Its change changes more than 10,000 paths in all: `areas` and
+  // `path_count` cover the first 10,000 in path order.
+  bool paths_cut = 9;
+  // Its overlaps, as GetWorkspace gives them (#263): at most 10, newest
+  // written first, over the whole change whatever `path` is.
+  repeated Overlap overlaps = 10;
+  // Such changes, in all.
+  uint32 overlap_count = 11;
+}
+
+// A place a change changes paths.
+message MapArea {
+  // A file's path; or a directory's path ending in `/`, holding `files` of
+  // them; or `/` for the whole tree.
+  string path = 1;
+  // How many changed paths it holds: 1 for a file.
+  uint32 files = 2;
 }
 
 // Release a workspace.

@@ -96,6 +96,82 @@ impl ChangedPaths {
     }
 }
 
+/// One working copy as the map reads it (R3.36).
+#[derive(Clone, Debug)]
+pub struct WorkingCopyCommit {
+    /// Its change.
+    pub change_id: ChangeIdHex,
+    /// Its committer time: when a snapshot last changed it.
+    pub written_at: SystemTime,
+    /// What it changes against its parents merged, from the cache.
+    pub paths: Arc<ChangedPaths>,
+}
+
+/// Where trunk started changing paths since `since` (R3.36's map): its
+/// first-parent chain walked from `trunk`, newest first, for at most
+/// `max_commits` commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrunkSince {
+    /// The newest commit written before `since`: the root commit when the
+    /// walk reached it, else the last commit read's first parent when
+    /// `cut`. Diff `trunk` against it for the paths trunk changed.
+    pub base: CommitIdHex,
+    /// Trunk commits written since `since`.
+    pub commits: usize,
+    /// The walk stopped at `max_commits`: `base` is one commit older than
+    /// the window.
+    pub cut: bool,
+}
+
+/// [`TrunkSince`] for `repo`'s `trunk`.
+pub async fn trunk_since(
+    repo: &ReadonlyRepo,
+    trunk: &CommitIdHex,
+    since: SystemTime,
+    max_commits: usize,
+) -> Result<TrunkSince, OverlapError> {
+    let store = repo.store();
+    let mut id = trunk.to_id();
+    let mut commits = 0;
+    if max_commits == 0 {
+        return Ok(TrunkSince {
+            base: trunk.clone(),
+            commits: 0,
+            cut: false,
+        });
+    }
+    loop {
+        let commit = store.get_commit_async(&id).await?;
+        if system_time(commit.committer().timestamp) < since {
+            return Ok(TrunkSince {
+                base: CommitIdHex::of(&id),
+                commits,
+                cut: false,
+            });
+        }
+        commits += 1;
+        let parent = commit.parent_ids().first().cloned();
+        if commits >= max_commits {
+            // The cap: the base is the last counted commit's first parent.
+            return Ok(TrunkSince {
+                base: CommitIdHex::of(&parent.unwrap_or_else(|| store.root_commit_id().clone())),
+                commits,
+                cut: true,
+            });
+        }
+        match parent {
+            Some(parent) => id = parent,
+            None => {
+                return Ok(TrunkSince {
+                    base: CommitIdHex::of(store.root_commit_id()),
+                    commits,
+                    cut: false,
+                });
+            }
+        }
+    }
+}
+
 /// The stored paths both lists hold, in path order: the smaller list
 /// looked up in the larger.
 fn common<'a>(a: &'a ChangedPaths, b: &'a ChangedPaths) -> Vec<&'a RepoPath> {
@@ -214,6 +290,23 @@ impl PathCache {
         {
             inner.total += size;
         }
+        Ok(found)
+    }
+
+    /// `commit` as the map reads a workspace's working copy (R3.36): its
+    /// change, its committer time, and what it changes against its parents
+    /// merged, from the cache.
+    pub async fn working_copy(
+        &self,
+        repo: &ReadonlyRepo,
+        commit: &CommitIdHex,
+    ) -> Result<WorkingCopyCommit, DiffError> {
+        let commit = repo.store().get_commit_async(&commit.to_id()).await?;
+        let found = WorkingCopyCommit {
+            change_id: ChangeIdHex::of(commit.change_id()),
+            written_at: system_time(commit.committer().timestamp),
+            paths: self.changed(repo, &commit).await?,
+        };
         Ok(found)
     }
 

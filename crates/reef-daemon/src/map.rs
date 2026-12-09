@@ -1,14 +1,37 @@
 //! Where a repository's active workspaces are (R3.36, ADR 0113): their
-//! changed paths as areas and their overlaps, from one view.
+//! changed paths as areas and their overlaps, from one view, with the paths
+//! trunk changed in the last hour. Never snapshot: a workspace is as of its
+//! last recorded snapshot.
 
-use std::time::SystemTime;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::model::WorkspaceId;
+use reef_api::v1;
+use reef_lib::jj::diff;
+use reef_lib::jj::oplog::op_id_of;
+use reef_lib::jj::overlap::{self, ChangedPaths, Found, MAX_CHANGED_PATHS, OverlapError};
+use reef_lib::jj::revset::{self, RevsetScope};
+use reef_lib::jj::{self, CommitIdHex, ReadonlyRepo};
+use tonic::Status;
+
+use crate::daemon::AppState;
+use crate::error::status;
+use crate::model::{RepoId, WorkspaceId, WorkspaceRecord, WorkspaceState};
+use crate::overlap::{find_with, messages_with};
+use crate::read::Stop;
+use crate::service::convert::system_timestamp;
+use crate::service::reading::Target;
 
 /// Areas listed per workspace at most (R3.36).
 pub(crate) const MAX_AREAS: usize = 100;
 /// Workspaces listed at most (R3.36).
 pub(crate) const MAX_MAP_WORKSPACES: usize = 200;
+/// How far back the map's landed paths reach (R3.36).
+pub(crate) const LANDED_WINDOW: Duration = Duration::from_hours(1);
+/// Trunk commits the landed walk reads at most.
+pub(crate) const MAX_LANDED_COMMITS: usize = 200;
 
 /// `paths` (in jj's path order, every one under `dir`) as at most `max`
 /// areas, in that order with consecutive equal areas merged: each path
@@ -73,6 +96,50 @@ fn roll_up(paths: &[&str], dir: &str, depth: usize) -> Vec<(String, u32)> {
     areas
 }
 
+/// The areas as messages.
+fn area_messages(areas: Vec<(String, u32)>) -> Vec<v1::MapArea> {
+    areas
+        .into_iter()
+        .map(|(path, files)| v1::MapArea { path, files })
+        .collect()
+}
+
+/// `paths` that `dir` holds by whole components: all of them for the whole
+/// tree.
+fn under<'a>(paths: impl Iterator<Item = &'a str>, dir: Option<&str>) -> Vec<&'a str> {
+    match dir {
+        None => paths.collect(),
+        Some(dir) => paths
+            .filter(|path| {
+                *path == dir
+                    || path
+                        .strip_prefix(dir)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .collect(),
+    }
+}
+
+/// [`under`] over a commit's changed paths.
+fn under_paths<'a>(paths: &'a ChangedPaths, dir: Option<&str>) -> Vec<&'a str> {
+    under(
+        paths
+            .paths()
+            .iter()
+            .map(|path| path.as_internal_file_string()),
+        dir,
+    )
+}
+
+/// One active workspace read for the map, before its areas and overlaps.
+struct Listed {
+    record: WorkspaceRecord,
+    change_id: String,
+    commit_id: String,
+    written_at: SystemTime,
+    paths: Arc<ChangedPaths>,
+}
+
 /// The order the map lists workspaces in, so one rule decides it for every
 /// list it builds.
 trait Newest {
@@ -80,6 +147,16 @@ trait Newest {
     fn written_at(&self) -> SystemTime;
     /// Its id, which breaks an equal-time tie.
     fn workspace_id(&self) -> WorkspaceId;
+}
+
+impl Newest for Listed {
+    fn written_at(&self) -> SystemTime {
+        self.written_at
+    }
+
+    fn workspace_id(&self) -> WorkspaceId {
+        self.record.id
+    }
 }
 
 /// `entries` newest `written_at` first, ties by workspace id, the first
@@ -93,6 +170,278 @@ fn order_and_cap<T: Newest>(mut entries: Vec<T>, cap: usize) -> (Vec<T>, usize) 
     });
     entries.truncate(cap);
     (entries, count)
+}
+
+/// What trunk landed since `since`: the paths trunk's tree changes against
+/// the tree of its newest commit written before `since` (the base), at most
+/// [`MAX_CHANGED_PATHS`], how many trunk commits were written since, and
+/// whether the walk stopped at `max_commits` (the base is then the last
+/// commit read's first parent).
+pub(crate) struct Landed {
+    /// The paths, in path order.
+    pub paths: Arc<Vec<String>>,
+    /// Trunk commits written since.
+    pub commits: usize,
+    /// The walk stopped at `max_commits`.
+    pub cut: bool,
+}
+
+/// The last landed answer per repository (R3.36): the base commit it was
+/// diffed from and its paths. Both commit ids are immutable, so an entry
+/// never goes stale and is only replaced; at most one entry per registered
+/// repository.
+#[derive(Debug, Default)]
+pub struct LandedCache {
+    inner: Mutex<HashMap<RepoId, (CommitIdHex, CommitIdHex, Arc<Vec<String>>)>>,
+    #[cfg(any(test, feature = "testing"))]
+    hits: std::sync::atomic::AtomicU64,
+}
+
+impl LandedCache {
+    /// The cached paths for `trunk` and `base` in `repo`, counting a hit.
+    fn get(
+        &self,
+        repo: RepoId,
+        trunk: &CommitIdHex,
+        base: &CommitIdHex,
+    ) -> Option<Arc<Vec<String>>> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let (trunk_seen, base_seen, paths) = inner.get(&repo)?;
+        if trunk_seen != trunk || base_seen != base {
+            return None;
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::clone(paths))
+    }
+
+    fn put(&self, repo: RepoId, trunk: &CommitIdHex, base: &CommitIdHex, paths: Arc<Vec<String>>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repo, (trunk.clone(), base.clone(), paths));
+    }
+
+    /// Answers this cache gave without a tree diff, since the daemon
+    /// started.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hits(&self) -> u64 {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// What trunk landed since `since`: one walk of its first-parent chain and,
+/// only when `trunk` or the base moved since the last answer, one tree diff,
+/// cached per repository.
+pub(crate) async fn landed(
+    repo: &ReadonlyRepo,
+    repo_id: RepoId,
+    trunk: &CommitIdHex,
+    since: SystemTime,
+    max_commits: usize,
+    cache: &LandedCache,
+) -> Result<Landed, OverlapError> {
+    let walked = overlap::trunk_since(repo, trunk, since, max_commits).await?;
+    let paths = match cache.get(repo_id, trunk, &walked.base) {
+        Some(paths) => paths,
+        None => {
+            let paths = if walked.commits == 0 {
+                Arc::new(Vec::new())
+            } else {
+                Arc::new(diff::changed_paths(repo, &walked.base, trunk, MAX_CHANGED_PATHS).await?)
+            };
+            cache.put(repo_id, trunk, &walked.base, Arc::clone(&paths));
+            paths
+        }
+    };
+    Ok(Landed {
+        paths,
+        commits: walked.commits,
+        cut: walked.cut,
+    })
+}
+
+/// The map at `target`'s head, over one job on the read pool: steps 2 to 9
+/// of ADR 0113.
+pub(crate) async fn read(
+    state: &Arc<AppState>,
+    target: &Target,
+    dir: Option<String>,
+) -> Result<v1::GetWorkspaceMapResponse, Status> {
+    let head = state.reads.current(&target.handle).await.map_err(status)?;
+    let (stop, _guard) = state.reads.stop();
+    let job_state = Arc::clone(state);
+    let repo_id = target.repo.id;
+    let root = target.repo.root.clone();
+    let user_email = target.user_email.clone();
+    state
+        .reads
+        .run(&target.handle, move || async move {
+            compose(job_state, repo_id, root, user_email, dir, head, stop).await
+        })
+        .await
+        .map_err(status)
+}
+
+/// [`read`]'s body, inside the read job: best effort throughout, so a
+/// workspace whose paths or overlaps cannot be read is left out or listed
+/// without them, never failing the read.
+async fn compose(
+    state: Arc<AppState>,
+    repo_id: RepoId,
+    root: PathBuf,
+    user_email: String,
+    dir: Option<String>,
+    head: Arc<ReadonlyRepo>,
+    stop: Stop,
+) -> v1::GetWorkspaceMapResponse {
+    let dir = dir.as_deref();
+    let since = SystemTime::now()
+        .checked_sub(LANDED_WINDOW)
+        .unwrap_or(UNIX_EPOCH);
+    let active = state
+        .db
+        .workspaces(Some(repo_id), &[WorkspaceState::Active])
+        .unwrap_or_else(|error| {
+            tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(&error), "cannot read the active workspaces for the map");
+            Vec::new()
+        });
+    let live: HashSet<WorkspaceId> = active.iter().map(|row| row.id).collect();
+
+    let mut listed: Vec<Listed> = Vec::new();
+    for record in &active {
+        if stop.requested() {
+            break;
+        }
+        let name = record.id.jj_workspace_name();
+        let Some(commit) = jj::view_wc_commit(&head, &name) else {
+            continue;
+        };
+        let found = match state.overlaps.working_copy(&head, &commit).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(workspace = %record.id, error = %reef_lib::error::ErrorChain(&error), "cannot read a workspace's changed paths for the map");
+                continue;
+            }
+        };
+        if under_paths(&found.paths, dir).is_empty() {
+            continue;
+        }
+        listed.push(Listed {
+            record: record.clone(),
+            change_id: found.change_id.to_string(),
+            commit_id: commit.to_string(),
+            written_at: found.written_at,
+            paths: found.paths,
+        });
+    }
+    let (listed, workspace_count) = order_and_cap(listed, MAX_MAP_WORKSPACES);
+
+    // One query for every listed workspace's overlapping changes.
+    let mut founds: Vec<Found> = Vec::with_capacity(listed.len());
+    for entry in &listed {
+        if stop.requested() {
+            founds.push(Found::default());
+            continue;
+        }
+        let name = entry.record.id.jj_workspace_name();
+        let scope = RevsetScope {
+            workspace: Some(&name),
+            user_email: &user_email,
+            root: &root,
+        };
+        founds.push(find_with(&state, &head, &scope, &live, &|| stop.requested()).await);
+    }
+    let ids: Vec<&str> = founds
+        .iter()
+        .flat_map(|found| found.overlaps.iter().map(|found| found.change_id.as_str()))
+        .collect();
+    let rows = if ids.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .db
+            .workspaces_on_changes(repo_id, &ids)
+            .unwrap_or_else(|error| {
+                tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(&error), "cannot name the workspaces on overlapping changes");
+                Vec::new()
+            })
+    };
+    let messages: Vec<(Vec<v1::Overlap>, u32)> = founds
+        .into_iter()
+        .map(|found| messages_with(found, &active, &rows))
+        .collect();
+
+    let prefix = dir.map(|dir| format!("{dir}/")).unwrap_or_default();
+    let workspaces = listed
+        .into_iter()
+        .zip(messages)
+        .map(|(entry, (overlaps, overlap_count))| {
+            let under = under_paths(&entry.paths, dir);
+            v1::MappedWorkspace {
+                workspace_id: entry.record.id.as_hex(),
+                owner: entry.record.owner,
+                purpose: entry.record.purpose,
+                change_id: entry.change_id,
+                commit_id: entry.commit_id,
+                written_at: Some(system_timestamp(entry.written_at)),
+                areas: area_messages(areas(&under, &prefix, MAX_AREAS)),
+                path_count: u32::try_from(under.len()).unwrap_or(u32::MAX),
+                paths_cut: entry.paths.cut(),
+                overlaps,
+                overlap_count,
+            }
+        })
+        .collect();
+
+    let trunk = revset::landed_trunk(&head)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(error), "cannot read trunk for the map's landed paths");
+        })
+        .ok()
+        .flatten();
+    let (landed, landed_commit_count, landed_cut) = match &trunk {
+        Some(trunk) => match landed(
+            &head,
+            repo_id,
+            &trunk.commit_id,
+            since,
+            MAX_LANDED_COMMITS,
+            &state.map_landed,
+        )
+        .await
+        {
+            Ok(found) => {
+                let under = under(found.paths.iter().map(String::as_str), dir);
+                (
+                    area_messages(areas(&under, &prefix, MAX_AREAS)),
+                    u32::try_from(found.commits).unwrap_or(u32::MAX),
+                    found.cut,
+                )
+            }
+            Err(error) => {
+                tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(&error), "cannot read the paths trunk landed for the map");
+                (Vec::new(), 0, false)
+            }
+        },
+        None => (Vec::new(), 0, false),
+    };
+
+    v1::GetWorkspaceMapResponse {
+        repo_id: repo_id.as_hex(),
+        at_operation: op_id_of(&head).to_string(),
+        trunk_commit_id: trunk
+            .map(|trunk| trunk.commit_id.to_string())
+            .unwrap_or_default(),
+        path: dir.unwrap_or_default().to_owned(),
+        workspaces,
+        workspace_count: u32::try_from(workspace_count).unwrap_or(u32::MAX),
+        landed,
+        landed_commit_count,
+        landed_since: Some(system_timestamp(since)),
+        landed_cut,
+    }
 }
 
 #[cfg(test)]
@@ -214,5 +563,126 @@ mod tests {
             list(&areas(&["a/b/x", "a/b/y", "a/b/z", "c"], "", 2)),
             [("a/b/", 3), ("c", 1)]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn landed_walk_caps() {
+        use jj_lib::backend::{CommitId, CopyId, TreeValue};
+        use jj_lib::object_id::ObjectId as _;
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        use jj_lib::repo::Repo as _;
+
+        use crate::testing::{TestDaemon, test_settings};
+        use reef_testing::synth::Preset;
+
+        let (_daemon, synthetic) = TestDaemon::with_synthetic_repo(Preset::Small).await;
+        let root = synthetic.root.clone();
+
+        let load = || {
+            use jj_lib::default_backend_factories::{
+                default_backend_factories, default_working_copy_factories,
+            };
+            let settings = test_settings();
+            let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+                .create(&root)
+                .unwrap()
+                .load(
+                    &settings,
+                    &default_backend_factories(),
+                    &default_working_copy_factories(),
+                )
+                .unwrap();
+            pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap()
+        };
+        let commit = |parent: &str, file: &str| {
+            let repo = load();
+            let mut tx = repo.start_transaction();
+            let store = tx.repo().store().clone();
+            let parent = pollster::block_on(
+                store.get_commit_async(&CommitId::try_from_hex(parent).unwrap()),
+            )
+            .unwrap();
+            let path = jj_lib::repo_path::RepoPathBuf::from_internal_string(file).unwrap();
+            let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(parent.tree());
+            let id = pollster::block_on(store.write_file(&path, &mut b"x\n".as_slice())).unwrap();
+            builder.set_or_remove(
+                path,
+                Some(TreeValue::File {
+                    id,
+                    executable: false,
+                    copy_id: CopyId::placeholder(),
+                }),
+            );
+            let tree = pollster::block_on(builder.write_tree()).unwrap();
+            let built = pollster::block_on(
+                tx.repo_mut()
+                    .new_commit(vec![parent.id().clone()], tree)
+                    .set_description("landed")
+                    .write(),
+            )
+            .unwrap();
+            tx.repo_mut().set_local_bookmark_target(
+                RefName::new("main"),
+                RefTarget::normal(built.id().clone()),
+            );
+            pollster::block_on(tx.commit("landed")).unwrap();
+            built.id().hex()
+        };
+
+        // A clone's `main` at the head; the synthetic repo has no bookmark.
+        let repo = load();
+        let head = repo
+            .view()
+            .get_wc_commit_id(jj_lib::ref_name::WorkspaceName::DEFAULT)
+            .unwrap()
+            .clone();
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(head.clone()));
+        pollster::block_on(tx.commit("main")).unwrap();
+        let mut base = head.hex();
+        let mut ids = Vec::new();
+        for number in 0..5 {
+            base = commit(&base, &format!("f{number}.rs"));
+            ids.push(base.clone());
+        }
+
+        let repo = load();
+        let trunk = revset::landed_trunk(&repo).await.unwrap().unwrap();
+        assert_eq!(trunk.commit_id.to_string(), ids[4]);
+        let cache = LandedCache::default();
+        let repo_id = RepoId::generate();
+        let found = landed(
+            &repo,
+            repo_id,
+            &trunk.commit_id,
+            SystemTime::now().checked_sub(LANDED_WINDOW).unwrap(),
+            3,
+            &cache,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.commits, 3);
+        assert!(found.cut);
+        // The base is the third newest commit's first parent: the second.
+        assert_eq!(
+            *found.paths,
+            ["f2.rs".to_owned(), "f3.rs".to_owned(), "f4.rs".to_owned()]
+        );
+        assert_eq!(cache.hits(), 0);
+        // The same trunk and base answer without a diff, and count the hit.
+        let again = landed(
+            &repo,
+            repo_id,
+            &trunk.commit_id,
+            SystemTime::now().checked_sub(LANDED_WINDOW).unwrap(),
+            3,
+            &cache,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*again.paths, *found.paths);
+        assert_eq!(cache.hits(), 1);
     }
 }

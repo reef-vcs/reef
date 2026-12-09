@@ -6994,3 +6994,118 @@ impl Rebased {
         }
     }
 }
+
+/// Where a repository's active workspaces are (R3.36, ADR 0113).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WorkspaceMap {
+    /// The repository's full id.
+    pub repo_id: String,
+    /// The operation read.
+    pub at_operation: String,
+    /// `trunk()`'s commit in that view; `null` without a trunk.
+    pub trunk_commit_id: Option<String>,
+    /// The path the map was asked about, without a trailing slash; empty
+    /// for the whole tree.
+    pub path: String,
+    /// The active workspaces whose change changes a path under it, newest
+    /// written first, at most 200.
+    pub workspaces: Vec<MappedWorkspace>,
+    /// Such workspaces, in all.
+    pub workspace_count: u32,
+    /// Where trunk changed paths in the last hour.
+    pub landed: Vec<MapArea>,
+    /// Trunk commits written since `landed_since`, at most 200.
+    pub landed_commit_count: u32,
+    /// The start of the hour: the read's time less one hour.
+    pub landed_since: Option<String>,
+    /// More than 200 trunk commits were written since `landed_since`:
+    /// `landed` covers the newest 200.
+    pub landed_cut: bool,
+}
+
+impl From<&v1::GetWorkspaceMapResponse> for WorkspaceMap {
+    fn from(map: &v1::GetWorkspaceMapResponse) -> Self {
+        Self {
+            repo_id: map.repo_id.clone(),
+            at_operation: map.at_operation.clone(),
+            trunk_commit_id: text(&map.trunk_commit_id),
+            path: map.path.clone(),
+            workspaces: map.workspaces.iter().map(MappedWorkspace::from).collect(),
+            workspace_count: map.workspace_count,
+            landed: map.landed.iter().map(MapArea::from).collect(),
+            landed_commit_count: map.landed_commit_count,
+            landed_since: time(map.landed_since.as_ref()),
+            landed_cut: map.landed_cut,
+        }
+    }
+}
+
+/// One active workspace on the map (R3.36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MappedWorkspace {
+    /// 16 hex characters.
+    pub workspace_id: String,
+    /// Who holds it.
+    pub owner: String,
+    /// Free text; empty if not given.
+    pub purpose: String,
+    /// Its change, in hex.
+    pub change_id: String,
+    /// The same change id in jj's reverse hex, as `reef diff -r` takes it.
+    pub change_id_reverse_hex: String,
+    /// Its working-copy commit in the view read.
+    pub commit_id: String,
+    /// That commit's committer time: when a snapshot last changed it.
+    pub written_at: Option<String>,
+    /// Where its change changes paths under the request's path, in jj's
+    /// path order.
+    pub areas: Vec<MapArea>,
+    /// Paths its change changes under the request's path, at most 10,000.
+    pub path_count: u32,
+    /// Its change changes more than 10,000 paths: `areas` and `path_count`
+    /// cover the first 10,000 in path order.
+    pub paths_cut: bool,
+    /// Its overlaps, as `ws inspect` gives them (#263): at most 10, newest
+    /// written first.
+    pub overlaps: Vec<Overlap>,
+    /// Such changes, in all.
+    pub overlap_count: u32,
+}
+
+impl From<&v1::MappedWorkspace> for MappedWorkspace {
+    fn from(mapped: &v1::MappedWorkspace) -> Self {
+        Self {
+            workspace_id: mapped.workspace_id.clone(),
+            owner: mapped.owner.clone(),
+            purpose: mapped.purpose.clone(),
+            change_id: mapped.change_id.clone(),
+            change_id_reverse_hex: reverse_hex(&mapped.change_id),
+            commit_id: mapped.commit_id.clone(),
+            written_at: time(mapped.written_at.as_ref()),
+            areas: mapped.areas.iter().map(MapArea::from).collect(),
+            path_count: mapped.path_count,
+            paths_cut: mapped.paths_cut,
+            overlaps: mapped.overlaps.iter().map(Overlap::from).collect(),
+            overlap_count: mapped.overlap_count,
+        }
+    }
+}
+
+/// A place a change changes paths (R3.36).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MapArea {
+    /// A file's path; or a directory's path ending in `/`, holding `files`
+    /// of them; or `/` for the whole tree.
+    pub path: String,
+    /// How many changed paths it holds: 1 for a file.
+    pub files: u32,
+}
+
+impl From<&v1::MapArea> for MapArea {
+    fn from(area: &v1::MapArea) -> Self {
+        Self {
+            path: area.path.clone(),
+            files: area.files,
+        }
+    }
+}
