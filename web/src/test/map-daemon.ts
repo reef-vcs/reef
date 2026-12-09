@@ -16,7 +16,6 @@ import {
   GetRepositoryResponseSchema,
   RepositorySchema,
   RepositoryService,
-  type GetRepositoryRequest,
 } from "../gen/reef/api/v1/repositories_pb";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import {
@@ -87,12 +86,8 @@ export class FakeMapDaemon {
   tree: FakeTree = {};
   failMap: Error | undefined;
   failFiles: Error | undefined;
-  failRepository: Error | undefined;
-  /** Holds each `GetWorkspaceMap` answer until it resolves. */
-  holdMap: Promise<void> | undefined;
   readonly mapCalls: GetWorkspaceMapRequest[] = [];
   readonly fileCalls: ListFilesRequest[] = [];
-  readonly repositoryCalls: GetRepositoryRequest[] = [];
 
   /** The focus's entries: its directories by path, and files by path. */
   private children(dir: string) {
@@ -101,7 +96,6 @@ export class FakeMapDaemon {
     for (const [path, info] of Object.entries(this.tree)) {
       if (!path.startsWith(prefix) || path === prefix) continue;
       const rest = path.slice(prefix.length);
-      if (rest === "") continue;
       const isDir = path.endsWith("/");
       if (!isDir && rest.includes("/")) continue;
       if (isDir && rest.slice(0, -1).includes("/")) continue;
@@ -119,18 +113,14 @@ export class FakeMapDaemon {
   connection(): Connection {
     const transport = createRouterTransport(({ service }) => {
       service(RepositoryService, {
-        getRepository: (request) => {
-          this.repositoryCalls.push(request);
-          if (this.failRepository) throw this.failRepository;
-          return create(GetRepositoryResponseSchema, {
+        getRepository: () =>
+          create(GetRepositoryResponseSchema, {
             repository: create(RepositorySchema, { id: REPO, root: "/src/reef" }),
-          });
-        },
+          }),
       });
       service(WorkspaceService, {
-        getWorkspaceMap: async (request) => {
+        getWorkspaceMap: (request) => {
           this.mapCalls.push(request);
-          await this.holdMap;
           if (this.failMap) throw this.failMap;
           return create(GetWorkspaceMapResponseSchema, this.map);
         },
@@ -147,13 +137,11 @@ export class FakeMapDaemon {
               `${request.path} names nothing at trunk`,
             );
           }
-          return Promise.resolve(
-            create(ListFilesResponseSchema, {
-              entries,
-              commitId: request.revision,
-              atOperation: request.atOperation,
-            }),
-          );
+          return create(ListFilesResponseSchema, {
+            entries,
+            commitId: request.revision,
+            atOperation: request.atOperation,
+          });
         },
       });
     });

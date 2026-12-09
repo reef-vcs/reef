@@ -24,7 +24,7 @@ import { repoName } from "../ui/RepoHeader";
 import { Link } from "../ui/router";
 import { useElementAnchor } from "../ui/scroll-anchor";
 import { Time, timeText } from "../ui/TimeLabel";
-import { Visible } from "../ui/visible";
+import { Visible, visibleText } from "../ui/visible";
 import { crumbs, dirOf } from "./files-logic";
 import { filesHref } from "./files-route";
 import { fleetHref } from "./fleet-route";
@@ -34,6 +34,7 @@ import {
   SHOWN_PAIRS,
   heat,
   isUnder,
+  landedWords,
   pairs,
   rows,
   type Heat,
@@ -104,7 +105,7 @@ function nowTitle(row: Row, painted: Heat[], stamped: (at: number) => string): s
     );
   }
   if (applies("landed")) words.push("landed in the last hour");
-  return words.join("; ");
+  return visibleText(words.join("; "));
 }
 
 /** A workspace's areas under `path`, at most `SHOWN_AREAS`, and how many were left out. */
@@ -236,8 +237,9 @@ export function WorkspaceMap({
       painted,
       shared,
     );
-    // `version` is the key: presence mutates its entries in place.
-    return { join, painted, shared, tree, version: presenceVersion };
+    return { painted, shared, tree };
+    // Presence mutates its entries in place, so its version is what re-reads them.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live.presence, presenceVersion, repoId, focus, snapshot.map, snapshot.listing]);
 
   const map = snapshot.map;
@@ -279,10 +281,7 @@ export function WorkspaceMap({
   }
   const landedCount = map?.landedCommitCount ?? 0;
   if (landedCount > 0) {
-    const many = map?.landedCut ? "200+" : String(landedCount);
-    status.push(
-      `${many} ${landedCount === 1 && !map?.landedCut ? "commit landed" : "commits landed"} in the last hour`,
-    );
+    status.push(`${landedWords(landedCount, map?.landedCut ?? false)} in the last hour`);
   }
 
   return (
@@ -378,7 +377,7 @@ export function WorkspaceMap({
                           sel: candidate.path,
                         })}
                         replace
-                        title={rootFocus ? name : candidate.path}
+                        title={visibleText(rootFocus ? name : candidate.path)}
                       >
                         <Visible
                           text={
@@ -400,7 +399,7 @@ export function WorkspaceMap({
                     </td>
                     <td className="map-count">
                       {candidate.rolled > 0
-                        ? `(${String(candidate.files)} files)`
+                        ? `(${String(Math.max(candidate.files, candidate.rolled))} files)`
                         : candidate.files > 0
                           ? String(candidate.files)
                           : ""}
@@ -523,11 +522,9 @@ function RowDetail({
   const here = workspaces.filter((workspace) =>
     workspace.areas.some((area) => isUnder(area.path, row.path)),
   );
-  const landedHere = landed.filter((area) => isUnder(area.path, row.path)).slice(0, SHOWN_AREAS);
-  const landedMore = Math.max(
-    0,
-    landed.filter((area) => isUnder(area.path, row.path)).length - SHOWN_AREAS,
-  );
+  const under = landed.filter((area) => isUnder(area.path, row.path));
+  const landedHere = under.slice(0, SHOWN_AREAS);
+  const landedMore = Math.max(0, under.length - SHOWN_AREAS);
   const noChange = painted.filter(
     (spot) =>
       isUnder(spot.path, row.path) &&
@@ -537,11 +534,10 @@ function RowDetail({
           workspace.areas.some((area) => isUnder(area.path, row.path)),
       ),
   );
-  const target = row.path;
   const command =
-    target === ""
+    row.path === ""
       ? `reef ws map --repo ${shellQuote(repo)}`
-      : `reef ws map ${shellQuote(target)} --repo ${shellQuote(repo)}`;
+      : `reef ws map ${shellQuote(row.path)} --repo ${shellQuote(repo)}`;
   return (
     <div className="map-detail">
       <h2>
@@ -644,6 +640,11 @@ function RowDetail({
                       ))}
                     </ul>
                   )}
+                  {workspace.overlapCount > workspace.overlaps.length && (
+                    <p className="secondary">
+                      and {String(workspace.overlapCount - workspace.overlaps.length)} more overlaps
+                    </p>
+                  )}
                 </li>
               );
             })}
@@ -654,27 +655,24 @@ function RowDetail({
       {landedHere.length > 0 && (
         <>
           <h3>Landed in the last hour</h3>
-          {landedHere.length > 0 && (
-            <ul className="map-landed">
-              {landedHere.map((area) => (
-                <li key={area.path}>
-                  {area.path.endsWith("/") ? (
-                    <span className="mono">
-                      <Visible text={area.path} /> ({String(area.files)} files)
-                    </span>
-                  ) : (
-                    <Link className="mono" to={filesHref({ repo, path: area.path })}>
-                      <Visible text={area.path} />
-                    </Link>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
+          <ul className="map-landed">
+            {landedHere.map((area) => (
+              <li key={area.path}>
+                {area.path.endsWith("/") ? (
+                  <span className="mono">
+                    <Visible text={area.path} /> ({String(area.files)} files)
+                  </span>
+                ) : (
+                  <Link className="mono" to={filesHref({ repo, path: area.path })}>
+                    <Visible text={area.path} />
+                  </Link>
+                )}
+              </li>
+            ))}
+          </ul>
           {landedMore > 0 && <p className="secondary">and {String(landedMore)} more</p>}
           <p className="secondary">
-            {landedCut ? "200+" : String(landedCount)}{" "}
-            {landedCount === 1 && !landedCut ? "commit landed" : "commits landed"} in the last hour,{" "}
+            {landedWords(landedCount, landedCut)} in the last hour,{" "}
             <Link to={landedHref({ repo })}>which change landed what</Link>.
           </p>
         </>

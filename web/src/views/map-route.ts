@@ -12,7 +12,7 @@ export interface MapParams {
 
 export function mapParams(repo: string, search: string): MapParams {
   const query = new URLSearchParams(search);
-  const path = query.get("path") ?? "";
+  const path = (query.get("path") ?? "").replace(/^\/+/, "");
   return {
     repo,
     path: path === "" || path.endsWith("/") ? path : `${path}/`,

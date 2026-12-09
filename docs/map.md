@@ -49,10 +49,10 @@ itself, with the totals. Below it: the focus's own unchanged directories
 (collapsed, their children not shown), and every directory and file that a
 workspace's change touches, that presence names, or that landed in the last
 hour, expanded to that depth. Directories come first, then files, each by
-name, so rows never reorder and a new one only inserts. A directory whose only
-child is a directory is joined into one row, as code hosts show such chains
-(`web/src`). A row's name selects it; a directory's detail can make it the
-focus.
+name, so the order never depends on activity and a new child can split a
+joined row. A directory whose only child is a directory is joined into one
+row, as code hosts show such chains (`web/src`). A row's name selects it; a
+directory's detail can make it the focus.
 
 | Column | What it holds |
 | --- | --- |
@@ -129,8 +129,9 @@ active workspace's overlaps (S-214, S-382).
 
 Paths, owners, purposes and activity text reach the page from workspaces,
 which any agent or person can claim, and from presence, which any client can
-report. Each is drawn as text, never as HTML, through the page's `Visible`
-wrapper: hidden and direction characters appear as `⟨U+202E⟩` markers (S-361,
+report. Each is drawn as text, never as HTML: a text node through the page's
+`Visible` wrapper, a `title` attribute through its `visibleText` form. Hidden
+and direction characters appear as `⟨U+202E⟩` markers either way (S-361,
 S-383). The URL parameters `path` and `sel` name READ calls and rows, and are
 rendered as text.
 

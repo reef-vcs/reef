@@ -33,6 +33,13 @@ export function hasHidden(text: string): boolean {
   return parts(text).some((part) => typeof part !== "string");
 }
 
+/** `text` as one string: each hidden character a `⟨U+XXXX⟩` marker, no markup. */
+export function visibleText(text: string): string {
+  return parts(text)
+    .map((part) => (typeof part === "string" ? part : `⟨${part.hidden}⟩`))
+    .join("");
+}
+
 /** `text` as nodes: each hidden character a bordered `⟨U+XXXX⟩` titled with its code point. */
 export function Visible({ text }: { text: string }): ReactNode {
   return parts(text).map((part, index) =>

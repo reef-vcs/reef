@@ -1,7 +1,7 @@
 // The Map page's pure parts (R3.36): where each row sits under the focus,
 // which workspaces are on it, which pairs of them share files, and the heat
 // presence paints over it. Plain values for the page to render.
-import { timestampDate } from "@bufbuild/protobuf/wkt";
+import { timestampDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { PresenceKind, type Presence } from "../gen/reef/api/v1/presence_pb";
 import type { MapArea, MappedWorkspace } from "../gen/reef/api/v1/workspaces_pb";
 import { nameOf } from "./files-logic";
@@ -10,8 +10,14 @@ import { nameOf } from "./files-logic";
 export const MAX_ROWS = 2000;
 /** Pairs "Same files" lists at most. */
 export const SHOWN_PAIRS = 20;
-/** Areas a workspace's detail names at most. */
+/** The detail's areas, and its landed paths, at most. */
 export const SHOWN_AREAS = 20;
+
+/** "1 commit landed", "N commits landed" or "200+ commits landed". */
+export function landedWords(count: number, cut: boolean): string {
+  if (cut) return "200+ commits landed";
+  return `${String(count)} ${count === 1 ? "commit" : "commits"} landed`;
+}
 
 /** Whether `path` is `dir` or under it; `dir` empty is the whole tree, a directory ends in `/`. */
 export function isUnder(path: string, dir: string): boolean {
@@ -32,12 +38,9 @@ export interface Pair {
   newest: number;
 }
 
-function writtenMs(workspace: MappedWorkspace): number {
-  return workspace.writtenAt ? timestampDate(workspace.writtenAt).getTime() : 0;
-}
-
-function updatedMs(presence: Presence): number {
-  return presence.updatedAt ? timestampDate(presence.updatedAt).getTime() : 0;
+/** A timestamp in milliseconds, `0` when absent. */
+function ms(at: Timestamp | undefined): number {
+  return at ? timestampDate(at).getTime() : 0;
 }
 
 /** `a` before `b` in JavaScript string order. */
@@ -76,7 +79,7 @@ export function pairs(workspaces: MappedWorkspace[]): Pair[] {
       b: pair.b,
       paths: [...pair.paths].sort(byName),
       pathCount: pair.pathCount,
-      newest: Math.max(writtenMs(pair.a), writtenMs(pair.b)),
+      newest: Math.max(ms(pair.a.writtenAt), ms(pair.b.writtenAt)),
     }))
     .sort(
       (x, y) =>
@@ -118,12 +121,15 @@ export function heat(
         declared: !presence.byDaemon,
         agents,
         workspaceId: presence.workspaceId,
-        updatedAt: updatedMs(presence),
+        updatedAt: ms(presence.updatedAt),
       });
     }
   }
   return found;
 }
+
+/** A word a row takes: the first one that applies, then the rest in `also`. */
+export type NowWord = "about to edit" | "editing" | "landed" | "";
 
 /** One row of the tree. */
 export interface Row {
@@ -143,24 +149,11 @@ export interface Row {
   /** The changed paths those areas hold. */
   files: number;
   /** The first word that applies. */
-  now: "" | "editing" | "about to edit" | "landed";
+  now: NowWord;
   /** The other words that apply, in `now`'s precedence. */
-  also: string[];
+  also: NowWord[];
   /** A pair lists this path, or it is a directory above one. */
   marked: boolean;
-}
-
-/** The directories between `focus` and `path`, outermost first, each ending in `/`. */
-function ancestorsOf(path: string, focus: string): string[] {
-  const names = path.slice(focus.length).replace(/\/$/, "").split("/");
-  names.pop();
-  const found: string[] = [];
-  let prefix = focus;
-  for (const name of names) {
-    prefix = `${prefix}${name}/`;
-    found.push(prefix);
-  }
-  return found;
 }
 
 /** The directory holding `path`, `""` at the root. */
@@ -168,6 +161,35 @@ function parentOf(path: string): string {
   const trimmed = path.replace(/\/$/, "");
   const slash = trimmed.lastIndexOf("/");
   return slash < 0 ? "" : trimmed.slice(0, slash + 1);
+}
+
+/**
+ * `path`, then each directory above it up to the focus, innermost first. A
+ * path the focus does not hold is its own chain.
+ */
+function chainOf(path: string, focus: string): string[] {
+  const found: string[] = [];
+  for (let at = path; ;) {
+    found.push(at);
+    if (at === focus || !isUnder(at, focus)) return found;
+    const up = parentOf(at);
+    if (up === at) return found;
+    at = up;
+  }
+}
+
+/** What the read's areas, landings, presence and pairs say about one path. */
+interface Facts {
+  /** The changed paths the areas at or under it hold. */
+  files: number;
+  /** The workspaces whose areas are at or under it, newest written first. */
+  ids: string[];
+  /** The workspaces already in `ids`. */
+  seen: Set<string>;
+  declared: boolean;
+  editing: boolean;
+  landed: boolean;
+  marked: boolean;
 }
 
 /**
@@ -185,91 +207,122 @@ export function rows(
   shared: Pair[],
 ): { rows: Row[]; more: number } {
   const ordered = [...workspaces].sort(
-    (a, b) => writtenMs(b) - writtenMs(a) || byName(a.workspaceId, b.workspaceId),
+    (a, b) => ms(b.writtenAt) - ms(a.writtenAt) || byName(a.workspaceId, b.workspaceId),
   );
-  const dirs = new Map<string, { cold: boolean; rolled: number }>();
-  const files = new Set<string>();
-  const addDir = (path: string) => {
-    let dir = dirs.get(path);
-    if (!dir) dirs.set(path, (dir = { cold: false, rolled: 0 }));
-    return dir;
+
+  // A directory area stands for everything under it: its count is the row's,
+  // nothing under it is a row of its own, and what is under it still counts.
+  const rolled = new Map<string, number>();
+  const roll = (area: MapArea) => {
+    if (area.path.endsWith("/") && area.path !== "/" && area.path !== focus) {
+      rolled.set(area.path, Math.max(rolled.get(area.path) ?? 0, area.files));
+    }
   };
-  const add = (path: string) => {
-    for (const dir of ancestorsOf(path, focus)) addDir(dir);
-    if (path.endsWith("/")) addDir(path);
-    else files.add(path);
+  for (const workspace of ordered) for (const area of workspace.areas) roll(area);
+  for (const area of landed) roll(area);
+
+  const facts = new Map<string, Facts>();
+  const nodes = new Set<string>();
+  const factsOf = (path: string) => {
+    let found = facts.get(path);
+    if (found === undefined) {
+      found = {
+        files: 0,
+        ids: [],
+        seen: new Set(),
+        declared: false,
+        editing: false,
+        landed: false,
+        marked: false,
+      };
+      facts.set(path, found);
+    }
+    return found;
   };
+
+  // One walk per source: its facts and each ancestor's up to the focus, and a
+  // node for each path no rolled directory holds.
+  const walk = (path: string, visit: (found: Facts) => void) => {
+    if (path === "/") {
+      if (focus === "") visit(factsOf(focus));
+      return;
+    }
+    const chain = chainOf(path, focus);
+    // Everything under the nearest rolled directory has no row of its own.
+    const heldAt = chain.findIndex((up, at) => at > 0 && rolled.has(up));
+    for (let at = Math.max(0, heldAt); at < chain.length; at++) {
+      const up = chain[at] ?? "";
+      visit(factsOf(up));
+      if (up !== focus) nodes.add(up);
+    }
+  };
+
   for (const workspace of ordered) {
     for (const area of workspace.areas) {
-      if (area.path === "/" || area.path === focus) continue;
-      add(area.path);
-      if (area.path.endsWith("/")) {
-        const dir = addDir(area.path);
-        dir.rolled = Math.max(dir.rolled, area.files);
-      }
+      walk(area.path, (found) => {
+        found.files += area.files;
+        if (area.files > 0 && !found.seen.has(workspace.workspaceId)) {
+          found.seen.add(workspace.workspaceId);
+          found.ids.push(workspace.workspaceId);
+        }
+      });
     }
   }
   for (const area of landed) {
-    if (area.path === "/" || area.path === focus) continue;
-    add(area.path);
-    if (area.path.endsWith("/")) {
-      const dir = addDir(area.path);
-      dir.rolled = Math.max(dir.rolled, area.files);
+    walk(area.path, (found) => {
+      found.landed = true;
+    });
+  }
+  for (const spot of painted) {
+    walk(spot.path, (found) => {
+      if (spot.declared) found.declared = true;
+      else found.editing = true;
+    });
+  }
+  for (const pair of shared) {
+    for (const path of pair.paths) {
+      walk(path, (found) => {
+        found.marked = true;
+      });
     }
   }
-  for (const spot of painted) if (spot.path !== focus) add(spot.path);
-  // A directory area stands for everything under it: no children of its own.
-  for (const [path, dir] of [...dirs]) {
-    if (dir.rolled === 0) continue;
-    for (const under of [...dirs.keys()])
-      if (under !== path && isUnder(under, path)) dirs.delete(under);
-    for (const file of [...files]) if (isUnder(file, path)) files.delete(file);
-  }
+
   // The focus's unchanged directories: one row each, children not shown.
+  const cold = new Set<string>();
   for (const name of listing) {
     const path = `${focus}${name.replace(/\/$/, "")}/`;
-    if (!dirs.has(path)) addDir(path).cold = true;
+    if (nodes.has(path)) continue;
+    nodes.add(path);
+    cold.add(path);
+  }
+
+  let focusRolled = 0;
+  for (const workspace of ordered) {
+    for (const area of workspace.areas) {
+      if (area.path === "/" || area.path === focus) {
+        focusRolled = Math.max(focusRolled, area.files);
+      }
+    }
   }
 
   const children = new Map<string, string[]>();
-  for (const path of [...dirs.keys(), ...files]) {
-    const parent = parentOf(path);
-    const list = children.get(parent);
-    if (list) list.push(path);
-    else children.set(parent, [path]);
+  for (const path of nodes) {
+    const up = parentOf(path);
+    const list = children.get(up);
+    if (list === undefined) children.set(up, [path]);
+    else list.push(path);
   }
   const rowOrder = (a: string, b: string) =>
     Number(!a.endsWith("/")) - Number(!b.endsWith("/")) || byName(nameOf(a), nameOf(b));
 
-  const focusRolled = Math.max(
-    0,
-    ...ordered.flatMap((workspace) =>
-      workspace.areas
-        .filter((area) => area.path === "/" || area.path === focus)
-        .map((area) => area.files),
-    ),
-  );
-
-  const build = (path: string, name: string, depth: number, isFocus: boolean): Row => {
+  const rowOf = (path: string, name: string, depth: number): Row => {
+    const isFocus = path === focus;
     const dir = isFocus || path.endsWith("/");
-    const ids: string[] = [];
-    let count = 0;
-    for (const workspace of ordered) {
-      let sum = 0;
-      for (const area of workspace.areas) if (isUnder(area.path, path)) sum += area.files;
-      if (sum === 0) continue;
-      ids.push(workspace.workspaceId);
-      count += sum;
-    }
-    const declared = painted.some((spot) => spot.declared && isUnder(spot.path, path));
-    const editing = painted.some((spot) => !spot.declared && isUnder(spot.path, path));
-    const wasLanded = landed.some(
-      (area) => isUnder(area.path, path) || (dir && isUnder(path, area.path)),
-    );
-    const words: { word: Row["now"]; applies: boolean }[] = [
-      { word: "about to edit", applies: declared },
-      { word: "editing", applies: editing },
-      { word: "landed", applies: wasLanded },
+    const found = facts.get(path);
+    const words: { word: NowWord; applies: boolean }[] = [
+      { word: "about to edit", applies: found?.declared ?? false },
+      { word: "editing", applies: found?.editing ?? false },
+      { word: "landed", applies: found?.landed ?? false },
     ];
     const now = words.find((entry) => entry.applies)?.word ?? "";
     return {
@@ -277,36 +330,36 @@ export function rows(
       name,
       depth,
       dir,
-      cold: !isFocus && path.endsWith("/") && (dirs.get(path)?.cold ?? false),
-      rolled: isFocus ? focusRolled : path.endsWith("/") ? (dirs.get(path)?.rolled ?? 0) : 0,
-      workspaces: ids,
-      files: count,
+      cold: !isFocus && dir && cold.has(path),
+      rolled: isFocus ? focusRolled : dir ? (rolled.get(path) ?? 0) : 0,
+      workspaces: found?.ids ?? [],
+      files: found?.files ?? 0,
       now,
       also: words.filter((entry) => entry.applies && entry.word !== now).map((entry) => entry.word),
-      marked: shared.some((pair) =>
-        pair.paths.some((listed) => (dir ? isUnder(listed, path) : listed === path)),
-      ),
+      marked: found?.marked ?? false,
     };
   };
 
-  const built: Row[] = [build(focus, nameOf(focus), 0, true)];
+  const built: Row[] = [rowOf(focus, nameOf(focus), 0)];
+  let total = 1;
   const emit = (parent: string, depth: number) => {
     for (const start of (children.get(parent) ?? []).slice().sort(rowOrder)) {
       let path = start;
       let name = nameOf(path);
-      if (path.endsWith("/") && !dirs.get(path)?.cold) {
+      if (path.endsWith("/") && !cold.has(path)) {
         for (;;) {
           const only = children.get(path) ?? [];
           const next = only.length === 1 ? only[0] : undefined;
-          if (next === undefined || !next.endsWith("/") || dirs.get(next)?.cold) break;
+          if (next === undefined || !next.endsWith("/") || cold.has(next)) break;
           path = next;
           name = `${name}/${nameOf(next)}`;
         }
       }
-      built.push(build(path, name, depth, false));
-      if (path.endsWith("/") && !dirs.get(path)?.cold) emit(path, depth + 1);
+      total += 1;
+      if (built.length < MAX_ROWS) built.push(rowOf(path, name, depth));
+      if (path.endsWith("/") && !cold.has(path)) emit(path, depth + 1);
     }
   };
   emit(focus, 1);
-  return { rows: built.slice(0, MAX_ROWS), more: Math.max(0, built.length - MAX_ROWS) };
+  return { rows: built, more: Math.max(0, total - MAX_ROWS) };
 }

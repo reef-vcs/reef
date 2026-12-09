@@ -1,12 +1,19 @@
 // R3.38 test 8: what a reader cannot see drawn as markers (S-361).
 import { describe, expect, it } from "vitest";
-import { hasHidden, parts } from "./visible";
+import { hasHidden, parts, visibleText } from "./visible";
 
 describe("visible", () => {
   it("splits text into runs and hidden characters, keeping tab", () => {
     expect(parts("a\u202eb\tc")).toEqual(["a", { hidden: "U+202E" }, "b\tc"]);
     expect(parts("plain")).toEqual(["plain"]);
     expect(parts("")).toEqual([]);
+  });
+
+  it("draws the same text as one string for a title, with markers and no markup", () => {
+    expect(visibleText("a\u202eb")).toBe("a⟨U+202E⟩b");
+    expect(visibleText("plain")).toBe("plain");
+    expect(visibleText("a\tb")).toBe("a\tb");
+    expect(visibleText("")).toBe("");
   });
 
   it("marks controls and format characters and the line separators, not tab or a no-break space", () => {

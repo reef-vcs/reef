@@ -36,8 +36,8 @@ const QUIET: ReadonlySet<OperationKind> = new Set([
 
 /** The map's reads: the whole tree's, or one focus directory's. */
 export class MapModel extends RepoReader<MapSnapshot> {
-  /** The trunk commit and focus the listing was read at. */
-  private listed: { trunk: string; focus: string } | undefined;
+  /** The trunk commit the listing was read at. */
+  private listed: string | undefined;
 
   constructor(
     connection: Connection,
@@ -93,11 +93,7 @@ export class MapModel extends RepoReader<MapSnapshot> {
     if (this.isStopped()) return true;
     let listing = this.snapshot.listing;
     const trunk = map.trunkCommitId;
-    const listed = this.listed;
-    if (
-      trunk !== "" &&
-      (listed === undefined || listed.trunk !== trunk || listed.focus !== this.focus)
-    ) {
+    if (trunk !== "" && trunk !== this.listed) {
       // A focus that exists only in a workspace's change is not in trunk's tree.
       try {
         const answer = await client(this.connection, FileService).listFiles({
@@ -117,7 +113,7 @@ export class MapModel extends RepoReader<MapSnapshot> {
         if (error.reason !== "PATH_NOT_FOUND" && error.reason !== "NOT_A_DIRECTORY") throw thrown;
         listing = [];
       }
-      this.listed = { trunk, focus: this.focus };
+      this.listed = trunk;
     }
     this.update({ map, listing, error: null, fatal: null });
     return true;

@@ -45,8 +45,8 @@ function setup() {
   for (let i = 0; i < 3; i++) oplog.add({ endedAt: T + i * 60_000, workspaceId: "w1000000" });
   const fleet = new FakeFleetDaemon();
   fleet.workspaces = [workspace("w1000000", "c1".padEnd(32, "0"))];
-  // The workspaces page's reads from one fake, the log's from another, and
-  // the Files page's from a third.
+  // The workspaces page's reads from one fake, the log's from another, the
+  // Files page's from a third, and the map's from a fourth.
   const files = new FakeRepoDaemon();
   files.tree = { "lib.py": { content: "x = 1\n" } };
   const map = new FakeMapDaemon();
@@ -56,14 +56,12 @@ function setup() {
   const workspaces = fleet.connection().transport;
   const tree = files.connection().transport;
   const mapView = map.connection().transport;
-  const pick = (method: DescMethod) =>
-    method.localName === "getWorkspaceMap"
-      ? mapView
-      : fromOplog.includes(method.parent)
-        ? log
-        : fromFiles.includes(method.parent)
-          ? tree
-          : workspaces;
+  const pick = (method: DescMethod) => {
+    if (method.localName === "getWorkspaceMap") return mapView;
+    if (fromOplog.includes(method.parent)) return log;
+    if (fromFiles.includes(method.parent)) return tree;
+    return workspaces;
+  };
   const connection: Connection = {
     transport: {
       unary: (method, ...rest) => pick(method).unary(method, ...rest),

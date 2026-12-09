@@ -333,6 +333,29 @@ describe("WorkspaceMap", () => {
     expect(screen.getAllByTitle("U+202E").length).toBeGreaterThan(0);
     expect(within(detail()).getByText(/<b>x<\/b>/)).toBeTruthy();
     expect(document.querySelector("b")).toBeNull();
+    const owner = detail().querySelector(".map-here .identity") as HTMLElement;
+    expect(owner.textContent).toContain("⟨U+202E⟩");
+    expect(owner.getAttribute("title")).toContain("⟨U+202E⟩");
+    const avatar = mustRow("reef").querySelector(".avatar-stack [title]") as HTMLElement;
+    expect(avatar.getAttribute("title")).toContain("⟨U+202E⟩");
+  });
+
+  it("counts the overlaps the detail does not list", async () => {
+    const daemon = daemonWithPair();
+    daemon.map = {
+      ...daemon.map,
+      workspaces: [
+        mapped(A, {
+          areas: [mapArea("src/a.rs")],
+          overlaps: [overlapOf(B, ["src/lib.rs"]), overlapOf("cccc00000000000c", ["docs/x.md"])],
+          overlapCount: 12,
+        }),
+      ],
+      workspaceCount: 1,
+    };
+    setup("?sel=src/a.rs", daemon);
+    await flush();
+    expect(within(detail()).getByText("and 10 more overlaps")).toBeTruthy();
   });
 
   it("shows a directory area's count and focuses it from the detail", async () => {
@@ -355,6 +378,21 @@ describe("WorkspaceMap", () => {
     });
     expect(daemon.mapCalls.at(-1)?.path).toBe("gen");
     expect(daemon.fileCalls.at(-1)?.path).toBe("gen");
+  });
+
+  it("shows a landed directory's own count when no change reaches it", async () => {
+    const daemon = daemonWithPair();
+    daemon.map = {
+      ...daemon.map,
+      workspaces: [],
+      workspaceCount: 0,
+      landed: [mapArea("src/", 2)],
+      landedCommitCount: 1,
+    };
+    setup("", daemon);
+    await flush();
+    expect(row("src/")?.textContent).toContain("(2 files)");
+    expect(within(detail()).getByText(/src\/ \(2 files\)/)).toBeTruthy();
   });
 
   it("reads again on a new operation and never on a selection", async () => {

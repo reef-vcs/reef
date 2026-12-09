@@ -1,12 +1,10 @@
-// R3.36 test 13: the Map page's pure parts. Where each row sits under the
-// focus, which workspaces are on it, which pairs share files, and the heat
-// presence paints.
+// R3.36 test 13: the Map page's pure parts.
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { describe, expect, it } from "vitest";
 import { PresenceKind, PresenceSchema, type Presence } from "../gen/reef/api/v1/presence_pb";
 import { T, mapArea as area, mapped as workspace, overlapOf as overlap } from "../test/map-daemon";
-import { MAX_ROWS, heat, isUnder, pairs, rows, type Heat } from "./map-logic";
+import { MAX_ROWS, heat, isUnder, landedWords, pairs, rows, type Heat } from "./map-logic";
 
 function presence(id: string, init: MessageInitShape<typeof PresenceSchema> = {}): Presence {
   return create(PresenceSchema, {
@@ -106,6 +104,15 @@ describe("heat", () => {
     ]);
     expect(found[0]?.agents).toEqual(["ann"]);
     expect(found[0]?.updatedAt).toBe(T);
+  });
+});
+
+describe("landedWords", () => {
+  it("counts one, none, many, and a cut list at 200", () => {
+    expect(landedWords(1, false)).toBe("1 commit landed");
+    expect(landedWords(0, false)).toBe("0 commits landed");
+    expect(landedWords(2, false)).toBe("2 commits landed");
+    expect(landedWords(200, true)).toBe("200+ commits landed");
   });
 });
 
@@ -236,6 +243,24 @@ describe("rows", () => {
     expect(found.rows[0]?.path).toBe("");
     expect(found.more).toBe(1);
   });
+
+  it("reads the read's caps in one pass and stops building rows at MAX_ROWS", () => {
+    const many = Array.from({ length: 200 }, (_, at) => {
+      const id = `${String(at).padStart(15, "0")}a`;
+      return workspace(id, {
+        areas: Array.from({ length: 100 }, (_, index) => area(`gen/${id}/${String(index)}/f.rs`)),
+      });
+    });
+    // The read's own caps: 20,000 areas and a tree of some 40,000 nodes, which
+    // presence re-renders. Per-row scans of them took 20 s here.
+    const start = performance.now();
+    const found = rows("", many, [], ["gen", "docs"], [], []);
+    const ms = performance.now() - start;
+    console.log(`rows() at 200 workspaces x 100 areas: ${ms.toFixed(1)} ms`);
+    expect(found.rows).toHaveLength(MAX_ROWS);
+    expect(found.more).toBeGreaterThan(0);
+    expect(ms).toBeLessThan(1_500);
+  }, 5_000);
 
   it("gives the same rows in the same order for the same input in another order", () => {
     const a = workspace("aaaa00000000000a", {

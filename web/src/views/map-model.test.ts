@@ -98,7 +98,7 @@ describe("MapModel", () => {
     expect(model.getSnapshot().error).toBeNull();
   });
 
-  it("lists again only when trunk or the focus moves", async () => {
+  it("lists again only when trunk moves", async () => {
     const { daemon, ask } = setup();
     await flush();
     expect(daemon.fileCalls).toHaveLength(1);

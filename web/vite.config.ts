@@ -24,7 +24,8 @@ export default defineConfig({
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },
     // The app is one file (R3.40), within bundle_budget's 700 KiB (ADR 0113,
-    // raised by R3.36; 650 KiB before it, ADR 0108).
+    // raised by R3.36; 650 KiB before it, ADR 0108). The limit is decimal kB,
+    // so 700 KiB (716,800 bytes) is 716.8 kB and the warning is 717.
     chunkSizeWarningLimit: 717,
   },
   server: {
