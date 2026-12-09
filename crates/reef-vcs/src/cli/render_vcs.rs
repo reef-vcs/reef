@@ -221,7 +221,9 @@ impl TextRender for RepoStatus {
                 )?;
             }
             if let Some(workspace) = &ws.workspace {
-                for line in super::render::overlap_lines(workspace) {
+                for line in
+                    super::render::overlap_lines(&workspace.overlaps, workspace.overlap_count)
+                {
                     writeln!(w, "{line}")?;
                 }
             }

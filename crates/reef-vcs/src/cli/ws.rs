@@ -1,4 +1,4 @@
-//! `reef ws create | list | inspect | snapshot | renew | release | move | run | provider | gc`.
+//! `reef ws create | list | map | inspect | snapshot | renew | release | move | run | provider | gc`.
 
 use std::future::Future;
 use std::io::{self, Write};
@@ -568,21 +568,13 @@ impl TextRender for json::WorkspaceMap {
                 workspace.path_count,
                 areas_text(&workspace.areas),
             )?;
-            let mut lines: Vec<String> = workspace
-                .overlaps
-                .iter()
-                .take(super::render::OVERLAP_LINES)
-                .map(super::render::overlap_line)
-                .collect();
-            let more = (workspace.overlap_count as usize).saturating_sub(lines.len());
-            if more > 0 {
-                lines.push(format!("... and {more} more changing the same paths"));
-            }
-            for line in lines {
+            for line in super::render::overlap_lines(&workspace.overlaps, workspace.overlap_count) {
                 writeln!(w, "  {line}")?;
             }
         }
-        if self.landed_commit_count > 0 {
+        // The areas are under the request's PATH while the count is the
+        // repository's: no line when nothing landed under it.
+        if !self.landed.is_empty() {
             let commits = if self.landed_cut {
                 format!("{}+", self.landed_commit_count)
             } else {

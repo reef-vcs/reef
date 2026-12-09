@@ -1678,9 +1678,9 @@ impl<'a> From<&'a json::Job> for Job<'a> {
 
 /// Where a repository's active workspaces are (R3.36). Always `workspaces`
 /// and `workspace_count`; `landed` when trunk changed paths in the last
-/// hour, `landed_commit_count` when it is not 0. Dropped: `repo_id`,
-/// `at_operation`, `trunk_commit_id`, `path`, `landed_since`, `landed_cut`;
-/// `reef ws map -o json` has them.
+/// hour, `landed_commit_count` when it is not 0, `landed_cut` when the walk
+/// hit its cap. Dropped: `repo_id`, `at_operation`, `trunk_commit_id`,
+/// `path`, `landed_since`; `reef ws map -o json` has them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(rename = "brief.WorkspaceMap")]
 pub struct WorkspaceMap<'a> {
@@ -1690,6 +1690,10 @@ pub struct WorkspaceMap<'a> {
     landed: &'a [json::MapArea],
     #[serde(skip_serializing_if = "is_zero")]
     landed_commit_count: u32,
+    /// More than 200 trunk commits were written in the hour: `landed`
+    /// covers the newest 200.
+    #[serde(skip_serializing_if = "is_false")]
+    landed_cut: bool,
 }
 
 impl<'a> From<&'a json::WorkspaceMap> for WorkspaceMap<'a> {
@@ -1699,6 +1703,7 @@ impl<'a> From<&'a json::WorkspaceMap> for WorkspaceMap<'a> {
             workspace_count: map.workspace_count,
             landed: &map.landed,
             landed_commit_count: map.landed_commit_count,
+            landed_cut: map.landed_cut,
         }
     }
 }

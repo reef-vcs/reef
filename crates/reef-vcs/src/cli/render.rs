@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_client::json::{
-    Created, GcReport, Inspected, Lease, Moved, Repository, Status, Store, Workspace,
+    Created, GcReport, Inspected, Lease, Moved, Overlap, Repository, Status, Store, Workspace,
 };
 
 use serde::Serialize;
@@ -291,13 +291,13 @@ pub(crate) const OVERLAP_LINES: usize = 3;
 
 /// An overlap's change as text shows it: the first 12 characters of its
 /// reverse hex, as `here` shows the workspace's own.
-pub(crate) fn overlap_change(overlap: &reef_client::json::Overlap) -> String {
+pub(crate) fn overlap_change(overlap: &Overlap) -> String {
     overlap.change_id_reverse_hex.chars().take(12).collect()
 }
 
 /// Who is on an overlapping change: `workspace <id> (<owner>)`,
 /// `released workspace <id> (<owner>)`, or `change <change> by <author>`.
-pub(crate) fn overlap_who(overlap: &reef_client::json::Overlap) -> String {
+pub(crate) fn overlap_who(overlap: &Overlap) -> String {
     let change = overlap_change(overlap);
     match &overlap.workspace_id {
         Some(id) if overlap.active => format!("workspace {id} ({})", overlap.owner),
@@ -308,7 +308,7 @@ pub(crate) fn overlap_who(overlap: &reef_client::json::Overlap) -> String {
 
 /// An overlap's line: `Also changing src/lib.rs (+2 more): workspace
 /// 1111222233334444 (claude@host); reef diff -r kxyzpqrsxxxx`.
-pub(crate) fn overlap_line(overlap: &reef_client::json::Overlap) -> String {
+pub(crate) fn overlap_line(overlap: &Overlap) -> String {
     let change = overlap_change(overlap);
     let first = overlap.paths.first().map_or("-", String::as_str);
     let more = (overlap.path_count as usize).saturating_sub(1);
@@ -323,16 +323,16 @@ pub(crate) fn overlap_line(overlap: &reef_client::json::Overlap) -> String {
     )
 }
 
-/// The overlap lines a text form prints: at most [`OVERLAP_LINES`], then
-/// `... and N more changing the same paths`.
-pub(crate) fn overlap_lines(ws: &Workspace) -> Vec<String> {
-    let mut lines: Vec<String> = ws
-        .overlaps
+/// The overlap lines a text form prints: at most [`OVERLAP_LINES`] of
+/// `overlaps`, then `... and N more changing the same paths` from
+/// `overlap_count`.
+pub(crate) fn overlap_lines(overlaps: &[Overlap], overlap_count: u32) -> Vec<String> {
+    let mut lines: Vec<String> = overlaps
         .iter()
         .take(OVERLAP_LINES)
         .map(overlap_line)
         .collect();
-    let more = (ws.overlap_count as usize).saturating_sub(lines.len());
+    let more = (overlap_count as usize).saturating_sub(lines.len());
     if more > 0 {
         lines.push(format!("... and {more} more changing the same paths"));
     }
@@ -450,7 +450,7 @@ impl TextRender for Inspected {
             ),
         ));
         block(w, &pairs)?;
-        for line in overlap_lines(&self.workspace) {
+        for line in overlap_lines(&self.workspace.overlaps, self.workspace.overlap_count) {
             writeln!(w, "{line}")?;
         }
         if !self.recent_snapshots.is_empty() {
@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn overlaps_print_three_lines_then_a_count() {
-        let overlap = |n: u32, workspace: Option<&str>, active: bool| reef_client::json::Overlap {
+        let overlap = |n: u32, workspace: Option<&str>, active: bool| Overlap {
             change_id: String::new(),
             change_id_reverse_hex: format!("{n}zyxwvutsrqponmlk"),
             commit_id: String::new(),
@@ -777,7 +777,7 @@ mod tests {
             ..Workspace::from(&reef_api::v1::Workspace::default())
         };
         assert_eq!(
-            overlap_lines(&ws),
+            overlap_lines(&ws.overlaps, ws.overlap_count),
             [
                 "Also changing src/lib.rs: workspace 1111222233334444 (bot-1); reef diff -r 1zyxwvutsrqp",
                 "Also changing src/lib.rs (+1 more): released workspace 5555666677778888 (bot-2); reef diff -r 2zyxwvutsrqp",
@@ -786,7 +786,10 @@ mod tests {
             ]
         );
         let none = Workspace::from(&reef_api::v1::Workspace::default());
-        assert_eq!(overlap_lines(&none), Vec::<String>::new());
+        assert_eq!(
+            overlap_lines(&none.overlaps, none.overlap_count),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

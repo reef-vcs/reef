@@ -6287,7 +6287,7 @@ async fn workspace_map_names_the_pair_and_the_landing() {
     write(&a, "docs/a.md", "# a\n");
     write(&b, "src/shared.rs", "b\n");
     write(&c, "docs/c.md", "# c\n");
-    // The map never snapshots.
+    // The map never snapshots, so the test snapshots each workspace first.
     for ws in [&a, &b, &c] {
         daemon
             .client

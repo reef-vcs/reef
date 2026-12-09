@@ -18,8 +18,8 @@ use tonic::Status;
 
 use crate::daemon::AppState;
 use crate::error::status;
-use crate::model::{RepoId, WorkspaceId, WorkspaceRecord, WorkspaceState};
-use crate::overlap::{find_with, messages_with};
+use crate::model::{RepoId, WorkspaceId, WorkspaceRecord};
+use crate::overlap::{active, find_with, messages_all};
 use crate::read::Stop;
 use crate::service::convert::system_timestamp;
 use crate::service::reading::Target;
@@ -186,6 +186,18 @@ pub(crate) struct Landed {
     pub cut: bool,
 }
 
+impl Landed {
+    /// The answer a stopped read gives: nothing, since its response is
+    /// discarded.
+    fn stopped() -> Landed {
+        Landed {
+            paths: Arc::new(Vec::new()),
+            commits: 0,
+            cut: false,
+        }
+    }
+}
+
 /// One repository's last landed answer (R3.36).
 #[derive(Debug)]
 struct CachedLanded {
@@ -250,7 +262,8 @@ impl LandedCache {
 
 /// What trunk landed since `since`: one walk of its first-parent chain and,
 /// only when `trunk` or the base moved since the last answer, one tree diff,
-/// cached per repository.
+/// cached per repository. `should_stop` is checked between commit loads and
+/// before the diff, so a dropped RPC runs neither past one commit.
 pub(crate) async fn landed(
     repo: &ReadonlyRepo,
     repo_id: RepoId,
@@ -258,11 +271,18 @@ pub(crate) async fn landed(
     since: SystemTime,
     max_commits: usize,
     cache: &LandedCache,
+    should_stop: &dyn Fn() -> bool,
 ) -> Result<Landed, OverlapError> {
-    let walked = overlap::trunk_since(repo, trunk, since, max_commits).await?;
+    let Some(walked) = overlap::trunk_since(repo, trunk, since, max_commits, should_stop).await?
+    else {
+        return Ok(Landed::stopped());
+    };
     let paths = if let Some(paths) = cache.get(repo_id, trunk, &walked.base) {
         paths
     } else {
+        if should_stop() {
+            return Ok(Landed::stopped());
+        }
         let paths = if walked.commits == 0 {
             Arc::new(Vec::new())
         } else {
@@ -316,7 +336,7 @@ async fn compose(
     let since = SystemTime::now()
         .checked_sub(LANDED_WINDOW)
         .unwrap_or(UNIX_EPOCH);
-    let active = active_workspaces(&state, repo_id);
+    let active = active(&state, repo_id);
     let live: HashSet<WorkspaceId> = active.iter().map(|row| row.id).collect();
     let listed = listed(&state, &head, &active, dir, &stop).await;
     let (listed, workspace_count) = order_and_cap(listed, MAX_MAP_WORKSPACES);
@@ -342,7 +362,7 @@ async fn compose(
         .collect();
     let trunk = trunk_of(&head, repo_id).await;
     let (landed, landed_commit_count, landed_cut) =
-        landed_messages(&state, &head, repo_id, trunk.as_ref(), since, dir, &prefix).await;
+        landed_messages(&state, &head, repo_id, trunk.as_ref(), since, dir, &stop).await;
     v1::GetWorkspaceMapResponse {
         repo_id: repo_id.as_hex(),
         at_operation: op_id_of(&head).to_string(),
@@ -357,17 +377,6 @@ async fn compose(
         landed_since: Some(system_timestamp(since)),
         landed_cut,
     }
-}
-
-/// `repo_id`'s active workspaces; none when they cannot be read.
-fn active_workspaces(state: &AppState, repo_id: RepoId) -> Vec<WorkspaceRecord> {
-    state
-        .db
-        .workspaces(Some(repo_id), &[WorkspaceState::Active])
-        .unwrap_or_else(|error| {
-            tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(&error), "cannot read the active workspaces for the map");
-            Vec::new()
-        })
 }
 
 /// The active workspaces whose change changes a path under `dir`, before the
@@ -441,25 +450,7 @@ async fn overlap_messages(
         };
         founds.push(find_with(state, head, &scope, live, &|| stop.requested()).await);
     }
-    let ids: Vec<&str> = founds
-        .iter()
-        .flat_map(|found| found.overlaps.iter().map(|found| found.change_id.as_str()))
-        .collect();
-    let rows = if ids.is_empty() {
-        Vec::new()
-    } else {
-        state
-            .db
-            .workspaces_on_changes(repo_id, &ids)
-            .unwrap_or_else(|error| {
-                tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(&error), "cannot name the workspaces on overlapping changes");
-                Vec::new()
-            })
-    };
-    founds
-        .into_iter()
-        .map(|found| messages_with(found, active, &rows))
-        .collect()
+    messages_all(state, repo_id, founds, active)
 }
 
 /// One listed workspace as the map's message: its areas under `dir`, its
@@ -508,7 +499,7 @@ async fn landed_messages(
     trunk: Option<&revset::Trunk>,
     since: SystemTime,
     dir: Option<&str>,
-    prefix: &str,
+    stop: &Stop,
 ) -> (Vec<v1::MapArea>, u32, bool) {
     let Some(trunk) = trunk else {
         return (Vec::new(), 0, false);
@@ -520,13 +511,15 @@ async fn landed_messages(
         since,
         MAX_LANDED_COMMITS,
         &state.map_landed,
+        &|| stop.requested(),
     )
     .await
     {
         Ok(found) => {
+            let prefix = dir.map(|dir| format!("{dir}/")).unwrap_or_default();
             let under = under(found.paths.iter().map(String::as_str), dir);
             (
-                area_messages(areas(&under, prefix, MAX_AREAS)),
+                area_messages(areas(&under, &prefix, MAX_AREAS)),
                 u32::try_from(found.commits).unwrap_or(u32::MAX),
                 found.cut,
             )
@@ -755,9 +748,11 @@ mod tests {
         let cache = LandedCache::default();
         let repo_id = RepoId::generate();
         let since = SystemTime::now().checked_sub(LANDED_WINDOW).unwrap();
-        let found = landed(&repo, repo_id, &trunk.commit_id, since, 3, &cache)
-            .await
-            .unwrap();
+        let found = landed(&repo, repo_id, &trunk.commit_id, since, 3, &cache, &|| {
+            false
+        })
+        .await
+        .unwrap();
         assert_eq!(found.commits, 3);
         assert!(found.cut);
         // The base is the third newest commit's first parent: the second.
@@ -767,10 +762,28 @@ mod tests {
         );
         assert_eq!(cache.hits(), 0);
         // The same trunk and base answer without a diff, and count the hit.
-        let again = landed(&repo, repo_id, &trunk.commit_id, since, 3, &cache)
-            .await
-            .unwrap();
+        let again = landed(&repo, repo_id, &trunk.commit_id, since, 3, &cache, &|| {
+            false
+        })
+        .await
+        .unwrap();
         assert_eq!(*again.paths, *found.paths);
         assert_eq!(cache.hits(), 1);
+        // A dropped read stops before a commit load and diffed nothing.
+        let stopped = LandedCache::default();
+        let none = landed(
+            &repo,
+            repo_id,
+            &trunk.commit_id,
+            since,
+            3,
+            &stopped,
+            &|| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(none.commits, 0);
+        assert_eq!(none.paths.len(), 0);
+        assert_eq!(stopped.hits(), 0);
     }
 }

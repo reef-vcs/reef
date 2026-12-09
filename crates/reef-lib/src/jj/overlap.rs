@@ -123,50 +123,56 @@ pub struct TrunkSince {
     pub cut: bool,
 }
 
-/// [`TrunkSince`] for `repo`'s `trunk`.
+/// [`TrunkSince`] for `repo`'s `trunk`; `None` when `should_stop` asked
+/// the read to end, which is checked between commit loads, so it ends within
+/// one.
 pub async fn trunk_since(
     repo: &ReadonlyRepo,
     trunk: &CommitIdHex,
     since: SystemTime,
     max_commits: usize,
-) -> Result<TrunkSince, OverlapError> {
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Option<TrunkSince>, OverlapError> {
     let store = repo.store();
     let mut id = trunk.to_id();
     let mut commits = 0;
     if max_commits == 0 {
-        return Ok(TrunkSince {
+        return Ok(Some(TrunkSince {
             base: trunk.clone(),
             commits: 0,
             cut: false,
-        });
+        }));
     }
     loop {
+        if should_stop() {
+            return Ok(None);
+        }
         let commit = store.get_commit_async(&id).await?;
         if system_time(commit.committer().timestamp) < since {
-            return Ok(TrunkSince {
+            return Ok(Some(TrunkSince {
                 base: CommitIdHex::of(&id),
                 commits,
                 cut: false,
-            });
+            }));
         }
         commits += 1;
         let parent = commit.parent_ids().first().cloned();
         if commits >= max_commits {
             // The cap: the base is the last counted commit's first parent.
-            return Ok(TrunkSince {
+            return Ok(Some(TrunkSince {
                 base: CommitIdHex::of(&parent.unwrap_or_else(|| store.root_commit_id().clone())),
                 commits,
                 cut: true,
-            });
+            }));
         }
         match parent {
             Some(parent) => id = parent,
             None => {
-                return Ok(TrunkSince {
+                return Ok(Some(TrunkSince {
                     base: CommitIdHex::of(store.root_commit_id()),
                     commits,
                     cut: false,
-                });
+                }));
             }
         }
     }

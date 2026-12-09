@@ -4,7 +4,8 @@
 //! this module applies `[overlaps] max_age`, names the workspaces on each
 //! change from the database, and builds the messages. Best effort: a
 //! failure is logged and leaves the list empty, never failing the read.
-//! The map (R3.36) reads every active workspace's through one active set.
+//! The map (R3.36) reads every active workspace's overlaps through one
+//! active set.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ fn reef_workspace(name: &str) -> Option<WorkspaceId> {
 }
 
 /// `repo_id`'s active workspaces; none when they cannot be read.
-fn active(state: &AppState, repo_id: RepoId) -> Vec<WorkspaceRecord> {
+pub(crate) fn active(state: &AppState, repo_id: RepoId) -> Vec<WorkspaceRecord> {
     state
         .db
         .workspaces(Some(repo_id), &[WorkspaceState::Active])
@@ -98,6 +99,36 @@ pub(crate) fn messages(state: &AppState, repo: RepoId, found: Found) -> (Vec<v1:
         });
     let active = active(state, repo);
     messages_with(found, &active, &rows)
+}
+
+/// Every `founds` entry as messages, from one query for the workspaces on
+/// all their overlapping changes: the map's read names them once for every
+/// workspace (R3.36).
+pub(crate) fn messages_all(
+    state: &AppState,
+    repo_id: RepoId,
+    founds: Vec<Found>,
+    active: &[WorkspaceRecord],
+) -> Vec<(Vec<v1::Overlap>, u32)> {
+    let ids: Vec<&str> = founds
+        .iter()
+        .flat_map(|found| found.overlaps.iter().map(|found| found.change_id.as_str()))
+        .collect();
+    let rows = if ids.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .db
+            .workspaces_on_changes(repo_id, &ids)
+            .unwrap_or_else(|error| {
+                tracing::warn!(repo = %repo_id, error = %reef_lib::error::ErrorChain(&error), "cannot name the workspaces on overlapping changes");
+                Vec::new()
+            })
+    };
+    founds
+        .into_iter()
+        .map(|found| messages_with(found, active, &rows))
+        .collect()
 }
 
 /// [`messages`] with `active` the repository's active workspaces and `rows`

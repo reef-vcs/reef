@@ -282,7 +282,7 @@ async fn trunk(root: &Path) -> String {
 
 // 1
 #[tokio::test(flavor = "multi_thread")]
-async fn lists_each_workspaces_areas_and_overlaps() {
+async fn lists_each_workspace_areas_and_overlaps() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
     let a = create(client, &repo.id, "agent-a", None).await;
