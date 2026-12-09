@@ -73,6 +73,16 @@ pub(super) struct GetWorkspace {
     pub(super) disk_usage: Option<bool>,
 }
 
+/// `get_workspace_map`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GetWorkspaceMap {
+    /// Repository: id, prefix, or absolute path in it.
+    pub(super) repo: Option<String>,
+    /// Only under this file or directory, relative to the repository's root.
+    pub(super) path: Option<String>,
+}
+
 /// `get_status`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

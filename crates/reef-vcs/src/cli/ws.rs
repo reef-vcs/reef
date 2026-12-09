@@ -1,14 +1,15 @@
 //! `reef ws create | list | inspect | snapshot | renew | release | move | run | provider | gc`.
 
 use std::future::Future;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use reef_api::v1::MissingStores;
 use reef_api::v1::{
-    CreateWorkspaceRequest, CreateWorkspaceResponse, GetWorkspaceRequest, GetWorkspaceResponse,
-    ListWorkspacesRequest, WorkspaceState, create_workspace_request,
+    CreateWorkspaceRequest, CreateWorkspaceResponse, GetWorkspaceMapRequest, GetWorkspaceRequest,
+    GetWorkspaceResponse, ListWorkspacesRequest, WorkspaceState, create_workspace_request,
 };
 use reef_client::ROOT_CHECKOUT;
 use reef_client::brief;
@@ -58,6 +59,16 @@ enum WsCommand {
         limit: usize,
         #[command(flatten)]
         at: scope::AtArgs,
+    },
+    /// Show where active workspaces are working: the paths each one's
+    /// change changes, and which of them change the same files.
+    #[command(after_help = "Example: reef ws map crates/reef-web")]
+    Map {
+        /// Only under this file or directory, relative to where you are.
+        path: Option<String>,
+        /// Only this repository's (id, id prefix, or path).
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
     },
     /// Show one workspace, after a snapshot of its files.
     Inspect {
@@ -258,6 +269,7 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
             limit,
             at,
         } => list(ctx, repo, all, limit, &at).await,
+        WsCommand::Map { path, repo } => map(ctx, path, repo).await,
         WsCommand::Inspect {
             workspace,
             no_snapshot,
@@ -486,6 +498,103 @@ async fn list(
     })
 }
 
+/// Areas one line of `reef ws map` shows.
+const SHOWN_AREAS: usize = 5;
+
+/// `reef ws map` (R3.36): where active workspaces are working, at head.
+async fn map(ctx: &Ctx, path: Option<String>, repo: Option<String>) -> Result<(), CliError> {
+    let scope = scope::resolve_repo_only(ctx, repo.as_deref()).await?;
+    let path = match path {
+        Some(path) => scope::given_paths(&scope, &[path])?
+            .pop()
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let map = ctx
+        .call(ctx.client.get_workspace_map(GetWorkspaceMapRequest {
+            repo: scope.repo_id.clone(),
+            path,
+        }))
+        .await?;
+    let map = json::WorkspaceMap::from(&map);
+    if (map.workspace_count as usize) > map.workspaces.len() {
+        ctx.out.note(&format!(
+            "reef: {} of {} workspaces shown; narrow with a PATH",
+            map.workspaces.len(),
+            map.workspace_count
+        ));
+    }
+    ctx.out
+        .object_with(&map, |map| brief::WorkspaceMap::from(map))
+}
+
+/// An area as text shows it: its file count after a directory's path.
+fn area_text(area: &json::MapArea) -> String {
+    if area.path.ends_with('/') {
+        format!("{} ({})", area.path, area.files)
+    } else {
+        area.path.clone()
+    }
+}
+
+/// Areas as one line: at most [`SHOWN_AREAS`], then `(+N more)`.
+fn areas_text(areas: &[json::MapArea]) -> String {
+    let mut parts: Vec<String> = areas.iter().take(SHOWN_AREAS).map(area_text).collect();
+    let more = areas.len().saturating_sub(parts.len());
+    if more > 0 {
+        parts.push(format!("(+{more} more)"));
+    }
+    parts.join(", ")
+}
+
+impl TextRender for json::WorkspaceMap {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        if self.workspaces.is_empty() {
+            if self.path.is_empty() {
+                writeln!(w, "No active workspace changes files in this repository.")?;
+            } else {
+                writeln!(w, "No active workspace changes files under {}.", self.path)?;
+            }
+        }
+        for workspace in &self.workspaces {
+            writeln!(
+                w,
+                "{}  {}  {} files: {}",
+                short(&workspace.workspace_id),
+                workspace.owner,
+                workspace.path_count,
+                areas_text(&workspace.areas),
+            )?;
+            let mut lines: Vec<String> = workspace
+                .overlaps
+                .iter()
+                .take(super::render::OVERLAP_LINES)
+                .map(super::render::overlap_line)
+                .collect();
+            let more = (workspace.overlap_count as usize).saturating_sub(lines.len());
+            if more > 0 {
+                lines.push(format!("... and {more} more changing the same paths"));
+            }
+            for line in lines {
+                writeln!(w, "  {line}")?;
+            }
+        }
+        if self.landed_commit_count > 0 {
+            let commits = if self.landed_cut {
+                format!("{}+", self.landed_commit_count)
+            } else {
+                self.landed_commit_count.to_string()
+            };
+            writeln!(
+                w,
+                "Landed in the last hour ({commits} commits): {}",
+                areas_text(&self.landed)
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// `reef ws release`.
 async fn release(ctx: &Ctx, workspace: &str, no_snapshot: bool) -> Result<(), CliError> {
     let response = ctx
@@ -674,7 +783,7 @@ async fn build_env(ctx: &Ctx, workspace: Option<&str>) -> Result<(), CliError> {
 pub(crate) struct BuildEnv(json::BuildEnvironment);
 
 impl TextRender for BuildEnv {
-    fn render(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
         for (name, value) in &self.0.variables {
             writeln!(
                 w,

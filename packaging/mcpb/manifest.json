@@ -38,6 +38,10 @@
       "description": "Show a workspace: its directory, change, lease and recent snapshots. Returns the workspace as `reef ws inspect -o json` prints it."
     },
     {
+      "name": "get_workspace_map",
+      "description": "Show where active workspaces work: the paths each changes, which change the same files, and what landed in the last hour. Returns {workspaces, landed}."
+    },
+    {
       "name": "get_status",
       "description": "Show what the workspace changes, after a snapshot, and the repository's state. Returns {repository_status, workspace_status}."
     },
