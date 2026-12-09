@@ -2,7 +2,9 @@
 
 The web UI's **Files** tab reads a revision's tree, one file at a time, at the
 operation the header scrubber names, and searches the tree's symbols. It is
-at `/repos/<id>/files`, on a computer; a link to it works on a phone too.
+at `/repos/<id>/files`, on a computer; a link to it works on a phone too. The
+same tree as a surface, with every active workspace's change and the live heat
+over it, is the [map](map.md).
 
 ## The page
 
