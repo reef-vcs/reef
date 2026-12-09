@@ -573,18 +573,30 @@ impl TextRender for json::WorkspaceMap {
             }
         }
         // The areas are under the request's PATH while the count is the
-        // repository's: no line when nothing landed under it.
-        if !self.landed.is_empty() {
+        // repository's: a filtered read prints the line only when something
+        // landed under it. With no PATH, the count stands alone when the
+        // commits net to no tree change.
+        if self.landed_commit_count > 0 && (!self.landed.is_empty() || self.path.is_empty()) {
+            let count = self.landed_commit_count;
             let commits = if self.landed_cut {
-                format!("{}+", self.landed_commit_count)
+                format!("{count}+")
             } else {
-                self.landed_commit_count.to_string()
+                count.to_string()
             };
-            writeln!(
-                w,
-                "Landed in the last hour ({commits} commits): {}",
-                areas_text(&self.landed)
-            )?;
+            let noun = if count == 1 && !self.landed_cut {
+                "commit"
+            } else {
+                "commits"
+            };
+            if self.landed.is_empty() {
+                writeln!(w, "Landed in the last hour ({commits} {noun}).")?;
+            } else {
+                writeln!(
+                    w,
+                    "Landed in the last hour ({commits} {noun}): {}",
+                    areas_text(&self.landed)
+                )?;
+            }
         }
         Ok(())
     }
@@ -1027,5 +1039,52 @@ mod tests {
         let value = noted(async { 7 }, Duration::from_secs(10), || count += 1).await;
         assert_eq!(value, 7);
         assert_eq!(count, 0);
+    }
+
+    /// The landed line keeps the count when the whole tree changed no paths,
+    /// and stays off a PATH filter that nothing landed under (R3.36 review).
+    #[test]
+    fn landed_line_keeps_the_count_without_paths() {
+        let map =
+            |path: &str, landed: Vec<json::MapArea>, count: u32, cut: bool| json::WorkspaceMap {
+                repo_id: "repo".to_owned(),
+                at_operation: "op".to_owned(),
+                trunk_commit_id: None,
+                path: path.to_owned(),
+                workspaces: Vec::new(),
+                workspace_count: 0,
+                landed,
+                landed_commit_count: count,
+                landed_since: None,
+                landed_cut: cut,
+            };
+        let text = |map: &json::WorkspaceMap| {
+            let mut out = Vec::new();
+            map.render(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(
+            text(&map("", Vec::new(), 2, false)).contains("Landed in the last hour (2 commits).")
+        );
+        assert!(
+            text(&map("", Vec::new(), 1, false)).contains("Landed in the last hour (1 commit).")
+        );
+        assert!(
+            text(&map("", Vec::new(), 200, true))
+                .contains("Landed in the last hour (200+ commits).")
+        );
+        assert!(!text(&map("docs", Vec::new(), 2, false)).contains("Landed in the last hour"));
+        assert!(
+            text(&map(
+                "",
+                vec![json::MapArea {
+                    path: "src/a.rs".to_owned(),
+                    files: 1,
+                }],
+                2,
+                false,
+            ))
+            .contains("Landed in the last hour (2 commits): src/a.rs")
+        );
     }
 }
