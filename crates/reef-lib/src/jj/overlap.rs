@@ -55,6 +55,16 @@ pub struct ChangedPaths {
 }
 
 impl ChangedPaths {
+    /// The stored paths, in jj's path order.
+    pub fn paths(&self) -> &[RepoPathBuf] {
+        &self.paths
+    }
+
+    /// Whether there are more paths than the list holds.
+    pub fn cut(&self) -> bool {
+        self.cut
+    }
+
     fn is_empty(&self) -> bool {
         !self.cut && self.paths.is_empty()
     }
@@ -162,7 +172,9 @@ impl PathCache {
         self.len() == 0
     }
 
-    async fn paths(
+    /// What `commit` changes against its parents merged, from the cache
+    /// (R3.36 reads it for the map).
+    pub async fn changed(
         &self,
         repo: &ReadonlyRepo,
         commit: &Commit,
@@ -335,7 +347,7 @@ pub async fn find(
     if candidates.is_empty() {
         return Ok(found);
     }
-    let my_paths = cache.paths(repo, &mine).await?;
+    let my_paths = cache.changed(repo, &mine).await?;
     if my_paths.is_empty() {
         return Ok(found);
     }
@@ -355,7 +367,7 @@ pub async fn find(
         if should_stop() {
             break;
         }
-        let theirs = cache.paths(repo, &candidate.commit).await?;
+        let theirs = cache.changed(repo, &candidate.commit).await?;
         if theirs.is_empty() {
             continue;
         }
@@ -536,7 +548,7 @@ async fn candidate_landed(
         }
         for trunk in &head.trunks {
             let trunk = repo.store().get_commit_async(trunk).await?;
-            let cover = cache.paths(repo, &trunk).await?;
+            let cover = cache.changed(repo, &trunk).await?;
             if paths.covered_by(&cover) {
                 return Ok(true);
             }
