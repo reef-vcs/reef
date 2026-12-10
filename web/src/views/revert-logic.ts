@@ -18,7 +18,7 @@ import {
 } from "../gen/reef/api/v1/identity_pb";
 import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
 import { revertChallenge } from "../sign/key";
-import { assert, Refused } from "../sign/passkey";
+import { assert, atThisPage, pageRpId, Refused } from "../sign/passkey";
 import { CAP, landedRows } from "./landed-logic";
 import type { LandedRead } from "./landed-model";
 import type { LandedParams } from "./landed-route";
@@ -140,12 +140,13 @@ export async function runRevert(
   const { passkeys } = await client(connection, IdentityService).listPasskeys({
     identity: facts.identity.id,
   });
-  const first = passkeys[0];
-  if (!first) throw new Refused("Add a passkey first.");
+  // Only this page's: a phone's passkey asserts at its own address.
+  const local = atThisPage(passkeys);
+  if (local.length === 0) throw new Refused("Add a passkey first.");
   const presence = await assert({
     challenge: await revertChallenge(facts.repoId, facts.destination, facts.head, facts.commits),
-    rpId: first.rpId,
-    credentialIds: passkeys.map((passkey) => passkey.credentialId),
+    rpId: pageRpId(),
+    credentialIds: local.map((passkey) => passkey.credentialId),
   });
   step("sending");
   return client(connection, ChangeService).revertChange(revertRequest(facts, presence));

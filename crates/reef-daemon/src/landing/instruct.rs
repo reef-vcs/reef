@@ -201,6 +201,7 @@ pub(crate) async fn write(
         help: None,
         client_session: String::new(),
         web: false,
+        device: false,
     };
     match comments::create(state, request).await {
         Ok(written) => {

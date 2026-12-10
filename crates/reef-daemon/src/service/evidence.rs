@@ -146,7 +146,7 @@ pub enum EvidenceError {
         "statement" => "this key's passkey approved another statement: a passkey-approved key signs exactly the statement it was approved for",
         "change" => "this key's passkey approved its sign-off for another change, or none was named: add it with the revision it was approved for",
         "commit" => "this key's passkey approved its sign-off at another commit, or the daemon no longer holds the approval: add it with the commit the approval named while the daemon holds the approval, or request a new one",
-        _ => "through the web UI, evidence is added only with a key a passkey approved for it",
+        _ => "from a page, the web UI's or a paired phone's, evidence is added only with a key a passkey approved for it",
     })]
     PresenceMismatch {
         /// `statement`, `change`, `commit` or `presence`.
@@ -913,9 +913,12 @@ impl EvidenceService for EvidenceHandler {
         &self,
         request: Request<AddEvidenceRequest>,
     ) -> Result<Response<AddEvidenceResponse>, Status> {
-        let web = super::web_of(&request).map(|caller| caller.session.clone());
-        // A web write is a person's: a `reef-agent` a page sends is not recorded (R3.31).
-        let agent = super::agent_of(request.metadata())?.filter(|_| web.is_none());
+        let page = super::page_of(&request);
+        let web = page.and_then(super::Page::web_session);
+        let from_page = page.is_some();
+        // A page's write is a person's: a `reef-agent` a page sends is not
+        // recorded (R3.31), a paired device's included (R3.40).
+        let agent = super::agent_of(request.metadata())?.filter(|_| !from_page);
         let remote_token_id = super::remote_of(&request).map(|caller| caller.token_id.clone());
         let request = request.into_inner();
         let state = &self.state;
@@ -937,7 +940,7 @@ impl EvidenceService for EvidenceHandler {
             target.repo.id,
             link.as_ref()
                 .map(|(change, commit, _)| (change.as_str(), commit.as_str())),
-            web.is_some(),
+            from_page,
         )
         .await?;
         let now = Timestamp::now();

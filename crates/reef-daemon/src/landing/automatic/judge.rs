@@ -113,6 +113,7 @@ impl Judging<'_> {
             remote: None,
             automatic_key: Some(self.key.to_owned()),
             needs_touch: false,
+            device: false,
             person_waits: self.state.automatic.person_waits(self.repo, &names),
         })
     }

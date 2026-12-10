@@ -178,7 +178,10 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.IdentityService/StartDeviceVerification",
         DeviceRule::Token,
     ),
-    ("/reef.api.v1.IdentityService/VerifyDevice", DeviceRule::Token),
+    (
+        "/reef.api.v1.IdentityService/VerifyDevice",
+        DeviceRule::Token,
+    ),
 ];
 
 /// The device's rule for the write at `path`: [`DeviceRule::Refused`] for
@@ -319,7 +322,10 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         "/reef.api.v1.IdentityService/StartDeviceVerification",
         Rule::DeviceOnly,
     ),
-    ("/reef.api.v1.IdentityService/VerifyDevice", Rule::DeviceOnly),
+    (
+        "/reef.api.v1.IdentityService/VerifyDevice",
+        Rule::DeviceOnly,
+    ),
 ];
 
 /// `CreateWorkspace`'s rule: a remote caller cannot name the directory.
@@ -422,7 +428,10 @@ mod tests {
             "/reef.api.v1.CommentService/UpdateInstruction",
             "/reef.api.v1.LandingService/LandChange",
         ] {
-            assert!(!device_may(needs_verification, false), "{needs_verification}");
+            assert!(
+                !device_may(needs_verification, false),
+                "{needs_verification}"
+            );
             assert!(device_may(needs_verification, true), "{needs_verification}");
         }
     }

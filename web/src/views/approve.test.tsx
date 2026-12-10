@@ -46,15 +46,15 @@ function fact(term: string): string {
 }
 
 describe("the approval page", () => {
-  it("on a paired phone, neither approves nor declines", async () => {
+  it("on a paired phone, approves and declines (R3.40)", async () => {
     paired();
     installAuthenticator();
     const daemon = daemonWithPasskey();
     const approval = await daemon.pending();
     await setup(daemon, approval.id);
-    expect(button("Approve").disabled).toBe(true);
-    expect(button("Decline").disabled).toBe(true);
-    expect(screen.getByText(DEVICE_READS)).toBeTruthy();
+    expect(button("Approve").disabled).toBe(false);
+    expect(button("Decline").disabled).toBe(false);
+    expect(screen.queryByText(DEVICE_READS)).toBeNull();
   });
 
   it("names the identity, the sign-off, the change, its tree, who asked and the time left", async () => {

@@ -561,7 +561,11 @@ pub fn passkey_change_challenge(change: PasskeyChange<'_>) -> [u8; 32] {
 /// A paired device's verification payload (R3.40): `verify\n<the
 /// daemon's challenge, unpadded base64url>\n<the device's token id>\n`.
 pub fn device_verification_payload(challenge: &[u8; 32], token_id: &str) -> Vec<u8> {
-    format!("verify\n{}\n{token_id}\n", URL_SAFE_NO_PAD.encode(challenge)).into_bytes()
+    format!(
+        "verify\n{}\n{token_id}\n",
+        URL_SAFE_NO_PAD.encode(challenge)
+    )
+    .into_bytes()
 }
 
 /// The `WebAuthn` challenge of an assertion verifying a paired device:

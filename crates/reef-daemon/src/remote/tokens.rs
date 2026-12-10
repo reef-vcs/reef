@@ -423,7 +423,10 @@ impl Tokens {
             device_origin: new.device_origin,
         };
         self.db.insert_remote_token(&row, replaced)?;
-        entries.insert(id.clone(), Entry::new(row.clone(), CancellationToken::new()));
+        entries.insert(
+            id.clone(),
+            Entry::new(row.clone(), CancellationToken::new()),
+        );
         Ok((row, format!("{PREFIX}{id}_{secret}")))
     }
 

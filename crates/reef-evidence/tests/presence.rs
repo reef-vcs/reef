@@ -583,7 +583,10 @@ fn challenges_are_pinned() {
     );
     assert_eq!(
         String::from_utf8(device_verification_payload(&registration, "rt_0123")).unwrap(),
-        format!("verify\n{}\nrt_0123\n", URL_SAFE_NO_PAD.encode(registration))
+        format!(
+            "verify\n{}\nrt_0123\n",
+            URL_SAFE_NO_PAD.encode(registration)
+        )
     );
     for other in [
         passkey_change_challenge(add),

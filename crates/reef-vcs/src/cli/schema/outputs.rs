@@ -552,7 +552,10 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
         note: Some("`session_url`, a credential, only with --print-url or when no browser opened"),
         ..row(&["identity", "passkey", "add"], object::<WebSession>)
     },
-    row(&["identity", "passkey", "approve"], object::<PasskeyRequest>),
+    row(
+        &["identity", "passkey", "approve"],
+        object::<PasskeyRequest>,
+    ),
     row(&["identity", "passkey", "reset"], object::<PasskeysReset>),
     OutputRow {
         note: Some(

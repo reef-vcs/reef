@@ -156,6 +156,21 @@ fn split(body: &[u8]) -> (Option<&[u8]>, HeaderMap) {
     (message, trailers)
 }
 
+/// The remote listener's address once it listens.
+pub async fn listening(daemon: &reef_daemon::testing::TestDaemon) -> SocketAddr {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(addr) = daemon.handle.state().remote.bound_addr() {
+            return addr;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the remote listener never bound"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A paired phone: its daemon's remote address and its token.
 #[derive(Clone, Debug)]
 pub struct Phone {
@@ -201,7 +216,10 @@ impl Phone {
             )
             .await?;
         assert_eq!(started.rp_id, PHONE_RP);
-        assert!(!started.needs_approval, "a device's add is approved on the Mac");
+        assert!(
+            !started.needs_approval,
+            "a device's add is approved on the Mac"
+        );
         let challenge: [u8; 32] = started.challenge.try_into().unwrap();
         let registered = authenticator.register(PHONE_RP, ORIGIN, &challenge);
         let answer: v1::RegisterPasskeyResponse = self
@@ -218,7 +236,10 @@ impl Phone {
                 },
             )
             .await?;
-        assert!(answer.passkey.is_none(), "nothing is stored before the Mac approves");
+        assert!(
+            answer.passkey.is_none(),
+            "nothing is stored before the Mac approves"
+        );
         Ok(answer.pending.unwrap())
     }
 
@@ -263,9 +284,18 @@ pub fn assert(
 }
 
 /// Pairs a phone named `name` through `client` (the socket) and the remote
-/// listener at `addr`.
+/// listener at `addr`, for the daemon's default person.
 pub async fn pair(client: &Client, addr: SocketAddr, name: &str) -> Phone {
-    let code = client.start_pairing(name, "", None).await.unwrap().code;
+    pair_for(client, addr, name, "").await
+}
+
+/// [`pair`], for the person `identity`.
+pub async fn pair_for(client: &Client, addr: SocketAddr, name: &str, identity: &str) -> Phone {
+    let code = client
+        .start_pairing(name, identity, None)
+        .await
+        .unwrap()
+        .code;
     let (headers, body) = post(
         addr,
         "/reef.api.v1.RemoteService/RedeemPairing",
@@ -274,7 +304,8 @@ pub async fn pair(client: &Client, addr: SocketAddr, name: &str) -> Phone {
     )
     .await;
     assert!(
-        tonic::Status::from_header_map(&headers).is_none_or(|status| status.code() == tonic::Code::Ok),
+        tonic::Status::from_header_map(&headers)
+            .is_none_or(|status| status.code() == tonic::Code::Ok),
         "{headers:?}"
     );
     let answer: v1::RedeemPairingResponse =

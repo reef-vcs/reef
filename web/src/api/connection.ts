@@ -8,6 +8,7 @@ import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { isSessionInvalid, reefError, type ReefError } from "./errors";
 import { steady } from "./steady";
 import { streamsOf } from "./streams";
+import { verifyOnDemand } from "../verify-device";
 
 export interface Connection {
   transport: Transport;
@@ -79,7 +80,13 @@ export function browserConnection(
   const transport = createGrpcWebTransport({
     baseUrl,
     useBinaryFormat: true,
-    interceptors: [...(reads ? [reads.interceptor] : []), noteRefusals(() => made), bearer(token)],
+    interceptors: [
+      ...(reads ? [reads.interceptor] : []),
+      // A paired phone's decisions ask for a touch first (R3.40).
+      ...(remote ? [verifyOnDemand(() => made.transport)] : []),
+      noteRefusals(() => made),
+      bearer(token),
+    ],
     ...(reads ? { fetch: reads.fetch } : {}),
   });
   const made: Connection = { transport, label: baseUrl };

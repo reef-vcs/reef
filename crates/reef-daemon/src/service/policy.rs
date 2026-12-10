@@ -1362,6 +1362,7 @@ async fn evaluate_stack(
         remote: None,
         automatic_key: None,
         needs_touch: false,
+        device: false,
         person_waits: false,
     };
     let policy = (!request.policy.is_empty()).then(|| request.policy.clone());

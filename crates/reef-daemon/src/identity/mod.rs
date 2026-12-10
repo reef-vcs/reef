@@ -830,10 +830,9 @@ impl IdentityError {
                 reason::PASSKEY_NEEDS_WEB,
                 vec![("method", (*method).to_owned())],
             ),
-            Self::PasskeyRequestNotFound { id } => (
-                reason::PASSKEY_REQUEST_NOT_FOUND,
-                vec![("id", id.clone())],
-            ),
+            Self::PasskeyRequestNotFound { id } => {
+                (reason::PASSKEY_REQUEST_NOT_FOUND, vec![("id", id.clone())])
+            }
             Self::PasskeyRequestResolved { id, state } => (
                 reason::PASSKEY_REQUEST_RESOLVED,
                 vec![("id", id.clone()), ("state", (*state).to_owned())],

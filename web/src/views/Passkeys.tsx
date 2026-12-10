@@ -11,18 +11,22 @@ import { DaemonService } from "../gen/reef/api/v1/daemon_pb";
 import {
   IdentityKind,
   IdentityService,
+  PasskeyRequestState,
   type Identity,
   type Passkey,
+  type PasskeyRequest,
 } from "../gen/reef/api/v1/identity_pb";
 import { equal, hex, sha256 } from "../sign/bytes";
 import { removalChallenge } from "../sign/key";
 import { assertionVerifies } from "../sign/verify";
 import {
   assert,
+  atThisPage,
   create,
   failure,
   hasPasskeySupport,
   NO_SUPPORT,
+  pageRpId,
   Refused,
   type Failure,
 } from "../sign/passkey";
@@ -36,6 +40,42 @@ import { NoPasskeysHere } from "./Handoff";
 
 const PAGE = 1_000;
 
+/** Six digits as two groups of three, as both screens show them. */
+function spaced(code: string): string {
+  return `${code.slice(0, 3)} ${code.slice(3)}`;
+}
+
+/**
+ * A phone's new passkey, stored once a person on the daemon's machine
+ * approves it (R3.40): waits for that, saying the digits to compare.
+ */
+async function approvedOnTheMac(
+  identities: ReturnType<typeof client<typeof IdentityService>>,
+  pending: PasskeyRequest,
+  say: (words: string) => void,
+): Promise<string> {
+  say(
+    `Approve it on the computer Reef runs on: its web UI's Passkeys page shows ${spaced(pending.code)}, which must match.`,
+  );
+  let request = pending;
+  while (request.state === PasskeyRequestState.PENDING) {
+    const answer = await identities.getPasskeyRequest({
+      id: request.id,
+      wait: { seconds: BigInt(60), nanos: 0 },
+    });
+    if (!answer.request) throw new Refused("The daemon answered with no request.");
+    request = answer.request;
+  }
+  if (request.state !== PasskeyRequestState.APPROVED) {
+    throw new Refused(
+      request.state === PasskeyRequestState.DECLINED
+        ? "Declined on the computer Reef runs on."
+        : "Not approved in 10 minutes. Add it again.",
+    );
+  }
+  return `Added “${request.label}”. Pin it at ${request.origin} in a repository's policy for its sign-offs to count there.`;
+}
+
 interface Person {
   identity: Identity;
   passkeys: Passkey[];
@@ -45,7 +85,7 @@ type Load =
   | { kind: "loading" }
   | { kind: "failed"; error: ReefError }
   /** `site`: what a policy pins for this page, empty when its port ends with the run. */
-  | { kind: "loaded"; people: Person[]; site: string };
+  | { kind: "loaded"; people: Person[]; site: string; requests: PasskeyRequest[] };
 
 /** What one identity's last add or remove is doing, or how it ended. */
 type Action =
@@ -72,22 +112,30 @@ function usePeople(connection: Connection, version: number, onSessionInvalid: ()
   useEffect(() => {
     let current = true;
     const identities = client(connection, IdentityService);
+    const paired = device() !== null;
     Promise.all([
       identities.listIdentities({ pageSize: PAGE }),
       identities.listPasskeys({ pageSize: PAGE }),
       client(connection, DaemonService).getDaemonStatus({ skipBackends: true }),
+      // A phone's passkey waits for this machine (R3.40).
+      paired ? Promise.resolve({ requests: [] }) : identities.listPasskeyRequests({}),
     ]).then(
-      ([listed, keys, daemon]) => {
+      ([listed, keys, daemon, waiting]) => {
         if (!current) return;
         const people = listed.identities
           .filter((identity) => identity.kind === IdentityKind.PERSON && !identity.revocation)
           .map((identity) => ({
             identity,
-            passkeys: keys.passkeys.filter((passkey) => passkey.identityId === identity.id),
+            // A phone shows only the passkeys its address can use (R3.40);
+            // this machine's page shows every one, a phone's included.
+            passkeys: (paired ? atThisPage : (all: Passkey[]) => all)(
+              keys.passkeys.filter((passkey) => passkey.identityId === identity.id),
+            ),
           }))
           .sort((a, b) => Number(b.identity.isDefault) - Number(a.identity.isDefault));
         setError(null);
-        setLoad({ kind: "loaded", people, site: daemon.webUi?.site ?? "" });
+        const site = paired ? location.origin : (daemon.webUi?.site ?? "");
+        setLoad({ kind: "loaded", people, site, requests: waiting.requests });
       },
       (thrown: unknown) => {
         if (!current) return;
@@ -130,7 +178,6 @@ function PersonCard({
   onRemove: (passkey: Passkey) => void;
 }) {
   const { identity, passkeys } = person;
-  const paired = device() !== null;
   const [label, setLabel] = useState("");
   // Anyone who can open this page can add a passkey, an agent included, so
   // the snippet names only passkeys this browser's authenticator proved it
@@ -150,7 +197,7 @@ function PersonCard({
       const challenge = crypto.getRandomValues(new Uint8Array(32));
       const asserted = await assert({
         challenge,
-        rpId: passkeys[0]?.rpId ?? "reef.localhost",
+        rpId: pageRpId(),
         credentialIds: passkeys.map((passkey) => passkey.credentialId),
       });
       const used = asserted.credentialId ?? new Uint8Array();
@@ -226,7 +273,7 @@ function PersonCard({
                     <td>
                       <button
                         type="button"
-                        disabled={busy || paired}
+                        disabled={busy}
                         aria-label={`Remove ${passkey.label}`}
                         onClick={() => {
                           onRemove(passkey);
@@ -248,7 +295,7 @@ function PersonCard({
           <p>
             <button
               type="button"
-              disabled={busy || paired || confirming === "busy"}
+              disabled={busy || confirming === "busy"}
               onClick={() => void confirm()}
             >
               Confirm a passkey to pin
@@ -295,7 +342,7 @@ function PersonCard({
             }}
           />
         </label>
-        <button type="submit" className="primary" disabled={busy || paired || !label.trim()}>
+        <button type="submit" className="primary" disabled={busy || !label.trim()}>
           Add a passkey
         </button>
       </form>
@@ -372,13 +419,47 @@ export function Passkeys({
       }
       say("Create the new passkey on your authenticator.");
       const made = await create(start);
-      const { passkey } = await identities.registerPasskey({
+      const { passkey, pending } = await identities.registerPasskey({
         challenge: start.challenge,
         label,
         ...made,
         ...(approval ? { approval } : {}),
       });
+      if (pending) return approvedOnTheMac(identities, pending, say);
       return `Added “${passkey?.label ?? label}”. Pin it in a repository's policy for its sign-offs to count there.`;
+    });
+  }
+
+  function resolveRequest(request: PasskeyRequest, approve: boolean, local: readonly Passkey[]) {
+    void run(request.identityId, async (say) => {
+      const identities = client(connection, IdentityService);
+      if (!approve) {
+        await identities.resolvePasskeyRequest({
+          id: request.id,
+          resolution: { case: "decline", value: "" },
+        });
+        return `Declined the passkey ${request.device} asked to add.`;
+      }
+      let resolution:
+        | { case: "approve"; value: Awaited<ReturnType<typeof assert>> }
+        | {
+            case: "confirm";
+            value: boolean;
+          } = { case: "confirm", value: true };
+      if (request.approveChallenge.length > 0) {
+        say(`Touch one of ${request.identity}'s passkeys on this computer to approve.`);
+        resolution = {
+          case: "approve",
+          value: await assert({
+            challenge: request.approveChallenge,
+            rpId: pageRpId(),
+            credentialIds:
+              local.length > 0 ? local.map((p) => p.credentialId) : request.credentialIds,
+          }),
+        };
+      }
+      await identities.resolvePasskeyRequest({ id: request.id, resolution });
+      return `Added “${request.label}” for ${request.device}. Pin it at ${request.origin} in a repository's policy for its sign-offs to count there.`;
     });
   }
 
@@ -387,7 +468,7 @@ export function Passkeys({
       say(`Touch one of ${identity.name}'s passkeys to approve removing “${passkey.label}”.`);
       const assertion = await assert({
         challenge: await removalChallenge(passkey.id),
-        rpId: passkey.rpId,
+        rpId: pageRpId(),
         credentialIds: passkeys.map((live) => live.credentialId),
       });
       await client(connection, IdentityService).removePasskey({ id: passkey.id, assertion });
@@ -403,7 +484,7 @@ export function Passkeys({
         takes one touch that approves exactly that sign-off.
       </p>
       {!hasPasskeySupport() &&
-        (embedded() || device() ? (
+        (embedded() ? (
           <NoPasskeysHere />
         ) : (
           <FailureView failure={{ kind: "browser", words: NO_SUPPORT }} />
@@ -412,6 +493,43 @@ export function Passkeys({
       {load.kind === "failed" && <ErrorView error={load.error} />}
       {load.kind === "loaded" && load.people.length === 0 && (
         <p className="secondary">This daemon has no person identities.</p>
+      )}
+      {load.kind === "loaded" && load.requests.length > 0 && (
+        <section className="passkey-requests" aria-labelledby="passkey-requests">
+          <h2 id="passkey-requests">Phones waiting</h2>
+          {load.requests.map((request) => (
+            <div key={request.id} className="passkey-request">
+              <p>
+                <strong>{request.device}</strong> wants to add “{request.label}” for{" "}
+                {request.identity} at <span className="mono">{request.origin}</span>. Approve only
+                if the phone shows <strong className="mono">{spaced(request.code)}</strong>.
+              </p>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => {
+                  resolveRequest(
+                    request,
+                    true,
+                    load.people.find((p) => p.identity.id === request.identityId)?.passkeys ?? [],
+                  );
+                }}
+              >
+                Approve
+              </button>{" "}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  resolveRequest(request, false, []);
+                }}
+              >
+                Decline
+              </button>
+            </div>
+          ))}
+        </section>
       )}
       {load.kind === "loaded" &&
         load.people.map((person) => (

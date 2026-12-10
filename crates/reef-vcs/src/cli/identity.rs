@@ -596,12 +596,13 @@ async fn passkey(ctx: &Ctx, command: PasskeyCommand, advice: &AdviceCtx) -> Resu
                 v1::resolve_passkey_request_request::Resolution::Confirm(true)
             };
             let response = ctx
-                .call(ctx.client.resolve_passkey_request(
-                    v1::ResolvePasskeyRequestRequest {
-                        id,
-                        resolution: Some(resolution),
-                    },
-                ))
+                .call(
+                    ctx.client
+                        .resolve_passkey_request(v1::ResolvePasskeyRequestRequest {
+                            id,
+                            resolution: Some(resolution),
+                        }),
+                )
                 .await
                 .map_err(refine)?;
             let request = response
@@ -1550,7 +1551,10 @@ mod passkey_tests {
             reef_policy::Policy::load(policy.as_bytes()).is_ok(),
             "the snippet loads as policy"
         );
-        assert_eq!(passkeys_snippet(&[passkey("bob", &b, true)], Some(origin)), "");
+        assert_eq!(
+            passkeys_snippet(&[passkey("bob", &b, true)], Some(origin)),
+            ""
+        );
 
         // The text prints it only for a port that outlives the daemon's run.
         let text = |items: &[Passkey], web_ui: Option<WebUiStatus>| {

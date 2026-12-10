@@ -56,7 +56,10 @@ fn metadata(status: &tonic::Status, key: &str) -> String {
 /// reason, or empty when the gate let it through to its handler.
 async fn gate_reason(phone: &Phone) -> String {
     match phone
-        .call::<_, v1::TransitionChangeResponse>(TRANSITION, &v1::TransitionChangeRequest::default())
+        .call::<_, v1::TransitionChangeResponse>(
+            TRANSITION,
+            &v1::TransitionChangeRequest::default(),
+        )
         .await
     {
         Ok(_) => String::new(),
@@ -107,7 +110,11 @@ async fn a_phone_passkey_waits_for_the_mac() {
     // Not trusted on first use: the phone cannot verify, or resolve its own
     // request.
     let refused = phone.verify(&mut face_id).await.unwrap_err();
-    assert_eq!(reason(&refused), reef_api::error::PASSKEY_REQUIRED, "{refused:?}");
+    assert_eq!(
+        reason(&refused),
+        reef_api::error::PASSKEY_REQUIRED,
+        "{refused:?}"
+    );
     let resolve = phone
         .call::<_, v1::ResolvePasskeyRequestResponse>(
             "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
@@ -152,7 +159,10 @@ async fn a_phone_passkey_waits_for_the_mac() {
         )
         .await
         .unwrap();
-    assert_eq!(seen.request.unwrap().state(), v1::PasskeyRequestState::Approved);
+    assert_eq!(
+        seen.request.unwrap().state(),
+        v1::PasskeyRequestState::Approved
+    );
     let ipad = pair(&daemon.client, addr, "ipad").await;
     let hidden = ipad
         .call::<_, v1::GetPasskeyRequestResponse>(
@@ -234,6 +244,7 @@ async fn a_device_has_one_request() {
 // R3.40 26 and 27: a decision needs a verification; the verification's
 // challenge is the daemon's, single use, of its own type.
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one scenario, in order")]
 async fn a_decision_needs_a_verification() {
     let (daemon, addr) = phone_daemon_with(|_| {}).await;
     let mut face_id = Authenticator::new(Algorithm::Es256);
@@ -242,7 +253,10 @@ async fn a_decision_needs_a_verification() {
     confirm(&daemon.client, &request).await;
 
     let refused = phone
-        .call::<_, v1::TransitionChangeResponse>(TRANSITION, &v1::TransitionChangeRequest::default())
+        .call::<_, v1::TransitionChangeResponse>(
+            TRANSITION,
+            &v1::TransitionChangeRequest::default(),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -320,7 +334,11 @@ async fn a_decision_needs_a_verification() {
 
     let verified = phone.verify(&mut face_id).await.unwrap();
     assert!(verified.verified_until.is_some());
-    assert_eq!(gate_reason(&phone).await, "", "verified: the handler decides");
+    assert_eq!(
+        gate_reason(&phone).await,
+        "",
+        "verified: the handler decides"
+    );
 
     // Only a device verifies itself: a write token is refused.
     let write = Phone {

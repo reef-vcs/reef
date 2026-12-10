@@ -147,16 +147,15 @@ describe("the inbox", () => {
     expect(landed.querySelector("details")?.open).toBe(false);
   });
 
-  it("on a paired phone, says that it only reads in place of the answer", async () => {
+  it("on a paired phone, offers the answer (R3.40)", async () => {
     paired();
     const daemon = new InboxDaemon();
     daemon.sections = [
       section(REPO, { needsYouNow: [helpItem("h1", 2_000)], needsYouNowTotal: 1 }),
     ];
     await open(daemon, REPO, `help:${REPO}:h1`);
-    expect(screen.getByText(DEVICE_READS)).toBeTruthy();
-    expect(screen.queryByLabelText("Your answer")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
+    expect(screen.queryByText(DEVICE_READS)).toBeNull();
+    expect(screen.getByRole("button", { name: "Answer" })).toBeTruthy();
   });
 
   it("on the home page, shows a repository the stream adds after it opened", async () => {

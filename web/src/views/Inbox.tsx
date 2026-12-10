@@ -9,7 +9,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Connection } from "../api/connection";
 import { reefError } from "../api/errors";
-import { device, DEVICE_READS } from "../device";
 import type { InboxItem, LandedDigest } from "../gen/reef/api/v1/inbox_pb";
 import { InboxReason } from "../gen/reef/api/v1/inbox_pb";
 import { departedCount, type HeldBucket, type HeldRow } from "../inbox/held";
@@ -95,7 +94,6 @@ function Row({
   register: (key: string, element: HTMLElement | null) => void;
 }) {
   const { item, departed } = row;
-  const paired = device() !== null;
   const [answering, setAnswering] = useState(opened);
   const element = useRef<HTMLLIElement | null>(null);
   useEffect(() => {
@@ -134,8 +132,7 @@ function Row({
             Run <code>{item.next.join(" ")}</code>
           </span>
         )}
-        {help && !departed && paired && <span className="secondary">{DEVICE_READS}</span>}
-        {help && !departed && !paired && !answering && (
+        {help && !departed && !answering && (
           <span>
             <button
               type="button"
@@ -147,7 +144,7 @@ function Row({
             </button>
           </span>
         )}
-        {help && answering && !paired && !departed && (
+        {help && answering && !departed && (
           <Answer
             repo={item.repoId}
             change={item.changeId}

@@ -205,7 +205,7 @@ const pages: Record<string, () => Page> = {
       connection: daemon.connection(),
       show: (connection) => render(<Passkeys connection={connection} onSessionInvalid={ended} />),
       has: /MacBook Touch ID/,
-      reads: ["listIdentities", "listPasskeys", "getDaemonStatus"],
+      reads: ["listIdentities", "listPasskeys", "getDaemonStatus", "listPasskeyRequests"],
     };
   },
   "repository's inbox": () => ({
@@ -597,7 +597,8 @@ describe("while the streams are live, what the daemon is too busy to answer", ()
     await pass(60_000);
     expect(screen.getByText("MacBook Touch ID")).toBeTruthy();
     expect(screen.queryByText("too many open")).toBeNull();
-    const minute = line.calls.length / 3;
+    // Four reads each time: identities, passkeys, status, phones waiting.
+    const minute = line.calls.length / 4;
     expect(minute).toBeGreaterThan(5);
     expect(minute).toBeLessThan(12);
     daemon.passkeys = [passkey(daemon.arsood, "YubiKey", 1)];

@@ -428,7 +428,7 @@ impl Advise for LifecycleError {
                 "Through the remote listener, only the token that proposed a change proposes it again, withdraws or supersedes it.",
             )),
             Self::RemoteHuman => Some(Advice::hint(
-                "Decline on the daemon's machine; a remote human can decline once R3.43 verifies them.",
+                "Decline on the daemon's machine, or from a phone paired with `reef remote pair` and verified with its passkey.",
             )),
             Self::MemberLeftReview {
                 change,
@@ -841,6 +841,9 @@ pub struct TransitionRequest {
     pub agent: Option<String>,
     /// The remote token, `(id, name)`.
     pub remote: Option<(String, String)>,
+    /// The token is a verified paired device's (R3.40): a person's page,
+    /// whose decline is a person's.
+    pub device: bool,
     /// Apply to every change of the revision's stack (R3.10).
     pub stack: bool,
 }
@@ -912,7 +915,7 @@ fn check_request(request: &TransitionRequest) -> Result<(), LifecycleError> {
     if request.revision.trim().is_empty() {
         return Err(RevisionError::Required.into());
     }
-    if request.remote.is_some() && request.to == LifecycleState::Declined {
+    if request.remote.is_some() && !request.device && request.to == LifecycleState::Declined {
         return Err(LifecycleError::RemoteHuman);
     }
     if request.stack && request.to == LifecycleState::Superseded {
@@ -1306,7 +1309,10 @@ fn plan_member(
             to: request.to,
         });
     }
-    if let Some((token, _)) = &request.remote {
+    // A verified device's decline is a person's, as the web UI's is
+    // (R3.40): it owns no proposal, and declines any.
+    let device_decline = request.device && request.to == LifecycleState::Declined;
+    if let Some((token, _)) = request.remote.as_ref().filter(|_| !device_decline) {
         let first_proposal =
             request.to == LifecycleState::Proposed && from == LifecycleState::Draft;
         let owner = current.and_then(|row| row.proposed_by_token.as_deref());
@@ -1339,7 +1345,9 @@ fn plan_member(
         current.map_or(0, |row| row.round)
     };
     let (agent, remote_name, web_session) = caller_parts(request.agent.as_deref());
-    let actor = if request.remote.is_some() {
+    let actor = if request.device {
+        Actor::Human
+    } else if request.remote.is_some() {
         Actor::Agent
     } else {
         request.actor.unwrap_or(if agent.is_some() {

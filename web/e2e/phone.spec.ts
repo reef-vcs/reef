@@ -3,7 +3,8 @@
 // no field makes iOS zoom, the inbox is in reach, and a link to a help
 // request opens its answer. The second is a person's phone: paired by the
 // code `reef remote pair` prints, at the remote listener's address, it shows
-// the inbox, a proposal and its diff, writes nothing, and ends when told.
+// the inbox, a proposal and its diff, decides only once verified, and ends
+// when told.
 import type { Browser, Page } from "@playwright/test";
 import { FreezingProxy } from "./freeze";
 import { expect, freePort, noSidewaysScroll, test, type Reef } from "./reef";
@@ -169,10 +170,15 @@ test("at a phone's width the pages fit", async ({ page, reef }) => {
     await expect(accept).toBeDisabled();
     const why = (await accept.getAttribute("aria-describedby")) ?? "";
     await expect(page.locator(`#${why}`)).toContainText(/passkey/);
-    await page.evaluate(() => {
-      window.scrollTo(0, 0);
-    });
-    await expect(accept).toBeInViewport({ ratio: 1 });
+    // R3.40 56: the decision stays in reach at the top, the middle and the
+    // last file of a long diff.
+    for (const at of [0, 0.5, 1]) {
+      await page.evaluate((at) => {
+        window.scrollTo(0, at * (document.documentElement.scrollHeight - innerHeight));
+      }, at);
+      await expect(accept, `scrolled ${at * 100}%`).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole("button", { name: "Decline" })).toBeInViewport({ ratio: 1 });
+    }
     const looks = await accept.evaluate((button) => {
       const probe = document.createElement("button");
       probe.className = "primary";
@@ -200,7 +206,10 @@ test("at a phone's width the pages fit", async ({ page, reef }) => {
   });
 });
 
-test("a paired phone reads, and ends when told", async ({ browser, reef }) => {
+test("a paired phone reads, decides once verified, and ends when told", async ({
+  browser,
+  reef,
+}) => {
   await needYou(reef);
   const origin = await reef.serveRemote();
   // A phone with the certificate installed: the generated one is not trusted.
@@ -245,22 +254,21 @@ test("a paired phone reads, and ends when told", async ({ browser, reef }) => {
       expect(new Set(protocols.filter(Boolean))).toEqual(new Set(["h2"]));
     });
 
-    await test.step("it shows a help request and a proposal, and offers no write", async () => {
+    await test.step("it shows a help request and a proposal, and offers the decisions", async () => {
       const help = needs(page).locator("li[data-key^='help:']");
-      await expect(help.getByText("A paired phone only reads.")).toBeVisible();
-      await expect(help.getByRole("button", { name: "Answer" })).toHaveCount(0);
+      await expect(help.getByRole("button", { name: "Answer" })).toBeVisible();
       await openProposal(page);
       await openDiff(page);
       await expect(page).toHaveURL(new RegExp(`/repos/${reef.repo}/proposals/`));
-      for (const name of ["Accept", "Decline"]) {
-        await expect(page.getByRole("button", { name })).toBeDisabled();
-      }
-      await expect(page.locator(".decide-why")).toContainText("A paired phone only reads.");
-      await expect(page.locator("textarea")).toHaveCount(0);
+      // No passkey at the phone's address yet: Accept says so; Decline is a
+      // decision a verification covers (R3.40).
+      await expect(page.getByRole("button", { name: "Accept" })).toBeDisabled();
+      await expect(page.locator(".decide-why")).toContainText("no passkey for this address");
+      await expect(page.getByRole("button", { name: "Decline" })).toBeEnabled();
       await noSidewaysScroll(page, "a proposal on a paired phone");
     });
 
-    await test.step("its token writes nothing, whatever page asks", async () => {
+    await test.step("its token decides only once verified, and edits nothing", async () => {
       const refused = await page.evaluate(async () => {
         const token = localStorage.getItem("reef.session") ?? "";
         const call = async (path: string) => {
@@ -280,8 +288,11 @@ test("a paired phone reads, and ends when told", async ({ browser, reef }) => {
           pair: await call("RemoteService/StartPairing"),
         };
       });
-      for (const [what, message] of Object.entries(refused)) {
-        expect(decodeURIComponent(message), what).toContain("a device token cannot call");
+      expect(decodeURIComponent(refused.comment)).toContain(
+        "needs this device verified with its passkey",
+      );
+      for (const what of ["edit", "pair"] as const) {
+        expect(decodeURIComponent(refused[what]), what).toContain("a device token cannot call");
       }
     });
 

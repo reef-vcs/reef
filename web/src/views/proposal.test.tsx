@@ -411,12 +411,12 @@ describe("the proposal page", () => {
     daemon.passkeys = [];
     await open(daemon);
     expect(button("Accept").disabled).toBe(true);
-    expect(screen.getByText(/arsood has no passkey\./)).toBeTruthy();
+    expect(screen.getByText(/arsood has no passkey for this address\./)).toBeTruthy();
     expect(screen.getByRole("link", { name: "Add one" }).getAttribute("href")).toBe("/passkeys");
     expect(button("Decline").disabled).toBe(false);
   });
 
-  it("on a paired phone, offers no write and says why under the buttons", async () => {
+  it("on a paired phone, offers Accept, Decline, Comment and the answer (R3.40)", async () => {
     paired();
     installAuthenticator();
     const daemon = daemonWithDiff();
@@ -430,18 +430,10 @@ describe("the proposal page", () => {
     ];
     await open(daemon);
     expect(screen.getByText("Keep the old parser?")).toBeTruthy();
-    for (const name of ["Accept", "Decline"]) {
-      expect(button(name).disabled).toBe(true);
-      const why = button(name).getAttribute("aria-describedby") ?? "";
-      expect(document.getElementById(why)?.textContent).toBe(DEVICE_READS);
-    }
-    expect(screen.queryByRole("link", { name: "Comment" })).toBeNull();
-    expect(screen.queryByRole("textbox")).toBeNull();
-    await act(() => {
-      screen.getAllByRole("button", { name: /^Show / })[0]?.click();
-    });
-    await flush();
-    expect(screen.queryByRole("button", { name: /^Comment on .* line/ })).toBeNull();
+    for (const name of ["Accept", "Decline"]) expect(button(name).disabled, name).toBe(false);
+    expect(screen.queryByText(DEVICE_READS)).toBeNull();
+    expect(screen.getByRole("link", { name: "Comment" })).toBeTruthy();
+    expect(screen.getAllByRole("textbox").length).toBeGreaterThan(0);
   });
 
   it("declines with a reason, at the commit and state the page showed", async () => {

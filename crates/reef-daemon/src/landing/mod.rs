@@ -608,10 +608,14 @@ pub struct LandRequest {
     /// The automatic service's evaluation key, when it is the one asking
     /// (R3.45): stored on the rows it queues.
     pub automatic_key: Option<String>,
-    /// Asked for through the web UI (R3.31): refused unless the tree of the
-    /// commit asked for carries a sign-off approved by a live passkey the
-    /// destination's policy pins (`touch`).
+    /// Asked for from a page, the web UI's (R3.31) or a paired device's
+    /// (R3.40): refused unless the tree of the commit asked for carries a
+    /// sign-off approved by a live passkey the destination's policy pins
+    /// (`touch`).
     pub needs_touch: bool,
+    /// Asked for by a verified paired device (R3.40): a person's landing,
+    /// with its token recorded.
+    pub device: bool,
     /// Whether a person waits on it besides the request itself (R3.21):
     /// the automatic service's mark for a person's `reef land` waiting on
     /// its evidence.
@@ -649,11 +653,12 @@ pub(crate) struct Requester {
 }
 
 impl Requester {
-    /// Whether a person asked: through the web UI, or declaring `human` on
-    /// the socket (never through the remote listener, which is always an
-    /// agent) (R3.21).
+    /// Whether a person asked: through the web UI, declaring `human` on
+    /// the socket, or from a verified paired device (R3.21, R3.40). A
+    /// remote token's request records `agent` (`declared_actor`), so `human`
+    /// with a token is a device's.
     pub(crate) fn is_person(&self) -> bool {
-        self.web.is_some() || (self.remote.is_none() && self.actor.as_deref() == Some("human"))
+        self.web.is_some() || self.actor.as_deref() == Some("human")
     }
 }
 
@@ -1448,7 +1453,9 @@ pub(crate) fn decision_text(decision: Decision) -> &'static str {
 /// is an agent's; otherwise the declared actor, else an agent's when a
 /// `reef-agent` name is set, else a person's (R3.21).
 fn declared_actor(request: &LandRequest, agent: Option<&str>) -> Actor {
-    if request.remote.is_some() {
+    if request.device {
+        Actor::Human
+    } else if request.remote.is_some() {
         Actor::Agent
     } else {
         request.actor.unwrap_or(if agent.is_some() {
@@ -1464,7 +1471,9 @@ fn declared_actor(request: &LandRequest, agent: Option<&str>) -> Actor {
 /// rule as [`Requester::is_person`] (R3.21).
 fn person_request(request: &LandRequest) -> bool {
     let (agent, _, web) = crate::lifecycle::caller_parts(request.agent.as_deref());
-    let actor = if request.remote.is_some() {
+    let actor = if request.device {
+        Some(Actor::Human)
+    } else if request.remote.is_some() {
         Some(Actor::Agent)
     } else {
         request.actor

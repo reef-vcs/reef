@@ -199,6 +199,7 @@ export class IdentityDaemon {
           (p) => !request.identity || p.identityId === request.identity,
         ),
       }),
+      listPasskeyRequests: () => ({ requests: [] }),
       listAuthorities: () => ({
         authorities: [create(AuthoritySchema, { keyId: AUTHORITY, current: true })],
       }),

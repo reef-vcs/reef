@@ -60,6 +60,9 @@ use tower::Layer as _;
 
 const RP: &str = "reef.localhost";
 
+#[path = "common/device.rs"]
+mod device;
+
 fn remote_on(config: &mut Config) {
     config.file.remote.enabled = true;
     "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
@@ -1885,7 +1888,12 @@ async fn a_reset_during_an_approve_leaves_no_live_key() {
                 session: "0123456789abcdef".to_owned(),
             };
             identities
-                .resolve_approval(&web, PageOrigin::local(&origin), &id, Resolution::Approve(asserted))
+                .resolve_approval(
+                    &web,
+                    PageOrigin::local(&origin),
+                    &id,
+                    Resolution::Approve(asserted),
+                )
                 .await
         }
     });
@@ -4642,5 +4650,250 @@ async fn a_revert_waiting_for_its_checks_is_not_landed_unasked() {
     );
     main_moves(client, &repo.id, &head).await;
     assert_eq!(file_on_main(client, &repo.id, "a.txt").await, None);
+    daemon.stop().await;
+}
+
+// ---- a paired phone (R3.40, pull request 2) ----
+
+/// A sign-off of `change` by alice, requested and approved on `phone` with
+/// `face_id` and added there, as the phone's Accept does: the approved key's
+/// record.
+async fn phone_signoff(
+    client: &Client,
+    phone: &device::Phone,
+    repo: &str,
+    change: &v1::Change,
+    face_id: &mut Authenticator,
+) -> Result<v1::SessionKey, Status> {
+    let key = fresh_key();
+    let statement = payload(&signoff(None), &change.tree_id);
+    let authority = reef_evidence::KeyId::parse(&current_authority(client).await).unwrap();
+    let proof = sign_proof(
+        &key,
+        &ProofFor {
+            authority: &authority,
+            identity: "alice",
+            actor: Actor::Human,
+            session: "",
+        },
+    );
+    let requested: v1::RequestApprovalResponse = phone
+        .call(
+            "/reef.api.v1.IdentityService/RequestApproval",
+            &RequestApprovalRequest {
+                identity: "alice".to_owned(),
+                repo: repo.to_owned(),
+                workspace: String::new(),
+                revision: change.commit_id.clone(),
+                statement: statement.clone(),
+                public_key: key.public_key().spki().to_vec(),
+                proof,
+            },
+        )
+        .await?;
+    let approval = requested.approval.unwrap();
+    assert_eq!(approval.rp_id, device::PHONE_RP);
+    assert_eq!(approval.credential_ids, [face_id.credential_id().to_vec()]);
+    let challenge: [u8; 32] = approval.challenge.clone().try_into().unwrap();
+    let approved: v1::ResolveApprovalResponse = phone
+        .call(
+            "/reef.api.v1.IdentityService/ResolveApproval",
+            &ResolveApprovalRequest {
+                id: approval.id.clone(),
+                resolution: Some(resolve_approval_request::Resolution::Approve(
+                    device::assert(face_id, device::PHONE_RP, device::ORIGIN, &challenge),
+                )),
+            },
+        )
+        .await?;
+    let key_record = approved.approval.unwrap().key.unwrap();
+    let _: v1::AddEvidenceResponse = phone
+        .call(
+            "/reef.api.v1.EvidenceService/AddEvidence",
+            &add_request(repo, &change.commit_id, sign(&statement, &key), &key),
+        )
+        .await?;
+    Ok(key_record)
+}
+
+// R3.40 24 and 25: Accept from a phone. Its sign-off is one touch at the
+// phone's address, which also verifies the phone, so the landing that
+// follows needs no second touch; it lands under a policy that pins the
+// phone's passkey at the phone's address, and ranks as a person's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_accepts() {
+    let (daemon, repo) = fixture_with(device::phone_daemon).await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let addr = device::listening(&daemon).await;
+    let phone = device::pair_for(client, addr, "iphone", "alice").await;
+    let mut face_id = Authenticator::new(Algorithm::Es256);
+    let request = phone.add_passkey(&mut face_id).await.unwrap();
+    let stored = device::confirm(client, &request).await.passkey.unwrap();
+    let main = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[(
+            "reef-policy.toml",
+            &pinning(&stored.fingerprint, device::ORIGIN),
+        )],
+    )
+    .await;
+    set_main(&repo, &main.commit_id).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, &repo.id, &x).await;
+
+    let unverified = phone
+        .call::<_, v1::LandChangeResponse>(
+            "/reef.api.v1.LandingService/LandChange",
+            &web_land(&repo.id, &x),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&unverified).1, "DEVICE_VERIFICATION_REQUIRED");
+
+    let key = phone_signoff(client, &phone, &repo.id, &x, &mut face_id)
+        .await
+        .unwrap();
+    assert_eq!(key.passkey_origin, device::ORIGIN);
+    assert_eq!(key.passkey.unwrap().fingerprint, stored.fingerprint);
+    let landed: v1::LandChangeResponse = phone
+        .call(
+            "/reef.api.v1.LandingService/LandChange",
+            &web_land(&repo.id, &x),
+        )
+        .await
+        .unwrap();
+    let landed = landed.landing.unwrap();
+    assert_eq!(landed.outcome(), LandingOutcome::Landed, "{landed:#?}");
+    daemon.stop().await;
+}
+
+// R3.40 24 and 51: a phone's touch counts only where the policy pins the
+// phone's passkey at the phone's address: with the Mac's address alone, the
+// landing is refused for want of a pinned origin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_touch_needs_its_own_pin() {
+    let (daemon, repo) = fixture_with(device::phone_daemon).await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let addr = device::listening(&daemon).await;
+    let phone = device::pair_for(client, addr, "iphone", "alice").await;
+    let mut face_id = Authenticator::new(Algorithm::Es256);
+    let request = phone.add_passkey(&mut face_id).await.unwrap();
+    let stored = device::confirm(client, &request).await.passkey.unwrap();
+    let page = ui(client).await;
+    let main = commit_on(
+        client,
+        &repo.id,
+        "root()",
+        &[(
+            "reef-policy.toml",
+            &pinning(&stored.fingerprint, &page.site()),
+        )],
+    )
+    .await;
+    set_main(&repo, &main.commit_id).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, &repo.id, &x).await;
+    phone_signoff(client, &phone, &repo.id, &x, &mut face_id)
+        .await
+        .unwrap();
+    let refused = phone
+        .call::<_, v1::LandChangeResponse>(
+            "/reef.api.v1.LandingService/LandChange",
+            &web_land(&repo.id, &x),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal(&refused).1,
+        "VERIFIED_SIGNOFF_REQUIRED",
+        "{refused:?}"
+    );
+    daemon.stop().await;
+}
+
+// R3.40 26, 30 and 54: a verified phone's decline is a person's, recorded
+// with the phone's token and its person; a `write` token linked to the same
+// person stays an agent and declines nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verified_phone_declines_as_a_person() {
+    const TRANSITION: &str = "/reef.api.v1.ChangeService/TransitionChange";
+    let (daemon, repo) = fixture_with(device::phone_daemon).await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let addr = device::listening(&daemon).await;
+    let mut face_id = Authenticator::new(Algorithm::Es256);
+    let phone = device::pair_for(client, addr, "iphone", "alice").await;
+    let request = phone.add_passkey(&mut face_id).await.unwrap();
+    device::confirm(client, &request).await;
+    let main = commit_on(client, &repo.id, "root()", &[("README", "r\n")]).await;
+    set_main(&repo, &main.commit_id).await;
+    let x = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, &repo.id, &x).await;
+    let decline = TransitionChangeRequest {
+        repo: repo.id.clone(),
+        revision: x.change_id.clone(),
+        expected_commit_id: x.commit_id.clone(),
+        to: LifecycleState::Declined.into(),
+        reason: "not this way".to_owned(),
+        actor: TransitionActor::Human.into(),
+        skip_snapshot: true,
+        ..TransitionChangeRequest::default()
+    };
+    let write = device::Phone {
+        token: client
+            .create_remote_token("ci", RemoteScope::Write, Some(Duration::from_hours(1)))
+            .await
+            .unwrap()
+            .secret,
+        ..phone.clone()
+    };
+    let refused = write
+        .call::<_, v1::TransitionChangeResponse>(TRANSITION, &decline)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&refused).1, "REMOTE_HUMAN_REQUIRED", "{refused:?}");
+    let unverified = phone
+        .call::<_, v1::TransitionChangeResponse>(TRANSITION, &decline)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&unverified).1, "DEVICE_VERIFICATION_REQUIRED");
+
+    phone.verify(&mut face_id).await.unwrap();
+    let declined: v1::TransitionChangeResponse = phone.call(TRANSITION, &decline).await.unwrap();
+    let transition = declined.transition.unwrap();
+    assert_eq!(
+        transition.actor(),
+        TransitionActor::Human,
+        "{transition:#?}"
+    );
+    assert_eq!(transition.identity, "alice", "{transition:#?}");
+    assert_eq!(transition.remote.as_ref().unwrap().token_name, "iphone");
+    assert!(transition.agent.is_empty(), "{transition:#?}");
+    assert!(transition.web.is_none(), "{transition:#?}");
+
+    // A note from the phone is a person's too.
+    let noted: v1::CreateCommentResponse = phone
+        .call(
+            "/reef.api.v1.CommentService/CreateComment",
+            &v1::CreateCommentRequest {
+                repo: repo.id.clone(),
+                revision: x.change_id.clone(),
+                expected_commit_id: x.commit_id.clone(),
+                kind: v1::CommentKind::Note.into(),
+                text: "the API should stay as it is".to_owned(),
+                actor: TransitionActor::Human.into(),
+                skip_snapshot: true,
+                ..v1::CreateCommentRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let author = noted.comment.unwrap().author.unwrap();
+    assert_eq!(author.actor(), TransitionActor::Human, "{author:#?}");
+    assert_eq!(author.remote.as_ref().unwrap().token_name, "iphone");
     daemon.stop().await;
 }

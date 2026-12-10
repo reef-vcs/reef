@@ -44,14 +44,14 @@ use crate::identity::approvals::{
 };
 use crate::identity::issue::Channel;
 use crate::identity::passkeys::{ALGORITHMS, PageOrigin, Registered};
-use crate::identity::requests::{PasskeyRequest, RequestResolution, RequestState};
-use crate::remote::tokens::StaleChallenge;
 use crate::identity::read::{
     issuer_kind_message, kind_message, revocation_row_message, session_key_message,
 };
+use crate::identity::requests::{PasskeyRequest, RequestResolution, RequestState};
 use crate::identity::sigstore::match_problem;
 use crate::identity::{IdentityError, audit, display_name_problem, email_problem};
 use crate::model::Timestamp;
+use crate::remote::tokens::StaleChallenge;
 use crate::service::evidence::{EvidenceError, link_of};
 
 const LIST_SESSION_KEYS: &str = "/reef.api.v1.IdentityService/ListSessionKeys";
@@ -65,7 +65,11 @@ pub struct IdentityHandler {
 impl IdentityHandler {
     /// `approval` as a message for `page`, with its identity's live
     /// passkeys there.
-    fn approval_message(&self, approval: &Approval, page: &PageOrigin) -> Result<v1::Approval, Status> {
+    fn approval_message(
+        &self,
+        approval: &Approval,
+        page: &PageOrigin,
+    ) -> Result<v1::Approval, Status> {
         Ok(approval_message(
             approval,
             page,
@@ -127,7 +131,10 @@ impl IdentityHandler {
     /// `request` as a message: the challenge and credential ids a local
     /// approval needs, which are none when the identity has no local
     /// passkey.
-    fn passkey_request_message(&self, request: &PasskeyRequest) -> Result<v1::PasskeyRequest, Status> {
+    fn passkey_request_message(
+        &self,
+        request: &PasskeyRequest,
+    ) -> Result<v1::PasskeyRequest, Status> {
         let local = self
             .state
             .identity
@@ -270,7 +277,14 @@ fn oidc_message(row: &OidcMatchRow) -> v1::OidcMatch {
 fn device_page<'a, T>(
     request: &'a Request<T>,
     method: &'static str,
-) -> Result<(&'a crate::remote::Caller, &'a crate::remote::Device, PageOrigin), Status> {
+) -> Result<
+    (
+        &'a crate::remote::Caller,
+        &'a crate::remote::Device,
+        PageOrigin,
+    ),
+    Status,
+> {
     super::remote_of(request)
         .and_then(|caller| Some((caller, caller.device.as_ref()?)))
         .and_then(|(caller, device)| Some((caller, device, PageOrigin::device(&device.origin)?)))
@@ -1170,6 +1184,16 @@ impl IdentityService for IdentityHandler {
             .resolve_approval(&channel, page.clone(), &request.id, resolution)
             .await
             .map_err(status)?;
+        // A device's approved sign-off is a touch: it verifies the device
+        // too, so Accept is one touch, not two (R3.40).
+        if let (Channel::Device { token_id, .. }, State::Approved { .. }) =
+            (&channel, &approval.state)
+        {
+            self.state
+                .remote
+                .tokens()
+                .mark_verified(token_id, std::time::Instant::now());
+        }
         Ok(Response::new(ResolveApprovalResponse {
             approval: Some(approval_message(&approval, &page, credential_ids)),
         }))
@@ -1266,7 +1290,11 @@ impl IdentityService for IdentityHandler {
         request: Request<v1::StartDeviceVerificationRequest>,
     ) -> Result<Response<v1::StartDeviceVerificationResponse>, Status> {
         let (caller, device, page) = device_page(&request, "StartDeviceVerification")?;
-        let identity = self.state.identity.person(&device.identity_id).map_err(status)?;
+        let identity = self
+            .state
+            .identity
+            .person(&device.identity_id)
+            .map_err(status)?;
         let live = self
             .state
             .identity
@@ -1287,11 +1315,9 @@ impl IdentityService for IdentityHandler {
                     method: "StartDeviceVerification",
                 })
             })?;
-        let expires_at = Timestamp(
-            Timestamp::now()
-                .0
-                .saturating_add(crate::model::duration_millis(tokens.limits().device_challenge)),
-        );
+        let expires_at = Timestamp(Timestamp::now().0.saturating_add(
+            crate::model::duration_millis(tokens.limits().device_challenge),
+        ));
         Ok(Response::new(v1::StartDeviceVerificationResponse {
             challenge: challenge.to_vec(),
             expires_at: Some(timestamp(expires_at)),
@@ -1361,5 +1387,4 @@ impl IdentityService for IdentityHandler {
             }),
         }))
     }
-
 }

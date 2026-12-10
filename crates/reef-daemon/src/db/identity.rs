@@ -1473,9 +1473,14 @@ pub(crate) mod tests {
         );
         refused(insert(&approved("k2", "s2", "pk_3"), "s2"), "pk_3");
 
-        db.remove_passkey("pk_1", Timestamp(20), "removed", PasskeyRemover::Web("web_test"))
-            .unwrap()
-            .unwrap();
+        db.remove_passkey(
+            "pk_1",
+            Timestamp(20),
+            "removed",
+            PasskeyRemover::Web("web_test"),
+        )
+        .unwrap()
+        .unwrap();
         refused(insert(&approved("k3", "s3", "pk_1"), "s3"), "pk_1");
         assert!(
             db.session("s3").unwrap().is_none(),
@@ -1521,9 +1526,14 @@ pub(crate) mod tests {
                 .unwrap(),
             Inserted::Stored
         );
-        db.remove_passkey("pk_3", Timestamp(40), "removed", PasskeyRemover::Web("web_test"))
-            .unwrap()
-            .unwrap();
+        db.remove_passkey(
+            "pk_3",
+            Timestamp(40),
+            "removed",
+            PasskeyRemover::Web("web_test"),
+        )
+        .unwrap()
+        .unwrap();
         let (removed, revoked) = db.reset_passkeys("idn_2", Timestamp(50), "reset").unwrap();
         assert_eq!((removed.len(), revoked), (0, vec!["k6".to_owned()]));
     }
@@ -1546,9 +1556,14 @@ pub(crate) mod tests {
             db.use_passkey("pk_1", 5, Timestamp(11)).unwrap(),
             PasskeyUsed::CountNotAbove
         );
-        db.remove_passkey("pk_1", Timestamp(20), "removed", PasskeyRemover::Web("web_test"))
-            .unwrap()
-            .unwrap();
+        db.remove_passkey(
+            "pk_1",
+            Timestamp(20),
+            "removed",
+            PasskeyRemover::Web("web_test"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             db.use_passkey("pk_1", 6, Timestamp(21)).unwrap(),
             PasskeyUsed::Removed

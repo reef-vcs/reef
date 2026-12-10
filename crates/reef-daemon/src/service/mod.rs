@@ -114,9 +114,50 @@ pub(crate) fn caller_of<T>(request: &tonic::Request<T>) -> Result<Option<String>
         id: caller.token_id.clone(),
         name: caller.token_name.clone(),
     };
+    // A paired device's call is a page's, so a person's: marked with its
+    // token and no agent name, as a web call names none (R3.40).
+    if caller.device.is_some() {
+        return Ok(Some(token.mark("")));
+    }
     Ok(Some(
         token.mark(agent.as_deref().unwrap_or(&caller.token_name)),
     ))
+}
+
+/// A page's call (R3.40): the local web UI's or a paired device's. Every
+/// rule a page's write follows (`crate::web::rules`) is asked of both; a
+/// device's call also passed the device table at the gate, which refused
+/// it without a verification where its row needs one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Page<'a> {
+    /// A `reef ui` session.
+    Local(&'a crate::web::Caller),
+    /// A paired device's token.
+    Device,
+}
+
+impl Page<'_> {
+    /// Whether it is a paired device.
+    pub(crate) fn is_device(self) -> bool {
+        matches!(self, Page::Device)
+    }
+
+    /// The web UI session, for a local page.
+    pub(crate) fn web_session(self) -> Option<String> {
+        match self {
+            Page::Local(caller) => Some(caller.session.clone()),
+            Page::Device => None,
+        }
+    }
+}
+
+/// The page `request` came from, if any (R3.40).
+pub(crate) fn page_of<T>(request: &tonic::Request<T>) -> Option<Page<'_>> {
+    web_of(request).map(Page::Local).or_else(|| {
+        remote_of(request)
+            .and_then(|caller| caller.device.as_ref())
+            .map(|_| Page::Device)
+    })
 }
 
 /// The remote caller of `request`, if it came through the remote listener

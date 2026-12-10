@@ -248,9 +248,7 @@ impl Passkeys {
             ));
         };
         if entry.get().starter != *by {
-            return Err(stale(
-                "this registration was started by another page",
-            ));
+            return Err(stale("this registration was started by another page"));
         }
         let started = entry.remove();
         if started.expires <= now {
@@ -453,9 +451,7 @@ impl Identities {
         }
         let live = self.passkeys_at(&identity.id, &page)?;
         let needs_approval = matches!(starter, Starter::Web(_)) && !live.is_empty();
-        let challenge = self
-            .passkeys
-            .start(&identity.id, starter, Instant::now());
+        let challenge = self.passkeys.start(&identity.id, starter, Instant::now());
         Ok(Registration {
             challenge,
             expires_at: Timestamp(

@@ -39,10 +39,28 @@ The app's storage is its own, so pair inside the app, not in Safari. **Pair this
 | | |
 | --- | --- |
 | Read | Every registered repository: the inbox, proposals with their evidence and diffs, the landing pipeline, conflicts, the smartlog, workspaces, activity and the landed history |
-| Write | Your own "landed since you last looked" mark, and the snapshots a read may take: a read that names a workspace's change (`@`) first records what its agent has written, as any such read does, in an operation that names the phone |
+| Decide | Accept (one Face ID touch signs off and lands, under a policy that pins the phone's passkey at its address), Decline, a note or an instruction, a help request's answer, an approval. Each needs a Face ID touch within the last 10 minutes, which the app asks for once when needed; it is recorded as you, with the phone's name |
+| Never | Take over a conflict, give it the go-ahead or give it back, undo an operation, revert a landing, edit files, run jobs, push. Do those on the computer |
+| Also | Your own "landed since you last looked" mark, and the snapshots a read may take: a read that names a workspace's change (`@`) first records what its agent has written, as any such read does, in an operation that names the phone |
 | Where | Only at the `origin` it was paired at. When `origin` changes, pair again |
 | Until | 90 days (`--expires`, 1 minute to 366 days), or until you end it |
 | Who | The person it was paired for (`--identity`), your daemon's default person if you name none |
+
+## Its passkey
+
+Accept needs a passkey on the phone. Open **Passkeys** in the app, give it a label and add it with Face ID. It is not stored yet: the app shows six digits, and the web UI's Passkeys page on the computer lists the phone under **Phones waiting** with the same digits. Approve it there with your computer's passkey (with none there, Approve needs no touch, or run `reef identity passkey approve pkr_…`). A request lasts 10 minutes.
+
+A policy counts the phone's touches only where it pins the phone's passkey at the phone's address. `reef identity passkey list` prints a line for each passkey at the address it was added at:
+
+```toml
+[passkeys]
+alice = [
+  { fingerprint = "3c9e…", origin = "http://reef.localhost:17333" },
+  { fingerprint = "a41f…", origin = "https://mac.example.ts.net:7470" },
+]
+```
+
+The phone removes only its own passkey. Remove the computer's on the computer, or run `reef identity passkey reset` there.
 
 `/repos/<repo>/items/<key>` opens one inbox item wherever it is decided. For a help request that is its answer in the inbox, and an item that is gone says so.
 
@@ -96,4 +114,4 @@ Set `listen` to the machine's tailnet IPv4 address (`tailscale ip -4`), so that 
 - **A program that runs as you** can read the TLS key, stop the daemon and serve its own page at the phone's address, which the app then opens with its token ([threat model](threat-model.md), S-281). A daemon on another machine, or under another user, closes that.
 - **Wrong codes slow their address down.** After 10 in a minute the daemon closes new connections from that address for a minute, and longer each time. A paired phone there keeps its pairing and reconnects when that ends. Over IPv6 every peer in one /64 counts as one address, so let `listen` name the IPv4 address.
 - **A link does not change a paired phone's session.** A page opened with a token in its link keeps the phone's own. Unpair first to use the link.
-- **What the app was tested on.** The browser tests run the pages at 375 by 812 in Chromium, Firefox and WebKit. The Home Screen app was tried as a prototype in the iOS 26.1 Simulator. On an iPhone (iOS 27.2.1, over Tailscale) a throwaway server of the same shape loaded trusted, its storage survived a restart of the phone, and links opened the exact page. No real phone has run this code yet.
+- **What the app was tested on.** The browser tests run the pages at 375 by 812 in Chromium, Firefox and WebKit. The Home Screen app was tried as a prototype in the iOS 26.1 Simulator. On an iPhone (iOS 27.2.1, over Tailscale) a throwaway server of the same shape loaded trusted, its storage survived a restart of the phone, and links opened the exact page. On 2026-12-10 an iPhone (iOS 27.2.1) paired with pull request 1's code over Tailscale, read the inbox, a proposal and its diff, and reconnected after airplane mode. Pull request 2's decisions have not run on a real phone yet.

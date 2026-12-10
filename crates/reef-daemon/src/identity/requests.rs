@@ -339,9 +339,12 @@ impl Identities {
         let local_live = self.passkeys_at(&identity.id, &local)?;
         match resolution {
             RequestResolution::Decline => {
-                return self.end_request(id, RequestState::Declined {
-                    at: Timestamp::now(),
-                });
+                return self.end_request(
+                    id,
+                    RequestState::Declined {
+                        at: Timestamp::now(),
+                    },
+                );
             }
             RequestResolution::Confirm if !local_live.is_empty() => {
                 return Err(IdentityError::PasskeyRequired {
@@ -376,10 +379,13 @@ impl Identities {
             PasskeyInserted::Exists(id) => return Err(IdentityError::PasskeyExists { id }),
         }
         audit::passkey_changed("add", &row, channel.web_session());
-        self.end_request(id, RequestState::Approved {
-            at: row.created_at,
-            passkey: Box::new(row),
-        })
+        self.end_request(
+            id,
+            RequestState::Approved {
+                at: row.created_at,
+                passkey: Box::new(row),
+            },
+        )
     }
 
     /// Ends pending request `id` as `state`, and wakes its waiters.

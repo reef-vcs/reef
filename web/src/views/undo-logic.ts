@@ -16,7 +16,7 @@ import {
   type UndoOperationResponse,
 } from "../gen/reef/api/v1/operations_pb";
 import { undoChallenge } from "../sign/key";
-import { assert, Refused } from "../sign/passkey";
+import { assert, atThisPage, pageRpId, Refused } from "../sign/passkey";
 
 /** The daemon's reason for an operation later work changed again. */
 export const OPERATION_SUPERSEDED = "OPERATION_SUPERSEDED";
@@ -119,14 +119,15 @@ export async function runUndo(
   const { passkeys } = await client(connection, IdentityService).listPasskeys({
     identity: identity.id,
   });
-  const first = passkeys[0];
-  if (!first) throw new Refused("Add a passkey first.");
+  // Only this page's: a phone's passkey asserts at its own address.
+  const local = atThisPage(passkeys);
+  if (local.length === 0) throw new Refused("Add a passkey first.");
   // The daemon's own spelling of both: the repository's id and the
   // operation's full id, as GetOperation gave them.
   const presence = await assert({
     challenge: await undoChallenge(operation.repoId, operation.id),
-    rpId: first.rpId,
-    credentialIds: passkeys.map((passkey) => passkey.credentialId),
+    rpId: pageRpId(),
+    credentialIds: local.map((passkey) => passkey.credentialId),
   });
   step("sending");
   return client(connection, OperationService).undoOperation({
