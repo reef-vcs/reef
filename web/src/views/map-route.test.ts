@@ -1,4 +1,4 @@
-// R3.36 test 17: the Map page's parameters, apart from the page.
+// R3.36: the Map page's parameters, apart from the page.
 import { describe, expect, it } from "vitest";
 import { mapHref, mapParams } from "./map-route";
 

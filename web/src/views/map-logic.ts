@@ -13,9 +13,9 @@ export const SHOWN_PAIRS = 20;
 /** The detail's areas, and its landed paths, at most. */
 export const SHOWN_AREAS = 20;
 
-/** "1 commit landed", "N commits landed" or "200+ commits landed". */
+/** "1 commit landed", "N commits landed", or "N+ commits landed" for a cut list. */
 export function landedWords(count: number, cut: boolean): string {
-  if (cut) return "200+ commits landed";
+  if (cut) return `${String(count)}+ commits landed`;
   return `${String(count)} ${count === 1 ? "commit" : "commits"} landed`;
 }
 
@@ -129,7 +129,7 @@ export function heat(
 }
 
 /** A word a row takes: the first one that applies, then the rest in `also`. */
-export type NowWord = "about to edit" | "editing" | "landed" | "";
+export type NowWord = "about to edit" | "editing" | "landed";
 
 /** One row of the tree. */
 export interface Row {
@@ -148,8 +148,8 @@ export interface Row {
   workspaces: string[];
   /** The changed paths those areas hold. */
   files: number;
-  /** The first word that applies. */
-  now: NowWord;
+  /** The first word that applies, `""` for none. */
+  now: NowWord | "";
   /** The other words that apply, in `now`'s precedence. */
   also: NowWord[];
   /** A pair lists this path, or it is a directory above one. */
@@ -210,15 +210,21 @@ export function rows(
     (a, b) => ms(b.writtenAt) - ms(a.writtenAt) || byName(a.workspaceId, b.workspaceId),
   );
 
-  // A directory area stands for everything under it: its count is the row's,
-  // nothing under it is a row of its own, and what is under it still counts.
   const rolled = new Map<string, number>();
   const roll = (area: MapArea) => {
-    if (area.path.endsWith("/") && area.path !== "/" && area.path !== focus) {
+    if (area.path.endsWith("/") && area.path !== "/" && area.path !== focus && area.files > 0) {
       rolled.set(area.path, Math.max(rolled.get(area.path) ?? 0, area.files));
     }
   };
-  for (const workspace of ordered) for (const area of workspace.areas) roll(area);
+  let focusRolled = 0;
+  for (const workspace of ordered) {
+    for (const area of workspace.areas) {
+      if (area.path === "/" || area.path === focus) {
+        focusRolled = Math.max(focusRolled, area.files);
+      }
+      roll(area);
+    }
+  }
   for (const area of landed) roll(area);
 
   const facts = new Map<string, Facts>();
@@ -240,20 +246,18 @@ export function rows(
     return found;
   };
 
-  // One walk per source: its facts and each ancestor's up to the focus, and a
-  // node for each path no rolled directory holds.
-  const walk = (path: string, visit: (found: Facts) => void) => {
+  const walk = (path: string, visit: (found: Facts) => void, addNodes = true) => {
     if (path === "/") {
       if (focus === "") visit(factsOf(focus));
       return;
     }
     const chain = chainOf(path, focus);
-    // Everything under the nearest rolled directory has no row of its own.
-    const heldAt = chain.findIndex((up, at) => at > 0 && rolled.has(up));
+    // A rolled directory holds everything under it: those paths have no row.
+    const heldAt = chain.findLastIndex((up, at) => at > 0 && rolled.has(up));
     for (let at = Math.max(0, heldAt); at < chain.length; at++) {
       const up = chain[at] ?? "";
       visit(factsOf(up));
-      if (up !== focus) nodes.add(up);
+      if (addNodes && up !== focus) nodes.add(up);
     }
   };
 
@@ -281,9 +285,13 @@ export function rows(
   }
   for (const pair of shared) {
     for (const path of pair.paths) {
-      walk(path, (found) => {
-        found.marked = true;
-      });
+      walk(
+        path,
+        (found) => {
+          found.marked = true;
+        },
+        false,
+      );
     }
   }
 
@@ -294,15 +302,6 @@ export function rows(
     if (nodes.has(path)) continue;
     nodes.add(path);
     cold.add(path);
-  }
-
-  let focusRolled = 0;
-  for (const workspace of ordered) {
-    for (const area of workspace.areas) {
-      if (area.path === "/" || area.path === focus) {
-        focusRolled = Math.max(focusRolled, area.files);
-      }
-    }
   }
 
   const children = new Map<string, string[]>();

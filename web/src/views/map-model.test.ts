@@ -16,6 +16,7 @@ import {
   settle,
 } from "../test/fakes";
 import { FakeMapDaemon, REPO, TRUNK } from "../test/map-daemon";
+import { REPOSITORY_NOT_FOUND } from "./fleet-model";
 import { MapModel } from "./map-model";
 
 const T = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -147,6 +148,19 @@ describe("MapModel", () => {
     ask(OperationKind.SNAPSHOT);
     await flush(MIN_SPACING_MS);
     expect(onSessionInvalid).toHaveBeenCalled();
+  });
+
+  it("ends the page when the repository is not found", async () => {
+    const daemon = new FakeMapDaemon();
+    daemon.failRepository = daemonError(
+      Code.NotFound,
+      { reason: "REPOSITORY_NOT_FOUND" },
+      "no such repository",
+    );
+    const { model } = setup({ daemon });
+    await flush();
+    expect(model.getSnapshot().fatal?.reason).toBe(REPOSITORY_NOT_FOUND);
+    expect(model.getSnapshot().map).toBeUndefined();
   });
 
   it("keeps the last good map when a read fails, and shows the error", async () => {

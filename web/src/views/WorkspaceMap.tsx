@@ -38,6 +38,7 @@ import {
   pairs,
   rows,
   type Heat,
+  type NowWord,
   type Pair,
   type Row,
 } from "./map-logic";
@@ -88,7 +89,7 @@ function NowShape({ word }: { word: Row["now"] }) {
 /** Every word that applies to `row`, with its agents, for the cell's `title`. */
 function nowTitle(row: Row, painted: Heat[], stamped: (at: number) => string): string {
   const under = (path: string) => isUnder(path, row.path);
-  const applies = (word: Row["now"]) => row.now === word || row.also.includes(word);
+  const applies = (word: NowWord) => row.now === word || row.also.includes(word);
   const words: string[] = [];
   if (applies("about to edit")) {
     const agents = unique(
@@ -105,7 +106,7 @@ function nowTitle(row: Row, painted: Heat[], stamped: (at: number) => string): s
     );
   }
   if (applies("landed")) words.push("landed in the last hour");
-  return visibleText(words.join("; "));
+  return words.join("; ");
 }
 
 /** A workspace's areas under `path`, at most `SHOWN_AREAS`, and how many were left out. */
@@ -237,9 +238,7 @@ export function WorkspaceMap({
       painted,
       shared,
     );
-    return { painted, shared, tree };
-    // Presence mutates its entries in place, so its version is what re-reads them.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return { painted, shared, tree, version: presenceVersion };
   }, [live.presence, presenceVersion, repoId, focus, snapshot.map, snapshot.listing]);
 
   const map = snapshot.map;
@@ -254,7 +253,7 @@ export function WorkspaceMap({
 
   const register = useElementAnchor(
     view.tree.rows.map((candidate) => candidate.path),
-    snapshot.version + presenceVersion,
+    snapshot.version + view.version,
     params.sel,
   );
 
@@ -398,13 +397,14 @@ export function WorkspaceMap({
                       <AvatarStack names={owners} titles={titles} />
                     </td>
                     <td className="map-count">
+                      {/* A landed directory's count is in `rolled` alone, so show the larger. */}
                       {candidate.rolled > 0
                         ? `(${String(Math.max(candidate.files, candidate.rolled))} files)`
                         : candidate.files > 0
                           ? String(candidate.files)
                           : ""}
                     </td>
-                    <td className="map-now" title={title === "" ? undefined : title}>
+                    <td className="map-now" title={title === "" ? undefined : visibleText(title)}>
                       <NowShape word={candidate.now} />
                       {candidate.now}
                     </td>
@@ -697,7 +697,9 @@ function RowDetail({
 
       {dev && (
         <p className="map-command">
-          <code>{command}</code>
+          <code>
+            <Visible text={command} />
+          </code>
           <Copy text={command} />
           {here.map((workspace) => {
             const diff = `reef diff -r ${shellQuote(reverseHex(workspace.changeId))}`;

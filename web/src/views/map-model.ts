@@ -36,7 +36,11 @@ const QUIET: ReadonlySet<OperationKind> = new Set([
 
 /** The map's reads: the whole tree's, or one focus directory's. */
 export class MapModel extends RepoReader<MapSnapshot> {
-  /** The trunk commit the listing was read at. */
+  /**
+   * The trunk commit the listing was read at. The page makes one model per focus
+   * (`RepoFrame` keys it by `params.path`), so the trunk alone decides whether
+   * the listing is stale.
+   */
   private listed: string | undefined;
 
   constructor(

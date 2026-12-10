@@ -113,6 +113,7 @@ describe("landedWords", () => {
     expect(landedWords(0, false)).toBe("0 commits landed");
     expect(landedWords(2, false)).toBe("2 commits landed");
     expect(landedWords(200, true)).toBe("200+ commits landed");
+    expect(landedWords(3, true)).toBe("3+ commits landed");
   });
 });
 
@@ -153,6 +154,43 @@ describe("rows", () => {
       "3 a.ts",
       "2 b.ts",
     ]);
+  });
+
+  it("keeps a nested rolled directory inside the outermost one", () => {
+    const w = workspace("aaaa00000000000a", { areas: [area("a/b/c/", 130)] });
+    const painted: Heat[] = [
+      {
+        path: "a/b/c/x.rs",
+        declared: false,
+        agents: ["ann"],
+        workspaceId: w.workspaceId,
+        updatedAt: T,
+      },
+    ];
+    const found = rows("", [w], [area("a/b/", 120)], [], painted, []).rows;
+    expect(found.map((row) => row.path)).toEqual(["", "a/b/"]);
+    expect(found[1]).toMatchObject({
+      path: "a/b/",
+      files: 130,
+      rolled: 120,
+      workspaces: ["aaaa00000000000a"],
+      now: "editing",
+      also: ["landed"],
+    });
+  });
+
+  it("marks a pair's path without adding a row for it", () => {
+    const a = workspace("aaaa00000000000a", {
+      areas: [area("src/", 150)],
+      overlaps: [overlap("bbbb00000000000b", ["src/a.rs"])],
+    });
+    const b = workspace("bbbb00000000000b", {
+      areas: [area("src/", 150)],
+      overlaps: [overlap("aaaa00000000000a", ["src/a.rs"])],
+    });
+    const found = rows("src/", [a, b], [], [], [], pairs([a, b])).rows;
+    expect(found.map((row) => row.path)).toEqual(["src/"]);
+    expect(found[0]?.marked).toBe(true);
   });
 
   it("shows a directory area as one row with its count and no children", () => {
@@ -251,15 +289,13 @@ describe("rows", () => {
         areas: Array.from({ length: 100 }, (_, index) => area(`gen/${id}/${String(index)}/f.rs`)),
       });
     });
-    // The read's own caps: 20,000 areas and a tree of some 40,000 nodes, which
-    // presence re-renders. Per-row scans of them took 20 s here.
+    // The read's caps: 200 workspaces of 100 areas, 20,000 areas in all.
     const start = performance.now();
     const found = rows("", many, [], ["gen", "docs"], [], []);
     const ms = performance.now() - start;
-    console.log(`rows() at 200 workspaces x 100 areas: ${ms.toFixed(1)} ms`);
     expect(found.rows).toHaveLength(MAX_ROWS);
     expect(found.more).toBeGreaterThan(0);
-    expect(ms).toBeLessThan(1_500);
+    expect(ms, `rows() at the read's caps took ${ms.toFixed(0)} ms`).toBeLessThan(1_000);
   }, 5_000);
 
   it("gives the same rows in the same order for the same input in another order", () => {

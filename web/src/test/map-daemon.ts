@@ -86,6 +86,7 @@ export class FakeMapDaemon {
   tree: FakeTree = {};
   failMap: Error | undefined;
   failFiles: Error | undefined;
+  failRepository: Error | undefined;
   readonly mapCalls: GetWorkspaceMapRequest[] = [];
   readonly fileCalls: ListFilesRequest[] = [];
 
@@ -113,10 +114,12 @@ export class FakeMapDaemon {
   connection(): Connection {
     const transport = createRouterTransport(({ service }) => {
       service(RepositoryService, {
-        getRepository: () =>
-          create(GetRepositoryResponseSchema, {
+        getRepository: () => {
+          if (this.failRepository) throw this.failRepository;
+          return create(GetRepositoryResponseSchema, {
             repository: create(RepositorySchema, { id: REPO, root: "/src/reef" }),
-          }),
+          });
+        },
       });
       service(WorkspaceService, {
         getWorkspaceMap: (request) => {
