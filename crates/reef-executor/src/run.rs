@@ -60,6 +60,9 @@ pub struct Ran {
     pub logged: u64,
     /// Bytes dropped past the cap.
     pub dropped: u64,
+    /// Processes carrying the check's mark that the executor could not end
+    /// ([`sweep_marked`]).
+    pub survivors: usize,
 }
 
 /// How to run a check.
@@ -86,6 +89,8 @@ pub struct Spec<'a> {
     /// Whether the command is `sandbox-exec` (its own failures are
     /// recognized).
     pub seatbelt: bool,
+    /// The mark this check's sandbox carries, ended after it (Seatbelt).
+    pub mark: Option<crate::sandbox::Mark>,
 }
 
 /// Runs the check to its end.
@@ -168,8 +173,10 @@ pub async fn run(mut spec: Spec<'_>) -> std::io::Result<Ran> {
     };
     let wall = started.elapsed();
     // Whatever it left behind in the job's directory (its group was
-    // killed before the leader was reaped, so the group id was still its).
+    // killed before the leader was reaped, so the group id was still its),
+    // and whatever still carries the check's mark, wherever it went.
     sweep(&spec.sweep);
+    let survivors = spec.mark.as_ref().map_or(0, sweep_marked);
     // The log ends when the last writer is gone; one that escaped the
     // sweep is not waited for.
     let (kept, dropped, head) = join_logger(logger).await;
@@ -193,6 +200,7 @@ pub async fn run(mut spec: Spec<'_>) -> std::io::Result<Ran> {
         cpu: status.cpu,
         logged: kept,
         dropped,
+        survivors,
     };
     if dropped > 0 {
         // The log says how much it lost.
@@ -214,6 +222,7 @@ fn not_started(message: String, started: Instant) -> Ran {
         cpu: Duration::ZERO,
         logged: 0,
         dropped: 0,
+        survivors: 0,
     }
 }
 
@@ -372,6 +381,93 @@ pub fn sweep(dir: &Path) {
     }
 }
 
+/// Whether `pid` carries `mark` (macOS; false elsewhere): the sandbox
+/// refuses the mark but answers its twin, so a deny-by-default sandbox,
+/// which refuses both, is not marked.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn marked(pid: u32, mark: &crate::sandbox::Mark) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    let name = std::ffi::CString::new(mark.name()).ok();
+    let twin = std::ffi::CString::new(mark.twin()).ok();
+    let (Some(name), Some(twin)) = (name, twin) else {
+        return false;
+    };
+    denies(pid, &name) && !denies(pid, &twin)
+}
+
+/// Whether `pid` carries `mark`: false off macOS, where no profile marks a
+/// process.
+#[cfg(not(target_os = "macos"))]
+pub fn marked(_pid: u32, _mark: &crate::sandbox::Mark) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    /// `sandbox_check` from libSystem: the kernel's answer for a process
+    /// and a filter. Not in the public SDK header; `WebKit` and Chromium use
+    /// it the same way.
+    fn sandbox_check(
+        pid: libc::pid_t,
+        operation: *const std::ffi::c_char,
+        filter: libc::c_int,
+        ...
+    ) -> libc::c_int;
+    /// The flag that asks for no report in the log for the refusal.
+    static SANDBOX_CHECK_NO_REPORT: libc::c_int;
+}
+
+/// `SANDBOX_FILTER_GLOBAL_NAME` from libSystem's `sandbox.h`.
+#[cfg(target_os = "macos")]
+const SANDBOX_FILTER_GLOBAL_NAME: libc::c_int = 2;
+
+/// Whether the kernel refuses `pid` a lookup of `name`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn denies(pid: libc::pid_t, name: &std::ffi::CStr) -> bool {
+    // SAFETY: `sandbox_check` reads the two pointers it is given and the
+    // borrows outlive the call; a refusal is exactly `1`.
+    let answer = unsafe {
+        sandbox_check(
+            pid,
+            c"mach-lookup".as_ptr(),
+            SANDBOX_FILTER_GLOBAL_NAME | SANDBOX_CHECK_NO_REPORT,
+            name.as_ptr(),
+        )
+    };
+    answer == 1
+}
+
+/// Kills every process that carries `mark`, until a listing finds none: at
+/// most 50 listings, 10 ms apart. Returns how many still carried it after
+/// the last (0 on success; always 0 off macOS).
+pub fn sweep_marked(mark: &crate::sandbox::Mark) -> usize {
+    let me = std::process::id();
+    let mut left = 0;
+    for _ in 0..50 {
+        left = 0;
+        for pid in processes() {
+            if pid == me || pid <= 1 || !marked(pid, mark) {
+                continue;
+            }
+            left += 1;
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap_or(0)),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        if left == 0 {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    left
+}
+
 #[cfg(target_os = "linux")]
 fn processes() -> Vec<u32> {
     std::fs::read_dir("/proc")
@@ -470,6 +566,7 @@ mod tests {
             kill_grace: Duration::from_millis(500),
             sweep: dir.to_owned(),
             seatbelt: false,
+            mark: None,
         }
     }
 
@@ -580,5 +677,98 @@ mod tests {
         .unwrap();
         assert_eq!(ran.ended, Ended::Exited(0));
         assert!(ran.cpu > Duration::ZERO);
+    }
+
+    // ADR 0115: the mark finds a check's process wherever it went, and only
+    // that check's sandbox carries it; a deny-by-default sandbox refuses
+    // both names, so the twin tells it apart.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_lines, reason = "one probe, its answers, in turn")]
+    #[tokio::test]
+    async fn a_marked_process_is_found_wherever_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().canonicalize().unwrap();
+        let marker = format!("reefmark{}x", std::process::id());
+        let backend = crate::sandbox::Backend::Seatbelt {
+            program: crate::sandbox::SANDBOX_EXEC.into(),
+        };
+        let mark = crate::sandbox::Mark::for_check();
+        let policy = crate::sandbox::Policy {
+            cwd: work.clone(),
+            writable: vec![work.clone()],
+            marks: vec![mark.clone()],
+            ..crate::sandbox::Policy::default()
+        };
+        let probe = format!("fork and exit; setsid(); chdir q(/); $0 = q({marker}); sleep 60");
+        let argv = [
+            "/usr/bin/perl".to_owned(),
+            "-MPOSIX".to_owned(),
+            "-e".to_owned(),
+            probe,
+        ];
+        backend
+            .command(&policy, &argv)
+            .unwrap()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        let pid = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(pid) = pid_of(&marker) {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "the probe never ran");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        assert!(marked(pid, &mark), "the probe is marked");
+        assert!(!marked(std::process::id(), &mark), "the executor is not");
+        assert!(
+            !marked(pid, &crate::sandbox::Mark::for_check()),
+            "another mark is not this one"
+        );
+
+        // A deny-by-default sandbox refuses both names, and is not marked.
+        let mut plain = Command::new(crate::sandbox::SANDBOX_EXEC);
+        plain
+            .args([
+                "-p",
+                "(version 1)(deny default)(allow process-exec)(allow process-fork)(allow file-read*)",
+                "--",
+                "/bin/sleep",
+                "10",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = plain.spawn().unwrap();
+        assert!(
+            !marked(child.id(), &mark),
+            "a deny-by-default sandbox is not marked"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(sweep_marked(&mark), 0, "the sweep ends the probe");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid_of(&marker).is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pid_of(&marker).is_none(), "the probe is gone");
+    }
+
+    /// The pid of the one process whose command line holds `marker`.
+    #[cfg(target_os = "macos")]
+    fn pid_of(marker: &str) -> Option<u32> {
+        let output = Command::new("pgrep").args(["-f", marker]).output().ok()?;
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .parse()
+            .ok()
     }
 }

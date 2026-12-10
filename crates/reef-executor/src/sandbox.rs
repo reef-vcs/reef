@@ -19,6 +19,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Error;
 use crate::config::{Network, SandboxKind, SandboxSection};
@@ -41,6 +43,58 @@ pub struct Policy {
     pub network: Network,
     /// The whole environment.
     pub env: Vec<(OsString, OsString)>,
+    /// Names that mark every process in the sandbox (Seatbelt only).
+    pub marks: Vec<Mark>,
+}
+
+/// A global name a check's Seatbelt profile refuses to look up. Every
+/// process in that sandbox carries the refusal: a sandbox is inherited
+/// across fork, exec and setsid, and macOS refuses to apply a second one
+/// inside it. A process is marked when the kernel says it may not look up
+/// the name but may look up the twin, `<name>.unmarked`; any other profile
+/// answers both alike (ADR 0115).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark(String);
+
+/// How many per-check marks this process has made.
+static MARKS: AtomicU64 = AtomicU64::new(0);
+
+impl Mark {
+    /// A mark for one check: `dev.reef.check.<executor pid>.<n>`, `n` from a
+    /// process-wide [`AtomicU64`].
+    pub fn for_check() -> Mark {
+        let n = MARKS.fetch_add(1, Ordering::Relaxed);
+        Mark(format!("dev.reef.check.{}.{}", std::process::id(), n))
+    }
+
+    /// A mark for every check of the executor whose work directory is
+    /// `work`: `dev.reef.work.<the first 16 hex digits of SHA-1 of its real
+    /// path>` (`sha1dc`, as `githash.rs` uses it).
+    pub fn for_work_dir(work: &Path) -> Mark {
+        let real = real_path(work);
+        let mut hasher = sha1dc::Hasher::default();
+        hasher.update(real.as_os_str().as_encoded_bytes());
+        // A collision attack on the path only costs this run a name no
+        // other message shares; the per-check mark stays the one that
+        // matters.
+        let digest = hasher
+            .finalize()
+            .unwrap_or_else(|collision| collision.digest());
+        let hex = format!("{digest:x}");
+        Mark(format!("dev.reef.work.{}", &hex[..16.min(hex.len())]))
+    }
+
+    /// The global name.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// The name that tells a deny-by-default sandbox from this mark's: a
+    /// sandbox that refuses every lookup refuses this one too.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn twin(&self) -> String {
+        format!("{}.unmarked", self.0)
+    }
 }
 
 /// A sandbox implementation.
@@ -141,11 +195,19 @@ impl Backend {
     /// Whether every process a check starts ends with it. bubblewrap runs
     /// the check as PID 1 of its own PID namespace, which the kernel empties
     /// when it exits, and `--die-with-parent` ends it with the executor.
-    /// Seatbelt and `none` cannot: a process that starts its own session and
-    /// moves its working directory out of the job escapes both the group
-    /// kill and the sweep ([`crate::run::sweep`]).
+    /// Seatbelt marks every process of a check with a global name its
+    /// profile refuses ([`Mark`]), which
+    /// [`crate::run::sweep_marked`] then ends, so it contains them when
+    /// [`marks_work`] says the kernel answers for the mark on this macOS.
+    /// `none` cannot: a process that starts its own session and moves its
+    /// working directory out of the job escapes both the group kill and the
+    /// sweep ([`crate::run::sweep`]).
     pub fn contains_processes(&self) -> bool {
-        matches!(self, Backend::Bubblewrap { .. })
+        match self {
+            Backend::Bubblewrap { .. } => true,
+            Backend::Seatbelt { program } => marks_work(program),
+            Backend::None => false,
+        }
     }
 
     /// The command that runs `argv` under `policy`. The caller adds stdio
@@ -298,6 +360,60 @@ pub fn real_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether the kernel answers for a [`Mark`] on this macOS: `sandbox-exec`
+/// runs with a profile carrying one mark, the child answers as marked, and
+/// this process does not. A macOS that answers otherwise (the call is
+/// private API) leaves Seatbelt fail-closed. The answer is the platform's,
+/// not a check's, so it is taken once.
+pub fn marks_work(program: &Path) -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| works_here(program))
+}
+
+#[cfg(target_os = "macos")]
+fn works_here(program: &Path) -> bool {
+    use std::process::Stdio;
+    let mark = Mark::for_check();
+    let policy = Policy {
+        marks: vec![mark.clone()],
+        ..Policy::default()
+    };
+    let Ok(profile) = seatbelt_profile(&policy) else {
+        return false;
+    };
+    let Ok(mut child) = Command::new(program)
+        .arg("-p")
+        .arg(profile)
+        .arg("--")
+        .arg("/bin/sleep")
+        .arg("10")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut seen = false;
+    while std::time::Instant::now() < deadline {
+        if crate::run::marked(child.id(), &mark) {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let others = !crate::run::marked(std::process::id(), &mark);
+    let _ = child.kill();
+    let _ = child.wait();
+    seen && others
+}
+
+#[cfg(not(target_os = "macos"))]
+fn works_here(_program: &Path) -> bool {
+    false
+}
+
 /// An SBPL string literal for `path`. Control characters are refused.
 fn sbpl_string(path: &Path) -> Result<String, Error> {
     let text = path.to_str().ok_or_else(|| Error::Config {
@@ -410,6 +526,15 @@ pub fn seatbelt_profile(policy: &Policy) -> Result<String, Error> {
     profile.push_str(
         "(deny signal)\n(allow signal (target same-sandbox))\n(deny process-info*)\n(allow process-info* (target same-sandbox))\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
     );
+    // The marks: names this check's processes may not look up, which every
+    // descendant inherits and cannot shed (ADR 0115).
+    for mark in &policy.marks {
+        let _ = writeln!(
+            profile,
+            "(deny mach-lookup (global-name {}))",
+            sbpl_string(Path::new(mark.name()))?
+        );
+    }
     Ok(profile)
 }
 
@@ -491,6 +616,7 @@ mod tests {
             denied: vec!["/zz-reef/home/u/.local/state/reef".into()],
             network: Network::None,
             env: vec![("PATH".into(), "/bin".into())],
+            marks: Vec::new(),
         }
     }
 
@@ -518,6 +644,49 @@ mod tests {
         let deny = profile.find("(deny file-read* file-write*").unwrap();
         let allow = profile.find("(allow file-read*").unwrap();
         assert!(deny > allow, "denied paths come last:\n{profile}");
+    }
+
+    // ADR 0115: a mark is one more refusal in the profile, and nothing
+    // else changes.
+    #[test]
+    fn marks_are_refused_global_names() {
+        let plain = seatbelt_profile(&policy()).unwrap();
+        assert!(!plain.contains("dev.reef."), "{plain}");
+        let mark = Mark::for_check();
+        let marked = Policy {
+            marks: vec![mark.clone()],
+            ..policy()
+        };
+        let profile = seatbelt_profile(&marked).unwrap();
+        assert!(
+            profile.contains("(deny mach-lookup (global-name \"dev.reef.check."),
+            "{profile}"
+        );
+        assert_eq!(
+            profile,
+            format!(
+                "{plain}(deny mach-lookup (global-name \"{}\"))\n",
+                mark.name()
+            )
+        );
+    }
+
+    #[test]
+    fn marks_name_this_process_and_check() {
+        let one = Mark::for_check();
+        let two = Mark::for_check();
+        assert_ne!(one, two, "a mark per check");
+        assert!(
+            one.name()
+                .starts_with(&format!("dev.reef.check.{}", std::process::id()))
+        );
+        assert_eq!(one.twin(), format!("{}.unmarked", one.name()));
+        let dir = tempfile::tempdir().unwrap();
+        let of_dir = Mark::for_work_dir(dir.path());
+        assert_eq!(of_dir, Mark::for_work_dir(dir.path()), "one per directory");
+        let name = of_dir.name().strip_prefix("dev.reef.work.").unwrap();
+        assert_eq!(name.len(), 16, "{name}");
+        assert!(name.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
     }
 
     #[test]

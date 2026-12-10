@@ -22,7 +22,7 @@ use crate::materialize::{self, BlobCache, MaterializeError};
 use crate::report::{JobReport, PairReport, TreeReport};
 use crate::result::{self, CheckRun};
 use crate::run::{self, Ended, StopReason};
-use crate::sandbox::{Backend, Policy};
+use crate::sandbox::{Backend, Mark, Policy};
 
 /// Kept back from a job's wall time for uploads and the completion: 30
 /// seconds, or a quarter of a shorter job's.
@@ -710,6 +710,19 @@ async fn run_check(
             value.render(target, cache_dir.as_deref()).into(),
         ));
     }
+    // A Seatbelt check's profile refuses a name unique to it, and the work
+    // directory's name too, so every process it starts carries the mark
+    // wherever it goes (ADR 0115).
+    let (marks, mark) = match &ctx.backend {
+        Backend::Seatbelt { .. } => {
+            let mark = Mark::for_check();
+            (
+                vec![mark.clone(), Mark::for_work_dir(&ctx.config.work_dir)],
+                Some(mark),
+            )
+        }
+        Backend::Bubblewrap { .. } | Backend::None => (Vec::new(), None),
+    };
     let mut writable = vec![tree.clone(), side.home.clone(), side.tmp.clone()];
     writable.extend(cache_dir.iter().cloned());
     let mut hidden: Vec<PathBuf> = ctx.hidden.homes.clone();
@@ -728,6 +741,7 @@ async fn run_check(
             .collect(),
         network: planned.network,
         env,
+        marks,
     };
     let log_name = side.log_name(serial, &check.name);
     let log = dir.join("out").join(log_name.replace('/', "-"));
@@ -752,6 +766,7 @@ async fn run_check(
                 kill_grace: ctx.config.run.kill_grace,
                 sweep: dir.to_owned(),
                 seatbelt: matches!(ctx.backend, Backend::Seatbelt { .. }),
+                mark,
             })
             .await?
         }
@@ -763,9 +778,19 @@ async fn run_check(
                 cpu: Duration::ZERO,
                 logged: 0,
                 dropped: 0,
+                survivors: 0,
             }
         }
     };
+    if ran.survivors > 0 {
+        // Rather than run another base with them alive.
+        tracing::error!(
+            check = %check.name,
+            survivors = ran.survivors,
+            "processes of a check survived the executor's sweep; stopping"
+        );
+        let _ = ctx.stop.send(true);
+    }
     let finished = SystemTime::now();
     let mut artifacts = Vec::new();
     let mut notes = Vec::new();

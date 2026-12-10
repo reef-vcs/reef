@@ -270,6 +270,7 @@ mod tests {
                 cpu: Duration::from_millis(1),
                 logged: 0,
                 dropped: 0,
+                survivors: 0,
             },
             started: now,
             finished: now,

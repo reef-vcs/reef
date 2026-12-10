@@ -228,6 +228,7 @@ All notable changes to Reef. The format follows [Keep a Changelog](https://keepa
 ### Security
 
 - An agent's `ReleaseConflict` of a person's conflict takeover is refused (`RELEASE_NEEDS_PERSON`) instead of succeeding and recording a person's go-ahead, and the three write requests now carry the caller's actor, so a harness agent with no `REEF_AGENT` is recorded as an agent. The web listener refuses a declared agent on `ReleaseConflict` and `UpdateInstruction`. `AssignConflict` is unchanged: an agent can still queue a person's takeover with `reef conflict assign --queue` (#459).
+- On macOS, a process a check starts no longer outlives the check by leaving its session and the job's directory (#476). Each check's profile also refuses a name unique to that check, which every descendant inherits and cannot shed; the executor kills every process carrying it after the check and every process carrying its work directory's name at start, and stops if any survives. Seatbelt executors claim `behavioral-diff` and keep base outcomes again when a start-up self-check shows the mark works, and fail closed when it does not. `kind = "none"` is unchanged.
 
 ### Fixed
 

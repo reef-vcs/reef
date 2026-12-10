@@ -2068,6 +2068,21 @@ async fn tree_files_never_take_the_executor_s_names() {
     daemon.stop().await;
 }
 
+/// The pid of the one process whose command line holds `marker`, if any.
+#[cfg(target_os = "macos")]
+fn pid_of(marker: &str) -> Option<u32> {
+    let output = std::process::Command::new("pgrep")
+        .args(["-f", marker])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Kills, when dropped, every process whose command line holds `marker`.
 struct Reaper(String);
 
@@ -2121,7 +2136,14 @@ sleep 1
     );
     let base = commit_on(client, &repo.id, "root()", &[("test.sh", &test_sh)]).await;
     let squatter = commit_on(client, &repo.id, &base.commit_id, &[("hook.sh", &hook)]).await;
-    let exec = executor(&daemon, client.clone(), own, false);
+    let exec = executor_as(&daemon, client.clone(), own, false, false);
+    if !exec.ctx.backend.contains_processes() {
+        eprintln!(
+            "skipped: sandbox {} ends no process a check starts",
+            exec.ctx.backend.kind()
+        );
+        return;
+    }
     behavioral(client, &repo.id, &squatter.commit_id, &["x", "y"]).await;
     exec.once(Duration::from_secs(5)).await.unwrap();
     drop(reaper);
@@ -2144,12 +2166,16 @@ sleep 1
         "{:?}",
         changes(behavior)
     );
+    // The squatter never reached the base run, so job 1's base was kept.
+    let kept = annotations(client, &repo.id, object).await["base"]["cached"].clone();
+    assert_eq!(kept, serde_json::json!(true), "{kept}");
     daemon.stop().await;
 }
 
-/// An executor whose sandbox cannot contain a check's processes (Seatbelt,
-/// `none`) claims no `behavioral-diff` job, so no process a tree leaves
-/// behind can reach a base run; bubblewrap's does.
+/// An executor whose sandbox cannot contain a check's processes (`none`,
+/// or a Seatbelt whose mark does not work) claims no `behavioral-diff` job,
+/// so no process a tree leaves behind can reach a base run; bubblewrap's
+/// does, and so does Seatbelt's when the mark works.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_contained_sandbox_claims_behavioral_diffs() {
     let (daemon, repo) = fixture_with(|_| {}).await;
@@ -2237,6 +2263,59 @@ run = ["sh", "-c", "perl -MPOSIX -e 'fork and exit; setsid(); chdir q(/); open S
     }
     assert!(!alive(), "sandbox {}", exec.ctx.backend.kind());
     daemon.stop().await;
+}
+
+/// A crashed or killed executor's checks' processes end at its next start:
+/// the work directory's mark names them, and `take_work_dir` sweeps it
+/// before it removes the job directories (ADR 0115).
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_executor_s_check_processes_end_at_the_next_start() {
+    let Some(backend) = sandbox() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().canonicalize().unwrap();
+    let marker = format!("reefcrash{}x", std::process::id());
+    let _reaper = Reaper(marker.clone());
+    let mark = reef_executor::sandbox::Mark::for_work_dir(&work);
+    let policy = reef_executor::sandbox::Policy {
+        cwd: work.clone(),
+        writable: vec![work.clone()],
+        marks: vec![mark],
+        ..reef_executor::sandbox::Policy::default()
+    };
+    let probe = format!("fork and exit; setsid(); chdir q(/); $0 = q({marker}); sleep 60");
+    let argv = [
+        "/usr/bin/perl".to_owned(),
+        "-MPOSIX".to_owned(),
+        "-e".to_owned(),
+        probe,
+    ];
+    let status = backend
+        .command(&policy, &argv)
+        .unwrap()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while pid_of(&marker).is_none() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pid_of(&marker).is_some(), "the probe never ran");
+
+    let _lock = serve::take_work_dir(&work).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while pid_of(&marker).is_some() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        pid_of(&marker).is_none(),
+        "the probe outlived the next start"
+    );
 }
 
 /// A base run that used a `network = "full"` check shared the host's

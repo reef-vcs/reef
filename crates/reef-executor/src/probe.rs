@@ -423,6 +423,7 @@ pub fn run_all(
         denied,
         network: Network::None,
         env: surround.env.clone(),
+        marks: Vec::new(),
     };
     let mut reports = Vec::with_capacity(probes.len());
     for probe in &probes {
