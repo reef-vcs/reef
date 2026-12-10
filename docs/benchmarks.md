@@ -574,7 +574,24 @@ No row moved by more than its run-to-run spread. With nothing to find, a status'
 | --- | ---: | ---: | --- |
 | `map_open_changes`: 21 workspaces, 20 overlaps each, warm | 5.46 ms (5.39–5.53) | 5.57 ms (5.49–5.63) | < 50 ms, warm |
 
-The cost is per workspace, not per file: the two presets differ by 0.1 ms. At the 200-workspace cap, 21 warm finds' few milliseconds become some tens; the page paces its reads by four times the last one ([ADR 0113](adr/0113-workspace-map.md)). The fixture's trunk is older than an hour, so this row measures the walk's early stop; the one tree diff a new landing costs is covered by `workspace_map::landed_paths_cover_the_last_hour`.
+The cost is per workspace, not per file: the two presets differ by 0.1 ms. It does not stay linear past 100 working copies: at the 200-workspace cap it was 2 to 3 s before #515, and the table below records what it is now. The page paces its reads by four times the last one ([ADR 0113](adr/0113-workspace-map.md)). The fixture's trunk is older than an hour, so this row measures the walk's early stop; the one tree diff a new landing costs is covered by `workspace_map::landed_paths_cover_the_last_hour`.
+
+**Overlaps at fleet size (#515, 2026-12-10).** `overlap_cost` grows one repository of active workspaces on `Preset::Small` with `main` two hours back, each workspace writing one file and snapshotting, and times one cold and nine warm `GetWorkspaceMap` reads at 50, 100 and 200 workspaces. Two scenes: "shared", every workspace writes `shared.txt`, so every pair overlaps; "apart", each writes its own file. Release build on the M2 Max. The before column is the probe in [#515's brief](dev-tickets/phase-3/issue-515-overlaps-in-the-inbox.md), run on `main` at `30f532fd`; it was not rerun on this branch, so treat those numbers as that machine's, that day's. The after column is PR 1's head.
+
+| Active workspaces | Scene | Pairs | Before | After: median, range |
+| ---: | --- | ---: | --- | --- |
+| 50 | shared | 445 | 50.3 ms | 20.2 ms (20.1–20.5) |
+| 50 | apart | 0 | 19.1 ms | 17.6 ms (17.4–17.8) |
+| 100 | shared | 945 | 86–172 ms | 53.9 ms (53.5–54.9) |
+| 100 | apart | 0 | not measured | 44.7 ms (44.4–45.1) |
+| 200 | shared | 1,945 | 3.13 s (2.89–3.44) | 178 ms (177–182) |
+| 200 | apart | 0 | 2.11–2.13 s | 145 ms (144–147) |
+
+The cold read, the first after the fleet was built, is within 7% of the warm median at every size (192 ms and 155 ms at 200). A second run on the same head measured 194 ms (shared) and 149 ms (apart) at 200, so the run-to-run spread there is about 16 ms and 4 ms; the table gives the later run. What is left grows with the square of the fleet: 200 finds, each evaluating two revsets and matching against 200 candidates, about 0.9 ms a find. jj's store keeps 100 commits, so before PR 1 each find past 100 working copies read every one of them from git again; one `overlap::Commits` per read now loads each commit once ([ADR 0079](adr/0079-overlaps.md)). The inbox's own read without overlaps measured 2 to 21 ms on the same fleet.
+
+```sh
+REEF_OVERLAP_COST=50,100,200 cargo nextest run --release -p reef-daemon --features testing --test overlap_cost --run-ignored all --no-capture
+```
 
 
 ## Evidence (R3.01)

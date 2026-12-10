@@ -32,7 +32,7 @@ Bounds: at most 200 workspaces listed (newest written first, `workspace_count` s
 
 ## Consequences
 
-- A fleet's positions and warnings are one read, computed from commits at one head, with the cost of one warm `overlap::find` per listed workspace (5.6 ms for 21 workspaces on `large`, warm; `map_open_changes` in `docs/benchmarks.md`) and about 70 to 330 ms at the 200-workspace cap, on one read-pool permit.
+- A fleet's positions and warnings are one read, computed from commits at one head, with the cost of one warm `overlap::find` per listed workspace (5.6 ms for 21 workspaces on `large`, warm; `map_open_changes` in `docs/benchmarks.md`) and about 180 ms at the 200-workspace cap (178 ms with every pair overlapping, 145 ms with none; `overlap_cost`, corrected by #515), on one read-pool permit.
 - The path cache now also holds active workspaces' own working-copy commits, which `GetStatus` already put there for any workspace whose status was read; a cold cache after a daemon start diffs each working copy once, as the first status after a start does.
 - `LandedCache` holds one entry per registered repository: its trunk and base commit ids and at most 10,000 paths.
 - The page's reads happen once per burst of operations, spaced by four times the last read's time, one in flight; a `ListFiles` only when trunk or the focus changes; presence changes re-render rows and read nothing.
@@ -58,3 +58,9 @@ Bounds: at most 200 workspaces listed (newest written first, `workspace_count` s
 - **Every overlap in "Same files"** (decision 7 (b)): noisier; a week of squash-merged changes once warned every agent here, which #398 and #448 then narrowed.
 - **A time axis** (decision 8 (b)): positions at an operation, without heat or warnings, and a second code path in the daemon.
 - **Keep the 650 KiB budget** (decision 9 (a)) with at most 20 KiB for this ticket: that left too little for R3.40 and R3.29.
+
+## Amendment, 2026-12-10 (#515): the cost at the cap
+
+The Consequences' figure was an estimate, and it was ten times too low. Measured with `overlap_cost` on an M2 Max, `Preset::Small`, at 200 active workspaces, warm, one map read cost 3.13 s when every pair overlapped and 2.11 to 2.13 s when none did. The cause was jj's store keeping 100 commits: past 100 working copies each of the 200 `overlap::find` calls read every working copy from git again.
+
+One read now shares a per-read commit memo, `overlap::Commits` (ADR 0079's amendment), so the 200 finds load each commit once: 178 ms with every pair overlapping and 145 ms with none, and 20.2 / 53.9 ms at 50 / 100. A second run measured 194 and 149 ms at 200. The map page keeps its own list from this read, and the cost of a pair's disappearance is no longer paid by a landed workspace: a workspace whose own change trunk holds forms no pair, so "Same files" clears when either change lands. `docs/benchmarks.md` has the table.

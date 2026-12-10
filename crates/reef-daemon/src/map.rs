@@ -1,7 +1,7 @@
 //! Where a repository's active workspaces are (R3.36, ADR 0113): their
 //! changed paths as areas and their overlaps, from one view, with the paths
 //! trunk changed in the last hour. Never snapshot: a workspace is as of its
-//! last recorded snapshot.
+//! last recorded snapshot. One read loads each commit once (#515).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reef_api::v1;
 use reef_lib::jj::diff;
 use reef_lib::jj::oplog::op_id_of;
-use reef_lib::jj::overlap::{self, ChangedPaths, Found, MAX_CHANGED_PATHS, OverlapError};
+use reef_lib::jj::overlap::{self, ChangedPaths, Commits, Found, MAX_CHANGED_PATHS, OverlapError};
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::{self, CommitIdHex, ReadonlyRepo};
 use tonic::Status;
@@ -436,6 +436,7 @@ async fn overlap_messages(
     user_email: &str,
     stop: &Stop,
 ) -> Vec<(Vec<v1::Overlap>, u32)> {
+    let commits = Commits::default();
     let mut founds: Vec<Found> = Vec::with_capacity(listed.len());
     for entry in listed {
         if stop.requested() {
@@ -448,7 +449,7 @@ async fn overlap_messages(
             user_email,
             root,
         };
-        founds.push(find_with(state, head, &scope, live, &|| stop.requested()).await);
+        founds.push(find_with(state, head, &scope, live, &commits, &|| stop.requested()).await);
     }
     messages_all(state, repo_id, founds, active)
 }

@@ -270,6 +270,17 @@ fn commit_outside(root: &Path, parent: &str, files: &[(&str, &str)]) -> String {
     commit_outside_at(root, parent, files, true, None)
 }
 
+/// Moves the local `main` bookmark to `commit` outside the daemon.
+fn point_main(root: &Path, commit: &str) {
+    let repo = load(root);
+    let mut tx = repo.start_transaction();
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new("main"),
+        RefTarget::normal(CommitId::try_from_hex(commit).unwrap()),
+    );
+    pollster::block_on(tx.commit("point main")).unwrap();
+}
+
 /// `trunk()`'s commit in `root`.
 async fn trunk(root: &Path) -> String {
     reef_lib::jj::revset::landed_trunk(&load(root))
@@ -371,6 +382,32 @@ async fn agrees_with_get_workspace() {
             workspace.owner
         );
         assert_eq!(workspace.overlap_count, inspected.overlap_count);
+    }
+    daemon.stop().await;
+}
+
+// 2b (#515)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_workspace_forms_no_pair() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let a = create(client, &repo.id, "agent-a", None).await;
+    let b = create(client, &repo.id, "agent-b", None).await;
+    write(client, &a, "src/shared.rs", "a\n").await;
+    write(client, &b, "src/shared.rs", "b\n").await;
+    let before = map(client, &repo.id, "").await;
+    assert_eq!(overlap_workspace_ids(of(&before, &a)), [b.id.as_str()]);
+    // A's own commit lands on trunk, while A's workspace stays on it.
+    point_main(&repo.root, &of(&before, &a).commit_id.clone());
+    let found = map(client, &repo.id, "").await;
+    assert_eq!(
+        listed(&found),
+        BTreeSet::from([a.id.as_str(), b.id.as_str()]),
+        "both are still active and on the map"
+    );
+    for workspace in &found.workspaces {
+        assert!(workspace.overlaps.is_empty(), "{workspace:?}");
+        assert_eq!(workspace.overlap_count, 0);
     }
     daemon.stop().await;
 }

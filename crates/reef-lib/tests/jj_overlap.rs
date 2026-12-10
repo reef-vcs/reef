@@ -22,7 +22,7 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::transaction::Transaction;
 use reef_lib::jj::Repo;
-use reef_lib::jj::overlap::{self, PathCache, Policy};
+use reef_lib::jj::overlap::{self, Commits, PathCache, Policy};
 use reef_lib::jj::revset::RevsetScope;
 use reef_lib::jj::settings::{Identity, user_settings};
 
@@ -113,9 +113,11 @@ async fn cut_lists_and_a_cleared_cache_give_the_same_answer() {
             user_email: EMAIL,
             root,
         };
-        let found = overlap::find(&head, &scope, &policy, cache, &|| false)
-            .await
-            .unwrap();
+        let found = overlap::find(&head, &scope, &policy, cache, &Commits::default(), &|| {
+            false
+        })
+        .await
+        .unwrap();
         let mut seen: Vec<(String, Vec<String>)> = found
             .overlaps
             .iter()
@@ -215,9 +217,16 @@ async fn find_ids(
         user_email: EMAIL,
         root,
     };
-    let found = overlap::find(head, &scope, &policy, cache, should_stop)
-        .await
-        .unwrap();
+    let found = overlap::find(
+        head,
+        &scope,
+        &policy,
+        cache,
+        &Commits::default(),
+        should_stop,
+    )
+    .await
+    .unwrap();
     let mut ids: Vec<String> = found
         .overlaps
         .iter()
@@ -351,4 +360,57 @@ async fn a_cut_landed_read_is_not_cached() {
         break;
     }
     assert!(cut_the_read, "no cut reached the landed read");
+}
+
+#[tokio::test]
+async fn one_commits_serves_many_finds() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = user_settings(&Identity {
+        name: "Reef Test".into(),
+        email: EMAIL.into(),
+    })
+    .unwrap();
+    let mut repo = Repo::init_internal_git(dir.path(), &settings)
+        .await
+        .unwrap();
+    let mut tx = repo.head().start_transaction();
+    let root_commit = tx.repo().store().root_commit();
+    let base = write(&mut tx, &root_commit, &["base.txt"], "base\n").await;
+    let mut copies = Vec::new();
+    for name in ["one", "two", "three"] {
+        let copy = write(&mut tx, &base, &["shared.txt"], &format!("{name}\n")).await;
+        tx.repo_mut()
+            .set_wc_commit(name.into(), copy.id().clone())
+            .unwrap();
+        copies.push(name);
+    }
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(base.id().clone()));
+    let head = tx.commit("fixture").await.unwrap();
+    repo.set_head(Arc::clone(&head));
+
+    let root = dir.path();
+    let always = |_: &str| false;
+    let policy = Policy {
+        since: UNIX_EPOCH,
+        always: &always,
+    };
+    let cache = PathCache::default();
+    let shared = Commits::default();
+    for name in copies {
+        let scope = RevsetScope {
+            workspace: Some(name),
+            user_email: EMAIL,
+            root,
+        };
+        let together = overlap::find(&head, &scope, &policy, &cache, &shared, &|| false)
+            .await
+            .unwrap();
+        let fresh = overlap::find(&head, &scope, &policy, &cache, &Commits::default(), &|| {
+            false
+        })
+        .await
+        .unwrap();
+        assert_eq!(together, fresh, "{name}");
+    }
 }
