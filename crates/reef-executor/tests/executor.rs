@@ -2184,11 +2184,12 @@ async fn only_a_contained_sandbox_claims_behavioral_diffs() {
 }
 
 /// A process a check starts in its own session, with its working
-/// directory outside the job, ends with the check only where the sandbox
-/// contains processes (bubblewrap): that is what lets an executor claim
-/// `behavioral-diff`. Elsewhere it survives (the escape S-341 names).
+/// directory outside the job, ends with the check wherever the sandbox
+/// contains processes (bubblewrap; Seatbelt by its mark): that is what
+/// lets an executor claim `behavioral-diff`. `kind = "none"` contains
+/// nothing, and says so.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_check_s_processes_end_with_it_only_in_a_containing_sandbox() {
+async fn a_check_s_processes_end_with_it_in_a_containing_sandbox() {
     let (daemon, repo) = fixture_with(|_| {}).await;
     let client = &daemon.client;
     let marker = format!("reefescape{}x", std::process::id());
@@ -2205,6 +2206,10 @@ run = ["sh", "-c", "perl -MPOSIX -e 'fork and exit; setsid(); chdir q(/); open S
     );
     let change = commit_on(client, &repo.id, "root()", &[("x", "1")]).await;
     let exec = executor_as(&daemon, client.clone(), &own, false, false);
+    if exec.ctx.backend == Backend::None {
+        eprintln!("skipped: kind none contains nothing");
+        return;
+    }
     client
         .submit_job(SubmitJobRequest {
             repo: repo.id.clone(),
@@ -2230,12 +2235,7 @@ run = ["sh", "-c", "perl -MPOSIX -e 'fork and exit; setsid(); chdir q(/); open S
     while alive() && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(
-        alive(),
-        !exec.ctx.backend.contains_processes(),
-        "sandbox {}",
-        exec.ctx.backend.kind()
-    );
+    assert!(!alive(), "sandbox {}", exec.ctx.backend.kind());
     daemon.stop().await;
 }
 
