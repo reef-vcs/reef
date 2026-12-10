@@ -31,6 +31,7 @@ import { States } from "./views/States";
 const REPO_PAGES: [string, RepoPage][] = [
   ["/repos/:repo/smartlog", "smartlog"],
   ["/repos/:repo/workspaces", "workspaces"],
+  ["/repos/:repo/map", "map"],
   ["/repos/:repo/activity", "activity"],
   ["/repos/:repo/landed", "landed"],
   ["/repos/:repo/files", "files"],

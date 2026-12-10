@@ -2612,3 +2612,136 @@ textarea {
     align-items: start;
   }
 }
+
+/* ------------------------------------------------------------- map (R3.36) */
+
+/* The map: an activity tree under a focus, its "Same files" warning, and a
+   detail pane. No color marks a state and nothing animates, as on the fleet
+   panel: heat is a word and a shape. */
+.map {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.map-status {
+  margin: 0;
+}
+
+.map-pairs {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.map-pairs h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-md);
+}
+
+.map-pairs h2 .icon {
+  color: var(--text);
+}
+
+.map-pairs ul,
+.map-here ul,
+.map-areas,
+.map-overlaps,
+.map-landed,
+.map-editing {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.map-pairs li + li {
+  margin-top: var(--space-1);
+}
+
+.map-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.map-tree-pane,
+.map-detail {
+  min-width: 0;
+}
+
+.map-tree {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-md);
+}
+
+.map-tree th {
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.map-tree td {
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.map-tree tr[aria-selected="true"] {
+  background: var(--brand-tint);
+}
+
+/* The name, indented by its depth below the focus, its whole path in `title`. */
+.map-name a {
+  display: inline-block;
+  max-width: 100%;
+  padding-left: calc(var(--depth) * var(--space-4));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.map-name .icon {
+  width: 14px;
+  height: 14px;
+  margin-left: var(--space-1);
+  vertical-align: -2px;
+}
+
+.map-count {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.map-now {
+  white-space: nowrap;
+}
+
+.map-now .health-shape {
+  margin-right: var(--space-1);
+  vertical-align: -1px;
+}
+
+.map-command {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  margin-right: var(--space-2);
+}
+
+@media (min-width: 900px) {
+  .map-panes {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 24rem);
+    align-items: start;
+  }
+}

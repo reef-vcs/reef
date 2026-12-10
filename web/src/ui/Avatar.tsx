@@ -3,6 +3,7 @@
 // CSS (`data-initial`) and never enters a text or an accessible name. The
 // name is always beside it.
 import { avatarIndex, initialOf, splitIdentity } from "./identity";
+import { Visible, visibleText } from "./visible";
 
 export type AvatarSize = "sm" | "md" | "lg";
 
@@ -16,22 +17,25 @@ export function Avatar({ name, size = "md" }: { name: string; size?: AvatarSize 
   );
 }
 
-/** Up to `max` avatars, overlapping, each named in `title`, then "+n". */
+/** Up to `max` avatars, overlapping, each named in `title` (its own, or its `name`), then "+n". */
 export function AvatarStack({
   names,
   max = 3,
   size = "sm",
+  titles,
 }: {
   names: string[];
   max?: number;
   size?: AvatarSize;
+  /** One title per name, in the same order: the map names each one's workspace. */
+  titles?: string[];
 }) {
   if (names.length === 0) return null;
   const shown = names.slice(0, max);
   return (
     <span className="avatar-stack">
-      {shown.map((name) => (
-        <span key={name} title={name}>
+      {shown.map((name, at) => (
+        <span key={`${name}\n${String(at)}`} title={visibleText(titles?.[at] ?? name)}>
           <Avatar name={name} size={size} />
         </span>
       ))}
@@ -48,11 +52,17 @@ export function Identity({ identity, size = "md" }: { identity: string; size?: A
   if (!identity) return <>-</>;
   const { name, host } = splitIdentity(identity);
   return (
-    <span className="identity" title={identity}>
+    <span className="identity" title={visibleText(identity)}>
       <Avatar name={identity} size={size} />
       <span className="identity-text">
-        <span className="identity-name">{name}</span>
-        {host && <span className="identity-host">@{host}</span>}
+        <span className="identity-name">
+          <Visible text={name} />
+        </span>
+        {host && (
+          <span className="identity-host">
+            <Visible text={`@${host}`} />
+          </span>
+        )}
       </span>
     </span>
   );

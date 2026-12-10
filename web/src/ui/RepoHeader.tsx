@@ -18,6 +18,7 @@ import { Scrubber } from "./Scrubber";
 const PAGE_TITLES: Record<RepoPage, string> = {
   smartlog: "Smartlog",
   workspaces: "Workspaces",
+  map: "Map",
   activity: "Activity",
   landed: "Landed history",
   landing: "Landing",
@@ -29,7 +30,7 @@ const PAGE_TITLES: Record<RepoPage, string> = {
   proposal: "Proposal",
 };
 
-/** The pages that read at an operation, the landed history and the file browser among them (R3.47, R3.38); landing, audit, the inbox, a proposal and the conflicts pages are live (R3.34, R3.37, R3.40, R3.35). */
+/** The pages that read at an operation, the landed history and the file browser among them (R3.47, R3.38); landing, audit, the inbox, a proposal, the conflicts pages and the map are live (R3.34, R3.37, R3.40, R3.35, R3.36). */
 const AT_OPERATION: ReadonlySet<RepoPage> = new Set([
   "smartlog",
   "workspaces",
