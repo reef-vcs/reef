@@ -29,6 +29,7 @@
 //! (`reef.conflict`): the rows are the truth, the operation the notice.
 
 pub mod follow;
+pub mod intent;
 pub mod messages;
 pub mod tier;
 
@@ -50,6 +51,7 @@ use crate::db::{
     ProvenanceSessionRow, TierColumns,
 };
 use crate::error::{Advice, Advise};
+use crate::lifecycle::Actor;
 use crate::model::{RepoId, Timestamp, WorkspaceId, WorkspaceRecord, WorkspaceState};
 use crate::policy::Loaded;
 use crate::service::conflicts::InputRead;
@@ -270,6 +272,49 @@ pub struct Caller {
     pub workspace: Option<String>,
     /// The web UI session the call came through (R3.35).
     pub web: Option<String>,
+}
+
+/// Who a request's caller is, for the events it records and the rules that
+/// read the caller: both assignment and comment writes build it here, so a
+/// person is one in either (R3.28, R3.29).
+pub(crate) fn caller_of(
+    state: &AppState,
+    agent: Option<String>,
+    remote: Option<(String, String)>,
+    workspace: Option<&WorkspaceRecord>,
+    declared: Option<Actor>,
+) -> Caller {
+    let (identity_id, _, session_id) =
+        crate::lifecycle::identity_for(state, workspace, remote.as_ref());
+    let (person_identity_id, _, _) = crate::lifecycle::identity_for(state, None, remote.as_ref());
+    let plain = agent
+        .as_deref()
+        .and_then(|marked| oplog::unmark(marked).agent)
+        .map(str::to_owned);
+    let web = agent
+        .as_deref()
+        .and_then(|marked| oplog::unmark(marked).web)
+        .map(str::to_owned);
+    let actor = if remote.is_some() {
+        Actor::Agent
+    } else {
+        declared.unwrap_or(if plain.is_some() {
+            Actor::Agent
+        } else {
+            Actor::Human
+        })
+    };
+    Caller {
+        actor: actor.as_str().to_owned(),
+        agent: plain,
+        marked_agent: agent,
+        identity_id,
+        person_identity_id,
+        session_id,
+        remote,
+        workspace: workspace.map(|record| record.id.as_hex()),
+        web,
+    }
 }
 
 impl Caller {

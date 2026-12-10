@@ -230,6 +230,38 @@ pub fn conflict_reference(
     Ok((current.to_owned(), open_assignment()?))
 }
 
+/// For a help request with reason INTENT (R3.29): only the conflict's
+/// resolver escalates it. The change's open assignment must be ASSIGNED, and
+/// its owner's workspace must be `workspace`, which is the test `release`
+/// uses before an owner gives one up. Anything else is refused before
+/// anything is written.
+pub fn check_resolver(
+    state: &AppState,
+    repo: RepoId,
+    assignment: Option<&str>,
+    workspace: Option<&WorkspaceRecord>,
+) -> Result<(), CommentError> {
+    let named = match assignment {
+        Some(assignment) => state.db.assignment(repo, assignment)?,
+        None => None,
+    };
+    let refused = |row: Option<&crate::db::AssignmentRow>| CommentError::NotResolver {
+        assignment: row.map(|row| row.id.clone()).unwrap_or_default(),
+        state: row.map(|row| row.state.clone()).unwrap_or_default(),
+    };
+    let Some(row) = named.filter(|row| row.closed_at.is_none()) else {
+        return Err(refused(None));
+    };
+    let ours = workspace.is_some_and(|workspace| {
+        row.owner.workspace_id.as_deref() == Some(workspace.id.as_hex().as_str())
+    });
+    if row.state == crate::assign::State::Assigned.as_str() && ours {
+        Ok(())
+    } else {
+        Err(refused(Some(&row)))
+    }
+}
+
 /// For a help request asked `while_blocked`: refused unless the assignment
 /// in `conflict` (as [`conflict_reference`] returned it) is open and
 /// BLOCKED.

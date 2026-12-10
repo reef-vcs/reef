@@ -423,6 +423,15 @@ pub enum CommentError {
         /// The help request.
         id: String,
     },
+    /// A help request with reason INTENT from a workspace the conflict is
+    /// not assigned to (R3.29).
+    #[error("only the conflict's resolver escalates it: assignment {assignment:?} is {state:?}")]
+    NotResolver {
+        /// The assignment; empty when there is none.
+        assignment: String,
+        /// Its state; empty when there is none.
+        state: String,
+    },
     /// A help request move of another kind of comment.
     #[error("comment {id} is not a help request")]
     NotAHelpRequest {
@@ -497,6 +506,7 @@ impl Classify for CommentError {
             | Self::ConflictNotBlocked { .. }
             | Self::HelpAlreadyOpen { .. }
             | Self::SelfAnswer { .. }
+            | Self::NotResolver { .. }
             | Self::NotAHelpRequest { .. }
             | Self::HelpNotOpen { .. } => ErrorKind::Conflict,
             Self::TooManyComments { .. }
@@ -595,6 +605,10 @@ impl CommentError {
             ),
             Self::HelpAlreadyOpen { id } => (reason::HELP_ALREADY_OPEN, vec![("id", id.clone())]),
             Self::SelfAnswer { id } => (reason::SELF_ANSWER, vec![("id", id.clone())]),
+            Self::NotResolver { assignment, state } => (
+                reason::NOT_RESOLVER,
+                vec![("assignment", assignment.clone()), ("state", state.clone())],
+            ),
             Self::NotAHelpRequest { id } => (reason::NOT_A_HELP_REQUEST, vec![("id", id.clone())]),
             Self::HelpNotOpen { state } => (reason::HELP_NOT_OPEN, vec![("state", state.clone())]),
             Self::TooManyHelpRequests { max } => (
@@ -663,6 +677,14 @@ impl Advise for CommentError {
             )),
             Self::SelfAnswer { .. } => Some(Advice::hint(
                 "A help request is answered by someone else: a person, or another agent's session.",
+            )),
+            Self::NotResolver { assignment, .. } if assignment.is_empty() => Some(Advice::run(
+                "Only the session the conflict is assigned to escalates it. Claim it first (`reef conflict claim`), or ask about it with `--reason conflict`.",
+                ["reef", "conflict", "list"],
+            )),
+            Self::NotResolver { assignment, .. } => Some(Advice::run(
+                "Only the session the conflict is assigned to escalates it. Claim it first (`reef conflict claim`), or ask about it with `--reason conflict`.",
+                ["reef", "conflict", "assignment", assignment.as_str()],
             )),
             Self::HelpNotOpen { .. } => Some(Advice::hint(
                 "It was answered: take the answer with `reef comment next`, or cancel the answer with `reef comment cancel <id>`.",
@@ -950,6 +972,10 @@ pub struct CreateOutcome {
     pub op_id: OperationIdHex,
     /// Why `confirm` did not confirm.
     pub confirm_refused: Option<String>,
+    /// With an instruction that answers a help request: the help request it
+    /// replied to, which the service may let an escalation go on from
+    /// (R3.29).
+    pub answered: Option<CommentRow>,
 }
 
 /// An event about to be recorded, with the comment it creates.
@@ -1122,7 +1148,8 @@ async fn resolve(
     }
     let asks_about_conflict = request.kind == Some(Kind::HelpRequest)
         && request.help.as_ref().is_some_and(|help| {
-            help.reason == help::Reason::Conflict || !help.conflict.trim().is_empty()
+            matches!(help.reason, help::Reason::Conflict | help::Reason::Intent)
+                || !help.conflict.trim().is_empty()
         });
     let conflict_id = if asks_about_conflict {
         // Without files: only the id is wanted, which every file's id makes.
@@ -1439,6 +1466,14 @@ async fn create_inner(
             )?),
             None => None,
         };
+        // R3.29: only the resolver escalates, refused before anything is
+        // written.
+        if input.reason == help::Reason::Intent {
+            let named = conflict
+                .as_ref()
+                .and_then(|(_, assignment)| assignment.as_deref());
+            help::check_resolver(state, repo, named, request.workspace.as_ref())?;
+        }
         // Read under the comment lock: an unblock commits its rows before
         // it withdraws (`after_unblocked`), so either this sees the row
         // unblocked or the withdrawal sees this help request. The seq is
@@ -1451,7 +1486,7 @@ async fn create_inner(
             Some(assignment) => state.db.last_assignment_seq(repo, assignment)?,
             None => None,
         };
-        if input.while_blocked {
+        if input.while_blocked && input.reason != help::Reason::Intent {
             help::check_blocked(state, repo, conflict.as_ref())?;
         }
         Some(help::columns(
@@ -1591,6 +1626,7 @@ async fn create_inner(
         comment,
         op_id,
         confirm_refused,
+        answered: answering,
     })
 }
 
@@ -2206,7 +2242,7 @@ pub async fn after_unblocked(
                 .help_requests_of_change(repo, change, &[help::HelpState::Open.as_str()])?
         {
             let names_it = asked.help.as_ref().is_some_and(|columns| {
-                columns.reason == help::Reason::Conflict.as_str()
+                matches!(columns.reason.as_str(), "conflict" | "intent")
                     && columns.assignment_id.as_deref() == Some(assignment.as_str())
                     && columns.assignment_seq.is_some_and(|seen| seen < *seq)
             });

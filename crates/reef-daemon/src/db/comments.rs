@@ -304,7 +304,7 @@ const ANSWERED_CONFLICT_HELP: &str = "FROM comments
 /// `comments_help_open`.
 const UNBLOCKED_HELP: &str = "FROM comments c
      WHERE c.repo_id = ?1 AND c.status = 'committed' AND c.help_state = 'open'
-     AND c.help_reason = 'conflict' AND c.help_assignment_id IS NOT NULL
+     AND c.help_reason IN ('conflict', 'intent') AND c.help_assignment_id IS NOT NULL
      AND EXISTS (SELECT 1 FROM conflict_assignment_events e
                  WHERE e.repo_id = c.repo_id AND e.assignment_id = c.help_assignment_id
                  AND e.from_state = 'blocked' AND e.to_state <> 'blocked'
