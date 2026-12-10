@@ -24,6 +24,7 @@ import { auditHref } from "./audit-route";
 import { crumbs, isDirPath, nameOf } from "./files-logic";
 import { FileCache, Indexer, moreEntries, readFiles, type FilesAnswer } from "./files-model";
 import { filesHref, type FilesParams } from "./files-route";
+import { mapHref } from "./map-route";
 
 const KIND_WORDS: Partial<Record<SymbolKind, string>> = {
   [SymbolKind.MODULE]: "module",
@@ -474,18 +475,30 @@ export function Files({
             </span>{" "}
             at <span className="mono">{shortId(answer.commitId)}</span>
           </p>
-          <nav className="files-crumbs" aria-label="Path">
-            <Link to={filesHref({ ...params, path: "", line: "" })}>/</Link>
-            {crumbs(params.path).map((crumb) => (
-              <span key={crumb.path}>
-                {" "}
-                <Link to={filesHref({ ...params, path: crumb.path, line: "" })}>
-                  <Visible text={crumb.name} />
-                </Link>
-                /
-              </span>
-            ))}
-          </nav>
+          <div className="files-crumbs-row">
+            <nav className="files-crumbs" aria-label="Path">
+              <Link to={filesHref({ ...params, path: "", line: "" })}>/</Link>
+              {crumbs(params.path).map((crumb) => (
+                <span key={crumb.path}>
+                  {" "}
+                  <Link to={filesHref({ ...params, path: crumb.path, line: "" })}>
+                    <Visible text={crumb.name} />
+                  </Link>
+                  /
+                </span>
+              ))}
+            </nav>
+            {!params.at && (
+              <Link
+                to={mapHref({
+                  repo: params.repo,
+                  path: answer.dir === "" ? "" : `${answer.dir}/`,
+                })}
+              >
+                Show on the map
+              </Link>
+            )}
+          </div>
           <div className="files-panes">
             <div className="files-side">
               {searching && answer.search && (

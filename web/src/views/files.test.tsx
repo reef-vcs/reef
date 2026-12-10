@@ -99,6 +99,18 @@ describe("Files", () => {
     ).toEqual(["1", "2"]);
   });
 
+  it("links the listed directory on the map when live, and not at a point (R3.36)", async () => {
+    setup("path=src/");
+    await flush();
+    expect(screen.getByRole("link", { name: "Show on the map" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/map?path=src%2F`,
+    );
+    cleanup();
+    setup("path=src/&at=op00000000000001");
+    await flush();
+    expect(screen.queryByRole("link", { name: "Show on the map" })).toBeNull();
+  });
+
   it("links the file's Audit page at the commit read, with the selected line", async () => {
     const { daemon } = setup("path=lib.py");
     await flush();

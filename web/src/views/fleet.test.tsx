@@ -10,6 +10,7 @@ import {
   DiskVolumeSchema,
   IdleWorkspaceSchema,
   LeaseSchema,
+  OverlapSchema,
   WorkspaceState,
 } from "../gen/reef/api/v1/workspaces_pb";
 import { LifecycleState, MissingDependencySchema } from "../gen/reef/api/v1/lifecycle_pb";
@@ -21,7 +22,7 @@ import type { Live } from "../live/share";
 import { immediateFrames, operation, operationsFrame, presenceFrame, settle } from "../test/fakes";
 import { change, FakeFleetDaemon, REPO, T, workspace } from "../test/fleet-daemon";
 import { act, cleanup, fireEvent, render, screen, within } from "../test/testing-library";
-import { reverseHex } from "../ui/ids";
+import { reverseHex, shortId } from "../ui/ids";
 import { useSearch } from "../ui/router";
 import { Fleet } from "./Fleet";
 import { fleetParams } from "./fleet-route";
@@ -550,6 +551,63 @@ describe("Fleet", () => {
     await afterSpacing();
     expect(row("Workspaces", "w3000000").className).toContain("changed");
     expect(row("Workspaces", "w1000000").className).not.toContain("changed");
+  });
+
+  it("shows the selected workspace's overlaps and links them to the map (R3.36)", async () => {
+    const O1 = "e1".padEnd(32, "0");
+    const O2 = "e2".padEnd(32, "0");
+    const daemon = withTwo();
+    const selected = daemon.workspaces.find((w) => w.id === "w1000000");
+    if (!selected) throw new Error("no workspace");
+    selected.overlaps = [
+      create(OverlapSchema, {
+        changeId: O1,
+        workspaceId: "w2000000",
+        owner: "bob@host",
+        active: true,
+        paths: ["src/lib.rs", "README.md"],
+        pathCount: 3,
+      }),
+      create(OverlapSchema, {
+        changeId: O2,
+        workspaceId: "",
+        owner: "carol@host",
+        paths: ["docs/x.md"],
+        pathCount: 1,
+      }),
+    ];
+    selected.overlapCount = 2;
+    setup(daemon, { query: "workspace=w1000000" });
+    await flush();
+    await flush();
+    const pane = screen.getByRole("complementary", { name: "Selection" });
+    expect(within(pane).getByText("Same files")).toBeTruthy();
+    expect(within(pane).getByRole("link", { name: "src/lib.rs" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/map?path=src%2F&sel=src%2Flib.rs`,
+    );
+    expect(within(pane).getByRole("link", { name: "README.md" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/map?sel=README.md`,
+    );
+    expect(within(pane).getByRole("link", { name: "docs/x.md" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/map?path=docs%2F&sel=docs%2Fx.md`,
+    );
+    expect(within(pane).getByRole("link", { name: "w2000000" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/workspaces?workspace=w2000000`,
+    );
+    expect(pane.textContent).toContain("workspace w2000000 (bob@host)");
+    expect(pane.textContent).toContain(`change ${shortId(reverseHex(O2))} (carol@host)`);
+    expect(pane.textContent).toContain("(+1 more)");
+    expect(within(pane).getByRole("link", { name: "Show on the map" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/map`,
+    );
+
+    cleanup();
+    setup(daemon, { query: "workspace=w1000000&at=abcd" });
+    await flush();
+    await flush();
+    const frozen = screen.getByRole("complementary", { name: "Selection" });
+    expect(within(frozen).queryByText("Same files")).toBeNull();
+    expect(within(frozen).queryByRole("link", { name: "Show on the map" })).toBeNull();
   });
 });
 
