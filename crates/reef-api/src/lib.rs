@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 67;
+pub const API_REVISION: u32 = 68;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -266,6 +266,9 @@ pub const API_DIGESTS: &[&str] = &[
     "43f50cce56da6e787e325e19b060cc43c2f6e0d900ee6d967c55e9cf21f1ca6a",
     // R3.36: WorkspaceService.GetWorkspaceMap, MappedWorkspace, MapArea, landed paths.
     "ed9d1ca00aa11449202f71cab879035fa6d2ae0cead43decc18387e27f24b84c",
+    // R3.40 (pull request 2): passkey requests, device verification,
+    // Passkey.origin, created_device and removed_device.
+    "37b3e80b0da2c1da0401f27d75d3186b22d5a908b68600ed3eb5471bc663e405",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -592,6 +595,13 @@ pub mod error {
     /// A rotation of a device's token (R3.40): pair it again instead.
     /// Metadata: `name`.
     pub const DEVICE_TOKEN_ROTATE: &str = "DEVICE_TOKEN_ROTATE";
+    /// A paired device's write that needs a passkey touch within the last 10
+    /// minutes, with none (R3.40): verify the device (StartDeviceVerification,
+    /// VerifyDevice), then send the write again. Metadata: `method`.
+    pub const DEVICE_VERIFICATION_REQUIRED: &str = "DEVICE_VERIFICATION_REQUIRED";
+    /// A device's own call from any caller but a paired device (R3.40).
+    /// Metadata: `method`.
+    pub const DEVICE_REQUIRED: &str = "DEVICE_REQUIRED";
 
     /// An envelope that is not Reef evidence (R3.01). Metadata: `check`,
     /// one of `size`, `envelope`, `payload_type`, `signatures`,
@@ -759,6 +769,15 @@ pub mod error {
     pub const PASSKEY_EXISTS: &str = "PASSKEY_EXISTS";
     /// No live passkey has the id (R3.43). Metadata: `id`.
     pub const PASSKEY_NOT_FOUND: &str = "PASSKEY_NOT_FOUND";
+    /// No passkey request has the id, or not for this caller (R3.40).
+    /// Metadata: `id`.
+    pub const PASSKEY_REQUEST_NOT_FOUND: &str = "PASSKEY_REQUEST_NOT_FOUND";
+    /// A passkey request no longer pending (R3.40). Metadata: `id`, `state`
+    /// (`approved`, `declined` or `expired`).
+    pub const PASSKEY_REQUEST_RESOLVED: &str = "PASSKEY_REQUEST_RESOLVED";
+    /// A device with its one passkey request pending, or the daemon with 4
+    /// (R3.40). Metadata: `limit`.
+    pub const TOO_MANY_PASSKEY_REQUESTS: &str = "TOO_MANY_PASSKEY_REQUESTS";
     /// A passkey or approval write through the remote listener, which has
     /// no origin a passkey works at (R3.43; R3.40). Metadata: `method`.
     pub const PASSKEY_OVER_REMOTE: &str = "PASSKEY_OVER_REMOTE";
@@ -1378,8 +1397,10 @@ mod tests {
         // as ADR 0085 amends it, passkeys and approvals, which are identity
         // records and memory, not jj state; and, as ADR 0088 amends it, the
         // inbox's marks, a person's reading position; and, as ADR 0095 amends
-        // it, a pairing's redeem, whose token is an access record.
-        const EXCEPT: [&str; 20] = [
+        // it, a pairing's redeem, whose token is an access record, and a
+        // passkey request's resolution and a device's verification, identity
+        // records and memory.
+        const EXCEPT: [&str; 23] = [
             "RenewLease",
             "ReportPresence",
             "ClearPresence",
@@ -1400,6 +1421,9 @@ mod tests {
             "ResolveApproval",
             "MarkInboxSeen",
             "RedeemPairing",
+            "ResolvePasskeyRequest",
+            "StartDeviceVerification",
+            "VerifyDevice",
         ];
         for method in methods_of(&pool()) {
             if access(&path(&method)) != Some(v1::Access::Write) || EXCEPT.contains(&method.name())

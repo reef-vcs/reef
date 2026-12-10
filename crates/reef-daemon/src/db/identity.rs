@@ -1150,7 +1150,7 @@ impl Db {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::db::{PasskeyInserted, PasskeyRow, PasskeyUsed};
+    use crate::db::{PasskeyInserted, PasskeyRemover, PasskeyRow, PasskeyUsed};
 
     pub(crate) fn identity(id: &str, name: &str, at: i64) -> IdentityRow {
         IdentityRow {
@@ -1424,6 +1424,9 @@ pub(crate) mod tests {
             removed_at: None,
             removed_reason: None,
             removed_web_session: None,
+            origin: None,
+            created_remote_token: None,
+            removed_remote_token: None,
         }
     }
 
@@ -1470,7 +1473,7 @@ pub(crate) mod tests {
         );
         refused(insert(&approved("k2", "s2", "pk_3"), "s2"), "pk_3");
 
-        db.remove_passkey("pk_1", Timestamp(20), "removed", None)
+        db.remove_passkey("pk_1", Timestamp(20), "removed", PasskeyRemover::Web("web_test"))
             .unwrap()
             .unwrap();
         refused(insert(&approved("k3", "s3", "pk_1"), "s3"), "pk_1");
@@ -1518,7 +1521,7 @@ pub(crate) mod tests {
                 .unwrap(),
             Inserted::Stored
         );
-        db.remove_passkey("pk_3", Timestamp(40), "removed", None)
+        db.remove_passkey("pk_3", Timestamp(40), "removed", PasskeyRemover::Web("web_test"))
             .unwrap()
             .unwrap();
         let (removed, revoked) = db.reset_passkeys("idn_2", Timestamp(50), "reset").unwrap();
@@ -1543,7 +1546,7 @@ pub(crate) mod tests {
             db.use_passkey("pk_1", 5, Timestamp(11)).unwrap(),
             PasskeyUsed::CountNotAbove
         );
-        db.remove_passkey("pk_1", Timestamp(20), "removed", None)
+        db.remove_passkey("pk_1", Timestamp(20), "removed", PasskeyRemover::Web("web_test"))
             .unwrap()
             .unwrap();
         assert_eq!(

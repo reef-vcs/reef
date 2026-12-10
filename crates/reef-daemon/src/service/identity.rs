@@ -212,6 +212,9 @@ fn passkey_message(row: &PasskeyRow, identity: Option<&IdentityRow>) -> v1::Pass
         removed_at: row.removed_at.map(timestamp),
         removed_reason: row.removed_reason.clone().unwrap_or_default(),
         removed_web_session: web_caller(row.removed_web_session.as_deref()),
+        origin: row.origin.clone().unwrap_or_default(),
+        created_device: String::new(),
+        removed_device: String::new(),
     }
 }
 
@@ -867,6 +870,7 @@ impl IdentityService for IdentityHandler {
             .map_err(status)?;
         Ok(Response::new(RegisterPasskeyResponse {
             passkey: Some(self.passkey_message(&row)?),
+            pending: None,
         }))
     }
 
@@ -1040,5 +1044,39 @@ impl IdentityService for IdentityHandler {
         Ok(Response::new(ResolveApprovalResponse {
             approval: Some(approval_message(&approval, credential_ids)),
         }))
+    }
+    async fn list_passkey_requests(
+        &self,
+        _request: Request<v1::ListPasskeyRequestsRequest>,
+    ) -> Result<Response<v1::ListPasskeyRequestsResponse>, Status> {
+        Err(crate::error::not_implemented("ListPasskeyRequests"))
+    }
+
+    async fn get_passkey_request(
+        &self,
+        _request: Request<v1::GetPasskeyRequestRequest>,
+    ) -> Result<Response<v1::GetPasskeyRequestResponse>, Status> {
+        Err(crate::error::not_implemented("GetPasskeyRequest"))
+    }
+
+    async fn resolve_passkey_request(
+        &self,
+        _request: Request<v1::ResolvePasskeyRequestRequest>,
+    ) -> Result<Response<v1::ResolvePasskeyRequestResponse>, Status> {
+        Err(crate::error::not_implemented("ResolvePasskeyRequest"))
+    }
+
+    async fn start_device_verification(
+        &self,
+        _request: Request<v1::StartDeviceVerificationRequest>,
+    ) -> Result<Response<v1::StartDeviceVerificationResponse>, Status> {
+        Err(crate::error::not_implemented("StartDeviceVerification"))
+    }
+
+    async fn verify_device(
+        &self,
+        _request: Request<v1::VerifyDeviceRequest>,
+    ) -> Result<Response<v1::VerifyDeviceResponse>, Status> {
+        Err(crate::error::not_implemented("VerifyDevice"))
     }
 }

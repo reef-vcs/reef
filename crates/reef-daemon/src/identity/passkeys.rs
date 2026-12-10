@@ -34,7 +34,7 @@ use reef_evidence::webauthn::{
 
 use super::issue::Channel;
 use super::{Identities, IdentityError, Refusal, audit, new_id};
-use crate::db::{IdentityRow, PasskeyInserted, PasskeyRow, PasskeyUsed};
+use crate::db::{IdentityRow, PasskeyInserted, PasskeyRemover, PasskeyRow, PasskeyUsed};
 use crate::model::Timestamp;
 
 /// The RP ID of the web UI's listener, which serves at a name of its run
@@ -438,6 +438,9 @@ impl Identities {
             removed_at: None,
             removed_reason: None,
             removed_web_session: None,
+            origin: None,
+            created_remote_token: None,
+            removed_remote_token: None,
         };
         match self.db.insert_passkey(&row, MAX_PASSKEYS)? {
             PasskeyInserted::Stored => {}
@@ -484,7 +487,12 @@ impl Identities {
         };
         let removed = self
             .db
-            .remove_passkey(&row.id, Timestamp::now(), &reason, Some(web_session))?
+            .remove_passkey(
+                &row.id,
+                Timestamp::now(),
+                &reason,
+                PasskeyRemover::Web(web_session),
+            )?
             .ok_or_else(not_found)?;
         audit::passkey_changed("remove", &removed, Some(web_session));
         Ok(removed)

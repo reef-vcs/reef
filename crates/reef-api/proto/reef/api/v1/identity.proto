@@ -396,6 +396,78 @@ service IdentityService {
   rpc ResolveApproval(ResolveApprovalRequest) returns (ResolveApprovalResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }
+  // The passkeys paired devices asked to add and that wait for a person on
+  // the daemon's machine (R3.40): pending, newest first, at most 4. A
+  // device's RegisterPasskey stores nothing; it makes one of these, which
+  // ResolvePasskeyRequest approves.
+  //
+  // Errors: NOT_FOUND with reason IDENTITY_NOT_FOUND (metadata `name`).
+  rpc ListPasskeyRequests(ListPasskeyRequestsRequest) returns (ListPasskeyRequestsResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // One passkey request (R3.40). With `wait`, it returns once the request
+  // is no longer pending (approved, with its passkey; declined; or
+  // expired), or when `wait` or the request's expiry ends, whichever is
+  // first. A device reads only its own requests.
+  //
+  // Errors: NOT_FOUND with reason PASSKEY_REQUEST_NOT_FOUND (metadata `id`)
+  // for an id the daemon does not hold: never made, dropped by a restart,
+  // ended over 10 minutes ago, or another device's; INVALID_ARGUMENT for a
+  // negative `wait`.
+  rpc GetPasskeyRequest(GetPasskeyRequestRequest) returns (GetPasskeyRequestResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Approves or declines a paired device's passkey (R3.40). Approve:
+  // `approve` is a user-verified assertion, at the local web UI, by a live
+  // passkey of the request's identity at RP ID `reef.localhost` over
+  // SHA-256(PAE("application/vnd.reef-vcs.passkey-change", "add-for\n" +
+  // base64url(registration challenge) + "\n" + fingerprint + "\n")), the
+  // request's `approve_challenge`; the daemon then stores the passkey with
+  // the device's RP ID, origin and token. When the identity has no live
+  // passkey at `reef.localhost`, `approve` is empty and `confirm` true, and
+  // the call must come from the local web UI or the socket. Never through
+  // the remote listener, a device's included: a passkey a device adds is
+  // approved on the daemon's machine.
+  //
+  // Errors: NOT_FOUND with reason PASSKEY_REQUEST_NOT_FOUND (metadata `id`);
+  // FAILED_PRECONDITION with reason PASSKEY_REQUEST_RESOLVED (metadata `id`,
+  // `state`) for one no longer pending, PASSKEY_REQUIRED without `approve`
+  // when the identity has a live local passkey, TOO_MANY_PASSKEYS, or
+  // IDENTITY_REVOKED; INVALID_ARGUMENT with reason PASSKEY_ASSERTION_INVALID
+  // (metadata `check`), or for no resolution; ALREADY_EXISTS with reason
+  // PASSKEY_EXISTS (metadata `id`); PERMISSION_DENIED with reason
+  // PASSKEY_OVER_REMOTE through the remote listener.
+  rpc ResolvePasskeyRequest(ResolvePasskeyRequestRequest) returns (ResolvePasskeyRequestResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+  }
+  // Starts a paired device's verification (R3.40): a challenge, single use,
+  // 2 minutes, bound to the caller's token. A device's decline, comment,
+  // instruction move and landing need a verification within the last 10
+  // minutes (DEVICE_VERIFICATION_REQUIRED). Only a paired device calls it.
+  //
+  // Errors: PERMISSION_DENIED with reason DEVICE_REQUIRED for any other
+  // caller; FAILED_PRECONDITION with reason PRESENCE_REQUIRED (metadata
+  // `identity`, `has_passkey`) when the device's person has no live passkey
+  // at the device's RP ID.
+  rpc StartDeviceVerification(StartDeviceVerificationRequest) returns (StartDeviceVerificationResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+  }
+  // Verifies a paired device (R3.40): a user-verified assertion, at the
+  // device's origin, by a live passkey of its person at its RP ID, over
+  // SHA-256(PAE("application/vnd.reef-vcs.device-verification", "verify\n" +
+  // base64url(challenge) + "\n" + token id + "\n")). The verification
+  // lasts 10 minutes, in memory: a restart, a revoke or the token's expiry
+  // ends it. An approved sign-off from the device verifies it too.
+  //
+  // Errors: PERMISSION_DENIED with reason DEVICE_REQUIRED for any other
+  // caller; INVALID_ARGUMENT with reason PASSKEY_ASSERTION_INVALID (metadata
+  // `check`: `challenge` for one not started by this token, used, or
+  // expired).
+  rpc VerifyDevice(VerifyDeviceRequest) returns (VerifyDeviceResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+  }
 }
 
 // What an operator identity is.
@@ -1014,6 +1086,15 @@ message Passkey {
   string removed_reason = 16;
   // The web UI session that removed it; unset for a reset, or while live.
   WebCaller removed_web_session = 17;
+  // The exact origin it was registered at (R3.40): empty for the local web
+  // UI, whose runs serve at names under `reef.localhost`; else `[remote]
+  // origin` as it was when a paired device added it.
+  string origin = 18;
+  // The paired device it was added from: its remote token's name; empty
+  // when it was added on the daemon's machine.
+  string created_device = 19;
+  // The paired device that removed it; empty otherwise.
+  string removed_device = 20;
 }
 
 // A WebAuthn assertion (`navigator.credentials.get`), as its bytes (R3.43).
@@ -1104,10 +1185,13 @@ message RegisterPasskeyRequest {
   PasskeyAssertion approval = 7;
 }
 
-// An added passkey.
+// An added passkey, or, from a paired device, a request to add one.
 message RegisterPasskeyResponse {
-  // The passkey.
+  // The passkey; unset when `pending` is set.
   Passkey passkey = 1;
+  // From a paired device (R3.40): nothing is stored until a person on the
+  // daemon's machine approves this request (ResolvePasskeyRequest).
+  PasskeyRequest pending = 2;
 }
 
 // Remove a passkey.
@@ -1290,4 +1374,149 @@ message ResolveApprovalRequest {
 message ResolveApprovalResponse {
   // The approval, approved (with its key) or declined.
   Approval approval = 1;
+}
+
+// Where a passkey request stands (R3.40).
+enum PasskeyRequestState {
+  // Not reported.
+  PASSKEY_REQUEST_STATE_UNSPECIFIED = 0;
+  // Waiting for a person on the daemon's machine.
+  PASSKEY_REQUEST_STATE_PENDING = 1;
+  // Approved: `passkey` is stored.
+  PASSKEY_REQUEST_STATE_APPROVED = 2;
+  // Declined.
+  PASSKEY_REQUEST_STATE_DECLINED = 3;
+  // Expired while pending.
+  PASSKEY_REQUEST_STATE_EXPIRED = 4;
+}
+
+// A paired device's request to add a passkey, which a person on the
+// daemon's machine approves (R3.40). In memory only: a restart drops it.
+message PasskeyRequest {
+  // `pkr_` and 16 lowercase hex digits.
+  string id = 1;
+  // Where it stands.
+  PasskeyRequestState state = 2;
+  // The identity the passkey is for: its id.
+  string identity_id = 3;
+  // Its name.
+  string identity = 4;
+  // The device that asked: its remote token's name.
+  string device = 5;
+  // The exact origin the passkey was created at: `[remote] origin`.
+  string origin = 6;
+  // Its RP ID: that origin's host.
+  string rp_id = 7;
+  // The label the person gave it.
+  string label = 8;
+  // SHA-256 of the new key's DER SubjectPublicKeyInfo, lowercase hex.
+  string fingerprint = 9;
+  // Six digits, derived from the new key and the request's id, which both
+  // the device and the daemon's machine show for the person to compare.
+  string code = 10;
+  // The challenge a local passkey signs to approve it (see
+  // ResolvePasskeyRequest); empty when the identity has no live passkey at
+  // `reef.localhost`, whose approval then needs none.
+  bytes approve_challenge = 11;
+  // The credential ids of the identity's live passkeys at `reef.localhost`,
+  // for `allowCredentials`.
+  repeated bytes credential_ids = 12;
+  // When it was made.
+  google.protobuf.Timestamp created_at = 13;
+  // When it expires, 10 minutes after.
+  google.protobuf.Timestamp expires_at = 14;
+  // When it was approved, declined or expired; unset while pending.
+  google.protobuf.Timestamp resolved_at = 15;
+  // The stored passkey; set only when approved.
+  Passkey passkey = 16;
+}
+
+// List pending passkey requests.
+message ListPasskeyRequestsRequest {
+  // One identity's, by name or id; empty for every identity's.
+  string identity = 1;
+  // Requests per page: 0 means 100, more than 1,000 means 1,000, and a
+  // negative value is INVALID_ARGUMENT.
+  int32 page_size = 2;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 3;
+}
+
+// Pending passkey requests.
+message ListPasskeyRequestsResponse {
+  // Newest first.
+  repeated PasskeyRequest requests = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
+}
+
+// Get a passkey request.
+message GetPasskeyRequestRequest {
+  // Its id.
+  string id = 1;
+  // Wait up to this long for it to stop being pending; unset or zero
+  // returns at once. Bounded by the request's expiry.
+  google.protobuf.Duration wait = 2;
+}
+
+// A passkey request.
+message GetPasskeyRequestResponse {
+  // The request.
+  PasskeyRequest request = 1;
+}
+
+// Approve or decline a passkey request.
+message ResolvePasskeyRequestRequest {
+  // Its id.
+  string id = 1;
+  // How; required.
+  oneof resolution {
+    // An assertion over the request's `approve_challenge` by a live
+    // passkey of its identity at `reef.localhost`.
+    PasskeyAssertion approve = 2;
+    // Approve with no assertion: only when the identity has no live
+    // passkey at `reef.localhost`.
+    bool confirm = 3;
+    // Decline it, with this reason (empty for none).
+    string decline = 4;
+  }
+}
+
+// A resolved passkey request.
+message ResolvePasskeyRequestResponse {
+  // The request, approved (with its passkey) or declined.
+  PasskeyRequest request = 1;
+}
+
+// Start verifying a paired device.
+message StartDeviceVerificationRequest {}
+
+// A device verification's challenge.
+message StartDeviceVerificationResponse {
+  // 32 random bytes, single use.
+  bytes challenge = 1;
+  // When it stops being accepted: 2 minutes from now.
+  google.protobuf.Timestamp expires_at = 2;
+  // The challenge a passkey signs (see VerifyDevice).
+  bytes assertion_challenge = 3;
+  // The RP ID: the host of the device's origin.
+  string rp_id = 4;
+  // The credential ids of the person's live passkeys at that RP ID.
+  repeated bytes credential_ids = 5;
+}
+
+// Verify a paired device.
+message VerifyDeviceRequest {
+  // The challenge StartDeviceVerification returned.
+  bytes challenge = 1;
+  // An assertion over its `assertion_challenge`.
+  PasskeyAssertion assertion = 2;
+}
+
+// A verified device.
+message VerifyDeviceResponse {
+  // When the verification ends: 10 minutes from now.
+  google.protobuf.Timestamp verified_until = 1;
+  // The passkey that verified it.
+  PasskeyRef passkey = 2;
 }

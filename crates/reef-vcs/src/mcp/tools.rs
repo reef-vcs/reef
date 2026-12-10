@@ -815,6 +815,26 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "agents never approve: a person approves in the web UI with a passkey (R3.43)",
     ),
     (
+        "/reef.api.v1.IdentityService/ListPasskeyRequests",
+        "a paired phone's passkey waits for a person on the daemon's machine: the web UI's Passkeys page and `reef identity passkey list` show it (R3.40)",
+    ),
+    (
+        "/reef.api.v1.IdentityService/GetPasskeyRequest",
+        "read by the phone that asked, which waits on it (R3.40)",
+    ),
+    (
+        "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
+        "agents never approve a passkey: a person does, on the daemon's machine (R3.40)",
+    ),
+    (
+        "/reef.api.v1.IdentityService/StartDeviceVerification",
+        "only a paired device verifies itself, with Face ID or Touch ID (R3.40)",
+    ),
+    (
+        "/reef.api.v1.IdentityService/VerifyDevice",
+        "only a paired device verifies itself, with Face ID or Touch ID (R3.40)",
+    ),
+    (
         "/reef.api.v1.ChangeService/ReadChangeDescription",
         "a stream; get_change reads the whole through it when the answer says description_cut",
     ),
@@ -2003,7 +2023,7 @@ mod tests {
                     || path.starts_with("/reef.api.v1.IdentityService/")
             })
             .collect();
-        assert_eq!(evidence.len(), 28);
+        assert_eq!(evidence.len(), 33);
         for path in evidence {
             assert!(NOT_TOOLS.iter().any(|(rpc, _)| *rpc == path), "{path}");
             assert!(!TOOLS.iter().any(|tool| tool.rpc == path), "{path}");

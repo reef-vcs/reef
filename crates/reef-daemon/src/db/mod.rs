@@ -77,7 +77,7 @@ pub use jobs::{
     insert_job_evidence_in, insert_job_in, job_evidence_in, job_in, next_job_evidence_seq_in,
     open_job_by_spec_in, open_job_count_in, queued_jobs_in, repository_exists_in, update_job_in,
 };
-pub use passkeys::{PasskeyInserted, PasskeyRow, PasskeyUsed};
+pub use passkeys::{PasskeyInserted, PasskeyRemover, PasskeyRow, PasskeyUsed};
 pub use provenance::{
     DeclaredColumns, ProvenanceFilter, ProvenanceRow, ProvenanceSessionRow, StoredProvenance,
 };
@@ -116,7 +116,9 @@ pub use undo::{UndoDependentRow, UndoRecordRow};
 /// slots), `0038_compute_charges` (R3.20), `0039_assignment_web_session`
 /// (R3.35), `0040_job_base` (R3.22), `0041_reverts` (R3.47) and
 /// `0044_undo_records` (R3.26; `0042` and `0043` are the sibling tickets'
-/// slots) and `0046_evidence_link_base` (#477; `0045` is R3.18's slot).
+/// slots), `0046_evidence_link_base` (#477; `0045` is R3.18's slot) and
+/// `0050_remote_passkeys` (R3.40's second pull request; `0047` to `0049` are
+/// the sibling tickets' slots).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -253,6 +255,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0046_evidence_link_base",
         include_str!("migrations/0046_evidence_link_base.sql"),
+    ),
+    (
+        "0050_remote_passkeys",
+        include_str!("migrations/0050_remote_passkeys.sql"),
     ),
 ];
 
@@ -1050,7 +1056,8 @@ mod tests {
                 "0040_job_base",
                 "0041_reverts",
                 "0044_undo_records",
-                "0046_evidence_link_base"
+                "0046_evidence_link_base",
+                "0050_remote_passkeys"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1117,7 +1124,8 @@ mod tests {
                 "0040_job_base",
                 "0041_reverts",
                 "0044_undo_records",
-                "0046_evidence_link_base"
+                "0046_evidence_link_base",
+                "0050_remote_passkeys"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
