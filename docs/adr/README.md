@@ -125,3 +125,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0111](0111-minimal-check-set.md) | Minimal check set: a passing check on a related tree stands for each target the diff cannot reach by path, declared dependency or recorded call; the symbol index only adds, and gates reuse | accepted |
 | [0112](0112-signoff-binds-reviewed-diff.md) | A person's sign-off binds to the diff it was given on | accepted |
 | [0113](0113-workspace-map.md) | The workspace map: ADR 0079's overlap read for every active workspace, and the last hour's landings | accepted (amended for #515) |
+| [0115](0115-seatbelt-process-mark.md) | A check's Seatbelt sandbox marks its processes | accepted |
