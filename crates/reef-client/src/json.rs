@@ -1944,6 +1944,7 @@ pub fn help_reason_name(reason: i32) -> Option<&'static str> {
         Ok(v1::HelpReason::Blocked) => "blocked",
         Ok(v1::HelpReason::Unclear) => "unclear",
         Ok(v1::HelpReason::Other) => "other",
+        Ok(v1::HelpReason::Intent) => "intent",
         Err(_) => UNKNOWN,
     };
     Some(name)
@@ -2014,6 +2015,7 @@ pub fn assignment_reason_name(reason: i32) -> Option<&'static str> {
         Ok(R::Reopened) => "reopened",
         Ok(R::Ask) => "ask",
         Ok(R::Attempts) => "attempts",
+        Ok(R::Intent) => "intent",
         Ok(R::Allowed) => "allowed",
         Ok(R::Withdrawn) => "withdrawn",
         Err(_) => UNKNOWN,
@@ -2071,6 +2073,36 @@ impl From<&v1::ConflictTierDecision> for ConflictTierDecision {
     }
 }
 
+/// A resolver's escalation of an assignment (R3.29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ConflictEscalation {
+    /// The last escalation.
+    pub escalated_at: Option<String>,
+    /// The session that escalated.
+    pub session_id: String,
+    /// Its agent; untrusted text.
+    pub agent: String,
+    /// The question: a help request with reason `intent`.
+    pub help_request_id: String,
+    /// A person's answer that let it go on.
+    pub answer_id: Option<String>,
+    /// How many times its resolvers escalated it.
+    pub escalations: u32,
+}
+
+impl From<&v1::ConflictEscalation> for ConflictEscalation {
+    fn from(row: &v1::ConflictEscalation) -> Self {
+        Self {
+            escalated_at: time(row.escalated_at.as_ref()),
+            session_id: row.session_id.clone(),
+            agent: row.agent.clone(),
+            help_request_id: row.help_request_id.clone(),
+            answer_id: text(&row.answer_id),
+            escalations: row.escalations,
+        }
+    }
+}
+
 /// One conflict a change resolved (R3.28).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ConflictResolution {
@@ -2098,6 +2130,8 @@ pub struct ConflictResolution {
     pub resolved_actor: Option<String>,
     /// When it closed.
     pub resolved_at: Option<String>,
+    /// Its resolver escalated it (R3.29): landing needs a person's sign-off.
+    pub escalated: bool,
 }
 
 impl From<&v1::ConflictResolution> for ConflictResolution {
@@ -2114,6 +2148,7 @@ impl From<&v1::ConflictResolution> for ConflictResolution {
             resolved_agent: text(&row.resolved_agent),
             resolved_actor: text(&row.resolved_actor),
             resolved_at: time(row.resolved_at.as_ref()),
+            escalated: row.escalated,
         }
     }
 }
@@ -2221,6 +2256,8 @@ pub struct ConflictAssignment {
     pub go_ahead_at: Option<String>,
     /// Closed resolved: landing the change needs a person's sign-off.
     pub approval: bool,
+    /// Its resolvers' escalation (R3.29); `null` when it never escalated.
+    pub escalation: Option<ConflictEscalation>,
 }
 
 impl From<&v1::ConflictAssignment> for ConflictAssignment {
@@ -2254,6 +2291,7 @@ impl From<&v1::ConflictAssignment> for ConflictAssignment {
             go_ahead_identity_id: text(&row.go_ahead_identity_id),
             go_ahead_at: time(row.go_ahead_at.as_ref()),
             approval: row.approval,
+            escalation: row.escalation.as_ref().map(ConflictEscalation::from),
         }
     }
 }

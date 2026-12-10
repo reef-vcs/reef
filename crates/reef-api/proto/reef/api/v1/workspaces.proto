@@ -480,8 +480,10 @@ message Workspace {
   // With step ASK: the conflict's assignment (`asg_`) that waits for a
   // person (R3.28), for `reef ask --reason conflict --conflict`.
   string conflict_assignment_id = 31;
-  // With step ASK: why the conflict waits, ASK (its policy tier) or
-  // ATTEMPTS (its attempt limit is used up) (R3.28).
+  // With step ASK: why the conflict waits, ASK (its policy tier),
+  // ATTEMPTS (its attempt limit is used up) (R3.28) or INTENT (its
+  // resolver escalated it, R3.29); with INTENT, `help_request_id` is the
+  // escalation's question.
   ConflictAssignmentReason conflict_block_reason = 32;
   // With step DEPENDENCY: the change below that left review, and how to
   // move off it (R3.11).

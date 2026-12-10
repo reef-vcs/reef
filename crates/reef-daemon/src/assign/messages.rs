@@ -8,7 +8,7 @@ use reef_lib::jj::oplog::OpEntry;
 
 use super::{KIND_DEPENDENCY, KIND_TREE, KIND_UNDONE, Reason, State};
 use crate::daemon::AppState;
-use crate::db::{AssignmentEventRow, AssignmentRow, OwnerColumns, TierColumns};
+use crate::db::{AssignmentEventRow, AssignmentRow, IntentColumns, OwnerColumns, TierColumns};
 use crate::model::Timestamp;
 
 fn time(at: Timestamp) -> prost_types::Timestamp {
@@ -102,6 +102,20 @@ fn tier_message(columns: &TierColumns) -> Option<v1::ConflictTierDecision> {
     Some(message)
 }
 
+/// `columns` as the escalation an assignment carries (R3.29); `None` when
+/// its resolvers never escalated it.
+fn escalation_message(columns: &IntentColumns) -> Option<v1::ConflictEscalation> {
+    let at = columns.at?;
+    Some(v1::ConflictEscalation {
+        escalated_at: Some(time(at)),
+        session_id: columns.session_id.clone().unwrap_or_default(),
+        agent: columns.agent.clone().unwrap_or_default(),
+        help_request_id: columns.comment_id.clone().unwrap_or_default(),
+        answer_id: columns.answer_id.clone().unwrap_or_default(),
+        escalations: columns.escalations,
+    })
+}
+
 /// `row`, closed resolved, as the resolution a proposal lists (R3.28).
 pub fn resolution_message(state: &AppState, row: &AssignmentRow) -> v1::ConflictResolution {
     let session = row
@@ -122,6 +136,7 @@ pub fn resolution_message(state: &AppState, row: &AssignmentRow) -> v1::Conflict
             .unwrap_or_default(),
         resolved_actor: session.map(|s| s.actor).unwrap_or_default(),
         resolved_at: row.closed_at.map(time),
+        escalated: row.intent.at.is_some(),
         ..v1::ConflictResolution::default()
     };
     message.set_tier(tier_value(row.tier.tier.as_deref()));
@@ -212,6 +227,7 @@ pub fn assignment_message(
         go_ahead_identity_id: row.go_ahead_identity_id.clone().unwrap_or_default(),
         go_ahead_at: row.go_ahead_at.map(time),
         approval: row.approval,
+        escalation: escalation_message(&row.intent),
         ..v1::ConflictAssignment::default()
     };
     message.set_kind(match row.kind.as_str() {

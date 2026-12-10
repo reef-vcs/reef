@@ -162,6 +162,7 @@ pub(super) fn comment(reason: Reason, comment: &v1::Comment, now: Timestamp) -> 
                 v1::HelpReason::Conflict => "a conflict",
                 v1::HelpReason::Blocked => "being blocked",
                 v1::HelpReason::Unclear => "an unclear task",
+                v1::HelpReason::Intent => "what to build",
                 v1::HelpReason::Other | v1::HelpReason::Unspecified => "",
             };
             let who = agent_or(agent, "An agent");

@@ -80,6 +80,8 @@ pub enum Reason {
     Blocked,
     /// The task or an instruction is ambiguous.
     Unclear,
+    /// The sides of the change's conflict want different behavior (R3.29).
+    Intent,
     /// Anything else.
     #[default]
     Other,
@@ -87,12 +89,13 @@ pub enum Reason {
 
 impl Reason {
     /// Every reason, in the API's order.
-    pub const ALL: [Reason; 5] = [
+    pub const ALL: [Reason; 6] = [
         Reason::Decision,
         Reason::Conflict,
         Reason::Blocked,
         Reason::Unclear,
         Reason::Other,
+        Reason::Intent,
     ];
 
     /// The column's text.
@@ -102,6 +105,7 @@ impl Reason {
             Reason::Conflict => "conflict",
             Reason::Blocked => "blocked",
             Reason::Unclear => "unclear",
+            Reason::Intent => "intent",
             Reason::Other => "other",
         }
     }
@@ -150,12 +154,16 @@ pub fn check_input(input: Option<&HelpInput>) -> Result<HelpInput, CommentError>
                 conflict: input.conflict,
             });
         }
-        if !matches!(input.reason, Reason::Conflict | Reason::Other) {
-            return Err(CommentError::InvalidConflict {
-                conflict: input.conflict,
-            });
+        match input.reason {
+            Reason::Conflict | Reason::Other => input.reason = Reason::Conflict,
+            // R3.29: the escalation keeps its reason.
+            Reason::Intent => {}
+            _ => {
+                return Err(CommentError::InvalidConflict {
+                    conflict: input.conflict,
+                });
+            }
         }
-        input.reason = Reason::Conflict;
     }
     Ok(input)
 }

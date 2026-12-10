@@ -907,6 +907,7 @@ mod tests {
             go_ahead_identity_id: None,
             go_ahead_at: None,
             approval: false,
+            escalation: None,
         }
     }
 

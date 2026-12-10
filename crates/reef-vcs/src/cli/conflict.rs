@@ -163,6 +163,16 @@ pub(crate) fn file_kind_name(kind: i32) -> Option<&'static str> {
     }
 }
 
+/// What an intent signal found (R3.29): `removal` or `assertions`.
+pub(crate) fn signal_kind_name(kind: i32) -> Option<&'static str> {
+    match v1::IntentSignalKind::try_from(kind) {
+        Ok(v1::IntentSignalKind::Removal) => Some("removal"),
+        Ok(v1::IntentSignalKind::Assertions) => Some("assertions"),
+        Ok(v1::IntentSignalKind::Unspecified) => None,
+        Err(_) => Some(json::UNKNOWN),
+    }
+}
+
 /// What a term holds at a path.
 pub(crate) fn value_type_name(kind: i32) -> Option<&'static str> {
     match v1::ConflictValueType::try_from(kind) {
@@ -190,6 +200,7 @@ names_schema! {
     attribution_schema = attribution_name;
     file_kind_schema = file_kind_name;
     value_type_schema = value_type_name;
+    signal_kind_schema = signal_kind_name;
 }
 
 fn text(value: &str) -> Option<String> {
@@ -297,6 +308,19 @@ pub(crate) struct ConflictHunk {
     terms: Vec<ConflictHunkTerm>,
 }
 
+/// A pattern in a conflicted file that often means the sides want different
+/// behavior (R3.29). Advice, never a block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct IntentSignal {
+    /// What it found.
+    #[schemars(schema_with = "signal_kind_schema")]
+    kind: Option<String>,
+    /// An index into the file's `hunks`; `null` for the whole file.
+    hunk: Option<u32>,
+    /// The sides it names, as term indexes.
+    terms: Vec<u32>,
+}
+
 /// One conflicted path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub(crate) struct ConflictFile {
@@ -317,6 +341,9 @@ pub(crate) struct ConflictFile {
     binary: bool,
     /// A term is too large: no hunks.
     too_large: bool,
+    /// What often means the sides want different behavior (R3.29):
+    /// `show` only, and the hunk-level ones only with `--hunks`.
+    signals: Vec<IntentSignal>,
 }
 
 /// One conflicted commit's conflict (R3.25).
@@ -443,6 +470,15 @@ impl From<&v1::Conflict> for Conflict {
                         .collect(),
                     binary: file.binary,
                     too_large: file.too_large,
+                    signals: file
+                        .signals
+                        .iter()
+                        .map(|signal| IntentSignal {
+                            kind: signal_kind_name(signal.kind).map(str::to_owned),
+                            hunk: signal.hunk,
+                            terms: signal.terms.clone(),
+                        })
+                        .collect(),
                 })
                 .collect(),
             files_total: conflict.files_total,

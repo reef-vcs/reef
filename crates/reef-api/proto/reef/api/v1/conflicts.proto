@@ -335,6 +335,34 @@ message ConflictFile {
   // hunks' text over 2 MiB, or the file alone over the response's limit:
   // no hunks.
   bool too_large = 8;
+  // Patterns that often mean the sides want different behavior (R3.29);
+  // GetConflict only, and the hunk-level ones only with `hunks`.
+  repeated IntentSignal signals = 9;
+}
+
+// A pattern in a conflicted file that often means the sides want different
+// behavior (R3.29). Found by line pattern on read; advice for the resolver
+// and a person, never a block.
+enum IntentSignalKind {
+  // Not set.
+  INTENT_SIGNAL_KIND_UNSPECIFIED = 0;
+  // A side removes what another side changes: a modify/delete file, or a
+  // hunk one side empties.
+  INTENT_SIGNAL_KIND_REMOVAL = 1;
+  // In a test, two sides replace the same base assertion with different
+  // ones.
+  INTENT_SIGNAL_KIND_ASSERTIONS = 2;
+}
+
+// One signal of a conflicted file (R3.29).
+message IntentSignal {
+  // What it found.
+  IntentSignalKind kind = 1;
+  // An index into the file's `hunks`; unset for the whole file.
+  optional uint32 hunk = 2;
+  // REMOVAL: the removing sides, then the changing; ASSERTIONS: the two
+  // sides.
+  repeated uint32 terms = 3;
 }
 
 // One conflicted commit's conflict.
@@ -441,6 +469,8 @@ message ConflictAssignment {
   // Closed RESOLVED: landing the change needs a person's sign-off
   // (`builtin:resolution`).
   bool approval = 29;
+  // Its resolvers' escalation (R3.29); unset when it never escalated.
+  ConflictEscalation escalation = 30;
 }
 
 // ListConflicts' request.

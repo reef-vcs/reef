@@ -247,6 +247,7 @@ impl CommentService for CommentHandler {
             operation,
             snapshot,
             confirm_refused: outcome.confirm_refused.unwrap_or_default(),
+            assignment: None,
         }))
     }
 

@@ -19,6 +19,7 @@ package reef.api.v1;
 
 import "google/protobuf/timestamp.proto";
 import "reef/api/v1/comment_event.proto";
+import "reef/api/v1/conflicts.proto";
 import "reef/api/v1/lifecycle.proto";
 import "reef/api/v1/operations.proto";
 import "reef/api/v1/options.proto";
@@ -51,8 +52,10 @@ service CommentService {
   // longer has; metadata `conflict_id`), HELP_ALREADY_OPEN (the asking session has an
   // open help request on the change; metadata `id`), CONFLICT_NOT_BLOCKED
   // (`help.while_blocked` and the assignment does not wait for a person;
-  // metadata `assignment`) or SELF_ANSWER (an answer from the session that
-  // asked; metadata `id`);
+  // metadata `assignment`), SELF_ANSWER (an answer from the session that
+  // asked; metadata `id`) or NOT_RESOLVER (a help request with reason
+  // INTENT from a workspace that is not the conflict's resolver; metadata
+  // `assignment`, `state`);
   // UNAVAILABLE with reason TOO_MANY_COMMENTS, TOO_MANY_INSTRUCTIONS or
   // TOO_MANY_HELP_REQUESTS (metadata `max`); PERMISSION_DENIED with reason
   // REMOTE_IDENTITY_REQUIRED; a failed snapshot's own error.
@@ -175,6 +178,11 @@ enum HelpReason {
   HELP_REASON_UNCLEAR = 4;
   // Anything else.
   HELP_REASON_OTHER = 5;
+  // The change's conflict: its sides disagree on what to build. Asked by the
+  // conflict's resolver from its workspace, it also blocks the conflict's
+  // assignment (reason INTENT) until a person answers or allows it (R3.29).
+  // Records the conflict and assignment ids as CONFLICT does.
+  HELP_REASON_INTENT = 6;
 }
 
 // Which version of an anchored file a comment's lines are in.
@@ -353,6 +361,7 @@ message HelpInput {
   // for a person (BLOCKED, R3.28); otherwise FAILED_PRECONDITION with
   // reason CONFLICT_NOT_BLOCKED. `reef here`'s `ask` step sets it, so a
   // question it suggested is refused once a person let the agent go on.
+  // Ignored with reason INTENT (R3.29).
   bool while_blocked = 5;
 }
 
@@ -480,6 +489,10 @@ message CreateCommentResponse {
   Operation snapshot = 3;
   // Why `confirm` did not confirm the instruction, when it did not.
   string confirm_refused = 4;
+  // The conflict assignment afterwards, when this help request escalated one
+  // or this answer let one go on, or when an escalation found the assignment
+  // moved (R3.29). Unset otherwise.
+  ConflictAssignment assignment = 5;
 }
 
 // One comment.
