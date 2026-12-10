@@ -73,6 +73,7 @@ Phase 2 is complete and released as 0.2.0 to 0.4.0 (0.4.2 on jj-lib 0.47.0, 2026
 | #272 | [issue-272-disk-accounting.md](issue-272-disk-accounting.md) | M | #264, R1.02, R1.20, R2.20, #260 | #274 (eviction by its figures and budget); G1, G2 and G4 of RX.06's fleet gate |
 | #263 | [issue-263-overlaps.md](issue-263-overlaps.md) | M | R2.02, R2.23, #114, #259 | R3.36 (reads the same overlap computation); symbol-level matching and an overlap event (follow-ups) |
 | #262, #327 | [issue-262-here-lifecycle.md](issue-262-here-lifecycle.md) | M | R1.26, R2.23, #114, R3.09, R3.10, R3.13, #258, #259, R3.25, #263 | R3.45 (`here` waits instead of landing where landing is automatic); #123's other brief views |
+| #476, #459, #449 | [issue-476-459-449-hardening.md](issue-476-459-449-hardening.md) (three pull requests) | M | R3.06, R3.22, R3.27, R3.28, R3.12, R3.32, #458, #447 | RX.02 (closes S-341's Seatbelt escape, a harness agent recorded as a person, an orphan's store mounts) |
 | RX.02 | not yet briefed (Security review of evidence and identity) | L | Phase 3 (cross-cutting) | none listed |
 | RX.03 | not yet briefed (Opt-in telemetry) | M | Phase 3 (cross-cutting) | none listed |
 
