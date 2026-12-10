@@ -180,6 +180,19 @@ pub(crate) fn presence_used(
     );
 }
 
+/// A paired device verified with a passkey touch (R3.40).
+pub(crate) fn device_verified(row: &crate::db::PasskeyRow, token_id: &str, token_name: &str) {
+    tracing::info!(
+        target: "reef_daemon::identity::audit",
+        passkey_id = %row.id,
+        identity_id = %row.identity_id,
+        fingerprint = %row.fingerprint,
+        remote_token_id = token_id,
+        remote_token = token_name,
+        "passkey verified a paired device"
+    );
+}
+
 /// An approval requested, approved, declined or expired (R3.43).
 pub(crate) fn approval(
     action: &'static str,

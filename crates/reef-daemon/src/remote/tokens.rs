@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -45,6 +45,38 @@ struct Entry {
     streams: usize,
     /// The last use not yet written to the database.
     unflushed: Option<(Timestamp, String)>,
+    /// A paired device's verification (R3.40), in memory only: a restart, a
+    /// revoke and an expiry each end it.
+    verification: Verification,
+}
+
+/// A device's verification and the challenge it was asked to sign.
+#[derive(Debug, Default)]
+struct Verification {
+    /// The challenge [`Tokens::start_verification`] gave, and when it stops
+    /// being accepted; a new start replaces it.
+    challenge: Option<([u8; 32], Instant)>,
+    /// When the verification ends.
+    until: Option<Instant>,
+}
+
+impl Entry {
+    fn new(row: RemoteTokenRow, ended: CancellationToken) -> Entry {
+        Entry {
+            row,
+            ended,
+            in_flight: 0,
+            streams: 0,
+            unflushed: None,
+            verification: Verification::default(),
+        }
+    }
+
+    /// Ends the token's streams and its verification.
+    fn end(&mut self) {
+        self.ended.cancel();
+        self.verification = Verification::default();
+    }
 }
 
 /// The tokens.
@@ -93,8 +125,23 @@ pub struct Verified {
     pub scope: TokenScope,
     /// The address a device was paired at (R3.40).
     pub device_origin: Option<String>,
+    /// The identity it is linked to, by id.
+    pub identity_id: Option<String>,
+    /// A device verified within [`super::Limits::device_verification`].
+    pub verified: bool,
     /// Cancelled when it is revoked or expires.
     pub ended: CancellationToken,
+}
+
+/// Why [`Tokens::take_verification`] refused a challenge.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StaleChallenge {
+    /// The token is no live device.
+    NotDevice,
+    /// This token started no verification with it, or it was used.
+    Unknown,
+    /// It expired.
+    Expired,
 }
 
 /// Why [`Tokens::verify`] or [`Tokens::hold`] refused.
@@ -206,13 +253,7 @@ impl Tokens {
                 if !row.is_live(now) {
                     ended.cancel();
                 }
-                let entry = Entry {
-                    row,
-                    ended,
-                    in_flight: 0,
-                    streams: 0,
-                    unflushed: None,
-                };
+                let entry = Entry::new(row, ended);
                 (entry.row.id.clone(), entry)
             })
             .collect();
@@ -297,7 +338,7 @@ impl Tokens {
         )?;
         if let Some(entry) = replaced.as_ref().and_then(|id| entries.get_mut(id)) {
             entry.row.revoked_at = Some(row.created_at);
-            entry.ended.cancel();
+            entry.end();
         }
         Ok(Paired {
             row,
@@ -382,16 +423,7 @@ impl Tokens {
             device_origin: new.device_origin,
         };
         self.db.insert_remote_token(&row, replaced)?;
-        entries.insert(
-            id.clone(),
-            Entry {
-                row: row.clone(),
-                ended: CancellationToken::new(),
-                in_flight: 0,
-                streams: 0,
-                unflushed: None,
-            },
-        );
+        entries.insert(id.clone(), Entry::new(row.clone(), CancellationToken::new()));
         Ok((row, format!("{PREFIX}{id}_{secret}")))
     }
 
@@ -447,7 +479,7 @@ impl Tokens {
         };
         self.db.revoke_remote_token(&entry.row.id, now)?;
         entry.row.revoked_at = Some(now);
-        entry.ended.cancel();
+        entry.end();
         Ok(entry.row.clone())
     }
 
@@ -474,17 +506,86 @@ impl Tokens {
             return Err(Refusal::Revoked);
         }
         if row.expires_at.is_some_and(|at| at <= now) {
-            entry.ended.cancel();
+            entry.end();
             return Err(Refusal::Expired);
         }
         entry.unflushed = Some((now, peer.to_string()));
+        let verified = entry
+            .verification
+            .until
+            .is_some_and(|until| until > Instant::now());
+        let row = &entry.row;
         Ok(Verified {
             id: row.id.clone(),
             name: row.name.clone(),
             scope: row.scope,
             device_origin: row.device_origin.clone(),
+            identity_id: row.identity_id.clone(),
+            verified,
             ended: entry.ended.clone(),
         })
+    }
+
+    /// A new verification challenge for live device `id` (R3.40), single
+    /// use, accepted for [`super::Limits::device_challenge`] after `now`; it
+    /// replaces one not yet used. `None` for a token that is no live device.
+    pub(crate) fn start_verification(&self, id: &str, now: Instant) -> Option<[u8; 32]> {
+        let mut entries = self.lock();
+        let entry = entries
+            .get_mut(id)
+            .filter(|entry| entry.row.scope == TokenScope::Device)
+            .filter(|entry| entry.row.is_live(Timestamp::now()))?;
+        let mut challenge = [0_u8; 32];
+        rand::rng().fill(&mut challenge);
+        entry.verification.challenge = Some((challenge, now + self.limits.device_challenge));
+        Some(challenge)
+    }
+
+    /// Takes device `id`'s verification challenge at `now`: it must be the
+    /// one started and unexpired. Taken either way, so a guess spends it.
+    pub(crate) fn take_verification(
+        &self,
+        id: &str,
+        challenge: &[u8],
+        now: Instant,
+    ) -> Result<[u8; 32], StaleChallenge> {
+        let mut entries = self.lock();
+        let entry = entries
+            .get_mut(id)
+            .filter(|entry| entry.row.scope == TokenScope::Device)
+            .filter(|entry| entry.row.is_live(Timestamp::now()))
+            .ok_or(StaleChallenge::NotDevice)?;
+        let (started, expires) = entry
+            .verification
+            .challenge
+            .take()
+            .ok_or(StaleChallenge::Unknown)?;
+        if started.as_slice() != challenge {
+            return Err(StaleChallenge::Unknown);
+        }
+        if expires <= now {
+            return Err(StaleChallenge::Expired);
+        }
+        Ok(started)
+    }
+
+    /// Records that a passkey touch verified live device `id` at `now`: it
+    /// stays verified for [`super::Limits::device_verification`]. The end of
+    /// the verification, or `None` for a token that is no live device.
+    pub(crate) fn mark_verified(&self, id: &str, now: Instant) -> Option<Instant> {
+        let mut entries = self.lock();
+        let entry = entries
+            .get_mut(id)
+            .filter(|entry| entry.row.scope == TokenScope::Device)
+            .filter(|entry| entry.row.is_live(Timestamp::now()))?;
+        let until = now + self.limits.device_verification;
+        entry.verification.until = Some(until);
+        Some(until)
+    }
+
+    /// The limits it was loaded with.
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// Why token `id`'s stream ended: `revoked`, `expired`, or `unknown`
@@ -586,9 +687,9 @@ impl Tokens {
     /// Ends expired tokens' streams.
     pub fn sweep(&self) {
         let now = Timestamp::now();
-        for entry in self.lock().values() {
+        for entry in self.lock().values_mut() {
             if !entry.row.is_live(now) && !entry.ended.is_cancelled() {
-                entry.ended.cancel();
+                entry.end();
             }
         }
     }

@@ -448,9 +448,9 @@ service IdentityService {
   // minutes (DEVICE_VERIFICATION_REQUIRED). Only a paired device calls it.
   //
   // Errors: PERMISSION_DENIED with reason DEVICE_REQUIRED for any other
-  // caller; FAILED_PRECONDITION with reason PRESENCE_REQUIRED (metadata
-  // `identity`, `has_passkey`) when the device's person has no live passkey
-  // at the device's RP ID.
+  // caller; FAILED_PRECONDITION with reason PASSKEY_REQUIRED (metadata
+  // `identity`, `has_passkey` `false`) when the device's person has no live
+  // passkey at the device's RP ID.
   rpc StartDeviceVerification(StartDeviceVerificationRequest) returns (StartDeviceVerificationResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }

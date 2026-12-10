@@ -66,9 +66,9 @@ const MAX_EMAIL_BYTES: usize = 254;
 /// [`IdentityError::PresenceRequired`]'s message.
 fn presence_required(identity: &str, has_passkey: bool, what: &str) -> String {
     if has_passkey {
-        format!("{what} from the web UI needs a touch of one of {identity}'s passkeys")
+        format!("{what} needs a touch of one of {identity}'s passkeys")
     } else {
-        format!("{identity} has no passkey; {what} from the web UI needs one")
+        format!("{identity} has no passkey at this address; {what} needs one")
     }
 }
 
@@ -323,6 +323,13 @@ pub enum IdentityError {
         /// The RPC.
         method: &'static str,
     },
+    /// A paired device's own call from any other caller: `DEVICE_REQUIRED`
+    /// (R3.40).
+    #[error("{method} is a paired device's own call")]
+    DeviceRequired {
+        /// The RPC.
+        method: &'static str,
+    },
     /// A passkey registration or removal on the socket:
     /// `PASSKEY_NEEDS_WEB` (R3.43).
     #[error("{method} needs the web UI: a passkey ceremony runs in a browser")]
@@ -448,6 +455,7 @@ impl Classify for IdentityError {
             Self::Refused { .. }
             | Self::PasskeyOverRemote { .. }
             | Self::PasskeyNeedsWeb { .. }
+            | Self::DeviceRequired { .. }
             | Self::ApprovalNeedsWeb { .. } => ErrorKind::PermissionDenied,
             Self::ApprovalBusy { .. } => ErrorKind::Unavailable,
             Self::Authority(error) => error.kind(),
@@ -587,7 +595,11 @@ impl Advise for IdentityError {
                 ["reef", "identity", "passkey", "list"],
             ),
             Self::PasskeyOverRemote { .. } => Advice::hint(
-                "Passkeys and approvals work only in the web UI on the daemon's machine (`reef ui`): the remote listener has no origin a passkey works at.",
+                "Passkeys and approvals work only at a page's origin: the web UI on the daemon's machine (`reef ui`), or a phone paired with `reef remote pair`. A token's call has none.",
+            ),
+            Self::DeviceRequired { .. } => Advice::run(
+                "Only a paired phone verifies itself; pair one on the daemon's machine.",
+                ["reef", "remote", "pair", "iphone"],
             ),
             Self::PasskeyNeedsWeb { .. } => Advice::run(
                 "Add or remove a passkey on the web UI's Passkeys page.",
@@ -779,6 +791,10 @@ impl IdentityError {
             ),
             Self::PasskeyNeedsWeb { method } => (
                 reason::PASSKEY_NEEDS_WEB,
+                vec![("method", (*method).to_owned())],
+            ),
+            Self::DeviceRequired { method } => (
+                reason::DEVICE_REQUIRED,
                 vec![("method", (*method).to_owned())],
             ),
             Self::PasskeyAlgorithm { algorithm, .. } => (

@@ -28,7 +28,8 @@ use reef_evidence::webauthn::testing::{AAGUID, Authenticator, client_data_json};
 use reef_evidence::webauthn::{
     Algorithm, ApprovalFor, Approves, Assertion, Check, PasskeyChange, PasskeyKey,
     PresenceEvidence, approval_challenge, approval_payload, check_assertion, check_registration,
-    passkey_change_challenge, passkey_change_payload,
+    device_verification_challenge, device_verification_payload, passkey_change_challenge,
+    passkey_change_payload,
 };
 use reef_evidence::{Invalid, KeyId, PAYLOAD_TYPE, SigningKey};
 use serde_json::{Value, json};
@@ -566,7 +567,30 @@ fn challenges_are_pinned() {
         &assertion,
     )
     .unwrap();
-    for other in [passkey_change_challenge(add), approval_challenge(&approval)] {
+    // R3.40: a phone's passkey approved on the daemon's machine covers its
+    // key, and a device's verification is of its own type.
+    let fingerprint = "ab".repeat(32);
+    let add_for = PasskeyChange::AddFor {
+        registration_challenge: &registration,
+        fingerprint: &fingerprint,
+    };
+    assert_eq!(
+        String::from_utf8(passkey_change_payload(add_for)).unwrap(),
+        format!(
+            "add-for\n{}\n{fingerprint}\n",
+            URL_SAFE_NO_PAD.encode(registration)
+        )
+    );
+    assert_eq!(
+        String::from_utf8(device_verification_payload(&registration, "rt_0123")).unwrap(),
+        format!("verify\n{}\nrt_0123\n", URL_SAFE_NO_PAD.encode(registration))
+    );
+    for other in [
+        passkey_change_challenge(add),
+        passkey_change_challenge(add_for),
+        device_verification_challenge(&registration, "rt_0123"),
+        approval_challenge(&approval),
+    ] {
         assert_eq!(
             refused(check_assertion(
                 authenticator.passkey(),

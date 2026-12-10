@@ -41,6 +41,43 @@ use crate::model::Timestamp;
 /// under it.
 pub const RP_ID: &str = reef_policy::origin::LOCAL_HOST;
 
+/// Where a page runs a passkey ceremony (R3.40): its exact origin and its
+/// RP ID, which travel together, so a check never pairs one page's origin
+/// with another's passkeys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageOrigin {
+    /// The exact origin, such as `http://<16 hex>.reef.localhost:17333`.
+    pub origin: String,
+    /// The RP ID: `reef.localhost` for the local web UI, the host of
+    /// `[remote] origin` for a paired device.
+    pub rp_id: String,
+}
+
+impl PageOrigin {
+    /// The local web UI at `origin`.
+    pub fn local(origin: &str) -> PageOrigin {
+        PageOrigin {
+            origin: origin.to_owned(),
+            rp_id: RP_ID.to_owned(),
+        }
+    }
+
+    /// A paired device at `origin`, `[remote] origin` as it was paired; its
+    /// host is the RP ID. `None` for an origin that does not parse.
+    pub fn device(origin: &str) -> Option<PageOrigin> {
+        let parsed = reef_policy::Origin::parse(origin).ok()?;
+        Some(PageOrigin {
+            origin: parsed.as_str().to_owned(),
+            rp_id: parsed.host().to_owned(),
+        })
+    }
+
+    /// Whether `row` was registered at this page's RP ID.
+    pub fn holds(&self, row: &PasskeyRow) -> bool {
+        row.rp_id == self.rp_id
+    }
+}
+
 /// The most live passkeys one identity may hold.
 pub const MAX_PASSKEYS: usize = 32;
 
@@ -418,7 +455,7 @@ impl Identities {
             let change = webauthn::passkey_change_challenge(PasskeyChange::Add {
                 registration_challenge: &challenge,
             });
-            self.verify_assertion(&identity.id, approval, &change, origin)?;
+            self.verify_assertion(&identity.id, approval, &change, &PageOrigin::local(origin))?;
         }
         let now = Timestamp::now();
         let row = PasskeyRow {
@@ -480,7 +517,7 @@ impl Identities {
             });
         };
         let change = webauthn::passkey_change_challenge(PasskeyChange::Remove { passkey: &row.id });
-        self.verify_assertion(&identity.id, assertion, &change, origin)?;
+        self.verify_assertion(&identity.id, assertion, &change, &PageOrigin::local(origin))?;
         let reason = match request.reason.trim() {
             "" => "removed".to_owned(),
             reason => format!("removed: {reason}"),
@@ -567,7 +604,8 @@ impl Identities {
                 what: write.what(),
             });
         };
-        let (row, _, _) = self.verify_assertion(&identity.id, assertion, challenge, origin)?;
+        let (row, _, _) =
+            self.verify_assertion(&identity.id, assertion, challenge, &PageOrigin::local(origin))?;
         // A passkey with no sign count signs the same bytes for every touch
         // over one challenge, and an ECDSA signature has a second valid
         // form, so what is spent is the passkey's approval of this
@@ -654,19 +692,19 @@ impl Identities {
         })
     }
 
-    /// Checks `assertion` over `challenge` as a ceremony of the web UI at
-    /// `origin`: by a live passkey of `identity_id` (`passkey`), passing
-    /// `reef_evidence`'s checks (`type`, `challenge`, `origin`, `rp`,
-    /// `flags`, `signature`), from exactly `origin`, with a sign count above
-    /// the passkey's last unless both are 0 (`counter`), which it records
-    /// with the time of use. The passkey as it is after, its key, and the
-    /// assertion.
+    /// Checks `assertion` over `challenge` as a ceremony of `page`: by a
+    /// live passkey of `identity_id` (`passkey`) registered at the page's RP
+    /// ID (`rp`), passing `reef_evidence`'s checks (`type`, `challenge`,
+    /// `origin`, `rp`, `flags`, `signature`), from exactly the page's origin,
+    /// with a sign count above the passkey's last unless both are 0
+    /// (`counter`), which it records with the time of use. The passkey as it
+    /// is after, its key, and the assertion.
     pub(crate) fn verify_assertion(
         &self,
         identity_id: &str,
         assertion: &v1::PasskeyAssertion,
         challenge: &[u8; 32],
-        origin: &str,
+        page: &PageOrigin,
     ) -> Result<(PasskeyRow, PasskeyKey, Assertion), IdentityError> {
         let unknown = || IdentityError::PasskeyInvalid {
             check: "passkey",
@@ -678,16 +716,25 @@ impl Identities {
             .into_iter()
             .find(|row| row.credential_id == assertion.credential_id)
             .ok_or_else(unknown)?;
+        if !page.holds(&row) {
+            return Err(IdentityError::PasskeyInvalid {
+                check: "rp",
+                message: format!(
+                    "passkey {} is for {:?}, not this page's {:?}",
+                    row.id, row.rp_id, page.rp_id
+                ),
+            });
+        }
         let key = PasskeyKey::from_spki(&row.public_key, row.algorithm).map_err(invalid)?;
         let bytes = assertion_of(assertion);
         let asserted =
             webauthn::check_assertion(&key, &row.rp_id, challenge, &bytes).map_err(invalid)?;
-        if asserted.origin != origin {
+        if asserted.origin != page.origin {
             return Err(IdentityError::PasskeyInvalid {
                 check: "origin",
                 message: format!(
-                    "the assertion ran at {:?}, not the web UI's {origin:?}",
-                    asserted.origin
+                    "the assertion ran at {:?}, not this page's {:?}",
+                    asserted.origin, page.origin
                 ),
             });
         }
@@ -711,6 +758,47 @@ impl Identities {
                 ),
             }),
         }
+    }
+
+    /// The live passkeys of `identity_id` at `page`'s RP ID.
+    pub(crate) fn passkeys_at(
+        &self,
+        identity_id: &str,
+        page: &PageOrigin,
+    ) -> Result<Vec<PasskeyRow>, IdentityError> {
+        Ok(self
+            .db
+            .passkeys(Some(identity_id), false)?
+            .into_iter()
+            .filter(|row| page.holds(row))
+            .collect())
+    }
+
+    /// `VerifyDevice` (R3.40): a user-verified assertion, at the device's
+    /// `page`, by a live passkey of its person `identity_id` at its RP ID,
+    /// over [`webauthn::device_verification_challenge`] of the daemon's
+    /// `challenge` and the device's `token_id`. The passkey that verified
+    /// it.
+    pub fn verify_device(
+        &self,
+        identity_id: &str,
+        page: &PageOrigin,
+        (token_id, token_name): (&str, &str),
+        challenge: &[u8; 32],
+        assertion: Option<&v1::PasskeyAssertion>,
+    ) -> Result<PasskeyRow, IdentityError> {
+        let identity = self.person(identity_id)?;
+        let Some(assertion) = assertion else {
+            return Err(IdentityError::PresenceRequired {
+                identity: identity.name,
+                has_passkey: !self.passkeys_at(&identity.id, page)?.is_empty(),
+                what: "verifying this device",
+            });
+        };
+        let signed = webauthn::device_verification_challenge(challenge, token_id);
+        let (row, _, _) = self.verify_assertion(&identity.id, assertion, &signed, page)?;
+        audit::device_verified(&row, token_id, token_name);
+        Ok(row)
     }
 
     fn unused_passkey_id(&self) -> Result<String, IdentityError> {

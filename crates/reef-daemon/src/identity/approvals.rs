@@ -610,7 +610,12 @@ impl Identities {
             });
         }
         let (passkey, key, bytes) =
-            self.verify_assertion(&identity.id, assertion, &approval.challenge(), origin)?;
+            self.verify_assertion(
+                &identity.id,
+                assertion,
+                &approval.challenge(),
+                &super::passkeys::PageOrigin::local(origin),
+            )?;
         self.approvals.hold_point().await;
         let evidence = PresenceEvidence {
             passkey: key,

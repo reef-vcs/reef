@@ -43,7 +43,8 @@ use crate::identity::approvals::{
     Approval, ApprovalRequest, Requester, Resolution, Resolved, State,
 };
 use crate::identity::issue::Channel;
-use crate::identity::passkeys::{ALGORITHMS, RP_ID};
+use crate::identity::passkeys::{ALGORITHMS, PageOrigin, RP_ID};
+use crate::remote::tokens::StaleChallenge;
 use crate::identity::read::{
     issuer_kind_message, kind_message, revocation_row_message, session_key_message,
 };
@@ -181,6 +182,18 @@ fn oidc_message(row: &OidcMatchRow) -> v1::OidcMatch {
         created_at: Some(timestamp(row.created_at)),
         revocation: row.revocation.as_ref().map(revocation_row_message),
     }
+}
+
+/// A paired device's own call (R3.40): its caller, the device and its page,
+/// or `DEVICE_REQUIRED`.
+fn device_page<'a, T>(
+    request: &'a Request<T>,
+    method: &'static str,
+) -> Result<(&'a crate::remote::Caller, &'a crate::remote::Device, PageOrigin), Status> {
+    super::remote_of(request)
+        .and_then(|caller| Some((caller, caller.device.as_ref()?)))
+        .and_then(|(caller, device)| Some((caller, device, PageOrigin::device(&device.origin)?)))
+        .ok_or_else(|| status(IdentityError::DeviceRequired { method }))
 }
 
 /// A web UI session in the API.
@@ -1066,17 +1079,106 @@ impl IdentityService for IdentityHandler {
         Err(crate::error::not_implemented("ResolvePasskeyRequest"))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn start_device_verification(
         &self,
-        _request: Request<v1::StartDeviceVerificationRequest>,
+        request: Request<v1::StartDeviceVerificationRequest>,
     ) -> Result<Response<v1::StartDeviceVerificationResponse>, Status> {
-        Err(crate::error::not_implemented("StartDeviceVerification"))
+        let (caller, device, page) = device_page(&request, "StartDeviceVerification")?;
+        let identity = self.state.identity.person(&device.identity_id).map_err(status)?;
+        let live = self
+            .state
+            .identity
+            .passkeys_at(&identity.id, &page)
+            .map_err(status)?;
+        if live.is_empty() {
+            return Err(status(IdentityError::PresenceRequired {
+                identity: identity.name,
+                has_passkey: false,
+                what: "verifying this device",
+            }));
+        }
+        let tokens = self.state.remote.tokens();
+        let challenge = tokens
+            .start_verification(&caller.token_id, std::time::Instant::now())
+            .ok_or_else(|| {
+                status(IdentityError::DeviceRequired {
+                    method: "StartDeviceVerification",
+                })
+            })?;
+        let expires_at = Timestamp(
+            Timestamp::now()
+                .0
+                .saturating_add(crate::model::duration_millis(tokens.limits().device_challenge)),
+        );
+        Ok(Response::new(v1::StartDeviceVerificationResponse {
+            challenge: challenge.to_vec(),
+            expires_at: Some(timestamp(expires_at)),
+            assertion_challenge: webauthn::device_verification_challenge(
+                &challenge,
+                &caller.token_id,
+            )
+            .to_vec(),
+            rp_id: page.rp_id,
+            credential_ids: live.into_iter().map(|row| row.credential_id).collect(),
+        }))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn verify_device(
         &self,
-        _request: Request<v1::VerifyDeviceRequest>,
+        request: Request<v1::VerifyDeviceRequest>,
     ) -> Result<Response<v1::VerifyDeviceResponse>, Status> {
-        Err(crate::error::not_implemented("VerifyDevice"))
+        let (caller, device, page) = device_page(&request, "VerifyDevice")?;
+        let (caller, device) = (caller.clone(), device.clone());
+        let request = request.into_inner();
+        let tokens = self.state.remote.tokens();
+        let challenge = tokens
+            .take_verification(&caller.token_id, &request.challenge, std::time::Instant::now())
+            .map_err(|stale| {
+                status(IdentityError::PasskeyInvalid {
+                    check: "challenge",
+                    message: match stale {
+                        StaleChallenge::NotDevice => "this token is no live paired device",
+                        StaleChallenge::Unknown => {
+                            "this device started no verification with this challenge, or it was used"
+                        }
+                        StaleChallenge::Expired => "the verification challenge expired",
+                    }
+                    .to_owned(),
+                })
+            })?;
+        let row = self
+            .state
+            .identity
+            .verify_device(
+                &device.identity_id,
+                &page,
+                (&caller.token_id, &caller.token_name),
+                &challenge,
+                request.assertion.as_ref(),
+            )
+            .map_err(status)?;
+        let until = tokens
+            .mark_verified(&caller.token_id, std::time::Instant::now())
+            .ok_or_else(|| {
+                status(IdentityError::DeviceRequired {
+                    method: "VerifyDevice",
+                })
+            })?;
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        Ok(Response::new(v1::VerifyDeviceResponse {
+            verified_until: Some(timestamp(Timestamp(
+                Timestamp::now()
+                    .0
+                    .saturating_add(crate::model::duration_millis(left)),
+            ))),
+            passkey: Some(v1::PasskeyRef {
+                id: row.id,
+                label: row.label,
+                fingerprint: row.fingerprint,
+            }),
+        }))
     }
+
 }
