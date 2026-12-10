@@ -756,6 +756,93 @@ fn is_not_found(error: &walkdir::Error) -> bool {
         .is_some_and(|io| io.kind() == io::ErrorKind::NotFound)
 }
 
+/// Detaches every mount under `root` (`root` itself too when `with_root`),
+/// deepest first, as the mount table names them, with `MNT_DETACH` and
+/// `UMOUNT_NOFOLLOW` (FUSE through `fusermount3 -uz` when unprivileged).
+/// A mount point with a component between `root` and it that is not a
+/// directory (a symlink an agent swapped in) is left mounted and named in
+/// the error, as `store::mount::unmount` leaves it. Gone is fine.
+#[cfg(target_os = "linux")]
+pub(crate) fn detach_mounts_under(root: &Path, with_root: bool) -> io::Result<()> {
+    let root = fs::canonicalize(root)?;
+    let mut under: Vec<_> = crate::backend::overlay::mounts()?
+        .into_iter()
+        .filter(|mount| {
+            mount.mountpoint.starts_with(&root) && (with_root || mount.mountpoint != root)
+        })
+        .map(|mount| (mount.mountpoint, mount.fstype))
+        .collect();
+    // Deepest first, so a mount on top of another comes off first.
+    under.sort_by_key(|(point, _)| std::cmp::Reverse(point.as_os_str().len()));
+    under.dedup();
+    for (point, fstype) in under {
+        detach_one(&root, &point, &fstype)?;
+    }
+    Ok(())
+}
+
+/// Detaches one mount point whose component check comes first: every
+/// component between the canonical `root` and `point`'s parent must be a
+/// directory, so a symlink swapped in for one is named and its mount left
+/// alone. The check and the unmount are two calls, so a component swapped
+/// for a symlink between them is not caught; `UMOUNT_NOFOLLOW` guards only
+/// the last component, and the window is the one the check cannot close.
+#[cfg(target_os = "linux")]
+fn detach_one(root: &Path, point: &Path, fstype: &str) -> io::Result<()> {
+    use nix::mount::{MntFlags, umount2};
+
+    let mut dir = root.to_owned();
+    if let Ok(rest) = point.strip_prefix(root) {
+        let mut parts: Vec<_> = rest.components().collect();
+        // Only what is above the mount point needs checking.
+        parts.pop();
+        for part in parts {
+            dir.push(part);
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "detach {}: {} is not a directory",
+                        point.display(),
+                        dir.display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(source) => {
+                    return Err(io::Error::other(format!(
+                        "stat {}: {source}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+    }
+    match umount2(point, MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW) {
+        Ok(()) | Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOENT) => Ok(()),
+        // Unprivileged, only the setuid helper unmounts FUSE.
+        Err(nix::errno::Errno::EPERM) if fstype.starts_with("fuse") && fusermount_lazy(point) => {
+            Ok(())
+        }
+        Err(errno) => Err(io::Error::other(format!(
+            "detach {}: {errno}",
+            point.display()
+        ))),
+    }
+}
+
+/// `fusermount3 -uz <point>` (`fusermount` where there is no
+/// `fusermount3`); whether either succeeded.
+#[cfg(target_os = "linux")]
+fn fusermount_lazy(point: &Path) -> bool {
+    ["fusermount3", "fusermount"].iter().any(|program| {
+        std::process::Command::new(program)
+            .arg("-uz")
+            .arg(point)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
+}
+
 pub(crate) fn walk_error(root: &Path, error: walkdir::Error) -> BackendError {
     let path = error.path().unwrap_or(root).to_owned();
     BackendError::Io {
@@ -1104,5 +1191,52 @@ mod tests {
             matches!(error, BackendError::Io { op: "stat", .. }),
             "{error:?}"
         );
+    }
+
+    /// Whether `/proc/self/mounts` names `point` as a mount point.
+    #[cfg(all(target_os = "linux", feature = "privileged-tests"))]
+    fn in_mount_table(point: &Path) -> bool {
+        fs::read_to_string("/proc/self/mounts")
+            .unwrap()
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(&*point.to_string_lossy()))
+    }
+
+    // #449: a mount under a path a component of which is a symlink an agent
+    // swapped in is left mounted and named, as `store::mount::unmount`
+    // leaves it; the same mount by its real path comes off.
+    #[cfg(all(target_os = "linux", feature = "privileged-tests"))]
+    #[test]
+    fn a_mount_under_a_symlinked_path_is_kept() {
+        use nix::mount::{MsFlags, mount, umount2};
+        use nix::unistd::Uid;
+
+        if !Uid::effective().is_root() {
+            eprintln!("skipped: needs root (mount needs CAP_SYS_ADMIN)");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("real/m")).unwrap();
+        fs::create_dir_all(root.join("m")).unwrap();
+        mount(
+            Some(&root.join("m")),
+            &root.join("real/m"),
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+
+        let error = detach_one(&root, &root.join("link/m"), "none").unwrap_err();
+        let link = root.join("link").to_string_lossy().into_owned();
+        assert!(error.to_string().contains(&link), "{error}");
+        assert!(in_mount_table(&root.join("real/m")), "the mount stays");
+
+        detach_one(&root, &root.join("real/m"), "none").unwrap();
+        assert!(!in_mount_table(&root.join("real/m")), "the mount is gone");
+        // The bind mount above was the only one; DETACH leaves nothing.
+        let _ = umount2(&root.join("real/m"), nix::mount::MntFlags::MNT_DETACH);
     }
 }

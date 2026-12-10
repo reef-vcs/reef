@@ -1018,37 +1018,69 @@ impl Manager {
     /// With no entry there are no `entry.stores`, and
     /// [`WorkspacePaths::at`] leaves `store_mounts` empty, so a Linux
     /// workspace whose read-only bind-mount stores are still mounted inside
-    /// its root is not unmounted first. The clone and copy backends' tear
-    /// down renames the root to `<root>.trash-<nanos>`: `vfs_rename` checks
-    /// only whether the renamed dentry is a mountpoint, not a mount below it,
-    /// so the rename succeeds. The background `delete_trash` then walks the
-    /// trash with `remove_dir_all`, which treats mounts as directories: it
-    /// unlinks the sealed store's files through the mount, fails the `rmdir`
-    /// of the mount point with `EBUSY`, and logs `cannot delete trash; the
-    /// next daemon start retries`. This function has already seen `Ok(())`,
-    /// so the reclaim reports success, not a tear-down failure. The files
-    /// removed are the store's cache under `<state>/stores/<name>/<hash>`,
-    /// which is rebuildable; no workspace edit is touched, and the trash
-    /// directory and mount remain until a person removes them. A loaded
-    /// workspace unmounts its stores (`Manager::unmount_stores`) first. For
-    /// an overlay workspace the root is itself a mountpoint, so
-    /// `unmount_root` runs first and no rename happens.
+    /// its root is not unmounted by `Manager::unmount_stores`; the detach
+    /// below is what takes them off. Were one left, the clone and copy
+    /// backends' tear down renames the root to `<root>.trash-<nanos>`:
+    /// `vfs_rename` checks only whether the renamed dentry is a mountpoint,
+    /// not a mount below it, so the rename succeeds. The background
+    /// `delete_trash` then walks the trash with `remove_dir_all`, which
+    /// treats mounts as directories: it unlinks the sealed store's files
+    /// through the mount, fails the `rmdir` of the mount point with `EBUSY`,
+    /// and logs `cannot delete trash; the next daemon start retries`. This
+    /// function has already seen `Ok(())`, so the reclaim reports success,
+    /// not a tear-down failure. The files removed are the store's cache
+    /// under `<state>/stores/<name>/<hash>`, which is rebuildable; no
+    /// workspace edit is touched, and the trash directory and mount remain
+    /// until a person removes them. A loaded workspace unmounts its stores
+    /// (`Manager::unmount_stores`) first. For an overlay workspace the root
+    /// is itself a mountpoint, so `unmount_root` runs first and no rename
+    /// happens.
     ///
-    /// On Linux this now checks `/proc/self/mounts` for a mount point
-    /// strictly under the root. If one is there it skips the backend's tear
-    /// down and records `tear-down skipped: mounts remain`, keeping the
-    /// directory and its mounts for a person. Unmounting them is a follow-up
-    /// (#449).
+    /// On Linux it first detaches every mount strictly under the root, from
+    /// the mount table, and tears down only if none remains; a mount it
+    /// cannot detach, or one under a symlinked path, keeps the directory and
+    /// is recorded as `tear-down skipped: mounts remain` (#449).
     async fn tear_down_orphan(&self, record: &WorkspaceRecord, details: &mut Vec<String>) {
         #[cfg(target_os = "linux")]
-        if let Some(mount) = mount_under(&record.path) {
-            tracing::warn!(
-                workspace_id = %record.id,
-                mount = %mount.display(),
-                "a mount remains under the workspace; keeping its directory"
-            );
-            details.push(TEAR_DOWN_SKIPPED_MOUNTS.to_owned());
-            return;
+        {
+            let root = std::fs::canonicalize(&record.path).unwrap_or_else(|error| {
+                tracing::debug!(
+                    workspace_id = %record.id,
+                    path = %record.path.display(),
+                    %error,
+                    "cannot resolve the workspace directory; using its recorded path"
+                );
+                record.path.clone()
+            });
+            let detach = root.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::backend::fs_util::detach_mounts_under(&detach, false)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        workspace_id = %record.id,
+                        %error,
+                        "cannot detach the mounts under the workspace"
+                    );
+                    details.push(format!("unmount failed: {error}"));
+                }
+                Err(error) => {
+                    tracing::warn!(workspace_id = %record.id, %error, "the unmount task failed");
+                    details.push(format!("unmount task failed: {error}"));
+                }
+            }
+            if let Some(mount) = mount_under(&root) {
+                tracing::warn!(
+                    workspace_id = %record.id,
+                    mount = %mount.display(),
+                    "a mount remains under the workspace; keeping its directory"
+                );
+                details.push(TEAR_DOWN_SKIPPED_MOUNTS.to_owned());
+                return;
+            }
         }
         let kind = match record.backend.parse::<BackendKind>() {
             Ok(kind) => kind,
