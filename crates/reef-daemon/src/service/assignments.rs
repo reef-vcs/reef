@@ -375,6 +375,7 @@ pub(super) async fn release(
     let web = super::web_of(&request).is_some();
     let request = request.into_inner();
     crate::web::rules::check_give_back(web, &request).map_err(status)?;
+    let declared = crate::lifecycle::messages::actor_of(request.actor);
     let target = target(state, &request.repo, &request.workspace)?;
     if let Some(workspace) = &target.workspace {
         crate::remote::rules::check_owned(remote_caller.as_ref(), workspace)?;
@@ -402,7 +403,7 @@ pub(super) async fn release(
         agent.clone(),
         remote,
         target.workspace.as_ref(),
-        None,
+        declared,
     );
     let outcome = assign::release(
         state,

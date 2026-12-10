@@ -106,7 +106,9 @@ service ConflictService {
   //
   // Errors: NOT_FOUND with reason ASSIGNMENT_NOT_FOUND;
   // FAILED_PRECONDITION with reason ASSIGNMENT_HELD when the caller does
-  // not own it, ASSIGNMENT_CLOSED, ASSIGNMENT_EVENT_LIMIT; INVALID_ARGUMENT
+  // not own it, ASSIGNMENT_CLOSED, ASSIGNMENT_EVENT_LIMIT, and
+  // RELEASE_NEEDS_PERSON when the caller's actor is an agent and a person
+  // took it; INVALID_ARGUMENT
   // with reason INVALID_REASON, and ASSIGNMENT_REQUIRED (metadata `owned`)
   // when `assignment` is empty and the workspace owns none or several; PERMISSION_DENIED through the remote listener for a workspace another
   // token created.
@@ -605,6 +607,10 @@ message ReleaseConflictRequest {
   string assignment = 3;
   // Why, at most 4 KiB, no control characters but newlines and tabs.
   string reason = 4;
+  // Who the caller is; unspecified for AGENT when the call carries an
+  // agent name and HUMAN otherwise. Through the remote listener it is
+  // always AGENT.
+  TransitionActor actor = 5;
 }
 
 // ReleaseConflict's response.

@@ -547,6 +547,10 @@ message UpdateInstructionRequest {
   string summary = 5;
   // The workspace the caller works in; empty for none.
   string workspace = 6;
+  // Who the caller is; unspecified for AGENT when the call carries an
+  // agent name and HUMAN otherwise. Through the remote listener it is
+  // always AGENT.
+  TransitionActor actor = 7;
 }
 
 // The instruction afterwards.
@@ -596,6 +600,10 @@ message WithdrawHelpRequestRequest {
   string summary = 3;
   // The workspace the caller works in; empty for none.
   string workspace = 4;
+  // Who the caller is; unspecified for AGENT when the call carries an
+  // agent name and HUMAN otherwise. Through the remote listener it is
+  // always AGENT.
+  TransitionActor actor = 5;
 }
 
 // The help request afterwards.

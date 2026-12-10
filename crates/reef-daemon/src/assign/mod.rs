@@ -344,6 +344,9 @@ pub enum AssignError {
     /// An agent asked to take a conflict over.
     #[error("only a person takes a conflict over; an agent claims it")]
     TakeNeedsPerson,
+    /// An agent asked to give back a person's takeover (#459).
+    #[error("only the person who took a conflict over gives it back; an agent claims it")]
+    ReleaseNeedsPerson,
     /// A claim, or an agent's assignment, of a conflict waiting for a
     /// person (R3.28).
     #[error("{}", blocked_text(assignment, *block, *attempts, *limit))]
@@ -446,6 +449,7 @@ impl Classify for AssignError {
             | Self::Closed { .. }
             | Self::NoLiveSession { .. }
             | Self::TakeNeedsPerson
+            | Self::ReleaseNeedsPerson
             | Self::Blocked { .. }
             | Self::ConflictChanged { .. }
             | Self::EventLimit { .. } => ErrorKind::Conflict,
@@ -494,6 +498,9 @@ impl Advise for AssignError {
             Self::TakeNeedsPerson => Some(Advice::run(
                 "Claim it from the queue instead.",
                 ["reef", "conflict", "claim", "--next"],
+            )),
+            Self::ReleaseNeedsPerson => Some(Advice::hint(
+                "A person took this conflict over; only they give it back. A person whose shell runs a coding agent passes --actor human.",
             )),
             Self::Blocked { assignment, .. } => Some(Advice::run(
                 "A person decides first: `reef conflict allow` lets it go on, `reef conflict take` takes it over. Show why it waits.",
@@ -557,6 +564,7 @@ impl AssignError {
                 vec![("workspace_id", workspace.clone())],
             ),
             Self::TakeNeedsPerson => (reason::TAKE_NEEDS_PERSON, Vec::new()),
+            Self::ReleaseNeedsPerson => (reason::RELEASE_NEEDS_PERSON, Vec::new()),
             Self::Blocked {
                 assignment,
                 block,
@@ -2186,9 +2194,16 @@ pub async fn release(
                 row.owner.workspace_id.as_deref() == Some(workspace.id.as_hex().as_str())
             }),
             Some(State::Taken) => {
-                caller.remote.is_none()
+                let theirs = caller.remote.is_none()
                     && row.owner.identity_id.is_some()
-                    && row.owner.identity_id == caller.person_identity_id
+                    && row.owner.identity_id == caller.person_identity_id;
+                // A person's takeover is theirs to give back (#459): an
+                // agent sharing the person's identity is refused, so the
+                // go-ahead below is a person's.
+                if theirs && !is_person(caller) {
+                    return Err(AssignError::ReleaseNeedsPerson);
+                }
+                theirs
             }
             _ => false,
         };

@@ -93,6 +93,9 @@ pub(crate) struct ReleaseArgs {
     /// Why, for whoever takes it next.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -758,6 +761,7 @@ pub(crate) async fn release(ctx: &Ctx, args: ReleaseArgs) -> Result<(), CliError
                 workspace: scope.workspace_id(),
                 assignment: args.assignment.unwrap_or_default(),
                 reason: reason_of(args.reason),
+                actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
             },
         )))
         .await

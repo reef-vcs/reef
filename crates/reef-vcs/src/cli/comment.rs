@@ -67,7 +67,7 @@ enum CommentCommand {
     #[command(visible_alias = "ls")]
     List(ListArgs),
     /// Show a comment, its instruction's state and estimate, and its replies.
-    Show(IdArgs),
+    Show(ShowArgs),
     /// Confirm an instruction after reading its estimate: its session may take it.
     Confirm(IdArgs),
     /// Cancel an instruction before it runs.
@@ -208,6 +208,9 @@ struct IdArgs {
     /// The comment's id.
     #[arg(value_name = "ID")]
     id: String,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -221,6 +224,9 @@ struct MessageArgs {
     /// What was done, or why (untrusted text to every reader).
     #[arg(short = 'm', long = "message", value_name = "TEXT")]
     message: Option<String>,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -234,6 +240,19 @@ struct FailArgs {
     /// Why it could not be done.
     #[arg(short = 'm', long = "message", value_name = "TEXT")]
     message: String,
+    /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
+    #[arg(long, value_enum)]
+    actor: Option<ActorArg>,
+    #[command(flatten)]
+    scope: ScopeArgs,
+}
+
+/// `reef comment show`: a read, so it takes no `--actor`.
+#[derive(Debug, clap::Args)]
+struct ShowArgs {
+    /// The comment's id.
+    #[arg(value_name = "ID")]
+    id: String,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -904,6 +923,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                     v1::InstructionState::AwaitingConfirmation,
                 ),
                 None,
+                args.actor,
                 args.scope,
             ))
             .await
@@ -917,6 +937,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                     v1::InstructionState::Delivered,
                 ),
                 None,
+                args.actor,
                 args.scope,
             ))
             .await
@@ -930,6 +951,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                     v1::InstructionState::Unspecified,
                 ),
                 args.message,
+                args.actor,
                 args.scope,
             ))
             .await
@@ -943,6 +965,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                     v1::InstructionState::Unspecified,
                 ),
                 None,
+                args.actor,
                 args.scope,
             ))
             .await
@@ -956,6 +979,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                     v1::InstructionState::Unspecified,
                 ),
                 args.message,
+                args.actor,
                 args.scope,
             ))
             .await
@@ -969,6 +993,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                     v1::InstructionState::Unspecified,
                 ),
                 Some(args.message),
+                args.actor,
                 args.scope,
             ))
             .await
@@ -1069,6 +1094,7 @@ async fn withdraw(ctx: &Ctx, args: MessageArgs) -> Result<(), CliError> {
                     id: args.id,
                     summary: args.message.unwrap_or_default(),
                     workspace: scope.workspace_id(),
+                    actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
                 }),
         ),
     )
@@ -1256,7 +1282,7 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<(), CliError> {
     })
 }
 
-async fn show(ctx: &Ctx, args: IdArgs) -> Result<(), CliError> {
+async fn show(ctx: &Ctx, args: ShowArgs) -> Result<(), CliError> {
     let scope = scope::resolve(ctx, &args.scope).await?;
     let advice = AdviceCtx::new(&scope);
     let response = ctx
@@ -1278,6 +1304,7 @@ async fn update(
     id: String,
     (to, expected): (v1::InstructionState, v1::InstructionState),
     message: Option<String>,
+    actor: Option<ActorArg>,
     scope_args: ScopeArgs,
 ) -> Result<(), CliError> {
     let scope = scope::resolve(ctx, &scope_args).await?;
@@ -1290,6 +1317,7 @@ async fn update(
             expected_state: expected.into(),
             summary: message.unwrap_or_default(),
             workspace: scope.workspace_id(),
+            actor: declared_actor(actor, ctx.agent.is_some()).into(),
         })),
     )
     .await

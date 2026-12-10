@@ -872,6 +872,29 @@ pub struct Anchor {
     pub end_line: u32,
 }
 
+/// The actor a comment write records: a verified paired device's write is
+/// a person's (R3.40), through the remote listener it is always an agent,
+/// else what the call declared, else an agent when it carries an agent name
+/// and a person otherwise.
+fn resolved_actor(
+    device: bool,
+    remote: bool,
+    declared: Option<Actor>,
+    agent: Option<&str>,
+) -> Actor {
+    if device {
+        return Actor::Human;
+    }
+    if remote {
+        return Actor::Agent;
+    }
+    declared.unwrap_or(if agent.is_some() {
+        Actor::Agent
+    } else {
+        Actor::Human
+    })
+}
+
 /// A client's comment, resolved by the service.
 #[derive(Clone, Debug)]
 pub struct CreateRequest {
@@ -1346,17 +1369,12 @@ async fn create_inner(
     }
     let round = lifecycle.as_ref().map_or(0, |row| row.round);
     let (agent, remote_name, web_session) = caller_parts(request.agent.as_deref());
-    let actor = if request.device {
-        Actor::Human
-    } else if request.remote.is_some() {
-        Actor::Agent
-    } else {
-        request.actor.unwrap_or(if agent.is_some() {
-            Actor::Agent
-        } else {
-            Actor::Human
-        })
-    };
+    let actor = resolved_actor(
+        request.device,
+        request.remote.is_some(),
+        request.actor,
+        agent.as_deref(),
+    );
     let now = Timestamp::now();
     let id = crate::identity::new_id("cmt_");
     let mut confirm_refused = None;
@@ -1589,6 +1607,8 @@ pub struct UpdateRequest {
     pub expected: Option<State>,
     /// What the session said.
     pub summary: String,
+    /// The declared actor; `None` when the call declared none.
+    pub actor: Option<Actor>,
     /// The workspace the caller works in.
     pub workspace: Option<WorkspaceRecord>,
     /// The call's agent, marked with its remote token.
@@ -1696,11 +1716,12 @@ async fn update_inner(
         }
     }
     let (agent, _, web_session) = caller_parts(request.agent.as_deref());
-    let actor = if !request.device && (request.remote.is_some() || agent.is_some()) {
-        Actor::Agent
-    } else {
-        Actor::Human
-    };
+    let actor = resolved_actor(
+        request.device,
+        request.remote.is_some(),
+        request.actor,
+        agent.as_deref(),
+    );
     let (identity_id, _, _) =
         crate::lifecycle::identity_for(state, request.workspace.as_ref(), request.remote.as_ref());
     let event_name = event_of(from, to);

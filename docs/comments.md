@@ -67,7 +67,7 @@ When a session takes an instruction, the Reef client that took it declares the t
 
 The estimate is computed once, when the instruction is written, and stored with its time and digest: it is what the author was shown. It is not a budget; nothing stops a session spending more.
 
-Confirming is a second call, so a person or a program sees the estimate first. `reef comment add --instruction --confirm --max-check-time 10m --max-agent-time 30m` confirms in one call only when the known parts are within the ceilings, and at least one ceiling must be set (`CEILINGS_REQUIRED`); an unknown part meets its ceiling only with `--allow-unknown`. Otherwise the instruction stays awaiting confirmation, and the result says which ceiling stopped it.
+Confirming is a second call, so a person or a program sees the estimate first. `reef comment add --instruction --confirm --max-check-time 10m --max-agent-time 30m` confirms in one call only when the known parts are within the ceilings, and at least one ceiling must be set (`CEILINGS_REQUIRED`); an unknown part meets its ceiling only with `--allow-unknown`. Otherwise the instruction stays awaiting confirmation, and the result says which ceiling stopped it. The moves declare who made them as `reef comment add` does: under a coding agent with no `REEF_AGENT`, a confirm, cancel, start, done, fail, release or `reef comment withdraw` records `agent` unless `--actor human` says otherwise (#459).
 
 ## How a session receives an instruction
 
