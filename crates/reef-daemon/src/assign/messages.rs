@@ -65,6 +65,7 @@ pub fn reason_message(text: &str) -> v1::ConflictAssignmentReason {
         Some(Reason::Reopened) => R::Reopened,
         Some(Reason::Ask) => R::Ask,
         Some(Reason::Attempts) => R::Attempts,
+        Some(Reason::Intent) => R::Intent,
         Some(Reason::Allowed) => R::Allowed,
         Some(Reason::Withdrawn) => R::Withdrawn,
         None => R::Unspecified,
