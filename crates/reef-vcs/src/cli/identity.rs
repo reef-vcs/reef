@@ -106,13 +106,18 @@ enum PasskeyCommand {
         print_url: bool,
     },
     /// Approve, or decline, a passkey a paired phone asked to add, when the identity has none on this machine.
-    #[command(after_help = "Example: reef identity passkey approve pkr_0123456789abcdef")]
+    #[command(
+        after_help = "Example: reef identity passkey approve pkr_0123456789abcdef --code 284602\n`reef identity passkey list` shows the phones waiting; approve only with the digits the phone shows."
+    )]
     Approve {
-        /// The request's id, as the phone and the web UI's Passkeys page show it.
+        /// The request's id, as the phone, `passkey list` and the web UI's Passkeys page show it.
         #[arg(value_name = "REQUEST")]
         id: String,
+        /// The six digits the phone shows; required to approve.
+        #[arg(long, value_name = "DIGITS")]
+        code: Option<String>,
         /// Decline it instead.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "code")]
         decline: bool,
     },
     /// Remove all of an identity's passkeys and revoke the unexpired keys any of its passkeys approved.
@@ -557,9 +562,19 @@ async fn passkey(ctx: &Ctx, command: PasskeyCommand, advice: &AdviceCtx) -> Resu
             }
             if ctx.out.mode() == Output::Text {
                 let web_ui = ctx.call(ctx.client.daemon_status(true)).await?.web_ui;
+                // The phones waiting (R3.40), for an approval with no browser.
+                let waiting = ctx
+                    .call(
+                        ctx.client
+                            .list_passkey_requests(v1::ListPasskeyRequestsRequest::default()),
+                    )
+                    .await
+                    .map(|listed| listed.requests.iter().map(PasskeyRequest::from).collect())
+                    .unwrap_or_default();
                 ctx.out.object(&Passkeys {
                     items: listed,
                     web_ui: web_ui.as_ref().map(WebUiStatus::from),
+                    waiting,
                 })
             } else {
                 ctx.out.list(&listed)
@@ -589,28 +604,8 @@ async fn passkey(ctx: &Ctx, command: PasskeyCommand, advice: &AdviceCtx) -> Resu
             };
             ctx.out.object(&OpenedPasskeys(shown))
         }
-        PasskeyCommand::Approve { id, decline } => {
-            let resolution = if decline {
-                v1::resolve_passkey_request_request::Resolution::Decline(String::new())
-            } else {
-                v1::resolve_passkey_request_request::Resolution::Confirm(true)
-            };
-            let response = ctx
-                .call(
-                    ctx.client
-                        .resolve_passkey_request(v1::ResolvePasskeyRequestRequest {
-                            id,
-                            resolution: Some(resolution),
-                        }),
-                )
-                .await
-                .map_err(refine)?;
-            let request = response
-                .request
-                .as_ref()
-                .map(PasskeyRequest::from)
-                .ok_or_else(|| super::repo::missing("request"))?;
-            ctx.out.object(&Approved(request))
+        PasskeyCommand::Approve { id, code, decline } => {
+            approve(ctx, id, code, decline, advice).await
         }
         PasskeyCommand::Reset { identity, reason } => {
             let response = ctx
@@ -630,6 +625,76 @@ async fn passkey(ctx: &Ctx, command: PasskeyCommand, advice: &AdviceCtx) -> Resu
             ctx.out.object(&Reset(reset))
         }
     }
+}
+
+/// `passkey approve`: a phone's passkey request approved with the digits the
+/// phone shows, or declined (R3.40).
+async fn approve(
+    ctx: &Ctx,
+    id: String,
+    code: Option<String>,
+    decline: bool,
+    advice: &AdviceCtx,
+) -> Result<(), CliError> {
+    let refine = |error: CliError| advice.refine(error);
+    if code.is_none() && !decline {
+        return Err(CliError::Refused {
+            kind: ErrorKind::InvalidArgument,
+            message: "approving a phone's passkey needs the digits it shows".to_owned(),
+            advice: Some(Advice::hint(format!(
+                "Run reef identity passkey approve {id} --code <the phone's six digits>, or --decline it."
+            ))),
+        });
+    }
+    if let Some(code) = code {
+        let typed: String = code.chars().filter(char::is_ascii_digit).collect();
+        let asked = ctx
+            .call(
+                ctx.client
+                    .get_passkey_request(v1::GetPasskeyRequestRequest {
+                        id: id.clone(),
+                        wait: None,
+                    }),
+            )
+            .await
+            .map_err(refine)?
+            .request
+            .ok_or_else(|| super::repo::missing("request"))?;
+        if typed != asked.code {
+            return Err(CliError::Refused {
+                kind: ErrorKind::InvalidArgument,
+                message: format!(
+                    "{id} is {}'s passkey at {}, and its digits are not {code}",
+                    asked.device, asked.origin
+                ),
+                advice: Some(Advice::hint(format!(
+                    "Approve only the request whose digits the phone shows. If you did not add a passkey on {}, decline it: reef identity passkey approve {id} --decline",
+                    asked.device
+                ))),
+            });
+        }
+    }
+    let resolution = if decline {
+        v1::resolve_passkey_request_request::Resolution::Decline(String::new())
+    } else {
+        v1::resolve_passkey_request_request::Resolution::Confirm(true)
+    };
+    let response = ctx
+        .call(
+            ctx.client
+                .resolve_passkey_request(v1::ResolvePasskeyRequestRequest {
+                    id,
+                    resolution: Some(resolution),
+                }),
+        )
+        .await
+        .map_err(refine)?;
+    let request = response
+        .request
+        .as_ref()
+        .map(PasskeyRequest::from)
+        .ok_or_else(|| super::repo::missing("request"))?;
+    ctx.out.object(&Approved(request))
 }
 
 async fn oidc(ctx: &Ctx, command: OidcCommand, advice: &AdviceCtx) -> Result<(), CliError> {
@@ -1265,10 +1330,29 @@ struct Passkeys {
     /// Where the web UI is, when the daemon says (#346).
     #[serde(skip)]
     web_ui: Option<WebUiStatus>,
+    /// The passkeys paired phones asked to add (R3.40).
+    #[serde(skip)]
+    waiting: Vec<PasskeyRequest>,
 }
 
 impl TextRender for Passkeys {
     fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        for request in &self.waiting {
+            writeln!(
+                w,
+                "{} wants to add {:?} for {} at {}: {}, digits {}. Approve with the same digits: reef identity passkey approve {} --code <digits>",
+                request.device,
+                request.label,
+                request.identity,
+                request.origin,
+                request.id,
+                request.code,
+                request.id
+            )?;
+        }
+        if !self.waiting.is_empty() {
+            writeln!(w)?;
+        }
         let rows: Vec<Vec<String>> = self.items.iter().map(TextRow::row).collect();
         let mut table = Vec::new();
         super::out::table(&mut table, Passkey::HEADER, &rows);
@@ -1560,7 +1644,13 @@ mod passkey_tests {
         let text = |items: &[Passkey], web_ui: Option<WebUiStatus>| {
             let mut out = Vec::new();
             let items = items.to_vec();
-            Passkeys { items, web_ui }.render(&mut out).unwrap();
+            Passkeys {
+                items,
+                web_ui,
+                waiting: Vec::new(),
+            }
+            .render(&mut out)
+            .unwrap();
             String::from_utf8(out).unwrap()
         };
         let at = |state: &str, fixed: bool| WebUiStatus {

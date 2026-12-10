@@ -55,7 +55,7 @@ async function approvedOnTheMac(
   say: (words: string) => void,
 ): Promise<string> {
   say(
-    `Approve it on the computer Reef runs on: its web UI's Passkeys page shows ${spaced(pending.code)}, which must match.`,
+    `Approve it on the computer Reef runs on: its web UI's Passkeys page shows ${spaced(pending.code)}, which must match (request ${pending.id}; with no browser there, reef identity passkey approve ${pending.id} --code ${pending.code}).`,
   );
   let request = pending;
   while (request.state === PasskeyRequestState.PENDING) {

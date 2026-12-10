@@ -346,6 +346,14 @@ impl Identities {
             });
         }
         let identity = self.person(&request.identity)?;
+        // A paired device asks only for its own person's sign-off (R3.40).
+        if let Channel::Device { identity_id, .. } = &requester.channel
+            && identity.id != *identity_id
+        {
+            return Err(IdentityError::Refused {
+                rule: super::Refusal::TokenIdentityMismatch,
+            });
+        }
         let (public_key, authority) = self
             .proven_key(
                 request.public_key,

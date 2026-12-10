@@ -428,3 +428,40 @@ async fn a_phone_removes_its_own_passkey() {
     assert!(removed.removed_at.is_some());
     assert_eq!(removed.removed_device, "iphone");
 }
+
+// Review of #521, finding 3: a revoked device's passkey request is declined,
+// not approved; and finding (ListPasskeyRequests): a device lists only its
+// own requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_phone_adds_no_passkey() {
+    let (daemon, addr) = phone_daemon_with(|_| {}).await;
+    let phone = pair(&daemon.client, addr, "iphone").await;
+    let ipad = pair(&daemon.client, addr, "ipad").await;
+    let request = phone
+        .add_passkey(&mut Authenticator::new(Algorithm::Es256))
+        .await
+        .unwrap();
+    let listed: v1::ListPasskeyRequestsResponse = ipad
+        .call(
+            "/reef.api.v1.IdentityService/ListPasskeyRequests",
+            &v1::ListPasskeyRequestsRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.requests, [], "another device sees none of it");
+
+    daemon.client.revoke_remote_token("iphone").await.unwrap();
+    let refused = daemon
+        .client
+        .resolve_passkey_request(v1::ResolvePasskeyRequestRequest {
+            id: request.id.clone(),
+            resolution: Some(v1::resolve_passkey_request_request::Resolution::Confirm(
+                true,
+            )),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), reef_api::error::PASSKEY_REQUEST_RESOLVED);
+    assert_eq!(refused.metadata()["state"], "declined");
+    assert_eq!(passkeys(&daemon).await, []);
+}

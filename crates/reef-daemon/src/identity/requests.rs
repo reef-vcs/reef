@@ -48,6 +48,9 @@ pub struct Asker {
 pub enum RequestState {
     /// Waiting for a person on the daemon's machine.
     Pending,
+    /// A person's approve or decline is being written: no newer request,
+    /// expiry or second resolution takes it meanwhile.
+    Resolving,
     /// Approved: the passkey is stored.
     Approved {
         /// When.
@@ -106,10 +109,15 @@ impl PasskeyRequest {
         matches!(self.state, RequestState::Pending) && now < self.expires_at
     }
 
+    /// Whether it has not ended, at `now`: pending, or being resolved.
+    fn open_at(&self, now: Timestamp) -> bool {
+        matches!(self.state, RequestState::Resolving) || self.pending_at(now)
+    }
+
     /// When it ended; `None` while pending.
     fn ended_at(&self) -> Option<Timestamp> {
         match &self.state {
-            RequestState::Pending => None,
+            RequestState::Pending | RequestState::Resolving => None,
             RequestState::Approved { at, .. }
             | RequestState::Declined { at }
             | RequestState::Expired { at } => Some(*at),
@@ -119,7 +127,7 @@ impl PasskeyRequest {
     /// The state as `PASSKEY_REQUEST_RESOLVED`'s metadata says it.
     fn state_name(&self) -> &'static str {
         match self.state {
-            RequestState::Pending => "pending",
+            RequestState::Pending | RequestState::Resolving => "pending",
             RequestState::Approved { .. } => "approved",
             RequestState::Declined { .. } => "declined",
             RequestState::Expired { .. } => "expired",
@@ -293,7 +301,7 @@ impl Identities {
     ) -> Result<PasskeyRequest, IdentityError> {
         let (mut request, mut changed) = self.passkey_request_now(id, asker)?;
         let waited = tokio::time::Instant::now() + wait;
-        while request.pending_at(Timestamp::now()) && tokio::time::Instant::now() < waited {
+        while request.open_at(Timestamp::now()) && tokio::time::Instant::now() < waited {
             let left = u64::try_from(request.expires_at.0 - Timestamp::now().0)
                 .map_or(Duration::ZERO, Duration::from_millis);
             let deadline = waited.min(tokio::time::Instant::now() + left);
@@ -308,12 +316,16 @@ impl Identities {
 
     /// `ResolvePasskeyRequest` through `channel`, whose page is at `origin`
     /// when it is the local web UI: never through the remote listener.
+    /// `asker_live` says whether the asking device's token is still live: a
+    /// revoked, expired or replaced device's request is declined, not
+    /// approved.
     pub fn resolve_passkey_request(
         &self,
         channel: &Channel,
         origin: Option<&str>,
         id: &str,
         resolution: RequestResolution,
+        asker_live: impl Fn(&str) -> bool,
     ) -> Result<PasskeyRequest, IdentityError> {
         const METHOD: &str = "ResolvePasskeyRequest";
         let local = match channel {
@@ -323,47 +335,71 @@ impl Identities {
                 return Err(IdentityError::PasskeyOverRemote { method: METHOD });
             }
         };
+        if matches!(resolution, RequestResolution::Approve(_))
+            && !matches!(channel, Channel::Web { .. })
+        {
+            return Err(IdentityError::PasskeyNeedsWeb { method: METHOD });
+        }
         let id = id.trim();
-        let request = self.passkey_request_now(id, None)?.0;
-        if !request.pending_at(Timestamp::now()) {
+        let request = self.claim_request(id)?;
+        let declined = || RequestState::Declined {
+            at: Timestamp::now(),
+        };
+        if matches!(resolution, RequestResolution::Decline) {
+            return self.finish_request(id, declined());
+        }
+        if !asker_live(&request.asker.token_id) {
+            self.finish_request(id, declined())?;
             return Err(IdentityError::PasskeyRequestResolved {
                 id: id.to_owned(),
-                state: request.state_name(),
+                state: "declined",
             });
         }
+        match self.store_requested(&request, &local, resolution, channel) {
+            Ok(row) => self.finish_request(
+                id,
+                RequestState::Approved {
+                    at: row.created_at,
+                    passkey: Box::new(row),
+                },
+            ),
+            Err(error) => {
+                self.release_request(id);
+                Err(error)
+            }
+        }
+    }
+
+    /// The approve's checks and the insert, for a request claimed already.
+    fn store_requested(
+        &self,
+        request: &PasskeyRequest,
+        local: &PageOrigin,
+        resolution: RequestResolution,
+        channel: &Channel,
+    ) -> Result<PasskeyRow, IdentityError> {
         let identity = self.person(&request.identity.id)?;
         // One lock for every change to the passkeys, so the check that the
         // identity has no local passkey and the add that follows are one
         // step.
         let _change = self.passkeys.change();
-        let local_live = self.passkeys_at(&identity.id, &local)?;
+        let local_live = self.passkeys_at(&identity.id, local)?;
         match resolution {
-            RequestResolution::Decline => {
-                return self.end_request(
-                    id,
-                    RequestState::Declined {
-                        at: Timestamp::now(),
-                    },
-                );
-            }
             RequestResolution::Confirm if !local_live.is_empty() => {
                 return Err(IdentityError::PasskeyRequired {
                     identity: identity.name,
                     what: "approving a phone's passkey",
                 });
             }
-            RequestResolution::Confirm => {}
             RequestResolution::Approve(assertion) => {
-                if !matches!(channel, Channel::Web { .. }) {
-                    return Err(IdentityError::PasskeyNeedsWeb { method: METHOD });
-                }
                 self.verify_assertion(
                     &identity.id,
                     &assertion,
                     &request.approve_challenge(),
-                    &local,
+                    local,
                 )?;
             }
+            RequestResolution::Confirm | RequestResolution::Decline => {}
         }
         let mut row = request.new.clone();
         row.id = self.unused_passkey_id()?;
@@ -379,27 +415,49 @@ impl Identities {
             PasskeyInserted::Exists(id) => return Err(IdentityError::PasskeyExists { id }),
         }
         audit::passkey_changed("add", &row, channel.web_session());
-        self.end_request(
-            id,
-            RequestState::Approved {
-                at: row.created_at,
-                passkey: Box::new(row),
-            },
-        )
+        Ok(row)
     }
 
-    /// Ends pending request `id` as `state`, and wakes its waiters.
-    fn end_request(&self, id: &str, state: RequestState) -> Result<PasskeyRequest, IdentityError> {
+    /// Takes pending request `id` for a resolution: it is `Resolving` until
+    /// [`Self::finish_request`] or [`Self::release_request`].
+    fn claim_request(&self, id: &str) -> Result<PasskeyRequest, IdentityError> {
+        let now = Timestamp::now();
         let mut held = self.requests.lock();
+        tidy(&mut held, now);
         let entry = held
             .get_mut(id)
             .ok_or_else(|| IdentityError::PasskeyRequestNotFound { id: id.to_owned() })?;
-        if !entry.request.pending_at(Timestamp::now()) {
+        if !entry.request.pending_at(now) {
             return Err(IdentityError::PasskeyRequestResolved {
                 id: id.to_owned(),
                 state: entry.request.state_name(),
             });
         }
+        entry.request.state = RequestState::Resolving;
+        Ok(entry.request.clone())
+    }
+
+    /// Puts a claimed request back to pending, after a resolution that wrote
+    /// nothing.
+    fn release_request(&self, id: &str) {
+        if let Some(entry) = self.requests.lock().get_mut(id)
+            && matches!(entry.request.state, RequestState::Resolving)
+        {
+            entry.request.state = RequestState::Pending;
+            entry.changed.send_replace(());
+        }
+    }
+
+    /// Ends claimed request `id` as `state`, and wakes its waiters.
+    fn finish_request(
+        &self,
+        id: &str,
+        state: RequestState,
+    ) -> Result<PasskeyRequest, IdentityError> {
+        let mut held = self.requests.lock();
+        let entry = held
+            .get_mut(id)
+            .ok_or_else(|| IdentityError::PasskeyRequestNotFound { id: id.to_owned() })?;
         entry.request.state = state;
         audit::passkey_request_ended(&entry.request, entry.request.state_name());
         entry.changed.send_replace(());

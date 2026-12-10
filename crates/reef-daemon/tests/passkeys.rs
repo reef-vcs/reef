@@ -4897,3 +4897,46 @@ async fn a_verified_phone_declines_as_a_person() {
     assert_eq!(author.remote.as_ref().unwrap().token_name, "iphone");
     daemon.stop().await;
 }
+
+// Review of #521, finding 1: a phone asks only for its own person's
+// sign-off, so another person's passkey touch never verifies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_asks_only_for_its_own_person() {
+    let (daemon, repo) = fixture_with(device::phone_daemon).await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    create_identity(client, "bob").await;
+    let addr = device::listening(&daemon).await;
+    let alice = device::pair_for(client, addr, "alice-phone", "alice").await;
+    let main = commit_on(client, &repo.id, "root()", &[("README", "r\n")]).await;
+    let key = fresh_key();
+    let authority = reef_evidence::KeyId::parse(&current_authority(client).await).unwrap();
+    let proof = sign_proof(
+        &key,
+        &ProofFor {
+            authority: &authority,
+            identity: "bob",
+            actor: Actor::Human,
+            session: "",
+        },
+    );
+    let refused = alice
+        .call::<_, v1::RequestApprovalResponse>(
+            "/reef.api.v1.IdentityService/RequestApproval",
+            &RequestApprovalRequest {
+                identity: "bob".to_owned(),
+                repo: repo.id.clone(),
+                workspace: String::new(),
+                revision: main.commit_id.clone(),
+                statement: payload(&signoff(None), &main.tree_id),
+                public_key: key.public_key().spki().to_vec(),
+                proof,
+            },
+        )
+        .await
+        .unwrap_err();
+    let (_, reason, metadata) = refusal(&refused);
+    assert_eq!(reason, "SESSION_KEY_REFUSED", "{refused:?}");
+    assert_eq!(metadata["rule"], "token_identity_mismatch");
+    daemon.stop().await;
+}

@@ -141,7 +141,9 @@ impl IdentityHandler {
             .passkeys_at(&request.identity.id, &PageOrigin::local(""))
             .map_err(status)?;
         let (state, resolved_at, passkey) = match &request.state {
-            RequestState::Pending => (v1::PasskeyRequestState::Pending, None, None),
+            RequestState::Pending | RequestState::Resolving => {
+                (v1::PasskeyRequestState::Pending, None, None)
+            }
             RequestState::Approved { at, passkey } => (
                 v1::PasskeyRequestState::Approved,
                 Some(*at),
@@ -1186,8 +1188,17 @@ impl IdentityService for IdentityHandler {
             .map_err(status)?;
         // A device's approved sign-off is a touch: it verifies the device
         // too, so Accept is one touch, not two (R3.40).
-        if let (Channel::Device { token_id, .. }, State::Approved { .. }) =
-            (&channel, &approval.state)
+        // Only its own person's touch: another person's phone passkey asserts
+        // at the same address.
+        if let (
+            Channel::Device {
+                token_id,
+                identity_id,
+                ..
+            },
+            State::Approved { .. },
+        ) = (&channel, &approval.state)
+            && approval.identity.id == *identity_id
         {
             self.state
                 .remote
@@ -1203,6 +1214,9 @@ impl IdentityService for IdentityHandler {
         &self,
         request: Request<v1::ListPasskeyRequestsRequest>,
     ) -> Result<Response<v1::ListPasskeyRequestsResponse>, Status> {
+        // A remote caller sees only its own device's requests (R3.40): a
+        // request's digits are for the person comparing them on two screens.
+        let asker = super::remote_of(&request).map(|caller| caller.token_id.clone());
         let request = request.into_inner();
         let page = PageRequest::new(
             "/reef.api.v1.IdentityService/ListPasskeyRequests",
@@ -1215,11 +1229,14 @@ impl IdentityService for IdentityHandler {
             },
         )
         .map_err(status)?;
-        let pending = self
+        let mut pending = self
             .state
             .identity
             .passkey_requests(&request.identity)
             .map_err(status)?;
+        if let Some(token) = &asker {
+            pending.retain(|request| request.asker.token_id == *token);
+        }
         let (pending, next_page_token) = page.page(pending, |request| {
             newest_first(request.created_at.0, &request.id)
         });
@@ -1277,7 +1294,21 @@ impl IdentityService for IdentityHandler {
         let resolved = self
             .state
             .identity
-            .resolve_passkey_request(&channel, self.state.web.origin(), &request.id, resolution)
+            .resolve_passkey_request(
+                &channel,
+                self.state.web.origin(),
+                &request.id,
+                resolution,
+                |token_id| {
+                    let now = Timestamp::now();
+                    self.state
+                        .remote
+                        .tokens()
+                        .rows()
+                        .iter()
+                        .any(|row| row.id == token_id && row.is_live(now))
+                },
+            )
             .map_err(status)?;
         Ok(Response::new(v1::ResolvePasskeyRequestResponse {
             request: Some(self.passkey_request_message(&resolved)?),

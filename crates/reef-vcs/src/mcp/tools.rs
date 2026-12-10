@@ -816,7 +816,7 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
     ),
     (
         "/reef.api.v1.IdentityService/ListPasskeyRequests",
-        "a paired phone's passkey waits for a person on the daemon's machine: the web UI's Passkeys page and `reef identity passkey list` show it (R3.40)",
+        "a paired phone's passkey waits for a person on the daemon's machine: the web UI's Passkeys page and `reef identity passkey list` (in text) show it (R3.40)",
     ),
     (
         "/reef.api.v1.IdentityService/GetPasskeyRequest",
