@@ -197,7 +197,7 @@ pub(crate) fn input_of(
     Ok(reads
         .into_iter()
         .next()
-        .map(|read| policy_input(&message(read, &summaries, false)))
+        .map(|read| policy_input(&message(read, &summaries, false, false)))
         .unwrap_or_default())
 }
 
@@ -358,6 +358,7 @@ fn message(
     read: Read,
     provenance: &HashMap<ProvenanceKey, v1::ConflictSideProvenance>,
     values: bool,
+    with_signals: bool,
 ) -> v1::Conflict {
     let Read {
         change,
@@ -366,7 +367,7 @@ fn message(
         hunks,
         ..
     } = read;
-    let terms = object
+    let terms: Vec<v1::ConflictTerm> = object
         .terms
         .iter()
         .enumerate()
@@ -393,6 +394,10 @@ fn message(
             message
         })
         .collect();
+    // R3.29: the intent signals are `GetConflict`'s; the hunk-level ones
+    // read the hunks it attached, and `roles` is empty for a `too_wide`
+    // conflict, which has none.
+    let roles: Vec<v1::ConflictTermRole> = terms.iter().map(v1::ConflictTerm::role).collect();
     let files = object
         .files
         .iter()
@@ -428,6 +433,9 @@ fn message(
                 Some(FileHunks::Binary) => message.binary = true,
                 Some(FileHunks::TooLarge) => message.too_large = true,
                 Some(FileHunks::NotFiles) | None => {}
+            }
+            if with_signals {
+                message.signals = crate::conflict_signals::of(&message, &roles);
             }
             message
         })
@@ -626,7 +634,7 @@ impl ConflictService for ConflictHandler {
         let mut last_kept: Option<(usize, String)> = None;
         for (read, position) in found.into_iter().zip(positions) {
             let commit = read.change.commit_id.clone();
-            let message = message(read, &summaries, false);
+            let message = message(read, &summaries, false, false);
             let size = message.encoded_len();
             if !conflicts.is_empty() && bytes + size > MAX_PAGE_BYTES {
                 trimmed = true;
@@ -844,7 +852,7 @@ impl ConflictService for ConflictHandler {
             .into_iter()
             .next()
             .ok_or_else(|| status(ConflictReadError::Task("the read was lost".to_owned())))?;
-        let mut conflict = message(read, &summaries, true);
+        let mut conflict = message(read, &summaries, true, true);
         // Trim the page's files to the response limit.
         let mut trimmed = false;
         let mut size = conflict.encoded_len();

@@ -134,6 +134,56 @@ fn child(root: &Path, parent: &str, file: &str) -> String {
     commit.id().hex()
 }
 
+/// A child of `parent` holding `files`, each written to `Some(text)` or
+/// deleted with `None`, outside the daemon; its id.
+fn commit_with(root: &Path, parent: &str, files: &[(&str, Option<&str>)]) -> String {
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::repo_path::RepoPathBuf;
+    let repo = load(root);
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let parent =
+        pollster::block_on(store.get_commit_async(&CommitId::try_from_hex(parent).unwrap()))
+            .unwrap();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(parent.tree());
+    for (file, text) in files {
+        let path = RepoPathBuf::from_internal_string(*file).unwrap();
+        match text {
+            Some(text) => {
+                let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+                builder.set_or_remove(
+                    path,
+                    Some(TreeValue::File {
+                        id,
+                        executable: false,
+                        copy_id: CopyId::placeholder(),
+                    }),
+                );
+            }
+            None => builder.set_or_remove(path, None),
+        }
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let commit = pollster::block_on(
+        tx.repo_mut()
+            .new_commit(vec![parent.id().clone()], tree)
+            .set_description("spike")
+            .write(),
+    )
+    .unwrap();
+    pollster::block_on(tx.commit("spike")).unwrap();
+    commit.id().hex()
+}
+
+/// The synthetic repository's head commit, in hex.
+fn head(root: &Path) -> String {
+    load(root)
+        .view()
+        .get_wc_commit_id(jj_lib::ref_name::WorkspaceName::DEFAULT)
+        .unwrap()
+        .hex()
+}
+
 /// Sets a local bookmark from outside the daemon, as `jj bookmark set`
 /// would.
 fn set_bookmark(root: &Path, name: &str, commit: &str) {
@@ -421,6 +471,137 @@ async fn gets_one_conflict_with_values_and_hunks() {
         .await
         .unwrap_err();
     assert_eq!(error.reason(), reef_api::error::NOT_CONFLICTED, "{error}");
+    daemon.stop().await;
+}
+
+// 15 (R3.29): the spike's scene carries its two signals, found by pattern.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one scene, then each read of it")]
+async fn get_conflict_reports_signals() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let lib = |limit: &str| format!("pub fn retry_limit() -> u32 {{\n    {limit}\n}}\n");
+    let legacy = |by: &str| format!("pub fn old_helper(x: u32) -> u32 {{\n    x + {by}\n}}\n");
+    let limits = |word: &str, limit: &str| {
+        format!(
+            "use reef_spike;\n\n#[test]\nfn retry_limit_is_{word}() {{\n    assert_eq!(reef_spike::retry_limit(), {limit});\n}}\n"
+        )
+    };
+    let (base_lib, base_legacy, base_limits) = (lib("3"), legacy("1"), limits("three", "3"));
+    let base = [
+        ("src/lib.rs", Some(base_lib.as_str())),
+        ("src/legacy.rs", Some(base_legacy.as_str())),
+        ("tests/limits.rs", Some(base_limits.as_str())),
+    ];
+    let base_commit = commit_with(&repo.root, &head(&repo.root), &base);
+    // Workspace A raises the limit, changes the assertion, and deletes the
+    // helper; B raises it further and changes the helper.
+    let (a_lib, a_limits) = (lib("5"), limits("five", "5"));
+    let a = [
+        ("src/lib.rs", Some(a_lib.as_str())),
+        ("src/legacy.rs", None),
+        ("tests/limits.rs", Some(a_limits.as_str())),
+    ];
+    let (b_lib, b_legacy, b_limits) = (lib("10"), legacy("2"), limits("ten", "10"));
+    let b = [
+        ("src/lib.rs", Some(b_lib.as_str())),
+        ("src/legacy.rs", Some(b_legacy.as_str())),
+        ("tests/limits.rs", Some(b_limits.as_str())),
+    ];
+    let a_commit = commit_with(&repo.root, &base_commit, &a);
+    let b_commit = commit_with(&repo.root, &base_commit, &b);
+    let rebased = rebase(&repo.root, &b_commit, &a_commit);
+    let request = GetConflictRequest {
+        repo: repo.id.clone(),
+        revision: rebased,
+        hunks: true,
+        ..GetConflictRequest::default()
+    };
+    let got = client
+        .get_conflict(request.clone())
+        .await
+        .unwrap()
+        .conflict
+        .unwrap();
+    let by_path = |path: &str| {
+        got.files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("{path} is not conflicted"))
+    };
+    // A modify/delete file has no hunks, so its signal needs none.
+    let legacy = by_path("src/legacy.rs");
+    assert_eq!(legacy.kind(), ConflictFileKind::ModifyDelete);
+    assert_eq!(legacy.signals.len(), 1, "{:?}", legacy.signals);
+    let removal = &legacy.signals[0];
+    assert_eq!(removal.kind(), v1::IntentSignalKind::Removal);
+    assert_eq!(removal.hunk, None);
+    assert_eq!(removal.terms, [0, 2]);
+    // The assertion both sides replaced, in the hunk that holds it.
+    let limits = by_path("tests/limits.rs");
+    assert_eq!(limits.signals.len(), 1, "{:?}", limits.signals);
+    let assertion = &limits.signals[0];
+    assert_eq!(assertion.kind(), v1::IntentSignalKind::Assertions);
+    assert_eq!(assertion.terms, [0, 2]);
+    let hunk = assertion.hunk.expect("the assertion's hunk");
+    let text = limits.hunks[usize::try_from(hunk).unwrap()]
+        .terms
+        .iter()
+        .map(|term| term.text.as_str())
+        .collect::<String>();
+    assert!(
+        text.contains("assert_eq!") || text.contains("fn retry_limit_is"),
+        "{text}"
+    );
+    // The value disagreement is invisible to any line pattern.
+    assert_eq!(by_path("src/lib.rs").signals, []);
+    // Without hunks only the file-level signal is left.
+    let plain = client
+        .get_conflict(GetConflictRequest {
+            hunks: false,
+            ..request.clone()
+        })
+        .await
+        .unwrap()
+        .conflict
+        .unwrap();
+    let signals = |conflict: &v1::Conflict| {
+        conflict
+            .files
+            .iter()
+            .flat_map(|file| {
+                file.signals
+                    .iter()
+                    .map(|s| (file.path.clone(), s.kind(), s.hunk))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        signals(&plain),
+        [(
+            "src/legacy.rs".to_owned(),
+            v1::IntentSignalKind::Removal,
+            None
+        )]
+    );
+    // A listing carries no signals.
+    let listed = client
+        .list_conflicts(
+            ListConflictsRequest {
+                repo: repo.id.clone(),
+                ..ListConflictsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert!(
+        listed
+            .iter()
+            .flat_map(|conflict| &conflict.files)
+            .all(|file| file.signals.is_empty())
+    );
     daemon.stop().await;
 }
 
