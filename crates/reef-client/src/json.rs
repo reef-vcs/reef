@@ -6168,6 +6168,13 @@ pub struct Passkey {
     pub removed_reason: Option<String>,
     /// The web UI session that removed it; `null` for a reset.
     pub removed_web_session: Option<String>,
+    /// The exact origin it was registered at (R3.40); `null` for the local
+    /// web UI, whose runs serve at names under `reef.localhost`.
+    pub origin: Option<String>,
+    /// The paired device it was added from; `null` on the daemon's machine.
+    pub created_device: Option<String>,
+    /// The paired device that removed it.
+    pub removed_device: Option<String>,
 }
 
 impl From<&v1::Passkey> for Passkey {
@@ -6187,6 +6194,59 @@ impl From<&v1::Passkey> for Passkey {
             removed_at: time(passkey.removed_at.as_ref()),
             removed_reason: text(&passkey.removed_reason),
             removed_web_session: web_caller(passkey.removed_web_session.as_ref()),
+            origin: text(&passkey.origin),
+            created_device: text(&passkey.created_device),
+            removed_device: text(&passkey.removed_device),
+        }
+    }
+}
+
+/// A paired device's request to add a passkey (R3.40), as `reef identity
+/// passkey approve` resolved it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PasskeyRequest {
+    /// `pkr_` and 16 hex digits.
+    pub id: String,
+    /// `pending`, `approved`, `declined` or `expired`.
+    pub state: String,
+    /// The identity's name.
+    pub identity: String,
+    /// The device that asked.
+    pub device: String,
+    /// The origin the passkey was created at.
+    pub origin: String,
+    /// The label the person gave it.
+    pub label: String,
+    /// SHA-256 of its public key, hex.
+    pub fingerprint: String,
+    /// Six digits the device shows too.
+    pub code: String,
+    /// When it expires.
+    pub expires_at: Option<String>,
+    /// The stored passkey, once approved.
+    pub passkey: Option<Passkey>,
+}
+
+impl From<&v1::PasskeyRequest> for PasskeyRequest {
+    fn from(request: &v1::PasskeyRequest) -> Self {
+        Self {
+            id: request.id.clone(),
+            state: match request.state() {
+                v1::PasskeyRequestState::Pending => "pending",
+                v1::PasskeyRequestState::Approved => "approved",
+                v1::PasskeyRequestState::Declined => "declined",
+                v1::PasskeyRequestState::Expired => "expired",
+                v1::PasskeyRequestState::Unspecified => "unspecified",
+            }
+            .to_owned(),
+            identity: request.identity.clone(),
+            device: request.device.clone(),
+            origin: request.origin.clone(),
+            label: request.label.clone(),
+            fingerprint: request.fingerprint.clone(),
+            code: request.code.clone(),
+            expires_at: time(request.expires_at.as_ref()),
+            passkey: request.passkey.as_ref().map(Passkey::from),
         }
     }
 }
