@@ -2183,8 +2183,31 @@ async fn racing_redeems_make_one_device() {
     }
 }
 
-// R3.40 8: a device calls every READ method, marks its inbox seen, and
-// nothing else.
+/// The writes a paired device makes with its token alone, or carrying its
+/// own touch (R3.40 pull request 2).
+const DEVICE_WRITES: [&str; 9] = [
+    "/reef.api.v1.InboxService/MarkInboxSeen",
+    "/reef.api.v1.IdentityService/StartPasskeyRegistration",
+    "/reef.api.v1.IdentityService/RegisterPasskey",
+    "/reef.api.v1.IdentityService/RemovePasskey",
+    "/reef.api.v1.IdentityService/RequestApproval",
+    "/reef.api.v1.IdentityService/ResolveApproval",
+    "/reef.api.v1.EvidenceService/AddEvidence",
+    "/reef.api.v1.IdentityService/StartDeviceVerification",
+    "/reef.api.v1.IdentityService/VerifyDevice",
+];
+
+/// The writes a paired device makes once verified (R3.40 pull request 2).
+const VERIFIED_WRITES: [&str; 4] = [
+    "/reef.api.v1.ChangeService/TransitionChange",
+    "/reef.api.v1.CommentService/CreateComment",
+    "/reef.api.v1.CommentService/UpdateInstruction",
+    "/reef.api.v1.LandingService/LandChange",
+];
+
+// R3.40 8 and 28: a device calls every READ method and the writes of its
+// table; a write that needs a verification says so, and every other write and
+// every ADMIN method is refused at the gate, naming the device's scope.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_reads() {
     use reef_api::v1::Access;
@@ -2199,11 +2222,24 @@ async fn a_device_reads() {
     methods.push("/reef.daemon.v0.Daemon/Status");
     for path in methods {
         let headers = call_at(addr, AT_ORIGIN, path, &phone).await;
-        let denied = reason_in(&headers) == reef_api::error::REMOTE_ACCESS_DENIED;
-        let allowed = reef_api::access(path) == Some(Access::Read)
-            || path == "/reef.api.v1.InboxService/MarkInboxSeen";
-        assert_eq!(denied, !allowed, "{path}: {headers:?}");
-        if denied {
+        let reason = reason_in(&headers);
+        let want = if reef_api::access(path) == Some(Access::Read) || DEVICE_WRITES.contains(&path)
+        {
+            None
+        } else if VERIFIED_WRITES.contains(&path) {
+            Some(reef_api::error::DEVICE_VERIFICATION_REQUIRED)
+        } else {
+            Some(reef_api::error::REMOTE_ACCESS_DENIED)
+        };
+        match want {
+            None => assert!(
+                reason != reef_api::error::REMOTE_ACCESS_DENIED
+                    && reason != reef_api::error::DEVICE_VERIFICATION_REQUIRED,
+                "{path}: {headers:?}"
+            ),
+            Some(want) => assert_eq!(reason, want, "{path}: {headers:?}"),
+        }
+        if reason == reef_api::error::REMOTE_ACCESS_DENIED {
             let status = tonic::Status::from_header_map(&headers).unwrap();
             let detail = reef_api::error::detail(&status).unwrap();
             assert_eq!(detail.metadata["scope"], "device", "{path}");

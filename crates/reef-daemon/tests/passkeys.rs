@@ -39,6 +39,7 @@ use reef_api::v1::{
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
+use reef_daemon::identity::passkeys::PageOrigin;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
 use reef_daemon::testing::{WebConnector, web_connector};
 use reef_evidence::session::{
@@ -1010,7 +1011,7 @@ async fn a_dropped_approve_still_ends_approved() {
     };
     let mut approving = Box::pin(identities.resolve_approval(
         &web,
-        Some(&page.origin),
+        PageOrigin::local(&page.origin),
         &approval.id,
         Resolution::Approve(asserted),
     ));
@@ -1087,7 +1088,7 @@ async fn a_failed_approve_leaves_the_wait_bounded_by_the_expiry() {
     };
     let mut approving = Box::pin(identities.resolve_approval(
         &web,
-        Some("http://elsewhere.example"),
+        PageOrigin::local("http://elsewhere.example"),
         &approval.id,
         Resolution::Approve(asserted),
     ));
@@ -1728,7 +1729,7 @@ async fn an_approve_that_fails_certifies_no_key() {
     let failed = identities
         .resolve_approval(
             &web,
-            Some(&page.origin),
+            PageOrigin::local(&page.origin),
             &approval.id,
             Resolution::Approve(asserted),
         )
@@ -1792,7 +1793,7 @@ async fn a_resolution_during_an_approve_is_busy() {
     };
     let mut approving = Box::pin(identities.resolve_approval(
         &web,
-        Some("http://elsewhere.example"),
+        PageOrigin::local("http://elsewhere.example"),
         &approval.id,
         Resolution::Approve(asserted.clone()),
     ));
@@ -1800,7 +1801,7 @@ async fn a_resolution_during_an_approve_is_busy() {
     let declined = identities
         .resolve_approval(
             &web,
-            None,
+            PageOrigin::local(""),
             &approval.id,
             Resolution::Decline("not mine".to_owned()),
         )
@@ -1812,7 +1813,7 @@ async fn a_resolution_during_an_approve_is_busy() {
     let again = identities
         .resolve_approval(
             &web,
-            Some(&page.origin),
+            PageOrigin::local(&page.origin),
             &approval.id,
             Resolution::Approve(asserted),
         )
@@ -1828,7 +1829,7 @@ async fn a_resolution_during_an_approve_is_busy() {
     let declined = identities
         .resolve_approval(
             &web,
-            None,
+            PageOrigin::local(""),
             &approval.id,
             Resolution::Decline("not mine".to_owned()),
         )
@@ -1884,7 +1885,7 @@ async fn a_reset_during_an_approve_leaves_no_live_key() {
                 session: "0123456789abcdef".to_owned(),
             };
             identities
-                .resolve_approval(&web, Some(&origin), &id, Resolution::Approve(asserted))
+                .resolve_approval(&web, PageOrigin::local(&origin), &id, Resolution::Approve(asserted))
                 .await
         }
     });
@@ -2812,7 +2813,7 @@ async fn a_ceremony_on_another_port_counts_for_nothing() {
             &Channel::Web {
                 session: "0123456789abcdef".to_owned(),
             },
-            Some(ELSEWHERE),
+            PageOrigin::local(ELSEWHERE),
             &approval.id,
             Resolution::Approve(asserted),
         )

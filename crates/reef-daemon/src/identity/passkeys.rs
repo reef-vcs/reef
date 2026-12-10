@@ -98,11 +98,19 @@ const MAX_LABEL_BYTES: usize = 64;
 /// The algorithms a registration offers, in order of preference.
 pub const ALGORITHMS: [Algorithm; 3] = [Algorithm::EdDsa, Algorithm::Es256, Algorithm::Rs256];
 
+/// Who started a registration: a local web UI session, or a paired
+/// device's token (R3.40). Only the same one may finish it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Starter {
+    Web(String),
+    Device(String),
+}
+
 /// A registration challenge in flight.
 #[derive(Debug)]
 struct Started {
     identity_id: String,
-    web_session: String,
+    starter: Starter,
     expires: Instant,
 }
 
@@ -191,7 +199,7 @@ impl Passkeys {
     /// A new registration challenge for `identity_id` from `web_session`,
     /// accepted until [`CHALLENGE_LIFETIME`] after `now`. Expired ones are
     /// dropped, and the oldest when [`MAX_CHALLENGES`] are held.
-    fn start(&self, identity_id: &str, web_session: &str, now: Instant) -> [u8; 32] {
+    fn start(&self, identity_id: &str, starter: Starter, now: Instant) -> [u8; 32] {
         let mut challenge = [0_u8; 32];
         rand::rng().fill(&mut challenge);
         let mut challenges = self.challenges();
@@ -210,7 +218,7 @@ impl Passkeys {
             challenge,
             Started {
                 identity_id: identity_id.to_owned(),
-                web_session: web_session.to_owned(),
+                starter,
                 expires: now + CHALLENGE_LIFETIME,
             },
         );
@@ -218,12 +226,12 @@ impl Passkeys {
     }
 
     /// The registration challenge `challenge`, taken at `now`: it must be
-    /// `web_session`'s and unexpired. Another session's is left in place.
-    /// The challenge and its identity's id.
+    /// `starter`'s and unexpired. Another's is left in place. The challenge
+    /// and its identity's id.
     fn take(
         &self,
         challenge: &[u8],
-        web_session: &str,
+        by: &Starter,
         now: Instant,
     ) -> Result<([u8; 32], String), IdentityError> {
         let stale = |message: &str| IdentityError::PasskeyInvalid {
@@ -239,9 +247,9 @@ impl Passkeys {
                 "no registration was started with this challenge, or it was used already",
             ));
         };
-        if entry.get().web_session != web_session {
+        if entry.get().starter != *by {
             return Err(stale(
-                "this registration was started by another web UI session",
+                "this registration was started by another page",
             ));
         }
         let started = entry.remove();
@@ -251,7 +259,7 @@ impl Passkeys {
         Ok((challenge, started.identity_id))
     }
 
-    fn change(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn change(&self) -> MutexGuard<'_, ()> {
         self.changes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -276,8 +284,46 @@ pub struct Registration {
     pub expires_at: Timestamp,
     /// The identity.
     pub identity: IdentityRow,
-    /// Its live passkeys.
+    /// Its live passkeys at the page's RP ID.
     pub live: Vec<PasskeyRow>,
+    /// The page it runs at (R3.40).
+    pub page: PageOrigin,
+    /// Whether the add needs a touch of one of `live` on this page: not on a
+    /// device, whose passkey a person approves on the daemon's machine.
+    pub needs_approval: bool,
+}
+
+/// What `RegisterPasskey` did.
+#[derive(Debug)]
+pub enum Registered {
+    /// The passkey is stored: the local web UI's.
+    Stored(Box<PasskeyRow>),
+    /// A paired device's: nothing is stored until a person on the daemon's
+    /// machine approves the request (R3.40).
+    Pending(Box<super::requests::PasskeyRequest>),
+}
+
+/// The page of `channel` for a passkey ceremony (R3.40): the local web UI at
+/// `local_origin`, or a paired device at its origin; `PASSKEY_NEEDS_WEB` on
+/// the socket, `PASSKEY_OVER_REMOTE` for a token.
+fn page_of(
+    channel: &Channel,
+    local_origin: &str,
+    method: &'static str,
+) -> Result<(Starter, PageOrigin), IdentityError> {
+    match channel {
+        Channel::Web { session } => Ok((
+            Starter::Web(session.clone()),
+            PageOrigin::local(local_origin),
+        )),
+        Channel::Device {
+            token_id, origin, ..
+        } => PageOrigin::device(origin)
+            .map(|page| (Starter::Device(token_id.clone()), page))
+            .ok_or(IdentityError::PasskeyOverRemote { method }),
+        Channel::Socket => Err(IdentityError::PasskeyNeedsWeb { method }),
+        Channel::Remote { .. } => Err(IdentityError::PasskeyOverRemote { method }),
+    }
 }
 
 /// The web UI session of `channel`, for a write only the web UI makes:
@@ -289,7 +335,9 @@ pub(crate) fn web_only<'a>(
     match channel {
         Channel::Web { session } => Ok(session),
         Channel::Socket => Err(IdentityError::PasskeyNeedsWeb { method }),
-        Channel::Remote { .. } => Err(IdentityError::PasskeyOverRemote { method }),
+        Channel::Remote { .. } | Channel::Device { .. } => {
+            Err(IdentityError::PasskeyOverRemote { method })
+        }
     }
 }
 
@@ -374,24 +422,40 @@ impl Identities {
         Ok((rows, identities))
     }
 
-    /// `StartPasskeyRegistration` through `channel`.
+    /// `StartPasskeyRegistration` through `channel`, whose page is at
+    /// `local_origin` when it is the local web UI. A device registers only
+    /// for the person it was paired for.
     pub fn start_registration(
         &self,
         channel: &Channel,
+        local_origin: &str,
         named: &str,
     ) -> Result<Registration, IdentityError> {
-        let web_session = web_only(channel, "StartPasskeyRegistration")?;
-        let identity = self.person(named)?;
-        let live = self.db.passkeys(Some(&identity.id), false)?;
-        if live.len() >= MAX_PASSKEYS {
+        let (starter, page) = page_of(channel, local_origin, "StartPasskeyRegistration")?;
+        let identity = match channel {
+            Channel::Device { identity_id, .. } => {
+                let own = self.person(identity_id)?;
+                let named = named.trim();
+                if !named.is_empty() && named != own.name && named != own.id {
+                    return Err(IdentityError::Refused {
+                        rule: Refusal::TokenIdentityMismatch,
+                    });
+                }
+                own
+            }
+            _ => self.person(named)?,
+        };
+        if self.db.passkeys(Some(&identity.id), false)?.len() >= MAX_PASSKEYS {
             return Err(IdentityError::TooManyPasskeys {
                 identity: identity.name,
                 limit: MAX_PASSKEYS,
             });
         }
+        let live = self.passkeys_at(&identity.id, &page)?;
+        let needs_approval = matches!(starter, Starter::Web(_)) && !live.is_empty();
         let challenge = self
             .passkeys
-            .start(&identity.id, web_session, Instant::now());
+            .start(&identity.id, starter, Instant::now());
         Ok(Registration {
             challenge,
             expires_at: Timestamp(
@@ -401,17 +465,21 @@ impl Identities {
             ),
             identity,
             live,
+            page,
+            needs_approval,
         })
     }
 
-    /// `RegisterPasskey` through `channel`, whose page is at `origin`.
+    /// `RegisterPasskey` through `channel`, whose page is at `local_origin`
+    /// when it is the local web UI. A device's passkey is not stored: it
+    /// waits for a person on the daemon's machine (R3.40).
     pub fn register_passkey(
         &self,
         channel: &Channel,
-        origin: &str,
+        local_origin: &str,
         request: &v1::RegisterPasskeyRequest,
-    ) -> Result<PasskeyRow, IdentityError> {
-        let web_session = web_only(channel, "RegisterPasskey")?;
+    ) -> Result<Registered, IdentityError> {
+        let (starter, page) = page_of(channel, local_origin, "RegisterPasskey")?;
         if let Some(message) = label_problem(&request.label) {
             return Err(IdentityError::InvalidPasskey {
                 field: "label",
@@ -420,20 +488,20 @@ impl Identities {
         }
         let (challenge, identity_id) =
             self.passkeys
-                .take(&request.challenge, web_session, Instant::now())?;
+                .take(&request.challenge, &starter, Instant::now())?;
         let registered = webauthn::check_registration(
-            RP_ID,
+            &page.rp_id,
             &challenge,
             &request.client_data_json,
             &request.authenticator_data,
         )
         .map_err(invalid)?;
-        if registered.origin != origin {
+        if registered.origin != page.origin {
             return Err(IdentityError::PasskeyInvalid {
                 check: "origin",
                 message: format!(
-                    "the registration ran at {:?}, not the web UI's {origin:?}",
-                    registered.origin
+                    "the registration ran at {:?}, not this page's {:?}",
+                    registered.origin, page.origin
                 ),
             });
         }
@@ -443,41 +511,92 @@ impl Identities {
                 message: error.message,
             })?;
         let identity = self.person(&identity_id)?;
+        let (web_session, device) = match (&starter, channel) {
+            (Starter::Web(session), _) => (Some(session.clone()), None),
+            (
+                Starter::Device(_),
+                Channel::Device {
+                    token_id,
+                    token_name,
+                    ..
+                },
+            ) => (
+                None,
+                Some(super::requests::Asker {
+                    token_id: token_id.clone(),
+                    token_name: token_name.clone(),
+                }),
+            ),
+            (Starter::Device(_), _) => {
+                return Err(IdentityError::PasskeyOverRemote {
+                    method: "RegisterPasskey",
+                });
+            }
+        };
+        let row = PasskeyRow {
+            id: String::new(),
+            identity_id: identity.id.clone(),
+            credential_id: registered.credential_id,
+            public_key: key.spki().to_vec(),
+            algorithm: key.algorithm().cose(),
+            fingerprint: key.fingerprint().to_string(),
+            rp_id: page.rp_id.clone(),
+            label: request.label.trim().to_owned(),
+            aaguid: hex(&registered.aaguid),
+            sign_count: registered.sign_count,
+            created_at: Timestamp::now(),
+            created_web_session: web_session.clone(),
+            last_used_at: None,
+            removed_at: None,
+            removed_reason: None,
+            removed_web_session: None,
+            origin: device.as_ref().map(|_| page.origin.clone()),
+            created_remote_token: device.as_ref().map(|asker| asker.token_id.clone()),
+            removed_remote_token: None,
+        };
+        if let Some(asker) = device {
+            return self
+                .request_passkey(identity, asker, page, challenge, row)
+                .map(|request| Registered::Pending(Box::new(request)));
+        }
+        self.store_local(
+            identity,
+            &page,
+            (&challenge, request.approval.as_ref()),
+            row,
+            &web_session.unwrap_or_default(),
+        )
+        .map(|row| Registered::Stored(Box::new(row)))
+    }
+
+    /// Stores `row`, a local page's new passkey for `identity`: a later one
+    /// needs `approval`, a touch of one of its passkeys at the page over the
+    /// registration's `challenge`.
+    fn store_local(
+        &self,
+        identity: IdentityRow,
+        page: &PageOrigin,
+        (challenge, approval): (&[u8; 32], Option<&v1::PasskeyAssertion>),
+        row: PasskeyRow,
+        web_session: &str,
+    ) -> Result<PasskeyRow, IdentityError> {
         let _change = self.passkeys.change();
-        let live = self.db.passkeys(Some(&identity.id), false)?;
-        if !live.is_empty() {
-            let Some(approval) = &request.approval else {
+        if !self.passkeys_at(&identity.id, page)?.is_empty() {
+            let Some(approval) = approval else {
                 return Err(IdentityError::PasskeyRequired {
                     identity: identity.name,
                     what: "adding another passkey",
                 });
             };
             let change = webauthn::passkey_change_challenge(PasskeyChange::Add {
-                registration_challenge: &challenge,
+                registration_challenge: challenge,
             });
-            self.verify_assertion(&identity.id, approval, &change, &PageOrigin::local(origin))?;
+            self.verify_assertion(&identity.id, approval, &change, page)?;
         }
-        let now = Timestamp::now();
         let row = PasskeyRow {
             id: self.unused_passkey_id()?,
-            identity_id: identity.id.clone(),
-            credential_id: registered.credential_id,
-            public_key: key.spki().to_vec(),
-            algorithm: key.algorithm().cose(),
-            fingerprint: key.fingerprint().to_string(),
-            rp_id: RP_ID.to_owned(),
-            label: request.label.trim().to_owned(),
-            aaguid: hex(&registered.aaguid),
-            sign_count: registered.sign_count,
-            created_at: now,
-            created_web_session: Some(web_session.to_owned()),
-            last_used_at: None,
-            removed_at: None,
-            removed_reason: None,
-            removed_web_session: None,
-            origin: None,
-            created_remote_token: None,
-            removed_remote_token: None,
+            created_at: Timestamp::now(),
+            ..row
         };
         match self.db.insert_passkey(&row, MAX_PASSKEYS)? {
             PasskeyInserted::Stored => {}
@@ -493,14 +612,17 @@ impl Identities {
         Ok(row)
     }
 
-    /// `RemovePasskey` through `channel`, whose page is at `origin`.
+    /// `RemovePasskey` through `channel`, whose page is at `local_origin`
+    /// when it is the local web UI. A paired device removes only its own
+    /// person's passkeys at its own RP ID, with a touch of one of them
+    /// (R3.40); the local page removes any, with a touch of a local one.
     pub fn remove_passkey(
         &self,
         channel: &Channel,
-        origin: &str,
+        local_origin: &str,
         request: &v1::RemovePasskeyRequest,
     ) -> Result<PasskeyRow, IdentityError> {
-        let web_session = web_only(channel, "RemovePasskey")?;
+        let (starter, page) = page_of(channel, local_origin, "RemovePasskey")?;
         let id = request.id.trim();
         let not_found = || IdentityError::PasskeyNotFound { id: id.to_owned() };
         let _change = self.passkeys.change();
@@ -508,7 +630,20 @@ impl Identities {
             .db
             .passkey(id)?
             .filter(|row| row.removed_at.is_none())
+            .filter(|row| match channel {
+                Channel::Device { identity_id, .. } => row.identity_id == *identity_id,
+                _ => true,
+            })
             .ok_or_else(not_found)?;
+        if matches!(starter, Starter::Device(_)) && !page.holds(&row) {
+            return Err(IdentityError::PasskeyInvalid {
+                check: "rp",
+                message: format!(
+                    "passkey {} is for {:?}: a phone removes only its own address's passkeys; remove this one on the daemon's machine",
+                    row.id, row.rp_id
+                ),
+            });
+        }
         let identity = self.person(&row.identity_id)?;
         let Some(assertion) = &request.assertion else {
             return Err(IdentityError::PasskeyRequired {
@@ -517,21 +652,20 @@ impl Identities {
             });
         };
         let change = webauthn::passkey_change_challenge(PasskeyChange::Remove { passkey: &row.id });
-        self.verify_assertion(&identity.id, assertion, &change, &PageOrigin::local(origin))?;
+        self.verify_assertion(&identity.id, assertion, &change, &page)?;
         let reason = match request.reason.trim() {
             "" => "removed".to_owned(),
             reason => format!("removed: {reason}"),
         };
+        let by = match &starter {
+            Starter::Web(session) => PasskeyRemover::Web(session),
+            Starter::Device(token) => PasskeyRemover::Device(token),
+        };
         let removed = self
             .db
-            .remove_passkey(
-                &row.id,
-                Timestamp::now(),
-                &reason,
-                PasskeyRemover::Web(web_session),
-            )?
+            .remove_passkey(&row.id, Timestamp::now(), &reason, by)?
             .ok_or_else(not_found)?;
-        audit::passkey_changed("remove", &removed, Some(web_session));
+        audit::passkey_changed("remove", &removed, channel.web_session());
         Ok(removed)
     }
 
@@ -596,7 +730,8 @@ impl Identities {
         assertion: Option<&v1::PasskeyAssertion>,
     ) -> Result<Option<[u8; 32]>, IdentityError> {
         let identity = self.person("")?;
-        let has_passkey = !self.db.passkeys(Some(&identity.id), false)?.is_empty();
+        let page = PageOrigin::local(origin);
+        let has_passkey = !self.passkeys_at(&identity.id, &page)?.is_empty();
         let Some(assertion) = assertion.filter(|_| has_passkey) else {
             return Err(IdentityError::PresenceRequired {
                 identity: identity.name,
@@ -604,8 +739,7 @@ impl Identities {
                 what: write.what(),
             });
         };
-        let (row, _, _) =
-            self.verify_assertion(&identity.id, assertion, challenge, &PageOrigin::local(origin))?;
+        let (row, _, _) = self.verify_assertion(&identity.id, assertion, challenge, &page)?;
         // A passkey with no sign count signs the same bytes for every touch
         // over one challenge, and an ECDSA signature has a second valid
         // form, so what is spent is the passkey's approval of this
@@ -801,7 +935,7 @@ impl Identities {
         Ok(row)
     }
 
-    fn unused_passkey_id(&self) -> Result<String, IdentityError> {
+    pub(crate) fn unused_passkey_id(&self) -> Result<String, IdentityError> {
         loop {
             let id = new_id("pk_");
             if !self.db.passkey_id_taken(&id)? {
@@ -815,26 +949,30 @@ impl Identities {
 mod tests {
     use super::*;
 
+    fn web(session: &str) -> Starter {
+        Starter::Web(session.to_owned())
+    }
+
     #[test]
     fn a_registration_challenge_expires() {
         let passkeys = Passkeys::default();
         let now = Instant::now();
-        let challenge = passkeys.start("idn_1", "web_a", now);
+        let challenge = passkeys.start("idn_1", web("a"), now);
         let late = now + CHALLENGE_LIFETIME;
         assert!(matches!(
-            passkeys.take(&challenge, "web_a", late),
+            passkeys.take(&challenge, &web("a"), late),
             Err(IdentityError::PasskeyInvalid { check: "challenge", message })
                 if message.contains("expired")
         ));
         assert!(
-            passkeys.take(&challenge, "web_a", now).is_err(),
+            passkeys.take(&challenge, &web("a"), now).is_err(),
             "an expired challenge is gone once tried"
         );
-        let challenge = passkeys.start("idn_1", "web_a", now);
-        assert!(passkeys.take(&challenge, "web_b", now).is_err());
+        let challenge = passkeys.start("idn_1", web("a"), now);
+        assert!(passkeys.take(&challenge, &web("b"), now).is_err());
         assert_eq!(
             passkeys
-                .take(&challenge, "web_a", now + CHALLENGE_LIFETIME / 2)
+                .take(&challenge, &web("a"), now + CHALLENGE_LIFETIME / 2)
                 .unwrap(),
             (challenge, "idn_1".to_owned())
         );

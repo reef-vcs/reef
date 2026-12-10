@@ -217,7 +217,9 @@ impl Provenance {
                 }
             }
             Channel::Socket | Channel::Web { .. } => (Some(self.identities.find(named)?), None),
-            Channel::Remote { linked: None, .. } => {
+            // A paired device declares no provenance (R3.40): the remote
+            // gate refuses it, and a token's rules apply here too.
+            Channel::Remote { linked: None, .. } | Channel::Device { .. } => {
                 if actor == Actor::Human {
                     return Err(refused(Refusal::HumanOverRemote));
                 }

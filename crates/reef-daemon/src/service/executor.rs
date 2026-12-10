@@ -762,7 +762,8 @@ impl ExecutorService for ExecutorHandler {
         let (token, identity_id) = match channel {
             crate::identity::issue::Channel::Socket
             | crate::identity::issue::Channel::Web { .. } => (None, None),
-            crate::identity::issue::Channel::Remote { linked: None, .. } => {
+            crate::identity::issue::Channel::Remote { linked: None, .. }
+            | crate::identity::issue::Channel::Device { .. } => {
                 return Err(status(ExecutorError::TokenNotLinked));
             }
             crate::identity::issue::Channel::Remote {

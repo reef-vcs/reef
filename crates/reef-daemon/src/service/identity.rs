@@ -43,7 +43,8 @@ use crate::identity::approvals::{
     Approval, ApprovalRequest, Requester, Resolution, Resolved, State,
 };
 use crate::identity::issue::Channel;
-use crate::identity::passkeys::{ALGORITHMS, PageOrigin, RP_ID};
+use crate::identity::passkeys::{ALGORITHMS, PageOrigin, Registered};
+use crate::identity::requests::{PasskeyRequest, RequestResolution, RequestState};
 use crate::remote::tokens::StaleChallenge;
 use crate::identity::read::{
     issuer_kind_message, kind_message, revocation_row_message, session_key_message,
@@ -62,28 +63,108 @@ pub struct IdentityHandler {
 }
 
 impl IdentityHandler {
-    /// `approval` as a message, with its identity's live passkeys.
-    fn approval_message(&self, approval: &Approval) -> Result<v1::Approval, Status> {
+    /// `approval` as a message for `page`, with its identity's live
+    /// passkeys there.
+    fn approval_message(&self, approval: &Approval, page: &PageOrigin) -> Result<v1::Approval, Status> {
         Ok(approval_message(
             approval,
-            self.credential_ids(&approval.identity.id)?,
+            page,
+            self.credential_ids(&approval.identity.id, page)?,
         ))
     }
 
-    /// The credential ids of `identity_id`'s live passkeys.
-    fn credential_ids(&self, identity_id: &str) -> Result<Vec<Vec<u8>>, Status> {
+    /// The credential ids of `identity_id`'s live passkeys at `page`'s RP
+    /// ID.
+    fn credential_ids(&self, identity_id: &str, page: &PageOrigin) -> Result<Vec<Vec<u8>>, Status> {
         let live = self
             .state
-            .db
-            .passkeys(Some(identity_id), false)
+            .identity
+            .passkeys_at(identity_id, page)
             .map_err(status)?;
         Ok(live.into_iter().map(|row| row.credential_id).collect())
     }
 
-    /// `row` as a message, with its identity's name.
+    /// The page `channel` runs a ceremony at: a paired device's, or the local
+    /// web UI's (the socket asks as the local web UI would).
+    fn page_for(&self, channel: &Channel) -> PageOrigin {
+        match channel {
+            Channel::Device { origin, .. } => PageOrigin::device(origin)
+                .unwrap_or_else(|| PageOrigin::local(self.state.web.origin().unwrap_or_default())),
+            _ => PageOrigin::local(self.state.web.origin().unwrap_or_default()),
+        }
+    }
+
+    /// `row` as a message, with its identity's name and the devices that
+    /// added and removed it.
     fn passkey_message(&self, row: &PasskeyRow) -> Result<v1::Passkey, Status> {
         let identity = self.state.db.identity(&row.identity_id).map_err(status)?;
-        Ok(passkey_message(row, identity.as_ref()))
+        Ok(self.with_devices(passkey_message(row, identity.as_ref()), row))
+    }
+
+    /// `message` with the names of the devices `row` names.
+    fn with_devices(&self, mut message: v1::Passkey, row: &PasskeyRow) -> v1::Passkey {
+        if row.created_remote_token.is_none() && row.removed_remote_token.is_none() {
+            return message;
+        }
+        let names: HashMap<String, String> = self
+            .state
+            .remote
+            .tokens()
+            .rows()
+            .into_iter()
+            .map(|token| (token.id, token.name))
+            .collect();
+        let name = |id: &Option<String>| {
+            id.as_ref()
+                .map(|id| names.get(id).cloned().unwrap_or_else(|| id.clone()))
+                .unwrap_or_default()
+        };
+        message.created_device = name(&row.created_remote_token);
+        message.removed_device = name(&row.removed_remote_token);
+        message
+    }
+
+    /// `request` as a message: the challenge and credential ids a local
+    /// approval needs, which are none when the identity has no local
+    /// passkey.
+    fn passkey_request_message(&self, request: &PasskeyRequest) -> Result<v1::PasskeyRequest, Status> {
+        let local = self
+            .state
+            .identity
+            .passkeys_at(&request.identity.id, &PageOrigin::local(""))
+            .map_err(status)?;
+        let (state, resolved_at, passkey) = match &request.state {
+            RequestState::Pending => (v1::PasskeyRequestState::Pending, None, None),
+            RequestState::Approved { at, passkey } => (
+                v1::PasskeyRequestState::Approved,
+                Some(*at),
+                Some(self.passkey_message(passkey)?),
+            ),
+            RequestState::Declined { at } => (v1::PasskeyRequestState::Declined, Some(*at), None),
+            RequestState::Expired { at } => (v1::PasskeyRequestState::Expired, Some(*at), None),
+        };
+        Ok(v1::PasskeyRequest {
+            id: request.id.clone(),
+            state: state.into(),
+            identity_id: request.identity.id.clone(),
+            identity: request.identity.name.clone(),
+            device: request.asker.token_name.clone(),
+            origin: request.page.origin.clone(),
+            rp_id: request.page.rp_id.clone(),
+            label: request.new.label.clone(),
+            fingerprint: request.new.fingerprint.clone(),
+            code: request.code.clone(),
+            approve_challenge: if local.is_empty() {
+                Vec::new()
+            } else {
+                request.approve_challenge().to_vec()
+            },
+            credential_ids: local.into_iter().map(|row| row.credential_id).collect(),
+            created_at: Some(timestamp(request.created_at)),
+            expires_at: Some(timestamp(request.expires_at)),
+            resolved_at: resolved_at.map(timestamp),
+            passkey,
+        })
     }
 
     /// A service over `state`.
@@ -233,7 +314,11 @@ fn passkey_message(row: &PasskeyRow, identity: Option<&IdentityRow>) -> v1::Pass
 
 /// An approval in the API (R3.43), with the credential ids of its
 /// identity's live passkeys.
-fn approval_message(approval: &Approval, credential_ids: Vec<Vec<u8>>) -> v1::Approval {
+fn approval_message(
+    approval: &Approval,
+    page: &PageOrigin,
+    credential_ids: Vec<Vec<u8>>,
+) -> v1::Approval {
     let (state, resolved_at, key, resolved_by, declined_reason) = match &approval.state {
         State::Pending { .. } => (v1::ApprovalState::Pending, None, None, None, String::new()),
         State::Approved {
@@ -244,7 +329,7 @@ fn approval_message(approval: &Approval, credential_ids: Vec<Vec<u8>>) -> v1::Ap
             v1::ApprovalState::Approved,
             Some(*at),
             Some(key.as_ref().clone()),
-            Some(web_session.as_str()),
+            web_session.as_deref(),
             String::new(),
         ),
         State::Declined {
@@ -280,7 +365,7 @@ fn approval_message(approval: &Approval, credential_ids: Vec<Vec<u8>>) -> v1::Ap
             change_id: approval.approves.change.clone(),
         }),
         challenge: approval.challenge().to_vec(),
-        rp_id: RP_ID.to_owned(),
+        rp_id: page.rp_id.clone(),
         credential_ids,
         kind: index.kind.clone(),
         result: index.result.as_str().to_owned(),
@@ -335,6 +420,17 @@ pub(crate) fn channel_of<T>(state: &AppState, request: &Request<T>) -> Channel {
     }
     match super::remote_of(request) {
         None => Channel::Socket,
+        Some(crate::remote::Caller {
+            token_id,
+            token_name,
+            device: Some(device),
+            ..
+        }) => Channel::Device {
+            token_id: token_id.clone(),
+            token_name: token_name.clone(),
+            identity_id: device.identity_id.clone(),
+            origin: device.origin.clone(),
+        },
         Some(caller) => {
             let linked = state
                 .remote
@@ -834,12 +930,13 @@ impl IdentityService for IdentityHandler {
         request: Request<StartPasskeyRegistrationRequest>,
     ) -> Result<Response<StartPasskeyRegistrationResponse>, Status> {
         let channel = channel_of(&self.state, &request);
+        let origin = self.state.web.origin().unwrap_or_default();
         let started = self
             .state
             .identity
-            .start_registration(&channel, &request.into_inner().identity)
+            .start_registration(&channel, origin, &request.into_inner().identity)
             .map_err(status)?;
-        let needs_approval = !started.live.is_empty();
+        let needs_approval = started.needs_approval;
         let add_challenge = if needs_approval {
             webauthn::passkey_change_challenge(PasskeyChange::Add {
                 registration_challenge: &started.challenge,
@@ -851,7 +948,7 @@ impl IdentityService for IdentityHandler {
         Ok(Response::new(StartPasskeyRegistrationResponse {
             challenge: started.challenge.to_vec(),
             expires_at: Some(timestamp(started.expires_at)),
-            rp_id: RP_ID.to_owned(),
+            rp_id: started.page.rp_id.clone(),
             identity_id: started.identity.id.clone(),
             identity: started.identity.name.clone(),
             user_name: format!("Reef: {}", started.identity.name),
@@ -876,14 +973,20 @@ impl IdentityService for IdentityHandler {
     ) -> Result<Response<RegisterPasskeyResponse>, Status> {
         let channel = channel_of(&self.state, &request);
         let origin = self.state.web.origin().unwrap_or_default();
-        let row = self
+        let registered = self
             .state
             .identity
             .register_passkey(&channel, origin, &request.into_inner())
             .map_err(status)?;
-        Ok(Response::new(RegisterPasskeyResponse {
-            passkey: Some(self.passkey_message(&row)?),
-            pending: None,
+        Ok(Response::new(match registered {
+            Registered::Stored(row) => RegisterPasskeyResponse {
+                passkey: Some(self.passkey_message(&row)?),
+                pending: None,
+            },
+            Registered::Pending(request) => RegisterPasskeyResponse {
+                passkey: None,
+                pending: Some(self.passkey_request_message(&request)?),
+            },
         }))
     }
 
@@ -990,8 +1093,9 @@ impl IdentityService for IdentityHandler {
             )
             .await
             .map_err(status)?;
+        let page = self.page_for(&approval.requester.channel);
         Ok(Response::new(RequestApprovalResponse {
-            approval: Some(self.approval_message(&approval)?),
+            approval: Some(self.approval_message(&approval, &page)?),
         }))
     }
 
@@ -999,6 +1103,7 @@ impl IdentityService for IdentityHandler {
         &self,
         request: Request<GetApprovalRequest>,
     ) -> Result<Response<GetApprovalResponse>, Status> {
+        let page = self.page_for(&channel_of(&self.state, &request));
         let request = request.into_inner();
         let wait = wait_of(request.wait.as_ref())?;
         let approval = self
@@ -1008,7 +1113,7 @@ impl IdentityService for IdentityHandler {
             .await
             .map_err(status)?;
         Ok(Response::new(GetApprovalResponse {
-            approval: Some(self.approval_message(&approval)?),
+            approval: Some(self.approval_message(&approval, &page)?),
         }))
     }
 
@@ -1018,10 +1123,20 @@ impl IdentityService for IdentityHandler {
         request: Request<ResolveApprovalRequest>,
     ) -> Result<Response<ResolveApprovalResponse>, Status> {
         let channel = channel_of(&self.state, &request);
+        let unverified_device = super::remote_of(&request)
+            .and_then(|caller| caller.device.as_ref())
+            .is_some_and(|device| !device.verified);
         let request = request.into_inner();
         let resolution = match request.resolution {
             Some(resolve_approval_request::Resolution::Approve(assertion)) => {
                 Resolution::Approve(assertion)
+            }
+            // A device's decline steers what lands, as its other decisions
+            // do: it needs a verification (R3.40); its approve is a touch.
+            Some(resolve_approval_request::Resolution::Decline(_)) if unverified_device => {
+                return Err(status(crate::remote::RemoteError::VerificationRequired {
+                    method: "/reef.api.v1.IdentityService/ResolveApproval".to_owned(),
+                }));
             }
             Some(resolve_approval_request::Resolution::Decline(reason)) => {
                 Resolution::Decline(reason)
@@ -1047,36 +1162,102 @@ impl IdentityService for IdentityHandler {
             .map_err(status)?
             .identity
             .id;
-        let credential_ids = self.credential_ids(&identity_id)?;
+        let page = self.page_for(&channel);
+        let credential_ids = self.credential_ids(&identity_id, &page)?;
         let approval = self
             .state
             .identity
-            .resolve_approval(&channel, self.state.web.origin(), &request.id, resolution)
+            .resolve_approval(&channel, page.clone(), &request.id, resolution)
             .await
             .map_err(status)?;
         Ok(Response::new(ResolveApprovalResponse {
-            approval: Some(approval_message(&approval, credential_ids)),
+            approval: Some(approval_message(&approval, &page, credential_ids)),
         }))
     }
+    #[tracing::instrument(skip_all)]
     async fn list_passkey_requests(
         &self,
-        _request: Request<v1::ListPasskeyRequestsRequest>,
+        request: Request<v1::ListPasskeyRequestsRequest>,
     ) -> Result<Response<v1::ListPasskeyRequestsResponse>, Status> {
-        Err(crate::error::not_implemented("ListPasskeyRequests"))
+        let request = request.into_inner();
+        let page = PageRequest::new(
+            "/reef.api.v1.IdentityService/ListPasskeyRequests",
+            request.page_size,
+            &request.page_token,
+            &v1::ListPasskeyRequestsRequest {
+                page_size: 0,
+                page_token: String::new(),
+                ..request.clone()
+            },
+        )
+        .map_err(status)?;
+        let pending = self
+            .state
+            .identity
+            .passkey_requests(&request.identity)
+            .map_err(status)?;
+        let (pending, next_page_token) = page.page(pending, |request| {
+            newest_first(request.created_at.0, &request.id)
+        });
+        Ok(Response::new(v1::ListPasskeyRequestsResponse {
+            requests: pending
+                .iter()
+                .map(|request| self.passkey_request_message(request))
+                .collect::<Result<_, Status>>()?,
+            next_page_token,
+        }))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn get_passkey_request(
         &self,
-        _request: Request<v1::GetPasskeyRequestRequest>,
+        request: Request<v1::GetPasskeyRequestRequest>,
     ) -> Result<Response<v1::GetPasskeyRequestResponse>, Status> {
-        Err(crate::error::not_implemented("GetPasskeyRequest"))
+        let asker = super::remote_of(&request).map(|caller| caller.token_id.clone());
+        let request = request.into_inner();
+        let wait = wait_of(request.wait.as_ref())?;
+        let found = self
+            .state
+            .identity
+            .get_passkey_request(&request.id, wait, asker.as_deref())
+            .await
+            .map_err(status)?;
+        Ok(Response::new(v1::GetPasskeyRequestResponse {
+            request: Some(self.passkey_request_message(&found)?),
+        }))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn resolve_passkey_request(
         &self,
-        _request: Request<v1::ResolvePasskeyRequestRequest>,
+        request: Request<v1::ResolvePasskeyRequestRequest>,
     ) -> Result<Response<v1::ResolvePasskeyRequestResponse>, Status> {
-        Err(crate::error::not_implemented("ResolvePasskeyRequest"))
+        let channel = channel_of(&self.state, &request);
+        let request = request.into_inner();
+        let resolution = match request.resolution {
+            Some(v1::resolve_passkey_request_request::Resolution::Approve(assertion)) => {
+                RequestResolution::Approve(assertion)
+            }
+            Some(v1::resolve_passkey_request_request::Resolution::Confirm(true)) => {
+                RequestResolution::Confirm
+            }
+            Some(v1::resolve_passkey_request_request::Resolution::Decline(_)) => {
+                RequestResolution::Decline
+            }
+            Some(v1::resolve_passkey_request_request::Resolution::Confirm(false)) | None => {
+                return Err(Status::invalid_argument(
+                    "resolve a passkey request with approve, confirm or decline",
+                ));
+            }
+        };
+        let resolved = self
+            .state
+            .identity
+            .resolve_passkey_request(&channel, self.state.web.origin(), &request.id, resolution)
+            .map_err(status)?;
+        Ok(Response::new(v1::ResolvePasskeyRequestResponse {
+            request: Some(self.passkey_request_message(&resolved)?),
+        }))
     }
 
     #[tracing::instrument(skip_all)]

@@ -180,6 +180,33 @@ pub(crate) fn presence_used(
     );
 }
 
+/// A paired device asked to add a passkey (R3.40).
+pub(crate) fn passkey_requested(request: &super::requests::PasskeyRequest) {
+    tracing::info!(
+        target: "reef_daemon::identity::audit",
+        request_id = %request.id,
+        identity_id = %request.identity.id,
+        fingerprint = %request.new.fingerprint,
+        rp_id = %request.page.rp_id,
+        remote_token_id = %request.asker.token_id,
+        remote_token = %request.asker.token_name,
+        "paired device asked to add a passkey"
+    );
+}
+
+/// A device's passkey request approved, declined or expired (R3.40).
+pub(crate) fn passkey_request_ended(request: &super::requests::PasskeyRequest, state: &str) {
+    tracing::info!(
+        target: "reef_daemon::identity::audit",
+        request_id = %request.id,
+        identity_id = %request.identity.id,
+        fingerprint = %request.new.fingerprint,
+        remote_token_id = %request.asker.token_id,
+        state,
+        "passkey request ended"
+    );
+}
+
 /// A paired device verified with a passkey touch (R3.40).
 pub(crate) fn device_verified(row: &crate::db::PasskeyRow, token_id: &str, token_name: &str) {
     tracing::info!(

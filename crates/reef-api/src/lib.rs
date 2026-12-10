@@ -596,8 +596,9 @@ pub mod error {
     /// Metadata: `name`.
     pub const DEVICE_TOKEN_ROTATE: &str = "DEVICE_TOKEN_ROTATE";
     /// A paired device's write that needs a passkey touch within the last 10
-    /// minutes, with none (R3.40): verify the device (StartDeviceVerification,
-    /// VerifyDevice), then send the write again. Metadata: `method`.
+    /// minutes, with none (R3.40): verify the device
+    /// (`StartDeviceVerification`, `VerifyDevice`), then send the write
+    /// again. Metadata: `method`.
     pub const DEVICE_VERIFICATION_REQUIRED: &str = "DEVICE_VERIFICATION_REQUIRED";
     /// A device's own call from any caller but a paired device (R3.40).
     /// Metadata: `method`.
