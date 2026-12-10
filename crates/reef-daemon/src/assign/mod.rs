@@ -46,7 +46,7 @@ use reef_lib::jj::{ChangeIdHex, OpKind, OperationIdHex};
 
 use crate::daemon::AppState;
 use crate::db::{
-    AssignmentEventRow, AssignmentRow, DbError, OwnerColumns, ProvenanceFilter,
+    AssignmentEventRow, AssignmentRow, DbError, IntentColumns, OwnerColumns, ProvenanceFilter,
     ProvenanceSessionRow, TierColumns,
 };
 use crate::error::{Advice, Advise};
@@ -1448,6 +1448,7 @@ fn dependencies(
                     go_ahead_identity_id: None,
                     go_ahead_at: None,
                     approval: false,
+                    intent: IntentColumns::default(),
                 };
                 let event = event_of(None, &row, reason, None, &daemon, now);
                 changes.push((row, event));
@@ -1562,6 +1563,7 @@ fn undone(
                     go_ahead_identity_id: None,
                     go_ahead_at: None,
                     approval: false,
+                    intent: IntentColumns::default(),
                 };
                 let event = event_of(None, &row, reason, None, &daemon, now);
                 changes.push((row, event));
@@ -1742,6 +1744,7 @@ fn open_one(
         go_ahead_identity_id: None,
         go_ahead_at: None,
         approval: false,
+        intent: IntentColumns::default(),
     };
     let (next_state, reason) = tier::hand_off(&row, next_state, reason, &owner);
     row.attempts = u32::from(tier::starts_attempt(&row, next_state, reason, &owner));
@@ -2631,6 +2634,7 @@ mod tests {
             go_ahead_identity_id: None,
             go_ahead_at: None,
             approval: false,
+            intent: IntentColumns::default(),
         };
         assert!(check_open(&row, "", true).is_ok());
         assert!(check_open(&row, "cfl_1", true).is_ok());

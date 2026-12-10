@@ -224,6 +224,7 @@ pub fn decided(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::IntentColumns;
     use crate::model::RepoId;
 
     fn row(state: State, tier: &str, attempts: u32) -> AssignmentRow {
@@ -260,6 +261,7 @@ mod tests {
             go_ahead_identity_id: None,
             go_ahead_at: None,
             approval: false,
+            intent: IntentColumns::default(),
         }
     }
 
