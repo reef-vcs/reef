@@ -2524,6 +2524,13 @@ textarea {
   gap: var(--space-1);
 }
 
+.files-crumbs-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+
 .files-panes {
   display: grid;
   gap: var(--space-4);

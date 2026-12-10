@@ -18,6 +18,7 @@ import {
   WorkspaceState,
   type GetWorkspaceResponse,
   type Lease,
+  type Overlap,
 } from "../gen/reef/api/v1/workspaces_pb";
 import type { DiskResult } from "../fleet/disk";
 import type { Ending } from "../live/presence";
@@ -33,10 +34,13 @@ import { Link } from "../ui/router";
 import { size } from "../ui/size";
 import { clock } from "../ui/time";
 import { Time as TimeLabel } from "../ui/TimeLabel";
+import { Visible } from "../ui/visible";
 import { HEALTH_WORDS, operationSentence } from "../ui/words";
 import type { WorkspaceRow } from "./fleet-model";
 import { activityHref } from "./activity-route";
+import { dirOf } from "./files-logic";
 import { fleetHref } from "./fleet-route";
+import { mapHref } from "./map-route";
 import {
   ATTENTION_MEANINGS,
   ATTENTION_WORDS,
@@ -99,6 +103,55 @@ function UndoneNote({ repo, undone }: { repo: string; undone: Undone }) {
       without what the operation did
       {undone.conflicted ? ", and it no longer applies" : ""}. Propose it again to clear this.
     </p>
+  );
+}
+
+function OverlapRow({ repo, at, overlap }: { repo: string; at: string; overlap: Overlap }) {
+  return (
+    <div>
+      {overlap.paths.length === 0 && "a file"}
+      {overlap.paths.map((path, i) => {
+        const dir = dirOf(path);
+        return (
+          <span key={path}>
+            {i > 0 && ", "}
+            <Link to={mapHref({ repo, path: dir === "" ? "" : `${dir}/`, sel: path })}>
+              <span className="mono">
+                <Visible text={path} />
+              </span>
+            </Link>
+          </span>
+        );
+      })}
+      {overlap.pathCount > overlap.paths.length
+        ? ` (+${String(overlap.pathCount - overlap.paths.length)} more)`
+        : ""}
+      {": "}
+      {overlap.workspaceId !== "" ? (
+        <>
+          workspace{" "}
+          <Link
+            className="mono"
+            to={fleetHref({ repo, at, workspace: overlap.workspaceId })}
+            replace
+          >
+            {shortId(overlap.workspaceId)}
+          </Link>
+          {overlap.owner !== "" && (
+            <>
+              {" ("}
+              <Visible text={overlap.owner} />
+              {")"}
+            </>
+          )}
+        </>
+      ) : (
+        <>
+          change <span className="mono">{shortId(reverseHex(overlap.changeId))}</span> (
+          <Visible text={overlap.owner} />)
+        </>
+      )}
+    </div>
   );
 }
 
@@ -241,6 +294,9 @@ export function WorkspaceDetail({
       : listed;
   const command = `reef ws inspect ${workspace.id}`;
   const lease = view?.lease ?? workspace.lease;
+  // ADR 0079 computes no overlap at an operation, and a cached answer is stale once the row ends.
+  const overlaps = !frozen && !row.ended && response?.workspace ? response.workspace.overlaps : [];
+  const overlapCount = response?.workspace?.overlapCount ?? 0;
   return (
     <div className="detail">
       <h3>
@@ -352,11 +408,35 @@ export function WorkspaceDetail({
             </dd>
           </>
         )}
+        {overlaps.length > 0 && (
+          <>
+            <dt>Same files</dt>
+            <dd>
+              {overlaps.map((overlap) => (
+                <OverlapRow
+                  key={`${overlap.changeId}\n${overlap.workspaceId}`}
+                  repo={repo}
+                  at={at}
+                  overlap={overlap}
+                />
+              ))}
+              {overlapCount > overlaps.length && (
+                <div className="secondary">and {String(overlapCount - overlaps.length)} more</div>
+              )}
+            </dd>
+          </>
+        )}
       </dl>
       <p>
         <Link to={smartlogHref({ repo, at, change: workspace.changeId })}>
           Open in the smartlog
         </Link>
+        {!frozen && (
+          <>
+            {" · "}
+            <Link to={mapHref({ repo })}>Show on the map</Link>
+          </>
+        )}
       </p>
       {!row.ended && (
         <>
