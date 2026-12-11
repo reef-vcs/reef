@@ -409,6 +409,7 @@ fn built_in_signoff_rules_take_only_the_judged_tree() {
         approval: true,
         resolver_actor: "agent".to_owned(),
         conflicted_commit: "3333".to_owned(),
+        escalated: false,
     }];
     let resolution = evaluate(&resolving);
     assert_eq!(

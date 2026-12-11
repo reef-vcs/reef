@@ -2025,3 +2025,169 @@ async fn intent_withdrawing_the_question_keeps_the_block() {
     assert_eq!(ws.help_request_id, asked.id);
     daemon.stop().await;
 }
+
+// Test 12: a person's allow, with no answer, withdraws the unanswered
+// question and lets the resolver go on; the same holds when a restart's
+// reconcile is what withdraws it.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_allow_without_an_answer_withdraws_the_question() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let allowed = client
+        .assign_conflict(assign(&repo.id, &open.id, TransitionActor::Human))
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(
+        (allowed.state(), allowed.reason()),
+        (State::Assigned, Reason::Allowed)
+    );
+    let help = help_of(client, &repo.id, &asked.id).await;
+    assert_eq!(
+        (help.state(), help.cause()),
+        (HelpState::Withdrawn, InstructionCause::ConflictUnblocked)
+    );
+    assert_eq!(step(client, &s.b).await, ChangeStep::Resolve);
+    write(client, &s.b, "conflict.txt", "one\nmerged\nthree\n").await;
+
+    // The same, when the withdrawal never ran (a crash after the allow's
+    // rows committed): the restarted daemon's reconcile finds it by the
+    // help request's reason, `intent`, as well as `conflict`.
+    let second = scene(&daemon, &repo, "other.txt").await;
+    let next = the_one(client, &repo.id).await;
+    assert_ne!(next.id, open.id, "the second scene's conflict");
+    let escalated = escalate(client, &repo.id, &second.b, &next.id).await;
+    let late = escalated.comment.clone().unwrap();
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let db = &daemon.handle.state().db;
+    let row = db
+        .assignment_of_change(repo_id, &late.change_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "blocked");
+    let mut after = row.clone();
+    "assigned".clone_into(&mut after.state);
+    "allowed".clone_into(&mut after.reason);
+    after.events += 1;
+    after.go_ahead_at = Some(reef_daemon::model::Timestamp::now());
+    let event = reef_daemon::db::AssignmentEventRow {
+        repo_id,
+        id: "cae_00000000000000c2".to_owned(),
+        seq: 0,
+        assignment_id: row.id.clone(),
+        change_id: row.change_id.clone(),
+        conflict_id: row.conflict_id.clone(),
+        from_state: Some("blocked".to_owned()),
+        to_state: "assigned".to_owned(),
+        reason: "allowed".to_owned(),
+        owner: after.owner.clone(),
+        from_workspace_id: None,
+        priority: after.priority,
+        note: None,
+        by_actor: "human".to_owned(),
+        by_agent: None,
+        by_identity_id: None,
+        by_session_id: None,
+        by_remote_token: None,
+        at: reef_daemon::model::Timestamp::now(),
+        by_web_session: None,
+    };
+    db.record_assignments(repo_id, vec![(after, event)])
+        .unwrap();
+    assert_eq!(
+        help_of(client, &repo.id, &late.id).await.state(),
+        HelpState::Open
+    );
+
+    let daemon = daemon.restart().await;
+    let client = &daemon.client;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let withdrawn = loop {
+        let help = help_of(client, &repo.id, &late.id).await;
+        if help.state() != HelpState::Open || std::time::Instant::now() > deadline {
+            break help;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        (withdrawn.state(), withdrawn.cause()),
+        (HelpState::Withdrawn, InstructionCause::ConflictUnblocked)
+    );
+    daemon.stop().await;
+}
+
+/// `revision`'s evaluation, with the input it saw as JSON.
+async fn evaluated(client: &Client, repo: &str, revision: &str) -> v1::PolicyEvaluation {
+    client
+        .evaluate_policy(EvaluatePolicyRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            include_input: true,
+            ..EvaluatePolicyRequest::default()
+        })
+        .await
+        .unwrap()
+        .evaluation
+        .unwrap()
+}
+
+// Test 13: an escalated resolution needs a person's sign-off whatever the
+// tier, and the policy input says why. Without the escalation a land
+// resolution needs none.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_an_escalated_resolution_needs_a_signoff() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let waiting = read_workspace(client, &s.b).await;
+    person_answers(client, &repo.id, &waiting.commit_id, &asked.id, "Use 10.").await;
+    let resolved = write(client, &s.b, "conflict.txt", "one\nmerged\nthree\n").await;
+
+    let evaluation = evaluated(client, &repo.id, &resolved.commit_id).await;
+    let rule = evaluation
+        .rules
+        .iter()
+        .find(|rule| rule.name == "builtin:resolution")
+        .expect("builtin:resolution");
+    assert_eq!(rule.status(), RuleStatus::Unsatisfied, "{evaluation:#?}");
+    assert!(
+        rule.message.contains("asked a person what to build"),
+        "{}",
+        rule.message
+    );
+    let input: serde_json::Value = serde_json::from_str(&evaluation.input_json).unwrap();
+    assert_eq!(
+        input["change"]["resolutions"][0]["escalated"], true,
+        "{input}"
+    );
+    assert_eq!(input["change"]["resolutions"][0]["tier"], "land", "{input}");
+
+    // An agent's sign-off does not count; a person's on the tree does.
+    sign_off(client, &repo.id, "alice", Actor::Agent, &resolved).await;
+    assert_eq!(
+        resolution_rule(client, &repo.id, &resolved.commit_id).await,
+        RuleStatus::Unsatisfied
+    );
+    sign_off(client, &repo.id, "alice", Actor::Human, &resolved).await;
+    assert_eq!(
+        resolution_rule(client, &repo.id, &resolved.commit_id).await,
+        RuleStatus::Satisfied
+    );
+
+    // The same scene without the escalation lands with no sign-off.
+    let plain = scene(&daemon, &repo, "plain.txt").await;
+    let merged = write(client, &plain.b, "plain.txt", "one\nmerged\nthree\n").await;
+    assert_eq!(
+        resolution_rule(client, &repo.id, &merged.commit_id).await,
+        RuleStatus::NotApplicable
+    );
+    daemon.stop().await;
+}

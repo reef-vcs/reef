@@ -205,6 +205,10 @@ pub(super) fn conflict(reason: Reason, assignment: &v1::ConflictAssignment) -> S
     if reason == Reason::ConflictUnowned {
         return "A conflict nobody owns".to_owned();
     }
+    // R3.29: its resolver asked a person what to build.
+    if assignment.reason() == v1::ConflictAssignmentReason::Intent {
+        return "A conflict whose sides want different behavior".to_owned();
+    }
     let ask = assignment
         .tier
         .as_ref()

@@ -107,6 +107,43 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
     .unwrap();
 }
 
+/// `commit` rebased onto `onto` outside the daemon, as `jj rebase -r`
+/// would; the new commit's id.
+fn rebase_outside(root: &std::path::Path, commit: &str, onto: &str) -> String {
+    use jj_lib::backend::CommitId;
+    use jj_lib::default_backend_factories::{
+        default_backend_factories, default_working_copy_factories,
+    };
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+    let settings = reef_daemon::testing::test_settings();
+    let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+        .create(root)
+        .unwrap()
+        .load(
+            &settings,
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .unwrap();
+    let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let old = pollster::block_on(store.get_commit_async(&CommitId::try_from_hex(commit).unwrap()))
+        .unwrap();
+    let new = pollster::block_on(jj_lib::rewrite::rebase_commit(
+        tx.repo_mut(),
+        old.clone(),
+        vec![CommitId::try_from_hex(onto).unwrap()],
+    ))
+    .unwrap();
+    tx.repo_mut()
+        .set_rewritten_commit(old.id().clone(), new.id().clone());
+    pollster::block_on(tx.repo_mut().rebase_descendants()).unwrap();
+    pollster::block_on(tx.commit("rebase")).unwrap();
+    new.id().hex()
+}
+
 /// Describes `commit` with `text` outside the daemon, as another jj client
 /// would; returns the rewritten commit. `text` may be over the client's
 /// 4 MiB limit, which no describe request could carry (#441).
@@ -983,4 +1020,130 @@ async fn remote_client(
         token: Some(Token::new(&created.secret)),
     };
     Client::connect_remote(&target).await.unwrap()
+}
+
+/// R3.29 test 20, through the daemon: an escalation is one item, the
+/// question with its answer box; withdrawn, the blocked assignment is the
+/// item, and both say what to build.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one escalation, then each read of it"
+)]
+async fn an_escalation_is_one_item() {
+    let (daemon, repo) = fixture().await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let client = &daemon.client;
+    setup(
+        &daemon,
+        &repo,
+        "version = 1\n[owners]\nidentities = [\"alice\"]\n[conflicts]\ntier = \"land\"\n",
+    )
+    .await;
+    let a = client
+        .create_workspace(v1::CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: "agent-a@test".to_owned(),
+            ..v1::CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    let b = client
+        .create_workspace(v1::CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: "agent-b@test".to_owned(),
+            ..v1::CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    let write = async |ws: &v1::Workspace, text: &str| {
+        std::fs::write(std::path::Path::new(&ws.path).join("conflict.txt"), text).unwrap();
+        client
+            .snapshot_workspace("", &ws.id, "")
+            .await
+            .unwrap()
+            .commit_id
+    };
+    let a_commit = write(&a, "one\nfrom a\nthree\n").await;
+    let b_commit = write(&b, "one\nfrom b\nthree\n").await;
+    let root = repo.root.clone();
+    tokio::task::spawn_blocking(move || rebase_outside(&root, &b_commit, &a_commit))
+        .await
+        .unwrap();
+    let assignment = client
+        .list_conflict_assignments(
+            v1::ListConflictAssignmentsRequest {
+                repo: repo.id.clone(),
+                ..v1::ListConflictAssignmentsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items
+        .pop()
+        .expect("one assignment");
+    let asked = client
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            workspace: b.id.clone(),
+            revision: "@".to_owned(),
+            kind: CommentKind::HelpRequest.into(),
+            text: "The sides want different retry limits.".to_owned(),
+            help: Some(HelpInput {
+                reason: HelpReason::Intent.into(),
+                tried: "A returns 5, B returns 10.".to_owned(),
+                question: "Which retry limit?".to_owned(),
+                conflict: assignment.id.clone(),
+                ..HelpInput::default()
+            }),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    assert_eq!(asked.help.as_ref().unwrap().reason(), HelpReason::Intent);
+    let read = inbox_until(client, &[&repo.id], "shows the question", |read| {
+        needs(read)
+            .iter()
+            .any(|item| item.reason() == InboxReason::Help)
+    })
+    .await;
+    let help_key = format!("help:{}:{}", repo.id, asked.id);
+    let conflict_key = format!("conflict:{}:{}", repo.id, assignment.id);
+    assert!(item(&read, &help_key).is_some(), "{read:#?}");
+    assert!(item(&read, &conflict_key).is_none(), "one item, not two");
+    let headline = item(&read, &help_key).unwrap().headline.clone();
+    assert!(headline.contains("what to build"), "{headline}");
+
+    // Withdrawn, the assignment is the item.
+    client
+        .withdraw_help_request(v1::WithdrawHelpRequestRequest {
+            repo: repo.id.clone(),
+            workspace: b.id.clone(),
+            id: asked.id.clone(),
+            summary: "I will choose myself.".to_owned(),
+        })
+        .await
+        .unwrap();
+    let read = inbox_until(client, &[&repo.id], "shows the blocked conflict", |read| {
+        item(read, &conflict_key).is_some()
+    })
+    .await;
+    let shown = item(&read, &conflict_key).unwrap();
+    assert_eq!(
+        shown.headline,
+        "A conflict whose sides want different behavior"
+    );
+    assert_eq!(
+        shown.next,
+        ["reef", "conflict", "allow", assignment.id.as_str()]
+    );
+    assert!(item(&read, &help_key).is_none(), "the question is over");
+    daemon.stop().await;
 }

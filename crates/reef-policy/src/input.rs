@@ -464,6 +464,9 @@ pub struct Resolution {
     pub resolver_actor: String,
     /// The last conflicted commit, whose sides a reviewer reads.
     pub conflicted_commit: String,
+    /// Its resolver escalated it (R3.29): landing needs a person's sign-off
+    /// whatever the tier.
+    pub escalated: bool,
 }
 
 /// A commit's author.

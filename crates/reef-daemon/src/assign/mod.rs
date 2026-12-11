@@ -2582,6 +2582,7 @@ fn resolution_input(
         approval,
         resolver_actor,
         conflicted_commit: row.commit_id.clone(),
+        escalated: row.intent.at.is_some(),
     }
 }
 
