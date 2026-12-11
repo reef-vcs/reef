@@ -1274,3 +1274,99 @@ async fn build_refused_below_the_floor() {
     let again = build(&daemon, &repo).await;
     assert!(again.sealed && again.already_built);
 }
+
+/// Releases `ws` after its repository's directory is renamed away, so the
+/// daemon comes back with no loaded entry for it and no `reef.toml` to name
+/// its stores.
+#[cfg(all(target_os = "linux", feature = "privileged-tests"))]
+async fn release_as_an_orphan(
+    daemon: TestDaemon,
+    repo: &SyntheticRepo,
+    ws: &Workspace,
+) -> TestDaemon {
+    let moved = repo.root.with_file_name("repo-gone");
+    let stopped = daemon.stop_keeping().await;
+    std::fs::rename(&repo.root, &moved).unwrap();
+    let daemon = stopped.start().await;
+    daemon
+        .client
+        .release_workspace(&repo.id, &ws.id, false, false)
+        .await
+        .unwrap();
+    daemon
+}
+
+/// What an orphan's release must leave: no directory, no mount under it, no
+/// `mounts remain` in the reclaim, and the store as it was.
+#[cfg(all(target_os = "linux", feature = "privileged-tests"))]
+fn assert_orphan_released(daemon: &TestDaemon, root: &Path, ws: &Workspace) {
+    assert!(!root.exists(), "{}", root.display());
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
+    let remaining: Vec<&str> = mounts
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|point| Path::new(point).starts_with(root))
+        })
+        .collect();
+    assert!(remaining.is_empty(), "{remaining:?}");
+    let reclaims = daemon.handle.state().db.reclaims(None, 10).unwrap();
+    let newest = reclaims
+        .iter()
+        .find(|row| row.workspace_id.as_hex() == ws.id)
+        .expect("the release's reclaim");
+    let detail = newest.detail.clone().unwrap_or_default();
+    assert!(!detail.contains("mounts remain"), "{detail:?}");
+    let manifest = std::fs::read_to_string(store_dir(daemon).join("manifest")).unwrap();
+    assert_eq!(manifest, LOCKFILE);
+    assert_sealed(&store_dir(daemon));
+}
+
+// #449 (S-392): an orphan's store mounts come off before its tear-down, so
+// the release leaves no directory and no mount, and the store is intact.
+#[cfg(all(target_os = "linux", feature = "privileged-tests"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphan_s_store_mounts_are_detached_on_release() {
+    let (daemon, repo) = fixture_with(|config| {
+        config.file.workspace.backend =
+            reef_daemon::backend::BackendChoice::Named(reef_daemon::backend::BackendKind::Copy);
+    })
+    .await;
+    if !daemon.handle.state().manager.stores().privileged() {
+        eprintln!("skipped: needs CAP_SYS_ADMIN (run as root)");
+        return;
+    }
+    build(&daemon, &repo).await;
+    let ws = create_ok(&daemon, &repo).await;
+    assert_eq!(ws.backend(), Backend::Copy);
+    assert_eq!(ws.stores[0].mode(), StoreMountMode::Bind);
+    assert_mounted(&daemon, &ws);
+    let root = Path::new(&ws.path).to_path_buf();
+    let daemon = release_as_an_orphan(daemon, &repo, &ws).await;
+    assert_orphan_released(&daemon, &root, &ws);
+    daemon.stop().await;
+}
+
+// #449 (S-392): the same for an overlay workspace, whose root is itself a
+// mount the backend unmounts; only the stores under it are this path's.
+#[cfg(all(target_os = "linux", feature = "privileged-tests"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphan_overlay_workspace_s_store_mounts_are_detached() {
+    let (daemon, repo) = fixture().await;
+    if !daemon.handle.state().manager.stores().privileged() {
+        eprintln!("skipped: needs CAP_SYS_ADMIN (run as root)");
+        return;
+    }
+    build(&daemon, &repo).await;
+    let ws = create_ok(&daemon, &repo).await;
+    if ws.backend() != Backend::Overlayfs {
+        eprintln!("skipped: this host's `auto` backend is not kernel overlayfs");
+        return;
+    }
+    assert_mounted(&daemon, &ws);
+    let root = Path::new(&ws.path).to_path_buf();
+    let daemon = release_as_an_orphan(daemon, &repo, &ws).await;
+    assert_orphan_released(&daemon, &root, &ws);
+    daemon.stop().await;
+}

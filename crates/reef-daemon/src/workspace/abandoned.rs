@@ -183,53 +183,10 @@ fn remove_abandoned(root: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
         #[cfg(target_os = "linux")]
-        detach_mounts_under(&path)?;
+        crate::backend::fs_util::detach_mounts_under(&path, true)?;
         remove_all(&path)?;
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn detach_mounts_under(root: &Path) -> io::Result<()> {
-    use nix::mount::{MntFlags, umount2};
-
-    let root = std::fs::canonicalize(root)?;
-    let mut under: Vec<_> = crate::backend::overlay::mounts()?
-        .into_iter()
-        .filter(|mount| mount.mountpoint.starts_with(&root))
-        .map(|mount| (mount.mountpoint, mount.fstype))
-        .collect();
-    // Deepest first, so a mount on top of another comes off first.
-    under.sort_by_key(|(point, _)| std::cmp::Reverse(point.as_os_str().len()));
-    under.dedup();
-    for (point, fstype) in under {
-        match umount2(&point, MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW) {
-            Ok(()) | Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOENT) => {}
-            // Unprivileged, only the setuid helper unmounts FUSE.
-            Err(nix::errno::Errno::EPERM)
-                if fstype.starts_with("fuse") && fusermount_lazy(&point) => {}
-            Err(errno) => {
-                return Err(io::Error::other(format!(
-                    "detach {}: {errno}",
-                    point.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `fusermount3 -uz <point>` (`fusermount` where there is no
-/// `fusermount3`); whether either succeeded.
-#[cfg(target_os = "linux")]
-fn fusermount_lazy(point: &Path) -> bool {
-    ["fusermount3", "fusermount"].iter().any(|program| {
-        std::process::Command::new(program)
-            .arg("-uz")
-            .arg(point)
-            .output()
-            .is_ok_and(|output| output.status.success())
-    })
 }
 
 #[cfg(test)]
