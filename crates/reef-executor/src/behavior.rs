@@ -257,13 +257,13 @@ pub struct BaseRun {
 /// starts ([`Backend::contains_processes`]) claims them: elsewhere a
 /// process the job's tree leaves behind can outlive its check and fail a
 /// later base run, so another change's break reads as unchanged (S-341).
-/// Until the reference executor ends those processes, this fails closed;
-/// returning `None` is the whole switch back to claiming the kind with that
-/// residual.
+/// Seatbelt contains a check's processes by its mark
+/// ([`crate::sandbox::Mark`]) when the start-up self-check says the mark
+/// works, and fails closed when it does not; `none` contains nothing.
 pub fn not_claimed(backend: &Backend) -> Option<String> {
     (!backend.contains_processes()).then(|| {
         format!(
-            "sandbox {} cannot end every process a check starts, so one the tree leaves behind could change a later base run; only bubblewrap claims behavioral-diff until the executor can",
+            "sandbox {} cannot end every process a check starts, so one the tree leaves behind could change a later base run",
             backend.kind()
         )
     })
@@ -272,7 +272,8 @@ pub fn not_claimed(backend: &Backend) -> Option<String> {
 /// Base outcomes kept in `<work>/outcomes/<key>.json`, which no check can
 /// read: at most `[run] base_outcomes`, and none in a sandbox that cannot
 /// contain a check's processes, where one the tree's code left could have
-/// changed the base run (S-341).
+/// changed the base run (S-341). Seatbelt contains them by its mark;
+/// `none` keeps none.
 #[derive(Clone)]
 pub struct OutcomeCache {
     dir: PathBuf,
@@ -1146,15 +1147,23 @@ mod tests {
         let seatbelt = Backend::Seatbelt {
             program: crate::sandbox::SANDBOX_EXEC.into(),
         };
-        let (kinds, withheld) = crate::serve::kinds(&defaults, &bubblewrap);
-        assert_eq!(kinds, ["behavioral-diff", "build", "lint", "test"]);
-        assert!(withheld.is_empty());
-        for backend in [seatbelt, Backend::None] {
+        for backend in [bubblewrap, seatbelt, Backend::None] {
+            let contained = backend.contains_processes();
             let (kinds, withheld) = crate::serve::kinds(&defaults, &backend);
-            assert_eq!(kinds, ["build", "lint", "test"], "{}", backend.kind());
-            let why = &withheld["behavioral-diff"];
-            assert!(why.contains(backend.kind()), "{why}");
+            assert_eq!(
+                kinds.contains(&"behavioral-diff".to_owned()),
+                contained,
+                "{}",
+                backend.kind()
+            );
+            if contained {
+                assert!(withheld.is_empty(), "{}", backend.kind());
+            } else {
+                let why = &withheld["behavioral-diff"];
+                assert!(why.contains(backend.kind()), "{why}");
+            }
         }
+        assert!(!Backend::None.contains_processes(), "none contains nothing");
         let own = config(
             work.path(),
             "[repository]\nchecks = \"deny\"\n[[check]]\nname = \"suite\"\nkind = \"test\"\nrun = [\"x\"]\nreport = { format = \"junit\", path = \"r.xml\" }\n",

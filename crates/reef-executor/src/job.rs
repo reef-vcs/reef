@@ -22,7 +22,7 @@ use crate::materialize::{self, BlobCache, MaterializeError};
 use crate::report::{JobReport, PairReport, TreeReport};
 use crate::result::{self, CheckRun};
 use crate::run::{self, Ended, StopReason};
-use crate::sandbox::{Backend, Policy};
+use crate::sandbox::{Backend, Mark, Policy};
 
 /// Kept back from a job's wall time for uploads and the completion: 30
 /// seconds, or a quarter of a shorter job's.
@@ -557,6 +557,18 @@ pub(crate) struct Runner<'a> {
     pub(crate) serial: usize,
 }
 
+/// Why a check's run ends the job: processes its sandbox left that the sweep
+/// could not end must not run beside the next check, which is what returning
+/// this before the stale and stop checks buys.
+fn sweep_failure(run: &CheckRun, planned: &Planned) -> Option<Step> {
+    (run.survivors > 0).then(|| {
+        Step::Failed(format!(
+            "processes of {} survived the executor's sweep",
+            planned.check.name
+        ))
+    })
+}
+
 impl Runner<'_> {
     /// Runs `checks` on `side`, in order: the runs, and whether the wall
     /// time ran out during the last. `Err` is the step the job ends at: the
@@ -600,6 +612,9 @@ impl Runner<'_> {
             ))
             .await
             .map_err(|error| Step::Failed(format!("running {}: {error}", planned.check.name)))?;
+            if let Some(step) = sweep_failure(&run, planned) {
+                return Err(step);
+            }
             let run = match stale {
                 Some(why) => {
                     let why = format!("the file at its report path could not be removed: {why}");
@@ -710,6 +725,19 @@ async fn run_check(
             value.render(target, cache_dir.as_deref()).into(),
         ));
     }
+    // A Seatbelt check's profile refuses a name unique to it, and the work
+    // directory's name too, so every process it starts carries the mark
+    // wherever it goes (ADR 0115).
+    let (marks, mark) = match &ctx.backend {
+        Backend::Seatbelt { .. } => {
+            let mark = Mark::for_check();
+            (
+                vec![mark.clone(), Mark::for_work_dir(&ctx.config.work_dir)],
+                Some(mark),
+            )
+        }
+        Backend::Bubblewrap { .. } | Backend::None => (Vec::new(), None),
+    };
     let mut writable = vec![tree.clone(), side.home.clone(), side.tmp.clone()];
     writable.extend(cache_dir.iter().cloned());
     let mut hidden: Vec<PathBuf> = ctx.hidden.homes.clone();
@@ -728,6 +756,7 @@ async fn run_check(
             .collect(),
         network: planned.network,
         env,
+        marks,
     };
     let log_name = side.log_name(serial, &check.name);
     let log = dir.join("out").join(log_name.replace('/', "-"));
@@ -752,6 +781,7 @@ async fn run_check(
                 kill_grace: ctx.config.run.kill_grace,
                 sweep: dir.to_owned(),
                 seatbelt: matches!(ctx.backend, Backend::Seatbelt { .. }),
+                mark,
             })
             .await?
         }
@@ -763,9 +793,19 @@ async fn run_check(
                 cpu: Duration::ZERO,
                 logged: 0,
                 dropped: 0,
+                survivors: 0,
             }
         }
     };
+    if ran.survivors > 0 {
+        // Rather than run another base with them alive.
+        tracing::error!(
+            check = %check.name,
+            survivors = ran.survivors,
+            "processes of a check survived the executor's sweep; stopping"
+        );
+        let _ = ctx.stop.send(true);
+    }
     let finished = SystemTime::now();
     let mut artifacts = Vec::new();
     let mut notes = Vec::new();
@@ -837,6 +877,7 @@ async fn run_check(
     };
     Ok(CheckRun {
         planned: planned.clone(),
+        survivors: ran.survivors,
         ran,
         started,
         finished,
@@ -1461,6 +1502,58 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::run::Ran;
+
+    // ADR 0115: a check whose sandbox left processes the sweep could not
+    // end fails the job with its name, before the next check starts; a clean
+    // run goes on.
+    #[test]
+    fn a_surviving_process_ends_the_job_before_the_next_check() {
+        let config = Config::parse(
+            "[[check]]\nname = \"escape\"\nkind = \"test\"\nrun = [\"x\"]\n",
+            None,
+        )
+        .unwrap();
+        let planned = Planned {
+            check: Arc::new(config.checks[0].clone()),
+            argv: vec!["x".into()],
+            network: crate::config::Network::None,
+            lowered_from: None,
+        };
+        let now = SystemTime::now();
+        let run = CheckRun {
+            planned: planned.clone(),
+            ran: Ran {
+                ended: Ended::Exited(0),
+                wall: Duration::ZERO,
+                cpu: Duration::ZERO,
+                logged: 0,
+                dropped: 0,
+                survivors: 2,
+            },
+            started: now,
+            finished: now,
+            artifacts: Vec::new(),
+            notes: Vec::new(),
+            report: None,
+            survivors: 2,
+        };
+        let Some(Step::Failed(message)) = sweep_failure(&run, &planned) else {
+            panic!("a surviving process is not a failed step");
+        };
+        assert!(
+            message.contains("processes of escape survived the executor's sweep"),
+            "{message}"
+        );
+        let clean = CheckRun {
+            survivors: 0,
+            ..run
+        };
+        assert!(
+            sweep_failure(&clean, &planned).is_none(),
+            "a clean run goes on"
+        );
+    }
 
     #[test]
     fn every_phase_is_one_the_daemon_takes() {
