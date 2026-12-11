@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reef_api::v1;
 use reef_lib::jj::ReadonlyRepo;
-use reef_lib::jj::overlap::{self, Found, Policy};
+use reef_lib::jj::overlap::{self, Commits, Found, Policy};
 use reef_lib::jj::revset::RevsetScope;
 
 use crate::daemon::AppState;
@@ -47,16 +47,18 @@ pub(crate) async fn find(
     should_stop: &dyn Fn() -> bool,
 ) -> Found {
     let live: HashSet<WorkspaceId> = active(state, repo_id).iter().map(|row| row.id).collect();
-    find_with(state, repo, scope, &live, should_stop).await
+    find_with(state, repo, scope, &live, &Commits::default(), should_stop).await
 }
 
 /// [`find`] with `live` the repository's active workspaces already read: the
-/// map reads them once for every workspace's find (R3.36).
+/// map reads them once for every workspace's find, and one [`Commits`] loads
+/// each commit once for all of them (R3.36, #515).
 pub(crate) async fn find_with(
     state: &AppState,
     repo: &ReadonlyRepo,
     scope: &RevsetScope<'_>,
     live: &HashSet<WorkspaceId>,
+    commits: &Commits,
     should_stop: &dyn Fn() -> bool,
 ) -> Found {
     let since = SystemTime::now()
@@ -70,7 +72,7 @@ pub(crate) async fn find_with(
         since,
         always: &is_active_workspace,
     };
-    overlap::find(repo, scope, &policy, &state.overlaps, should_stop)
+    overlap::find(repo, scope, &policy, &state.overlaps, commits, should_stop)
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(error = %reef_lib::error::ErrorChain(&error), "cannot read the workspace's overlaps");

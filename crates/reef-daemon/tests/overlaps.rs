@@ -553,9 +553,73 @@ async fn a_change_in_trunk_does_not_overlap_while_its_workspace_exists() {
     // A's own commit lands on trunk, while A's workspace stays on it.
     let landed = inspect(client, &a).await.commit_id;
     point_main(&repo.root, &landed);
+    let by_status = status(client, &a).await;
+    assert!(by_status.overlaps.is_empty(), "{by_status:?}");
+    assert_eq!(by_status.overlap_count, 0);
+    let by_inspect = inspect(client, &a).await;
+    assert!(by_inspect.overlaps.is_empty(), "{by_inspect:?}");
+    assert_eq!(by_inspect.overlap_count, 0);
     let found = status(client, &b).await;
     assert!(found.overlaps.is_empty(), "{found:?}");
     assert_eq!(found.overlap_count, 0);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_landed_in_substance_names_no_overlap() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let a = create(client, &repo.id, "agent-a", None).await;
+    let b = create(client, &repo.id, "agent-b", None).await;
+    write(client, &a, "shared.txt", "a\n").await;
+    write(client, &b, "shared.txt", "b\n").await;
+    // Trunk reaches A's tree, though by another commit than A's, as a
+    // squash merge does: A's work has landed in substance.
+    commit_outside(
+        &repo.root,
+        &base(client, &a).await,
+        &[("shared.txt", "a\n")],
+        true,
+    );
+    let by_status = status(client, &a).await;
+    assert!(by_status.overlaps.is_empty(), "{by_status:?}");
+    assert_eq!(by_status.overlap_count, 0);
+    let by_inspect = inspect(client, &a).await;
+    assert!(by_inspect.overlaps.is_empty(), "{by_inspect:?}");
+    assert_eq!(by_inspect.overlap_count, 0);
+    // A's landed tree never named B either.
+    let found = status(client, &b).await;
+    assert!(found.overlaps.is_empty(), "{found:?}");
+    assert_eq!(found.overlap_count, 0);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_squash_onto_a_moved_destination_leaves_the_pair() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let a = create(client, &repo.id, "agent-a", None).await;
+    let b = create(client, &repo.id, "agent-b", None).await;
+    write(client, &a, "shared.txt", "a\n").await;
+    write(client, &b, "shared.txt", "b\n").await;
+    // Trunk moves with a commit that is not A's, then A's change is squashed
+    // onto the new tip: the trunk commit holding A's content also carries
+    // that other change, so its whole tree is not A's.
+    let on = base(client, &a).await;
+    let advanced = commit_outside(&repo.root, &on, &[("crates/other.txt", "x\n")], true);
+    commit_outside(&repo.root, &advanced, &[("shared.txt", "a\n")], true);
+    // The landed-tree match needs the change's whole tree, so A still names
+    // B, and the pair stands until A itself moves on.
+    let found = status(client, &a).await;
+    assert_eq!(overlap_workspace_ids(&found), [b.id.as_str()], "{found:?}");
+    assert_eq!(found.overlap_count, 1);
+    let by_inspect = inspect(client, &a).await;
+    assert_eq!(overlap_workspace_ids(&by_inspect), [b.id.as_str()]);
+    // A's own write moves it on; both still change the file.
+    write(client, &a, "shared.txt", "a2\n").await;
+    let after = status(client, &a).await;
+    assert_eq!(overlap_workspace_ids(&after), [b.id.as_str()], "{after:?}");
+    assert_eq!(after.overlap_count, 1);
     daemon.stop().await;
 }
 

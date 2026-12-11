@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use futures::StreamExt as _;
-use jj_lib::backend::{ChangeId, CommitId, TreeId};
+use jj_lib::backend::{BackendError, ChangeId, CommitId, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::merged_tree::MergedTree;
@@ -17,6 +17,7 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::revset::walk_revs;
 use jj_lib::rewrite::merge_commit_trees;
+use jj_lib::store::Store;
 
 use super::diff::DiffError;
 use super::oplog::system_time;
@@ -350,6 +351,37 @@ impl PathCache {
     }
 }
 
+/// Commits one read job loads, each once (#515). jj's store keeps 100
+/// commits, so finds for more active workspaces than that, at one view,
+/// each read every working copy from git again. A `Commits` lives for one
+/// read job at one view and is never kept past it.
+#[derive(Debug, Default)]
+pub struct Commits {
+    loaded: Mutex<HashMap<CommitId, Commit>>,
+}
+
+impl Commits {
+    /// `id` from `store`, loaded at most once per `Commits`. The lock is
+    /// never held across the load, so two reads missing one commit at once
+    /// both load it, as [`PathCache`] allows (ADR 0079 decision 5).
+    pub async fn get(&self, store: &Arc<Store>, id: &CommitId) -> Result<Commit, BackendError> {
+        if let Some(hit) = self
+            .loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+        {
+            return Ok(hit.clone());
+        }
+        let commit = store.get_commit_async(id).await?;
+        self.loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), commit.clone());
+        Ok(commit)
+    }
+}
+
 /// Which old changes count: a change written before `since` counts only
 /// when a working copy on it passes `always`.
 pub struct Policy<'a> {
@@ -400,8 +432,8 @@ pub enum OverlapError {
     Diff(#[from] DiffError),
 }
 
-impl From<jj_lib::backend::BackendError> for OverlapError {
-    fn from(error: jj_lib::backend::BackendError) -> Self {
+impl From<BackendError> for OverlapError {
+    fn from(error: BackendError) -> Self {
         OverlapError::Diff(DiffError::from(error))
     }
 }
@@ -415,17 +447,20 @@ struct Candidate {
 
 /// The other open changes that change paths `scope.workspace`'s `@`
 /// changes, in `repo`'s view. Nothing is diffed when there is no
-/// candidate. `should_stop` is checked between candidates.
+/// candidate. `should_stop` is checked between candidates. A workspace
+/// whose own change trunk holds, by ancestry or in substance, has no
+/// overlap (#515): its work has landed.
 pub async fn find(
     repo: &ReadonlyRepo,
     scope: &RevsetScope<'_>,
     policy: &Policy<'_>,
     cache: &PathCache,
+    commits: &Commits,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<Found, OverlapError> {
     let wc = revset::resolve_revision(repo, "@", scope).await?;
     let store = repo.store();
-    let mine = store.get_commit_async(&wc.commit_id.to_id()).await?;
+    let mine = commits.get(store, &wc.commit_id.to_id()).await?;
     let mut found = Found::default();
     // A fresh workspace changes nothing: no candidate is read.
     if mine.is_empty(repo.index()).await? {
@@ -434,12 +469,17 @@ pub async fn find(
     let trunk = revset::landed_trunk(repo)
         .await
         .map_err(|error| RevisionError::Other(error.into()))?;
+    // Its change is on trunk: it has landed, though the workspace stays.
+    if on_trunk(repo, &mine, trunk.as_ref()).await? {
+        return Ok(found);
+    }
     let candidates = candidates(
         repo,
         scope,
         mine.change_id(),
         trunk.as_ref().map(|trunk| &trunk.commit_id),
         policy,
+        commits,
         should_stop,
     )
     .await?;
@@ -451,12 +491,7 @@ pub async fn find(
         return Ok(found);
     }
     let trunk_tree = match &trunk {
-        Some(trunk) => Some(
-            store
-                .get_commit_async(&trunk.commit_id.to_id())
-                .await?
-                .tree(),
-        ),
+        Some(trunk) => Some(commits.get(store, &trunk.commit_id.to_id()).await?.tree()),
         None => None,
     };
     // Read the landed lines only once a candidate shares a path: a status
@@ -498,22 +533,63 @@ pub async fn find(
         }
         found.count += 1;
         if listed {
-            found.overlaps.push(Overlap {
-                change_id: ChangeIdHex::of(candidate.commit.change_id()),
-                commit_id: CommitIdHex::of(candidate.commit.id()),
-                written_at: candidate.written_at,
-                author_email: candidate.commit.author().email.clone(),
-                working_copies: candidate.working_copies,
-                path_count: shared.len(),
-                paths: shared
-                    .iter()
-                    .take(MAX_LISTED_PATHS)
-                    .map(|path| path.as_internal_file_string().to_owned())
-                    .collect(),
-            });
+            found.overlaps.push(overlap_of(candidate, &shared));
         }
     }
+    // Its own line landed in substance: what it changes is on trunk. A
+    // count means the loop shared a path and so read the landed heads.
+    if found.count > 0
+        && let Some(landed) = landed
+        && mine_landed(repo, cache, (&mine, &my_paths), landed).await?
+    {
+        return Ok(Found::default());
+    }
     Ok(found)
+}
+
+/// One overlapping candidate as the list's entry, with `shared` its shared
+/// paths in path order, [`MAX_LISTED_PATHS`] at most kept.
+fn overlap_of(candidate: Candidate, shared: &[RepoPathBuf]) -> Overlap {
+    Overlap {
+        change_id: ChangeIdHex::of(candidate.commit.change_id()),
+        commit_id: CommitIdHex::of(candidate.commit.id()),
+        written_at: candidate.written_at,
+        author_email: candidate.commit.author().email.clone(),
+        working_copies: candidate.working_copies,
+        path_count: shared.len(),
+        paths: shared
+            .iter()
+            .take(MAX_LISTED_PATHS)
+            .map(|path| path.as_internal_file_string().to_owned())
+            .collect(),
+    }
+}
+
+/// Whether `mine` is on `trunk`: its change has landed (#515).
+async fn on_trunk(
+    repo: &ReadonlyRepo,
+    mine: &Commit,
+    trunk: Option<&revset::Trunk>,
+) -> Result<bool, OverlapError> {
+    let Some(trunk) = trunk else {
+        return Ok(false);
+    };
+    repo.index()
+        .is_ancestor(mine.id(), &trunk.commit_id.to_id())
+        .await
+        .map_err(|error| RevisionError::Other(error.into()).into())
+}
+
+/// Whether `mine`, which changes its paths, landed in substance: its
+/// line's tip has a trunk tree, and the trunk commit with that tree changes
+/// every path it changes (#515). `landed` is the candidate loop's read.
+async fn mine_landed(
+    repo: &ReadonlyRepo,
+    cache: &PathCache,
+    mine: (&Commit, &ChangedPaths),
+    landed: Arc<Vec<LandedHead>>,
+) -> Result<bool, OverlapError> {
+    candidate_landed(repo, cache, mine.0, mine.1, &landed).await
 }
 
 /// The trees trunk's newest commits had, by tree, with every trunk commit
@@ -667,6 +743,7 @@ async fn candidates(
     mine: &ChangeId,
     trunk: Option<&CommitIdHex>,
     policy: &Policy<'_>,
+    commits: &Commits,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Candidate>, OverlapError> {
     let open = match trunk {
@@ -696,7 +773,7 @@ async fn candidates(
     let store = repo.store();
     let mut copies: HashMap<ChangeId, Vec<String>> = HashMap::new();
     for (name, id) in repo.view().wc_commit_ids() {
-        let commit = store.get_commit_async(id).await?;
+        let commit = commits.get(store, id).await?;
         copies
             .entry(commit.change_id().clone())
             .or_default()
@@ -704,7 +781,7 @@ async fn candidates(
     }
     let mut newest: HashMap<ChangeId, Candidate> = HashMap::new();
     for id in ids {
-        let commit = store.get_commit_async(&id).await?;
+        let commit = commits.get(store, &id).await?;
         if commit.change_id() == mine {
             continue;
         }
