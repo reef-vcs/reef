@@ -60,7 +60,7 @@ To tell news from what it has handled, a client keeps the largest `raised_throug
 
 ## Limits
 
-- Each bucket lists at most 200 items per repository, newest first; the total counts every one.
+- Each bucket lists at most 200 items per repository, newest first, except that a pair lists ahead of the other items, ties by key; a pair's time is when the overlap could have begun, and the total counts every one.
 - At most 20 pairs per repository, the longest-standing, among the 200 most recently written active workspaces; the map counts every pair.
 - A repository that fails to read shows what it showed last, with a notice, until it reads again; the daemon retries it after 1 second, doubling to a minute.
 - A proposal under `[landing] checks = "proposal"` without `automatic` has status off, so a sign-off it waits for shows under watching.
