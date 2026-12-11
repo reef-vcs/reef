@@ -59,6 +59,11 @@ pub const UNDO_PAYLOAD_TYPE: &str = "application/vnd.reef-vcs.undo";
 /// The DSSE payload type of a web revert's challenge (R3.47).
 pub const REVERT_PAYLOAD_TYPE: &str = "application/vnd.reef-vcs.revert";
 
+/// The DSSE payload type of a paired device's verification challenge
+/// (R3.40): of its own type, so an assertion over it approves no sign-off,
+/// passkey change, undo or revert.
+pub const DEVICE_VERIFICATION_PAYLOAD_TYPE: &str = "application/vnd.reef-vcs.device-verification";
+
 /// The `type` of presence evidence: a `WebAuthn` assertion.
 pub const EVIDENCE_TYPE: &str = "webauthn";
 
@@ -511,16 +516,34 @@ pub enum PasskeyChange<'a> {
         /// The passkey's id.
         passkey: &'a str,
     },
+    /// Adding the passkey a paired device registered (R3.40), approved on
+    /// the daemon's machine: the touch covers the new key, not only the
+    /// registration.
+    AddFor {
+        /// The device's registration challenge.
+        registration_challenge: &'a [u8; 32],
+        /// The new key's fingerprint: SHA-256 of its DER SPKI, lowercase
+        /// hex.
+        fingerprint: &'a str,
+    },
 }
 
 /// The passkey change challenge's payload: `add\n<the registration
-/// challenge, unpadded base64url>\n` or `remove\n<passkey id>\n`.
+/// challenge, unpadded base64url>\n`, `remove\n<passkey id>\n`, or
+/// `add-for\n<the registration challenge>\n<fingerprint>\n`.
 pub fn passkey_change_payload(change: PasskeyChange<'_>) -> Vec<u8> {
     match change {
         PasskeyChange::Add {
             registration_challenge,
         } => format!("add\n{}\n", URL_SAFE_NO_PAD.encode(registration_challenge)),
         PasskeyChange::Remove { passkey } => format!("remove\n{passkey}\n"),
+        PasskeyChange::AddFor {
+            registration_challenge,
+            fingerprint,
+        } => format!(
+            "add-for\n{}\n{fingerprint}\n",
+            URL_SAFE_NO_PAD.encode(registration_challenge)
+        ),
     }
     .into_bytes()
 }
@@ -532,6 +555,26 @@ pub fn passkey_change_challenge(change: PasskeyChange<'_>) -> [u8; 32] {
     sha256(&pae(
         PASSKEY_CHANGE_PAYLOAD_TYPE,
         &passkey_change_payload(change),
+    ))
+}
+
+/// A paired device's verification payload (R3.40): `verify\n<the
+/// daemon's challenge, unpadded base64url>\n<the device's token id>\n`.
+pub fn device_verification_payload(challenge: &[u8; 32], token_id: &str) -> Vec<u8> {
+    format!(
+        "verify\n{}\n{token_id}\n",
+        URL_SAFE_NO_PAD.encode(challenge)
+    )
+    .into_bytes()
+}
+
+/// The `WebAuthn` challenge of an assertion verifying a paired device:
+/// SHA-256 of the [`pae`] of [`DEVICE_VERIFICATION_PAYLOAD_TYPE`] and
+/// [`device_verification_payload`]. Checked with [`check_assertion`].
+pub fn device_verification_challenge(challenge: &[u8; 32], token_id: &str) -> [u8; 32] {
+    sha256(&pae(
+        DEVICE_VERIFICATION_PAYLOAD_TYPE,
+        &device_verification_payload(challenge, token_id),
     ))
 }
 

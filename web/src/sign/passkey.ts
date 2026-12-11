@@ -8,7 +8,6 @@ import type {
   RegisterPasskeyRequestSchema,
   StartPasskeyRegistrationResponse,
 } from "../gen/reef/api/v1/identity_pb";
-import { device } from "../device";
 import { embedded } from "../session";
 import { buffer, utf8 } from "./bytes";
 
@@ -47,9 +46,26 @@ export function failure(thrown: unknown): Failure {
 }
 
 export function hasPasskeySupport(): boolean {
-  // A paired phone's passkey ceremonies are refused by the daemon.
-  if (device()) return false;
   return !embedded() && typeof PublicKeyCredential !== "undefined" && "credentials" in navigator;
+}
+
+/** The RP ID of the local web UI's passkeys, whose runs serve at names under it. */
+export const LOCAL_RP_ID = "reef.localhost";
+
+/**
+ * The RP ID this page's passkeys are at: `reef.localhost` for a run of the
+ * local web UI, else this page's host, a paired phone's address (R3.40). A
+ * passkey asserts only at its own.
+ */
+export function pageRpId(): string {
+  const host = location.hostname;
+  return host.endsWith(`.${LOCAL_RP_ID}`) ? LOCAL_RP_ID : host;
+}
+
+/** Those of `passkeys` this page can ask for. */
+export function atThisPage<P extends { rpId: string }>(passkeys: readonly P[]): P[] {
+  const rpId = pageRpId();
+  return passkeys.filter((passkey) => passkey.rpId === rpId);
 }
 
 function credentials(): CredentialsContainer {

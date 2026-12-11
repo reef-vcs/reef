@@ -3076,6 +3076,45 @@ impl Client {
         .await
     }
 
+    /// `IdentityService.ListPasskeyRequests` (R3.40): the passkeys paired
+    /// devices asked to add, waiting for a person on the daemon's machine.
+    pub async fn list_passkey_requests(
+        &self,
+        request: v1::ListPasskeyRequestsRequest,
+    ) -> Result<v1::ListPasskeyRequestsResponse, ClientError> {
+        self.call(
+            "ListPasskeyRequests",
+            self.identities().list_passkey_requests(request),
+        )
+        .await
+    }
+
+    /// `IdentityService.GetPasskeyRequest` (R3.40): one, waiting up to
+    /// `wait` while it is pending.
+    pub async fn get_passkey_request(
+        &self,
+        request: v1::GetPasskeyRequestRequest,
+    ) -> Result<v1::GetPasskeyRequestResponse, ClientError> {
+        self.call(
+            "GetPasskeyRequest",
+            self.identities().get_passkey_request(request),
+        )
+        .await
+    }
+
+    /// `IdentityService.ResolvePasskeyRequest` (R3.40): on the socket, a
+    /// confirm while the identity has no local passkey, or a decline.
+    pub async fn resolve_passkey_request(
+        &self,
+        request: v1::ResolvePasskeyRequestRequest,
+    ) -> Result<v1::ResolvePasskeyRequestResponse, ClientError> {
+        self.call(
+            "ResolvePasskeyRequest",
+            self.identities().resolve_passkey_request(request),
+        )
+        .await
+    }
+
     /// `IdentityService.RevokeSessionKeys` (R3.03): one key, or a session's.
     pub async fn revoke_session_keys(
         &self,

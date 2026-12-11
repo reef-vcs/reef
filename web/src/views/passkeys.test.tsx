@@ -63,17 +63,21 @@ async function heldKey(): Promise<{
 }
 
 describe("the Passkeys page", () => {
-  it("on a paired phone, reads only", async () => {
+  it("on a paired phone, shows only its own address's passkeys and adds one (R3.40)", async () => {
     paired();
     installAuthenticator();
     const daemon = new IdentityDaemon();
-    daemon.passkeys = [passkey(daemon.arsood, "MacBook Touch ID", 1)];
+    daemon.passkeys = [
+      { ...passkey(daemon.arsood, "MacBook Touch ID", 1), rpId: "reef.localhost" },
+      passkey(daemon.arsood, "iPhone Face ID", 2),
+    ];
     await setup(daemon);
-    expect(screen.getByText(DEVICE_READS)).toBeTruthy();
+    expect(screen.queryByText(DEVICE_READS)).toBeNull();
+    expect(within(card("arsood")).queryByText("MacBook Touch ID")).toBeNull();
+    expect(within(card("arsood")).getByText("iPhone Face ID")).toBeTruthy();
     fireEvent.input(within(card("arsood")).getByLabelText("Label"), { target: { value: "x" } });
     const buttons = within(card("arsood")).getAllByRole<HTMLButtonElement>("button");
-    expect(buttons).toHaveLength(3);
-    for (const button of buttons) expect(button.disabled, button.textContent).toBe(true);
+    for (const button of buttons) expect(button.disabled, button.textContent).toBe(false);
   });
 
   it("pins no passkey whose key is not the one the touching authenticator holds", async () => {

@@ -339,6 +339,11 @@ impl Identities {
                 token_id,
                 token_name,
                 ..
+            }
+            | Channel::Device {
+                token_id,
+                token_name,
+                ..
             } => (Some(token_id.clone()), Some(token_name.clone())),
             Channel::Socket | Channel::Web { .. } => (None, None),
         };

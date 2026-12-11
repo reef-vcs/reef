@@ -910,8 +910,12 @@ pub struct CreateRequest {
     /// The caller's client session: for a help request, the session an
     /// answer goes to; for an answer, who is answering. Empty for none.
     pub client_session: String,
-    /// The call came through the web UI's listener (R3.31).
+    /// The call came from a person's page: the web UI's listener (R3.31),
+    /// or a verified paired device (R3.40).
     pub web: bool,
+    /// The page is a paired device's (R3.40): its writes are a person's,
+    /// with its token recorded.
+    pub device: bool,
 }
 
 /// What [`create`] wrote.
@@ -1342,7 +1346,9 @@ async fn create_inner(
     }
     let round = lifecycle.as_ref().map_or(0, |row| row.round);
     let (agent, remote_name, web_session) = caller_parts(request.agent.as_deref());
-    let actor = if request.remote.is_some() {
+    let actor = if request.device {
+        Actor::Human
+    } else if request.remote.is_some() {
         Actor::Agent
     } else {
         request.actor.unwrap_or(if agent.is_some() {
@@ -1589,8 +1595,11 @@ pub struct UpdateRequest {
     pub agent: Option<String>,
     /// The remote token, `(id, name)`.
     pub remote: Option<(String, String)>,
-    /// The call came through the web UI's listener (R3.31).
+    /// The call came from a person's page: the web UI's listener (R3.31),
+    /// or a verified paired device (R3.40).
     pub web: bool,
+    /// The page is a paired device's (R3.40).
+    pub device: bool,
 }
 
 /// What [`update`] or [`claim`] did.
@@ -1687,7 +1696,7 @@ async fn update_inner(
         }
     }
     let (agent, _, web_session) = caller_parts(request.agent.as_deref());
-    let actor = if request.remote.is_some() || agent.is_some() {
+    let actor = if !request.device && (request.remote.is_some() || agent.is_some()) {
         Actor::Agent
     } else {
         Actor::Human

@@ -14,7 +14,7 @@ import {
   SessionPresence,
   type Identity,
 } from "../gen/reef/api/v1/identity_pb";
-import { failure, hasPasskeySupport, type Failure } from "../sign/passkey";
+import { atThisPage, failure, hasPasskeySupport, type Failure } from "../sign/passkey";
 import { signOff, type SignOffStep } from "../sign/signoff";
 import { ErrorView } from "../ui/ErrorView";
 import { FailureView } from "../ui/FailureView";
@@ -62,7 +62,7 @@ export function useSigner(connection: Connection, onSessionInvalid: () => void):
         const { passkeys } = await identities.listPasskeys({ identity: identity.id });
         if (!current) return;
         setError(null);
-        setSigner({ kind: "loaded", identity, passkeys: passkeys.length });
+        setSigner({ kind: "loaded", identity, passkeys: atThisPage(passkeys).length });
       })
       .catch((thrown: unknown) => {
         if (!current) return;

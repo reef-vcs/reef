@@ -510,6 +510,10 @@ fn remote_reason(error: &RemoteError) -> Option<(&'static str, BTreeMap<String, 
         RemoteError::DeviceRotate { name } => {
             (reason::DEVICE_TOKEN_ROTATE, meta(&[("name", name.clone())]))
         }
+        RemoteError::VerificationRequired { method } => (
+            reason::DEVICE_VERIFICATION_REQUIRED,
+            meta(&[("method", method.clone())]),
+        ),
         _ => return None,
     })
 }

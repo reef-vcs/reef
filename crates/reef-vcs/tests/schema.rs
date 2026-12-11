@@ -200,6 +200,10 @@ fn schema_evidence_part() {
 /// unit tests of its inputs and row, and some by other tests' checks.
 const NOT_RUN: &[(&[&str], &str)] = &[
     (
+        &["identity", "passkey", "approve"],
+        "needs a paired phone's pending passkey request; tests/devices.rs resolves one on the socket",
+    ),
+    (
         &["daemon", "run"],
         "replaces the process that hosts the test daemon",
     ),

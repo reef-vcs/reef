@@ -11,7 +11,6 @@
 // rendered as text.
 import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } from "react";
 import { client, type Connection } from "../api/connection";
-import { device } from "../device";
 import { CommentKind, HelpState } from "../gen/reef/api/v1/comment_event_pb";
 import type { Evidence } from "../gen/reef/api/v1/evidence_pb";
 import { IdentityStatus } from "../gen/reef/api/v1/identity_pb";
@@ -551,7 +550,6 @@ export function Proposal({
   const entry = read.entry;
   const pinned = reviewed;
   const state = entry.lifecycle?.state ?? LifecycleState.UNSPECIFIED;
-  const paired = device() !== null;
   const amended = current.commitId !== reviewed.commitId;
   const unproposed = entry.lifecycle?.amended ?? false;
   const acceptOff = acceptBlocked({
@@ -564,9 +562,8 @@ export function Proposal({
         ? { name: signer.identity.name, passkeys: signer.passkeys }
         : undefined,
     supported: hasPasskeySupport(),
-    device: paired,
   });
-  const declineOff = declineBlocked(state, amended, paired);
+  const declineOff = declineBlocked(state, amended);
   // The notice above the buttons already says what UNPROPOSED does.
   const acceptSaid = unproposed && acceptOff === UNPROPOSED ? null : acceptOff;
   const reasons = busy ? [] : [...new Set([acceptSaid, declineOff])].filter((r) => r !== null);
@@ -668,16 +665,13 @@ export function Proposal({
         >
           Decline
         </button>
-        {!paired && (
-          <a className="button-link" href="#comment">
-            Comment
-          </a>
-        )}
+        <a className="button-link" href="#comment">
+          Comment
+        </a>
         {reasons.length > 0 && (
           <p className="decide-why secondary" id="decide-why">
             {reasons.join(" ")}
-            {!paired &&
-              signer.kind === "loaded" &&
+            {signer.kind === "loaded" &&
               signer.passkeys === 0 &&
               state === LifecycleState.PROPOSED && (
                 <>
@@ -722,7 +716,7 @@ export function Proposal({
         connection={connection}
         repo={repoId}
         commit={reviewed.commitId}
-        onAnchor={amended || paired ? undefined : setAnchor}
+        onAnchor={amended ? undefined : setAnchor}
         onSessionInvalid={onSessionInvalid}
       />
       <ProposalComments
@@ -738,7 +732,7 @@ export function Proposal({
         connection={connection}
         run={runComment}
         busy={busy}
-        writable={!amended && !paired}
+        writable={!amended}
       />
       <section className="proposal-section" aria-labelledby="proposal-history">
         <details>

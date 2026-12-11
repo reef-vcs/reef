@@ -431,7 +431,8 @@ impl ChangeService for ChangesHandler {
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request)
             .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
-        let web = super::web_of(&request).is_some();
+        let page = super::page_of(&request);
+        let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
         let request = request.into_inner();
         let state = &self.state;
         let messages = &crate::lifecycle::messages::state_of;
@@ -467,6 +468,7 @@ impl ChangeService for ChangesHandler {
                 actor: crate::lifecycle::messages::actor_of(request.actor),
                 agent: agent.clone(),
                 remote,
+                device,
                 stack: request.stack,
             },
         )

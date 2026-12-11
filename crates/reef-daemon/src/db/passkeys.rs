@@ -60,6 +60,22 @@ pub struct PasskeyRow {
     pub removed_reason: Option<String>,
     /// The web UI session that removed it.
     pub removed_web_session: Option<String>,
+    /// The exact origin it was registered at (R3.40); `None` for the local
+    /// web UI, whose runs serve at names under `reef.localhost`.
+    pub origin: Option<String>,
+    /// The paired device's token that added it (R3.40).
+    pub created_remote_token: Option<String>,
+    /// The paired device's token that removed it (R3.40).
+    pub removed_remote_token: Option<String>,
+}
+
+/// Who removes a passkey, as [`Db::remove_passkey`] records it.
+#[derive(Clone, Copy, Debug)]
+pub enum PasskeyRemover<'a> {
+    /// A local web UI session.
+    Web(&'a str),
+    /// A paired device's token (R3.40).
+    Device(&'a str),
 }
 
 /// What [`Db::insert_passkey`] did.
@@ -75,7 +91,8 @@ pub enum PasskeyInserted {
 
 const COLUMNS: &str = "id, identity_id, credential_id, public_key, algorithm, fingerprint, \
      rp_id, label, aaguid, sign_count, created_at, created_web_session, last_used_at, \
-     removed_at, removed_reason, removed_web_session";
+     removed_at, removed_reason, removed_web_session, origin, created_remote_token, \
+     removed_remote_token";
 
 fn optional_time(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Timestamp>> {
     Ok(match row.get::<_, SqlValue>(idx)? {
@@ -102,6 +119,9 @@ fn passkey_from(row: &Row<'_>) -> rusqlite::Result<PasskeyRow> {
         removed_at: optional_time(row, 13)?,
         removed_reason: text_at(row, 14)?,
         removed_web_session: text_at(row, 15)?,
+        origin: text_at(row, 16)?,
+        created_remote_token: text_at(row, 17)?,
+        removed_remote_token: text_at(row, 18)?,
     })
 }
 
@@ -203,7 +223,7 @@ impl Db {
                 &format!(
                     "INSERT INTO passkeys ({COLUMNS})
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL,
-                             NULL)"
+                             NULL, ?13, ?14, NULL)"
                 ),
                 params![
                     row.id,
@@ -218,6 +238,8 @@ impl Db {
                     row.sign_count,
                     row.created_at,
                     row.created_web_session,
+                    row.origin,
+                    row.created_remote_token,
                 ],
             )?;
             Ok(PasskeyInserted::Stored)
@@ -265,13 +287,18 @@ impl Db {
         id: &str,
         at: Timestamp,
         reason: &str,
-        web_session: Option<&str>,
+        by: PasskeyRemover<'_>,
     ) -> Result<Option<PasskeyRow>, DbError> {
+        let (web_session, remote_token) = match by {
+            PasskeyRemover::Web(session) => (Some(session), None),
+            PasskeyRemover::Device(token) => (None, Some(token)),
+        };
         self.in_transaction(|tx| {
             let removed = tx.execute(
-                "UPDATE passkeys SET removed_at = ?2, removed_reason = ?3, removed_web_session = ?4
+                "UPDATE passkeys SET removed_at = ?2, removed_reason = ?3, removed_web_session = ?4,
+                                     removed_remote_token = ?5
                  WHERE id = ?1 AND removed_at IS NULL",
-                params![id, at, reason, web_session],
+                params![id, at, reason, web_session, remote_token],
             )?;
             if removed == 0 {
                 return Ok(None);

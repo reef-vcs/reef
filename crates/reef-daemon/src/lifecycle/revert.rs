@@ -140,6 +140,7 @@ async fn revert_inner(
         actor: proposal.actor,
         agent: request.agent.clone(),
         remote: proposal.remote.clone(),
+        device: false,
         stack: false,
     };
     let facts = Facts {

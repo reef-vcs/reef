@@ -26,6 +26,7 @@ pub mod authority;
 pub mod issue;
 pub mod passkeys;
 pub mod read;
+pub mod requests;
 pub mod retention;
 pub mod sigstore;
 
@@ -66,9 +67,9 @@ const MAX_EMAIL_BYTES: usize = 254;
 /// [`IdentityError::PresenceRequired`]'s message.
 fn presence_required(identity: &str, has_passkey: bool, what: &str) -> String {
     if has_passkey {
-        format!("{what} from the web UI needs a touch of one of {identity}'s passkeys")
+        format!("{what} needs a touch of one of {identity}'s passkeys")
     } else {
-        format!("{identity} has no passkey; {what} from the web UI needs one")
+        format!("{identity} has no passkey at this address; {what} needs one")
     }
 }
 
@@ -323,6 +324,36 @@ pub enum IdentityError {
         /// The RPC.
         method: &'static str,
     },
+    /// No passkey request has the id, or not for this device:
+    /// `PASSKEY_REQUEST_NOT_FOUND` (R3.40).
+    #[error("no passkey request is {id:?}")]
+    PasskeyRequestNotFound {
+        /// The id.
+        id: String,
+    },
+    /// A passkey request no longer pending: `PASSKEY_REQUEST_RESOLVED`
+    /// (R3.40).
+    #[error("passkey request {id} is {state}")]
+    PasskeyRequestResolved {
+        /// The id.
+        id: String,
+        /// `approved`, `declined` or `expired`.
+        state: &'static str,
+    },
+    /// The limit of pending passkey requests: `TOO_MANY_PASSKEY_REQUESTS`
+    /// (R3.40).
+    #[error("{limit} passkey requests are waiting already")]
+    TooManyPasskeyRequests {
+        /// The limit.
+        limit: usize,
+    },
+    /// A paired device's own call from any other caller: `DEVICE_REQUIRED`
+    /// (R3.40).
+    #[error("{method} is a paired device's own call")]
+    DeviceRequired {
+        /// The RPC.
+        method: &'static str,
+    },
     /// A passkey registration or removal on the socket:
     /// `PASSKEY_NEEDS_WEB` (R3.43).
     #[error("{method} needs the web UI: a passkey ceremony runs in a browser")]
@@ -434,7 +465,9 @@ impl Classify for IdentityError {
             | Self::PresenceRequired { .. }
             | Self::TooManyPasskeys { .. }
             | Self::ApprovalEnded { .. }
-            | Self::TooManyApprovals { .. } => ErrorKind::Conflict,
+            | Self::TooManyApprovals { .. }
+            | Self::PasskeyRequestResolved { .. }
+            | Self::TooManyPasskeyRequests { .. } => ErrorKind::Conflict,
             Self::Exists { .. }
             | Self::KeyExists { .. }
             | Self::MatchExists { .. }
@@ -444,10 +477,12 @@ impl Classify for IdentityError {
             | Self::AuthorityNotFound { .. }
             | Self::MatchNotFound { .. }
             | Self::PasskeyNotFound { .. }
+            | Self::PasskeyRequestNotFound { .. }
             | Self::ApprovalNotFound { .. } => ErrorKind::NotFound,
             Self::Refused { .. }
             | Self::PasskeyOverRemote { .. }
             | Self::PasskeyNeedsWeb { .. }
+            | Self::DeviceRequired { .. }
             | Self::ApprovalNeedsWeb { .. } => ErrorKind::PermissionDenied,
             Self::ApprovalBusy { .. } => ErrorKind::Unavailable,
             Self::Authority(error) => error.kind(),
@@ -587,7 +622,21 @@ impl Advise for IdentityError {
                 ["reef", "identity", "passkey", "list"],
             ),
             Self::PasskeyOverRemote { .. } => Advice::hint(
-                "Passkeys and approvals work only in the web UI on the daemon's machine (`reef ui`): the remote listener has no origin a passkey works at.",
+                "Passkeys and approvals work only at a page's origin: the web UI on the daemon's machine (`reef ui`), or a phone paired with `reef remote pair`. A token's call has none.",
+            ),
+            Self::PasskeyRequestNotFound { .. } => Advice::hint(
+                "Add the passkey again on the phone: a request lasts 10 minutes, and a restart of the daemon drops it.",
+            ),
+            Self::PasskeyRequestResolved { .. } => Advice::run(
+                "It was approved, declined or expired already; list the passkeys to see which.",
+                ["reef", "identity", "passkey", "list"],
+            ),
+            Self::TooManyPasskeyRequests { .. } => Advice::hint(
+                "Approve or decline the requests waiting on the daemon's machine (its web UI's Passkeys page), or wait 10 minutes for them to expire.",
+            ),
+            Self::DeviceRequired { .. } => Advice::run(
+                "Only a paired phone verifies itself; pair one on the daemon's machine.",
+                ["reef", "remote", "pair", "iphone"],
             ),
             Self::PasskeyNeedsWeb { .. } => Advice::run(
                 "Add or remove a passkey on the web UI's Passkeys page.",
@@ -781,6 +830,21 @@ impl IdentityError {
                 reason::PASSKEY_NEEDS_WEB,
                 vec![("method", (*method).to_owned())],
             ),
+            Self::PasskeyRequestNotFound { id } => {
+                (reason::PASSKEY_REQUEST_NOT_FOUND, vec![("id", id.clone())])
+            }
+            Self::PasskeyRequestResolved { id, state } => (
+                reason::PASSKEY_REQUEST_RESOLVED,
+                vec![("id", id.clone()), ("state", (*state).to_owned())],
+            ),
+            Self::TooManyPasskeyRequests { limit } => (
+                reason::TOO_MANY_PASSKEY_REQUESTS,
+                vec![("limit", limit.to_string())],
+            ),
+            Self::DeviceRequired { method } => (
+                reason::DEVICE_REQUIRED,
+                vec![("method", (*method).to_owned())],
+            ),
             Self::PasskeyAlgorithm { algorithm, .. } => (
                 reason::PASSKEY_ALGORITHM,
                 vec![("algorithm", algorithm.to_string())],
@@ -841,6 +905,8 @@ pub struct Identities {
     passkeys: passkeys::Passkeys,
     /// Approvals, in memory (R3.43).
     approvals: approvals::Approvals,
+    /// Paired devices' passkey requests, in memory (R3.40).
+    requests: requests::Requests,
 }
 
 impl std::fmt::Debug for Identities {
@@ -930,6 +996,7 @@ impl Identities {
             sigstore: sigstore::Keyless::load(&config.file.sigstore),
             passkeys: passkeys::Passkeys::default(),
             approvals: approvals::Approvals::default(),
+            requests: requests::Requests::default(),
         })
     }
 

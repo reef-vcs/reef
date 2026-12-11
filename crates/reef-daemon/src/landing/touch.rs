@@ -124,7 +124,7 @@ impl std::fmt::Display for Untouched {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "through the web UI, commit {} lands only with a sign-off on its tree approved by a passkey {}'s reef-policy.toml pins, and {}",
+            "from a page, commit {} lands only with a sign-off on its tree approved by a passkey {}'s reef-policy.toml pins, and {}",
             self.commit,
             self.destination,
             self.missing.words()
@@ -186,7 +186,7 @@ impl Untouched {
             ),
             Missing::Touch => Advice::run(
                 format!(
-                    "A landing asked for through the web UI needs a person's touch with a passkey {destination}'s reef-policy.toml pins: Accept on the proposal page signs the tree with one touch and then asks to land it, or sign it off from a terminal and ask again."
+                    "A landing asked for from a page (the web UI or a paired phone) needs a person's touch with a passkey {destination}'s reef-policy.toml pins: Accept on the proposal page signs the tree with one touch and then asks to land it, or sign it off from a terminal and ask again."
                 ),
                 sign_off,
             ),

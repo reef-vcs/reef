@@ -1805,9 +1805,25 @@ button.copy .icon {
   border-bottom: 1px solid var(--border);
 }
 
-/* On a phone the decision stays in reach. */
+/* On a phone the decision stays in reach: its place is the end of the
+   proposal, so sticky holds it at the bottom of the screen over the whole
+   page, with the decline form opening above it (R3.40). */
 @media (max-width: 899.98px) {
+  .proposal {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .proposal > * {
+    min-width: 0;
+  }
+
+  .proposal > .decline-form {
+    order: 1;
+  }
+
   .proposal-actions {
+    order: 2;
     position: sticky;
     bottom: 0;
     z-index: 2;

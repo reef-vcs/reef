@@ -18,7 +18,7 @@ use reef_client::json::{
 };
 use reef_client::json::{Authority, AuthorityRotated, Identity, SessionKey, SessionKeyIssued};
 use reef_client::json::{Job, JobSubmitted, ProvenanceDeclared, ProvenanceRecord};
-use reef_client::json::{OidcMatch, OidcMatchRevoked, Passkey, PasskeysReset};
+use reef_client::json::{OidcMatch, OidcMatchRevoked, Passkey, PasskeyRequest, PasskeysReset};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Value, json};
 
@@ -552,6 +552,10 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
         note: Some("`session_url`, a credential, only with --print-url or when no browser opened"),
         ..row(&["identity", "passkey", "add"], object::<WebSession>)
     },
+    row(
+        &["identity", "passkey", "approve"],
+        object::<PasskeyRequest>,
+    ),
     row(&["identity", "passkey", "reset"], object::<PasskeysReset>),
     OutputRow {
         note: Some(

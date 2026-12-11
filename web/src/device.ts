@@ -5,9 +5,9 @@ import { localStorageOrNull, storedSession, stripSession, takeSession } from "./
 
 export const DEVICE_KEY = "reef.device";
 
-/** Why a write is off on a paired phone. */
+/** Why a write stays off on a paired phone: a conflict's take-over, an undo or a revert (R3.40). */
 export const DEVICE_READS =
-  "A paired phone only reads. Do this in the web UI on the computer Reef runs on.";
+  "A paired phone does not do this. Do it in the web UI on the computer Reef runs on.";
 
 export interface Device {
   /** Its token's id, which the token holds. */

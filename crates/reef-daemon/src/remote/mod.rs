@@ -103,6 +103,10 @@ pub struct Limits {
     pub pairing_life: Duration,
     /// Wrong codes, from any addresses, that end every code waiting.
     pub pairing_wrong_codes: u32,
+    /// How long a paired device's verification lasts (R3.40).
+    pub device_verification: Duration,
+    /// How long a device verification's challenge is accepted.
+    pub device_challenge: Duration,
 }
 
 impl Default for Limits {
@@ -134,6 +138,8 @@ impl Default for Limits {
             max_pairings: 4,
             pairing_life: Duration::from_mins(10),
             pairing_wrong_codes: 100,
+            device_verification: Duration::from_mins(10),
+            device_challenge: Duration::from_mins(2),
         }
     }
 }
@@ -154,6 +160,21 @@ pub struct Caller {
     pub ended: CancellationToken,
     /// The tokens, to say which of the two ended it.
     pub(crate) tokens: std::sync::Weak<tokens::Tokens>,
+    /// A paired device's call (R3.40): a page's, as the web UI's is.
+    pub device: Option<Device>,
+}
+
+/// A paired device (R3.40), as the gate admitted its call.
+#[derive(Clone, Debug)]
+pub struct Device {
+    /// The person it was paired for, by identity id.
+    pub identity_id: String,
+    /// The address it was paired at, which is `[remote] origin`.
+    pub origin: String,
+    /// A passkey touch verified it within [`Limits::device_verification`]
+    /// before the gate admitted the call; read once, so a handler never asks
+    /// the clock.
+    pub verified: bool,
 }
 
 /// Why a token was refused, as `REMOTE_TOKEN_INVALID`'s `state` says it.
@@ -272,6 +293,13 @@ pub enum RemoteError {
         /// The name.
         name: String,
     },
+    /// A device's write that needs a verification within the last 10
+    /// minutes, with none (R3.40).
+    #[error("{method} needs this device verified with its passkey in the last 10 minutes")]
+    VerificationRequired {
+        /// The method's path.
+        method: String,
+    },
     /// A name that is not `[a-z0-9][a-z0-9._-]{0,62}`.
     #[error("{name:?} is not a valid remote token name")]
     InvalidTokenName {
@@ -299,7 +327,8 @@ impl Classify for RemoteError {
             | Self::FieldDenied { .. }
             | Self::WorkspaceNotOwned { .. }
             | Self::PairingCodeInvalid
-            | Self::OriginChanged { .. } => ErrorKind::PermissionDenied,
+            | Self::OriginChanged { .. }
+            | Self::VerificationRequired { .. } => ErrorKind::PermissionDenied,
             Self::Busy { .. } => ErrorKind::Unavailable,
             Self::TokenNotFound { .. } => ErrorKind::NotFound,
             Self::TokenExists { .. } => ErrorKind::AlreadyExists,
@@ -383,6 +412,9 @@ impl Advise for RemoteError {
             Self::DeviceRotate { name } => Some(Advice::run(
                 "Nobody could put a new secret on the device: pair it again.",
                 ["reef", "remote", "pair", name.as_str()],
+            )),
+            Self::VerificationRequired { .. } => Some(Advice::hint(
+                "Verify this device with its passkey (Face ID or Touch ID), then send the write again.",
             )),
             Self::InvalidDuration { .. } => None,
             Self::Db(error) => error.advice(),

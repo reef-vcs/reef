@@ -168,7 +168,8 @@ impl CommentService for CommentHandler {
     ) -> Result<Response<CreateCommentResponse>, Status> {
         let arrived = Instant::now();
         let (agent, remote) = caller(&request)?;
-        let web = super::web_of(&request).is_some();
+        let page = super::page_of(&request);
+        let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
         let request = request.into_inner();
         crate::web::rules::check_comment(web, &request).map_err(status)?;
         let state = &self.state;
@@ -216,6 +217,7 @@ impl CommentService for CommentHandler {
                 help: help_input_of(request.help.as_ref()),
                 client_session: request.client_session.clone(),
                 web,
+                device,
             },
         )
         .await
@@ -374,7 +376,8 @@ impl CommentService for CommentHandler {
         request: Request<UpdateInstructionRequest>,
     ) -> Result<Response<UpdateInstructionResponse>, Status> {
         let (agent, remote) = caller(&request)?;
-        let web = super::web_of(&request).is_some();
+        let page = super::page_of(&request);
+        let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
         let request = request.into_inner();
         crate::web::rules::check_confirm(web, &request).map_err(status)?;
         let state = &self.state;
@@ -391,6 +394,7 @@ impl CommentService for CommentHandler {
                 agent: agent.clone(),
                 remote,
                 web,
+                device,
             },
         )
         .await

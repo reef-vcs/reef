@@ -76,6 +76,11 @@ pub(crate) enum Rule {
     /// touch is a live passkey's over that revert is
     /// `crate::identity::Identities::verify_revert`'s check (R3.47).
     Revert,
+    /// A paired device's pending passkey request, approved by an assertion
+    /// of a live passkey of its identity at this page's RP ID, or confirmed
+    /// with none when the identity has none there, or declined
+    /// (`crate::identity::requests`, R3.40).
+    PasskeyRequest,
 }
 
 impl Rule {
@@ -97,12 +102,17 @@ impl Rule {
             Rule::GiveBack => "give_back",
             Rule::Undo => "undo",
             Rule::Revert => "revert",
+            Rule::PasskeyRequest => "passkey_request",
         }
     }
 }
 
 /// The writes the web listener passes, and their rules.
 pub(crate) const TABLE: &[(&str, Rule)] = &[
+    (
+        "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
+        Rule::PasskeyRequest,
+    ),
     (
         "/reef.api.v1.IdentityService/StartPasskeyRegistration",
         Rule::PersonIdentity,

@@ -157,6 +157,20 @@ pub enum Channel {
         /// The identity it is linked to, by id.
         linked: Option<String>,
     },
+    /// A paired device (R3.40): a page, as the web UI is, at `[remote]
+    /// origin`, for the person it was paired for. Accepted where a page's
+    /// own act is (passkeys, approvals), and refused as a token is
+    /// everywhere else.
+    Device {
+        /// The device's token id.
+        token_id: String,
+        /// Its name.
+        token_name: String,
+        /// The person it was paired for, by id.
+        identity_id: String,
+        /// The address it was paired at.
+        origin: String,
+    },
 }
 
 impl Channel {
@@ -166,7 +180,7 @@ impl Channel {
         match self {
             Channel::Socket => "socket",
             Channel::Web { .. } => "web",
-            Channel::Remote { token_id, .. } => token_id,
+            Channel::Remote { token_id, .. } | Channel::Device { token_id, .. } => token_id,
         }
     }
 
@@ -182,7 +196,7 @@ impl Channel {
 /// The issuance rules for `identity` and `actor` through `channel`.
 pub fn check_rules(channel: &Channel, identity: &IdentityRow, actor: Actor) -> Result<(), Refusal> {
     let ci = identity.kind == IdentityKind::Ci.as_str();
-    let remote = matches!(channel, Channel::Remote { .. });
+    let remote = matches!(channel, Channel::Remote { .. } | Channel::Device { .. });
     if remote && actor == Actor::Human {
         return Err(Refusal::HumanOverRemote);
     }
@@ -354,6 +368,9 @@ impl Identities {
             }),
             Channel::Remote {
                 linked: Some(id), ..
+            }
+            | Channel::Device {
+                identity_id: id, ..
             } => {
                 let linked = self
                     .db
@@ -603,6 +620,11 @@ impl Identities {
         // The session and the key, in one transaction.
         let (token_id, token_name) = match &channel {
             Channel::Remote {
+                token_id,
+                token_name,
+                ..
+            }
+            | Channel::Device {
                 token_id,
                 token_name,
                 ..

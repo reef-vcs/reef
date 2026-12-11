@@ -3,9 +3,11 @@
 // no field makes iOS zoom, the inbox is in reach, and a link to a help
 // request opens its answer. The second is a person's phone: paired by the
 // code `reef remote pair` prints, at the remote listener's address, it shows
-// the inbox, a proposal and its diff, writes nothing, and ends when told.
+// the inbox, a proposal and its diff, decides only once verified, and ends
+// when told.
 import type { Browser, Page } from "@playwright/test";
 import { FreezingProxy } from "./freeze";
+import { Authenticator, webAuthn } from "./passkey";
 import { expect, freePort, noSidewaysScroll, test, type Reef } from "./reef";
 
 const AGENT = "claude@e2e";
@@ -169,10 +171,15 @@ test("at a phone's width the pages fit", async ({ page, reef }) => {
     await expect(accept).toBeDisabled();
     const why = (await accept.getAttribute("aria-describedby")) ?? "";
     await expect(page.locator(`#${why}`)).toContainText(/passkey/);
-    await page.evaluate(() => {
-      window.scrollTo(0, 0);
-    });
-    await expect(accept).toBeInViewport({ ratio: 1 });
+    // R3.40 56: the decision stays in reach at the top, the middle and the
+    // last file of a long diff.
+    for (const at of [0, 0.5, 1]) {
+      await page.evaluate((at) => {
+        window.scrollTo(0, at * (document.documentElement.scrollHeight - innerHeight));
+      }, at);
+      await expect(accept, `scrolled ${at * 100}%`).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole("button", { name: "Decline" })).toBeInViewport({ ratio: 1 });
+    }
     const looks = await accept.evaluate((button) => {
       const probe = document.createElement("button");
       probe.className = "primary";
@@ -200,7 +207,10 @@ test("at a phone's width the pages fit", async ({ page, reef }) => {
   });
 });
 
-test("a paired phone reads, and ends when told", async ({ browser, reef }) => {
+test("a paired phone reads, decides once verified, and ends when told", async ({
+  browser,
+  reef,
+}) => {
   await needYou(reef);
   const origin = await reef.serveRemote();
   // A phone with the certificate installed: the generated one is not trusted.
@@ -245,22 +255,24 @@ test("a paired phone reads, and ends when told", async ({ browser, reef }) => {
       expect(new Set(protocols.filter(Boolean))).toEqual(new Set(["h2"]));
     });
 
-    await test.step("it shows a help request and a proposal, and offers no write", async () => {
+    await test.step("it shows a help request and a proposal, and offers the decisions", async () => {
       const help = needs(page).locator("li[data-key^='help:']");
-      await expect(help.getByText("A paired phone only reads.")).toBeVisible();
-      await expect(help.getByRole("button", { name: "Answer" })).toHaveCount(0);
+      await expect(help.getByRole("button", { name: "Answer" })).toBeVisible();
       await openProposal(page);
       await openDiff(page);
       await expect(page).toHaveURL(new RegExp(`/repos/${reef.repo}/proposals/`));
-      for (const name of ["Accept", "Decline"]) {
-        await expect(page.getByRole("button", { name })).toBeDisabled();
-      }
-      await expect(page.locator(".decide-why")).toContainText("A paired phone only reads.");
-      await expect(page.locator("textarea")).toHaveCount(0);
+      // No passkey at the phone's address yet: Accept says so; Decline is a
+      // decision a verification covers (R3.40).
+      await expect(page.getByRole("button", { name: "Accept" })).toBeDisabled();
+      // WebKitGTK, Linux CI's WebKit, has no passkey support at all.
+      await expect(page.locator(".decide-why")).toContainText(
+        /no passkey for this address|no passkey support/,
+      );
+      await expect(page.getByRole("button", { name: "Decline" })).toBeEnabled();
       await noSidewaysScroll(page, "a proposal on a paired phone");
     });
 
-    await test.step("its token writes nothing, whatever page asks", async () => {
+    await test.step("its token decides only once verified, and edits nothing", async () => {
       const refused = await page.evaluate(async () => {
         const token = localStorage.getItem("reef.session") ?? "";
         const call = async (path: string) => {
@@ -280,8 +292,11 @@ test("a paired phone reads, and ends when told", async ({ browser, reef }) => {
           pair: await call("RemoteService/StartPairing"),
         };
       });
-      for (const [what, message] of Object.entries(refused)) {
-        expect(decodeURIComponent(message), what).toContain("a device token cannot call");
+      expect(decodeURIComponent(refused.comment)).toContain(
+        "needs this device verified with its passkey",
+      );
+      for (const what of ["edit", "pair"] as const) {
+        expect(decodeURIComponent(refused[what]), what).toContain("a device token cannot call");
       }
     });
 
@@ -509,7 +524,11 @@ test("a proposal changed while the phone slept is shown when it wakes", async ({
   if (!proposing) throw new Error("setup made two workspaces");
   await withMortalConnection(browser, reef, async (page, proxy) => {
     await openProposal(page);
-    const changed = page.getByText("The agent changed this proposal since you opened it.");
+    // The notice, not Accept's reason, which says the same since a phone
+    // decides (R3.40).
+    const changed = page
+      .locator(".notice")
+      .getByText("The agent changed this proposal since you opened it.");
     const change = async (file: string) => {
       await reef.edit(proposing, { [file]: `pub fn ${file.slice(0, -3)}() {}\n` });
       const { commit_id } = (await reef.reef(["ws", "snapshot", proposing.id])) as {
@@ -619,6 +638,118 @@ test("an app whose script does not come says so, and its link opens the page", a
         await cold.close();
       });
     }
+  } finally {
+    await context.close();
+  }
+});
+
+// R3.40 34: the phone adds a passkey, the computer's page approves it, a
+// policy pins it at the phone's address, and Accept on the phone lands a
+// proposal with one Face ID touch. Chromium only: the virtual authenticator
+// comes from CDP.
+test("a phone's passkey, approved on the computer, accepts a proposal", async ({
+  browser,
+  browserName,
+  reef,
+}) => {
+  test.skip(browserName !== "chromium", "virtual authenticators are CDP's");
+  const origin = await reef.serveRemote();
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    viewport: { width: 375, height: 812 },
+    baseURL: origin,
+  });
+  const phone = await context.newPage();
+  try {
+    await pairBrowser(phone, reef);
+    await expect(phone.locator(".connection")).toHaveText("Live");
+    await Authenticator.add(await webAuthn(phone));
+    const card = phone.getByRole("region", { name: new RegExp(`^${reef.identity}`) });
+
+    await test.step("the phone adds a passkey, which waits for the computer", async () => {
+      await phone.goto("/passkeys");
+      await card.getByLabel("Label").fill("iPhone Face ID");
+      await card.getByRole("button", { name: "Add a passkey" }).click();
+      await expect(card.getByText(/must match/)).toBeVisible();
+    });
+
+    await test.step("the computer's Passkeys page approves it, with the same digits", async () => {
+      const session = await reef.session();
+      const mac = await browser.newPage();
+      await mac.goto(session.sessionUrl);
+      await mac.goto(`${session.url}passkeys`);
+      const waiting = mac.getByRole("region", { name: "Phones waiting" });
+      await expect(waiting).toContainText("iphone wants to add “iPhone Face ID”");
+      const digits = /\d{3} \d{3}/.exec((await card.getByText(/must match/).textContent()) ?? "");
+      await expect(waiting).toContainText(digits?.[0] ?? "no digits on the phone");
+      await waiting.getByRole("button", { name: "Approve" }).click();
+      await expect(mac.getByRole("status").first()).toContainText("Added “iPhone Face ID”");
+      await mac.close();
+      await expect(card.getByRole("status")).toHaveText(/^Added “iPhone Face ID”/);
+    });
+
+    await test.step("a policy pins it at the phone's address", async () => {
+      await card.getByRole("button", { name: "Confirm a passkey to pin" }).click();
+      const pins = (await card.locator("pre").textContent()) ?? "";
+      expect(pins).toContain(`origin = "${origin}"`);
+      const ws = await reef.workspace("pins");
+      const commit = await reef.edit(ws, {
+        "reef-policy.toml": `${reviewed(reef.identity)}${pins}`,
+      });
+      await reef.reef(
+        ["evidence", "add", "--repo", reef.repo, "-r", commit, "--kind", "signoff"].concat([
+          "--result",
+          "pass",
+          "--actor",
+          "human",
+        ]),
+      );
+      await reef.reef(["propose", commit, "--repo", reef.repo, "-m", "pins"]);
+      expect(JSON.stringify(await reef.reef(["land", commit, "--repo", reef.repo]))).toContain(
+        "landed",
+      );
+    });
+
+    await test.step("Accept on the phone lands a proposal with one touch", async () => {
+      const ws = await reef.workspace("feature");
+      await reef.edit(ws, { "phone.rs": "pub fn phone() {}\n" });
+      await reef.reef(["describe", "--workspace", ws.id, "-m", "Add phone_feature"], {
+        agent: AGENT,
+      });
+      const commit = ((await reef.reef(["ws", "snapshot", ws.id])) as { commit_id: string })
+        .commit_id;
+      await reef.reef(["propose", commit, "--repo", reef.repo, "-m", "ready"], { agent: AGENT });
+      // Judged before the page opens, which then holds it behind no count.
+      await expect
+        .poll(
+          async () => {
+            const inbox = (await reef.reef(["inbox", "--repo", reef.repo], { quiet: true })) as {
+              needs_you_now?: unknown[];
+            };
+            return inbox.needs_you_now?.length ?? 0;
+          },
+          { timeout: 30_000 },
+        )
+        .toBe(1);
+      await phone.goto(`/repos/${reef.repo}/inbox`);
+      await needs(phone)
+        .getByRole("link", { name: /^Add phone_feature/ })
+        .click();
+      await phone.getByRole("button", { name: "Accept" }).click();
+      await expect(phone.locator(".proposal")).toContainText("Landed by Reef.", {
+        timeout: 60_000,
+      });
+      await expect(phone.locator(".proposal")).toContainText(
+        `user verified, passkey “iPhone Face ID” at ${origin}, pinned by this repository's policy`,
+      );
+      // The landing was asked for by the person, through the phone's token.
+      const shown = (await reef.reef(["proposal", "show", commit, "--repo", reef.repo])) as {
+        transitions: { to: string; actor: string; remote?: { token_name: string } }[];
+      };
+      const queued = shown.transitions.find((transition) => transition.to === "queued");
+      expect(queued?.actor).toBe("human");
+      expect(queued?.remote?.token_name).toBe("iphone");
+    });
   } finally {
     await context.close();
   }

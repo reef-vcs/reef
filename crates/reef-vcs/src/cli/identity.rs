@@ -26,7 +26,7 @@ use reef_api::v1::{
 use reef_client::evidence::session::Actor;
 use reef_client::json::{
     self, Authority, AuthorityRotated, Identity, OidcMatch, OidcMatchRevoked, Passkey,
-    PasskeysReset, SessionKey, SessionKeyIssued, WebSession, WebUiStatus,
+    PasskeyRequest, PasskeysReset, SessionKey, SessionKeyIssued, WebSession, WebUiStatus,
 };
 use reef_client::keyless::{KeylessError, KeylessOptions};
 use reef_client::{IssueError, brief};
@@ -104,6 +104,21 @@ enum PasskeyCommand {
         /// Print the page's URL (a credential) instead of opening a browser.
         #[arg(long)]
         print_url: bool,
+    },
+    /// Approve or decline a paired phone's passkey, with the digits the phone shows.
+    #[command(
+        after_help = "Example: reef identity passkey approve pkr_0123456789abcdef --code 284602\n`reef identity passkey list` shows the phones waiting; approve only with the digits the phone shows."
+    )]
+    Approve {
+        /// The request's id, as the phone, `passkey list` and the web UI's Passkeys page show it.
+        #[arg(value_name = "REQUEST")]
+        id: String,
+        /// The six digits the phone shows; required to approve.
+        #[arg(long, value_name = "DIGITS")]
+        code: Option<String>,
+        /// Decline it instead.
+        #[arg(long, conflicts_with = "code")]
+        decline: bool,
     },
     /// Remove all of an identity's passkeys and revoke the unexpired keys any of its passkeys approved.
     #[command(after_help = "Example: reef identity passkey reset alice --reason lost-laptop")]
@@ -547,9 +562,19 @@ async fn passkey(ctx: &Ctx, command: PasskeyCommand, advice: &AdviceCtx) -> Resu
             }
             if ctx.out.mode() == Output::Text {
                 let web_ui = ctx.call(ctx.client.daemon_status(true)).await?.web_ui;
+                // The phones waiting (R3.40), for an approval with no browser.
+                let waiting = ctx
+                    .call(
+                        ctx.client
+                            .list_passkey_requests(v1::ListPasskeyRequestsRequest::default()),
+                    )
+                    .await
+                    .map(|listed| listed.requests.iter().map(PasskeyRequest::from).collect())
+                    .unwrap_or_default();
                 ctx.out.object(&Passkeys {
                     items: listed,
                     web_ui: web_ui.as_ref().map(WebUiStatus::from),
+                    waiting,
                 })
             } else {
                 ctx.out.list(&listed)
@@ -579,6 +604,9 @@ async fn passkey(ctx: &Ctx, command: PasskeyCommand, advice: &AdviceCtx) -> Resu
             };
             ctx.out.object(&OpenedPasskeys(shown))
         }
+        PasskeyCommand::Approve { id, code, decline } => {
+            approve(ctx, id, code, decline, advice).await
+        }
         PasskeyCommand::Reset { identity, reason } => {
             let response = ctx
                 .call(ctx.client.reset_passkeys(ResetPasskeysRequest {
@@ -597,6 +625,76 @@ async fn passkey(ctx: &Ctx, command: PasskeyCommand, advice: &AdviceCtx) -> Resu
             ctx.out.object(&Reset(reset))
         }
     }
+}
+
+/// `passkey approve`: a phone's passkey request approved with the digits the
+/// phone shows, or declined (R3.40).
+async fn approve(
+    ctx: &Ctx,
+    id: String,
+    code: Option<String>,
+    decline: bool,
+    advice: &AdviceCtx,
+) -> Result<(), CliError> {
+    let refine = |error: CliError| advice.refine(error);
+    if code.is_none() && !decline {
+        return Err(CliError::Refused {
+            kind: ErrorKind::InvalidArgument,
+            message: "approving a phone's passkey needs the digits it shows".to_owned(),
+            advice: Some(Advice::hint(format!(
+                "Run reef identity passkey approve {id} --code <the phone's six digits>, or --decline it."
+            ))),
+        });
+    }
+    if let Some(code) = code {
+        let typed: String = code.chars().filter(char::is_ascii_digit).collect();
+        let asked = ctx
+            .call(
+                ctx.client
+                    .get_passkey_request(v1::GetPasskeyRequestRequest {
+                        id: id.clone(),
+                        wait: None,
+                    }),
+            )
+            .await
+            .map_err(refine)?
+            .request
+            .ok_or_else(|| super::repo::missing("request"))?;
+        if typed != asked.code {
+            return Err(CliError::Refused {
+                kind: ErrorKind::InvalidArgument,
+                message: format!(
+                    "{id} is {}'s passkey at {}, and its digits are not {code}",
+                    asked.device, asked.origin
+                ),
+                advice: Some(Advice::hint(format!(
+                    "Approve only the request whose digits the phone shows. If you did not add a passkey on {}, decline it: reef identity passkey approve {id} --decline",
+                    asked.device
+                ))),
+            });
+        }
+    }
+    let resolution = if decline {
+        v1::resolve_passkey_request_request::Resolution::Decline(String::new())
+    } else {
+        v1::resolve_passkey_request_request::Resolution::Confirm(true)
+    };
+    let response = ctx
+        .call(
+            ctx.client
+                .resolve_passkey_request(v1::ResolvePasskeyRequestRequest {
+                    id,
+                    resolution: Some(resolution),
+                }),
+        )
+        .await
+        .map_err(refine)?;
+    let request = response
+        .request
+        .as_ref()
+        .map(PasskeyRequest::from)
+        .ok_or_else(|| super::repo::missing("request"))?;
+    ctx.out.object(&Approved(request))
 }
 
 async fn oidc(ctx: &Ctx, command: OidcCommand, advice: &AdviceCtx) -> Result<(), CliError> {
@@ -1201,9 +1299,10 @@ impl TextRow for Passkey {
                 |at| at.get(..16).unwrap_or(at).replace('T', " "),
             )
         };
-        let added = match &self.created_web_session {
-            Some(session) => format!("{} (web {})", date(&self.created_at), short(session)),
-            None => date(&self.created_at),
+        let added = match (&self.created_device, &self.created_web_session) {
+            (Some(device), _) => format!("{} ({device})", date(&self.created_at)),
+            (None, Some(session)) => format!("{} (web {})", date(&self.created_at), short(session)),
+            (None, None) => date(&self.created_at),
         };
         let state = match (&self.removed_at, &self.removed_reason) {
             (None, _) => "live".to_owned(),
@@ -1231,10 +1330,29 @@ struct Passkeys {
     /// Where the web UI is, when the daemon says (#346).
     #[serde(skip)]
     web_ui: Option<WebUiStatus>,
+    /// The passkeys paired phones asked to add (R3.40).
+    #[serde(skip)]
+    waiting: Vec<PasskeyRequest>,
 }
 
 impl TextRender for Passkeys {
     fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        for request in &self.waiting {
+            writeln!(
+                w,
+                "{} wants to add {:?} for {} at {}: {}, digits {}. Approve with the same digits: reef identity passkey approve {} --code <digits>",
+                request.device,
+                request.label,
+                request.identity,
+                request.origin,
+                request.id,
+                request.code,
+                request.id
+            )?;
+        }
+        if !self.waiting.is_empty() {
+            writeln!(w)?;
+        }
         let rows: Vec<Vec<String>> = self.items.iter().map(TextRow::row).collect();
         let mut table = Vec::new();
         super::out::table(&mut table, Passkey::HEADER, &rows);
@@ -1247,21 +1365,32 @@ impl TextRender for Passkeys {
             return Ok(());
         }
         writeln!(w)?;
-        let origin = match self.web_ui.as_ref().map(origin_to_pin) {
-            Some(Ok(origin)) => origin,
-            Some(Err(why)) => return writeln!(w, "No line to pin them: {why}"),
-            None => {
-                return writeln!(
-                    w,
-                    "No line to pin them: this daemon is older than this `reef` and does not say where its web UI is. Restart it."
-                );
-            }
+        let local = match self.web_ui.as_ref().map(origin_to_pin) {
+            Some(Ok(origin)) => Ok(origin),
+            Some(Err(why)) => Err(why),
+            None => Err(
+                "this daemon is older than this `reef` and does not say where its web UI is. Restart it."
+                    .to_owned(),
+            ),
         };
+        let snippet = passkeys_snippet(&self.items, local.as_ref().ok().copied());
+        if let Err(why) = &local {
+            let here = self
+                .items
+                .iter()
+                .any(|passkey| passkey.removed_at.is_none() && passkey.origin.is_none());
+            if here {
+                writeln!(w, "No line to pin this machine's passkeys: {why}")?;
+            }
+        }
+        if snippet.is_empty() {
+            return Ok(());
+        }
         writeln!(
             w,
-            "To pin them, add to the destination's reef-policy.toml, after checking each is yours: anyone who can use the web UI can add a passkey, an agent included (the Passkeys page's snippet asks for a touch first):"
+            "To pin them, add to the destination's reef-policy.toml, after checking each is yours: anyone who can use the web UI can add a passkey, an agent included (the Passkeys page's snippet asks for a touch first); each passkey is pinned at the address it was added at:"
         )?;
-        write!(w, "{}", passkeys_snippet(&self.items, origin))
+        write!(w, "{snippet}")
     }
 }
 
@@ -1281,16 +1410,22 @@ fn origin_to_pin(web_ui: &WebUiStatus) -> Result<&str, String> {
     }
 }
 
-/// The `[passkeys]` table pinning every live passkey of `passkeys` at
-/// `origin`, by identity name; empty when none is live.
-fn passkeys_snippet(passkeys: &[Passkey], origin: &str) -> String {
+/// The `[passkeys]` table pinning every live passkey of `passkeys` at the
+/// origin it was added at, by identity name: a phone's at its own (R3.40),
+/// this machine's at `local`, or left out when there is none to pin; empty
+/// when none is left.
+fn passkeys_snippet(passkeys: &[Passkey], local: Option<&str>) -> String {
     use std::fmt::Write as _;
-    let mut pinned: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    let mut pinned: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+        std::collections::BTreeMap::new();
     for passkey in passkeys.iter().filter(|p| p.removed_at.is_none()) {
+        let Some(origin) = passkey.origin.as_deref().or(local) else {
+            continue;
+        };
         pinned
             .entry(passkey.identity.as_str())
             .or_default()
-            .push(&passkey.fingerprint);
+            .push((&passkey.fingerprint, origin));
     }
     if pinned.is_empty() {
         return String::new();
@@ -1306,7 +1441,7 @@ fn passkeys_snippet(passkeys: &[Passkey], origin: &str) -> String {
             format!("{identity:?}")
         };
         let _ = writeln!(snippet, "{key} = [");
-        for fingerprint in fingerprints {
+        for (fingerprint, origin) in fingerprints {
             let _ = writeln!(
                 snippet,
                 "  {{ fingerprint = {fingerprint:?}, origin = {origin:?} }},"
@@ -1356,6 +1491,33 @@ fn reset_note(removed: usize, revoked: usize) -> Option<String> {
 }
 
 /// `passkey reset`: what it removed and revoked.
+/// `passkey approve`: the request as resolved.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Approved(PasskeyRequest);
+
+impl TextRender for Approved {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        let request = &self.0;
+        match &request.passkey {
+            Some(passkey) => writeln!(
+                w,
+                "approved {} {:?} from {} ({}), at {}",
+                passkey.id,
+                passkey.label,
+                request.device,
+                short(&passkey.fingerprint),
+                request.origin
+            ),
+            None => writeln!(
+                w,
+                "{} {} from {} ({})",
+                request.state, request.id, request.device, request.origin
+            ),
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(transparent)]
 struct Reset(PasskeysReset);
@@ -1404,6 +1566,9 @@ mod passkey_tests {
             removed_at: removed.then(|| "2026-11-19T00:00:00Z".to_owned()),
             removed_reason: None,
             removed_web_session: None,
+            origin: None,
+            created_device: None,
+            removed_device: None,
         }
     }
 
@@ -1454,7 +1619,7 @@ mod passkey_tests {
             passkey("bob", &b, true),
             passkey("ci.main", &a, false),
         ];
-        let snippet = passkeys_snippet(&live, origin);
+        let snippet = passkeys_snippet(&live, Some(origin));
         let pin = |f: &str| format!("  {{ fingerprint = \"{f}\", origin = \"{origin}\" }},\n");
         assert_eq!(
             snippet,
@@ -1470,13 +1635,22 @@ mod passkey_tests {
             reef_policy::Policy::load(policy.as_bytes()).is_ok(),
             "the snippet loads as policy"
         );
-        assert_eq!(passkeys_snippet(&[passkey("bob", &b, true)], origin), "");
+        assert_eq!(
+            passkeys_snippet(&[passkey("bob", &b, true)], Some(origin)),
+            ""
+        );
 
         // The text prints it only for a port that outlives the daemon's run.
         let text = |items: &[Passkey], web_ui: Option<WebUiStatus>| {
             let mut out = Vec::new();
             let items = items.to_vec();
-            Passkeys { items, web_ui }.render(&mut out).unwrap();
+            Passkeys {
+                items,
+                web_ui,
+                waiting: Vec::new(),
+            }
+            .render(&mut out)
+            .unwrap();
             String::from_utf8(out).unwrap()
         };
         let at = |state: &str, fixed: bool| WebUiStatus {
@@ -1504,6 +1678,29 @@ mod passkey_tests {
         }
         let removed = text(&[passkey("bob", &b, true)], Some(at("bound", true)));
         assert!(!removed.contains("[passkeys]"), "{removed}");
+
+        // R3.40 31: a phone's passkey is pinned at the address it was added
+        // at, even when this machine's cannot be.
+        let phone_origin = "https://mac.example.ts.net:7470";
+        let phone = Passkey {
+            origin: Some(phone_origin.to_owned()),
+            created_device: Some("iphone".to_owned()),
+            ..passkey("alice", &b, false)
+        };
+        let both = [passkey("alice", &a, false), phone.clone()];
+        assert_eq!(
+            passkeys_snippet(&both, Some(origin)),
+            format!(
+                "[passkeys]\nalice = [\n{}  {{ fingerprint = \"{b}\", origin = \"{phone_origin}\" }},\n]\n",
+                pin(&a)
+            )
+        );
+        let text = text(&both, Some(at("bound", false)));
+        assert!(text.contains("[ui] listen"), "{text}");
+        assert!(text.ends_with(&format!(
+            "[passkeys]\nalice = [\n  {{ fingerprint = \"{b}\", origin = \"{phone_origin}\" }},\n]\n"
+        )), "{text}");
+        assert!(!text.contains(&a), "{text}");
     }
 
     #[test]

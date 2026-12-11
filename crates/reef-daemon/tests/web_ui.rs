@@ -470,7 +470,7 @@ async fn api_needs_a_session() {
 /// confirms and cancels, and landings; and (R3.35) conflict takeovers,
 /// go-aheads, queueing and give-backs; (R3.47) an undo and a revert with a
 /// passkey touch. Every other WRITE and every ADMIN method is refused.
-const WEB_WRITES: [&str; 15] = [
+const WEB_WRITES: [&str; 16] = [
     "/reef.api.v1.IdentityService/StartPasskeyRegistration",
     "/reef.api.v1.IdentityService/RegisterPasskey",
     "/reef.api.v1.IdentityService/RemovePasskey",
@@ -486,6 +486,7 @@ const WEB_WRITES: [&str; 15] = [
     "/reef.api.v1.ConflictService/ReleaseConflict",
     "/reef.api.v1.OperationService/UndoOperation",
     "/reef.api.v1.ChangeService/RevertChange",
+    "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
 ];
 
 // R3.43 test 10 (R2.18 test 5's `only_read_rpcs` before it): every v1

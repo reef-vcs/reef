@@ -22,8 +22,10 @@
 //!    it is no token, and no token calls `RedeemPairing`. A device's token
 //!    is at the address it was paired at, or `REMOTE_ORIGIN_CHANGED`.
 //! 9. The method is in the token's scope (`read`: `ACCESS_READ`; `device`:
-//!    also [`super::rules::DEVICE`]; `write`: also `ACCESS_WRITE`; never
-//!    `ACCESS_ADMIN`), or `REMOTE_ACCESS_DENIED`.
+//!    also [`super::rules::DEVICE`]'s rows that are not refused; `write`:
+//!    also `ACCESS_WRITE`; never `ACCESS_ADMIN`), or `REMOTE_ACCESS_DENIED`.
+//!    A device's write whose row needs a verification is refused without
+//!    one, `DEVICE_VERIFICATION_REQUIRED` (R3.40).
 //! 10. The token is under its limits of calls and streams, or
 //!     `REMOTE_BUSY`.
 //! 11. The request passes with a [`Caller`] in its extensions, which a
@@ -330,7 +332,9 @@ impl Gate {
         let allowed = match (access, verified.scope) {
             (Some(Access::Read), _) => true,
             (Some(Access::Write), TokenScope::Write) => path != pairing::REDEEM,
-            (Some(Access::Write), TokenScope::Device) => super::rules::device_may(path),
+            (Some(Access::Write), TokenScope::Device) => {
+                super::rules::device_rule(path) != super::rules::DeviceRule::Refused
+            }
             _ => false,
         };
         if !allowed {
@@ -338,6 +342,16 @@ impl Gate {
                 method: path.to_owned(),
                 access: access_name(access),
                 scope: verified.scope,
+            };
+            audit::refused(&verified.id, &verified.name, peer, path, &error);
+            return Err(Denied::Remote(error));
+        }
+        if verified.scope == TokenScope::Device
+            && access == Some(Access::Write)
+            && !super::rules::device_may(path, verified.verified)
+        {
+            let error = RemoteError::VerificationRequired {
+                method: path.to_owned(),
             };
             audit::refused(&verified.id, &verified.name, peer, path, &error);
             return Err(Denied::Remote(error));
@@ -353,6 +367,16 @@ impl Gate {
                 return Err(Denied::Remote(RemoteError::TokenInvalid { state }));
             }
         };
+        let device = verified
+            .device_origin
+            .clone()
+            .filter(|_| verified.scope == TokenScope::Device)
+            .zip(verified.identity_id.clone())
+            .map(|(origin, identity_id)| super::Device {
+                identity_id,
+                origin,
+                verified: verified.verified,
+            });
         let caller = Caller {
             token_id: verified.id,
             token_name: verified.name,
@@ -360,6 +384,7 @@ impl Gate {
             peer,
             ended: verified.ended,
             tokens: Arc::downgrade(&self.tokens),
+            device,
         };
         Ok(Admitted::Token(caller, held))
     }

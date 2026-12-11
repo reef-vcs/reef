@@ -30,6 +30,7 @@ use reef_evidence::{Index, KeyId, PublicKey};
 use tokio::sync::watch;
 
 use super::issue::{Channel, Issuance, SessionFor};
+use super::passkeys::PageOrigin;
 use super::{Identities, IdentityError, audit, new_id};
 use crate::db::IdentityRow;
 use crate::model::Timestamp;
@@ -84,8 +85,9 @@ pub enum State {
         at: Timestamp,
         /// The key, as issued, with its certificate.
         key: Box<v1::SessionKey>,
-        /// The web UI session that approved it.
-        web_session: String,
+        /// The web UI session that approved it; `None` for a paired
+        /// device, whose token the key records (R3.40).
+        web_session: Option<String>,
     },
     /// Declined.
     Declined {
@@ -344,6 +346,14 @@ impl Identities {
             });
         }
         let identity = self.person(&request.identity)?;
+        // A paired device asks only for its own person's sign-off (R3.40).
+        if let Channel::Device { identity_id, .. } = &requester.channel
+            && identity.id != *identity_id
+        {
+            return Err(IdentityError::Refused {
+                rule: super::Refusal::TokenIdentityMismatch,
+            });
+        }
         let (public_key, authority) = self
             .proven_key(
                 request.public_key,
@@ -466,12 +476,12 @@ impl Identities {
         }
     }
 
-    /// `ResolveApproval` through `channel`, whose page is at `origin` when
-    /// it is the web UI.
+    /// `ResolveApproval` through `channel`, whose page is `page` when it is
+    /// the web UI or a paired device (R3.40).
     pub async fn resolve_approval(
         self: &Arc<Self>,
         channel: &Channel,
-        origin: Option<&str>,
+        page: PageOrigin,
         id: &str,
         resolution: Resolution,
     ) -> Result<Approval, IdentityError> {
@@ -480,7 +490,10 @@ impl Identities {
             Resolution::Decline(reason) => self.decline(channel, id, &reason),
             Resolution::Approve(assertion) => {
                 let web_session = match channel {
-                    Channel::Web { session } => session.clone(),
+                    Channel::Web { session } => Some(session.clone()),
+                    // A paired device's page (R3.40): the key records its
+                    // token, through the channel.
+                    Channel::Device { .. } => None,
                     Channel::Socket => {
                         return Err(IdentityError::ApprovalNeedsWeb { id: id.to_owned() });
                     }
@@ -495,13 +508,12 @@ impl Identities {
                 // client's deadline) cannot part the key's certification
                 // from the approval's end: approved, or pending again.
                 let identities = Arc::clone(self);
-                let origin = origin.unwrap_or_default().to_owned();
                 let channel = channel.clone();
                 tokio::spawn(async move {
                     let approved = identities
-                        .approve(&approval, &assertion, &origin, &channel)
+                        .approve(&approval, &assertion, &page, &channel)
                         .await;
-                    identities.end_approve(&approval, approved, &web_session)
+                    identities.end_approve(&approval, approved, web_session.as_deref())
                 })
                 .await
                 .map_err(|error| IdentityError::Task(error.to_string()))?
@@ -558,7 +570,7 @@ impl Identities {
         &self,
         approval: &Approval,
         approved: Result<v1::SessionKey, IdentityError>,
-        web_session: &str,
+        web_session: Option<&str>,
     ) -> Result<Approval, IdentityError> {
         let mut held = self.approvals.lock();
         let Some(entry) = held.get_mut(&approval.id) else {
@@ -574,9 +586,9 @@ impl Identities {
                 entry.approval.state = State::Approved {
                     at: Timestamp::now(),
                     key: Box::new(key),
-                    web_session: web_session.to_owned(),
+                    web_session: web_session.map(str::to_owned),
                 };
-                audit::approval("approved", &entry.approval, Some(web_session));
+                audit::approval("approved", &entry.approval, web_session);
                 entry.changed.send_replace(());
                 Ok(entry.approval.clone())
             }
@@ -585,14 +597,14 @@ impl Identities {
 
     /// The checks and the issuance of an approve: the identity still live,
     /// the authority not rotated since the request, the assertion by a
-    /// live passkey of the identity over the approval's challenge from the
-    /// web UI at `origin`, then the key certified for
+    /// live passkey of the identity at the page's RP ID over the approval's
+    /// challenge from exactly `page`'s origin, then the key certified for
     /// [`APPROVAL_LIFETIME`] with the assertion as its presence evidence.
     async fn approve(
         &self,
         approval: &Approval,
         assertion: &v1::PasskeyAssertion,
-        origin: &str,
+        page: &PageOrigin,
         channel: &Channel,
     ) -> Result<v1::SessionKey, IdentityError> {
         if Timestamp::now() >= approval.expires_at {
@@ -610,7 +622,7 @@ impl Identities {
             });
         }
         let (passkey, key, bytes) =
-            self.verify_assertion(&identity.id, assertion, &approval.challenge(), origin)?;
+            self.verify_assertion(&identity.id, assertion, &approval.challenge(), page)?;
         self.approvals.hold_point().await;
         let evidence = PresenceEvidence {
             passkey: key,

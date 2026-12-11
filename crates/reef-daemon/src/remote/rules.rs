@@ -64,11 +64,13 @@ pub(crate) enum Rule {
     /// the user's git credentials (S-180). The handler skips the fetch and
     /// says so in a note.
     NoFetch,
-    /// Refused to every remote caller (R3.43): passkeys and approvals work
-    /// only at the web UI's origin, which a remote caller is not at (R3.40
-    /// brings a remote one). The handler refuses with
-    /// `PASSKEY_OVER_REMOTE`.
+    /// Refused to a `read` or `write` token (R3.43): passkeys and approvals
+    /// work only at a page's origin, the web UI's or a paired device's
+    /// (R3.40). The handler refuses with `PASSKEY_OVER_REMOTE`.
     WebOnly,
+    /// Only a paired device's own call (R3.40); the handler refuses any
+    /// other caller with `DEVICE_REQUIRED`.
+    DeviceOnly,
     /// The inbox's marks (R3.33): only for the operator identity the
     /// caller's token is linked to; refused for a token with no link
     /// (`REMOTE_IDENTITY_REQUIRED`, `crate::service::inbox`).
@@ -79,13 +81,19 @@ pub(crate) enum Rule {
 }
 
 /// What a paired device may do with a write of the web UI's (R3.40): its
-/// call is a page's, so it passes no write the web UI's page could not.
+/// call is a page's, so it passes no write the web UI's page could not, and
+/// the handler checks the web row's rule too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceRule {
     /// The token is enough.
     Token,
-    /// Refused: nothing yet tells the daemon that a person, and not a stolen
-    /// token, is behind the call.
+    /// The call carries its own passkey touch at the device's RP ID, which
+    /// the handler checks.
+    Assertion,
+    /// A passkey touch verified the device within the last 10 minutes,
+    /// else the gate refuses with `DEVICE_VERIFICATION_REQUIRED`.
+    Verified,
+    /// Refused at the gate with `REMOTE_ACCESS_DENIED`.
     Refused,
 }
 
@@ -93,47 +101,55 @@ pub(crate) enum DeviceRule {
 /// a device may do with it. Every other write is refused to a device.
 pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
     ("/reef.api.v1.InboxService/MarkInboxSeen", DeviceRule::Token),
+    // Nothing a device registers is stored until a person on the daemon's
+    // machine approves it (`crate::identity::requests`).
     (
         "/reef.api.v1.IdentityService/StartPasskeyRegistration",
-        DeviceRule::Refused,
+        DeviceRule::Token,
     ),
     (
         "/reef.api.v1.IdentityService/RegisterPasskey",
-        DeviceRule::Refused,
+        DeviceRule::Token,
     ),
+    // Only a passkey at the device's own RP ID.
     (
         "/reef.api.v1.IdentityService/RemovePasskey",
-        DeviceRule::Refused,
+        DeviceRule::Assertion,
     ),
+    // Asking approves nothing.
     (
         "/reef.api.v1.IdentityService/RequestApproval",
-        DeviceRule::Refused,
+        DeviceRule::Token,
     ),
+    // An approve is its own touch; a decline needs a verification, which the
+    // handler checks.
     (
         "/reef.api.v1.IdentityService/ResolveApproval",
-        DeviceRule::Refused,
+        DeviceRule::Assertion,
     ),
+    // The `user_verified` key its own approval issued is the touch.
     (
         "/reef.api.v1.EvidenceService/AddEvidence",
-        DeviceRule::Refused,
+        DeviceRule::Token,
     ),
     (
         "/reef.api.v1.ChangeService/TransitionChange",
-        DeviceRule::Refused,
+        DeviceRule::Verified,
     ),
     (
         "/reef.api.v1.CommentService/CreateComment",
-        DeviceRule::Refused,
+        DeviceRule::Verified,
     ),
     (
         "/reef.api.v1.CommentService/UpdateInstruction",
-        DeviceRule::Refused,
+        DeviceRule::Verified,
     ),
     (
         "/reef.api.v1.LandingService/LandChange",
-        DeviceRule::Refused,
+        DeviceRule::Verified,
     ),
-    // R3.35: conflict writes stay a person's at a computer.
+    // R3.35: conflict writes stay a person's at a computer; a phone lets a
+    // resolver go on only by answering its question (R3.29).
     (
         "/reef.api.v1.ConflictService/AssignConflict",
         DeviceRule::Refused,
@@ -142,8 +158,8 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.ConflictService/ReleaseConflict",
         DeviceRule::Refused,
     ),
-    // R3.47: an undo or a revert needs a passkey, which a paired device
-    // cannot use.
+    // R3.47: undo and revert stay on the computer until their touches have a
+    // daemon-issued nonce (#478).
     (
         "/reef.api.v1.OperationService/UndoOperation",
         DeviceRule::Refused,
@@ -152,13 +168,38 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.ChangeService/RevertChange",
         DeviceRule::Refused,
     ),
+    // A device's passkey is approved on the daemon's machine.
+    (
+        "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
+        DeviceRule::Refused,
+    ),
+    // A device's own, on no other listener.
+    (
+        "/reef.api.v1.IdentityService/StartDeviceVerification",
+        DeviceRule::Token,
+    ),
+    (
+        "/reef.api.v1.IdentityService/VerifyDevice",
+        DeviceRule::Token,
+    ),
 ];
 
-/// Whether a device may call the write at `path`.
-pub(crate) fn device_may(path: &str) -> bool {
+/// The device's rule for the write at `path`: [`DeviceRule::Refused`] for
+/// every write not in [`DEVICE`].
+pub(crate) fn device_rule(path: &str) -> DeviceRule {
     DEVICE
         .iter()
-        .any(|(method, rule)| *method == path && *rule == DeviceRule::Token)
+        .find(|(method, _)| *method == path)
+        .map_or(DeviceRule::Refused, |(_, rule)| *rule)
+}
+
+/// Whether a device verified as `verified` may call the write at `path`.
+pub(crate) fn device_may(path: &str, verified: bool) -> bool {
+    match device_rule(path) {
+        DeviceRule::Token | DeviceRule::Assertion => true,
+        DeviceRule::Verified => verified,
+        DeviceRule::Refused => false,
+    }
 }
 
 /// Every `ACCESS_WRITE` method and its rule.
@@ -273,6 +314,18 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         Rule::WebOnly,
     ),
     (super::pairing::REDEEM, Rule::PairingCode),
+    (
+        "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
+        Rule::WebOnly,
+    ),
+    (
+        "/reef.api.v1.IdentityService/StartDeviceVerification",
+        Rule::DeviceOnly,
+    ),
+    (
+        "/reef.api.v1.IdentityService/VerifyDevice",
+        Rule::DeviceOnly,
+    ),
 ];
 
 /// `CreateWorkspace`'s rule: a remote caller cannot name the directory.
@@ -318,26 +371,68 @@ mod tests {
         assert_eq!(table.len(), TABLE.len());
     }
 
+    // R3.40 test 50.
     #[test]
     fn device_table_is_the_web_allowlist() {
-        let web: BTreeSet<&str> = crate::web::rules::TABLE
+        let mut web: BTreeSet<&str> = crate::web::rules::TABLE
             .iter()
             .map(|(path, _)| *path)
             .collect();
+        web.insert("/reef.api.v1.IdentityService/StartDeviceVerification");
+        web.insert("/reef.api.v1.IdentityService/VerifyDevice");
         let device: BTreeSet<&str> = DEVICE.iter().map(|(path, _)| *path).collect();
         assert_eq!(
             device, web,
             "say in DEVICE what a paired device may do with each write of the web allowlist"
         );
         assert_eq!(device.len(), DEVICE.len());
-        let allowed: Vec<&str> = DEVICE
+        let unverified: Vec<&str> = DEVICE
             .iter()
-            .filter(|(path, _)| device_may(path))
+            .filter(|(path, _)| device_may(path, false))
             .map(|(path, _)| *path)
             .collect();
-        assert_eq!(allowed, ["/reef.api.v1.InboxService/MarkInboxSeen"]);
-        assert!(!device_may("/reef.api.v1.FileService/EditFiles"));
-        assert!(!device_may("/reef.api.v1.OperationService/UndoOperation"));
-        assert!(!device_may("/reef.api.v1.ChangeService/RevertChange"));
+        assert_eq!(
+            unverified,
+            [
+                "/reef.api.v1.InboxService/MarkInboxSeen",
+                "/reef.api.v1.IdentityService/StartPasskeyRegistration",
+                "/reef.api.v1.IdentityService/RegisterPasskey",
+                "/reef.api.v1.IdentityService/RemovePasskey",
+                "/reef.api.v1.IdentityService/RequestApproval",
+                "/reef.api.v1.IdentityService/ResolveApproval",
+                "/reef.api.v1.EvidenceService/AddEvidence",
+                "/reef.api.v1.IdentityService/StartDeviceVerification",
+                "/reef.api.v1.IdentityService/VerifyDevice",
+            ]
+        );
+        let verified: BTreeSet<&str> = DEVICE
+            .iter()
+            .filter(|(path, _)| device_may(path, true))
+            .map(|(path, _)| *path)
+            .collect();
+        for refused in [
+            "/reef.api.v1.FileService/EditFiles",
+            "/reef.api.v1.OperationService/UndoOperation",
+            "/reef.api.v1.ChangeService/RevertChange",
+            "/reef.api.v1.ConflictService/AssignConflict",
+            "/reef.api.v1.ConflictService/ReleaseConflict",
+            "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
+            "/reef.api.v1.IdentityService/IssueSessionKey",
+        ] {
+            assert!(!device_may(refused, true), "{refused}");
+            assert!(!verified.contains(refused), "{refused}");
+        }
+        for needs_verification in [
+            "/reef.api.v1.ChangeService/TransitionChange",
+            "/reef.api.v1.CommentService/CreateComment",
+            "/reef.api.v1.CommentService/UpdateInstruction",
+            "/reef.api.v1.LandingService/LandChange",
+        ] {
+            assert!(
+                !device_may(needs_verification, false),
+                "{needs_verification}"
+            );
+            assert!(device_may(needs_verification, true), "{needs_verification}");
+        }
     }
 }
