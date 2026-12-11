@@ -272,6 +272,11 @@ pub struct Caller {
     pub workspace: Option<String>,
     /// The web UI session the call came through (R3.35).
     pub web: Option<String>,
+    /// The call came from a paired device whose passkey verified it within
+    /// its window (R3.40, R3.29's part B): its answer is a person's.
+    pub device_verified: bool,
+    /// That device's person identity (R3.40).
+    pub device_identity_id: Option<String>,
 }
 
 /// Who a request's caller is, for the events it records and the rules that
@@ -283,6 +288,7 @@ pub(crate) fn caller_of(
     remote: Option<(String, String)>,
     workspace: Option<&WorkspaceRecord>,
     declared: Option<Actor>,
+    device: Option<&crate::remote::Device>,
 ) -> Caller {
     let (identity_id, _, session_id) =
         crate::lifecycle::identity_for(state, workspace, remote.as_ref());
@@ -295,7 +301,11 @@ pub(crate) fn caller_of(
         .as_deref()
         .and_then(|marked| oplog::unmark(marked).web)
         .map(str::to_owned);
-    let actor = if remote.is_some() {
+    // A verified device's call is a person's, as its comment writes are
+    // (R3.40): the token still records which phone it was.
+    let actor = if device.is_some_and(|device| device.verified) {
+        Actor::Human
+    } else if remote.is_some() {
         Actor::Agent
     } else {
         declared.unwrap_or(if plain.is_some() {
@@ -308,12 +318,18 @@ pub(crate) fn caller_of(
         actor: actor.as_str().to_owned(),
         agent: plain,
         marked_agent: agent,
-        identity_id,
+        // The device's identity, so its event names the person it was
+        // paired for (R3.29's part B).
+        identity_id: device
+            .map(|device| device.identity_id.clone())
+            .or(identity_id),
         person_identity_id,
         session_id,
         remote,
         workspace: workspace.map(|record| record.id.as_hex()),
         web,
+        device_verified: device.is_some_and(|device| device.verified),
+        device_identity_id: device.map(|device| device.identity_id.clone()),
     }
 }
 

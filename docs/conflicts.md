@@ -239,12 +239,12 @@ The assignment keeps its owner and its tier, so the page still says what policy 
 
 **What lets it go on.** Only a person:
 
-- an answer to the question, from the daemon's machine: a reply instruction with no agent and no remote token. That one act answers the question and lets the same resolver go on, as the same attempt;
+- an answer to the question, from the daemon's machine or a paired phone verified within the last ten minutes ([phone](phone.md)): a reply instruction with no agent, or the phone's, which is recorded as the person with its token (R3.40). That one act answers the question and lets the same resolver go on, as the same attempt;
 - `reef conflict allow`, which withdraws the unanswered question (`conflict_unblocked`);
 - a person's `reef conflict assign --to` or `--queue`;
 - `reef conflict take`.
 
-An agent's answer, or one through a remote token, is delivered as R3.32 delivers any answer and unblocks nothing; the escalating agent then sees `ask` and waits for a person instead of asking again. Withdrawing the question (`reef comment withdraw`), or its seven-day expiry, leaves the conflict blocked: only a person lifts a block. The agent cannot undo its own escalation.
+An agent's answer, or one through an unpaired remote token, is delivered as R3.32 delivers any answer and unblocks nothing; the escalating agent then sees `ask` and waits for a person instead of asking again. Withdrawing the question (`reef comment withdraw`), or its seven-day expiry, leaves the conflict blocked: only a person lifts a block. The agent cannot undo its own escalation.
 
 **Landing.** An escalated resolution needs a person's sign-off whatever the tier, because escalating means asking first. `change.resolutions[].escalated` says which resolutions those are, and `builtin:resolution`'s message names the question ([policy](policy.md#built-in-rules)).
 

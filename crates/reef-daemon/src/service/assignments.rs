@@ -265,7 +265,16 @@ pub(super) async fn claim(
     };
     crate::remote::rules::check_owned(remote_caller.as_ref(), &workspace)?;
     let which = named(state, &target, &request.assignment, Some(Named::QueueHead)).await?;
-    let caller = assign::caller_of(state, agent.clone(), remote, Some(&workspace), None);
+    let caller = assign::caller_of(
+        state,
+        agent.clone(),
+        remote,
+        Some(&workspace),
+        None,
+        remote_caller
+            .as_ref()
+            .and_then(|caller| caller.device.as_ref()),
+    );
     let outcome = assign::claim(
         state,
         &workspace,
@@ -362,6 +371,9 @@ pub(super) async fn release(
         remote,
         target.workspace.as_ref(),
         declared,
+        remote_caller
+            .as_ref()
+            .and_then(|caller| caller.device.as_ref()),
     );
     let outcome = assign::release(
         state,
@@ -418,6 +430,9 @@ pub(super) async fn assign(
         remote,
         target.workspace.as_ref(),
         declared,
+        remote_caller
+            .as_ref()
+            .and_then(|caller| caller.device.as_ref()),
     );
     let to = match &request.target {
         Some(v1::assign_conflict_request::Target::Workspace(text)) => {

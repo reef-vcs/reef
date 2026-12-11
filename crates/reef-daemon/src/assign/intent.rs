@@ -123,8 +123,10 @@ fn waiting_on(row: &AssignmentRow, help: &CommentRow) -> bool {
 /// back to its kept owner's live session, else the queue.
 ///
 /// Acts only when `help` is the question its assignment waits on and
-/// `caller` is a person on the daemon's machine. Anything else is delivered
-/// as R3.32 delivers an answer and unblocks nothing.
+/// `caller` is a person: on the daemon's machine, or a paired device
+/// verified within its window (R3.40, part B). Anything else, an agent's or
+/// an unpaired token's, is delivered as R3.32 delivers an answer and
+/// unblocks nothing.
 pub async fn answered(
     state: &Arc<AppState>,
     repo: RepoId,
@@ -132,7 +134,7 @@ pub async fn answered(
     answer_id: &str,
     caller: &Caller,
 ) -> Result<Option<Outcome>, AssignError> {
-    if !is_person(caller) {
+    if !is_person(caller) && !caller.device_verified {
         return Ok(None);
     }
     let mut unblocked = Vec::new();
@@ -146,7 +148,14 @@ pub async fn answered(
         }
         let now = Timestamp::now();
         let mut row = found;
-        super::tier::grant(&mut row, caller.person_identity_id.as_deref(), None, now);
+        // The go-ahead's identity is whoever gave it: the person on the
+        // machine, or the device's person.
+        let identity = if caller.device_verified {
+            caller.device_identity_id.as_deref()
+        } else {
+            caller.person_identity_id.as_deref()
+        };
+        super::tier::grant(&mut row, identity, None, now);
         row.intent.answer_id = Some(answer_id.to_owned());
         let (to, why, owner) = destination(state, &row, &Target::Allow, caller)?;
         let next = moved(&row, to, why, owner, now);

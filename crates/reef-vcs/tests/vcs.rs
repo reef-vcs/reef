@@ -6818,7 +6818,7 @@ async fn intent_escalation_cli() {
     assert!(!shown.contains("waiting for a person"), "{shown}");
     let again = run_in(
         &daemon,
-        &Path::new(&resolver.path),
+        Path::new(&resolver.path),
         &[
             "ask",
             &rebased,

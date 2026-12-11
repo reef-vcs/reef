@@ -37,6 +37,8 @@ use reef_daemon::testing::{
     SyntheticRepo, TestDaemon, WebConnector, no_automatic_snapshots, test_settings, web_connector,
 };
 use reef_evidence::session::Actor;
+use reef_evidence::webauthn::Algorithm;
+use reef_evidence::webauthn::testing::Authenticator;
 use reef_evidence::{Claim, Outcome as Verdict, TreeDigest};
 use reef_testing::synth::Preset;
 use serde_json::Map;
@@ -50,14 +52,24 @@ use tower::Layer as _;
 
 const OWNERS: &str = "version = 1\n[owners]\nidentities = [\"alice\"]\n";
 
+#[path = "common/device.rs"]
+mod device;
+
 async fn fixture(conflicts: &str) -> (TestDaemon, SyntheticRepo) {
+    fixture_with(conflicts, |_| {}).await
+}
+
+async fn fixture_with(
+    conflicts: &str,
+    configure: impl FnOnce(&mut reef_daemon::config::Config),
+) -> (TestDaemon, SyntheticRepo) {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
         no_automatic_snapshots(config);
         config.file.history.enabled = false;
-        // R3.29 test 11 answers through the remote listener.
-        config.file.remote.enabled = true;
-        "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
-        config.file.remote.names = vec!["localhost".to_owned()];
+        // R3.29 test 11 answers through the remote listener, and test 22
+        // pairs a phone at its origin (R3.40).
+        device::phone_daemon(config);
+        configure(config);
     })
     .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
@@ -1778,6 +1790,7 @@ async fn intent_an_escalation_the_row_outran_changes_nothing() {
             }),
             client_session: String::new(),
             web: false,
+            device: false,
         },
     )
     .await
@@ -2188,6 +2201,181 @@ async fn intent_an_escalated_resolution_needs_a_signoff() {
     assert_eq!(
         resolution_rule(client, &repo.id, &merged.commit_id).await,
         RuleStatus::NotApplicable
+    );
+    daemon.stop().await;
+}
+
+/// `status`'s Reef reason (R3.40's tests' shape), for a device's refusal.
+fn status_reason(status: &Status) -> String {
+    reef_api::error::detail(status)
+        .map(|detail| detail.reason)
+        .unwrap_or_default()
+}
+
+/// A paired device's answer through the listener: the first one whose gate
+/// and handler accept it.
+async fn device_answer(
+    phone: &device::Phone,
+    repo: &str,
+    revision: &str,
+    help: &str,
+) -> Result<v1::CreateCommentResponse, Status> {
+    phone
+        .call(
+            "/reef.api.v1.CommentService/CreateComment",
+            &CreateCommentRequest {
+                repo: repo.to_owned(),
+                revision: revision.to_owned(),
+                kind: CommentKind::Instruction.into(),
+                text: "Use 10.".to_owned(),
+                reply_to: help.to_owned(),
+                ..CreateCommentRequest::default()
+            },
+        )
+        .await
+}
+
+// Test 22 (part B): a paired phone verified within its window answers the
+// question, which is the go-ahead; its allow stays refused, a lapsed device
+// is refused before anything is written, and a write token's answer still
+// unblocks nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one escalation, then each answer to it"
+)]
+async fn intent_a_verified_devices_answer_lets_the_resolver_go_on() {
+    let (daemon, repo) = fixture_with("[conflicts]\ntier = \"land\"\n", |config| {
+        config.remote_limits.device_verification = Duration::from_millis(800);
+    })
+    .await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let addr = device::listening(&daemon).await;
+    let mut face_id = Authenticator::new(Algorithm::Es256);
+    let phone = device::verified_phone(client, addr, "iphone", &mut face_id).await;
+
+    // The device's answer is the go-ahead: the same resolver, as the same
+    // attempt, with the device's identity and token recorded.
+    let answered = device_answer(&phone, &repo.id, &open.commit_id, &asked.id)
+        .await
+        .unwrap();
+    let row = answered.assignment.as_ref().expect("the go-ahead");
+    assert_eq!(
+        (row.state(), row.reason()),
+        (State::Assigned, Reason::Allowed)
+    );
+    assert_eq!(row.owner.as_ref().unwrap().workspace_id, s.b.id);
+    assert_eq!(row.attempts, 1, "the same resolver is the same attempt");
+    let escalation = row.escalation.as_ref().unwrap();
+    assert_eq!(escalation.answer_id, answered.comment.as_ref().unwrap().id);
+    let events = events_of(client, &repo.id, &open.id).await;
+    let go_ahead = events.last().expect("the go-ahead's event");
+    assert_eq!(
+        (go_ahead.by_actor(), go_ahead.by_remote_token.as_str()),
+        (TransitionActor::Human, phone.token_id.as_str())
+    );
+    let device_identity = daemon
+        .handle
+        .state()
+        .db
+        .remote_tokens()
+        .unwrap()
+        .into_iter()
+        .find(|token| token.id == phone.token_id)
+        .and_then(|token| token.identity_id)
+        .expect("the device's token is linked to its person");
+    assert_eq!(row.go_ahead_identity_id, device_identity);
+    assert_eq!(go_ahead.by_identity_id, device_identity);
+
+    // The same device's allow is refused, and moves nothing: R3.40's gate
+    // refuses a device any AssignConflict.
+    let refused = phone
+        .call::<_, v1::AssignConflictResponse>(
+            "/reef.api.v1.ConflictService/AssignConflict",
+            &AssignConflictRequest {
+                repo: repo.id.clone(),
+                assignment: open.id.clone(),
+                target: Some(v1::assign_conflict_request::Target::Allow(true)),
+                actor: TransitionActor::Human.into(),
+                ..AssignConflictRequest::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        status_reason(&refused),
+        reef_api::error::REMOTE_ACCESS_DENIED
+    );
+    let after = the_one(client, &repo.id).await;
+    assert_eq!(
+        (after.state(), after.reason()),
+        (State::Assigned, Reason::Allowed)
+    );
+
+    // A write token's allow is the handler's refusal, still.
+    let remote = writer(&daemon, "alice").await;
+    let refused = remote
+        .assign_conflict(AssignConflictRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            target: Some(v1::assign_conflict_request::Target::Allow(true)),
+            actor: TransitionActor::Human.into(),
+            ..AssignConflictRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), reef_api::error::REMOTE_HUMAN_REQUIRED);
+
+    // Past the verification's window the gate refuses the answer before
+    // anything is written, and the conflict stays blocked.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let again = escalate(client, &repo.id, &s.b, &open.id).await;
+    let second = again.comment.clone().unwrap();
+    assert_eq!(
+        (
+            again.assignment.as_ref().unwrap().state(),
+            again.assignment.as_ref().unwrap().reason()
+        ),
+        (State::Blocked, Reason::Intent)
+    );
+    let refused = device_answer(&phone, &repo.id, &open.commit_id, &second.id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        status_reason(&refused),
+        reef_api::error::DEVICE_VERIFICATION_REQUIRED
+    );
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    assert_eq!(
+        help_of(client, &repo.id, &second.id).await.state(),
+        HelpState::Open
+    );
+
+    // Test 11 still holds: a linked write token's answer is no go-ahead.
+    let answered = remote
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            revision: open.commit_id.clone(),
+            kind: CommentKind::Instruction.into(),
+            text: "Use 10.".to_owned(),
+            reply_to: second.id.clone(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(answered.assignment.is_none(), "an unpaired token's answer");
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
     );
     daemon.stop().await;
 }

@@ -170,6 +170,9 @@ impl CommentService for CommentHandler {
         let (agent, remote) = caller(&request)?;
         let page = super::page_of(&request);
         let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
+        // A paired device's call, as the gate admitted it (R3.40): its answer
+        // is a person's, and its identity and token are recorded (R3.29).
+        let device_caller = super::remote_of(&request).and_then(|caller| caller.device.clone());
         let request = request.into_inner();
         let declared = crate::lifecycle::messages::actor_of(request.actor);
         crate::web::rules::check_comment(web, &request).map_err(status)?;
@@ -233,6 +236,7 @@ impl CommentService for CommentHandler {
             remote,
             target.workspace.as_ref(),
             declared,
+            device_caller.as_ref(),
         );
         let mut assignment = None;
         let escalated = outcome
