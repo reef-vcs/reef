@@ -595,6 +595,35 @@ async fn a_change_landed_in_substance_names_no_overlap() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_squash_onto_a_moved_destination_leaves_the_pair() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let a = create(client, &repo.id, "agent-a", None).await;
+    let b = create(client, &repo.id, "agent-b", None).await;
+    write(client, &a, "shared.txt", "a\n").await;
+    write(client, &b, "shared.txt", "b\n").await;
+    // Trunk moves with a commit that is not A's, then A's change is squashed
+    // onto the new tip: the trunk commit holding A's content also carries
+    // that other change, so its whole tree is not A's.
+    let on = base(client, &a).await;
+    let advanced = commit_outside(&repo.root, &on, &[("crates/other.txt", "x\n")], true);
+    commit_outside(&repo.root, &advanced, &[("shared.txt", "a\n")], true);
+    // The landed-tree match needs the change's whole tree, so A still names
+    // B, and the pair stands until A itself moves on.
+    let found = status(client, &a).await;
+    assert_eq!(overlap_workspace_ids(&found), [b.id.as_str()], "{found:?}");
+    assert_eq!(found.overlap_count, 1);
+    let by_inspect = inspect(client, &a).await;
+    assert_eq!(overlap_workspace_ids(&by_inspect), [b.id.as_str()]);
+    // A's own write moves it on; both still change the file.
+    write(client, &a, "shared.txt", "a2\n").await;
+    let after = status(client, &a).await;
+    assert_eq!(overlap_workspace_ids(&after), [b.id.as_str()], "{after:?}");
+    assert_eq!(after.overlap_count, 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_squash_merged_stack_does_not_overlap_after_trunk_edits_its_path() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;

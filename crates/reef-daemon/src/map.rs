@@ -1,7 +1,8 @@
 //! Where a repository's active workspaces are (R3.36, ADR 0113): their
 //! changed paths as areas and their overlaps, from one view, with the paths
 //! trunk changed in the last hour. Never snapshot: a workspace is as of its
-//! last recorded snapshot. One read loads each commit once (#515).
+//! last recorded snapshot. One read's overlap pass loads each commit once
+//! (#515).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

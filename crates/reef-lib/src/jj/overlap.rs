@@ -536,19 +536,11 @@ pub async fn find(
             found.overlaps.push(overlap_of(candidate, &shared));
         }
     }
-    // Its own line landed in substance: what it changes is on trunk.
+    // Its own line landed in substance: what it changes is on trunk. A
+    // count means the loop shared a path and so read the landed heads.
     if found.count > 0
-        && let Some(trunk) = &trunk
-        && mine_landed(
-            repo,
-            scope,
-            cache,
-            (&mine, &my_paths),
-            trunk,
-            landed,
-            should_stop,
-        )
-        .await?
+        && let Some(landed) = landed
+        && mine_landed(repo, cache, (&mine, &my_paths), landed).await?
     {
         return Ok(Found::default());
     }
@@ -590,26 +582,14 @@ async fn on_trunk(
 
 /// Whether `mine`, which changes its paths, landed in substance: its
 /// line's tip has a trunk tree, and the trunk commit with that tree changes
-/// every path it changes (#515). `landed` is what the candidate loop
-/// already read; the landed heads are read here when it read none.
+/// every path it changes (#515). `landed` is the candidate loop's read.
 async fn mine_landed(
     repo: &ReadonlyRepo,
-    scope: &RevsetScope<'_>,
     cache: &PathCache,
     mine: (&Commit, &ChangedPaths),
-    trunk: &revset::Trunk,
-    landed: Option<Arc<Vec<LandedHead>>>,
-    should_stop: &dyn Fn() -> bool,
+    landed: Arc<Vec<LandedHead>>,
 ) -> Result<bool, OverlapError> {
-    let heads = match landed {
-        Some(heads) => heads,
-        None => {
-            cache
-                .landed(repo, scope, &trunk.commit_id, should_stop)
-                .await?
-        }
-    };
-    candidate_landed(repo, cache, mine.0, mine.1, &heads).await
+    candidate_landed(repo, cache, mine.0, mine.1, &landed).await
 }
 
 /// The trees trunk's newest commits had, by tree, with every trunk commit
