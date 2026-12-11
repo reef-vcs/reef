@@ -1645,6 +1645,9 @@ pub(super) struct AskedForHelp<'a> {
 /// decision or something unclear, so a person's allow withdraws it.
 fn help_reason(given: Option<args::HelpReason>, blocked: bool) -> v1::HelpReason {
     match given {
+        // R3.29: an escalation says what it is, blocked or not, and
+        // `while_blocked` stays false for it.
+        Some(args::HelpReason::Intent) => v1::HelpReason::Intent,
         Some(args::HelpReason::Decision) => v1::HelpReason::Decision,
         Some(args::HelpReason::Unclear) => v1::HelpReason::Unclear,
         _ if blocked => v1::HelpReason::Conflict,

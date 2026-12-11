@@ -14,7 +14,7 @@
 
 use std::io::{self, Write};
 
-use reef_api::v1::{self, GetConflictRequest, ListConflictsRequest};
+use reef_api::v1::{self, GetCommentRequest, GetConflictRequest, ListConflictsRequest};
 use reef_client::json::{self, reverse_hex};
 use reef_policy::input::ConflictInput;
 use schemars::JsonSchema;
@@ -381,6 +381,34 @@ pub(crate) struct Conflict {
     /// `undone_operation`: what was undone under it (R3.26).
     #[serde(skip_serializing_if = "Option::is_none")]
     undone: Option<json::UndoneOperation>,
+    /// R3.29: the escalation's question and answer, in the asker's and the
+    /// person's own words. `show` only; agent text, never markup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<IntentShown>,
+}
+
+/// A resolver's escalation as `reef conflict show` prints it (R3.29): the
+/// question, and the answer that let it go on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct IntentShown {
+    /// The help request that is the question.
+    help_request_id: String,
+    /// Its question, or what is wrong when it asks none.
+    question: String,
+    /// The answer that let the resolver go on, and who wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<IntentAnswer>,
+}
+
+/// The answer to an escalation (R3.29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct IntentAnswer {
+    /// The instruction's id.
+    id: String,
+    /// Who wrote it.
+    by: Option<String>,
+    /// Its text.
+    text: String,
 }
 
 pub(crate) fn provenance_of(summary: &v1::ConflictSideProvenance) -> ConflictSideProvenance {
@@ -493,6 +521,7 @@ impl From<&v1::Conflict> for Conflict {
                 .as_ref()
                 .map(json::MissingDependency::from),
             undone: conflict.undone.as_ref().map(json::UndoneOperation::from),
+            intent: None,
         }
     }
 }
@@ -605,6 +634,11 @@ pub(crate) fn clean(text: &str) -> String {
     out
 }
 
+/// `text`'s first line, as an escalation prints it.
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
 fn short(id: &str) -> String {
     id.chars().take(ID_WIDTH).collect()
 }
@@ -695,6 +729,34 @@ impl Conflict {
             .map_or_else(|| format!("term {index}"), |t| term_name(t, &self.terms))
     }
 
+    /// One signal in words (R3.29): sides numbered as `reef conflict show`
+    /// numbers them, `term index / 2`.
+    fn signal_text(signal: &IntentSignal) -> String {
+        let side = |index: usize| {
+            signal
+                .terms
+                .get(index)
+                .map_or_else(|| "?".to_owned(), |term| (term / 2).to_string())
+        };
+        match (signal.kind.as_deref(), signal.hunk) {
+            (Some("assertions"), Some(hunk)) => format!(
+                "signal  sides {} and {} change the same assertion differently (hunk {hunk})",
+                side(0),
+                side(1)
+            ),
+            (_, Some(hunk)) => format!(
+                "signal  side {} removes what side {} changes (hunk {hunk})",
+                side(0),
+                side(1)
+            ),
+            (_, None) => format!(
+                "signal  side {} deletes the file side {} changes",
+                side(0),
+                side(1)
+            ),
+        }
+    }
+
     /// One file: its kind, each term's value, and its conflicted hunks.
     fn render_file(&self, file: &ConflictFile, w: &mut dyn Write) -> io::Result<()> {
         let inherited = if file.inherited { "  (inherited)" } else { "" };
@@ -721,6 +783,9 @@ impl Conflict {
                     ""
                 }
             )?;
+        }
+        for signal in &file.signals {
+            writeln!(w, "  {}", Self::signal_text(signal))?;
         }
         if file.binary {
             writeln!(w, "  (binary: no hunks)")?;
@@ -787,6 +852,62 @@ fn render_undone(
         }
     )?;
     writeln!(w, "  propose it again to clear this (reef propose)")
+}
+
+impl Conflict {
+    /// What a resolver applies to `assignment`, and the escalation's
+    /// question and answer (R3.29).
+    fn render_escalation(
+        &self,
+        assignment: &json::ConflictAssignment,
+        w: &mut dyn Write,
+    ) -> io::Result<()> {
+        // The test a resolver applies, while it is the one to resolve a
+        // tree conflict.
+        if assignment.state.as_deref() == Some("assigned") && self.kind.as_deref() == Some("tree") {
+            writeln!(
+                w,
+                "what or how  same behavior, different code: resolve it. Different behavior: a person decides, so ask first:"
+            )?;
+            writeln!(
+                w,
+                "             reef ask --reason intent --conflict {} --tried \"<what each side does>\" -m \"<the choice>\"",
+                assignment.id
+            )?;
+        }
+        let Some(escalation) = &assignment.escalation else {
+            return Ok(());
+        };
+        let question = self
+            .intent
+            .as_ref()
+            .map_or(String::new(), |intent| first_line(&intent.question));
+        writeln!(
+            w,
+            "escalated  {} by {}: {}  \"{}\"",
+            escalation.escalated_at.as_deref().unwrap_or("-"),
+            clean(&escalation.agent),
+            escalation.help_request_id,
+            clean(&question)
+        )?;
+        match (
+            self.intent
+                .as_ref()
+                .and_then(|intent| intent.answer.as_ref()),
+            &escalation.answer_id,
+        ) {
+            (Some(answer), _) => writeln!(
+                w,
+                "answered   {} by {}: \"{}\"",
+                answer.id,
+                clean(answer.by.as_deref().unwrap_or("a person")),
+                clean(&first_line(&answer.text))
+            )?,
+            (None, Some(answer_id)) => writeln!(w, "answered   {answer_id}")?,
+            (None, None) => {}
+        }
+        Ok(())
+    }
 }
 
 impl TextRender for Conflict {
@@ -866,6 +987,7 @@ impl TextRender for Conflict {
                 super::conflict_assign::resolver_text(assignment),
                 assignment.id
             )?;
+            self.render_escalation(assignment, w)?;
         }
         for file in &self.files {
             self.render_file(file, w)?;
@@ -876,6 +998,12 @@ impl TextRender for Conflict {
                 "({} of {} conflicted files shown)",
                 self.files.len(),
                 self.files_total
+            )?;
+        }
+        if self.files.iter().any(|file| !file.signals.is_empty()) {
+            writeln!(
+                w,
+                "signals are found by line pattern; they suggest where to look and never decide"
             )?;
         }
         writeln!(
@@ -1015,8 +1143,58 @@ async fn show(ctx: &Ctx, args: ShowArgs) -> Result<(), CliError> {
             .map_err(|_| super::repo::missing("policy input"))?;
         return ctx.out.object_with(&input, |input| input);
     }
-    let shown = Conflict::from(&conflict);
+    let mut shown = Conflict::from(&conflict);
+    shown.intent = escalation_texts(ctx, &scope.repo_id, &shown).await?;
     ctx.out.object_with(&shown, BriefConflict::from)
+}
+
+/// R3.29: the escalation's question and answer, each one `GetComment`,
+/// rendered as data. `None` when the conflict was never escalated.
+async fn escalation_texts(
+    ctx: &Ctx,
+    repo: &str,
+    conflict: &Conflict,
+) -> Result<Option<IntentShown>, CliError> {
+    let Some(escalation) = conflict
+        .assignment
+        .as_ref()
+        .and_then(|assignment| assignment.escalation.as_ref())
+    else {
+        return Ok(None);
+    };
+    let read = |id: String| {
+        let repo = repo.to_owned();
+        let client = &ctx.client;
+        ctx.call(Box::pin(client.get_comment(GetCommentRequest { repo, id })))
+    };
+    let question = read(escalation.help_request_id.clone()).await?;
+    let comment = question.comment.unwrap_or_default();
+    let asked = comment
+        .help
+        .as_ref()
+        .map(|help| help.question.clone())
+        .filter(|question| !question.trim().is_empty())
+        .unwrap_or_else(|| comment.text.clone());
+    let answer = match escalation.answer_id.clone() {
+        None => None,
+        Some(answer_id) => {
+            let answered = read(answer_id).await?;
+            answered.comment.map(|comment| IntentAnswer {
+                id: comment.id.clone(),
+                by: comment
+                    .author
+                    .as_ref()
+                    .map(|author| author.agent.clone())
+                    .filter(|agent| !agent.is_empty()),
+                text: comment.text.clone(),
+            })
+        }
+    };
+    Ok(Some(IntentShown {
+        help_request_id: escalation.help_request_id.clone(),
+        question: asked,
+        answer,
+    }))
 }
 
 #[cfg(test)]

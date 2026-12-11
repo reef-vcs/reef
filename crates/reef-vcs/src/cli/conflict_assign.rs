@@ -347,6 +347,20 @@ fn render_assignment(row: &ConflictAssignment, w: &mut dyn Write) -> io::Result<
     if let Some(at) = &row.go_ahead_at {
         writeln!(w, "  go-ahead  {at}")?;
     }
+    if let Some(escalation) = &row.escalation {
+        writeln!(
+            w,
+            "  escalated {} times; last {} by {} ({})",
+            escalation.escalations,
+            escalation.escalated_at.as_deref().unwrap_or("-"),
+            clean(&escalation.agent),
+            escalation.help_request_id
+        )?;
+        match &escalation.answer_id {
+            Some(answer) => writeln!(w, "  answered  by {answer}")?,
+            None => writeln!(w, "  waiting for a person")?,
+        }
+    }
     if row.state.as_deref() == Some("blocked") {
         writeln!(
             w,

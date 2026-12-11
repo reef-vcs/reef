@@ -464,9 +464,9 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             let files = files(ws.conflicted_path_count);
             (
                 format!(
-                    "Its change has conflicts in {files}; `reef conflict show` shows each side. Edit the files to resolve them; a snapshot records the result."
+                    "Its change has conflicts in {files}; `reef conflict show --hunks` shows each side, who wrote it and for which task. If the sides want different behavior (a value, a rule, what a test expects, whether code should exist), that is a person's decision: do not pick one, ask with `reef ask --reason intent --tried \"<what each side does>\" -m \"<the choice to make>\"`. If one result can give both sides what they wanted, edit the files to combine them; a snapshot records the result."
                 ),
-                argv(&["reef", "conflict", "show"]),
+                argv(&["reef", "conflict", "show", "--hunks"]),
             )
         }
         ("active", "active" | "in_grace") if behind_and_rebase_fits(ws) => {
@@ -507,6 +507,29 @@ fn ask_advice(ws: &Workspace) -> (String, Vec<String>) {
     let argv =
         |words: &[&str]| -> Vec<String> { words.iter().map(|word| (*word).to_owned()).collect() };
     let change = &ws.change_id_reverse_hex;
+    // R3.29: an escalation waits for a person, and asking again is no use:
+    // the question is already there.
+    if ws.conflict_block_reason.as_deref() == Some("intent") {
+        let asked = ws.help_request_id.as_deref().unwrap_or("its question");
+        return (
+            format!(
+                "Its change's conflict waits for a person: you asked what to build ({asked}) and no person has let you go on. Do not edit the conflicted files. A person answers it, or runs `reef conflict allow {change}`, or takes it over. Wait for its assignment to change, at most {WAIT_FOR_SECONDS} s, then run `reef here` again."
+            ),
+            argv(&[
+                "reef",
+                "op",
+                "watch",
+                "--kind",
+                "conflict-assignment",
+                "--change",
+                change,
+                "--count",
+                "1",
+                "--for",
+                WAIT_FOR_SECONDS,
+            ]),
+        );
+    }
     if let Some(asked) = &ws.help_request_id {
         return (
             format!(
@@ -1133,7 +1156,7 @@ mod tests {
                 Step::Resolve,
                 State::Draft,
                 false,
-                &["reef", "conflict", "show"],
+                &["reef", "conflict", "show", "--hunks"],
                 "conflicts in 2 files",
             ),
             (
@@ -1397,7 +1420,7 @@ mod tests {
         conflicted.behind_trunk = Some(4);
         assert_eq!(
             advise_with_disk(&conflicted, false, false, None).1,
-            ["reef", "conflict", "show"]
+            ["reef", "conflict", "show", "--hunks"]
         );
         for (step, state) in [
             (Step::Land, State::Proposed),
@@ -1775,5 +1798,30 @@ mod tests {
         ws.path = temp.path().display().to_string();
         ws.disk = missing;
         assert_eq!(advise_with_disk(&ws, false, false, None).1[0], "uv");
+    }
+
+    /// R3.29 test 18: the resolve hint carries the what-or-how test.
+    #[test]
+    fn the_resolve_hint_names_the_escalation() {
+        let ws = stepped(v1::ChangeStep::Resolve, v1::LifecycleState::Draft, false);
+        let (hint, next) = advise(&ws, false, false);
+        assert!(hint.contains("reef ask --reason intent"), "{hint}");
+        assert!(hint.contains("different behavior"), "{hint}");
+        assert!(hint.contains("a snapshot records the result"), "{hint}");
+        assert_eq!(next, ["reef", "conflict", "show", "--hunks"]);
+    }
+
+    /// R3.29 test 18: an escalation waits, and never suggests asking again.
+    #[test]
+    fn an_escalation_waits_and_never_asks_again() {
+        let mut ws = stepped(v1::ChangeStep::Ask, v1::LifecycleState::Draft, false);
+        ws.conflict_block_reason = Some("intent".to_owned());
+        ws.help_request_id = Some("cmt_0123456789abcdef".to_owned());
+        let (hint, next) = advise(&ws, false, false);
+        assert!(hint.contains("asked what to build"), "{hint}");
+        assert!(hint.contains("cmt_0123456789abcdef"), "{hint}");
+        assert!(!hint.contains("reef ask"), "{hint}");
+        assert_eq!(next[..4], ["reef", "op", "watch", "--kind"]);
+        assert_eq!(next[4], "conflict-assignment");
     }
 }

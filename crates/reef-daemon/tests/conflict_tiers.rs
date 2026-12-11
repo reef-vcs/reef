@@ -1990,3 +1990,38 @@ async fn intent_a_remote_answer_does_not_unblock() {
     );
     daemon.stop().await;
 }
+
+// Test 14: withdrawing the question, or letting it expire, never lifts the
+// block: only a person does.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_withdrawing_the_question_keeps_the_block() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    client
+        .withdraw_help_request(v1::WithdrawHelpRequestRequest {
+            repo: repo.id.clone(),
+            workspace: s.b.id.clone(),
+            id: asked.id.clone(),
+            summary: "I will choose myself.".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        help_of(client, &repo.id, &asked.id).await.state(),
+        HelpState::Withdrawn
+    );
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    let ws = read_workspace(client, &s.b).await;
+    assert_eq!(ws.step(), ChangeStep::Ask);
+    assert_eq!(ws.conflict_block_reason(), Reason::Intent);
+    assert_eq!(ws.help_request_id, asked.id);
+    daemon.stop().await;
+}
