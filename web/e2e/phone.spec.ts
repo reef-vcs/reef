@@ -264,7 +264,10 @@ test("a paired phone reads, decides once verified, and ends when told", async ({
       // No passkey at the phone's address yet: Accept says so; Decline is a
       // decision a verification covers (R3.40).
       await expect(page.getByRole("button", { name: "Accept" })).toBeDisabled();
-      await expect(page.locator(".decide-why")).toContainText("no passkey for this address");
+      // WebKitGTK, Linux CI's WebKit, has no passkey support at all.
+      await expect(page.locator(".decide-why")).toContainText(
+        /no passkey for this address|no passkey support/,
+      );
       await expect(page.getByRole("button", { name: "Decline" })).toBeEnabled();
       await noSidewaysScroll(page, "a proposal on a paired phone");
     });

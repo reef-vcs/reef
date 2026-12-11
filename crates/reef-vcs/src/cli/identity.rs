@@ -105,7 +105,7 @@ enum PasskeyCommand {
         #[arg(long)]
         print_url: bool,
     },
-    /// Approve, or decline, a passkey a paired phone asked to add, when the identity has none on this machine.
+    /// Approve or decline a paired phone's passkey, with the digits the phone shows.
     #[command(
         after_help = "Example: reef identity passkey approve pkr_0123456789abcdef --code 284602\n`reef identity passkey list` shows the phones waiting; approve only with the digits the phone shows."
     )]
