@@ -45,18 +45,17 @@ pub(crate) struct AskArgs {
     /// The question for a person.
     #[arg(long, value_name = "TEXT")]
     question: Option<String>,
-    /// Why: a person's decision, the change's conflict, blocked (access, a
-    /// credential, the environment), an unclear task, whether the conflict's
-    /// sides want different behavior, or other.
-    #[arg(long, value_enum, default_value = "other")]
+    /// Why: a decision, the conflict, blocked, unclear, intent (the conflict's
+    /// sides want different behavior, which asks and blocks the conflict until
+    /// a person answers), or other.
+    #[arg(long, value_enum, default_value = "other", hide_possible_values = true)]
     reason: ReasonArg,
     /// With --reason conflict or intent: the assignment (asg_…) or conflict
-    /// (cfl_…) it is about [default: the change's conflict].
+    /// (cfl_…) [default: the change's conflict].
     #[arg(long, value_name = "ID")]
     conflict: Option<String>,
     /// With --reason conflict: ask only while the conflict waits for a
-    /// person; refused once someone allowed or took it (`reef here` says
-    /// what next).
+    /// person; refused once someone allowed or took it.
     #[arg(long)]
     while_blocked: bool,
     /// The file it is about, repository-relative.

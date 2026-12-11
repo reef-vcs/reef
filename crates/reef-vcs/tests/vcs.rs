@@ -6628,7 +6628,10 @@ async fn intent_escalation_cli() {
         "{text}"
     );
 
-    // `--while-blocked` says nothing about an escalation: a usage error.
+    // `--help-all` lists the reason, and `--while-blocked` says nothing about
+    // an escalation: a usage error.
+    let all = stdout(&run_in(&daemon, &root, &["ask", "--help-all"]).await);
+    assert!(all.contains("intent"), "{all}");
     let refused = run_in(
         &daemon,
         Path::new(&resolver.path),
