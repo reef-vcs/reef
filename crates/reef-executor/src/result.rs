@@ -43,6 +43,9 @@ pub struct CheckRun {
     /// Its declared report, copied out of the tree (R3.22): the copy, or
     /// why there is none; `None` when it declares no report.
     pub report: Option<Result<PathBuf, String>>,
+    /// Processes carrying the check's mark that the executor could not end
+    /// ([`crate::run::sweep_marked`]).
+    pub survivors: usize,
 }
 
 impl CheckRun {
@@ -277,6 +280,7 @@ mod tests {
             artifacts: Vec::new(),
             notes: Vec::new(),
             report: None,
+            survivors: 0,
         }
     }
 

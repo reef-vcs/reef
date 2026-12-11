@@ -101,11 +101,21 @@ pub fn take_work_dir(work: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, Er
     // `--die-with-parent` is the Linux answer.
     let survivors = crate::run::sweep_marked(&crate::sandbox::Mark::for_work_dir(work));
     if survivors > 0 {
-        tracing::warn!(
+        // The docs promise the executor stops rather than run a check beside
+        // processes it cannot end.
+        tracing::error!(
             dir = %work.display(),
             survivors,
-            "processes of a crashed run's checks survived the sweep"
+            "processes of a crashed run's checks survived the sweep; refusing to start"
         );
+        return Err(Error::SandboxUnavailable {
+            message: format!(
+                "{} holds {survivors} process(es) from a crashed run that the sweep could not end",
+                work.display()
+            ),
+            hint: "Stop them by hand, then start the executor again; it will not run a check beside them."
+                .to_owned(),
+        });
     }
     let jobs = work.join("jobs");
     if let Ok(entries) = std::fs::read_dir(&jobs) {

@@ -557,6 +557,18 @@ pub(crate) struct Runner<'a> {
     pub(crate) serial: usize,
 }
 
+/// Why a check's run ends the job: processes its sandbox left that the sweep
+/// could not end must not run beside the next check, which is what returning
+/// this before the stale and stop checks buys.
+fn sweep_failure(run: &CheckRun, planned: &Planned) -> Option<Step> {
+    (run.survivors > 0).then(|| {
+        Step::Failed(format!(
+            "processes of {} survived the executor's sweep",
+            planned.check.name
+        ))
+    })
+}
+
 impl Runner<'_> {
     /// Runs `checks` on `side`, in order: the runs, and whether the wall
     /// time ran out during the last. `Err` is the step the job ends at: the
@@ -600,6 +612,9 @@ impl Runner<'_> {
             ))
             .await
             .map_err(|error| Step::Failed(format!("running {}: {error}", planned.check.name)))?;
+            if let Some(step) = sweep_failure(&run, planned) {
+                return Err(step);
+            }
             let run = match stale {
                 Some(why) => {
                     let why = format!("the file at its report path could not be removed: {why}");
@@ -862,6 +877,7 @@ async fn run_check(
     };
     Ok(CheckRun {
         planned: planned.clone(),
+        survivors: ran.survivors,
         ran,
         started,
         finished,
@@ -1486,6 +1502,58 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::run::Ran;
+
+    // ADR 0115: a check whose sandbox left processes the sweep could not
+    // end fails the job with its name, before the next check starts; a clean
+    // run goes on.
+    #[test]
+    fn a_surviving_process_ends_the_job_before_the_next_check() {
+        let config = Config::parse(
+            "[[check]]\nname = \"escape\"\nkind = \"test\"\nrun = [\"x\"]\n",
+            None,
+        )
+        .unwrap();
+        let planned = Planned {
+            check: Arc::new(config.checks[0].clone()),
+            argv: vec!["x".into()],
+            network: crate::config::Network::None,
+            lowered_from: None,
+        };
+        let now = SystemTime::now();
+        let run = CheckRun {
+            planned: planned.clone(),
+            ran: Ran {
+                ended: Ended::Exited(0),
+                wall: Duration::ZERO,
+                cpu: Duration::ZERO,
+                logged: 0,
+                dropped: 0,
+                survivors: 2,
+            },
+            started: now,
+            finished: now,
+            artifacts: Vec::new(),
+            notes: Vec::new(),
+            report: None,
+            survivors: 2,
+        };
+        let Some(Step::Failed(message)) = sweep_failure(&run, &planned) else {
+            panic!("a surviving process is not a failed step");
+        };
+        assert!(
+            message.contains("processes of escape survived the executor's sweep"),
+            "{message}"
+        );
+        let clean = CheckRun {
+            survivors: 0,
+            ..run
+        };
+        assert!(
+            sweep_failure(&clean, &planned).is_none(),
+            "a clean run goes on"
+        );
+    }
 
     #[test]
     fn every_phase_is_one_the_daemon_takes() {
