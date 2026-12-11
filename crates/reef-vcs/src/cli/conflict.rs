@@ -1181,11 +1181,12 @@ async fn escalation_texts(
             let answered = read(answer_id).await?;
             answered.comment.map(|comment| IntentAnswer {
                 id: comment.id.clone(),
-                by: comment
-                    .author
-                    .as_ref()
-                    .map(|author| author.agent.clone())
-                    .filter(|agent| !agent.is_empty()),
+                by: comment.author.as_ref().and_then(|author| {
+                    [&author.agent, &author.identity]
+                        .into_iter()
+                        .find(|who| !who.is_empty())
+                        .cloned()
+                }),
                 text: comment.text.clone(),
             })
         }
