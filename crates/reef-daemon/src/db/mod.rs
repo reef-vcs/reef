@@ -1150,7 +1150,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reef.sqlite3");
         let conn = Connection::open(&path).unwrap();
-        for (index, (name, sql)) in MIGRATIONS[..MIGRATIONS.len() - 1].iter().enumerate() {
+        // Everything before this ticket's migration, whatever landed after it
+        // by number: the row must exist without the intent columns.
+        let before_intent = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0047_intent_escalation")
+            .expect("the intent migration");
+        for (index, (name, sql)) in MIGRATIONS[..before_intent].iter().enumerate() {
             conn.execute_batch(sql).unwrap();
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES (?1, '0')",
@@ -1176,6 +1182,17 @@ mod tests {
             [record.id],
         )
         .unwrap();
+        // The row is in a table without the intent columns: what the next
+        // open adds is what the test reads.
+        let columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('conflict_assignments')
+                 WHERE name = 'intent_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0, "no intent columns before 0047");
         drop(conn);
 
         let db = Db::open(&path).unwrap();
