@@ -18,11 +18,11 @@ The inbox is where a person running a fleet of agents sees what needs them. It i
 | A workspace that needs attention | Its watch failed, its final snapshot failed, a store is missing | Open the workspace |
 | Your instruction | It waits for your Confirm after its estimate | Open the proposal and Confirm or Cancel |
 
-**Watching** holds what is in flight: every other open proposal, with where the automatic service has it (a failed check or a rule its agent fixes is here, since the daemon tells the agent; so is a proposal held by its agent's or the repository's spent budget, which reopens by itself), and every instruction pending, delivered or running.
+**Watching** holds what is in flight: every other open proposal, with where the automatic service has it (a failed check or a rule its agent fixes is here, since the daemon tells the agent; so is a proposal held by its agent's or the repository's spent budget, which reopens by itself), every instruction pending, delivered or running, and every pair of active workspaces whose changes change the same file, as the map's ["Same files"](map.md#same-files) names them, linking to the map at their first shared file; a pair is not announced.
 
 **Landed since you last looked** is a digest per repository: how many changes landed, who proposed them, and the newest ten. It counts from your mark, or with none, from a day ago.
 
-Each item has a stable key (`proposal:<repo>:<change>`, `help:<repo>:<comment>`, and so on), the same whatever bucket it is in. `/repos/<repo>/items/<key>` in the web UI opens the item where it is decided: a proposal's page, or a help request's answer, open in the inbox.
+Each item has a stable key (`proposal:<repo>:<change>`, `help:<repo>:<comment>`, `overlap:<repo>:<workspace>-<workspace>`, and so on), the same whatever bucket it is in. A pair's key is its two workspace ids, so it stays while the pair does. `/repos/<repo>/items/<key>` in the web UI opens the item where it is decided: a proposal's page, or a help request's answer, open in the inbox.
 
 ## What is news
 
@@ -30,7 +30,7 @@ Each needs-you-now item carries a **raise** (`raised`), the daemon's number for 
 
 ## Live, and held in place
 
-The daemon keeps the inbox current while anyone watches it, and streams its changes (`WatchInbox`, [ADR 0091](adr/0091-watching-the-inbox.md)). It reads a repository's inbox again when an operation that can change it is recorded (a comment, a transition, a landing, a conflict assignment, a workspace created or released, another jj client's operation) and when a proposal's automatic status or a workspace's attention changes (presence kinds `automatic` and `attention`), each repository on its own, one read of it at a time, and spaced by what the reads cost. A repository registered while the page is open shows on it too. Nothing reorders under your cursor: new items wait behind a count in their bucket's header until you press **Show**, and an item that leaves (answered, signed off, landed) keeps its row, dimmed, until then. The browser tab's title carries the needs-you-now count.
+The daemon keeps the inbox current while anyone watches it, and streams its changes (`WatchInbox`, [ADR 0091](adr/0091-watching-the-inbox.md)). It reads a repository's inbox again when an operation that can change it is recorded (a comment, a transition, a landing, a conflict assignment, a workspace created or released, another jj client's operation, a snapshot or file edit, which can start or end a pair, within 5 seconds) and when a proposal's automatic status or a workspace's attention changes (presence kinds `automatic` and `attention`), each repository on its own, one read of it at a time, and spaced by what the reads cost. A repository registered while the page is open shows on it too. Nothing reorders under your cursor: new items wait behind a count in their bucket's header until you press **Show**, and an item that leaves (answered, signed off, landed) keeps its row, dimmed, until then. The browser tab's title carries the needs-you-now count.
 
 ## Since you last looked
 
@@ -60,7 +60,8 @@ To tell news from what it has handled, a client keeps the largest `raised_throug
 
 ## Limits
 
-- Each bucket lists at most 200 items per repository, newest first; the total counts every one.
+- Each bucket lists at most 200 items per repository, newest first, except that a pair lists ahead of the other items, ties by key; a pair's time is when the overlap could have begun, and the total counts every one.
+- At most 20 pairs per repository, the longest-standing, among the 200 most recently written active workspaces; the map counts every pair.
 - A repository that fails to read shows what it showed last, with a notice, until it reads again; the daemon retries it after 1 second, doubling to a minute.
 - A proposal under `[landing] checks = "proposal"` without `automatic` has status off, so a sign-off it waits for shows under watching.
 - A daemon restart judges every proposal again: until the first judgment, a proposal reads from its lifecycle (in review, or returned), so a sign-off shows under watching for a moment. Raises stay, and a proposal with no number reads 0 until judged, so nothing is announced again.

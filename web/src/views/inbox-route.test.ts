@@ -22,6 +22,28 @@ function item(
 }
 
 describe("targetOf", () => {
+  it("opens a pair at the map, at its first shared file", () => {
+    expect(
+      targetOf(
+        create(InboxItemSchema, {
+          ...item({
+            case: "overlap",
+            value: { paths: ["src/lib.rs"], pathCount: 1 },
+          }),
+          reason: InboxReason.OVERLAP,
+        }),
+      ),
+    ).toBe(`/repos/${REPO}/map?sel=src%2Flib.rs`);
+    expect(
+      targetOf(
+        create(InboxItemSchema, {
+          ...item({ case: "overlap", value: { paths: [], pathCount: 0 } }),
+          reason: InboxReason.OVERLAP,
+        }),
+      ),
+    ).toBe(`/repos/${REPO}/map`);
+  });
+
   it("opens a conflict at its page, and the others where they were", () => {
     expect(
       targetOf(

@@ -180,3 +180,31 @@ test("the inbox: a help request answered in place, a sign-off asked for, a diges
     await expect(needs(page).getByRole("link", { name: "Add the answer" })).toBeVisible();
   });
 });
+
+test("the inbox watches two workspaces on one file, and lets them go", async ({ page, reef }) => {
+  const [a, b] = reef.workspaces;
+  if (!a || !b) throw new Error("setup made two workspaces");
+  await reef.edit(a, { "shared.txt": "a\n" });
+  await reef.edit(b, { "shared.txt": "b\n" });
+
+  const session = await reef.session();
+  await page.goto(session.sessionUrl);
+  const watching = page.getByRole("region", { name: "Watching" });
+  const row = watching.getByRole("listitem").filter({ hasText: "shared.txt" });
+  await expect(row).toContainText(a.id.slice(0, 8), { timeout: 10_000 });
+  await expect(row).toContainText(b.id.slice(0, 8), { timeout: 10_000 });
+
+  await row.getByRole("link").click();
+  await expect(page.getByRole("region", { name: "Same files" })).toBeVisible();
+  await expect(page).toHaveURL(/sel=shared\.txt/);
+
+  await page.goBack();
+  await reef.unlink(b, "shared.txt");
+  await reef.reef(["ws", "snapshot", b.id]);
+  await expect(row).toContainText("No longer sharing files", { timeout: 10_000 });
+
+  await page.reload();
+  await expect(watching.getByRole("listitem").filter({ hasText: "shared.txt" })).toHaveCount(0, {
+    timeout: 10_000,
+  });
+});

@@ -4,22 +4,25 @@
 //! last recorded snapshot. One read's overlap pass loads each commit once
 //! (#515).
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_api::v1;
 use reef_lib::jj::diff;
 use reef_lib::jj::oplog::op_id_of;
-use reef_lib::jj::overlap::{self, ChangedPaths, Commits, Found, MAX_CHANGED_PATHS, OverlapError};
+use reef_lib::jj::overlap::{
+    self, ChangedPaths, Commits, Found, MAX_CHANGED_PATHS, MAX_LISTED_PATHS, OverlapError,
+};
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::{self, CommitIdHex, ReadonlyRepo};
 use tonic::Status;
 
 use crate::daemon::AppState;
 use crate::error::status;
-use crate::model::{RepoId, WorkspaceId, WorkspaceRecord};
+use crate::model::{RepoId, Timestamp, WorkspaceId, WorkspaceRecord};
 use crate::overlap::{active, find_with, messages_all};
 use crate::read::Stop;
 use crate::service::convert::system_timestamp;
@@ -33,6 +36,8 @@ pub(crate) const MAX_MAP_WORKSPACES: usize = 200;
 pub(crate) const LANDED_WINDOW: Duration = Duration::from_hours(1);
 /// Trunk commits the landed walk reads at most.
 pub(crate) const MAX_LANDED_COMMITS: usize = 200;
+/// Pairs the inbox lists per repository at most (#515, decision 3).
+pub(crate) const MAX_INBOX_PAIRS: usize = 20;
 
 /// `paths` (in jj's path order, every one under `dir`) as at most `max`
 /// areas, in that order with consecutive equal areas merged: each path
@@ -133,6 +138,7 @@ fn under_paths<'a>(paths: &'a ChangedPaths, dir: Option<&str>) -> Vec<&'a str> {
 }
 
 /// One active workspace read for the map, before its areas and overlaps.
+#[derive(Clone)]
 struct Listed {
     record: WorkspaceRecord,
     change_id: String,
@@ -158,6 +164,145 @@ impl Newest for Listed {
     fn workspace_id(&self) -> WorkspaceId {
         self.record.id
     }
+}
+
+/// One side of a pair: an active workspace and its change in the view read.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Side {
+    /// The workspace, as `ListWorkspaces` holds it.
+    pub record: WorkspaceRecord,
+    /// Its change, in hex, as the view holds its working copy.
+    pub change_id: String,
+}
+
+/// Two active workspaces whose changes change the same files (#515): the
+/// pair the map's "Same files" names, a listed workspace's active overlap
+/// with another listed workspace, whichever side's list names the other.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pair {
+    /// The side with the smaller workspace id.
+    pub first: Side,
+    /// The other side.
+    pub second: Side,
+    /// The paths either side's overlap lists, in string order, at most
+    /// [`MAX_LISTED_PATHS`].
+    pub paths: Vec<String>,
+    /// At least the larger of the two overlaps' `path_count`, and at least
+    /// the merged paths' number before the cut.
+    pub path_count: u32,
+}
+
+impl Pair {
+    /// `<first id>-<second id>`: the item key's object id.
+    pub(crate) fn id(&self) -> String {
+        format!("{}-{}", self.first.record.id, self.second.record.id)
+    }
+
+    /// When the newer of the two workspaces was created. The overlap began
+    /// after it, and nothing records when (no write, #515). Stable while
+    /// the pair stays open.
+    pub(crate) fn since(&self) -> Timestamp {
+        self.first
+            .record
+            .created_at
+            .max(self.second.record.created_at)
+    }
+
+    /// The pair as the wire carries it.
+    pub(crate) fn message(&self) -> v1::WorkspaceOverlap {
+        v1::WorkspaceOverlap {
+            first: Some(side_message(&self.first)),
+            second: Some(side_message(&self.second)),
+            paths: self.paths.clone(),
+            path_count: self.path_count,
+        }
+    }
+}
+
+/// One side as the wire carries it.
+fn side_message(side: &Side) -> v1::OverlapWorkspace {
+    v1::OverlapWorkspace {
+        workspace_id: side.record.id.as_hex(),
+        owner: side.record.owner.clone(),
+        purpose: side.record.purpose.clone(),
+        change_id: side.change_id.clone(),
+    }
+}
+
+/// What the two directions' overlaps of one pair add up to.
+#[derive(Default)]
+struct Gathered {
+    /// The merged paths, in string order.
+    paths: BTreeSet<String>,
+    /// The larger `path_count` either direction gave.
+    count: u32,
+}
+
+/// The pairs among `listed`: for each listed workspace W and each overlap
+/// O of W with `O.active` and `O.workspace_id` another listed workspace P,
+/// one pair {W, P}, its paths both directions' merged in string order and
+/// cut at [`MAX_LISTED_PATHS`], its count as [`Pair::path_count`] says.
+/// Pure.
+fn pair_up(listed: &[Listed], overlaps: &[(Vec<v1::Overlap>, u32)]) -> Vec<Pair> {
+    let index: HashMap<WorkspaceId, usize> = listed
+        .iter()
+        .enumerate()
+        .map(|(at, entry)| (entry.record.id, at))
+        .collect();
+    let mut found: BTreeMap<(WorkspaceId, WorkspaceId), Gathered> = BTreeMap::new();
+    for (at, (entry, (list, _))) in listed.iter().zip(overlaps).enumerate() {
+        let mine = entry.record.id;
+        for overlap in list {
+            if !overlap.active {
+                continue;
+            }
+            let Ok(other) = overlap.workspace_id.parse::<WorkspaceId>() else {
+                continue;
+            };
+            let Some(&peer) = index.get(&other) else {
+                continue;
+            };
+            if peer == at {
+                continue;
+            }
+            let (low, high) = if mine < other { (at, peer) } else { (peer, at) };
+            let key = (listed[low].record.id, listed[high].record.id);
+            let gathered = found.entry(key).or_default();
+            for path in &overlap.paths {
+                gathered.paths.insert(path.clone());
+            }
+            gathered.count = gathered.count.max(overlap.path_count);
+        }
+    }
+    found
+        .into_iter()
+        .map(|((low, high), gathered)| {
+            let merged = u32::try_from(gathered.paths.len()).unwrap_or(u32::MAX);
+            let first = &listed[index[&low]];
+            let second = &listed[index[&high]];
+            Pair {
+                first: Side {
+                    record: first.record.clone(),
+                    change_id: first.change_id.clone(),
+                },
+                second: Side {
+                    record: second.record.clone(),
+                    change_id: second.change_id.clone(),
+                },
+                paths: gathered.paths.into_iter().take(MAX_LISTED_PATHS).collect(),
+                path_count: merged.max(gathered.count),
+            }
+        })
+        .collect()
+}
+
+/// The `max` longest-standing of `pairs`: oldest `since` first, ties by
+/// `id` (decision 3).
+fn longest_standing(pairs: Vec<Pair>, max: usize) -> Vec<Pair> {
+    let mut pairs = pairs;
+    pairs.sort_by(|a, b| a.since().cmp(&b.since()).then_with(|| a.id().cmp(&b.id())));
+    pairs.truncate(max);
+    pairs
 }
 
 /// `entries` newest `written_at` first, ties by workspace id, the first
@@ -235,7 +380,7 @@ impl LandedCache {
             return None;
         }
         #[cfg(any(test, feature = "testing"))]
-        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.hits.fetch_add(1, Ordering::Relaxed);
         Some(Arc::clone(&held.paths))
     }
 
@@ -257,7 +402,7 @@ impl LandedCache {
     /// started.
     #[cfg(any(test, feature = "testing"))]
     pub fn hits(&self) -> u64 {
-        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+        self.hits.load(Ordering::Relaxed)
     }
 }
 
@@ -338,16 +483,12 @@ async fn compose(
         .checked_sub(LANDED_WINDOW)
         .unwrap_or(UNIX_EPOCH);
     let active = active(&state, repo_id);
-    let live: HashSet<WorkspaceId> = active.iter().map(|row| row.id).collect();
-    let listed = listed(&state, &head, &active, dir, &stop).await;
-    let (listed, workspace_count) = order_and_cap(listed, MAX_MAP_WORKSPACES);
-    let messages = overlap_messages(
+    let (listed, workspace_count, messages) = fleet(
         &state,
         &head,
         repo_id,
-        &listed,
-        &live,
         &active,
+        dir,
         &root,
         &user_email,
         &stop,
@@ -378,6 +519,70 @@ async fn compose(
         landed_since: Some(system_timestamp(since)),
         landed_cut,
     }
+}
+
+/// The active workspaces whose change changes a path under `dir`, newest
+/// written first and capped at [`MAX_MAP_WORKSPACES`], with how many there
+/// were and each listed one's overlaps: what the map and the inbox's pairs
+/// share (#515).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what one read of the fleet carries: the view, its active set and where it is"
+)]
+async fn fleet(
+    state: &AppState,
+    head: &ReadonlyRepo,
+    repo_id: RepoId,
+    active: &[WorkspaceRecord],
+    dir: Option<&str>,
+    root: &Path,
+    user_email: &str,
+    stop: &Stop,
+) -> (Vec<Listed>, usize, Vec<(Vec<v1::Overlap>, u32)>) {
+    let live: HashSet<WorkspaceId> = active.iter().map(|row| row.id).collect();
+    let listed = listed(state, head, active, dir, stop).await;
+    let (listed, workspace_count) = order_and_cap(listed, MAX_MAP_WORKSPACES);
+    let messages = overlap_messages(
+        state, head, repo_id, &listed, &live, active, root, user_email, stop,
+    )
+    .await;
+    (listed, workspace_count, messages)
+}
+
+/// The pairs of `repo`'s active workspaces at its head, at most
+/// [`MAX_INBOX_PAIRS`] (#515, ADR 0116): one read job, as the map reads
+/// them. Nothing is read when fewer than two workspaces are active.
+#[tracing::instrument(skip_all, fields(%repo))]
+pub(crate) async fn pairs(state: &Arc<AppState>, repo: RepoId) -> Result<Vec<Pair>, Status> {
+    let active = active(state, repo);
+    if active.len() < 2 {
+        return Ok(Vec::new());
+    }
+    state.map_pair_reads.fetch_add(1, Ordering::Relaxed);
+    let handle = state.manager.handle(repo).map_err(status)?;
+    let root = state.db.repository(repo).map_err(status)?.root;
+    let user_email = state.settings.user_email().to_owned();
+    let head = state.reads.current(&handle).await.map_err(status)?;
+    let (stop, _guard) = state.reads.stop();
+    let job_state = Arc::clone(state);
+    state
+        .reads
+        .run(&handle, move || async move {
+            let (listed, _, overlaps) = fleet(
+                &job_state,
+                &head,
+                repo,
+                &active,
+                None,
+                &root,
+                &user_email,
+                &stop,
+            )
+            .await;
+            longest_standing(pair_up(&listed, &overlaps), MAX_INBOX_PAIRS)
+        })
+        .await
+        .map_err(status)
 }
 
 /// The active workspaces whose change changes a path under `dir`, before the
@@ -433,7 +638,7 @@ async fn overlap_messages(
     listed: &[Listed],
     live: &HashSet<WorkspaceId>,
     active: &[WorkspaceRecord],
-    root: &std::path::Path,
+    root: &Path,
     user_email: &str,
     stop: &Stop,
 ) -> Vec<(Vec<v1::Overlap>, u32)> {
@@ -533,6 +738,33 @@ async fn landed_messages(
     }
 }
 
+/// A workspace at `id`, created at `created`: what a pure pair test builds
+/// (`Listed` needs one).
+#[cfg(test)]
+pub(crate) fn test_workspace(id: &str, created: Timestamp) -> WorkspaceRecord {
+    WorkspaceRecord {
+        id: id.parse().unwrap(),
+        repo_id: "aaaa000000000001".parse().unwrap(),
+        owner: String::new(),
+        purpose: String::new(),
+        change_id: String::new(),
+        commit_id: String::new(),
+        base_tree_id: String::new(),
+        backend: String::new(),
+        path: PathBuf::new(),
+        state_dir: PathBuf::new(),
+        lease_id: None,
+        state: crate::model::WorkspaceState::Active,
+        divergent: false,
+        attention: None,
+        created_at: created,
+        last_snapshot_at: None,
+        last_snapshot_op: None,
+        watcher: crate::model::WatcherKind::Notify,
+        remote_token_id: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
@@ -561,6 +793,178 @@ mod tests {
 
     fn id(text: &str) -> WorkspaceId {
         text.parse().unwrap()
+    }
+
+    fn when(seconds: u64) -> Timestamp {
+        Timestamp(i64::try_from(seconds).unwrap() * 1_000)
+    }
+
+    fn listed_at(id: &str, created: u64) -> Listed {
+        Listed {
+            record: test_workspace(id, when(created)),
+            change_id: format!("c{id}"),
+            commit_id: String::new(),
+            written_at: at(created),
+            paths: Arc::new(ChangedPaths::default()),
+        }
+    }
+
+    fn overlap(id: &str, active: bool, paths: &[&str], count: u32) -> v1::Overlap {
+        v1::Overlap {
+            workspace_id: id.to_owned(),
+            active,
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            path_count: count,
+            ..v1::Overlap::default()
+        }
+    }
+
+    fn pair_of(first: &str, first_at: u64, second: &str, second_at: u64) -> Pair {
+        Pair {
+            first: Side {
+                record: test_workspace(first, when(first_at)),
+                change_id: String::new(),
+            },
+            second: Side {
+                record: test_workspace(second, when(second_at)),
+                change_id: String::new(),
+            },
+            paths: Vec::new(),
+            path_count: 0,
+        }
+    }
+
+    // 5
+    #[test]
+    fn pair_up_names_each_pair_once() {
+        let a = listed_at("0000000000000002", 10);
+        let b = listed_at("0000000000000001", 20);
+        // Each names the other: one pair, the smaller id first, the paths
+        // merged in string order.
+        let pairs = pair_up(
+            &[a.clone(), b.clone()],
+            &[
+                (vec![overlap("0000000000000001", true, &["b", "a"], 2)], 1),
+                (vec![overlap("0000000000000002", true, &["c", "a"], 2)], 1),
+            ],
+        );
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        let pair = &pairs[0];
+        assert_eq!(pair.first.record.id, id("0000000000000001"));
+        assert_eq!(pair.second.record.id, id("0000000000000002"));
+        assert_eq!(pair.paths, ["a", "b", "c"]);
+        assert_eq!(pair.path_count, 3);
+        assert_eq!(pair.since(), when(20), "the newer workspace's creation");
+        assert_eq!(pair.id(), "0000000000000001-0000000000000002");
+
+        // Only A names B: still one pair.
+        let pairs = pair_up(
+            &[a.clone(), b.clone()],
+            &[
+                (vec![overlap("0000000000000001", true, &["x"], 1)], 1),
+                (vec![], 0),
+            ],
+        );
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].paths, ["x"]);
+        assert_eq!(pairs[0].path_count, 1);
+
+        // One path each way: both listed, and their number counts both.
+        let pairs = pair_up(
+            &[a.clone(), b.clone()],
+            &[
+                (vec![overlap("0000000000000001", true, &["x"], 1)], 1),
+                (vec![overlap("0000000000000002", true, &["y"], 1)], 1),
+            ],
+        );
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].paths, ["x", "y"]);
+        assert_eq!(pairs[0].path_count, 2);
+    }
+
+    #[test]
+    fn pair_up_skips_inactive_unlisted_and_itself() {
+        let a = listed_at("0000000000000001", 1);
+        let b = listed_at("0000000000000002", 2);
+        let cases = [
+            overlap("0000000000000002", false, &["x"], 1),
+            overlap("0000000000000009", true, &["x"], 1),
+            overlap("0000000000000001", true, &["x"], 1),
+        ];
+        for case in cases {
+            let pairs = pair_up(
+                &[a.clone(), b.clone()],
+                &[(vec![case.clone()], 1), (vec![], 0)],
+            );
+            assert!(pairs.is_empty(), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_pair_keeps_ten_paths_and_counts_all() {
+        let a = listed_at("0000000000000001", 1);
+        let b = listed_at("0000000000000002", 2);
+        let paths: Vec<String> = (0..12).map(|n| format!("f{n}")).collect();
+        let pairs = pair_up(
+            &[a, b],
+            &[(
+                vec![v1::Overlap {
+                    workspace_id: "0000000000000002".to_owned(),
+                    active: true,
+                    paths,
+                    path_count: 12,
+                    ..v1::Overlap::default()
+                }],
+                1,
+            )],
+        );
+        assert_eq!(pairs[0].paths.len(), MAX_LISTED_PATHS);
+        assert_eq!(pairs[0].paths[0], "f0");
+        assert_eq!(pairs[0].path_count, 12);
+    }
+
+    #[test]
+    fn three_workspaces_overlapping_pairwise_make_three_pairs() {
+        let a = listed_at("0000000000000001", 1);
+        let b = listed_at("0000000000000002", 2);
+        let c = listed_at("0000000000000003", 3);
+        let pairs = pair_up(
+            &[a, b, c],
+            &[
+                (vec![overlap("0000000000000002", true, &["x"], 1)], 1),
+                (vec![overlap("0000000000000003", true, &["y"], 1)], 1),
+                (vec![overlap("0000000000000001", true, &["z"], 1)], 1),
+            ],
+        );
+        let ids: Vec<String> = pairs.iter().map(Pair::id).collect();
+        assert_eq!(
+            ids,
+            [
+                "0000000000000001-0000000000000002",
+                "0000000000000001-0000000000000003",
+                "0000000000000002-0000000000000003",
+            ]
+        );
+    }
+
+    // 6
+    #[test]
+    fn longest_standing_keeps_the_oldest_ties_by_id() {
+        let pairs = vec![
+            pair_of("0000000000000007", 4, "0000000000000008", 0),
+            pair_of("0000000000000005", 3, "0000000000000006", 0),
+            pair_of("0000000000000003", 0, "0000000000000004", 1),
+            pair_of("0000000000000001", 1, "0000000000000002", 0),
+        ];
+        let kept: Vec<String> = longest_standing(pairs, 3).iter().map(Pair::id).collect();
+        assert_eq!(
+            kept,
+            [
+                "0000000000000001-0000000000000002",
+                "0000000000000003-0000000000000004",
+                "0000000000000005-0000000000000006",
+            ]
+        );
     }
 
     fn list(areas: &[(String, u32)]) -> Vec<(&str, u32)> {
@@ -655,7 +1059,7 @@ mod tests {
     }
 
     /// The repository at `root`, loaded at its head with jj-lib.
-    fn load(root: &std::path::Path) -> Arc<ReadonlyRepo> {
+    fn load(root: &Path) -> Arc<ReadonlyRepo> {
         use jj_lib::default_backend_factories::{
             default_backend_factories, default_working_copy_factories,
         };
@@ -673,7 +1077,7 @@ mod tests {
     }
 
     /// A commit on `parent` writing `file`, and `main` moved to it; its id.
-    fn commit_on(root: &std::path::Path, parent: &str, file: &str) -> String {
+    fn commit_on(root: &Path, parent: &str, file: &str) -> String {
         use jj_lib::backend::{CommitId, CopyId, TreeValue};
         use jj_lib::object_id::ObjectId as _;
         use jj_lib::op_store::RefTarget;
@@ -712,7 +1116,7 @@ mod tests {
     }
 
     /// Points `main` at the head: the synthetic repository has no bookmark.
-    fn point_main(root: &std::path::Path) -> String {
+    fn point_main(root: &Path) -> String {
         use jj_lib::object_id::ObjectId as _;
         use jj_lib::op_store::RefTarget;
         use jj_lib::ref_name::RefName;

@@ -4,8 +4,9 @@
 // looked, as a digest. Rows never reorder under the cursor: new items wait
 // behind a count in their bucket's header, and an item that left keeps its
 // row, dimmed, until the person shows the new ones. A help request is
-// answered here; everything else opens the page that acts on it. All text an
-// agent wrote is rendered as text (S-262).
+// answered here; everything else opens the page that acts on it, and a pair
+// opens the map at its first shared file. All text an agent wrote is
+// rendered as text (S-262).
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Connection } from "../api/connection";
 import { reefError } from "../api/errors";
@@ -20,6 +21,7 @@ import { ErrorView } from "../ui/ErrorView";
 import { Fold } from "../ui/Fold";
 import { useNarrow } from "../ui/narrow";
 import { Link } from "../ui/router";
+import { Visible } from "../ui/visible";
 import { useElementAnchor } from "../ui/scroll-anchor";
 import { Time } from "../ui/TimeLabel";
 import { plural } from "../ui/words";
@@ -46,6 +48,7 @@ const REASON_WORDS: Record<InboxReason, string> = {
   [InboxReason.CONFIRM]: "confirm",
   [InboxReason.IN_REVIEW]: "proposal",
   [InboxReason.IN_FLIGHT]: "instruction",
+  [InboxReason.OVERLAP]: "same files",
 };
 
 const DEPARTED_WORDS = {
@@ -102,6 +105,12 @@ function Row({
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState("");
   const { title, status, text, tried } = wordsOf(item);
+  const departure =
+    departed === "done" && item.record.case === "overlap"
+      ? "No longer sharing files"
+      : departed
+        ? DEPARTED_WORDS[departed]
+        : "";
   const help =
     item.reason === InboxReason.HELP && item.record.case === "comment" ? item.record.value : null;
   return (
@@ -116,7 +125,7 @@ function Row({
       <span className="inbox-reason">{REASON_WORDS[item.reason]}</span>
       <div className="inbox-row-text">
         <Link to={targetOf(item)} className="name-link">
-          {title}
+          {item.record.case === "overlap" ? <Visible text={title} /> : title}
         </Link>
         {status && <span className="inbox-status">{status}</span>}
         {text && <span className="pre-wrap">{text}</span>}
@@ -125,7 +134,7 @@ function Row({
           {repoName && `${repoName} · `}
           {item.changeId && <span className="mono">{changeLabel(item.changeId)} · </span>}
           <Time at={item.since} />
-          {departed && ` · ${DEPARTED_WORDS[departed]}`}
+          {departed && ` · ${departure}`}
         </span>
         {item.next.length > 0 && !departed && (
           <span className="secondary">

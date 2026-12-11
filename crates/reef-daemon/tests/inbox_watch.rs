@@ -179,6 +179,34 @@ async fn ask(client: &Client, repo: &str, revision: &str, session: &str) -> v1::
         .unwrap()
 }
 
+/// A workspace of `repo`, on trunk.
+async fn workspace(client: &Client, repo: &str, owner: &str) -> v1::Workspace {
+    client
+        .create_workspace(v1::CreateWorkspaceRequest {
+            repo: repo.to_owned(),
+            owner: owner.to_owned(),
+            ..v1::CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap()
+}
+
+/// Writes `text` to `file` in `ws` and snapshots it.
+async fn write_in(client: &Client, ws: &v1::Workspace, file: &str, text: &str) {
+    let path = std::path::Path::new(&ws.path).join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    client.snapshot_workspace("", &ws.id, "").await.unwrap();
+}
+
+/// Removes `file` in `ws` and snapshots it.
+async fn remove_in(client: &Client, ws: &v1::Workspace, file: &str) {
+    std::fs::remove_file(std::path::Path::new(&ws.path).join(file)).unwrap();
+    client.snapshot_workspace("", &ws.id, "").await.unwrap();
+}
+
 async fn propose(client: &Client, repo: &str, change: &v1::Change) {
     client
         .transition_change(TransitionChangeRequest {
@@ -605,7 +633,7 @@ async fn a_repository_registered_later_joins_and_one_forgotten_leaves() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn snapshots_alone_read_nothing_and_streams_share_a_read() {
+async fn snapshots_read_once_per_settle_and_streams_share_a_read() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
     let state = daemon.handle.state();
@@ -627,16 +655,17 @@ async fn snapshots_alone_read_nothing_and_streams_share_a_read() {
         .unwrap()
         .workspace
         .unwrap();
-    // The create's own read, paced, settles first.
+    // The create's own read, paced, settles first, and anything its
+    // operation or presence sets off: three quiet seconds.
     let mut created = state.inbox.reads();
-    loop {
+    let mut quiet = 0;
+    while quiet < 3 {
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         let now = state.inbox.reads();
-        if now == created {
-            break;
-        }
+        quiet = if now == created { quiet + 1 } else { 0 };
         created = now;
     }
+    let began = Instant::now();
     for n in 0..20 {
         std::fs::write(
             std::path::Path::new(&workspace.path).join(format!("f{n}.txt")),
@@ -648,12 +677,23 @@ async fn snapshots_alone_read_nothing_and_streams_share_a_read() {
             .await
             .unwrap();
     }
-    // Longer than a paced read's spacing under load.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The settle is 5 s from the first snapshot; a slower loop would test
+    // something else.
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(5), "the loop took {took:?}");
+    // Not yet, 2 s after the first snapshot.
+    tokio::time::sleep(Duration::from_secs(2).saturating_sub(took)).await;
     assert_eq!(
         state.inbox.reads(),
         created,
-        "snapshots read nothing (a create read once: {passes} -> {created})"
+        "snapshots read nothing yet (a create read once: {passes} -> {created})"
+    );
+    // By 7 s, one read for the batch, not one for each of the 20.
+    tokio::time::sleep(Duration::from_secs(7).saturating_sub(began.elapsed())).await;
+    assert_eq!(
+        state.inbox.reads(),
+        created + 1,
+        "the 20 snapshots read once per settle"
     );
 
     // One help request: both streams see it after one read.
@@ -689,6 +729,50 @@ async fn snapshots_alone_read_nothing_and_streams_share_a_read() {
     first
         .until("attention leaves", |w| w.item(&key).is_none())
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_enters_and_leaves_the_stream() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let mut watched = Watched::open(client, &[]).await;
+    let through = watched.through.get(&repo.id).copied().unwrap_or(0);
+    let a = workspace(client, &repo.id, "agent-a").await;
+    let b = workspace(client, &repo.id, "agent-b").await;
+    write_in(client, &a, "shared.txt", "a\n").await;
+    let began = Instant::now();
+    write_in(client, &b, "shared.txt", "b\n").await;
+    let (first, second) = if a.id < b.id {
+        (&a.id, &b.id)
+    } else {
+        (&b.id, &a.id)
+    };
+    let key = format!("overlap:{}:{first}-{second}", repo.id);
+    watched.until("the pair", |w| w.item(&key).is_some()).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(8),
+        "the pair took {:?}",
+        began.elapsed()
+    );
+    let item = watched.item(&key).unwrap();
+    assert_eq!(item.bucket(), InboxBucket::Watching);
+    assert_eq!(item.raised, 0, "a pair is never raised");
+    assert_eq!(
+        watched.through.get(&repo.id).copied().unwrap_or(0),
+        through,
+        "a pair does not move raised_through"
+    );
+
+    let began = Instant::now();
+    remove_in(client, &b, "shared.txt").await;
+    watched
+        .until("the pair leaving", |w| w.item(&key).is_none())
+        .await;
+    assert!(
+        began.elapsed() < Duration::from_secs(8),
+        "the pair left in {:?}",
+        began.elapsed()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

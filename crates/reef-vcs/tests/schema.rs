@@ -640,15 +640,24 @@ async fn outputs_match_their_schemas() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let new: Vec<&Value> = lines
+    // Other inbox kinds (a proposal, a pair) may legitimately be news from
+    // concurrent work; this asserts the asker's help request is.
+    let new_help: BTreeSet<&str> = lines
         .iter()
         .flat_map(|line| line["new"].as_array().unwrap())
+        .filter_map(Value::as_str)
+        .filter(|key| key.starts_with("help:"))
         .collect();
-    assert_eq!(new.len(), 1, "only asker-4's request is news: {lines:#?}");
+    assert_eq!(
+        new_help.len(),
+        1,
+        "only asker-4's help request is news: {lines:#?}"
+    );
+    let help_key = *new_help.first().unwrap();
     let raised = lines
         .iter()
         .flat_map(|line| line["items"].as_array().unwrap())
-        .find(|item| &item["key"] == new[0])
+        .find(|item| item["key"].as_str() == Some(help_key))
         .map(|item| item["raised"].as_u64().unwrap());
     assert!(raised.is_some_and(|raised| raised > 0), "{lines:#?}");
     script

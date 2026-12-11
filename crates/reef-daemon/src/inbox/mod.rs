@@ -14,6 +14,7 @@ mod tests;
 mod words;
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use reef_api::v1::{self, OperationKind, PresenceKind};
 
@@ -30,6 +31,18 @@ pub(crate) const DIGEST_DEFAULT_MS: i64 = 24 * 60 * 60 * 1000;
 /// An instruction whose target session was last seen longer ago than this
 /// says nobody has picked it up.
 pub(crate) const UNCLAIMED_AFTER_MS: i64 = 60 * 60 * 1000;
+/// Operation kinds that change only pairs and come with every write an
+/// agent makes: the board reads a repository on them at most once per
+/// [`SETTLE`] (#515, ADR 0116).
+pub(crate) const SETTLED: [OperationKind; 2] = [OperationKind::Snapshot, OperationKind::Edit];
+/// How long a settled trigger waits, collecting the ones after it.
+pub(crate) const SETTLE: Duration = Duration::from_secs(5);
+
+/// Whether `kind` is settled: its operation marks its repository for a read
+/// [`SETTLE`] on instead of now.
+pub(crate) fn settles(kind: OperationKind) -> bool {
+    SETTLED.contains(&kind)
+}
 
 /// What an item is about. One key per object whatever its reason, so a
 /// proposal that moves from watching to needs-you-now keeps its key.
@@ -40,15 +53,17 @@ pub(crate) enum Object {
     Instruction,
     Conflict,
     Workspace,
+    Overlap,
 }
 
 impl Object {
-    pub(crate) const ALL: [Object; 5] = [
+    pub(crate) const ALL: [Object; 6] = [
         Object::Proposal,
         Object::Help,
         Object::Instruction,
         Object::Conflict,
         Object::Workspace,
+        Object::Overlap,
     ];
 
     fn prefix(self) -> &'static str {
@@ -58,6 +73,7 @@ impl Object {
             Object::Instruction => "instruction",
             Object::Conflict => "conflict",
             Object::Workspace => "workspace",
+            Object::Overlap => "overlap",
         }
     }
 
@@ -87,6 +103,29 @@ impl Object {
             Object::Workspace => (
                 &[O::CreateWorkspace, O::ReleaseWorkspace, O::MoveWorkspace],
                 &[PresenceKind::Attention],
+            ),
+            // Every kind that can move a working copy, trunk or the active
+            // set; no presence kind, since pairs are read from commits
+            // (S-384). SNAPSHOT and EDIT are settled (#515).
+            Object::Overlap => (
+                &[
+                    O::Snapshot,
+                    O::Edit,
+                    O::CreateWorkspace,
+                    O::ReleaseWorkspace,
+                    O::MoveWorkspace,
+                    O::Abandon,
+                    O::Undo,
+                    O::ImportRefs,
+                    O::External,
+                    O::Other,
+                    O::Land,
+                    O::Batch,
+                    O::Rebase,
+                    O::Fetch,
+                    O::Revert,
+                ],
+                &[],
             ),
         }
     }
@@ -128,11 +167,12 @@ pub(crate) enum Reason {
     Confirm,
     InReview,
     InFlight,
+    Overlap,
 }
 
 impl Reason {
     #[cfg(test)]
-    pub(crate) const ALL: [Reason; 11] = [
+    pub(crate) const ALL: [Reason; 12] = [
         Reason::Help,
         Reason::Signoff,
         Reason::ConflictUnowned,
@@ -144,11 +184,12 @@ impl Reason {
         Reason::Confirm,
         Reason::InReview,
         Reason::InFlight,
+        Reason::Overlap,
     ];
 
     pub(crate) const fn bucket(self) -> Bucket {
         match self {
-            Reason::InReview | Reason::InFlight => Bucket::Watching,
+            Reason::InReview | Reason::InFlight | Reason::Overlap => Bucket::Watching,
             _ => Bucket::NeedsYouNow,
         }
     }
@@ -166,6 +207,7 @@ impl Reason {
             Reason::Confirm => v1::InboxReason::Confirm,
             Reason::InReview => v1::InboxReason::InReview,
             Reason::InFlight => v1::InboxReason::InFlight,
+            Reason::Overlap => v1::InboxReason::Overlap,
         }
     }
 }
@@ -187,6 +229,9 @@ pub(crate) struct Sources {
     pub assignments: Vec<v1::ConflictAssignment>,
     /// Active workspaces whose `attention` is set.
     pub workspaces: Vec<v1::Workspace>,
+    /// Pairs of active workspaces whose changes change the same files, at
+    /// most `MAX_INBOX_PAIRS`.
+    pub overlaps: Vec<crate::map::Pair>,
     /// When the read was made.
     pub now: Timestamp,
 }
@@ -202,6 +247,7 @@ impl Sources {
             instructions: Vec::new(),
             assignments: Vec::new(),
             workspaces: Vec::new(),
+            overlaps: Vec::new(),
             now,
         }
     }
@@ -261,6 +307,7 @@ pub(crate) fn classify(sources: Sources) -> Buckets {
         instructions,
         assignments,
         workspaces,
+        overlaps,
         now,
     } = sources;
     let mut items = Vec::new();
@@ -295,7 +342,16 @@ pub(crate) fn classify(sources: Sources) -> Buckets {
             items.push(workspace_item(repo, reason, workspace));
         }
     }
-    items.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.key.cmp(&b.key)));
+    for pair in overlaps {
+        if let Some(reason) = rules::place(rules::OVERLAP, &pair.message()) {
+            items.push(overlap_item(repo, reason, &pair));
+        }
+    }
+    items.sort_by(|a, b| {
+        sorts_at(b, now)
+            .cmp(&sorts_at(a, now))
+            .then_with(|| a.key.cmp(&b.key))
+    });
     let mut buckets = Buckets {
         needs_you_now: Vec::new(),
         needs_you_now_total: 0,
@@ -321,6 +377,17 @@ pub(crate) fn classify(sources: Sources) -> Buckets {
         }
     }
     buckets
+}
+
+/// When an item sorts in its bucket: a pair is open now, however old its
+/// workspaces are, so it never falls past the bucket's cap; every other item
+/// sorts by when it began. [`Item::since`] stays what it was.
+fn sorts_at(item: &Item, now: Timestamp) -> Timestamp {
+    if item.reason == Reason::Overlap {
+        now
+    } else {
+        item.since
+    }
 }
 
 pub(crate) fn time(at: Option<&prost_types::Timestamp>) -> Timestamp {
@@ -432,6 +499,26 @@ fn workspace_item(repo: RepoId, reason: Reason, workspace: v1::Workspace) -> Ite
             workspace.id.clone(),
         ],
         record: v1::inbox_item::Record::Workspace(workspace),
+    }
+}
+
+fn overlap_item(repo: RepoId, reason: Reason, pair: &crate::map::Pair) -> Item {
+    let message = pair.message();
+    Item {
+        key: key(Object::Overlap, repo, &pair.id()),
+        reason,
+        headline: words::overlap(&message),
+        since: pair.since(),
+        change_id: String::new(),
+        commit_id: String::new(),
+        next: vec![
+            "reef".into(),
+            "ws".into(),
+            "map".into(),
+            "--repo".into(),
+            repo.as_hex(),
+        ],
+        record: v1::inbox_item::Record::Overlap(message),
     }
 }
 

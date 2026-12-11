@@ -593,6 +593,8 @@ The cold read, the first after the fleet was built, is within 7% of the warm med
 REEF_OVERLAP_COST=50,100,200 cargo nextest run --release -p reef-daemon --features testing --test overlap_cost --run-ignored all --no-capture
 ```
 
+`overlap_cost` also reads the three scenes through `GetInbox` nine times (PR 2, #515), which runs the same overlap job once per read. At 50, 100 and 200 workspaces it measured 25.5, 68.0 and 341 ms (shared) and 21.2, 111 and 191 ms (apart), one map read plus the inbox's own 2 to 21 ms. That run was on the same M2 Max under a load average of 11 (a CI runner and sibling builds), and its map medians were 1.05 to 2.4 times the quiet table's, so read the inbox figures as an upper bound; the table above is the quiet reference.
+
 
 ## Evidence (R3.01)
 
