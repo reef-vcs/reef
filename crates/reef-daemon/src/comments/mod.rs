@@ -2615,4 +2615,33 @@ mod tests {
         assert_eq!(a.digest, b.digest);
         assert_ne!(a.computed_at, b.computed_at);
     }
+
+    // #459: a write through the remote listener is recorded as an agent's
+    // whatever it declares; on the socket the declaration stands.
+    #[test]
+    fn a_remote_write_records_an_agent_whatever_it_declares() {
+        assert_eq!(
+            resolved_actor(false, true, Some(Actor::Human), Some("a-name")),
+            Actor::Agent
+        );
+        assert_eq!(
+            resolved_actor(false, true, Some(Actor::Human), None),
+            Actor::Agent
+        );
+        assert_eq!(
+            resolved_actor(false, false, Some(Actor::Human), Some("a-name")),
+            Actor::Human,
+            "off the remote listener the declaration stands"
+        );
+        assert_eq!(
+            resolved_actor(false, false, None, Some("a-name")),
+            Actor::Agent,
+            "an agent name is an agent's without a declaration"
+        );
+        assert_eq!(
+            resolved_actor(true, true, Some(Actor::Agent), Some("a-name")),
+            Actor::Human,
+            "a verified paired device is a person (R3.40)"
+        );
+    }
 }
