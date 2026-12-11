@@ -448,6 +448,8 @@ pub struct WithdrawRequest {
     pub id: String,
     /// Why; empty for none.
     pub summary: String,
+    /// The declared actor; `None` when the call declared none.
+    pub actor: Option<Actor>,
     /// The workspace the caller works in.
     pub workspace: Option<WorkspaceRecord>,
     /// The call's agent, marked with its remote token.
@@ -510,11 +512,13 @@ async fn withdraw_inner(
         return Err(CommentError::RemoteNotOwned { id });
     }
     let (agent, _, web_session) = crate::lifecycle::caller_parts(request.agent.as_deref());
-    let actor = if request.remote.is_some() || agent.is_some() {
-        Actor::Agent
-    } else {
-        Actor::Human
-    };
+    // A withdraw carries no device flag: the web listener has no row for it.
+    let actor = super::resolved_actor(
+        false,
+        request.remote.is_some(),
+        request.actor,
+        agent.as_deref(),
+    );
     let (identity_id, _, _) =
         crate::lifecycle::identity_for(state, request.workspace.as_ref(), request.remote.as_ref());
     let base = CommentEventRow {

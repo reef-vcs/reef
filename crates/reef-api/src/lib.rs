@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 68;
+pub const API_REVISION: u32 = 69;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -269,6 +269,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.40 (pull request 2): passkey requests, device verification,
     // Passkey.origin, created_device and removed_device.
     "37b3e80b0da2c1da0401f27d75d3186b22d5a908b68600ed3eb5471bc663e405",
+    // #459: ReleaseConflictRequest.actor, UpdateInstructionRequest.actor, WithdrawHelpRequestRequest.actor.
+    "eabfaa2888aaccc9f97366239be36c1450612b07c53e2e5fa1c23788bf2349d1",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -1122,6 +1124,9 @@ pub mod error {
     /// `AssignConflict` with `take` from an agent: a person takes a
     /// conflict over, an agent claims it (R3.27).
     pub const TAKE_NEEDS_PERSON: &str = "TAKE_NEEDS_PERSON";
+    /// `ReleaseConflict` of a person's takeover from an agent: only the
+    /// person who took a conflict gives it back (#459).
+    pub const RELEASE_NEEDS_PERSON: &str = "RELEASE_NEEDS_PERSON";
     /// A claim of, or an agent's assignment of, a conflict that waits for
     /// a person (R3.28): its tier is `ask` with no go-ahead, or its
     /// attempts are used up. Metadata: `assignment`, `blocked` (`ask` or

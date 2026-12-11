@@ -218,16 +218,16 @@ pub(crate) fn check_comment(
     )
 }
 
-/// [`Rule::Confirm`]'s part a request shows: naming no workspace. That the
-/// move is a confirm or a cancel needs the instruction's state, so
-/// `crate::comments::update` checks it.
+/// [`Rule::Confirm`]'s part a request shows: naming no workspace and
+/// declaring a person's actor. That the move is a confirm or a cancel
+/// needs the instruction's state, so `crate::comments::update` checks it.
 pub(crate) fn check_confirm(
     web: bool,
     request: &UpdateInstructionRequest,
 ) -> Result<(), super::WebError> {
     refuse(
         web,
-        !request.workspace.is_empty(),
+        !request.workspace.is_empty() || !person(request.actor()),
         "/reef.api.v1.CommentService/UpdateInstruction",
         Rule::Confirm,
     )
@@ -283,14 +283,15 @@ pub(crate) fn check_assign(
 }
 
 /// [`Rule::GiveBack`]: through the web listener, `ReleaseConflict` names no
-/// workspace; that the caller took it is `crate::assign::release`'s check.
+/// workspace and declares a person's actor; that the caller took it is
+/// `crate::assign::release`'s check.
 pub(crate) fn check_give_back(
     web: bool,
     request: &ReleaseConflictRequest,
 ) -> Result<(), super::WebError> {
     refuse(
         web,
-        !request.workspace.is_empty(),
+        !request.workspace.is_empty() || !person(request.actor()),
         "/reef.api.v1.ConflictService/ReleaseConflict",
         Rule::GiveBack,
     )
@@ -430,6 +431,14 @@ mod tests {
         };
         assert!(check_confirm(true, &confirm).is_err());
         assert!(check_confirm(false, &confirm).is_ok());
+        // A page cannot declare an agent's confirm or give-back (#459).
+        let agent_confirm = UpdateInstructionRequest {
+            actor: TransitionActor::Agent.into(),
+            ..UpdateInstructionRequest::default()
+        };
+        let error = check_confirm(true, &agent_confirm).unwrap_err();
+        assert_eq!(refused_rule(error), "confirm");
+        assert!(check_confirm(false, &agent_confirm).is_ok());
     }
 
     #[test]
@@ -535,8 +544,9 @@ mod tests {
         }
     }
 
-    // R3.35 test 2: a web give-back names no workspace; only the person's
-    // own takeover is given back, which `assign::release` checks.
+    // R3.35 test 2: a web give-back names no workspace and declares a
+    // person's actor; only the person's own takeover is given back, which
+    // `assign::release` checks.
     #[test]
     fn web_give_backs_name_no_workspace() {
         let release = ReleaseConflictRequest {
@@ -544,13 +554,20 @@ mod tests {
             ..ReleaseConflictRequest::default()
         };
         assert!(check_give_back(true, &release).is_ok());
-        let with_workspace = ReleaseConflictRequest {
-            workspace: "ws".to_owned(),
-            ..release.clone()
-        };
-        let error = check_give_back(true, &with_workspace).unwrap_err();
-        assert_eq!(refused_rule(error), "give_back");
-        assert!(check_give_back(false, &with_workspace).is_ok());
+        for refused in [
+            ReleaseConflictRequest {
+                workspace: "ws".to_owned(),
+                ..release.clone()
+            },
+            ReleaseConflictRequest {
+                actor: TransitionActor::Agent.into(),
+                ..release.clone()
+            },
+        ] {
+            let error = check_give_back(true, &refused).unwrap_err();
+            assert_eq!(refused_rule(error), "give_back");
+            assert!(check_give_back(false, &refused).is_ok());
+        }
     }
 
     // R3.47 test 1 (S-348): a web undo carries a touch and names no

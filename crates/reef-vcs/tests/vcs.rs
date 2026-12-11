@@ -5567,6 +5567,125 @@ async fn conflict_and_comment_commands_declare_agent_under_a_harness() {
     daemon.stop().await;
 }
 
+/// #459: under a harness with no agent name, an agent cannot give back a
+/// person's takeover (`RELEASE_NEEDS_PERSON`), and `--actor human` can,
+/// recorded as a person's. A confirm under the harness records `agent`.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a release and a confirm, each in turn"
+)]
+async fn release_and_instruction_moves_declare_agent_under_a_harness() {
+    let (daemon, repo) = fixture().await;
+    daemon.handle.state().assignments.set_grace(Duration::ZERO);
+    let (_a_commit, _b_commit, rebased) = conflicted(&daemon, &repo).await;
+    let root = repo.root.clone();
+    let queue = ok(&daemon, &root, &["-o", "json", "conflict", "queue"]).await;
+    let id = queue[0]["id"].as_str().unwrap().to_owned();
+
+    json(
+        &under_harness(
+            &daemon,
+            &root,
+            &["-o", "json", "conflict", "take", &id, "--actor", "human"],
+        )
+        .await,
+    );
+    let taken = ok(
+        &daemon,
+        &root,
+        &["-o", "json", "conflict", "assignment", &rebased],
+    )
+    .await;
+    assert_eq!(taken["assignment"]["state"], "taken", "{taken}");
+    assert!(
+        taken["assignment"]["go_ahead_identity_id"].is_null(),
+        "{taken}"
+    );
+
+    let refused = under_harness(&daemon, &root, &["-o", "json", "conflict", "release", &id]).await;
+    assert!(!refused.status.success(), "{}", stdout(&refused));
+    let error: Value = serde_json::from_str(&stdout(&refused)).unwrap();
+    assert_eq!(error["error"]["reason"], "RELEASE_NEEDS_PERSON", "{error}");
+    let held = ok(
+        &daemon,
+        &root,
+        &["-o", "json", "conflict", "assignment", &rebased],
+    )
+    .await;
+    assert_eq!(held["assignment"]["state"], "taken", "{held}");
+    assert!(
+        held["assignment"]["go_ahead_identity_id"].is_null(),
+        "{held}"
+    );
+
+    json(
+        &under_harness(
+            &daemon,
+            &root,
+            &["-o", "json", "conflict", "release", &id, "--actor", "human"],
+        )
+        .await,
+    );
+    let shown = ok(
+        &daemon,
+        &root,
+        &["-o", "json", "conflict", "assignment", &rebased],
+    )
+    .await;
+    assert_eq!(shown["assignment"]["state"], "queued", "{shown}");
+    assert!(
+        !shown["assignment"]["go_ahead_identity_id"].is_null(),
+        "{shown}"
+    );
+    let events = shown["events"].as_array().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last["reason"], "released", "{shown}");
+    assert_eq!(last["by_actor"], "human", "{shown}");
+
+    let added = json(
+        &under_harness(
+            &daemon,
+            &root,
+            &[
+                "-o",
+                "json",
+                "comment",
+                "add",
+                &rebased,
+                "--instruction",
+                "-m",
+                "rename it",
+                "--actor",
+                "human",
+            ],
+        )
+        .await,
+    );
+    let comment_id = added["comment"]["id"].as_str().unwrap().to_owned();
+    json(
+        &under_harness(
+            &daemon,
+            &root,
+            &["-o", "json", "comment", "confirm", &comment_id],
+        )
+        .await,
+    );
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let events = daemon
+        .handle
+        .state()
+        .db
+        .comment_events(repo_id, &comment_id)
+        .unwrap();
+    let confirm = events
+        .iter()
+        .find(|event| event.event == "confirm")
+        .unwrap_or_else(|| panic!("no confirm event: {events:?}"));
+    assert_eq!(confirm.actor, "agent", "{events:?}");
+    daemon.stop().await;
+}
+
 // R3.42 test 12: `reef identity oidc`, `session issue --keyless` and
 // `evidence add --keyless` against the fake Fulcio and Rekor, every output
 // checked against `reef schema`.

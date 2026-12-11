@@ -672,6 +672,83 @@ async fn writer(daemon: &TestDaemon) -> Client {
     Client::connect_remote(&target).await.unwrap()
 }
 
+// #459 (S-391): an agent cannot give back a person's takeover, and a person
+// who did not take it is held, as before.
+#[tokio::test]
+async fn an_agent_cannot_give_back_a_persons_takeover() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (_s, queued) = queued_scene(&daemon, &repo).await;
+    let taken = client
+        .assign_conflict(AssignConflictRequest {
+            repo: repo.id.clone(),
+            assignment: queued.id.clone(),
+            target: Some(v1::assign_conflict_request::Target::Take(true)),
+            reason: "I know this code".to_owned(),
+            ..AssignConflictRequest::default()
+        })
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(taken.state(), State::Taken);
+    assert_eq!(taken.go_ahead_identity_id, "");
+
+    // An agent's release is refused, and the takeover stays with no
+    // go-ahead.
+    let refused = client
+        .release_conflict(ReleaseConflictRequest {
+            repo: repo.id.clone(),
+            assignment: taken.id.clone(),
+            actor: v1::TransitionActor::Agent.into(),
+            ..ReleaseConflictRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.reason(),
+        reef_api::error::RELEASE_NEEDS_PERSON,
+        "{refused}"
+    );
+    let after = the_one(client, &repo.id).await;
+    assert_eq!(after.state(), State::Taken);
+    assert_eq!(after.go_ahead_identity_id, "");
+
+    // A write token through the remote listener is refused as before.
+    let remote = writer(&daemon).await;
+    let remote_release = remote
+        .release_conflict(ReleaseConflictRequest {
+            repo: repo.id.clone(),
+            assignment: taken.id.clone(),
+            ..ReleaseConflictRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            remote_release.reason(),
+            reef_api::error::ASSIGNMENT_HELD | reef_api::error::REMOTE_HUMAN_REQUIRED
+        ),
+        "{remote_release}"
+    );
+
+    // A release that declares nothing, on the socket with no agent name,
+    // is a person's: it queues the conflict and grants the go-ahead.
+    let released = client
+        .release_conflict(ReleaseConflictRequest {
+            repo: repo.id.clone(),
+            assignment: taken.id.clone(),
+            ..ReleaseConflictRequest::default()
+        })
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(released.state(), State::Queued);
+    assert_ne!(released.go_ahead_identity_id, "");
+    daemon.stop().await;
+}
+
 // 8 (S-152, S-156): reassignment, priority, and a person's takeover.
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "each kind of assignment, in turn")]

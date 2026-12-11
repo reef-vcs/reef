@@ -2000,6 +2000,79 @@ async fn answer_reaches_the_asker() {
     assert_eq!(reason(&error).1, "NOT_A_HELP_REQUEST");
 }
 
+// #459: `UpdateInstruction` and `WithdrawHelpRequest` record the actor the
+// call declares, and a person's when it declares none.
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_and_moves_record_the_declared_actor() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (_, change) = setup(client, &repo.id).await;
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let actor_of = |id: &str, event: &str| {
+        daemon
+            .handle
+            .state()
+            .db
+            .comment_events(repo_id, id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.event == event)
+            .unwrap_or_else(|| panic!("no {event} event for {id}"))
+            .actor
+    };
+
+    // A cancel that declares an agent records one; one that declares
+    // nothing records a person.
+    for (declared, want) in [
+        (v1::TransitionActor::Agent, "agent"),
+        (v1::TransitionActor::Unspecified, "human"),
+    ] {
+        let written = create(
+            client,
+            &repo.id,
+            instruction(&change.commit_id, "cancel me"),
+        )
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+        client
+            .update_instruction(UpdateInstructionRequest {
+                repo: repo.id.clone(),
+                id: written.id.clone(),
+                to: S::Cancelled.into(),
+                actor: declared.into(),
+                ..UpdateInstructionRequest::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(actor_of(&written.id, "cancel"), want, "{declared:?}");
+    }
+
+    // The same for a help request's withdraw.
+    for (declared, want, session) in [
+        (v1::TransitionActor::Agent, "agent", "declared-agent"),
+        (v1::TransitionActor::Unspecified, "human", "declared-none"),
+    ] {
+        let open = create(client, &repo.id, help(&change.commit_id, session))
+            .await
+            .unwrap()
+            .comment
+            .unwrap();
+        client
+            .withdraw_help_request(WithdrawHelpRequestRequest {
+                repo: repo.id.clone(),
+                id: open.id.clone(),
+                actor: declared.into(),
+                ..WithdrawHelpRequestRequest::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(actor_of(&open.id, "withdraw"), want, "{declared:?}");
+    }
+    daemon.stop().await;
+}
+
 // R3.32 test 6: cancelling the only answer before it was taken reopens the
 // help request; after it was taken it does not; a landing withdraws an open
 // one; seven days untouched withdraws one.
