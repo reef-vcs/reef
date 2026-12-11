@@ -619,6 +619,7 @@ fn sources(help: Vec<v1::Comment>, assignments: Vec<v1::ConflictAssignment>) -> 
         instructions: Vec::new(),
         assignments,
         workspaces: Vec::new(),
+        overlaps: Vec::new(),
         now: Timestamp(2_000),
     }
 }

@@ -1128,6 +1128,7 @@ async fn an_escalation_is_one_item() {
             workspace: b.id.clone(),
             id: asked.id.clone(),
             summary: "I will choose myself.".to_owned(),
+            actor: v1::TransitionActor::Agent.into(),
         })
         .await
         .unwrap();

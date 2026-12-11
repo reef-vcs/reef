@@ -2020,6 +2020,7 @@ async fn intent_withdrawing_the_question_keeps_the_block() {
             workspace: s.b.id.clone(),
             id: asked.id.clone(),
             summary: "I will choose myself.".to_owned(),
+            actor: TransitionActor::Agent.into(),
         })
         .await
         .unwrap();
