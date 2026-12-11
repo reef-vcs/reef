@@ -15,7 +15,7 @@
 //! destination policy's `[[independent_tests]]` globs: loading the policy on
 //! every read costs more than a hint is worth.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use reef_api::v1;
 use reef_policy::test_code::{self, LineKind, TestLanguage, TestPaths};
@@ -34,6 +34,9 @@ pub fn of(file: &v1::ConflictFile, roles: &[v1::ConflictTermRole]) -> Vec<v1::In
     if file.kind() == v1::ConflictFileKind::ModifyDelete {
         signals.push(removal_of_file(file, roles));
     }
+    // Where each side's inline tests start needs its whole rebuilt text, so
+    // it is read once for the file, not once per hunk.
+    let tests = InTests::of(file, roles);
     for (index, hunk) in file.hunks.iter().enumerate() {
         if hunk.resolved {
             continue;
@@ -42,7 +45,7 @@ pub fn of(file: &v1::ConflictFile, roles: &[v1::ConflictTermRole]) -> Vec<v1::In
         if let Some(signal) = removal_of_hunk(index, hunk, roles) {
             signals.push(signal);
         }
-        if let Some(signal) = assertions_of_hunk(index, file, hunk, roles) {
+        if let Some(signal) = assertions_of_hunk(index, hunk, roles, &tests) {
             signals.push(signal);
         }
     }
@@ -172,36 +175,73 @@ fn assertions_of(text: &str, language: TestLanguage) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether `hunk` is a test's: a conventional test path, or a Rust hunk past
-/// the inline tests' start on both sides.
-fn in_tests(
-    file: &v1::ConflictFile,
-    language: TestLanguage,
-    sides: [&v1::ConflictHunkTerm; 2],
-) -> bool {
-    if TestPaths::new(None).reason(&file.path).is_some() {
-        return true;
+/// A file's test facts (R3.29), read once: whether its path is a test's by
+/// convention, and where each side's inline tests start.
+struct InTests {
+    by_path: bool,
+    language: Option<TestLanguage>,
+    /// Each side's `inline_tests_start`, by term index.
+    inline: BTreeMap<u32, Option<u32>>,
+}
+
+impl InTests {
+    fn of(file: &v1::ConflictFile, roles: &[v1::ConflictTermRole]) -> InTests {
+        let by_path = TestPaths::new(None).reason(&file.path).is_some();
+        let language = TestLanguage::of_path(&file.path);
+        let mut inline = BTreeMap::new();
+        if !by_path && language == Some(TestLanguage::Rust) {
+            for (index, role) in roles.iter().enumerate() {
+                if *role != v1::ConflictTermRole::Side {
+                    continue;
+                }
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                inline.insert(
+                    index,
+                    test_code::inline_tests_start(TestLanguage::Rust, &rebuilt(file, index)),
+                );
+            }
+        }
+        InTests {
+            by_path,
+            language,
+            inline,
+        }
     }
-    if language != TestLanguage::Rust {
-        return false;
+
+    fn language(&self) -> Option<TestLanguage> {
+        self.language
     }
-    sides.iter().all(|side| {
-        test_code::inline_tests_start(language, &rebuilt(file, side.index))
-            .is_some_and(|start| side.start_line > start)
-    })
+
+    /// Whether `hunk` is a test's: a conventional path, or a Rust hunk past
+    /// the inline tests' start on both sides.
+    fn holds(&self, sides: [&v1::ConflictHunkTerm; 2]) -> bool {
+        if self.by_path {
+            return true;
+        }
+        if self.language != Some(TestLanguage::Rust) {
+            return false;
+        }
+        sides.iter().all(|side| {
+            self.inline
+                .get(&side.index)
+                .copied()
+                .flatten()
+                .is_some_and(|start| side.start_line > start)
+        })
+    }
 }
 
 /// Two sides that replace or remove the same base assertion with different
 /// ones.
 fn assertions_of_hunk(
     index: u32,
-    file: &v1::ConflictFile,
     hunk: &v1::ConflictHunk,
     roles: &[v1::ConflictTermRole],
+    tests: &InTests,
 ) -> Option<v1::IntentSignal> {
     let (left, base, right) = side_base_side(hunk, roles)?;
-    let language = TestLanguage::of_path(&file.path)?;
-    if !in_tests(file, language, [left, right]) {
+    let language = tests.language()?;
+    if !tests.holds([left, right]) {
         return None;
     }
     let of_base = assertions_of(&base.text, language);
@@ -407,6 +447,38 @@ mod tests {
             kinds(&of(&inside, &ROLES)),
             [(v1::IntentSignalKind::Assertions, Some(1), vec![0, 2])]
         );
+    }
+
+    /// R3.29 finding: the inline test check reads each side's rebuilt text
+    /// once, and a side whose rebuilt text has no inline tests leaves the
+    /// pair outside them even when the other side is inside.
+    #[test]
+    fn inline_tests_on_one_side_only_is_no_signal() {
+        let file = conflicted_file(
+            "src/main.rs",
+            v1::ConflictFileKind::Content,
+            vec![
+                // One side's conflicted text opens the inline tests; the
+                // other's does not, so only one side's rebuilt text has them.
+                hunk(
+                    1,
+                    &[
+                        (0, "#[cfg(test)]\nmod tests {\n"),
+                        (1, ""),
+                        (2, "mod tests {\n"),
+                    ],
+                ),
+                hunk(
+                    2,
+                    &[
+                        (0, "    assert_eq!(a, 1);\n"),
+                        (1, "    assert_eq!(a, 0);\n"),
+                        (2, "    assert_eq!(a, 2);\n"),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(of(&file, &ROLES), []);
     }
 
     #[test]

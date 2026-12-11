@@ -111,9 +111,12 @@ pub fn starts_attempt(
     reason: Reason,
     owner: &OwnerColumns,
 ) -> bool {
-    // A go-ahead that returns an escalated conflict to the session that
-    // escalated it is the same attempt (R3.29).
+    // An escalation's go-ahead to the session that escalated it is the same
+    // attempt (R3.29). A row that later waits for a person for another
+    // reason is not the escalation's: a person's grant there is a new turn,
+    // as it is for any row out of attempts.
     if row.state == State::Blocked.as_str()
+        && row.reason == Reason::Intent.as_str()
         && row
             .intent
             .session_id
@@ -324,6 +327,9 @@ mod tests {
             ..IntentColumns::default()
         };
         r.go_ahead_at = go_ahead.map(Timestamp);
+        if state == State::Blocked {
+            Reason::Intent.as_str().clone_into(&mut r.reason);
+        }
         r
     }
 
@@ -398,6 +404,27 @@ mod tests {
         }
         assert_eq!(Block::Intent.reason(), R::Intent);
         assert_eq!(Block::Intent.as_str(), "intent");
+    }
+
+    /// R3.29 finding: an escalated conflict that later waits for a person out
+    /// of attempts is no longer the escalation's block, so a person's grant
+    /// starts a real attempt, even for the session that escalated it.
+    #[test]
+    fn a_grant_after_a_spent_escalation_starts_an_attempt() {
+        let mut r = escalated_row(State::Blocked, "land", 2, "ses_a", 10, Some(20));
+        Reason::Attempts.as_str().clone_into(&mut r.reason);
+        assert_eq!(r.attempts, limit(&r));
+        assert_eq!(blocked(&r), Some(Block::Attempts));
+        // The person's allow, as `assign` writes it: the go-ahead and the
+        // attempt that pays for the next turn.
+        grant(&mut r, Some("idn_1"), None, Timestamp(30));
+        assert_eq!(blocked(&r), None);
+        let same = owner("ses_a");
+        assert!(starts_attempt(&r, State::Assigned, Reason::Allowed, &same));
+        assert_eq!(
+            hand_off(&r, State::Assigned, Reason::Allowed, &same),
+            (State::Assigned, Reason::Allowed)
+        );
     }
 
     fn escalation_desc(row: &AssignmentRow) -> String {

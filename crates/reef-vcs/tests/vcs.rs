@@ -6802,4 +6802,55 @@ async fn intent_escalation_cli() {
     assert!(text.contains("Which retry limit?"), "{text}");
     assert!(text.contains("answered   cmt_"), "{text}");
     assert!(text.contains("Use 10"), "{text}");
+
+    // R3.29 finding: `conflict assignment` says what became of the
+    // question. Answered, then escalated again and let go on by `allow`,
+    // which leaves no answer id.
+    let shown = stdout(
+        &run_in(
+            &daemon,
+            &root,
+            &["-o", "text", "conflict", "assignment", &assignment],
+        )
+        .await,
+    );
+    assert!(shown.contains("answered  by cmt_"), "{shown}");
+    assert!(!shown.contains("waiting for a person"), "{shown}");
+    let again = run_in(
+        &daemon,
+        &Path::new(&resolver.path),
+        &[
+            "ask",
+            &rebased,
+            "--workspace",
+            &b.id,
+            "--reason",
+            "intent",
+            "--tried",
+            "A returns 5, B returns 10",
+            "-m",
+            "Which retry limit?",
+            "--client-session",
+            "intent-cli-4",
+        ],
+    )
+    .await;
+    assert!(again.status.success(), "{}", stderr(&again));
+    let allowed = run_in(
+        &daemon,
+        &root,
+        &["conflict", "allow", &assignment, "--actor", "human"],
+    )
+    .await;
+    assert!(allowed.status.success(), "{}", stderr(&allowed));
+    let shown = stdout(
+        &run_in(
+            &daemon,
+            &root,
+            &["-o", "text", "conflict", "assignment", &assignment],
+        )
+        .await,
+    );
+    assert!(shown.contains("allowed by a person"), "{shown}");
+    assert!(!shown.contains("waiting for a person"), "{shown}");
 }
