@@ -29,6 +29,7 @@ import {
   ConflictTermSchema,
   ConflictValueSchema,
   ConflictValueType,
+  IntentSignalKind,
 } from "../gen/reef/api/v1/conflicts_pb";
 import { ChangeExplanationSchema } from "../gen/reef/api/v1/history_pb";
 import { SessionActor } from "../gen/reef/api/v1/identity_pb";
@@ -605,6 +606,46 @@ describe("text", () => {
     await flush();
     expect(screen.getAllByText(IMG).length).toBeGreaterThan(0);
     expect(document.querySelector("img")).toBeNull();
+  });
+});
+
+// R3.29 test 21: a signal line per signal, and the escalation's question
+// as text, markup and all (S-389).
+describe("intent signals and the question", () => {
+  it("shows one line per signal under its file", async () => {
+    const daemon = withSides(new FakeConflictDaemon());
+    const live = shown(daemon);
+    live.files = [
+      conflicted(["from a", "base", "from b"], {
+        path: "tests/limits.rs",
+        kind: ConflictFileKind.CONTENT,
+        signals: [
+          { kind: IntentSignalKind.ASSERTIONS, hunk: 1, terms: [0, 2] },
+          { kind: IntentSignalKind.REMOVAL, hunk: 1, terms: [2, 0] },
+        ],
+      }),
+      file("src/legacy.rs", {
+        kind: ConflictFileKind.MODIFY_DELETE,
+        signals: [{ kind: IntentSignalKind.REMOVAL, terms: [0, 2] }],
+      }),
+    ];
+    setup({ daemon });
+    await flush();
+    expect(
+      screen.getByText("sides 0 and 1 change the same assertion differently (hunk 1)"),
+    ).toBeTruthy();
+    expect(screen.getByText("side 1 removes what side 0 changes (hunk 1)")).toBeTruthy();
+    expect(screen.getByText("side 0 deletes the file side 1 changes")).toBeTruthy();
+  });
+
+  it("renders a question holding markup as text", async () => {
+    const daemon = withSides(new FakeConflictDaemon());
+    const markup = "Use <b>10</b>, not 5";
+    daemon.help = [help("cmt_1", "asg_1", markup)];
+    setup({ daemon });
+    await flush();
+    expect(screen.getByText(markup)).toBeTruthy();
+    expect(document.querySelector("b")).toBeNull();
   });
 });
 

@@ -75,6 +75,7 @@ import {
   closedWords,
   FILE_KIND_WORDS,
   REASON_WORDS,
+  signalWords,
   STATE_WORDS,
   statusWords,
   tierWords,
@@ -260,6 +261,13 @@ function FileDetails({
         <span className="mono">{file.path}</span> {FILE_KIND_WORDS[file.kind]}
         {file.inherited && <span className="secondary"> · inherited</span>}
       </summary>
+      {file.signals.length > 0 && (
+        <ul className="conflict-signals">
+          {file.signals.map((signal, index) => (
+            <li key={index}>{signalWords(signal, file)}</li>
+          ))}
+        </ul>
+      )}
       {hasHunks ? (
         file.hunks.map((hunk, index) =>
           hunk.resolved ? (
