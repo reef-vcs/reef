@@ -12,7 +12,15 @@ import { InboxStore } from "../live/inbox";
 import type { Live } from "../live/share";
 import { RepositoryService } from "../gen/reef/api/v1/repositories_pb";
 import { daemonError, fakeTransport, immediateFrames, settle } from "../test/fakes";
-import { helpItem, InboxDaemon, OTHER, proposalItem, REPO, section } from "../test/inbox-daemon";
+import {
+  helpItem,
+  InboxDaemon,
+  OTHER,
+  overlapItem,
+  proposalItem,
+  REPO,
+  section,
+} from "../test/inbox-daemon";
 import { narrow } from "../test/narrow";
 import { paired } from "../test/paired";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/testing-library";
@@ -186,6 +194,38 @@ describe("the inbox", () => {
       expect(rows(needs())).toEqual([`help:${REPO}:h1`]);
     });
     expect(document.title).toBe("(1) Inbox — Reef");
+  });
+
+  it("lists a pair under watching, linking to the map, and says when it ended", async () => {
+    const daemon = new InboxDaemon();
+    const first = "a".repeat(16);
+    const second = "b".repeat(16);
+    const pair = overlapItem(first, second, ["src/lib.rs"], 2_000);
+    daemon.sections = [section(REPO, { watching: [pair], watchingTotal: 1 })];
+    const stream = await open(daemon);
+
+    const watching = screen.getByRole("region", { name: "Watching" });
+    const row = within(watching).getByRole("listitem");
+    expect(within(row).getByText("same files")).toBeTruthy();
+    expect(row.textContent).toContain(pair.headline);
+    const link = within(row).getByRole("link");
+    expect(link.getAttribute("href")).toBe(`/repos/${REPO}/map?sel=src%2Flib.rs`);
+
+    // A headline with a direction override and markup draws both as text.
+    const hostile = overlapItem("c".repeat(16), "d".repeat(16), ["src/x.rs"], 3_000);
+    hostile.headline = "cccc (agent-a) and dddd both change src/\u202Ex.rs <b>x</b>";
+    daemon.sections = [section(REPO, { watching: [hostile], watchingTotal: 1 })];
+    await act(() => {
+      stream.send();
+    });
+    expect(row.textContent).toContain("No longer sharing files");
+    const show = await screen.findByRole("button", { name: "Show 1 new item" });
+    await act(() => {
+      show.click();
+    });
+    expect(within(watching).getByText("⟨U+202E⟩")).toBeTruthy();
+    expect(within(watching).getByText(/<b>x<\/b>/)).toBeTruthy();
+    expect(watching.querySelector("b")).toBeNull();
   });
 
   it("answers a help request in place, and says so when it leaves", async () => {

@@ -42,6 +42,10 @@ pub(crate) const CONFLICT: Rules<v1::ConflictAssignment> = &[
 
 pub(crate) const WORKSPACE: Rules<v1::Workspace> = &[(Reason::Attention, needs_attention)];
 
+/// A pair that shares files (#515); `map::pairs` forms only such pairs, and
+/// the row says so in the table.
+pub(crate) const OVERLAP: Rules<v1::WorkspaceOverlap> = &[(Reason::Overlap, shares_files)];
+
 fn automatic_state(entry: &v1::ProposalEntry) -> Option<v1::AutomaticState> {
     entry.automatic.as_ref().map(v1::AutomaticStatus::state)
 }
@@ -168,6 +172,10 @@ fn blocked(assignment: &v1::ConflictAssignment) -> bool {
     assignment.state() == v1::ConflictAssignmentState::Blocked
 }
 
+fn shares_files(pair: &v1::WorkspaceOverlap) -> bool {
+    pair.path_count > 0
+}
+
 fn needs_attention(workspace: &v1::Workspace) -> bool {
     workspace.attention() != v1::Attention::Unspecified
         && workspace.state() == v1::WorkspaceState::Active
@@ -181,13 +189,14 @@ fn reasons<R>(rules: Rules<R>) -> Vec<Reason> {
 
 #[cfg(test)]
 /// Every table's reasons, for the tests.
-pub(crate) fn tables() -> [Vec<Reason>; 5] {
+pub(crate) fn tables() -> [Vec<Reason>; 6] {
     [
         reasons(PROPOSAL),
         reasons(HELP),
         reasons(INSTRUCTION),
         reasons(CONFLICT),
         reasons(WORKSPACE),
+        reasons(OVERLAP),
     ]
 }
 

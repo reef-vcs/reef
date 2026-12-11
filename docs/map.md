@@ -42,7 +42,8 @@ workspaces, each linking to the Workspaces page, and a file both changes,
 which links to that file's row. A pair appears when either side's list names
 the other, with both lists' paths merged. Everything else an overlap can be is
 in the selected workspace's detail, exactly as its status lists it: a
-released workspace's unlanded change, or a change with no workspace.
+released workspace's unlanded change, or a change with no workspace. The
+inbox lists the same pairs under Watching (#515).
 
 **The tree** is under the breadcrumb of the focus. Its first row is the focus
 itself, with the totals. Below it: the focus's own unchanged directories

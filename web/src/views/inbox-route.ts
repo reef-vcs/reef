@@ -2,6 +2,7 @@ import type { InboxItem } from "../gen/reef/api/v1/inbox_pb";
 import { href } from "../ui/router";
 import { conflictHref } from "./conflict-route";
 import { fleetHref } from "./fleet-route";
+import { mapHref } from "./map-route";
 import { proposalHref } from "./proposal-route";
 import { smartlogHref } from "./smartlog-route";
 
@@ -18,6 +19,7 @@ export function targetOf(item: InboxItem): string {
   if (record.case === "assignment") return conflictHref({ repo, change: item.changeId });
   if (record.case === "proposal") return proposalHref({ repo, change: item.changeId });
   if (record.case === "workspace") return fleetHref({ repo, workspace: record.value.id });
+  if (record.case === "overlap") return mapHref({ repo, sel: record.value.paths[0] ?? "" });
   if (item.changeId) return smartlogHref({ repo, change: item.changeId });
   return smartlogHref({ repo });
 }

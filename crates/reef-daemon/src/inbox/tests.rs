@@ -128,6 +128,33 @@ fn assignment(id: &str, state: v1::ConflictAssignmentState) -> v1::ConflictAssig
     assignment
 }
 
+/// A pair of two workspaces, `first` owned by `owner`, `second` by nobody,
+/// created a millisecond apart from `created` seconds.
+fn pair(
+    first: &str,
+    second: &str,
+    owner: &str,
+    paths: &[&str],
+    count: u32,
+    created: i64,
+) -> crate::map::Pair {
+    let mut first_record = crate::map::test_workspace(first, Timestamp(created * 1_000));
+    first_record.owner = owner.to_owned();
+    let second_record = crate::map::test_workspace(second, Timestamp(created * 1_000 + 1));
+    crate::map::Pair {
+        first: crate::map::Side {
+            record: first_record,
+            change_id: "1".repeat(32),
+        },
+        second: crate::map::Side {
+            record: second_record,
+            change_id: "2".repeat(32),
+        },
+        paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        path_count: count,
+    }
+}
+
 fn reason_of(entry: &v1::ProposalEntry) -> Option<Reason> {
     rules::place(rules::PROPOSAL, entry)
 }
@@ -330,6 +357,7 @@ fn classify_places_keys_and_orders_newest_first() {
             assignment("asg2", v1::ConflictAssignmentState::Blocked),
         ],
         workspaces: vec![workspace],
+        overlaps: vec![],
         now: Timestamp(10),
     });
     let keys: Vec<&str> = buckets
@@ -387,11 +415,64 @@ fn a_bucket_is_cut_with_its_total() {
     );
 }
 
+// 8
+#[test]
+fn a_pair_is_a_watching_item() {
+    let pair = pair(
+        "aaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbb",
+        "agent-a@host",
+        &["src/lib.rs", "src/x.rs"],
+        2,
+        1_000,
+    );
+    let buckets = classify(Sources {
+        overlaps: vec![pair],
+        ..Sources::empty(repo(), Timestamp(0))
+    });
+    assert_eq!(buckets.needs_you_now.len(), 0);
+    assert_eq!(buckets.needs_you_now_total, 0);
+    assert_eq!(buckets.watching.len(), 1);
+    let item = &buckets.watching[0];
+    assert_eq!(
+        item.key,
+        "overlap:aaaa000000000001:aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb"
+    );
+    assert_eq!(item.reason, Reason::Overlap);
+    assert_eq!(item.reason.bucket(), Bucket::Watching);
+    assert_eq!(
+        item.headline,
+        "aaaaaaaa (agent-a@host) and bbbbbbbb both change src/lib.rs (+1 more)"
+    );
+    assert_eq!(item.change_id, "");
+    assert_eq!(item.commit_id, "");
+    assert_eq!(
+        item.next,
+        ["reef", "ws", "map", "--repo", "aaaa000000000001"]
+    );
+    assert_eq!(item.since, Timestamp(1_000_001), "the newer workspace");
+    let v1::inbox_item::Record::Overlap(message) = &item.record else {
+        panic!("{item:?}");
+    };
+    assert_eq!(message.paths, ["src/lib.rs", "src/x.rs"]);
+    assert_eq!(message.path_count, 2);
+    let first = message.first.as_ref().unwrap();
+    assert_eq!(first.workspace_id, "aaaaaaaaaaaaaaaa");
+    assert_eq!(first.owner, "agent-a@host");
+    let second = message.second.as_ref().unwrap();
+    assert_eq!(second.workspace_id, "bbbbbbbbbbbbbbbb");
+    assert_eq!(second.owner, "");
+    let sent = item.clone().message(repo());
+    assert_eq!(sent.raised, 0, "a Watching item is never raised");
+    assert_eq!(sent.bucket(), v1::InboxBucket::Watching);
+}
+
 #[test]
 fn refresh_kinds_are_the_triggers_union() {
     let operations = refresh_operations();
     assert!(operations.contains(&i32::from(OperationKind::Comment)));
-    assert!(!operations.contains(&i32::from(OperationKind::Snapshot)));
+    assert!(operations.contains(&i32::from(OperationKind::Snapshot)));
+    assert!(operations.contains(&i32::from(OperationKind::Edit)));
     assert_eq!(
         refresh_presence(),
         [
@@ -399,6 +480,11 @@ fn refresh_kinds_are_the_triggers_union() {
             i32::from(PresenceKind::Attention)
         ]
     );
+    // 9: a snapshot or a file edit settles; the rest reads at once.
+    assert!(settles(OperationKind::Snapshot));
+    assert!(settles(OperationKind::Edit));
+    assert!(!settles(OperationKind::Comment));
+    assert!(!settles(OperationKind::Land));
 }
 
 #[test]

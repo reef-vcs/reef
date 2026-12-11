@@ -60,7 +60,8 @@ service InboxService {
   // compares `InboxItem.raised` with `raised_through` (R3.39, ADR 0093), not
   // the frame's place before or after `synced`. The daemon reads a
   // repository again when an operation or a presence entry that can change
-  // its inbox is recorded, so a client needs neither. A client that reads
+  // its inbox is recorded, within 5 seconds for a snapshot or a file edit,
+  // so a client needs neither. A client that reads
   // slowly misses intermediate states, never the latest: each frame is the
   // difference between what this stream sent and the inbox now. There is no
   // cursor: a new stream's first frames replace what the client held. A
@@ -96,7 +97,10 @@ message GetInboxResponse {
   repeated InboxSection sections = 1;
   // The operation kinds whose operations can change an inbox: a client
   // reads a repository again when one is recorded in it. WatchInbox does
-  // this for a client that can hold a stream.
+  // this for a client that can hold a stream. SNAPSHOT and EDIT change
+  // only pairs: WatchInbox reads a repository on them at most every 5
+  // seconds, and a client that reads on them should space its reads as
+  // much.
   repeated OperationKind refresh_operations = 2;
   // The presence kinds whose entries, new, changed or ended, can change
   // an inbox.
@@ -149,6 +153,9 @@ enum InboxReason {
   // Needs you now: a proposal whose own compute budget is spent (R3.20); a
   // person raises it.
   INBOX_REASON_BUDGET = 11;
+  // Watching: two active workspaces whose changes change the same files
+  // (#515, ADR 0116): the pair the map's "Same files" names.
+  INBOX_REASON_OVERLAP = 12;
 }
 
 // Which bucket an item is in.
@@ -164,9 +171,9 @@ enum InboxBucket {
 // One item.
 message InboxItem {
   // `<object>:<repository id>:<object id>`, one per object whatever its
-  // reason (`proposal`, `help`, `instruction`, `conflict`, `workspace`),
-  // stable across reads: a client tells a new item from one it has shown
-  // by it, and never parses it.
+  // reason (`proposal`, `help`, `instruction`, `conflict`, `workspace`,
+  // `overlap`), stable across reads: a client tells a new item from one it
+  // has shown by it, and never parses it.
   string key = 1;
   // The repository.
   string repo_id = 2;
@@ -177,13 +184,15 @@ message InboxItem {
   string headline = 4;
   // When it began to need its bucket: the request's or instruction's
   // creation, the proposal's last transition, the assignment's last
-  // change, the workspace's last snapshot.
+  // change, the workspace's last snapshot, and for a pair, when the newer
+  // of its two workspaces was created.
   google.protobuf.Timestamp since = 5;
-  // The change it is about, in hex; empty for a workspace with none.
+  // The change it is about, in hex; empty for a workspace with none, or a
+  // pair.
   string change_id = 6;
   // That change's visible commit, for a proposal, conflict or workspace;
   // empty for a help request or an instruction, whose answer or confirm
-  // checks no commit.
+  // checks no commit, or a pair.
   string commit_id = 7;
   // A `reef` command line that acts on it, as an argv, where the web UI
   // cannot; empty for none.
@@ -199,6 +208,8 @@ message InboxItem {
     ConflictAssignment assignment = 12;
     // A workspace, as ListWorkspaces returns it.
     Workspace workspace = 13;
+    // Two active workspaces whose changes change the same files.
+    WorkspaceOverlap overlap = 16;
   }
   // The bucket it is in, the one its reason places it in: a client of
   // WatchInbox learns it here.
@@ -218,6 +229,33 @@ message InboxItem {
   // last good board's items as they are. 0 otherwise. GetInbox reports
   // but never gives one: tell news from a WatchInbox stream.
   uint64 raised = 15;
+}
+
+// Two active workspaces whose changes change the same files (#515, ADR
+// 0116): a pair GetWorkspaceMap's workspaces form when either one's
+// overlaps (ADR 0079) name the other.
+message WorkspaceOverlap {
+  // The workspace with the smaller id.
+  OverlapWorkspace first = 1;
+  // The other.
+  OverlapWorkspace second = 2;
+  // The paths either one's overlap lists, in string order, at most 10.
+  repeated string paths = 3;
+  // How many paths they share: at least the larger of the two overlaps'
+  // `path_count`, and at least the merged paths' number.
+  uint32 path_count = 4;
+}
+
+// One side of a WorkspaceOverlap.
+message OverlapWorkspace {
+  // 16 hex characters.
+  string workspace_id = 1;
+  // Who holds it.
+  string owner = 2;
+  // Its purpose; empty if not given.
+  string purpose = 3;
+  // Its change, in hex.
+  string change_id = 4;
 }
 
 // What landed in one repository since a base.

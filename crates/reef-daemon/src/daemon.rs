@@ -177,6 +177,8 @@ pub struct AppState {
     pub overlaps: reef_lib::jj::overlap::PathCache,
     /// The map's landed paths by trunk and base commit (R3.36).
     pub map_landed: crate::map::LandedCache,
+    /// Overlap reads `map::pairs` made, for tests (#515).
+    pub map_pair_reads: std::sync::atomic::AtomicU64,
     /// The board `WatchInbox` streams read (#372).
     pub inbox: crate::service::inbox::watch::InboxWatch,
 }
@@ -493,6 +495,7 @@ impl Daemon {
             build,
             overlaps: reef_lib::jj::overlap::PathCache::default(),
             map_landed: crate::map::LandedCache::default(),
+            map_pair_reads: std::sync::atomic::AtomicU64::new(0),
             inbox: crate::service::inbox::watch::InboxWatch::default(),
         });
 

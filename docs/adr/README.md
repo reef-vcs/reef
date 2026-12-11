@@ -99,10 +99,10 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0085](0085-verified-human-presence.md) | Verified human presence: passkeys, pinned by policy, one touch per sign-off | accepted (amended by [0094](0094-the-pinned-web-origin.md)) |
 | [0086](0086-reviewing-from-the-web-ui.md) | Reviewing from the web UI: the proposal view's writes and their record | accepted |
 | [0087](0087-adopting-only-what-came-from-the-last-snapshot.md) | Adopting only what came from the last snapshot | accepted (amended by [0089](0089-another-clients-undo-keeps-a-workspaces-files.md), [0092](0092-a-stacked-workspace-keeps-the-change-below.md)) |
-| [0088](0088-triage-inbox.md) | The triage inbox: one definition in the daemon, a person's mark, and presence for state that moves silently | accepted (amended by [0091](0091-watching-the-inbox.md)) |
+| [0088](0088-triage-inbox.md) | The triage inbox: one definition in the daemon, a person's mark, and presence for state that moves silently | accepted (amended by [0091](0091-watching-the-inbox.md) and [0116](0116-overlaps-in-the-inbox.md)) |
 | [0089](0089-another-clients-undo-keeps-a-workspaces-files.md) | Another client's undo keeps a workspace's files | accepted (amended by [0090](0090-reefs-import-keeps-the-commits-workspaces-use.md), [0092](0092-a-stacked-workspace-keeps-the-change-below.md)) |
 | [0090](0090-reefs-import-keeps-the-commits-workspaces-use.md) | Reef's import of git refs keeps the commits workspaces use | accepted (amended by [0092](0092-a-stacked-workspace-keeps-the-change-below.md)) |
-| [0091](0091-watching-the-inbox.md) | Watching the inbox: one board the daemon reads again on a trigger, and a stream of its differences | accepted (amended by [0093](0093-the-desktop-shell-and-raised-items.md)) |
+| [0091](0091-watching-the-inbox.md) | Watching the inbox: one board the daemon reads again on a trigger, and a stream of its differences | accepted (amended by [0093](0093-the-desktop-shell-and-raised-items.md) and [0116](0116-overlaps-in-the-inbox.md)) |
 | [0092](0092-a-stacked-workspace-keeps-the-change-below.md) | A stacked workspace keeps the change below | accepted |
 | [0093](0093-the-desktop-shell-and-raised-items.md) | The desktop shell, and the daemon numbering what needs you | accepted |
 | [0094](0094-the-pinned-web-origin.md) | The pinned web origin: a name of each run under `reef.localhost`, pinned by its port | accepted |
@@ -124,5 +124,6 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0110](0110-agent-scoped-undo.md) | Agent-scoped undo: whose operation it is, a person's undo as approval, and dependents rebased with an undone_operation conflict | accepted |
 | [0111](0111-minimal-check-set.md) | Minimal check set: a passing check on a related tree stands for each target the diff cannot reach by path, declared dependency or recorded call; the symbol index only adds, and gates reuse | accepted |
 | [0112](0112-signoff-binds-reviewed-diff.md) | A person's sign-off binds to the diff it was given on | accepted |
-| [0113](0113-workspace-map.md) | The workspace map: ADR 0079's overlap read for every active workspace, and the last hour's landings | accepted (amended for #515) |
+| [0113](0113-workspace-map.md) | The workspace map: ADR 0079's overlap read for every active workspace, and the last hour's landings | accepted (amended for #515; see [0116](0116-overlaps-in-the-inbox.md)) |
 | [0115](0115-seatbelt-process-mark.md) | A check's Seatbelt sandbox marks its processes | accepted |
+| [0116](0116-overlaps-in-the-inbox.md) | Overlaps in the inbox: a pair of active workspaces on the same files as one Watching item, read by the map's own read | accepted |

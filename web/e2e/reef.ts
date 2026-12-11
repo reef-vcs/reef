@@ -233,6 +233,11 @@ export class Reef {
     return commit;
   }
 
+  /** Removes `file` in `ws`, without snapshotting it. */
+  async unlink(ws: Workspace, file: string) {
+    await rm(join(ws.path, file));
+  }
+
   /** The daemon's default identity's name. */
   private async defaultIdentity(): Promise<string> {
     const listed = (await this.reef(["identity", "list"])) as

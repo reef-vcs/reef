@@ -52,6 +52,37 @@ export function helpItem(id: string, ms: number, repo = REPO): InboxItem {
   });
 }
 
+/** A pair of `repo`'s workspaces, since `ms` (#515). */
+export function overlapItem(
+  first: string,
+  second: string,
+  paths: string[],
+  ms: number,
+  repo = REPO,
+): InboxItem {
+  return create(InboxItemSchema, {
+    key: `overlap:${repo}:${first}-${second}`,
+    repoId: repo,
+    reason: InboxReason.OVERLAP,
+    headline: `${first.slice(0, 8)} (agent-a@host) and ${second.slice(0, 8)} both change ${paths[0] ?? ""}`,
+    since: timestampFromMs(ms),
+    record: {
+      case: "overlap",
+      value: {
+        first: {
+          workspaceId: first,
+          owner: "agent-a@host",
+          purpose: "",
+          changeId: "1".repeat(32),
+        },
+        second: { workspaceId: second, owner: "", purpose: "", changeId: "2".repeat(32) },
+        paths,
+        pathCount: paths.length,
+      },
+    },
+  });
+}
+
 /** A proposal item of `repo` with `reason`, at `ms`. */
 export function proposalItem(
   change: string,

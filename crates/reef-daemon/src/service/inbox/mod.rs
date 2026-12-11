@@ -210,6 +210,7 @@ pub(crate) async fn buckets(
     )
     .await?;
     let assignments = assignments(state, &hex).await?;
+    let overlaps = crate::map::pairs(state, repo).await?;
     Ok(inbox::classify(Sources {
         repo,
         proposals,
@@ -217,6 +218,7 @@ pub(crate) async fn buckets(
         instructions,
         assignments,
         workspaces,
+        overlaps,
         now: Timestamp::now(),
     }))
 }

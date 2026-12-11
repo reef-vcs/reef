@@ -1,7 +1,7 @@
 //! The daemon's sentence for each item: the same words in the web UI,
 //! `reef inbox`, and R3.39's and R3.40's notifications. Never agent text,
-//! which stays in the record (S-262), except names: agents and attestor
-//! sets.
+//! which stays in the record (S-262), except names: agents, attestor sets,
+//! workspace owners and an overlap's first path.
 
 use reef_api::v1;
 
@@ -216,6 +216,30 @@ pub(super) fn conflict(reason: Reason, assignment: &v1::ConflictAssignment) -> S
     } else {
         "A conflict waiting for a person".to_owned()
     }
+}
+
+/// Two workspaces on one file (#515), each side's first 8 id characters, its
+/// owner when it has one, and the first shared path: the agent-chosen names
+/// the web UI draws through `Visible` (S-397).
+pub(super) fn overlap(pair: &v1::WorkspaceOverlap) -> String {
+    let side = |side: &v1::OverlapWorkspace| {
+        let short: String = side.workspace_id.chars().take(8).collect();
+        if side.owner.is_empty() {
+            short
+        } else {
+            format!("{short} ({})", side.owner)
+        }
+    };
+    let first = pair.first.as_ref().map_or_else(String::new, side);
+    let second = pair.second.as_ref().map_or_else(String::new, side);
+    let path = pair.paths.first().map_or("", String::as_str);
+    let more = pair.path_count.saturating_sub(1);
+    let suffix = if more > 0 {
+        format!(" (+{more} more)")
+    } else {
+        String::new()
+    };
+    format!("{first} and {second} both change {path}{suffix}")
 }
 
 /// R2.20's attention meanings, as sentences.

@@ -7,7 +7,8 @@
 //! Each size is that many active workspaces, in two scenes: "shared", where
 //! every workspace writes `shared.txt`, so every pair overlaps, and "apart",
 //! where each writes its own file under `own/`. It prints one JSON line per
-//! size and scene.
+//! size and scene. The `inbox_*` columns are nine `GetInbox` reads of the
+//! same repository, which run the same overlap job once per read.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,7 +24,8 @@ use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use reef_api::v1::{
-    CreateWorkspaceRequest, GetWorkspaceMapRequest, GetWorkspaceMapResponse, Workspace,
+    CreateWorkspaceRequest, GetInboxRequest, GetWorkspaceMapRequest, GetWorkspaceMapResponse,
+    Workspace,
 };
 use reef_daemon::client::Client;
 use reef_daemon::config::Config;
@@ -143,6 +145,23 @@ async fn map(client: &Client, repo: &str) -> GetWorkspaceMapResponse {
         .unwrap()
 }
 
+/// Nine `GetInbox` reads of `repo`, sorted: the wait on an inbox read that
+/// runs the same overlap job as the map.
+async fn inbox(client: &Client, repo: &str) -> Vec<f64> {
+    let request = GetInboxRequest {
+        repos: vec![repo.to_owned()],
+        ..GetInboxRequest::default()
+    };
+    let mut times = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let start = Instant::now();
+        client.get_inbox(request.clone()).await.unwrap();
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    times
+}
+
 /// The distinct pairs in `found`: `{W, P}` with `P` an active, listed
 /// overlap of `W`, in either direction.
 fn pairs(found: &GetWorkspaceMapResponse) -> BTreeSet<(String, String)> {
@@ -198,12 +217,16 @@ async fn measure(scene: &str, sizes: &[usize]) -> Vec<String> {
             times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(f64::total_cmp);
+        let inbox = inbox(client, &repo.id).await;
         lines.push(format!(
-            "{{\"scene\":\"{scene}\",\"workspaces\":{size},\"pairs\":{},\"map_cold_ms\":{cold_ms:.1},\"map_median_ms\":{:.1},\"map_min_ms\":{:.1},\"map_max_ms\":{:.1}}}",
+            "{{\"scene\":\"{scene}\",\"workspaces\":{size},\"pairs\":{},\"map_cold_ms\":{cold_ms:.1},\"map_median_ms\":{:.1},\"map_min_ms\":{:.1},\"map_max_ms\":{:.1},\"inbox_median_ms\":{:.1},\"inbox_min_ms\":{:.1},\"inbox_max_ms\":{:.1}}}",
             pairs(&cold).len(),
             times[4],
             times[0],
             times[8],
+            inbox[4],
+            inbox[0],
+            inbox[8],
         ));
     }
     daemon.stop().await;

@@ -7,6 +7,9 @@
 //! `inbox::Object::triggers` lists, a change to a presence entry of a kind
 //! it lists, a repository opened or forgotten, or an item's words turning
 //! stale mark a repository dirty, and the next read replaces its snapshot.
+//! A snapshot or a file edit (`inbox::SETTLED`) changes only pairs and comes
+//! with every write an agent makes, so it marks its repository for a read 5 s
+//! on (`inbox::SETTLE`), and the ones in between join that read (#515).
 //! Any gap (the operation stream ending, presence lagging) marks every
 //! repository. So a restart is a fresh read, and nothing applies an event
 //! to state. Each repository is read on its own, one read of it at a time,
@@ -32,7 +35,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::daemon::AppState;
 use crate::inbox::board::RepoBoard;
-use crate::inbox::{refresh_operations, refresh_presence};
+use crate::inbox::{SETTLE, refresh_operations, refresh_presence, settles};
 use crate::model::{RepoId, Timestamp};
 use crate::presence::PresenceFilter;
 
@@ -166,6 +169,8 @@ struct Task {
     open: HashSet<RepoId>,
     /// The registered repositories were listed since `open` last moved.
     listed: bool,
+    /// Repositories a settled trigger marked: when to read them.
+    settling: HashMap<RepoId, Instant>,
     /// Repositories with a read in flight.
     reading: HashSet<RepoId>,
     pacing: Pacing,
@@ -262,7 +267,11 @@ async fn run(
                     backoff = FIRST_RETRY;
                     for operation in frame.operations {
                         if let Ok(repo) = operation.repo_id.parse() {
-                            task.dirty.insert(repo);
+                            if settles(operation.kind()) {
+                                task.settle(repo, Instant::now());
+                            } else {
+                                task.dirty.insert(repo);
+                            }
                         }
                     }
                 } else {
@@ -364,6 +373,7 @@ impl Task {
             board,
             dirty: BTreeSet::new(),
             retry: HashMap::new(),
+            settling: HashMap::new(),
             reading: HashSet::new(),
             pacing: Pacing::new(Instant::now()),
             rev: 0,
@@ -412,6 +422,7 @@ impl Task {
         for repo in &gone {
             self.dirty.remove(repo);
             self.retry.remove(repo);
+            self.settling.remove(repo);
         }
         let mut repos = board.repos.clone();
         for repo in &gone {
@@ -446,16 +457,28 @@ impl Task {
             .filter(|(repo, _)| idle(repo))
             .map(|(_, (at, _))| *at)
             .min();
+        let settling = self
+            .settling
+            .iter()
+            .filter(|(repo, _)| idle(repo))
+            .map(|(_, at)| *at)
+            .min();
         let wanted = if self.dirty.iter().any(idle) {
             now
         } else {
-            [restale, retry].into_iter().flatten().min()?
+            [restale, retry, settling].into_iter().flatten().min()?
         };
         Some(self.pacing.next().max(wanted))
     }
 
     fn due(&self, now: Instant) -> bool {
         self.next_due(now).is_some_and(|at| at <= now)
+    }
+
+    /// Marks `repo` for a read `SETTLE` on; a settled trigger before that
+    /// time joins the same read.
+    fn settle(&mut self, repo: RepoId, now: Instant) {
+        self.settling.entry(repo).or_insert(now + SETTLE);
     }
 
     /// Starts a read of every repository due that has none in flight.
@@ -468,6 +491,11 @@ impl Task {
                 due.insert(*repo);
             }
         }
+        for (repo, at) in &self.settling {
+            if *at <= start {
+                due.insert(*repo);
+            }
+        }
         for (repo, board) in &self.board.borrow().repos {
             if board.restale_at.is_some_and(|at| at <= now) {
                 due.insert(*repo);
@@ -475,6 +503,11 @@ impl Task {
         }
         // A repository being read is read again once that read finishes.
         due.retain(|repo| !self.reading.contains(repo));
+        // The read covers what was recorded before it began; a snapshot
+        // during it sets a new entry, read again `SETTLE` on.
+        for repo in &due {
+            self.settling.remove(repo);
+        }
         // Even with nothing due (a deadline a moment early by the wall
         // clock), the spacing holds.
         self.pacing.started(start);

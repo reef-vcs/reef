@@ -186,6 +186,7 @@ fn reason_name(reason: v1::InboxReason) -> &'static str {
         v1::InboxReason::InReview => "in_review",
         v1::InboxReason::InFlight => "in_flight",
         v1::InboxReason::Budget => "budget",
+        v1::InboxReason::Overlap => "overlap",
     }
 }
 
