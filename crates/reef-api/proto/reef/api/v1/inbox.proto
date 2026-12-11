@@ -180,7 +180,9 @@ message InboxItem {
   // Why it is in its bucket.
   InboxReason reason = 3;
   // The daemon's sentence for it, such as "Needs a sign-off from
-  // release". Never agent text: that is in the record.
+  // release". Never agent text: that is in the record, except a pair's
+  // headline, which names both workspaces' owners and its first shared
+  // path (S-397).
   string headline = 4;
   // When it began to need its bucket: the request's or instruction's
   // creation, the proposal's last transition, the assignment's last

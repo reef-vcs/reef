@@ -347,7 +347,11 @@ pub(crate) fn classify(sources: Sources) -> Buckets {
             items.push(overlap_item(repo, reason, &pair));
         }
     }
-    items.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.key.cmp(&b.key)));
+    items.sort_by(|a, b| {
+        sorts_at(b, now)
+            .cmp(&sorts_at(a, now))
+            .then_with(|| a.key.cmp(&b.key))
+    });
     let mut buckets = Buckets {
         needs_you_now: Vec::new(),
         needs_you_now_total: 0,
@@ -373,6 +377,17 @@ pub(crate) fn classify(sources: Sources) -> Buckets {
         }
     }
     buckets
+}
+
+/// When an item sorts in its bucket: a pair is open now, however old its
+/// workspaces are, so it never falls past the bucket's cap; every other item
+/// sorts by when it began. [`Item::since`] stays what it was.
+fn sorts_at(item: &Item, now: Timestamp) -> Timestamp {
+    if item.reason == Reason::Overlap {
+        now
+    } else {
+        item.since
+    }
 }
 
 pub(crate) fn time(at: Option<&prost_types::Timestamp>) -> Timestamp {

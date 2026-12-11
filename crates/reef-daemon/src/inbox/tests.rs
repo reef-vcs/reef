@@ -467,6 +467,62 @@ fn a_pair_is_a_watching_item() {
     assert_eq!(sent.bucket(), v1::InboxBucket::Watching);
 }
 
+// Review #523 M1: a pair that is open now sorts as now, so it never falls
+// past its bucket's 200-item cut, however old its workspaces are.
+#[test]
+fn an_open_pair_survives_the_watching_cut() {
+    let pair = pair(
+        "aaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbb",
+        "agent-a@host",
+        &["src/lib.rs"],
+        1,
+        0,
+    );
+    let proposals: Vec<v1::ProposalEntry> = (0..250)
+        .map(|n| {
+            proposal(
+                &format!("c{n}"),
+                Some(status(v1::AutomaticState::Waiting, &[])),
+                1_000 + n,
+            )
+        })
+        .collect();
+    let sources = |now: Timestamp| Sources {
+        proposals: proposals.clone(),
+        overlaps: vec![pair.clone()],
+        ..Sources::empty(repo(), now)
+    };
+    let key = "overlap:aaaa000000000001:aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb";
+
+    let buckets = classify(sources(Timestamp(10_000)));
+    assert_eq!(buckets.watching.len(), BUCKET_CAP);
+    assert_eq!(buckets.watching_total, 251);
+    assert_eq!(
+        buckets.watching[0].key, key,
+        "the open pair sorts ahead of older items"
+    );
+    assert_eq!(
+        buckets.watching[0].since,
+        Timestamp(1),
+        "the wire keeps Pair::since, however it sorts"
+    );
+
+    // The same order on the next read, whatever `now` is.
+    let later = classify(sources(Timestamp(20_000)));
+    let first: Vec<&str> = buckets
+        .watching
+        .iter()
+        .map(|item| item.key.as_str())
+        .collect();
+    let next: Vec<&str> = later
+        .watching
+        .iter()
+        .map(|item| item.key.as_str())
+        .collect();
+    assert_eq!(next, first);
+}
+
 #[test]
 fn refresh_kinds_are_the_triggers_union() {
     let operations = refresh_operations();
