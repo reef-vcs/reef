@@ -12,19 +12,30 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
+use hyper_util::client::legacy::Client as HttpClient;
+use hyper_util::rt::TokioExecutor;
+use reef_api::v1::change_service_client::ChangeServiceClient;
 use reef_api::v1::{
     self, AddEvidenceRequest, CreateIdentityRequest, EditFilesRequest, FileEdit, GetChangeRequest,
     GetLandingRequest, IdentityKind as Kind, LandChangeRequest, LandingOutcome as Outcome,
     LandingReason as Reason, LifecycleState as State, ListOperationsRequest, ListProposalsRequest,
-    OperationKind, RevertChangeRequest, TransitionCause, TransitionChangeRequest,
-    UndoOperationRequest, edit_files_request, file_edit,
+    OperationKind, RevertChangeRequest, StartRevertRequest, TransitionCause,
+    TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
+use reef_daemon::testing::{
+    SyntheticRepo, TestDaemon, WebConnector, no_automatic_snapshots, test_settings, web_connector,
+};
 use reef_evidence::session::Actor;
 use reef_evidence::{Claim, Outcome as Verdict, SigningKey, TreeDigest};
 use reef_testing::synth::Preset;
 use serde_json::Map;
+use tonic::body::Body;
+use tonic::codegen::http::Uri;
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
+use tonic_web::{GrpcWebClientLayer, GrpcWebClientService};
+use tower::Layer as _;
 
 /// `main`'s policy: `test` from alice's executor keys, judged on proposed
 /// trees, and landed descriptions summarized (R3.16).
@@ -96,6 +107,62 @@ async fn fixture() -> (TestDaemon, SyntheticRepo) {
     .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
+}
+
+/// Adds `authorization: Bearer <token>`.
+#[derive(Clone)]
+struct Bearer(String);
+
+impl Interceptor for Bearer {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.0).parse().unwrap(),
+        );
+        Ok(request)
+    }
+}
+
+type Page = InterceptedService<
+    GrpcWebClientService<HttpClient<WebConnector, tonic_web::GrpcWebCall<Body>>>,
+    Bearer,
+>;
+
+/// `ChangeService` as a page of the web UI calls it: what `StartRevert`
+/// answers there (`Client` has no method for it).
+async fn page(daemon: &TestDaemon) -> ChangeServiceClient<Page> {
+    let url = daemon.client.create_web_session(false, "").await.unwrap();
+    let token = url
+        .session_url
+        .split_once("#session=")
+        .unwrap()
+        .1
+        .to_owned();
+    let client = HttpClient::builder(TokioExecutor::new()).build(web_connector());
+    let service = GrpcWebClientLayer::new().layer(client);
+    ChangeServiceClient::with_origin(
+        InterceptedService::new(service, Bearer(token)),
+        url.url.parse::<Uri>().unwrap(),
+    )
+}
+
+/// A refusal's code, reason and metadata.
+fn refusal(
+    status: &tonic::Status,
+) -> (
+    tonic::Code,
+    String,
+    std::collections::BTreeMap<String, String>,
+) {
+    let detail = reef_daemon::error::detail_of(status).unwrap_or_default();
+    (
+        status.code(),
+        detail.reason,
+        detail.metadata.into_iter().collect(),
+    )
 }
 
 fn reason(error: &ClientError) -> String {
@@ -666,6 +733,95 @@ async fn revert_refusals_write_nothing() {
     assert_eq!(metadata(&conflicted, "path_count"), "1");
     let pending = daemon.handle.state().db.pending_transitions().unwrap();
     assert!(pending.is_empty(), "{pending:?}");
+    daemon.stop().await;
+}
+
+// #478 test 10 (S-355): StartRevert makes every refusal RevertChange's read
+// makes before the touch, so a revert that conflicts, is empty or meets a
+// moved head costs no touch. The person here has no passkey at all: the
+// refusal is the revert's, not PASSKEY_REQUIRED, which a start with no
+// challenge to give answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_revert_refuses_before_the_touch() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let base = setup(client, &repo, POLICY, &[("same.txt", "zero\n")]).await;
+    let a = land_one(client, &repo.id, &[("a.txt", "a\n")], "A").await;
+    let one = land_one(client, &repo.id, &[("same.txt", "one\n")], "One").await;
+    let two = land_one(client, &repo.id, &[("same.txt", "two\n")], "Two").await;
+    // A commit taking `a.txt` back by hand, so reverting A is empty at the
+    // head.
+    let fewer = client
+        .edit_files(EditFilesRequest {
+            repo: repo.id.clone(),
+            target: Some(edit_files_request::Target::NewOn(two.clone())),
+            edits: vec![FileEdit {
+                path: "a.txt".to_owned(),
+                action: Some(file_edit::Action::Delete(v1::FileDelete {})),
+                executable: None,
+            }],
+            description: Some("Take a.txt back by hand".to_owned()),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    let head = land_change(client, &repo.id, &fewer).await;
+    let before = head_operation(client, &repo.id).await;
+    let mut changes = page(&daemon).await;
+
+    for (request, want, key) in [
+        (
+            revert(&repo.id, &head, &[&one]),
+            "REVERT_CONFLICTED",
+            "paths",
+        ),
+        (revert(&repo.id, &head, &[&a]), "REVERT_EMPTY", ""),
+        (
+            revert(&repo.id, &base.commit_id, &[&two]),
+            "EXPECTED_COMMIT_MISMATCH",
+            "commit_id",
+        ),
+    ] {
+        let status = changes
+            .start_revert(StartRevertRequest {
+                repo: request.repo.clone(),
+                destination: request.destination.clone(),
+                expected_destination_commit: request.expected_destination_commit.clone(),
+                commits: request.commits.clone(),
+            })
+            .await
+            .unwrap_err();
+        let (_, reason, metadata) = refusal(&status);
+        assert_eq!(reason, want, "{status:?}");
+        if !key.is_empty() {
+            assert!(metadata.contains_key(key), "{metadata:?}");
+        }
+    }
+    assert!(
+        daemon.handle.state().db.touches().unwrap().is_empty(),
+        "a refusal issues no challenge"
+    );
+    assert_eq!(
+        head_operation(client, &repo.id).await,
+        before,
+        "nothing was written"
+    );
+
+    // A revert that applies is answered with a challenge; with no passkey it
+    // is PASSKEY_REQUIRED, so the refusals above came first.
+    let status = changes
+        .start_revert(StartRevertRequest {
+            repo: repo.id.clone(),
+            destination: "main".to_owned(),
+            expected_destination_commit: head.clone(),
+            commits: vec![two.clone()],
+        })
+        .await
+        .unwrap_err();
+    let (_, reason, _) = refusal(&status);
+    assert_eq!(reason, "PASSKEY_REQUIRED", "{status:?}");
     daemon.stop().await;
 }
 

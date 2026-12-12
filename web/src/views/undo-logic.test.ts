@@ -1,11 +1,18 @@
-// R3.47 tests 13 and 14: which operations the page never offers to undo, in
-// words, and the read of later work on an operation's changes.
+// R3.47 tests 13 and 14, #478 test 15: which operations the page never
+// offers to undo, in words, the read of later work on an operation's
+// changes, and the calls an undo makes: the daemon's challenge, then the
+// touch over it.
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { describe, expect, it } from "vitest";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import { OperationKind, OperationSchema, type Operation } from "../gen/reef/api/v1/operations_pb";
-import { laterRequest, undoRefusal } from "./undo-logic";
+import { base64url } from "../sign/bytes";
+import { pageRpId } from "../sign/passkey";
+import { passkey } from "../test/identity-daemon";
+import { ASSERTION_CHALLENGE, FakeOplog, T } from "../test/oplog-daemon";
+import { installAuthenticator, removeAuthenticator } from "../test/webauthn";
+import { laterRequest, runUndo, undoRefusal } from "./undo-logic";
 
 const REPO = "a3dda866c7e8f343";
 
@@ -72,6 +79,38 @@ describe("refusals", () => {
       expect(undoRefusal(op({ kind })), OperationKind[kind]).toBeNull();
     }
     expect(undoRefusal(transition(TransitionCause.REQUEST))).toBeNull();
+  });
+});
+
+describe("the calls", () => {
+  it("an undo starts, then signs the daemon's challenge", async () => {
+    const authenticator = installAuthenticator();
+    const oplog = new FakeOplog();
+    oplog.passkeys = [passkey(oplog.identity, "MacBook Touch ID", 1)];
+    const operation = oplog.add({ endedAt: T, kind: OperationKind.DESCRIBE, agent: "ann" });
+    const steps: string[] = [];
+    await runUndo(oplog.connection(), { operation }, (step) => steps.push(step));
+    // StartUndo once, over the repository and the operation; the old
+    // `ListPasskeys` round trip is gone (#478).
+    expect(oplog.startUndoCalls).toHaveLength(1);
+    expect(oplog.startUndoCalls[0]?.repo).toBe(oplog.repo);
+    expect(oplog.startUndoCalls[0]?.operationId).toBe(operation.id);
+    expect(oplog.listPasskeysCalls).toBe(0);
+    expect(steps).toEqual(["touching", "sending"]);
+    const asked = authenticator.gets[0]!;
+    expect(base64url(new Uint8Array(asked.challenge as ArrayBuffer))).toBe(
+      base64url(ASSERTION_CHALLENGE),
+    );
+    expect(asked.rpId).toBe(pageRpId());
+    expect(asked.allowCredentials?.map((id) => new Uint8Array(id.id as ArrayBuffer))).toEqual([
+      oplog.passkeys[0]!.credentialId,
+    ]);
+    const call = oplog.undoCalls[0]!;
+    expect(call.repo).toBe(oplog.repo);
+    expect(call.operationId).toBe(operation.id);
+    expect(call.challenge).toEqual(new Uint8Array(32).fill(7));
+    expect(call.presence?.credentialId).toEqual(oplog.passkeys[0]!.credentialId);
+    removeAuthenticator();
   });
 });
 

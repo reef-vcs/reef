@@ -133,6 +133,21 @@ export function UndoSection({
       <code>{command}</code> <Copy text={command} />
     </p>
   );
+  // The person has no passkey here, or the start found none: the same
+  // words either way (#478).
+  const noPasskey = (
+    <>
+      <p>
+        Undoing from the web UI takes a touch of one of your passkeys.{" "}
+        <Link to={href("/passkeys")}>Add a passkey</Link>, or run it in a terminal:
+      </p>
+      {commandLine}
+    </>
+  );
+  const startNeedsPasskey =
+    state.kind === "failed" &&
+    state.failure.kind === "daemon" &&
+    state.failure.error.reason === "PASSKEY_REQUIRED";
 
   let body;
   if (refusal) {
@@ -145,23 +160,14 @@ export function UndoSection({
     body = null;
   } else if (signer.kind === "failed") {
     body = <ErrorView error={signer.error} />;
-  } else if (signer.passkeys === 0) {
-    body = (
-      <>
-        <p>
-          Undoing from the web UI takes a touch of one of your passkeys.{" "}
-          <Link to={href("/passkeys")}>Add a passkey</Link>, or run it in a terminal:
-        </p>
-        {commandLine}
-      </>
-    );
+  } else if (signer.passkeys === 0 || startNeedsPasskey) {
+    body = noPasskey;
   } else {
-    const identity = signer.identity;
     const busy = state.kind === "busy";
     const start = async () => {
       if (busy) return;
       try {
-        const response = await runUndo(connection, { operation, identity }, (step) => {
+        const response = await runUndo(connection, { operation }, (step) => {
           setState({ kind: "busy", step });
         });
         setState({ kind: "done", response });

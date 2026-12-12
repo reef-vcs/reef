@@ -717,7 +717,12 @@ async fn passkey_writes_need_the_web_ui() {
             .await
             .unwrap_err(),
         remote
-            .undo_operation(web_undo(&repo.id, "ab", Some(PasskeyAssertion::default())))
+            .undo_operation(web_undo(
+                &repo.id,
+                "ab",
+                Some(PasskeyAssertion::default()),
+                vec![0; 32],
+            ))
             .await
             .unwrap_err(),
         remote
@@ -726,6 +731,7 @@ async fn passkey_writes_need_the_web_ui() {
                 &"ab".repeat(20),
                 &"cd".repeat(20),
                 Some(PasskeyAssertion::default()),
+                vec![0; 32],
             ))
             .await
             .unwrap_err(),
@@ -3262,19 +3268,98 @@ async fn a_policy_that_does_not_load_pins_nothing() {
     daemon.stop().await;
 }
 
-/// A web undo of `operation` in `repo`, with `presence`.
+/// A web undo of `operation` in `repo`, with `presence` over `challenge`.
 fn web_undo(
     repo: &str,
     operation: &str,
     presence: Option<PasskeyAssertion>,
+    challenge: Vec<u8>,
 ) -> UndoOperationRequest {
     UndoOperationRequest {
         repo: repo.to_owned(),
         workspace: String::new(),
         operation_id: operation.to_owned(),
         presence,
+        challenge,
         actor: 0,
     }
+}
+
+/// `StartUndo` through `page` for `operation`: the one-use challenge.
+async fn start_undo(page: &Ui, repo: &str, operation: &str) -> v1::StartUndoResponse {
+    page.operations()
+        .start_undo(v1::StartUndoRequest {
+            repo: repo.to_owned(),
+            operation_id: operation.to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+/// `StartRevert` through `page` for `commits` onto `main` at `head`.
+async fn start_revert(
+    page: &Ui,
+    repo: &str,
+    head: &str,
+    commits: &[&str],
+) -> v1::StartRevertResponse {
+    page.changes()
+        .start_revert(v1::StartRevertRequest {
+            repo: repo.to_owned(),
+            destination: "main".to_owned(),
+            expected_destination_commit: head.to_owned(),
+            commits: commits.iter().map(|commit| (*commit).to_owned()).collect(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+/// The touch `authenticator` gives at `page` over a start's
+/// `assertion_challenge`, and the challenge bytes the write sends back
+/// (#478).
+fn touch_at(
+    page: &Ui,
+    authenticator: &mut Authenticator,
+    (challenge, assertion_challenge): (&[u8], &[u8]),
+) -> (PasskeyAssertion, Vec<u8>) {
+    (
+        assertion(authenticator, &page.origin, assertion_challenge),
+        challenge.to_vec(),
+    )
+}
+
+/// A plain channel to the daemon's socket, for the requests the client
+/// would not send: a start no CLI makes (#478).
+async fn socket_channel(daemon: &TestDaemon) -> tonic::transport::Channel {
+    let path = daemon.handle.socket_path().to_owned();
+    tonic::transport::Endpoint::from_static("http://[::]:0")
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let path = path.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(path).await?,
+                ))
+            }
+        }))
+        .await
+        .unwrap()
+}
+
+/// The repository's newest operation's id.
+async fn head_operation(client: &Client, repo: &str) -> String {
+    client
+        .list_operations_page(v1::ListOperationsRequest {
+            repo: repo.to_owned(),
+            page_size: 1,
+            ..v1::ListOperationsRequest::default()
+        })
+        .await
+        .unwrap()
+        .operations[0]
+        .id
+        .clone()
 }
 
 /// A commit on `root()` described over the socket; the describe's operation.
@@ -3308,9 +3393,9 @@ async fn hidden(client: &Client, repo: &str, commit: &str) -> bool {
         .hidden
 }
 
-// R3.47 test 4 (S-348, S-349, S-350): the page undoes an operation only
-// with a touch over that operation in that repository, from the web UI's
-// origin, once; the socket undoes as before and refuses a touch.
+// R3.47 test 4, #478 test 8 (S-348, S-349, S-350): the page undoes an
+// operation only with a touch over the challenge StartUndo gave it, once;
+// the socket undoes as before and refuses a touch.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -3325,17 +3410,23 @@ async fn a_web_undo_takes_a_passkey_touch() {
     let page_session = registered.created_web_session.unwrap();
     let (change, op) = described(client, &repo.id, "second words").await;
     let (_, other) = described(client, &repo.id, "other words").await;
-    let challenge = |operation: &str| reef_evidence::webauthn::undo_challenge(&repo.id, operation);
 
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    assert_eq!(started.operation_id, op.id);
+    assert_eq!(started.credential_ids, [passkey.credential_id().to_vec()]);
+    assert_eq!(started.rp_id, RP);
+
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
     for refused in [
-        web_undo(&repo.id, &op.id, None),
+        web_undo(&repo.id, &op.id, Some(touch.clone()), Vec::new()),
+        web_undo(&repo.id, &op.id, Some(touch.clone()), vec![0; 31]),
         UndoOperationRequest {
             workspace: "6ce393d29a64e06c".to_owned(),
-            ..web_undo(
-                &repo.id,
-                &op.id,
-                Some(assertion(&mut passkey, &page.origin, &challenge(&op.id))),
-            )
+            ..web_undo(&repo.id, &op.id, Some(touch.clone()), challenge.clone())
         },
     ] {
         let status = page.operations().undo_operation(refused).await.unwrap_err();
@@ -3345,46 +3436,67 @@ async fn a_web_undo_takes_a_passkey_touch() {
         assert_eq!(metadata.get("rule").map(String::as_str), Some("undo"));
     }
 
-    for (presence, want) in [
-        (
-            assertion(&mut passkey, &page.origin, &challenge(&other.id)),
-            "challenge",
-        ),
-        (
-            assertion(
-                &mut passkey,
-                &page.origin,
-                &reef_evidence::webauthn::undo_challenge("0123456789abcdef", &op.id),
-            ),
-            "challenge",
-        ),
-        (
-            assertion(
-                &mut passkey,
-                "http://evil.reef.localhost:1",
-                &challenge(&op.id),
-            ),
-            "origin",
-        ),
-    ] {
-        let status = page
-            .operations()
-            .undo_operation(web_undo(&repo.id, &op.id, Some(presence)))
-            .await
-            .unwrap_err();
-        assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
-        assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
-        assert_eq!(check(&status), want);
-    }
+    // A touch made at another page's origin, and a challenge started for
+    // another operation, are refused; the first spend its challenge, and so
+    // does the second a new one.
+    let elsewhere = assertion(
+        &mut passkey,
+        "http://evil.reef.localhost:1",
+        &started.assertion_challenge,
+    );
+    let status = page
+        .operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id,
+            Some(elsewhere.clone()),
+            challenge.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "origin", "{status:?}");
+
+    let second = start_undo(&page, &repo.id, &other.id).await;
+    let (other_touch, other_challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&second.challenge, &second.assertion_challenge),
+    );
+    let status = page
+        .operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id,
+            Some(other_touch),
+            other_challenge,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "challenge");
+    assert!(status.message().contains("another operation"), "{status:?}");
     assert!(
         hidden(client, &repo.id, &change.commit_id).await,
         "nothing was undone"
     );
 
-    let touch = assertion(&mut passkey, &page.origin, &challenge(&op.id));
+    // A fresh start and its touch undo it, over the full id the challenge
+    // approves.
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
     let undone = page
         .operations()
-        .undo_operation(web_undo(&repo.id, &op.id[..16], Some(touch.clone())))
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id[..16],
+            Some(touch.clone()),
+            challenge.clone(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -3397,30 +3509,40 @@ async fn a_web_undo_takes_a_passkey_touch() {
         "the old description is back"
     );
 
-    // The same touch again: its sign count does not rise.
+    // The same challenge again is spent, whatever the touch.
     let status = page
         .operations()
-        .undo_operation(web_undo(&repo.id, &op.id, Some(touch)))
+        .undo_operation(web_undo(&repo.id, &op.id, Some(touch), challenge))
         .await
         .unwrap_err();
     assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
-    assert_eq!(check(&status), "counter");
+    assert_eq!(check(&status), "challenge");
+    assert!(status.message().contains("used already"), "{status:?}");
 
+    // The socket undoes as before, and refuses a touch: no challenge is
+    // started off the web UI.
+    let socket =
+        OperationServiceClient::<tonic::transport::Channel>::new(socket_channel(&daemon).await)
+            .start_undo(v1::StartUndoRequest {
+                repo: repo.id.clone(),
+                operation_id: op.id.clone(),
+            })
+            .await
+            .unwrap_err();
+    assert_eq!(reason(&socket), "PASSKEY_NEEDS_WEB");
+    let started = start_undo(&page, &repo.id, &operation.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
     let socket = client
-        .undo_operation(web_undo(
-            &repo.id,
-            &operation.id,
-            Some(assertion(
-                &mut passkey,
-                &page.origin,
-                &challenge(&operation.id),
-            )),
-        ))
+        .undo_operation(web_undo(&repo.id, &operation.id, Some(touch), challenge))
         .await
         .unwrap_err();
     assert_eq!(socket.reason(), "PASSKEY_NEEDS_WEB");
     let redone = client
-        .undo_operation(web_undo(&repo.id, &operation.id, None))
+        .undo_operation(web_undo(&repo.id, &operation.id, None, Vec::new()))
         .await
         .unwrap();
     assert!(redone.operation.is_some());
@@ -3428,6 +3550,372 @@ async fn a_web_undo_takes_a_passkey_touch() {
         hidden(client, &repo.id, &change.commit_id).await,
         "the describe is back"
     );
+    daemon.stop().await;
+}
+
+// #478 test 2 (S-412): a challenge is good once, for the write it was
+// started for; a wrong try spends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_touch_is_good_once_for_its_own_start() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (change, op) = described(client, &repo.id, "second words").await;
+    let (_, other) = described(client, &repo.id, "other words").await;
+    let undo = |presence: PasskeyAssertion, challenge: Vec<u8>, operation: &str| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, operation, Some(presence), challenge);
+        async move { operations.undo_operation(request).await }
+    };
+
+    let a = start_undo(&page, &repo.id, &op.id).await;
+    let (touch_a, challenge_a) =
+        touch_at(&page, &mut passkey, (&a.challenge, &a.assertion_challenge));
+    // A's challenge for another operation: refused, and A is spent.
+    let status = undo(touch_a.clone(), challenge_a.clone(), &other.id)
+        .await
+        .unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    assert!(status.message().contains("another operation"), "{status:?}");
+    let status = undo(touch_a, challenge_a, &op.id).await.unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    assert!(status.message().contains("used already"), "{status:?}");
+    assert!(
+        hidden(client, &repo.id, &change.commit_id).await,
+        "nothing was undone"
+    );
+
+    // A new start undoes it.
+    let b = start_undo(&page, &repo.id, &op.id).await;
+    let (touch_b, challenge_b) =
+        touch_at(&page, &mut passkey, (&b.challenge, &b.assertion_challenge));
+    page.operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id,
+            Some(touch_b.clone()),
+            challenge_b.clone(),
+        ))
+        .await
+        .unwrap();
+    let status = undo(touch_b, challenge_b, &op.id).await.unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+
+    // With its lifetime spent, a fresh challenge is expired already.
+    daemon
+        .handle
+        .state()
+        .identity
+        .set_touch_lifetime(Duration::ZERO);
+    let c = start_undo(&page, &repo.id, &op.id).await;
+    let (touch_c, challenge_c) =
+        touch_at(&page, &mut passkey, (&c.challenge, &c.assertion_challenge));
+    let status = undo(touch_c, challenge_c, &op.id).await.unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    assert!(status.message().contains("expired"), "{status:?}");
+    daemon.stop().await;
+}
+
+// #478 test 3 (S-413): a challenge belongs to the session that started it,
+// and another session's try spends it and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_challenge_is_used_by_the_page_that_started_it() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (change, op) = described(client, &repo.id, "second words").await;
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+
+    let elsewhere = ui(client).await;
+    let status = elsewhere
+        .operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id,
+            Some(touch.clone()),
+            challenge.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "challenge");
+    assert!(status.message().contains("another page"), "{status:?}");
+    assert!(
+        hidden(client, &repo.id, &change.commit_id).await,
+        "nothing was undone"
+    );
+
+    // Another session's try spent it: the page that started it is refused
+    // too, and starts again.
+    let status = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op.id, Some(touch), challenge))
+        .await
+        .unwrap_err();
+    assert_eq!(check(&status), "challenge");
+    assert!(status.message().contains("used already"), "{status:?}");
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    page.operations()
+        .undo_operation(web_undo(&repo.id, &op.id, Some(touch), challenge))
+        .await
+        .unwrap();
+    assert!(!hidden(client, &repo.id, &change.commit_id).await);
+    daemon.stop().await;
+}
+
+// #478 test 5 (S-412): one challenge sent twice at once undoes once.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sends_of_one_touch_undo_once() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (_, op) = described(client, &repo.id, "second words").await;
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    let send = |presence: PasskeyAssertion, challenge: Vec<u8>| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, &op.id, Some(presence), challenge);
+        async move { operations.undo_operation(request).await }
+    };
+    let (first, second) = tokio::join!(
+        send(touch.clone(), challenge.clone()),
+        send(touch, challenge)
+    );
+    let (ok, refused) = match (first, second) {
+        (Ok(one), Err(other)) | (Err(other), Ok(one)) => (one, other),
+        (Err(first), Err(second)) => panic!("both were refused: {first:?} {second:?}"),
+        (Ok(_), Ok(_)) => panic!("one challenge undid the operation twice"),
+    };
+    assert!(ok.into_inner().operation.is_some());
+    assert_eq!(reason(&refused), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&refused), "challenge");
+    daemon.stop().await;
+}
+
+// #478 test 1 (S-412): the record of what was issued and used outlives a
+// restart; the per-run origin refuses the local page too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_touch_replayed_after_a_restart_is_refused() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let origin = page.origin.clone();
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (x, op_x) = described(client, &repo.id, "second words").await;
+    let (y, op_y) = described(client, &repo.id, "third words").await;
+
+    // A undoes X; B is started and touched, never sent.
+    let a = start_undo(&page, &repo.id, &op_x.id).await;
+    let (touch_a, challenge_a) =
+        touch_at(&page, &mut passkey, (&a.challenge, &a.assertion_challenge));
+    page.operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op_x.id,
+            Some(touch_a.clone()),
+            challenge_a.clone(),
+        ))
+        .await
+        .unwrap();
+    let b = start_undo(&page, &repo.id, &op_y.id).await;
+    let (touch_b, challenge_b) =
+        touch_at(&page, &mut passkey, (&b.challenge, &b.assertion_challenge));
+
+    let daemon = daemon.stop_keeping().await.start().await;
+    let client = &daemon.client;
+    let rows = daemon.handle.state().db.touches().unwrap();
+    let spent = |operation: &str| {
+        rows.iter()
+            .find(|row| row.approves.contains(operation))
+            .map(|row| row.spent_at.is_some())
+    };
+    assert_eq!(spent(&op_x.id), Some(true), "{rows:#?}");
+    assert_eq!(spent(&op_y.id), Some(false), "{rows:#?}");
+
+    // A's challenge, from a new session: used already.
+    let page = ui(client).await;
+    let status = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op_x.id, Some(touch_a), challenge_a))
+        .await
+        .unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    assert!(status.message().contains("used already"), "{status:?}");
+
+    // B's: started by another page, and taken all the same.
+    let head = head_operation(client, &repo.id).await;
+    let status = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op_y.id, Some(touch_b), challenge_b))
+        .await
+        .unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    assert!(status.message().contains("another page"), "{status:?}");
+    assert_eq!(
+        head_operation(client, &repo.id).await,
+        head,
+        "nothing was written"
+    );
+    let rows = daemon.handle.state().db.touches().unwrap();
+    assert!(
+        rows.iter()
+            .find(|row| row.approves.contains(&op_y.id))
+            .is_some_and(|row| row.spent_at.is_some()),
+        "{rows:#?}"
+    );
+
+    // A new start and its touch undo Y.
+    let started = start_undo(&page, &repo.id, &op_y.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    page.operations()
+        .undo_operation(web_undo(&repo.id, &op_y.id, Some(touch), challenge))
+        .await
+        .unwrap();
+    assert!(!hidden(client, &repo.id, &y.commit_id).await);
+    assert!(
+        !hidden(client, &repo.id, &x.commit_id).await,
+        "X's undo stood: its describe is hidden"
+    );
+    assert_ne!(origin, ui(client).await.origin, "a name of its own per run");
+    daemon.stop().await;
+}
+
+// R3.47 test 6, #478 test 6 (S-349): a synced passkey undoes an operation
+// from the web again once its undo was undone: each start is a new
+// challenge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_passkey_undoes_an_operation_again() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (change, op) = described(client, &repo.id, "second words").await;
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    let undone = page
+        .operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id,
+            Some(touch.clone()),
+            challenge.clone(),
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    // The first touch, its challenge spent, is refused.
+    let status = page
+        .operations()
+        .undo_operation(web_undo(&repo.id, &op.id, Some(touch), challenge))
+        .await
+        .unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    // Redo on the socket, then a new start and touch undo it again.
+    client
+        .undo_operation(web_undo(&repo.id, &undone.id, None, Vec::new()))
+        .await
+        .unwrap();
+    assert!(hidden(client, &repo.id, &change.commit_id).await);
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    page.operations()
+        .undo_operation(web_undo(&repo.id, &op.id, Some(touch), challenge))
+        .await
+        .unwrap();
+    assert!(!hidden(client, &repo.id, &change.commit_id).await);
+    daemon.stop().await;
+}
+
+// #478 test 7 (S-412): an undo the daemon refuses spends its challenge; the
+// next try is a new start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_undo_spends_its_challenge() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::Es256);
+    passkey.set_sign_count(None);
+    register(&page, &mut passkey, "", None).await.unwrap();
+    let (change, first) = described(client, &repo.id, "second words").await;
+    let later = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.change_id.clone(),
+            description: "third words".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let send = |presence: PasskeyAssertion, challenge: Vec<u8>| {
+        let mut operations = page.operations();
+        let request = web_undo(&repo.id, &first.id, Some(presence), challenge);
+        async move { operations.undo_operation(request).await }
+    };
+    let started = start_undo(&page, &repo.id, &first.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    let status = send(touch.clone(), challenge.clone()).await.unwrap_err();
+    assert_eq!(reason(&status), "OPERATION_SUPERSEDED", "{status:?}");
+    let status = send(touch, challenge).await.unwrap_err();
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    assert!(status.message().contains("used already"), "{status:?}");
+
+    // Once the later work is undone, a new start undoes it.
+    client
+        .undo_operation(web_undo(&repo.id, &later.id, None, Vec::new()))
+        .await
+        .unwrap();
+    let started = start_undo(&page, &repo.id, &first.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    send(touch, challenge).await.unwrap();
     daemon.stop().await;
 }
 
@@ -3462,14 +3950,15 @@ async fn a_web_undo_is_a_persons() {
         .unwrap()
         .id;
 
-    let touch = assertion(
+    let started = start_undo(&page, &repo.id, &op).await;
+    let (touch, challenge) = touch_at(
+        &page,
         &mut passkey,
-        &page.origin,
-        &reef_evidence::webauthn::undo_challenge(&repo.id, &op),
+        (&started.challenge, &started.assertion_challenge),
     );
     let undone = page
         .operations()
-        .undo_operation(web_undo(&repo.id, &op, Some(touch)))
+        .undo_operation(web_undo(&repo.id, &op, Some(touch), challenge))
         .await
         .unwrap()
         .into_inner();
@@ -3489,31 +3978,48 @@ async fn a_web_undo_is_a_persons() {
     daemon.stop().await;
 }
 
-// R3.47 test 5 (S-348): an identity with no passkey undoes nothing from the
-// web UI, whatever it sends.
+// R3.47 test 5, #478 test 8 (S-348): an identity with no passkey starts no
+// touch, so it undoes nothing from the web UI, whatever it sends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_web_undo_by_an_identity_with_no_passkey_is_refused() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
     let page = ui(client).await;
     let (change, op) = described(client, &repo.id, "second words").await;
-    let mut stranger = Authenticator::new(Algorithm::Es256);
-    let presence = assertion(
-        &mut stranger,
-        &page.origin,
-        &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
-    );
     let status = page
         .operations()
-        .undo_operation(web_undo(&repo.id, &op.id, Some(presence)))
+        .start_undo(v1::StartUndoRequest {
+            repo: repo.id.clone(),
+            operation_id: op.id.clone(),
+        })
         .await
         .unwrap_err();
-    let (code, reason, metadata) = refusal(&status);
+    let (code, named, metadata) = refusal(&status);
     assert_eq!(code, Code::FailedPrecondition);
-    assert_eq!(reason, "PASSKEY_REQUIRED");
+    assert_eq!(named, "PASSKEY_REQUIRED");
     assert_eq!(
         metadata.get("has_passkey").map(String::as_str),
         Some("false")
+    );
+
+    // A stranger's passkey at the page, over a challenge never issued: the
+    // take refuses it first.
+    let mut stranger = Authenticator::new(Algorithm::Es256);
+    let status = page
+        .operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id,
+            Some(assertion(&mut stranger, &page.origin, &[0; 32])),
+            vec![7; 32],
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "challenge");
+    assert!(
+        status.message().contains("no undo was started"),
+        "{status:?}"
     );
     assert!(
         hidden(client, &repo.id, &change.commit_id).await,
@@ -3522,112 +4028,10 @@ async fn a_web_undo_by_an_identity_with_no_passkey_is_refused() {
     daemon.stop().await;
 }
 
-// R3.47 test 6 (S-349): a synced passkey's count stays 0, so its touch
-// sent again passes the count; the daemon remembers the passkey approved
-// this operation's undo, even after the undo was itself undone. Any other
-// touch over the operation (a new one, or a signature re-encoded) is the
-// same approval, so the next undo of it is the terminal's.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_synced_passkeys_touch_undoes_once() {
-    let (daemon, repo) = fixture().await;
-    let client = &daemon.client;
-    let page = ui(client).await;
-    let mut passkey = Authenticator::new(Algorithm::Es256);
-    passkey.set_sign_count(None);
-    register(&page, &mut passkey, "", None).await.unwrap();
-    let (_, op) = described(client, &repo.id, "second words").await;
-    let touch = assertion(
-        &mut passkey,
-        &page.origin,
-        &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
-    );
-    let undone = page
-        .operations()
-        .undo_operation(web_undo(&repo.id, &op.id, Some(touch.clone())))
-        .await
-        .unwrap()
-        .into_inner()
-        .operation
-        .unwrap();
-    let replay = |presence: PasskeyAssertion| {
-        let mut operations = page.operations();
-        let request = web_undo(&repo.id, &op.id, Some(presence));
-        async move { operations.undo_operation(request).await }
-    };
-    let status = replay(touch.clone()).await.unwrap_err();
-    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID", "{status:?}");
-    assert_eq!(check(&status), "spent");
-    client
-        .undo_operation(web_undo(&repo.id, &undone.id, None))
-        .await
-        .unwrap();
-    let status = replay(touch).await.unwrap_err();
-    assert_eq!(check(&status), "spent", "a redo does not revive the touch");
-    let fresh = assertion(
-        &mut passkey,
-        &page.origin,
-        &reef_evidence::webauthn::undo_challenge(&repo.id, &op.id),
-    );
-    let status = replay(fresh).await.unwrap_err();
-    assert_eq!(check(&status), "spent", "{status:?}");
-    client
-        .undo_operation(web_undo(&repo.id, &op.id, None))
-        .await
-        .unwrap();
-    daemon.stop().await;
-}
-
-// R3.47 (S-349): an undo the daemon refuses spends no approval, so a
-// synced passkey undoes the operation once its later work is undone.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_undo_leaves_a_synced_passkeys_approval() {
-    let (daemon, repo) = fixture().await;
-    let client = &daemon.client;
-    let page = ui(client).await;
-    let mut passkey = Authenticator::new(Algorithm::Es256);
-    passkey.set_sign_count(None);
-    register(&page, &mut passkey, "", None).await.unwrap();
-    let (change, first) = described(client, &repo.id, "second words").await;
-    let later = client
-        .describe_change(DescribeChangeRequest {
-            repo: repo.id.clone(),
-            revision: change.change_id.clone(),
-            description: "third words".to_owned(),
-            ..DescribeChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let touch = |passkey: &mut Authenticator| {
-        assertion(
-            passkey,
-            &page.origin,
-            &reef_evidence::webauthn::undo_challenge(&repo.id, &first.id),
-        )
-    };
-    let send = |presence: PasskeyAssertion| {
-        let mut operations = page.operations();
-        let request = web_undo(&repo.id, &first.id, Some(presence));
-        async move { operations.undo_operation(request).await }
-    };
-    let status = send(touch(&mut passkey)).await.unwrap_err();
-    assert_eq!(reason(&status), "OPERATION_SUPERSEDED", "{status:?}");
-    client
-        .undo_operation(web_undo(&repo.id, &later.id, None))
-        .await
-        .unwrap();
-    let approved = touch(&mut passkey);
-    send(approved.clone()).await.unwrap();
-    let status = send(approved).await.unwrap_err();
-    assert_eq!(check(&status), "spent");
-    daemon.stop().await;
-}
-
 // R3.47 (S-348): a touch never takes a landing back. The operation that
 // made a commit later fast-forwarded onto `main` is refused before
-// anything is written, `main` stays on the landed commit, and a synced
-// passkey's approval comes back.
+// anything is written, `main` stays on the landed commit, and the touch is
+// spent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_web_undo_never_takes_a_landing_back() {
     let (daemon, repo) = fixture().await;
@@ -3661,15 +4065,21 @@ async fn a_web_undo_never_takes_a_landing_back() {
     let (change, made) = (edited.change.unwrap(), edited.operation.unwrap());
     let landing = propose_and_land(client, &repo.id, &change).await;
     assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
-    let touch = assertion(
-        &mut passkey,
-        &page.origin,
-        &reef_evidence::webauthn::undo_challenge(&repo.id, &made.id),
-    );
     for _ in 0..2 {
+        let started = start_undo(&page, &repo.id, &made.id).await;
+        let (touch, challenge) = touch_at(
+            &page,
+            &mut passkey,
+            (&started.challenge, &started.assertion_challenge),
+        );
         let status = page
             .operations()
-            .undo_operation(web_undo(&repo.id, &made.id, Some(touch.clone())))
+            .undo_operation(web_undo(
+                &repo.id,
+                &made.id,
+                Some(touch.clone()),
+                challenge.clone(),
+            ))
             .await
             .unwrap_err();
         let (code, reason, metadata) = refusal(&status);
@@ -3679,6 +4089,24 @@ async fn a_web_undo_never_takes_a_landing_back() {
             "{status:?}"
         );
         assert_eq!(metadata.get("bookmark").map(String::as_str), Some("main"));
+        // The refusal spends the challenge: the same touch again is refused
+        // as used, so the next try is a new start (#478, ADR 0118 decision 6).
+        let again = page
+            .operations()
+            .undo_operation(web_undo(&repo.id, &made.id, Some(touch), challenge))
+            .await
+            .unwrap_err();
+        let (code, reason, metadata) = refusal(&again);
+        assert_eq!(
+            (code, reason.as_str()),
+            (Code::InvalidArgument, "PASSKEY_ASSERTION_INVALID"),
+            "{again:?}"
+        );
+        assert_eq!(
+            metadata.get("check").map(String::as_str),
+            Some("challenge"),
+            "{again:?}"
+        );
     }
     let main = client
         .get_change(GetChangeRequest {
@@ -3720,13 +4148,19 @@ async fn a_web_undo_of_a_proposal_records_the_session() {
     };
     let proposed = transitions(client).await.remove(0);
     assert_eq!(proposed.to(), LifecycleState::Proposed);
-    let touch = assertion(
+    let started = start_undo(&page, &repo.id, &proposed.operation_id).await;
+    let (touch, challenge) = touch_at(
+        &page,
         &mut passkey,
-        &page.origin,
-        &reef_evidence::webauthn::undo_challenge(&repo.id, &proposed.operation_id),
+        (&started.challenge, &started.assertion_challenge),
     );
     page.operations()
-        .undo_operation(web_undo(&repo.id, &proposed.operation_id, Some(touch)))
+        .undo_operation(web_undo(
+            &repo.id,
+            &proposed.operation_id,
+            Some(touch),
+            challenge,
+        ))
         .await
         .unwrap();
     let newest = transitions(client).await.remove(0);
@@ -3750,16 +4184,25 @@ async fn a_web_undo_takes_a_live_passkey_of_the_default_identity() {
     let mut alices = Authenticator::new(Algorithm::Es256);
     register(&page, &mut alices, "alice", None).await.unwrap();
     let (change, op) = described(client, &repo.id, "second words").await;
-    let challenge = reef_evidence::webauthn::undo_challenge(&repo.id, &op.id);
-    let undo = |presence| {
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (_, challenge) = touch_at(
+        &page,
+        &mut mine,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    let undo = |presence: PasskeyAssertion, challenge: Vec<u8>| {
         let mut operations = page.operations();
-        let request = web_undo(&repo.id, &op.id, Some(presence));
+        let request = web_undo(&repo.id, &op.id, Some(presence), challenge);
         async move { operations.undo_operation(request).await }
     };
 
-    let status = undo(assertion(&mut alices, &page.origin, &challenge))
-        .await
-        .unwrap_err();
+    // Another identity's passkey, over this page's challenge.
+    let status = undo(
+        assertion(&mut alices, &page.origin, &started.assertion_challenge),
+        challenge.clone(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(check(&status), "passkey", "another identity's passkey");
 
     let mut replacement = Authenticator::new(Algorithm::Es256);
@@ -3767,9 +4210,13 @@ async fn a_web_undo_takes_a_live_passkey_of_the_default_identity() {
         .await
         .unwrap();
     remove_with(&page, &registered, &mut replacement).await;
-    let status = undo(assertion(&mut mine, &page.origin, &challenge))
-        .await
-        .unwrap_err();
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut mine,
+        (&started.challenge, &started.assertion_challenge),
+    );
+    let status = undo(touch, challenge).await.unwrap_err();
     assert_eq!(check(&status), "passkey", "a removed passkey");
 
     client
@@ -3779,12 +4226,17 @@ async fn a_web_undo_takes_a_live_passkey_of_the_default_identity() {
         })
         .await
         .unwrap();
-    let status = undo(assertion(&mut replacement, &page.origin, &challenge))
+    let status = page
+        .operations()
+        .start_undo(v1::StartUndoRequest {
+            repo: repo.id.clone(),
+            operation_id: op.id.clone(),
+        })
         .await
         .unwrap_err();
-    let (code, reason, metadata) = refusal(&status);
+    let (code, named, metadata) = refusal(&status);
     assert_eq!(code, Code::FailedPrecondition);
-    assert_eq!(reason, "PASSKEY_REQUIRED");
+    assert_eq!(named, "PASSKEY_REQUIRED");
     assert_eq!(
         metadata.get("has_passkey").map(String::as_str),
         Some("false")
@@ -3796,12 +4248,14 @@ async fn a_web_undo_takes_a_live_passkey_of_the_default_identity() {
     daemon.stop().await;
 }
 
-/// A web revert of `commit` onto `main` at `head`, with `presence`.
+/// A web revert of `commit` onto `main` at `head`, with `presence` over
+/// `challenge`.
 fn web_revert(
     repo: &str,
     head: &str,
     commit: &str,
     presence: Option<PasskeyAssertion>,
+    challenge: Vec<u8>,
 ) -> RevertChangeRequest {
     RevertChangeRequest {
         repo: repo.to_owned(),
@@ -3812,6 +4266,7 @@ fn web_revert(
         actor: TransitionActor::Human.into(),
         reason: String::new(),
         presence,
+        challenge,
     }
 }
 
@@ -3823,13 +4278,10 @@ async fn outside_main(client: &Client, repo: &SyntheticRepo) -> (v1::Change, v1:
     (base, landed)
 }
 
-fn revert_challenge(repo: &str, destination: &str, head: &str, commit: &str) -> [u8; 32] {
-    reef_evidence::webauthn::revert_challenge(repo, destination, head, &[commit.to_owned()])
-}
-
-// R3.47 test 45 (S-353, S-355): the page reverts only as a person's
-// proposal at the head it showed, with a touch over that revert, from the
-// web UI's origin, once; the touch is no sign-off; the socket refuses one.
+// R3.47 test 45, #478 test 9 (S-353, S-355): the page reverts only as a
+// person's proposal at the head it showed, with a touch over the challenge
+// StartRevert gave it, once; the touch is no sign-off; the socket refuses
+// one.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -3844,17 +4296,26 @@ async fn a_web_revert_takes_a_touch() {
     let page_session = registered.created_web_session.unwrap();
     let (base, landed) = outside_main(client, &repo).await;
     let (head, commit) = (landed.commit_id.as_str(), landed.commit_id.as_str());
-    let challenge = revert_challenge(&repo.id, "main", head, commit);
+    let started = start_revert(&page, &repo.id, head, &[commit]).await;
+    assert_eq!(started.destination, "main");
+    assert_eq!(started.credential_ids, [passkey.credential_id().to_vec()]);
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
 
     for refused in [
-        web_revert(&repo.id, head, commit, None),
+        web_revert(&repo.id, head, commit, Some(touch.clone()), Vec::new()),
+        web_revert(&repo.id, head, commit, Some(touch.clone()), vec![0; 31]),
         RevertChangeRequest {
             propose: false,
             ..web_revert(
                 &repo.id,
                 head,
                 commit,
-                Some(assertion(&mut passkey, &page.origin, &challenge)),
+                Some(touch.clone()),
+                challenge.clone(),
             )
         },
         RevertChangeRequest {
@@ -3863,15 +4324,11 @@ async fn a_web_revert_takes_a_touch() {
                 &repo.id,
                 head,
                 commit,
-                Some(assertion(&mut passkey, &page.origin, &challenge)),
+                Some(touch.clone()),
+                challenge.clone(),
             )
         },
-        web_revert(
-            &repo.id,
-            "",
-            commit,
-            Some(assertion(&mut passkey, &page.origin, &challenge)),
-        ),
+        web_revert(&repo.id, "", commit, Some(touch.clone()), challenge.clone()),
     ] {
         let status = page.changes().revert_change(refused).await.unwrap_err();
         let (code, reason, metadata) = refusal(&status);
@@ -3880,58 +4337,63 @@ async fn a_web_revert_takes_a_touch() {
         assert_eq!(metadata.get("rule").map(String::as_str), Some("revert"));
     }
 
-    for (presence, want) in [
-        (
-            assertion(
-                &mut passkey,
-                &page.origin,
-                &revert_challenge(&repo.id, "main", &base.commit_id, commit),
-            ),
-            "challenge",
-        ),
-        (
-            assertion(
-                &mut passkey,
-                &page.origin,
-                &revert_challenge(&repo.id, "release", head, commit),
-            ),
-            "challenge",
-        ),
-        (
-            assertion(
-                &mut passkey,
-                &page.origin,
-                &revert_challenge("0123456789abcdef", "main", head, commit),
-            ),
-            "challenge",
-        ),
-        (
-            assertion(
-                &mut passkey,
-                &page.origin,
-                &reef_evidence::webauthn::undo_challenge(&repo.id, commit),
-            ),
-            "challenge",
-        ),
-        (
-            assertion(&mut passkey, "http://evil.reef.localhost:1", &challenge),
-            "origin",
-        ),
-    ] {
-        let status = page
-            .changes()
-            .revert_change(web_revert(&repo.id, head, commit, Some(presence)))
-            .await
-            .unwrap_err();
-        assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
-        assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
-        assert_eq!(check(&status), want);
-    }
+    // A touch made elsewhere is refused, and the challenge is taken first.
+    let elsewhere = assertion(
+        &mut passkey,
+        "http://evil.reef.localhost:1",
+        &started.assertion_challenge,
+    );
+    let status = page
+        .changes()
+        .revert_change(web_revert(
+            &repo.id,
+            head,
+            commit,
+            Some(elsewhere),
+            challenge.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "origin", "{status:?}");
 
-    let touch = assertion(&mut passkey, &page.origin, &challenge);
+    // A challenge started for other commits is refused, and spent.
+    let other = start_revert(&page, &repo.id, head, &[&base.commit_id]).await;
+    let (other_touch, other_challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&other.challenge, &other.assertion_challenge),
+    );
+    let status = page
+        .changes()
+        .revert_change(web_revert(
+            &repo.id,
+            head,
+            commit,
+            Some(other_touch),
+            other_challenge,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "challenge");
+    assert!(status.message().contains("another revert"), "{status:?}");
+
+    let started = start_revert(&page, &repo.id, head, &[commit]).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
     let reverted = page
         .changes()
-        .revert_change(web_revert(&repo.id, head, commit, Some(touch.clone())))
+        .revert_change(web_revert(
+            &repo.id,
+            head,
+            commit,
+            Some(touch.clone()),
+            challenge.clone(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -3960,29 +4422,43 @@ async fn a_web_revert_takes_a_touch() {
 
     let status = page
         .changes()
-        .revert_change(web_revert(&repo.id, head, commit, Some(touch)))
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch), challenge))
         .await
         .unwrap_err();
     assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
-    assert_eq!(check(&status), "counter");
+    assert_eq!(check(&status), "challenge");
+    assert!(status.message().contains("used already"), "{status:?}");
 
+    // The socket refuses a touch, and starts no challenge.
+    let socket =
+        ChangeServiceClient::<tonic::transport::Channel>::new(socket_channel(&daemon).await)
+            .start_revert(v1::StartRevertRequest {
+                repo: repo.id.clone(),
+                destination: "main".to_owned(),
+                expected_destination_commit: head.to_owned(),
+                commits: vec![commit.to_owned()],
+            })
+            .await
+            .unwrap_err();
+    assert_eq!(reason(&socket), "PASSKEY_NEEDS_WEB");
+    let started = start_revert(&page, &repo.id, head, &[commit]).await;
+    let (touch, challenge) = touch_at(
+        &page,
+        &mut passkey,
+        (&started.challenge, &started.assertion_challenge),
+    );
     let socket = client
-        .revert_change(web_revert(
-            &repo.id,
-            head,
-            commit,
-            Some(assertion(&mut passkey, &page.origin, &challenge)),
-        ))
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch), challenge))
         .await
         .unwrap_err();
     assert_eq!(socket.reason(), "PASSKEY_NEEDS_WEB");
     daemon.stop().await;
 }
 
-// R3.47 (S-355): a synced passkey's revert touch, sent again, is spent;
-// a revert the daemon refuses before writing spends nothing.
+// R3.47 (S-355), #478 test 9: a revert's touch is spent once, whatever the
+// revert then answers.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_synced_passkeys_revert_touch_reverts_once() {
+async fn a_revert_touch_is_spent_once() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
     let page = ui(client).await;
@@ -3991,46 +4467,65 @@ async fn a_synced_passkeys_revert_touch_reverts_once() {
     register(&page, &mut passkey, "", None).await.unwrap();
     let (_, landed) = outside_main(client, &repo).await;
     let (head, commit) = (landed.commit_id.as_str(), landed.commit_id.as_str());
-    let touch = assertion(
+
+    // A revert the daemon refuses before it writes spends its challenge.
+    let started = start_revert(&page, &repo.id, head, &[commit]).await;
+    let (touch, challenge) = touch_at(
+        &page,
         &mut passkey,
-        &page.origin,
-        &revert_challenge(&repo.id, "main", head, commit),
+        (&started.challenge, &started.assertion_challenge),
     );
     let status = page
         .changes()
         .revert_change(RevertChangeRequest {
             reason: "bad\u{1}".to_owned(),
-            ..web_revert(&repo.id, head, commit, Some(touch.clone()))
+            ..web_revert(
+                &repo.id,
+                head,
+                commit,
+                Some(touch.clone()),
+                challenge.clone(),
+            )
         })
         .await
         .unwrap_err();
     assert_eq!(reason(&status), "INVALID_REASON", "{status:?}");
-    page.changes()
-        .revert_change(web_revert(&repo.id, head, commit, Some(touch.clone())))
-        .await
-        .unwrap();
     let status = page
         .changes()
-        .revert_change(web_revert(&repo.id, head, commit, Some(touch)))
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch), challenge))
         .await
         .unwrap_err();
     assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID", "{status:?}");
-    assert_eq!(check(&status), "spent");
-    let fresh = assertion(
+    assert_eq!(check(&status), "challenge");
+    assert!(status.message().contains("used already"), "{status:?}");
+
+    // A new start reverts it, and its challenge survives a restart as spent.
+    let started = start_revert(&page, &repo.id, head, &[commit]).await;
+    let (touch, challenge) = touch_at(
+        &page,
         &mut passkey,
-        &page.origin,
-        &revert_challenge(&repo.id, "main", head, commit),
+        (&started.challenge, &started.assertion_challenge),
     );
+    page.changes()
+        .revert_change(web_revert(
+            &repo.id,
+            head,
+            commit,
+            Some(touch.clone()),
+            challenge.clone(),
+        ))
+        .await
+        .unwrap();
+    let daemon = daemon.stop_keeping().await.start().await;
+    let client = &daemon.client;
+    let page = ui(client).await;
     let status = page
         .changes()
-        .revert_change(web_revert(&repo.id, head, commit, Some(fresh)))
+        .revert_change(web_revert(&repo.id, head, commit, Some(touch), challenge))
         .await
         .unwrap_err();
-    assert_eq!(
-        check(&status),
-        "spent",
-        "the same revert is the terminal's now"
-    );
+    assert_eq!(check(&status), "challenge", "{status:?}");
+    assert!(status.message().contains("used already"), "{status:?}");
     daemon.stop().await;
 }
 
@@ -4238,14 +4733,15 @@ async fn a_leaked_session_lands_no_revert_automatically() {
     let page = ui(client).await;
     let mut passkey = Authenticator::new(Algorithm::Es256);
     register(&page, &mut passkey, "", None).await.unwrap();
-    let touch = assertion(
+    let started = start_revert(&page, &repo.id, &head, &[&head]).await;
+    let (touch, challenge) = touch_at(
+        &page,
         &mut passkey,
-        &page.origin,
-        &revert_challenge(&repo.id, "main", &head, &head),
+        (&started.challenge, &started.assertion_challenge),
     );
     let change = page
         .changes()
-        .revert_change(web_revert(&repo.id, &head, &head, Some(touch)))
+        .revert_change(web_revert(&repo.id, &head, &head, Some(touch), challenge))
         .await
         .unwrap()
         .into_inner()
@@ -4325,14 +4821,15 @@ async fn a_web_revert_lands_only_on_its_own_accept() {
     // The web UI's default identity reverts; alice signs off.
     let mut mine = Authenticator::new(Algorithm::Es256);
     register(&page, &mut mine, "", None).await.unwrap();
-    let touch = assertion(
+    let started = start_revert(&page, &repo.id, &head, &[&head]).await;
+    let (touch, challenge) = touch_at(
+        &page,
         &mut mine,
-        &page.origin,
-        &revert_challenge(&repo.id, "main", &head, &head),
+        (&started.challenge, &started.assertion_challenge),
     );
     let reverted = page
         .changes()
-        .revert_change(web_revert(&repo.id, &head, &head, Some(touch)))
+        .revert_change(web_revert(&repo.id, &head, &head, Some(touch), challenge))
         .await
         .unwrap()
         .into_inner();
@@ -4433,14 +4930,15 @@ async fn an_accepted_revert_waits_for_a_persons_request() {
 
     let mut mine = Authenticator::new(Algorithm::Es256);
     register(&page, &mut mine, "", None).await.unwrap();
-    let touch = assertion(
+    let started = start_revert(&page, &repo.id, &head, &[&head]).await;
+    let (touch, challenge) = touch_at(
+        &page,
         &mut mine,
-        &page.origin,
-        &revert_challenge(&repo.id, "main", &head, &head),
+        (&started.challenge, &started.assertion_challenge),
     );
     let change = page
         .changes()
-        .revert_change(web_revert(&repo.id, &head, &head, Some(touch)))
+        .revert_change(web_revert(&repo.id, &head, &head, Some(touch), challenge))
         .await
         .unwrap()
         .into_inner()
@@ -4938,5 +5436,89 @@ async fn a_phone_asks_only_for_its_own_person() {
     let (_, reason, metadata) = refusal(&refused);
     assert_eq!(reason, "SESSION_KEY_REFUSED", "{refused:?}");
     assert_eq!(metadata["rule"], "token_identity_mismatch");
+    daemon.stop().await;
+}
+
+// #478 test 4 (S-403, S-413): a phone's passkey approves no undo on the
+// computer, and a paired device starts no touch at all, so the refusal that
+// kept undo off the phone still stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_passkeys_touch_does_not_undo_on_the_computer() {
+    let (daemon, repo) = fixture_with(device::phone_daemon).await;
+    let client = &daemon.client;
+    // The phone's passkey is the person's first, trusted on first use;
+    // the local page's is the second, and no passkey of theirs is at its
+    // RP ID yet, so it needs no touch either.
+    let addr = device::listening(&daemon).await;
+    let phone = device::pair(client, addr, "iphone").await;
+    let mut face_id = Authenticator::new(Algorithm::Es256);
+    let request = phone.add_passkey(&mut face_id).await.unwrap();
+    let stored = device::confirm(client, &request).await.passkey.unwrap();
+    assert_eq!(stored.rp_id, device::PHONE_RP);
+    let page = ui(client).await;
+    let mut local = Authenticator::new(Algorithm::Es256);
+    register(&page, &mut local, "", None).await.unwrap();
+
+    let (change, op) = described(client, &repo.id, "second words").await;
+    let started = start_undo(&page, &repo.id, &op.id).await;
+    assert_eq!(started.rp_id, RP);
+    assert_eq!(
+        started.credential_ids,
+        [local.credential_id().to_vec()],
+        "only this page's passkeys"
+    );
+
+    // The phone's passkey, at the phone's origin, over the local challenge:
+    // not this page's RP ID.
+    let challenge: [u8; 32] = started.assertion_challenge.clone().try_into().unwrap();
+    let touch = device::assert(&mut face_id, device::PHONE_RP, device::ORIGIN, &challenge);
+    let status = page
+        .operations()
+        .undo_operation(web_undo(
+            &repo.id,
+            &op.id,
+            Some(touch),
+            started.challenge.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&status), "PASSKEY_ASSERTION_INVALID");
+    assert_eq!(check(&status), "rp", "{status:?}");
+    assert!(
+        hidden(client, &repo.id, &change.commit_id).await,
+        "nothing was undone"
+    );
+
+    // A device's starts are refused at the gate.
+    for refused in [
+        refusal(
+            &phone
+                .call::<_, v1::StartUndoResponse>(
+                    "/reef.api.v1.OperationService/StartUndo",
+                    &v1::StartUndoRequest {
+                        repo: repo.id.clone(),
+                        operation_id: op.id.clone(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+        )
+        .1,
+        refusal(
+            &phone
+                .call::<_, v1::StartRevertResponse>(
+                    "/reef.api.v1.ChangeService/StartRevert",
+                    &v1::StartRevertRequest {
+                        repo: repo.id.clone(),
+                        ..v1::StartRevertRequest::default()
+                    },
+                )
+                .await
+                .unwrap_err(),
+        )
+        .1,
+    ] {
+        assert_eq!(refused, "REMOTE_ACCESS_DENIED");
+    }
     daemon.stop().await;
 }

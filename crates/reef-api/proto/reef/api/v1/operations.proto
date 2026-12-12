@@ -67,6 +67,18 @@ service OperationService {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Starts a web undo (#478): a challenge, single use, 2 minutes, for this
+  // web UI session's page, approving the undo of one operation. Through the
+  // web UI's listener only. The page signs `assertion_challenge` and sends
+  // `challenge` back with the undo.
+  //
+  // Errors: as for GetOperation; FAILED_PRECONDITION with reason
+  // PASSKEY_REQUIRED (metadata `identity`, `has_passkey` `false`) when the
+  // default person identity has no live passkey; PASSKEY_NEEDS_WEB on the
+  // socket and PASSKEY_OVER_REMOTE through the remote listener.
+  rpc StartUndo(StartUndoRequest) returns (StartUndoResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+  }
   // Undoes exactly one operation, as `jj op revert` does, recording a new
   // operation: what it created is abandoned or rewritten back, what it hid
   // comes back, and the bookmarks and working copies it moved go back;
@@ -108,11 +120,13 @@ service OperationService {
   // wrote since is refused, as above. An undo that would rebase more than
   // 256 changes is OPERATION_NOT_UNDOABLE before anything is written.
   //
-  // Through the web UI's listener (R3.47), an undo names no `workspace` and
-  // carries `presence`, checked as RemovePasskey checks its assertion;
-  // without either it is PERMISSION_DENIED with reason WEB_ACCESS_DENIED
-  // (metadata `rule` `undo`). `presence` through the socket is
-  // PASSKEY_NEEDS_WEB, and through the remote listener PASSKEY_OVER_REMOTE.
+  // Through the web UI's listener (R3.47, #478), an undo names no
+  // `workspace` and carries `presence` over the `challenge` StartUndo issued
+  // this page, the challenge used once; without either, or with a challenge
+  // that is not 32 bytes, it is PERMISSION_DENIED with reason
+  // WEB_ACCESS_DENIED (metadata `rule` `undo`). `presence` through the
+  // socket is PASSKEY_NEEDS_WEB, and through the remote listener
+  // PASSKEY_OVER_REMOTE.
   //
   // Never undone (INVALID_ARGUMENT, reason OPERATION_NOT_UNDOABLE): the
   // root operation, a merge of concurrent operations, one that adds or
@@ -491,16 +505,48 @@ message UndoOperationRequest {
   // The operation to undo, as an id or unique prefix. Required.
   string operation_id = 3;
   // A user-verified passkey assertion over
-  // SHA-256(PAE("application/vnd.reef-vcs.undo", "undo\n" + repository id +
-  // "\n" + the operation's full id + "\n")), by a live passkey of the daemon's
-  // default person identity (R3.47). Required through the web UI's listener;
-  // refused elsewhere.
+  // SHA-256(PAE("application/vnd.reef-vcs.undo", "undo\n" + the challenge
+  // StartUndo returned, unpadded base64url + "\n" + repository id + "\n" +
+  // the operation's full id + "\n")), by a live passkey of the daemon's
+  // default person identity (R3.47, #478). Required through the web UI's
+  // listener; refused elsewhere.
   PasskeyAssertion presence = 4;
   // Who undoes it: HUMAN or AGENT; UNSPECIFIED is AGENT when the call
   // carries an agent name and HUMAN otherwise, as for TransitionChange.
   // Through the web listener it is a person's whatever it says; through the
   // remote listener a token's. DAEMON is read as UNSPECIFIED (R3.26).
   TransitionActor actor = 5;
+  // The challenge StartUndo returned for this undo (#478): 32 bytes, single
+  // use, from this page. Required through the web UI's listener, and taken
+  // whatever the undo then answers; refused without it, or with another
+  // length, as WEB_ACCESS_DENIED (rule `undo`) by the web gate, and as
+  // PASSKEY_ASSERTION_INVALID (metadata `check` `challenge`) when it was
+  // used, expired, started by another page or for another operation.
+  bytes challenge = 6;
+}
+
+// Start a web undo's one-use challenge.
+message StartUndoRequest {
+  // The repository.
+  string repo = 1;
+  // The operation to undo, as an id or unique prefix.
+  string operation_id = 2;
+}
+
+// The challenge a web undo is made with.
+message StartUndoResponse {
+  // 32 random bytes, single use, for this page.
+  bytes challenge = 1;
+  // 2 minutes from now.
+  google.protobuf.Timestamp expires_at = 2;
+  // What the passkey signs.
+  bytes assertion_challenge = 3;
+  // The page's RP ID.
+  string rp_id = 4;
+  // The person's live passkeys at `rp_id`.
+  repeated bytes credential_ids = 5;
+  // The full id the challenge approves.
+  string operation_id = 6;
 }
 
 // What an undo recorded.

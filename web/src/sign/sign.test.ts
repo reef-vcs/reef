@@ -4,15 +4,7 @@
 import { describe, expect, it } from "vitest";
 import stored from "../../../crates/reef-evidence/tests/fixtures/web-signer.json";
 import { base64, base64url, concat, hex, sha256 } from "./bytes";
-import {
-  approvalChallenge,
-  removalChallenge,
-  sessionKeyOf,
-  signProof,
-  signStatement,
-  revertChallenge,
-  undoChallenge,
-} from "./key";
+import { approvalChallenge, removalChallenge, sessionKeyOf, signProof, signStatement } from "./key";
 import { statementPayload, type Outcome } from "./statement";
 
 interface Fixture {
@@ -41,8 +33,6 @@ interface Fixture {
   statements: { target: string | null; payload: string; sha256: string; envelope: string }[];
   approvalChallenge: string;
   removalChallenge: string;
-  undoChallenge: string;
-  revertChallenge: string;
 }
 
 const fixture = stored as Fixture;
@@ -128,13 +118,8 @@ describe("the signer", () => {
     });
     expect(base64url(challenge)).toBe(fixture.approvalChallenge);
     expect(base64url(await removalChallenge(inputs.passkey))).toBe(fixture.removalChallenge);
-    expect(base64url(await undoChallenge(inputs.repo, inputs.operation))).toBe(
-      fixture.undoChallenge,
-    );
-    expect(
-      base64url(
-        await revertChallenge(inputs.repo, inputs.destination, inputs.head, inputs.commits),
-      ),
-    ).toBe(fixture.revertChallenge);
+    // The undo's and revert's challenges are the daemon's since #478
+    // (`StartUndo`, `StartRevert`); the fixture keeps Rust's bytes for them,
+    // and `web_signer::challenges_are_the_derived_ones` checks them there.
   });
 });

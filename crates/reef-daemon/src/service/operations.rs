@@ -22,8 +22,8 @@ use reef_api::v1::operation_service_server::OperationService;
 use reef_api::v1::subscribe_operations_request::Start as StartAt;
 use reef_api::v1::{
     self, GetOperationRequest, GetOperationResponse, ListOperationsRequest, ListOperationsResponse,
-    SubscribeOperationsRequest, SubscribeOperationsResponse, UndoOperationRequest,
-    UndoOperationResponse,
+    StartUndoRequest, StartUndoResponse, SubscribeOperationsRequest, SubscribeOperationsResponse,
+    UndoOperationRequest, UndoOperationResponse,
 };
 use reef_lib::error::{Classify, ErrorKind};
 use reef_lib::jj::effects::OpEffects;
@@ -678,6 +678,35 @@ impl OperationService for OperationsHandler {
         }))
     }
 
+    // #478: the one-use challenge a web undo is made with.
+    #[tracing::instrument(skip_all, fields(repo))]
+    async fn start_undo(
+        &self,
+        request: Request<StartUndoRequest>,
+    ) -> Result<Response<StartUndoResponse>, Status> {
+        let channel = super::identity::channel_of(&self.state, &request);
+        let state = &self.state;
+        let request_ref = request.get_ref();
+        // The challenge approves one operation by its full id, resolved now,
+        // so the undo that uses it undoes that id and never a prefix resolved
+        // again later.
+        let target = target(state, &request_ref.repo, "")?;
+        let entry = operation_entry(&target, &request_ref.operation_id).await?;
+        let origin = state.web.origin().unwrap_or_default();
+        let started = state
+            .identity
+            .start_undo(&channel, origin, target.repo.id, &entry.id.to_string())
+            .map_err(status)?;
+        Ok(Response::new(StartUndoResponse {
+            challenge: started.nonce.to_vec(),
+            expires_at: Some(convert::timestamp(started.expires)),
+            assertion_challenge: started.assertion_challenge.to_vec(),
+            rp_id: started.rp_id,
+            credential_ids: started.credential_ids,
+            operation_id: entry.id.to_string(),
+        }))
+    }
+
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn undo_operation(
         &self,
@@ -733,18 +762,19 @@ impl OperationService for OperationsHandler {
             _ => crate::lifecycle::Actor::Agent,
         };
         let request = request.into_inner();
-        let mut spent = None;
-        if let crate::identity::issue::Channel::Web { session } = &channel {
-            // The touch approves one operation by its full id, and the undo
-            // undoes that id, never a prefix resolved again later.
+        if matches!(channel, crate::identity::issue::Channel::Web { .. }) {
+            // The touch approves one operation by its full id, over the
+            // challenge `StartUndo` issued this page, and the undo undoes
+            // that id, never a prefix resolved again later (#478).
             let origin = state.web.origin().unwrap_or_default();
-            spent = state
+            let nonce =
+                crate::identity::passkeys::challenge_of(&request.challenge).map_err(status)?;
+            state
                 .identity
                 .verify_undo(
-                    session,
+                    &channel,
                     origin,
-                    &target.repo.id.as_hex(),
-                    &entry.id.to_string(),
+                    (&nonce, &target.repo.id.as_hex(), &entry.id.to_string()),
                     request.presence.as_ref(),
                 )
                 .map_err(status)?;
@@ -765,12 +795,7 @@ impl OperationService for OperationsHandler {
             web.as_deref(),
         ) {
             Ok(pending) => pending,
-            Err(error) => {
-                if let Some(spent) = spent {
-                    state.identity.unspend(spent);
-                }
-                return Err(status(error));
-            }
+            Err(error) => return Err(status(error)),
         };
         let record = crate::undo::records::attribute(&pending);
         let written = undo_now(
@@ -787,12 +812,9 @@ impl OperationService for OperationsHandler {
             Ok(written) => written,
             Err(refused) => {
                 if refused_before_writing(&refused) {
-                    // Nothing was undone: the record goes, and the
-                    // approval stays the person's to use.
+                    // Nothing was undone: the record goes. A refused write
+                    // spends its touch; the next try is a new challenge.
                     crate::undo::records::abandon(state, target.repo.id, &pending);
-                    if let Some(spent) = spent {
-                        state.identity.unspend(spent);
-                    }
                 }
                 return Err(refused);
             }

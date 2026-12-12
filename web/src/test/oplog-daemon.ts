@@ -4,8 +4,9 @@
 // time, concurrent heads, and a garbage collection that renames every id.
 // Pre-GC ids still answer `GetOperation`; a walk from one, or a token pinned
 // before the GC, fails with `OPERATION_LOG_REWRITTEN`, as the daemon's do.
-// `UndoOperation` answers what the test sets (R3.47), and the identity
-// service serves the default identity and its passkeys.
+// `StartUndo` issues a fixed one-use challenge (#478), `UndoOperation`
+// answers what the test sets (R3.47), and the identity service serves the
+// default identity and its passkeys.
 import { clone, create } from "@bufbuild/protobuf";
 import { timestampFromMs, timestampMs } from "@bufbuild/protobuf/wkt";
 import { Code, createRouterTransport } from "@connectrpc/connect";
@@ -23,10 +24,13 @@ import {
   OperationSchema,
   OperationService,
   SnapshotKind,
+  StartUndoResponseSchema,
   UndoOperationResponseSchema,
   type GetOperationRequest,
   type ListOperationsRequest,
   type Operation,
+  type StartUndoRequest,
+  type StartUndoResponse,
   type UndoOperationRequest,
   type UndoOperationResponse,
 } from "../gen/reef/api/v1/operations_pb";
@@ -35,11 +39,28 @@ import {
   RepositorySchema,
   RepositoryService,
 } from "../gen/reef/api/v1/repositories_pb";
+import { pageRpId } from "../sign/passkey";
 import { daemonError } from "./fakes";
 import { person } from "./identity-daemon";
 
 export const REPO = "a3dda866c7e8f343";
 export const T = Date.UTC(2026, 10, 1, 12, 0, 0);
+
+/** The challenge `StartUndo` and `StartRevert` issue in these doubles. */
+export const ASSERTION_CHALLENGE = new Uint8Array(Array.from({ length: 32 }, (_, i) => i));
+
+/** A start's answer for `account`: the daemon's challenge, and the passkeys at this page. */
+export function started(account: { passkeys: Passkey[] }, rpId = pageRpId()) {
+  return {
+    challenge: new Uint8Array(32).fill(7),
+    expiresAt: timestampFromMs(Date.now() + 120_000),
+    assertionChallenge: ASSERTION_CHALLENGE,
+    rpId,
+    credentialIds: account.passkeys
+      .filter((passkey) => passkey.rpId === rpId)
+      .map((passkey) => passkey.credentialId),
+  };
+}
 
 const ms = (operation: Operation) => (operation.endedAt ? timestampMs(operation.endedAt) : 0);
 
@@ -90,10 +111,15 @@ export class FakeOplog {
   failList: Error | undefined;
   /** The default identity's live passkeys. */
   passkeys: Passkey[] = [];
+  /** How many times a page asked for them: an undo does not since #478. */
+  listPasskeysCalls = 0;
   readonly identity = person("ann");
   readonly undoCalls: UndoOperationRequest[] = [];
+  readonly startUndoCalls: StartUndoRequest[] = [];
   /** What `UndoOperation` answers, or throws. */
   undo: UndoOperationResponse | Error = create(UndoOperationResponseSchema, {});
+  /** What `StartUndo` answers, or throws; unset for the fixed challenge. */
+  startUndo: StartUndoResponse | Error | undefined;
 
   constructor(readonly repo: string = REPO) {
     this.rootId = "0".repeat(16);
@@ -175,9 +201,23 @@ export class FakeOplog {
       });
       service(IdentityService, {
         getIdentity: () => create(GetIdentityResponseSchema, { identity: this.identity }),
-        listPasskeys: () => create(ListPasskeysResponseSchema, { passkeys: this.passkeys }),
+        listPasskeys: () => {
+          this.listPasskeysCalls += 1;
+          return create(ListPasskeysResponseSchema, { passkeys: this.passkeys });
+        },
       });
       service(OperationService, {
+        startUndo: (request) => {
+          this.startUndoCalls.push(request);
+          if (this.startUndo instanceof Error) throw this.startUndo;
+          if (this.startUndo) return this.startUndo;
+          // The challenge approves the operation's full id, which the double
+          // resolves as the id it was given.
+          return create(StartUndoResponseSchema, {
+            ...started(this),
+            operationId: request.operationId,
+          });
+        },
         undoOperation: (request) => {
           this.undoCalls.push(request);
           if (this.undo instanceof Error) throw this.undo;

@@ -1,7 +1,8 @@
-// Revert from the landed history (R3.47): which revert the selected row
-// offers, the request it sends, and the call itself, one passkey touch over
-// the repository, the destination, its head and the commits, then one
-// RevertChange that proposes the change it makes. The revert lands as any
+// Revert from the landed history (R3.47, #478): which revert the selected
+// row offers, the request it sends, and the calls themselves: StartRevert
+// for the daemon's one-use challenge, which makes every refusal the revert
+// would, one passkey touch over it, then one RevertChange carrying the
+// challenge and proposing the change it makes. The revert lands as any
 // change does; the daemon stays the judge of every case.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { client, type Connection } from "../api/connection";
@@ -11,14 +12,9 @@ import {
   type RevertChangeRequestSchema,
   type RevertChangeResponse,
 } from "../gen/reef/api/v1/changes_pb";
-import {
-  IdentityService,
-  type Identity,
-  type PasskeyAssertionSchema,
-} from "../gen/reef/api/v1/identity_pb";
+import type { PasskeyAssertionSchema } from "../gen/reef/api/v1/identity_pb";
 import { TransitionActor } from "../gen/reef/api/v1/lifecycle_pb";
-import { revertChallenge } from "../sign/key";
-import { assert, atThisPage, pageRpId, Refused } from "../sign/passkey";
+import { assert, expiresIn } from "../sign/passkey";
 import { CAP, landedRows } from "./landed-logic";
 import type { LandedRead } from "./landed-model";
 import type { LandedParams } from "./landed-route";
@@ -99,10 +95,14 @@ export function revertOffers(read: LandedRead, params: LandedParams): RevertOffe
   return { kind: "offers", destination, head, offers };
 }
 
-/** The RevertChange a touch approves: a person's, proposed, at the head the page read. */
+/**
+ * The RevertChange a touch approves: a person's, proposed, at the head the
+ * page read, carrying the challenge StartRevert issued.
+ */
 export function revertRequest(
   facts: { repoId: string; destination: string; head: string; commits: readonly string[] },
   presence?: MessageInitShape<typeof PasskeyAssertionSchema>,
+  challenge?: Uint8Array,
 ): MessageInitShape<typeof RevertChangeRequestSchema> {
   return {
     repo: facts.repoId,
@@ -112,6 +112,7 @@ export function revertRequest(
     propose: true,
     actor: TransitionActor.HUMAN,
     ...(presence ? { presence } : {}),
+    ...(challenge ? { challenge } : {}),
   };
 }
 
@@ -124,7 +125,10 @@ export function conflictedPaths(error: ReefError): { paths: string[]; more: numb
 
 export type RevertStep = "touching" | "sending";
 
-/** One touch, then one RevertChange; resolves to the daemon's answer. */
+/**
+ * StartRevert's one-use challenge, one touch over it, then one RevertChange
+ * carrying it (#478); resolves to the daemon's answer.
+ */
 export async function runRevert(
   connection: Connection,
   facts: {
@@ -132,22 +136,24 @@ export async function runRevert(
     destination: string;
     head: string;
     commits: readonly string[];
-    identity: Identity;
   },
   step: (step: RevertStep) => void,
 ): Promise<RevertChangeResponse> {
   step("touching");
-  const { passkeys } = await client(connection, IdentityService).listPasskeys({
-    identity: facts.identity.id,
+  const started = await client(connection, ChangeService).startRevert({
+    repo: facts.repoId,
+    destination: facts.destination,
+    expectedDestinationCommit: facts.head,
+    commits: [...facts.commits],
   });
-  // Only this page's: a phone's passkey asserts at its own address.
-  const local = atThisPage(passkeys);
-  if (local.length === 0) throw new Refused("Add a passkey first.");
   const presence = await assert({
-    challenge: await revertChallenge(facts.repoId, facts.destination, facts.head, facts.commits),
-    rpId: pageRpId(),
-    credentialIds: local.map((passkey) => passkey.credentialId),
+    challenge: started.assertionChallenge,
+    rpId: started.rpId,
+    credentialIds: started.credentialIds,
+    timeout: expiresIn(started.expiresAt),
   });
   step("sending");
-  return client(connection, ChangeService).revertChange(revertRequest(facts, presence));
+  return client(connection, ChangeService).revertChange(
+    revertRequest(facts, presence, started.challenge),
+  );
 }

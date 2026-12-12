@@ -595,6 +595,14 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "a person's revert of landed work, from the web UI or `reef revert`; an agent reverts in its workspace with jj",
     ),
     (
+        "/reef.api.v1.ChangeService/StartRevert",
+        "a web page's one-use passkey challenge; an agent reverts without a touch",
+    ),
+    (
+        "/reef.api.v1.OperationService/StartUndo",
+        "a web page's one-use passkey challenge; an agent undoes without a touch",
+    ),
+    (
         "/reef.api.v1.InboxService/GetInbox",
         "a person's triage view; an agent supervising others runs `reef inbox`",
     ),
@@ -1801,6 +1809,7 @@ tool!(undo_operation, args::UndoOperation, |call, args| {
             workspace: scope.workspace_id(),
             operation_id: args.operation_id,
             presence: None,
+            challenge: Vec::new(),
             // An MCP call is an agent's (R3.26).
             actor: v1::TransitionActor::Agent.into(),
         }))

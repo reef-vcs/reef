@@ -1,8 +1,10 @@
-// The history views in a real browser against a real daemon (R3.47): the
-// landed history explained, live, scrubbed and switched, at a phone's
-// width too; an undo from the activity feed with a passkey touch,
-// refused for later work and never offered for a landing; and a revert of a
-// landing from the landed history, landed through the gate (R3.47 PR 2).
+// The history views in a real browser against a real daemon (R3.47, #478):
+// the landed history explained, live, scrubbed and switched, at a phone's
+// width too; an undo from the activity feed with a passkey touch over the
+// daemon's challenge, refused for later work and never offered for a
+// landing, one assertion per undo; and a revert of a landing from the landed
+// history, landed through the gate (R3.47 PR 2), whose refusals cost no
+// touch.
 import { addPasskey, Authenticator, webAuthn } from "./passkey";
 import { describe, land, landPolicy, policy, proposedChange } from "./history";
 import { expect, noSidewaysScroll, test } from "./reef";
@@ -60,7 +62,7 @@ test("undo from the activity feed with a passkey", async ({ page, reef, browserN
   const session = await reef.session();
   const { url } = session;
   const cdp = await webAuthn(page);
-  await Authenticator.add(cdp);
+  const passkey = await Authenticator.add(cdp);
   await page.goto(session.sessionUrl);
   await expect.poll(() => new URL(page.url()).hash).toBe("");
 
@@ -73,14 +75,29 @@ test("undo from the activity feed with a passkey", async ({ page, reef, browserN
   await page.goto(`${url}passkeys`);
   await addPasskey(page, reef.identity, "Virtual Touch ID");
   await page.goto(`${url}repos/${reef.repo}/activity?op=${d1}`);
+  // One assertion for one undo: the count rises by one, and the daemon's
+  // challenge is what the passkey signed (#478).
+  const before = await passkey.signCount();
   await button.click();
   await expect(undo.getByRole("status")).toHaveText(/^Undone\./);
+  expect(await passkey.signCount()).toBe(before + 1);
   const [newest] = (await reef.reef(["op", "log", "--repo", reef.repo, "--limit", "1"])) as {
+    id: string;
     kind: string;
     web_session?: string;
   }[];
   expect(newest?.kind).toBe("undo");
   expect(newest?.web_session).toMatch(/^[0-9a-f]{16}$/);
+
+  // Redo it in a terminal, then undo it again from the page: a new start is
+  // a new challenge, so the same operation undoes twice. The undo is a
+  // person's, so the terminal declares one (R3.26).
+  await reef.reef(["undo", newest?.id ?? "", "--repo", reef.repo, "--actor", "human"]);
+  expect(await passkey.signCount()).toBe(before + 1);
+  await page.goto(`${url}repos/${reef.repo}/activity?op=${d1}`);
+  await button.click();
+  await expect(undo.getByRole("status")).toHaveText(/^Undone\./);
+  expect(await passkey.signCount()).toBe(before + 2);
 
   const d2 = await describe(reef, ws.id, "second words");
   const d3 = await describe(reef, ws.id, "third words");
@@ -103,7 +120,7 @@ test("land a revert from the landed history", async ({ page, reef, browserName }
   const session = await reef.session();
   const { url } = session;
   const cdp = await webAuthn(page);
-  await Authenticator.add(cdp);
+  const passkey = await Authenticator.add(cdp);
   await page.goto(session.sessionUrl);
   await expect.poll(() => new URL(page.url()).hash).toBe("");
   await page.goto(`${url}passkeys`);
@@ -138,9 +155,13 @@ test("land a revert from the landed history", async ({ page, reef, browserName }
   await land(reef, "one", "same.txt", "One");
   await land(reef, "two", "same.txt", "Two");
   await list.getByRole("link", { name: "One", exact: true }).click();
+  // StartRevert answers the conflict before the prompt, so no touch is
+  // spent (#478).
+  const touches = await passkey.signCount();
   await revert.getByRole("button", { name: "Revert this change" }).click();
   await expect(revert.getByText(/^It no longer reverts cleanly on main/)).toBeVisible();
   await expect(revert.getByText("same.txt")).toBeVisible();
+  expect(await passkey.signCount()).toBe(touches);
 
   await page.setViewportSize({ width: 375, height: 812 });
   await list.getByRole("link", { name: "Parse the config", exact: true }).click();

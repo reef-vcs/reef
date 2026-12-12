@@ -611,11 +611,15 @@ impl Db {
     /// landed together (R3.47).
     pub fn landed_by_operation(&self, repo: RepoId, operation: &str) -> Result<usize, DbError> {
         self.with(|conn| {
+            // `INDEXED BY`: the index `landings_by_operation` is for (#480),
+            // which the planner does not choose on its own here: it takes
+            // the primary key by `repo_id` and filters the rest.
             let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM landings l
-                 JOIN landing_changes c ON c.repo_id = l.repo_id AND c.landing_id = l.id
-                 WHERE l.repo_id = ?1 AND l.operation_id = ?2 AND l.outcome = 'landed'
-                   AND c.landed_commit IS NOT NULL",
+                "SELECT COUNT(*) FROM landing_changes c
+                 WHERE c.repo_id = ?1 AND c.landed_commit IS NOT NULL
+                   AND c.landing_id IN (
+                     SELECT l.id FROM landings l INDEXED BY landings_by_operation
+                     WHERE l.repo_id = ?1 AND l.operation_id = ?2 AND l.outcome = 'landed')",
                 params![repo, operation],
                 |row| row.get(0),
             )?;
@@ -868,6 +872,39 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `EXPLAIN QUERY PLAN` of `sql` with `params`, one line per step.
+    fn plan(sql: &str, params: impl rusqlite::Params) -> Vec<String> {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            statement
+                .query_map(params, |row| row.get::<_, String>(3))?
+                .collect()
+        })
+        .unwrap()
+    }
+
+    // #478 test 14 (#480, R4-5): revert's group count, which StartRevert runs
+    // a second time before the touch, is an index lookup.
+    #[test]
+    fn a_group_count_uses_its_index() {
+        let repo: RepoId = "00000000000000aa".parse().unwrap();
+        let steps = plan(
+            "SELECT COUNT(*) FROM landing_changes c
+             WHERE c.repo_id = ?1 AND c.landed_commit IS NOT NULL
+               AND c.landing_id IN (
+                 SELECT l.id FROM landings l INDEXED BY landings_by_operation
+                 WHERE l.repo_id = ?1 AND l.operation_id = ?2 AND l.outcome = 'landed')",
+            params![repo, "op"],
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("landings_by_operation")),
+            "{steps:?}"
+        );
+    }
 
     // R3.47 (S-348): an undo keeps the history of a bookmark something
     // landed on, or is queued to land on, since a landing's row turns

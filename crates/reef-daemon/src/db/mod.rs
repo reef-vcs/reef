@@ -52,6 +52,7 @@ mod remote_tokens;
 mod repositories;
 mod reverts;
 mod stores;
+mod touches;
 pub(crate) mod undo;
 pub(crate) mod workspace_disk;
 mod workspaces;
@@ -96,6 +97,7 @@ pub use leases::Renewal;
 pub use lifecycle::{
     LifecycleFilter, LifecycleRow, LifecycleUpdate, TransitionFilter, TransitionRow,
 };
+pub use touches::{Took, TouchRow};
 pub use undo::{UndoDependentRow, UndoRecordRow};
 
 /// The migrations, in number order. A migration's number is fixed by the
@@ -120,8 +122,8 @@ pub use undo::{UndoDependentRow, UndoRecordRow};
 /// `0044_undo_records` (R3.26; `0042` and `0043` are the sibling tickets'
 /// slots), `0046_evidence_link_base` (#477; `0045` is R3.18's slot) and
 /// `0047_intent_escalation` (R3.29), `0050_remote_passkeys` (R3.40's
-/// second pull request; `0048` and `0049` are the sibling tickets' slots)
-/// and `0051_base_moves` (#424).
+/// second pull request; `0048` and `0049` are the sibling tickets' slots),
+/// `0051_base_moves` (#424) and `0052_web_touches` (#478).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -270,6 +272,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0051_base_moves",
         include_str!("migrations/0051_base_moves.sql"),
+    ),
+    (
+        "0052_web_touches",
+        include_str!("migrations/0052_web_touches.sql"),
     ),
 ];
 
@@ -1070,7 +1076,8 @@ mod tests {
                 "0046_evidence_link_base",
                 "0047_intent_escalation",
                 "0050_remote_passkeys",
-                "0051_base_moves"
+                "0051_base_moves",
+                "0052_web_touches"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1140,7 +1147,8 @@ mod tests {
                 "0046_evidence_link_base",
                 "0047_intent_escalation",
                 "0050_remote_passkeys",
-                "0051_base_moves"
+                "0051_base_moves",
+                "0052_web_touches"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
