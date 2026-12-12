@@ -692,6 +692,16 @@ mod tests {
         let backend = crate::sandbox::Backend::Seatbelt {
             program: crate::sandbox::SANDBOX_EXEC.into(),
         };
+        // A process already inside Seatbelt (the self-hosted Mac runner's)
+        // cannot apply a second sandbox, as in tests/executor.rs's sandbox().
+        if let Err(error) = backend.self_test() {
+            assert!(
+                std::env::var_os("REEF_EXECUTOR_TESTS_REQUIRE_SANDBOX").is_none(),
+                "REEF_EXECUTOR_TESTS_REQUIRE_SANDBOX is set and Seatbelt does not apply: {error}"
+            );
+            eprintln!("skipped, Seatbelt does not apply here: {error}");
+            return;
+        }
         let mark = crate::sandbox::Mark::for_check();
         let policy = crate::sandbox::Policy {
             cwd: work.clone(),
