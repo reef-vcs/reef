@@ -236,6 +236,7 @@ All notable changes to Reef. The format follows [Keep a Changelog](https://keepa
 
 ### Fixed
 
+- A workspace stacked on another change no longer loses files when another jj client that loaded the repository before the workspace's last snapshot splits the change below (`jj split`) or moves it (`jj rebase -r`): the workspace keeps every file and is marked divergent (#396).
 - `reef conflict release` of a person's takeover by a caller that names or declares an agent is refused (`RELEASE_NEEDS_PERSON`), and `reef conflict release`, the `reef comment` instruction moves and `withdraw` declare `agent` under a coding agent with no `REEF_AGENT` (#459). `--actor human` declares a person on each.
 - Releasing a workspace whose repository directory is gone now detaches its store mounts and removes its directory, instead of leaving both (#449). On Linux the release detaches every mount strictly under the workspace's root from the mount table, deepest first, and tears it down only when none remains; a mount under a symlinked component, or one it cannot detach, keeps the directory and is recorded as `tear-down skipped: mounts remain`.
 - A sign-off on a tree no longer approves another commit at that tree whose own diff differs, such as one that reverts the destination's fix (#477); a sign-off on a stack's top reaches down only from the commit it was given on; the web landing's touch must be on the commit landed.

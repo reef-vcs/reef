@@ -175,6 +175,25 @@ async fn tree_has(root: &Path, commit: &str, path: &str) -> bool {
     .unwrap()
 }
 
+/// `commit`'s parents, as hex, in order.
+async fn parents_of(root: &Path, commit: &str) -> Vec<String> {
+    let repo = open(root).await;
+    let commit = commit.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let id = CommitId::try_from_hex(&commit).unwrap();
+        repo.head()
+            .store()
+            .get_commit(&id)
+            .unwrap()
+            .parent_ids()
+            .iter()
+            .map(jj_lib::object_id::ObjectId::hex)
+            .collect()
+    })
+    .await
+    .unwrap()
+}
+
 /// Polls `check` every 50 ms until it holds, failing after `bound`.
 async fn wait_for<F, Fut>(bound: Duration, what: &str, mut check: F) -> Duration
 where
@@ -1462,6 +1481,56 @@ fn rebase_last_onto_root(repo: &mut jj_lib::repo::MutableRepo, [_, last]: &[Stri
     pollster::block_on(jj_lib::rewrite::move_commits(repo, &location, &options)).unwrap();
 }
 
+/// `commit`'s tree with `w/two.txt` restored from its parent's, as a
+/// `jj restore` of the path or the first half of a `jj split` writes it.
+fn tree_without_two(
+    repo: &jj_lib::repo::MutableRepo,
+    commit: &jj_lib::commit::Commit,
+) -> jj_lib::merged_tree::MergedTree {
+    let parent =
+        pollster::block_on(repo.store().get_commit_async(&commit.parent_ids()[0])).unwrap();
+    pollster::block_on(jj_lib::rewrite::restore_tree(
+        &parent.tree(),
+        &commit.tree(),
+        "the parent".to_owned(),
+        "the last snapshot".to_owned(),
+        &jj_lib::matchers::FilesMatcher::new([
+            RepoPathBuf::from_internal_string("w/two.txt").unwrap()
+        ]),
+    ))
+    .unwrap()
+}
+
+/// `jj split -r <last> w/one.txt`, as jj 0.47.1 writes one: the first half
+/// keeps `last`'s change id and parents, with `last`'s tree minus
+/// `w/two.txt`; the second half is a new change on the first with `last`'s
+/// tree, both are recorded as made from `last`, and `last`'s children are
+/// rebased onto the second half. Returns the second half's commit.
+fn split_last_halves(repo: &mut jj_lib::repo::MutableRepo, [_, last]: &[String; 2]) -> String {
+    let last = commit_of(repo, last);
+    let first_tree = tree_without_two(repo, &last);
+    let first =
+        pollster::block_on(repo.rewrite_commit(&last).set_tree(first_tree).write()).unwrap();
+    let second = pollster::block_on(
+        repo.rewrite_commit(&last)
+            .set_parents(vec![first.id().clone()])
+            .set_tree(last.tree())
+            .generate_new_change_id()
+            .write(),
+    )
+    .unwrap();
+    repo.set_rewritten_commit(last.id().clone(), second.id().clone());
+    second.id().hex()
+}
+
+/// Another client's `jj restore --from <last's parent> w/two.txt`:
+/// `last` rewritten with the file restored from its parent's tree.
+fn restore_last(repo: &mut jj_lib::repo::MutableRepo, [_, last]: &[String; 2]) {
+    let last = commit_of(repo, last);
+    let tree = tree_without_two(repo, &last);
+    pollster::block_on(repo.rewrite_commit(&last).set_tree(tree).write()).unwrap();
+}
+
 /// [`stacked_beside_a_client`], and Reef's snapshots of both workspaces.
 /// Asserts that both keep `w/one.txt` and `w/two.txt`, the upper also
 /// `w/b.txt` and `w/c.txt`, and that both changes diverge.
@@ -1527,6 +1596,174 @@ async fn a_stacked_workspace_keeps_the_change_below_over_a_revert_beside_its_sna
         revert_last,
     ))
     .await;
+}
+
+// #396: a jj client loaded before the upper snapshot splits the lower
+// change, and the merge of the two heads rebases the upper snapshot onto
+// the first half. The client put it on the second half, so no head agrees
+// with the merge's rebase: the upper workspace keeps every file and
+// diverges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stacked_workspace_keeps_the_change_below_over_a_split_beside_its_snapshot() {
+    let (daemon, repo) = colocated_fixture().await;
+    let (stack, _) = stacked_beside_a_client(
+        &daemon,
+        &repo,
+        keep_branch,
+        "split commit",
+        |repo, snapshots| {
+            split_last_halves(repo, snapshots);
+        },
+    )
+    .await;
+
+    stack.snapshot(&daemon, &repo).await;
+    assert_keeps(&daemon, &repo, &stack.upper, &["w/b.txt", "w/c.txt"]).await;
+}
+
+// #396: the same with the client's `jj rebase -r` of the lower change. It
+// put the upper commit on the lower change's old parent; the merge put it
+// on the moved change, whose tree has no `README`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stacked_workspace_keeps_the_change_below_over_a_rebase_of_it_beside_its_snapshot() {
+    let (daemon, repo) = colocated_fixture().await;
+    let (stack, _) = stacked_beside_a_client(
+        &daemon,
+        &repo,
+        keep_branch,
+        "rebase commit",
+        rebase_last_onto_root,
+    )
+    .await;
+
+    stack.snapshot(&daemon, &repo).await;
+    assert_keeps(
+        &daemon,
+        &repo,
+        &stack.upper,
+        &["w/b.txt", "w/c.txt", "README"],
+    )
+    .await;
+}
+
+// ADR 0092's single-operation path, which the rule must not disturb: one
+// operation split the lower change and rebased the upper commit onto the
+// second half, so no merge of operation heads is judged and the upper
+// workspace follows it. Tests 1 and 2 are the ones that reach `merged`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stacked_workspace_follows_a_split_of_the_change_below() {
+    let (daemon, repo) = colocated_fixture().await;
+    let stack = stacked(&daemon, &repo).await;
+    let second = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let made = std::sync::Arc::clone(&second);
+    let snapshots = stack.snapshots.clone();
+    another_client(&repo, "split commit", move |repo| {
+        *made.lock().unwrap() = split_last_halves(repo, &snapshots);
+    })
+    .await;
+    let second = second.lock().unwrap().clone();
+
+    stack.snapshot(&daemon, &repo).await;
+    let row = inspect(&daemon, &repo, &stack.upper).await;
+    assert!(!row.divergent, "the upper change follows the split");
+    assert_eq!(
+        parents_of(&repo.root, &row.commit_id).await,
+        vec![second],
+        "the upper commit is on the second half"
+    );
+    for path in ["w/one.txt", "w/two.txt", "w/b.txt"] {
+        assert!(
+            Path::new(&stack.upper.path).join(path).is_file(),
+            "{path} on disk"
+        );
+        assert!(
+            tree_has(&repo.root, &row.commit_id, path).await,
+            "{path} is in the upper workspace's commit"
+        );
+    }
+}
+
+// #396: a client loaded before the upper snapshot restores `w/two.txt` out
+// of the lower change. It moved the upper commit itself, onto the same
+// change below, so the merge agrees and the upper workspace follows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stacked_workspace_follows_a_restore_below_beside_its_snapshot() {
+    let (daemon, repo) = colocated_fixture().await;
+    let (stack, _) = stacked_beside_a_client(
+        &daemon,
+        &repo,
+        keep_branch,
+        "restore w/two.txt",
+        restore_last,
+    )
+    .await;
+
+    stack.snapshot(&daemon, &repo).await;
+    let row = inspect(&daemon, &repo, &stack.upper).await;
+    assert!(!row.divergent, "the upper change follows the restore");
+    for path in ["w/one.txt", "w/b.txt", "w/c.txt"] {
+        assert!(
+            Path::new(&stack.upper.path).join(path).is_file(),
+            "{path} on disk"
+        );
+        assert!(
+            tree_has(&repo.root, &row.commit_id, path).await,
+            "{path} is in the upper workspace's commit"
+        );
+    }
+    assert!(
+        !Path::new(&stack.upper.path).join("w/two.txt").exists(),
+        "w/two.txt left the disk"
+    );
+    assert!(
+        !tree_has(&repo.root, &row.commit_id, "w/two.txt").await,
+        "w/two.txt left the commit"
+    );
+}
+
+// #396: the client loaded the head before the upper workspace existed, so
+// no head had it to move. The merge rebased it onto the restored change
+// below; no head agrees, and the workspace keeps the file and diverges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_created_beside_a_restore_below_keeps_its_files() {
+    let (daemon, repo) = colocated_fixture().await;
+    let (lower, _hold_lower, snapshots) = snapshotted_twice(&daemon, &repo).await;
+    git(&repo.root, &[], &["branch", "review", &snapshots[1]]);
+    jj_cli_import(&repo).await;
+    let loaded = head_op(&repo).await;
+    let upper = create(
+        &daemon,
+        &repo,
+        Some(create_workspace_request::Start::NewOn(snapshots[1].clone())),
+    )
+    .await;
+    let _hold_upper = daemon
+        .handle
+        .state()
+        .manager
+        .scheduler()
+        .pause(id_of(&upper));
+    write(&upper, "w/b.txt", "b\n");
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &upper.id, "")
+        .await
+        .unwrap();
+    let restore = snapshots.clone();
+    another_client_at(&repo, Some(loaded), "restore w/two.txt", move |repo| {
+        restore_last(repo, &restore);
+    })
+    .await
+    .unwrap();
+
+    for ws in [&upper, &lower] {
+        daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+    }
+    assert_keeps(&daemon, &repo, &upper, &["w/b.txt"]).await;
 }
 
 /// [`stacked`] workspaces, another client's `edit` of the lower change in
