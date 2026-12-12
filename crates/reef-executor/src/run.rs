@@ -716,7 +716,7 @@ mod tests {
             "-e".to_owned(),
             probe,
         ];
-        backend
+        let started = backend
             .command(&policy, &argv)
             .unwrap()
             .stdin(Stdio::null())
@@ -724,6 +724,7 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
+        assert!(started.success(), "the probe's sandbox failed: {started}");
         let pid = {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
