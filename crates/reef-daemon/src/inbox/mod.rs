@@ -311,6 +311,17 @@ pub(crate) fn classify(sources: Sources) -> Buckets {
         now,
     } = sources;
     let mut items = Vec::new();
+    // R3.29: one item per escalation. The open question is the item with
+    // an answer box; the assignment it blocks is skipped while it is one.
+    let questions: BTreeSet<String> = help
+        .iter()
+        .filter(|comment| {
+            comment.help.as_ref().is_some_and(|columns| {
+                columns.state() == v1::HelpState::Open && columns.reason() == v1::HelpReason::Intent
+            })
+        })
+        .map(|comment| comment.id.clone())
+        .collect();
     for entry in proposals {
         if let Some(reason) = rules::place(rules::PROPOSAL, &entry) {
             items.push(proposal_item(repo, reason, entry));
@@ -333,6 +344,15 @@ pub(crate) fn classify(sources: Sources) -> Buckets {
         }
     }
     for assignment in assignments {
+        let answered_by_its_question = assignment.state() == v1::ConflictAssignmentState::Blocked
+            && assignment.reason() == v1::ConflictAssignmentReason::Intent
+            && assignment
+                .escalation
+                .as_ref()
+                .is_some_and(|escalation| questions.contains(&escalation.help_request_id));
+        if answered_by_its_question {
+            continue;
+        }
         if let Some(reason) = rules::place(rules::CONFLICT, &assignment) {
             items.push(conflict_item(repo, reason, assignment));
         }

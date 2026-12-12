@@ -61,8 +61,8 @@ pub use artifacts::{
 };
 pub use charges::{Owner, SpendRows};
 pub use conflict_assignments::{
-    AssignmentEventRow, AssignmentFilter, AssignmentRow, OPEN_ASSIGNMENT_STATES, OwnerColumns,
-    TierColumns,
+    AssignmentEventRow, AssignmentFilter, AssignmentRow, IntentColumns, OPEN_ASSIGNMENT_STATES,
+    OwnerColumns, TierColumns,
 };
 pub use evidence::{
     AddedEvidence, EVIDENCE_ID_LEN, EvidenceFilter, EvidenceKeyRow, EvidenceLinkRow, EvidenceRow,
@@ -117,8 +117,8 @@ pub use undo::{UndoDependentRow, UndoRecordRow};
 /// (R3.35), `0040_job_base` (R3.22), `0041_reverts` (R3.47) and
 /// `0044_undo_records` (R3.26; `0042` and `0043` are the sibling tickets'
 /// slots), `0046_evidence_link_base` (#477; `0045` is R3.18's slot) and
-/// `0050_remote_passkeys` (R3.40's second pull request; `0047` to `0049` are
-/// the sibling tickets' slots).
+/// `0047_intent_escalation` (R3.29) and `0050_remote_passkeys` (R3.40's
+/// second pull request; `0048` and `0049` are the sibling tickets' slots).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -255,6 +255,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0046_evidence_link_base",
         include_str!("migrations/0046_evidence_link_base.sql"),
+    ),
+    (
+        "0047_intent_escalation",
+        include_str!("migrations/0047_intent_escalation.sql"),
     ),
     (
         "0050_remote_passkeys",
@@ -1057,6 +1061,7 @@ mod tests {
                 "0041_reverts",
                 "0044_undo_records",
                 "0046_evidence_link_base",
+                "0047_intent_escalation",
                 "0050_remote_passkeys"
             ]
         );
@@ -1125,11 +1130,83 @@ mod tests {
                 "0041_reverts",
                 "0044_undo_records",
                 "0046_evidence_link_base",
+                "0047_intent_escalation",
                 "0050_remote_passkeys"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
         assert_eq!(db.bases(repo).unwrap().len(), 0);
+    }
+
+    // R3.29 test 17: the database before `0047`, with an assignment row, gains
+    // the intent
+    // columns empty, so nothing reads as escalated, and `blocked` says what
+    // the tier said before.
+    #[test]
+    fn migration_intent_columns_default_empty() {
+        use crate::assign::tier::{self, Block};
+        use crate::db::repositories::tests::repo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reef.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        // Everything before this ticket's migration, whatever landed after it
+        // by number: the row must exist without the intent columns.
+        let before_intent = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0047_intent_escalation")
+            .expect("the intent migration");
+        for (index, (name, sql)) in MIGRATIONS[..before_intent].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, '0')",
+                [format!("{META_MIGRATION_PREFIX}{name}")],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", i64::try_from(index + 1).unwrap())
+                .unwrap();
+        }
+        let record = repo("aaaa000000000001", "/src/app");
+        conn.execute(
+            "INSERT INTO repositories(id, root, jj_repo_path, colocated, registered_at)
+             VALUES (?1, '/src/app', '/src/app/.jj/repo', 0, 1000)",
+            [record.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conflict_assignments(repo_id, id, change_id, kind, commit_id,
+                 conflict_id, first_conflict_id, introduced, files_total, state, reason,
+                 opened_at, updated_at, conflict_changed_at, tier, attempt_cap, attempts)
+             VALUES (?1, 'asg_0000000000000001', 'aa', 'tree', 'c', 'cfl_1', 'cfl_1', 1, 1,
+                 'blocked', 'ask', 1, 1, 1, 'ask', 3, 0)",
+            [record.id],
+        )
+        .unwrap();
+        // The row is in a table without the intent columns: what the next
+        // open adds is what the test reads.
+        let columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('conflict_assignments')
+                 WHERE name = 'intent_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0, "no intent columns before 0047");
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let row = db
+            .assignment(record.id, "asg_0000000000000001")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.intent, IntentColumns::default());
+        assert_eq!(row.intent.escalations, 0);
+        assert_eq!(row.intent.at, None);
+        // Not escalated: the tier still decides, so it waits as `ask` does.
+        assert_eq!(tier::blocked(&row), Some(Block::Ask));
+        assert_eq!(row.state, "blocked");
     }
 
     // R1.14: rows written before `0005_watchman` were watched by notify and

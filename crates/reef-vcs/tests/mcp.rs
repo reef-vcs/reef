@@ -241,8 +241,10 @@ async fn handshake_and_tools() {
     // `get_workspace_map` took it to 27,971: without it an MCP agent cannot
     // see where other agents are working, or what just landed, before it
     // starts on a directory, except through `reef ws map` in a shell (the
-    // user's decision 6). Raising it again needs the same argument in that
-    // ticket's brief.
+    // user's decision 6). R3.29's `intent` reason adds 9 bytes to
+    // `ask_for_help`'s enum (measured, 27,980): an MCP agent that finds the
+    // sides want different behavior asks a person, and the conflict waits.
+    // Raising it again needs the same argument in that ticket's brief.
     assert!(bytes <= 28_000, "tools/list is {bytes} bytes");
 }
 
@@ -1835,7 +1837,7 @@ async fn ask_for_help_then_wait() {
 
 /// A daemon whose `main` has an `ask` policy, and a conflict that workspace
 /// `b` (returned) owns, blocked: its assignment's id.
-async fn blocked_conflict() -> (TestDaemon, SyntheticRepo, v1::Workspace, String) {
+async fn conflict_with_tier(tier: &str) -> (TestDaemon, SyntheticRepo, v1::Workspace, String) {
     let (daemon, repo) = fixture_with(|config| config.file.history.enabled = false).await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     daemon
@@ -1851,8 +1853,8 @@ async fn blocked_conflict() -> (TestDaemon, SyntheticRepo, v1::Workspace, String
             edits: vec![v1::FileEdit {
                 path: "reef-policy.toml".to_owned(),
                 action: Some(v1::file_edit::Action::Content(
-                    b"version = 1\n[owners]\nidentities = [\"alice\"]\n[conflicts]\ntier = \"ask\"\n"
-                        .to_vec(),
+                    format!("version = 1\n[owners]\nidentities = [\"alice\"]\n[conflicts]\ntier = \"{tier}\"\n")
+                        .into_bytes(),
                 )),
                 executable: None,
             }],
@@ -1918,7 +1920,12 @@ async fn blocked_conflict() -> (TestDaemon, SyntheticRepo, v1::Workspace, String
         .unwrap()
         .items;
     assert_eq!(blocked.len(), 1, "{blocked:#?}");
-    assert_eq!(blocked[0].state(), v1::ConflictAssignmentState::Blocked);
+    let expected = if tier == "land" {
+        v1::ConflictAssignmentState::Assigned
+    } else {
+        v1::ConflictAssignmentState::Blocked
+    };
+    assert_eq!(blocked[0].state(), expected);
     let assignment = blocked[0].id.clone();
     let b = workspaces.pop().unwrap();
     (daemon, repo, b, assignment)
@@ -1952,7 +1959,7 @@ async fn agent_in(daemon: &TestDaemon, ws: &v1::Workspace, session: &str) -> Mcp
 // resolves instead of waiting on a help request nothing withdraws.
 #[tokio::test(flavor = "multi_thread")]
 async fn ask_for_help_after_an_allow_is_refused() {
-    let (daemon, repo, b, assignment) = blocked_conflict().await;
+    let (daemon, repo, b, assignment) = conflict_with_tier("ask").await;
     let mut mcp = agent_in(&daemon, &b, "s-blocked").await;
     let read = mcp.ok("get_workspace", json!({})).await;
     assert_eq!(read["step"], "ask", "{read}");
@@ -1975,7 +1982,7 @@ async fn ask_for_help_after_an_allow_is_refused() {
 // withdraws it and the agent resolves.
 #[tokio::test(flavor = "multi_thread")]
 async fn ask_for_help_on_a_blocked_conflict_is_withdrawn_by_an_allow() {
-    let (daemon, repo, b, assignment) = blocked_conflict().await;
+    let (daemon, repo, b, assignment) = conflict_with_tier("ask").await;
     let mut mcp = agent_in(&daemon, &b, "s-blocked").await;
     let read = mcp.ok("get_workspace", json!({})).await;
     assert_eq!(read["step"], "ask", "{read}");
@@ -2133,4 +2140,50 @@ async fn workspace_map_lists_the_pair_and_filters_a_path() {
     let none = mcp.ok("get_workspace_map", json!({"path": "docs"})).await;
     assert_eq!(none["workspace_count"], 0, "{none}");
     assert_eq!(none["workspaces"], json!([]));
+}
+
+// R3.29 test 19: an MCP agent escalates a land conflict with
+// `ask_for_help` and `reason: "intent"`, which blocks the assignment; the
+// tools list stays within its 28,000-byte budget with the enum value added.
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_for_help_escalates_a_conflict() {
+    let (daemon, repo, b, assignment) = conflict_with_tier("land").await;
+    let mut mcp = agent_in(&daemon, &b, "s-intent").await;
+    let asked = mcp
+        .ok(
+            "ask_for_help",
+            json!({"text": "The sides want different retry limits.",
+                   "tried": "A returns 5, B returns 10.",
+                   "question": "Which retry limit?",
+                   "reason": "intent"}),
+        )
+        .await;
+    assert_eq!(asked["comment"]["reason"], "intent", "{asked}");
+    let id = asked["comment"]["id"].as_str().unwrap().to_owned();
+    let row = daemon
+        .client
+        .get_conflict_assignment(v1::GetConflictAssignmentRequest {
+            repo: repo.id.clone(),
+            assignment: assignment.clone(),
+            ..v1::GetConflictAssignmentRequest::default()
+        })
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(
+        (row.state(), row.reason()),
+        (
+            v1::ConflictAssignmentState::Blocked,
+            v1::ConflictAssignmentReason::Intent
+        )
+    );
+    assert_eq!(
+        row.escalation.as_ref().unwrap().help_request_id.as_str(),
+        id
+    );
+    assert_eq!(
+        mcp.ok("get_workspace", json!({})).await["step"],
+        "await_help"
+    );
 }

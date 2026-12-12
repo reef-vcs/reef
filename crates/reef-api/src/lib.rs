@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 70;
+pub const API_REVISION: u32 = 71;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -273,6 +273,8 @@ pub const API_DIGESTS: &[&str] = &[
     "eabfaa2888aaccc9f97366239be36c1450612b07c53e2e5fa1c23788bf2349d1",
     // #515: InboxReason.OVERLAP, InboxItem.overlap, WorkspaceOverlap, OverlapWorkspace.
     "d21f55c12c2bd70a381fae797b7fd69ad3526e96edc2fa6557acdfccdf21b0bb",
+    // R3.29: intent escalation, ConflictEscalation, IntentSignal, HELP_REASON_INTENT.
+    "49cd58bb0e5c7520991d2e2e0b120ac5c104f908cd51562a83700689430843c0",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -1105,6 +1107,10 @@ pub mod error {
     /// A change with 16 open help requests, or a repository with 256
     /// (R3.32). Metadata: `max`.
     pub const TOO_MANY_HELP_REQUESTS: &str = "TOO_MANY_HELP_REQUESTS";
+    /// A help request with reason INTENT from a workspace the conflict is
+    /// not assigned to (R3.29): only its resolver escalates. Metadata:
+    /// `assignment` (empty when there is none), `state`.
+    pub const NOT_RESOLVER: &str = "NOT_RESOLVER";
     /// An assignment id, or a change, with no resolver assignment (R3.27).
     /// Metadata: `assignment`.
     pub const ASSIGNMENT_NOT_FOUND: &str = "ASSIGNMENT_NOT_FOUND";
@@ -1130,9 +1136,10 @@ pub mod error {
     /// person who took a conflict gives it back (#459).
     pub const RELEASE_NEEDS_PERSON: &str = "RELEASE_NEEDS_PERSON";
     /// A claim of, or an agent's assignment of, a conflict that waits for
-    /// a person (R3.28): its tier is `ask` with no go-ahead, or its
-    /// attempts are used up. Metadata: `assignment`, `blocked` (`ask` or
-    /// `attempts`), `attempts`, `limit`.
+    /// a person (R3.28, R3.29): its tier is `ask` with no go-ahead, its
+    /// attempts are used up, or its resolver escalated it. Metadata:
+    /// `assignment`, `reason` (`ask`, `attempts` or `intent`), `attempts`,
+    /// `limit`.
     pub const ASSIGNMENT_BLOCKED: &str = "ASSIGNMENT_BLOCKED";
     /// `AssignConflict` with `allow` or `attempts` from an agent: a person
     /// gives the go-ahead (R3.28).

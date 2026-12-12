@@ -12,7 +12,10 @@ import {
   ConflictAssignmentSchema,
   ConflictAttribution,
   ConflictFileKind,
+  ConflictFileSchema,
   ConflictSchema,
+  IntentSignalKind,
+  IntentSignalSchema,
   ConflictSideProvenanceSchema,
   ConflictSourceSchema,
   ConflictTermRole,
@@ -35,6 +38,7 @@ import {
   buttonWords,
   FILE_KIND_WORDS,
   REASON_WORDS,
+  signalWords,
   STATE_WORDS,
   TIER_WORDS,
   statusWords,
@@ -205,6 +209,54 @@ describe("stages and words", () => {
       attemptLimit: 3,
     });
     expect(text(statusWords(out))).toContain("out of attempts (3 of 3)");
+  });
+
+  // R3.29 test 21: an escalation's own sentence, and the word a reason gets.
+  it("says an escalated conflict waits for an answer", () => {
+    const asked = assignment({
+      state: ConflictAssignmentState.BLOCKED,
+      reason: ConflictAssignmentReason.INTENT,
+    });
+    expect(text(statusWords(asked))).toBe(
+      "Its resolver asked a person what to build. Answering its question below lets it go on.",
+    );
+    expect(REASON_WORDS[ConflictAssignmentReason.INTENT]).toBe("its resolver asked what to build");
+  });
+
+  it("words each intent signal as the CLI does", () => {
+    const file = create(ConflictFileSchema, {
+      path: "tests/limits.rs",
+      kind: ConflictFileKind.CONTENT,
+    });
+    expect(
+      signalWords(
+        create(IntentSignalSchema, {
+          kind: IntentSignalKind.ASSERTIONS,
+          hunk: 1,
+          terms: [0, 2],
+        }),
+        file,
+      ),
+    ).toBe("sides 0 and 1 change the same assertion differently (hunk 1)");
+    expect(
+      signalWords(
+        create(IntentSignalSchema, {
+          kind: IntentSignalKind.REMOVAL,
+          hunk: 2,
+          terms: [2, 0],
+        }),
+        file,
+      ),
+    ).toBe("side 1 removes what side 0 changes (hunk 2)");
+    expect(
+      signalWords(
+        create(IntentSignalSchema, { kind: IntentSignalKind.REMOVAL, terms: [0, 2] }),
+        create(ConflictFileSchema, {
+          path: "src/legacy.rs",
+          kind: ConflictFileKind.MODIFY_DELETE,
+        }),
+      ),
+    ).toBe("side 0 deletes the file side 1 changes");
   });
 });
 

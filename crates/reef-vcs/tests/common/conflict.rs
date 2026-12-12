@@ -46,6 +46,56 @@ pub(crate) fn rebase(root: &Path, commit: &str, onto: &str) -> String {
     new.id().hex()
 }
 
+/// The repository's working-copy commit, in hex.
+pub(crate) fn head(root: &Path) -> String {
+    load(root)
+        .view()
+        .get_wc_commit_id(jj_lib::ref_name::WorkspaceName::DEFAULT)
+        .unwrap()
+        .hex()
+}
+
+/// A child of `parent` holding `files`, each written to `Some(text)` or
+/// deleted with `None`, outside the daemon; its id.
+pub(crate) fn commit_with(root: &Path, parent: &str, files: &[(&str, Option<&str>)]) -> String {
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::repo_path::RepoPathBuf;
+    let repo = load(root);
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let parent =
+        pollster::block_on(store.get_commit_async(&CommitId::try_from_hex(parent).unwrap()))
+            .unwrap();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(parent.tree());
+    for (file, text) in files {
+        let path = RepoPathBuf::from_internal_string(*file).unwrap();
+        match text {
+            Some(text) => {
+                let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+                builder.set_or_remove(
+                    path,
+                    Some(TreeValue::File {
+                        id,
+                        executable: false,
+                        copy_id: CopyId::placeholder(),
+                    }),
+                );
+            }
+            None => builder.set_or_remove(path, None),
+        }
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let commit = pollster::block_on(
+        tx.repo_mut()
+            .new_commit(vec![parent.id().clone()], tree)
+            .set_description("outside")
+            .write(),
+    )
+    .unwrap();
+    pollster::block_on(tx.commit("outside")).unwrap();
+    commit.id().hex()
+}
+
 /// Bookmark `name` set to `commit` outside the daemon.
 pub(crate) fn bookmark(root: &Path, name: &str, commit: &str) {
     use jj_lib::op_store::RefTarget;

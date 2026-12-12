@@ -46,6 +46,8 @@ The app's storage is its own, so pair inside the app, not in Safari. **Pair this
 | Until | 90 days (`--expires`, 1 minute to 366 days), or until you end it |
 | Who | The person it was paired for (`--identity`), your daemon's default person if you name none |
 
+An answer to a help request with reason `intent` is also the go-ahead on that conflict: the resolver goes on with what you wrote ([conflicts](conflicts.md#what-to-build-or-how)). `allow` and taking a conflict over stay on the computer.
+
 ## Its passkey
 
 Accept needs a passkey on the phone. Open **Passkeys** in the app, give it a label and add it with Face ID. It is not stored yet: the app shows six digits, and the web UI's Passkeys page on the computer lists the phone under **Phones waiting** with the same digits. Approve it there with your computer's passkey (with none there, Approve needs no touch, or run `reef identity passkey approve pkr_…`). A request lasts 10 minutes.

@@ -19,12 +19,11 @@ use super::page::PageRequest;
 use super::reading::{Target, bad_token, target};
 use super::written_operation;
 use crate::assign::messages::{Names, assignment_message, event_message, state_of};
-use crate::assign::{self, AssignError, Caller, Named, Outcome, State};
+use crate::assign::{self, AssignError, Named, Outcome, State};
 use crate::daemon::AppState;
 use crate::db::AssignmentFilter;
 use crate::error::status;
-use crate::lifecycle::Actor;
-use crate::model::{RepoId, WorkspaceRecord};
+use crate::model::RepoId;
 
 const LIST: &str = "/reef.api.v1.ConflictService/ListConflictAssignments";
 const GET: &str = "/reef.api.v1.ConflictService/GetConflictAssignment";
@@ -40,47 +39,6 @@ fn size(page_size: i32, page: &PageRequest, default: usize, max: usize) -> usize
         default
     } else {
         page.size().min(max)
-    }
-}
-
-/// Who a request's caller is, for the events it records.
-fn caller_of(
-    state: &AppState,
-    agent: Option<String>,
-    remote: Option<(String, String)>,
-    workspace: Option<&WorkspaceRecord>,
-    declared: Option<Actor>,
-) -> Caller {
-    let (identity_id, _, session_id) =
-        crate::lifecycle::identity_for(state, workspace, remote.as_ref());
-    let (person_identity_id, _, _) = crate::lifecycle::identity_for(state, None, remote.as_ref());
-    let plain = agent
-        .as_deref()
-        .and_then(|marked| reef_lib::jj::oplog::unmark(marked).agent)
-        .map(str::to_owned);
-    let web = agent
-        .as_deref()
-        .and_then(|marked| reef_lib::jj::oplog::unmark(marked).web)
-        .map(str::to_owned);
-    let actor = if remote.is_some() {
-        Actor::Agent
-    } else {
-        declared.unwrap_or(if plain.is_some() {
-            Actor::Agent
-        } else {
-            Actor::Human
-        })
-    };
-    Caller {
-        actor: actor.as_str().to_owned(),
-        agent: plain,
-        marked_agent: agent,
-        identity_id,
-        person_identity_id,
-        session_id,
-        remote,
-        workspace: workspace.map(|record| record.id.as_hex()),
-        web,
     }
 }
 
@@ -307,7 +265,16 @@ pub(super) async fn claim(
     };
     crate::remote::rules::check_owned(remote_caller.as_ref(), &workspace)?;
     let which = named(state, &target, &request.assignment, Some(Named::QueueHead)).await?;
-    let caller = caller_of(state, agent.clone(), remote, Some(&workspace), None);
+    let caller = assign::caller_of(
+        state,
+        agent.clone(),
+        remote,
+        Some(&workspace),
+        None,
+        remote_caller
+            .as_ref()
+            .and_then(|caller| caller.device.as_ref()),
+    );
     let outcome = assign::claim(
         state,
         &workspace,
@@ -398,12 +365,15 @@ pub(super) async fn release(
         }
         _ => named(state, &target, &request.assignment, None).await?,
     };
-    let caller = caller_of(
+    let caller = assign::caller_of(
         state,
         agent.clone(),
         remote,
         target.workspace.as_ref(),
         declared,
+        remote_caller
+            .as_ref()
+            .and_then(|caller| caller.device.as_ref()),
     );
     let outcome = assign::release(
         state,
@@ -454,12 +424,15 @@ pub(super) async fn assign(
         crate::remote::rules::check_owned(remote_caller.as_ref(), workspace)?;
     }
     let declared = crate::lifecycle::messages::actor_of(request.actor);
-    let caller = caller_of(
+    let caller = assign::caller_of(
         state,
         agent.clone(),
         remote,
         target.workspace.as_ref(),
         declared,
+        remote_caller
+            .as_ref()
+            .and_then(|caller| caller.device.as_ref()),
     );
     let to = match &request.target {
         Some(v1::assign_conflict_request::Target::Workspace(text)) => {

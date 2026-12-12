@@ -27,16 +27,18 @@ use reef_api::v1::{
     ConflictAssignmentState as State, ConflictTier, CreateCommentRequest, CreateIdentityRequest,
     CreateWorkspaceRequest, EditFilesRequest, EvaluatePolicyRequest, GetCommentRequest,
     GetConflictAssignmentRequest, GetConflictRequest, GetWorkspaceRequest, HelpInput, HelpReason,
-    HelpState, IdentityKind as Kind, InstructionCause, ListConflictAssignmentsRequest,
-    ListOperationsRequest, OperationFilter, OperationKind, PolicyRuleStatus as RuleStatus,
-    ReleaseConflictRequest, SignedEvidence, TransitionActor, Workspace, edit_files_request,
-    file_edit,
+    HelpState, IdentityKind as Kind, InstructionCause, ListCommentsRequest,
+    ListConflictAssignmentsRequest, ListOperationsRequest, OperationFilter, OperationKind,
+    PolicyRuleStatus as RuleStatus, ReleaseConflictRequest, SignedEvidence, TransitionActor,
+    Workspace, edit_files_request, file_edit,
 };
 use reef_daemon::client::Client;
 use reef_daemon::testing::{
     SyntheticRepo, TestDaemon, WebConnector, no_automatic_snapshots, test_settings, web_connector,
 };
 use reef_evidence::session::Actor;
+use reef_evidence::webauthn::Algorithm;
+use reef_evidence::webauthn::testing::Authenticator;
 use reef_evidence::{Claim, Outcome as Verdict, TreeDigest};
 use reef_testing::synth::Preset;
 use serde_json::Map;
@@ -50,10 +52,24 @@ use tower::Layer as _;
 
 const OWNERS: &str = "version = 1\n[owners]\nidentities = [\"alice\"]\n";
 
+#[path = "common/device.rs"]
+mod device;
+
 async fn fixture(conflicts: &str) -> (TestDaemon, SyntheticRepo) {
+    fixture_with(conflicts, |_| {}).await
+}
+
+async fn fixture_with(
+    conflicts: &str,
+    configure: impl FnOnce(&mut reef_daemon::config::Config),
+) -> (TestDaemon, SyntheticRepo) {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
         no_automatic_snapshots(config);
         config.file.history.enabled = false;
+        // R3.29 test 11 answers through the remote listener, and test 22
+        // pairs a phone at its origin (R3.40).
+        device::phone_daemon(config);
+        configure(config);
     })
     .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
@@ -1501,6 +1517,866 @@ async fn a_web_queue_of_an_unowned_conflict_is_a_go_ahead() {
             .as_ref()
             .map(|web| web.session.as_str()),
         Some(page.session_id().as_str())
+    );
+    daemon.stop().await;
+}
+
+// R3.29
+
+/// Asks with reason INTENT about `assignment`, from `ws`: the resolver's
+/// escalation.
+fn intent_question(repo: &str, ws: &Workspace, assignment: &str) -> CreateCommentRequest {
+    CreateCommentRequest {
+        repo: repo.to_owned(),
+        workspace: ws.id.clone(),
+        revision: "@".to_owned(),
+        kind: CommentKind::HelpRequest.into(),
+        text: "The sides want different retry limits.".to_owned(),
+        help: Some(HelpInput {
+            reason: HelpReason::Intent.into(),
+            tried: "A returns 5, B returns 10.".to_owned(),
+            question: "Which retry limit?".to_owned(),
+            conflict: assignment.to_owned(),
+            ..HelpInput::default()
+        }),
+        ..CreateCommentRequest::default()
+    }
+}
+
+/// `ws` escalates `assignment`; the whole response, whose `assignment` is the
+/// row afterwards.
+async fn escalate(
+    client: &Client,
+    repo: &str,
+    ws: &Workspace,
+    assignment: &str,
+) -> v1::CreateCommentResponse {
+    client
+        .create_comment(intent_question(repo, ws, assignment))
+        .await
+        .unwrap()
+}
+
+/// `error`'s detail metadata `key`.
+fn metadata(error: &reef_daemon::client::ClientError, key: &str) -> String {
+    error.metadata().get(key).cloned().unwrap_or_default()
+}
+
+/// A person answers `help` on `revision`, from outside every workspace.
+async fn person_answers(
+    client: &Client,
+    repo: &str,
+    revision: &str,
+    help: &str,
+    text: &str,
+) -> v1::CreateCommentResponse {
+    client
+        .create_comment(CreateCommentRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            kind: CommentKind::Instruction.into(),
+            text: text.to_owned(),
+            reply_to: help.to_owned(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap()
+}
+
+/// The newest `conflict-assignment` operation of `change`.
+async fn newest_assignment_operation(client: &Client, repo: &str, change: &str) -> v1::Operation {
+    client
+        .list_operations_page(ListOperationsRequest {
+            repo: repo.to_owned(),
+            filter: Some(OperationFilter {
+                changes: vec![change.to_owned()],
+                kinds: vec![OperationKind::ConflictAssignment.into()],
+                ..OperationFilter::default()
+            }),
+            page_size: 100,
+            ..ListOperationsRequest::default()
+        })
+        .await
+        .unwrap()
+        .operations
+        .into_iter()
+        .next()
+        .expect("the escalation's operation")
+}
+
+// Test 5: the owner escalates a land conflict and it waits whatever its
+// tier, an agent's claim is refused naming the reason, and the move is
+// announced.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_the_resolver_escalates_a_land_conflict() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    assert_eq!(
+        (
+            open.state(),
+            open.tier.as_ref().unwrap().tier(),
+            open.attempts
+        ),
+        (State::Assigned, ConflictTier::Land, 1)
+    );
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.as_ref().unwrap();
+    let row = response.assignment.as_ref().unwrap();
+    assert_eq!(
+        (row.state(), row.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    let escalation = row.escalation.as_ref().expect("escalated");
+    assert_eq!(
+        (escalation.help_request_id.as_str(), escalation.escalations),
+        (asked.id.as_str(), 1)
+    );
+    assert_eq!(escalation.answer_id, "");
+    assert!(escalation.escalated_at.is_some());
+    assert_eq!(row.attempts, 1, "escalating is no attempt");
+    assert_eq!(
+        row.tier.as_ref().unwrap().tier(),
+        ConflictTier::Land,
+        "the tier column is untouched"
+    );
+    assert_eq!(row.owner.as_ref().unwrap().workspace_id, s.b.id);
+    assert_eq!(
+        help_of(client, &repo.id, &asked.id).await.state(),
+        HelpState::Open
+    );
+    assert_eq!(step(client, &s.b).await, ChangeStep::AwaitHelp);
+
+    let other = create(client, &repo.id, "agent-c@test", None).await;
+    let refused = client
+        .claim_conflict(ClaimConflictRequest {
+            repo: repo.id.clone(),
+            workspace: other.id.clone(),
+            assignment: open.id.clone(),
+            ..ClaimConflictRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), reef_api::error::ASSIGNMENT_BLOCKED);
+    assert_eq!(metadata(&refused, "reason"), "intent");
+
+    let announced = newest_assignment_operation(client, &repo.id, &open.change_id).await;
+    assert_eq!(announced.kind(), OperationKind::ConflictAssignment);
+    daemon.stop().await;
+}
+
+// Test 6: only the resolver escalates; anything else is refused before a
+// comment is written, and a change with no conflict is refused first.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_only_the_resolver_escalates() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let other = create(client, &repo.id, "agent-c@test", Some(&open.change_id)).await;
+    let refused = client
+        .create_comment(intent_question(&repo.id, &other, &open.id))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), reef_api::error::NOT_RESOLVER);
+    assert_eq!(metadata(&refused, "state"), "assigned");
+    assert_eq!(metadata(&refused, "assignment"), open.id);
+    // Released, the conflict is nobody's to resolve until someone claims it.
+    client
+        .release_conflict(ReleaseConflictRequest {
+            repo: repo.id.clone(),
+            workspace: s.b.id.clone(),
+            ..ReleaseConflictRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(the_one(client, &repo.id).await.state(), State::Queued);
+    let refused = client
+        .create_comment(intent_question(&repo.id, &other, &open.id))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), reef_api::error::NOT_RESOLVER);
+    assert_eq!(metadata(&refused, "state"), "queued");
+    let asked = client
+        .list_comments(
+            ListCommentsRequest {
+                repo: repo.id.clone(),
+                changes: vec![open.change_id.clone()],
+                ..ListCommentsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(asked, [], "nothing was written");
+    // Only a change with a conflict has anything to escalate.
+    let plain = create(client, &repo.id, "agent-d@test", None).await;
+    write(client, &plain, "plain.txt", "no conflict here\n").await;
+    let mut question = intent_question(&repo.id, &plain, "");
+    if let Some(help) = question.help.as_mut() {
+        help.conflict.clear();
+    }
+    let refused = client.create_comment(question).await.unwrap_err();
+    assert_eq!(refused.reason(), reef_api::error::NOT_CONFLICTED);
+    daemon.stop().await;
+}
+
+// Test 7: a policy refresh never lifts the escalation.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_a_policy_refresh_keeps_the_escalation() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    escalate(client, &repo.id, &s.b, &open.id).await;
+    policy_on_main(
+        client,
+        &repo,
+        &format!("{OWNERS}[conflicts]\ntier = \"approve\"\n"),
+    )
+    .await;
+    let after = the_one(client, &repo.id).await;
+    assert_eq!(
+        (after.state(), after.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    assert_eq!(
+        after.tier.as_ref().unwrap().tier(),
+        ConflictTier::Approve,
+        "the refresh ran; the escalation still blocks"
+    );
+    daemon.stop().await;
+}
+
+// Test 8: when the row moves between the question and the escalation, the
+// escalation changes nothing and the question stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_an_escalation_the_row_outran_changes_nothing() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    // The question without the escalation: the service is what escalates, so
+    // writing the help request alone is the instant before it runs.
+    let state = daemon.handle.state();
+    let repo_id = repo.id.parse().unwrap();
+    let workspace = state.db.workspace(s.b.id.parse().unwrap()).unwrap();
+    let asked = reef_daemon::comments::create(
+        state,
+        reef_daemon::comments::CreateRequest {
+            repo: repo_id,
+            workspace: Some(workspace.clone()),
+            user_email: state.settings.user_email().to_owned(),
+            root: repo.root.clone(),
+            revision: "@".to_owned(),
+            expected_commit: String::new(),
+            anchor: None,
+            reply_to: String::new(),
+            kind: Some(reef_daemon::comments::Kind::HelpRequest),
+            text: "The sides want different retry limits.".to_owned(),
+            actor: None,
+            confirm: false,
+            ceilings: None,
+            agent: None,
+            remote: None,
+            help: Some(reef_daemon::comments::help::HelpInput {
+                reason: reef_daemon::comments::help::Reason::Intent,
+                tried: "A returns 5, B returns 10.".to_owned(),
+                question: "Which retry limit?".to_owned(),
+                conflict: open.id.clone(),
+                while_blocked: false,
+            }),
+            client_session: String::new(),
+            web: false,
+            device: false,
+        },
+    )
+    .await
+    .unwrap()
+    .comment;
+    // A person takes the conflict before the escalation runs.
+    client
+        .assign_conflict(AssignConflictRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            target: Some(v1::assign_conflict_request::Target::Take(true)),
+            actor: TransitionActor::Human.into(),
+            ..AssignConflictRequest::default()
+        })
+        .await
+        .unwrap();
+    let events = events_of(client, &repo.id, &open.id).await;
+    let help = state.db.comment(repo_id, &asked.id).unwrap().unwrap();
+    let caller = reef_daemon::assign::Caller {
+        actor: "agent".to_owned(),
+        agent: Some("agent-b@test".to_owned()),
+        workspace: Some(s.b.id.clone()),
+        ..reef_daemon::assign::Caller::default()
+    };
+    let outcome =
+        reef_daemon::assign::intent::escalate(state, repo_id, Some(&workspace), &help, &caller)
+            .await
+            .unwrap();
+    assert_eq!(outcome.row.state, "taken", "the row as it is now");
+    assert!(outcome.op_id.is_none(), "nothing was announced");
+    assert_eq!(
+        events_of(client, &repo.id, &open.id).await.len(),
+        events.len(),
+        "no event was recorded"
+    );
+    let still = help_of(client, &repo.id, &asked.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (HelpState::Open, HelpReason::Intent),
+        "the question stands as an ordinary one about the conflict"
+    );
+    daemon.stop().await;
+}
+
+// Test 9: a person's answer is the go-ahead, and the same attempt goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_a_persons_answer_lets_the_resolver_go_on() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let waiting = read_workspace(client, &s.b).await;
+    let answered = person_answers(client, &repo.id, &waiting.commit_id, &asked.id, "Use 10.").await;
+    let answer = answered.comment.clone().unwrap();
+    let row = answered.assignment.as_ref().expect("the go-ahead");
+    assert_eq!(
+        (row.state(), row.reason()),
+        (State::Assigned, Reason::Allowed)
+    );
+    assert_eq!(row.owner.as_ref().unwrap().workspace_id, s.b.id);
+    assert_eq!(row.attempts, 1, "the same resolver is the same attempt");
+    assert!(row.go_ahead_at.is_some());
+    assert_eq!(
+        row.escalation.as_ref().unwrap().answer_id.as_str(),
+        answer.id
+    );
+    assert_eq!(
+        help_of(client, &repo.id, &asked.id).await.state(),
+        HelpState::Answered
+    );
+    // The answer is the instruction the session takes, then it resolves.
+    let taken = client
+        .claim_instruction(ClaimInstructionRequest {
+            workspace: s.b.id.clone(),
+            ..ClaimInstructionRequest::default()
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    assert_eq!(taken.reply_to, asked.id);
+    assert_eq!(step(client, &s.b).await, ChangeStep::Resolve);
+    daemon.stop().await;
+}
+
+// Test 10: another agent's answer does not unblock; the session asks again,
+// naming its own question.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_an_agents_answer_does_not_unblock() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let other = create(client, &repo.id, "agent-c@test", Some(&open.change_id)).await;
+    let agent = client.clone().with_agent("agent-c@test").unwrap();
+    let answered = agent
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            workspace: other.id.clone(),
+            revision: "@".to_owned(),
+            kind: CommentKind::Instruction.into(),
+            text: "Use 5.".to_owned(),
+            reply_to: asked.id.clone(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        answered.assignment.is_none(),
+        "an agent's answer moves no assignment"
+    );
+    assert_eq!(
+        help_of(client, &repo.id, &asked.id).await.state(),
+        HelpState::Answered
+    );
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    client
+        .claim_instruction(ClaimInstructionRequest {
+            workspace: s.b.id.clone(),
+            ..ClaimInstructionRequest::default()
+        })
+        .await
+        .unwrap();
+    let after = read_workspace(client, &s.b).await;
+    assert_eq!(after.step(), ChangeStep::Ask);
+    assert_eq!(after.help_request_id, asked.id);
+    assert_eq!(after.conflict_block_reason(), Reason::Intent);
+    daemon.stop().await;
+}
+
+/// A client through the remote listener with a `write` token linked to
+/// `identity`.
+async fn writer(daemon: &TestDaemon, identity: &str) -> Client {
+    use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
+    use std::time::Instant;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr = loop {
+        if let Some(addr) = daemon.handle.state().remote.bound_addr() {
+            break addr;
+        }
+        assert!(Instant::now() < deadline, "the remote listener never bound");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let status = daemon.client.daemon_status(true).await.unwrap();
+    let fingerprint = status.remote.unwrap().certificate.unwrap().fingerprint;
+    let created = daemon
+        .client
+        .create_remote_token_for(
+            "writer",
+            v1::RemoteScope::Write,
+            Some(Duration::from_hours(1)),
+            identity,
+        )
+        .await
+        .unwrap();
+    let target = RemoteTarget {
+        name: None,
+        url: RemoteUrl {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+        fingerprint: Some(fingerprint),
+        token: Some(Token::new(&created.secret)),
+    };
+    Client::connect_remote(&target).await.unwrap()
+}
+
+// Test 11: an answer through the remote listener, even from a write token
+// linked to a person, is not the go-ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_a_remote_answer_does_not_unblock() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let remote = writer(&daemon, "alice").await;
+    let answered = remote
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            revision: open.commit_id.clone(),
+            kind: CommentKind::Instruction.into(),
+            text: "Use 10.".to_owned(),
+            reply_to: asked.id.clone(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        answered.assignment.is_none(),
+        "a write token's answer is not a person's"
+    );
+    assert_eq!(
+        help_of(client, &repo.id, &asked.id).await.state(),
+        HelpState::Answered
+    );
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    daemon.stop().await;
+}
+
+// Test 14: withdrawing the question, or letting it expire, never lifts the
+// block: only a person does.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_withdrawing_the_question_keeps_the_block() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    client
+        .withdraw_help_request(v1::WithdrawHelpRequestRequest {
+            repo: repo.id.clone(),
+            workspace: s.b.id.clone(),
+            id: asked.id.clone(),
+            summary: "I will choose myself.".to_owned(),
+            actor: TransitionActor::Agent.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        help_of(client, &repo.id, &asked.id).await.state(),
+        HelpState::Withdrawn
+    );
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    let ws = read_workspace(client, &s.b).await;
+    assert_eq!(ws.step(), ChangeStep::Ask);
+    assert_eq!(ws.conflict_block_reason(), Reason::Intent);
+    assert_eq!(ws.help_request_id, asked.id);
+    daemon.stop().await;
+}
+
+// Test 12: a person's allow, with no answer, withdraws the unanswered
+// question and lets the resolver go on; the same holds when a restart's
+// reconcile is what withdraws it.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_allow_without_an_answer_withdraws_the_question() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let allowed = client
+        .assign_conflict(assign(&repo.id, &open.id, TransitionActor::Human))
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(
+        (allowed.state(), allowed.reason()),
+        (State::Assigned, Reason::Allowed)
+    );
+    let help = help_of(client, &repo.id, &asked.id).await;
+    assert_eq!(
+        (help.state(), help.cause()),
+        (HelpState::Withdrawn, InstructionCause::ConflictUnblocked)
+    );
+    assert_eq!(step(client, &s.b).await, ChangeStep::Resolve);
+    write(client, &s.b, "conflict.txt", "one\nmerged\nthree\n").await;
+
+    // The same, when the withdrawal never ran (a crash after the allow's
+    // rows committed): the restarted daemon's reconcile finds it by the
+    // help request's reason, `intent`, as well as `conflict`.
+    let second = scene(&daemon, &repo, "other.txt").await;
+    let next = the_one(client, &repo.id).await;
+    assert_ne!(next.id, open.id, "the second scene's conflict");
+    let escalated = escalate(client, &repo.id, &second.b, &next.id).await;
+    let late = escalated.comment.clone().unwrap();
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let db = &daemon.handle.state().db;
+    let row = db
+        .assignment_of_change(repo_id, &late.change_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "blocked");
+    let mut after = row.clone();
+    "assigned".clone_into(&mut after.state);
+    "allowed".clone_into(&mut after.reason);
+    after.events += 1;
+    after.go_ahead_at = Some(reef_daemon::model::Timestamp::now());
+    let event = reef_daemon::db::AssignmentEventRow {
+        repo_id,
+        id: "cae_00000000000000c2".to_owned(),
+        seq: 0,
+        assignment_id: row.id.clone(),
+        change_id: row.change_id.clone(),
+        conflict_id: row.conflict_id.clone(),
+        from_state: Some("blocked".to_owned()),
+        to_state: "assigned".to_owned(),
+        reason: "allowed".to_owned(),
+        owner: after.owner.clone(),
+        from_workspace_id: None,
+        priority: after.priority,
+        note: None,
+        by_actor: "human".to_owned(),
+        by_agent: None,
+        by_identity_id: None,
+        by_session_id: None,
+        by_remote_token: None,
+        at: reef_daemon::model::Timestamp::now(),
+        by_web_session: None,
+    };
+    db.record_assignments(repo_id, vec![(after, event)])
+        .unwrap();
+    assert_eq!(
+        help_of(client, &repo.id, &late.id).await.state(),
+        HelpState::Open
+    );
+
+    let daemon = daemon.restart().await;
+    let client = &daemon.client;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let withdrawn = loop {
+        let help = help_of(client, &repo.id, &late.id).await;
+        if help.state() != HelpState::Open || std::time::Instant::now() > deadline {
+            break help;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        (withdrawn.state(), withdrawn.cause()),
+        (HelpState::Withdrawn, InstructionCause::ConflictUnblocked)
+    );
+    daemon.stop().await;
+}
+
+/// `revision`'s evaluation, with the input it saw as JSON.
+async fn evaluated(client: &Client, repo: &str, revision: &str) -> v1::PolicyEvaluation {
+    client
+        .evaluate_policy(EvaluatePolicyRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            include_input: true,
+            ..EvaluatePolicyRequest::default()
+        })
+        .await
+        .unwrap()
+        .evaluation
+        .unwrap()
+}
+
+// Test 13: an escalated resolution needs a person's sign-off whatever the
+// tier, and the policy input says why. Without the escalation a land
+// resolution needs none.
+#[tokio::test(flavor = "multi_thread")]
+async fn intent_an_escalated_resolution_needs_a_signoff() {
+    let (daemon, repo) = fixture("[conflicts]\ntier = \"land\"\n").await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let waiting = read_workspace(client, &s.b).await;
+    person_answers(client, &repo.id, &waiting.commit_id, &asked.id, "Use 10.").await;
+    let resolved = write(client, &s.b, "conflict.txt", "one\nmerged\nthree\n").await;
+
+    let evaluation = evaluated(client, &repo.id, &resolved.commit_id).await;
+    let rule = evaluation
+        .rules
+        .iter()
+        .find(|rule| rule.name == "builtin:resolution")
+        .expect("builtin:resolution");
+    assert_eq!(rule.status(), RuleStatus::Unsatisfied, "{evaluation:#?}");
+    assert!(
+        rule.message.contains("asked a person what to build"),
+        "{}",
+        rule.message
+    );
+    let input: serde_json::Value = serde_json::from_str(&evaluation.input_json).unwrap();
+    assert_eq!(
+        input["change"]["resolutions"][0]["escalated"], true,
+        "{input}"
+    );
+    assert_eq!(input["change"]["resolutions"][0]["tier"], "land", "{input}");
+
+    // An agent's sign-off does not count; a person's on the tree does.
+    sign_off(client, &repo.id, "alice", Actor::Agent, &resolved).await;
+    assert_eq!(
+        resolution_rule(client, &repo.id, &resolved.commit_id).await,
+        RuleStatus::Unsatisfied
+    );
+    sign_off(client, &repo.id, "alice", Actor::Human, &resolved).await;
+    assert_eq!(
+        resolution_rule(client, &repo.id, &resolved.commit_id).await,
+        RuleStatus::Satisfied
+    );
+
+    // The same scene without the escalation lands with no sign-off.
+    let plain = scene(&daemon, &repo, "plain.txt").await;
+    let merged = write(client, &plain.b, "plain.txt", "one\nmerged\nthree\n").await;
+    assert_eq!(
+        resolution_rule(client, &repo.id, &merged.commit_id).await,
+        RuleStatus::NotApplicable
+    );
+    daemon.stop().await;
+}
+
+/// `status`'s Reef reason (R3.40's tests' shape), for a device's refusal.
+fn status_reason(status: &Status) -> String {
+    reef_api::error::detail(status)
+        .map(|detail| detail.reason)
+        .unwrap_or_default()
+}
+
+/// A paired device's answer through the listener: the first one whose gate
+/// and handler accept it.
+async fn device_answer(
+    phone: &device::Phone,
+    repo: &str,
+    revision: &str,
+    help: &str,
+) -> Result<v1::CreateCommentResponse, Status> {
+    phone
+        .call(
+            "/reef.api.v1.CommentService/CreateComment",
+            &CreateCommentRequest {
+                repo: repo.to_owned(),
+                revision: revision.to_owned(),
+                kind: CommentKind::Instruction.into(),
+                text: "Use 10.".to_owned(),
+                reply_to: help.to_owned(),
+                ..CreateCommentRequest::default()
+            },
+        )
+        .await
+}
+
+// Test 22 (part B): a paired phone verified within its window answers the
+// question, which is the go-ahead; its allow stays refused, a lapsed device
+// is refused before anything is written, and a write token's answer still
+// unblocks nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one escalation, then each answer to it"
+)]
+async fn intent_a_verified_devices_answer_lets_the_resolver_go_on() {
+    let (daemon, repo) = fixture_with("[conflicts]\ntier = \"land\"\n", |config| {
+        config.remote_limits.device_verification = Duration::from_millis(800);
+    })
+    .await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo, "conflict.txt").await;
+    let open = the_one(client, &repo.id).await;
+    let response = escalate(client, &repo.id, &s.b, &open.id).await;
+    let asked = response.comment.clone().unwrap();
+    let addr = device::listening(&daemon).await;
+    let mut face_id = Authenticator::new(Algorithm::Es256);
+    let phone = device::verified_phone(client, addr, "iphone", &mut face_id).await;
+
+    // The device's answer is the go-ahead: the same resolver, as the same
+    // attempt, with the device's identity and token recorded.
+    let answered = device_answer(&phone, &repo.id, &open.commit_id, &asked.id)
+        .await
+        .unwrap();
+    let row = answered.assignment.as_ref().expect("the go-ahead");
+    assert_eq!(
+        (row.state(), row.reason()),
+        (State::Assigned, Reason::Allowed)
+    );
+    assert_eq!(row.owner.as_ref().unwrap().workspace_id, s.b.id);
+    assert_eq!(row.attempts, 1, "the same resolver is the same attempt");
+    let escalation = row.escalation.as_ref().unwrap();
+    assert_eq!(escalation.answer_id, answered.comment.as_ref().unwrap().id);
+    let events = events_of(client, &repo.id, &open.id).await;
+    let go_ahead = events.last().expect("the go-ahead's event");
+    assert_eq!(
+        (go_ahead.by_actor(), go_ahead.by_remote_token.as_str()),
+        (TransitionActor::Human, phone.token_id.as_str())
+    );
+    let device_identity = daemon
+        .handle
+        .state()
+        .db
+        .remote_tokens()
+        .unwrap()
+        .into_iter()
+        .find(|token| token.id == phone.token_id)
+        .and_then(|token| token.identity_id)
+        .expect("the device's token is linked to its person");
+    assert_eq!(row.go_ahead_identity_id, device_identity);
+    assert_eq!(go_ahead.by_identity_id, device_identity);
+
+    // The same device's allow is refused, and moves nothing: R3.40's gate
+    // refuses a device any AssignConflict.
+    let refused = phone
+        .call::<_, v1::AssignConflictResponse>(
+            "/reef.api.v1.ConflictService/AssignConflict",
+            &AssignConflictRequest {
+                repo: repo.id.clone(),
+                assignment: open.id.clone(),
+                target: Some(v1::assign_conflict_request::Target::Allow(true)),
+                actor: TransitionActor::Human.into(),
+                ..AssignConflictRequest::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        status_reason(&refused),
+        reef_api::error::REMOTE_ACCESS_DENIED
+    );
+    let after = the_one(client, &repo.id).await;
+    assert_eq!(
+        (after.state(), after.reason()),
+        (State::Assigned, Reason::Allowed)
+    );
+
+    // A write token's allow is the handler's refusal, still.
+    let remote = writer(&daemon, "alice").await;
+    let refused = remote
+        .assign_conflict(AssignConflictRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            target: Some(v1::assign_conflict_request::Target::Allow(true)),
+            actor: TransitionActor::Human.into(),
+            ..AssignConflictRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), reef_api::error::REMOTE_HUMAN_REQUIRED);
+
+    // Past the verification's window the gate refuses the answer before
+    // anything is written, and the conflict stays blocked.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let again = escalate(client, &repo.id, &s.b, &open.id).await;
+    let second = again.comment.clone().unwrap();
+    assert_eq!(
+        (
+            again.assignment.as_ref().unwrap().state(),
+            again.assignment.as_ref().unwrap().reason()
+        ),
+        (State::Blocked, Reason::Intent)
+    );
+    let refused = device_answer(&phone, &repo.id, &open.commit_id, &second.id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        status_reason(&refused),
+        reef_api::error::DEVICE_VERIFICATION_REQUIRED
+    );
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
+    );
+    assert_eq!(
+        help_of(client, &repo.id, &second.id).await.state(),
+        HelpState::Open
+    );
+
+    // Test 11 still holds: a linked write token's answer is no go-ahead.
+    let answered = remote
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            revision: open.commit_id.clone(),
+            kind: CommentKind::Instruction.into(),
+            text: "Use 10.".to_owned(),
+            reply_to: second.id.clone(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(answered.assignment.is_none(), "an unpaired token's answer");
+    let still = the_one(client, &repo.id).await;
+    assert_eq!(
+        (still.state(), still.reason()),
+        (State::Blocked, Reason::Intent)
     );
     daemon.stop().await;
 }

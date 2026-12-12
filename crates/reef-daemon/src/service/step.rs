@@ -31,7 +31,8 @@ pub(crate) struct Stepped {
     pub(crate) conflicted_path_count: u32,
     /// With step `AWAIT_HELP`, the help request it waits on (R3.32); with
     /// step `ASK`, the session's answered help request about the blocked
-    /// conflict, asked since it last became blocked or changed.
+    /// conflict, asked since it last became blocked or changed, or (R3.29)
+    /// the escalation's question.
     pub(crate) help_request_id: Option<String>,
     /// With step `ASK`, the blocked conflict's assignment (R3.28).
     pub(crate) conflict_assignment_id: Option<String>,
@@ -187,6 +188,11 @@ pub(crate) async fn of_workspace(
     let blocked = blocked.filter(|_| next == ChangeStep::Ask);
     let help_request_id = match (next, &blocked) {
         (ChangeStep::AwaitHelp, _) => help_request_id,
+        // R3.29: an escalated conflict names its own question, so neither
+        // `reef here` nor the agent asks another.
+        (ChangeStep::Ask, Some(row)) if row.reason == crate::assign::Reason::Intent.as_str() => {
+            row.intent.comment_id.clone()
+        }
         (ChangeStep::Ask, Some(row)) => answered_help_request(state, record, row)
             .inspect_err(|error| warn(error))
             .ok()

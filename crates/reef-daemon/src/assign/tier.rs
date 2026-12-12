@@ -28,6 +28,9 @@ pub enum Block {
     Ask,
     /// The attempts are used up.
     Attempts,
+    /// Its resolver escalated it (R3.29): the sides disagree on what to
+    /// build, and a person decides.
+    Intent,
 }
 
 impl Block {
@@ -36,14 +39,16 @@ impl Block {
         match self {
             Block::Ask => Reason::Ask,
             Block::Attempts => Reason::Attempts,
+            Block::Intent => Reason::Intent,
         }
     }
 
-    /// Its name in errors: `ask` or `attempts`.
+    /// Its name in errors: `ask`, `attempts` or `intent`.
     pub fn as_str(self) -> &'static str {
         match self {
             Block::Ask => "ask",
             Block::Attempts => "attempts",
+            Block::Intent => "intent",
         }
     }
 }
@@ -67,12 +72,25 @@ pub fn limit(row: &AssignmentRow) -> u32 {
     cap.saturating_add(row.granted)
 }
 
+/// The escalation is waiting: a resolver escalated it and no person gave
+/// the go-ahead since (R3.29).
+fn escalated(row: &AssignmentRow) -> bool {
+    row.intent
+        .at
+        .is_some_and(|at| row.go_ahead_at.is_none_or(|go| go < at))
+}
+
 /// Why `row` cannot start a new attempt, if it cannot.
 pub fn blocked(row: &AssignmentRow) -> Option<Block> {
     // A missing dependency and an undone operation have no files and no
     // sides: no tier, no cap (R3.11, R3.26).
     if row.kind == super::KIND_DEPENDENCY || row.kind == super::KIND_UNDONE {
         return None;
+    }
+    // The escalation comes before the tier: a land or allowed conflict
+    // waits alike until a person answers (R3.29).
+    if escalated(row) {
+        return Some(Block::Intent);
     }
     if tier_of(row) == Tier::Ask && row.go_ahead_at.is_none() {
         Some(Block::Ask)
@@ -93,6 +111,20 @@ pub fn starts_attempt(
     reason: Reason,
     owner: &OwnerColumns,
 ) -> bool {
+    // An escalation's go-ahead to the session that escalated it is the same
+    // attempt (R3.29). A row that later waits for a person for another
+    // reason is not the escalation's: a person's grant there is a new turn,
+    // as it is for any row out of attempts.
+    if row.state == State::Blocked.as_str()
+        && row.reason == Reason::Intent.as_str()
+        && row
+            .intent
+            .session_id
+            .as_deref()
+            .is_some_and(|session| Some(session) == owner.session_id.as_deref())
+    {
+        return false;
+    }
     to == State::Assigned
         && matches!(
             reason,
@@ -146,11 +178,16 @@ pub fn grant(
 /// went) needs a person's sign-off: not when a person resolved it (the
 /// resolving session's actor is `human`, or the conflict was taken and no
 /// agent's session wrote the resolution); otherwise when the tier is not
-/// `land`, or the conflict was blocked when it was resolved.
+/// `land`, or the conflict was blocked when it was resolved, or its
+/// resolver escalated it (R3.29): escalating means "ask first", and the
+/// sign-off is where a person checks the resolver built what they decided.
 pub fn approval(row: &AssignmentRow, resolver_actor: Option<&str>) -> bool {
     let by_person = resolver_actor == Some("human")
         || (row.state == State::Taken.as_str() && resolver_actor != Some("agent"));
-    !by_person && (tier_of(row) != Tier::Land || row.state == State::Blocked.as_str())
+    !by_person
+        && (tier_of(row) != Tier::Land
+            || row.state == State::Blocked.as_str()
+            || row.intent.at.is_some())
 }
 
 /// How strict a tier is.
@@ -224,6 +261,7 @@ pub fn decided(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::IntentColumns;
     use crate::model::RepoId;
 
     fn row(state: State, tier: &str, attempts: u32) -> AssignmentRow {
@@ -260,6 +298,7 @@ mod tests {
             go_ahead_identity_id: None,
             go_ahead_at: None,
             approval: false,
+            intent: IntentColumns::default(),
         }
     }
 
@@ -268,6 +307,131 @@ mod tests {
             session_id: Some(session.to_owned()),
             ..OwnerColumns::default()
         }
+    }
+
+    /// `row` escalated by `session` at `at`, with `go_ahead` when a person
+    /// gave one.
+    fn escalated_row(
+        state: State,
+        tier: &str,
+        attempts: u32,
+        session: &str,
+        at: i64,
+        go_ahead: Option<i64>,
+    ) -> AssignmentRow {
+        let mut r = row(state, tier, attempts);
+        r.intent = IntentColumns {
+            at: Some(Timestamp(at)),
+            session_id: Some(session.to_owned()),
+            escalations: 1,
+            ..IntentColumns::default()
+        };
+        r.go_ahead_at = go_ahead.map(Timestamp);
+        if state == State::Blocked {
+            Reason::Intent.as_str().clone_into(&mut r.reason);
+        }
+        r
+    }
+
+    /// R3.29 test 1: an escalated conflict waits, whatever its tier, until a
+    /// person's go-ahead after it.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one row per case of the table")]
+    fn blocked_table() {
+        use Reason as R;
+        // (row, expected block)
+        let rows = [
+            // Escalated: `land`, `approve`, and `ask` with an earlier go-ahead
+            // all wait for a person, under their cap.
+            (
+                escalated_row(State::Blocked, "land", 1, "ses_a", 10, None),
+                Some(Block::Intent),
+            ),
+            (
+                escalated_row(State::Blocked, "approve", 1, "ses_a", 10, None),
+                Some(Block::Intent),
+            ),
+            (
+                escalated_row(State::Blocked, "ask", 1, "ses_a", 10, Some(5)),
+                Some(Block::Intent),
+            ),
+            // A person's go-ahead after it lets it go on.
+            (
+                escalated_row(State::Assigned, "land", 1, "ses_a", 10, Some(10)),
+                None,
+            ),
+            (
+                escalated_row(State::Assigned, "approve", 1, "ses_a", 10, Some(20)),
+                None,
+            ),
+            // At the cap the earlier go-ahead is not enough for an attempt.
+            (
+                escalated_row(State::Blocked, "land", 2, "ses_a", 10, Some(5)),
+                Some(Block::Intent),
+            ),
+            (
+                escalated_row(State::Blocked, "land", 2, "ses_a", 10, Some(20)),
+                Some(Block::Attempts),
+            ),
+            // Intent outranks an ask tier and a used-up cap.
+            (
+                escalated_row(State::Blocked, "ask", 2, "ses_a", 10, None),
+                Some(Block::Intent),
+            ),
+            // Not escalated: the tier decides, as R3.28 made it.
+            (row(State::Blocked, "ask", 0), Some(Block::Ask)),
+            (row(State::Blocked, "land", 2), Some(Block::Attempts)),
+            (row(State::Assigned, "land", 1), None),
+            // A dependency or an undone operation has no sides to disagree
+            // on: never an escalation's block.
+        ];
+        for (r, expected) in rows {
+            assert_eq!(
+                blocked(&r),
+                expected,
+                "{:?} {} {} {}/{}",
+                State::parse(&r.state),
+                tier_of(&r).as_str(),
+                r.attempts,
+                limit(&r),
+                escalation_desc(&r)
+            );
+        }
+        for kind in [super::super::KIND_DEPENDENCY, super::super::KIND_UNDONE] {
+            let mut r = escalated_row(State::Blocked, "ask", 2, "ses_a", 10, None);
+            kind.clone_into(&mut r.kind);
+            assert_eq!(blocked(&r), None, "{kind}");
+        }
+        assert_eq!(Block::Intent.reason(), R::Intent);
+        assert_eq!(Block::Intent.as_str(), "intent");
+    }
+
+    /// R3.29 finding: an escalated conflict that later waits for a person out
+    /// of attempts is no longer the escalation's block, so a person's grant
+    /// starts a real attempt, even for the session that escalated it.
+    #[test]
+    fn a_grant_after_a_spent_escalation_starts_an_attempt() {
+        let mut r = escalated_row(State::Blocked, "land", 2, "ses_a", 10, Some(20));
+        Reason::Attempts.as_str().clone_into(&mut r.reason);
+        assert_eq!(r.attempts, limit(&r));
+        assert_eq!(blocked(&r), Some(Block::Attempts));
+        // The person's allow, as `assign` writes it: the go-ahead and the
+        // attempt that pays for the next turn.
+        grant(&mut r, Some("idn_1"), None, Timestamp(30));
+        assert_eq!(blocked(&r), None);
+        let same = owner("ses_a");
+        assert!(starts_attempt(&r, State::Assigned, Reason::Allowed, &same));
+        assert_eq!(
+            hand_off(&r, State::Assigned, Reason::Allowed, &same),
+            (State::Assigned, Reason::Allowed)
+        );
+    }
+
+    fn escalation_desc(row: &AssignmentRow) -> String {
+        format!(
+            "escalated {:?} go-ahead {:?}",
+            row.intent.at, row.go_ahead_at
+        )
     }
 
     #[test]
@@ -419,6 +583,22 @@ mod tests {
                 "{state:?} {tier} {attempts} {go_ahead} -> {to:?} {reason:?}"
             );
         }
+        // R3.29 test 2: a go-ahead that returns an escalation to the session
+        // that escalated it is the same attempt; to another session it is a
+        // new one.
+        let escalated = escalated_row(S::Blocked, "land", 1, "ses_a", 10, Some(20));
+        let same = owner("ses_a");
+        assert_eq!(
+            hand_off(&escalated, S::Assigned, R::Allowed, &same),
+            (S::Assigned, R::Allowed)
+        );
+        assert!(!starts_attempt(&escalated, S::Assigned, R::Allowed, &same));
+        let other = owner("ses_b");
+        assert_eq!(
+            hand_off(&escalated, S::Assigned, R::Allowed, &other),
+            (S::Assigned, R::Allowed)
+        );
+        assert!(starts_attempt(&escalated, S::Assigned, R::Allowed, &other));
     }
 
     #[test]
@@ -462,6 +642,15 @@ mod tests {
                 "{state:?} {tier} {actor:?}"
             );
         }
+        // R3.29 test 3: an escalated resolution needs a sign-off whatever the
+        // tier; a person's own still needs none.
+        let escalated = escalated_row(State::Assigned, "land", 1, "ses_a", 10, Some(20));
+        assert!(approval(&escalated, Some("agent")));
+        assert!(approval(&escalated, None));
+        assert!(!approval(&escalated, Some("human")));
+        let taken = escalated_row(State::Taken, "land", 1, "ses_a", 10, Some(20));
+        assert!(!approval(&taken, None));
+        assert!(!approval(&row(State::Assigned, "land", 1), Some("agent")));
     }
 
     #[test]

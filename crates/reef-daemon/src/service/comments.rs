@@ -20,7 +20,7 @@ use super::convert::Written;
 use super::page::PageRequest;
 use super::reading::{Target, bad_token, snapshot_first, target, uses_working_copy};
 use super::written_operation;
-use crate::comments::help::WithdrawRequest;
+use crate::comments::help::{self, WithdrawRequest};
 use crate::comments::messages::{
     channel_of, comment_message, help_input_of, help_state_of, kind_of, state_of,
 };
@@ -170,7 +170,11 @@ impl CommentService for CommentHandler {
         let (agent, remote) = caller(&request)?;
         let page = super::page_of(&request);
         let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
+        // A paired device's call, as the gate admitted it (R3.40): its answer
+        // is a person's, and its identity and token are recorded (R3.29).
+        let device_caller = super::remote_of(&request).and_then(|caller| caller.device.clone());
         let request = request.into_inner();
+        let declared = crate::lifecycle::messages::actor_of(request.actor);
         crate::web::rules::check_comment(web, &request).map_err(status)?;
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
@@ -213,7 +217,7 @@ impl CommentService for CommentHandler {
                 confirm: request.confirm,
                 ceilings,
                 agent: agent.clone(),
-                remote,
+                remote: remote.clone(),
                 help: help_input_of(request.help.as_ref()),
                 client_session: request.client_session.clone(),
                 web,
@@ -222,6 +226,52 @@ impl CommentService for CommentHandler {
         )
         .await
         .map_err(status)?;
+        // R3.29: the escalation is the assignment write, made after the
+        // comment locks are dropped, so assignment writes never wait on the
+        // comment lock. A failure other than a moved row leaves the question
+        // standing as an ordinary one about the conflict.
+        let assign_caller = crate::assign::caller_of(
+            state,
+            agent.clone(),
+            remote,
+            target.workspace.as_ref(),
+            declared,
+            device_caller.as_ref(),
+        );
+        let mut assignment = None;
+        let escalated = outcome
+            .comment
+            .help
+            .as_ref()
+            .is_some_and(|columns| columns.reason == help::Reason::Intent.as_str());
+        if escalated {
+            match crate::assign::intent::escalate(
+                state,
+                target.repo.id,
+                target.workspace.as_ref(),
+                &outcome.comment,
+                &assign_caller,
+            )
+            .await
+            {
+                Ok(outcome) => assignment = Some(outcome.row),
+                Err(error) => crate::assign::intent::log_escalation_failure(target.repo.id, &error),
+            }
+        } else if let Some(help) = &outcome.answered {
+            match crate::assign::intent::answered(
+                state,
+                target.repo.id,
+                help,
+                &outcome.comment.id,
+                &assign_caller,
+            )
+            .await
+            {
+                Ok(Some(outcome)) => assignment = Some(outcome.row),
+                Ok(None) => {}
+                Err(error) => crate::assign::intent::log_escalation_failure(target.repo.id, &error),
+            }
+        }
         let workspace_id = target.workspace.as_ref().map(|record| record.id.as_hex());
         let owner = target
             .workspace
@@ -242,11 +292,20 @@ impl CommentService for CommentHandler {
         let comment = messages(state, &target, std::slice::from_ref(&outcome.comment))
             .await
             .pop();
+        let assignment = assignment.as_ref().map(|row| {
+            crate::assign::messages::assignment_message(
+                state,
+                &mut crate::assign::messages::Names::default(),
+                row,
+                0,
+            )
+        });
         Ok(Response::new(CreateCommentResponse {
             comment,
             operation,
             snapshot,
             confirm_refused: outcome.confirm_refused.unwrap_or_default(),
+            assignment,
         }))
     }
 
@@ -495,7 +554,7 @@ impl CommentService for CommentHandler {
         let request = request.into_inner();
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
-        let outcome = crate::comments::help::withdraw(
+        let outcome = help::withdraw(
             state,
             WithdrawRequest {
                 repo: target.repo.id,

@@ -92,6 +92,10 @@ enum ConflictAssignmentReason {
   // Closed: a MISSING_DEPENDENCY conflict's proposal left review itself
   // (R3.11).
   CONFLICT_ASSIGNMENT_REASON_WITHDRAWN = 19;
+  // Blocked: its resolver escalated it, since the sides disagree on what to
+  // build (R3.29). A person's answer to its question, `allow`, an
+  // assignment or `take` lets it go on.
+  CONFLICT_ASSIGNMENT_REASON_INTENT = 20;
 }
 
 // How a conflict's resolution may proceed (R3.28): the `[conflicts]` table
@@ -131,6 +135,22 @@ message ConflictTierDecision {
   google.protobuf.Timestamp looked_up_at = 8;
 }
 
+// A resolver's escalation of an assignment (R3.29).
+message ConflictEscalation {
+  // The last escalation.
+  google.protobuf.Timestamp escalated_at = 1;
+  // The session that escalated.
+  string session_id = 2;
+  // Its agent.
+  string agent = 3;
+  // The question: a help request with reason INTENT.
+  string help_request_id = 4;
+  // A person's answer that let it go on; empty otherwise.
+  string answer_id = 5;
+  // How many times its resolvers escalated it.
+  uint32 escalations = 6;
+}
+
 // One conflict a change resolved (R3.28): a resolver assignment of the
 // change closed RESOLVED.
 message ConflictResolution {
@@ -158,6 +178,9 @@ message ConflictResolution {
   string resolved_actor = 10;
   // When the assignment closed.
   google.protobuf.Timestamp resolved_at = 11;
+  // Its resolver escalated it (R3.29): landing needs a person's sign-off
+  // whatever the tier.
+  bool escalated = 12;
 }
 
 // Who owns an assignment, as recorded when it took it. A session owner is a

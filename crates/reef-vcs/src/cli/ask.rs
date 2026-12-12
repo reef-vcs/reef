@@ -45,17 +45,17 @@ pub(crate) struct AskArgs {
     /// The question for a person.
     #[arg(long, value_name = "TEXT")]
     question: Option<String>,
-    /// Why: a person's decision, the change's conflict, blocked (access, a
-    /// credential, the environment), an unclear task, or other.
-    #[arg(long, value_enum, default_value = "other")]
+    /// Why: a decision, the conflict, blocked, unclear, intent (the conflict's
+    /// sides want different behavior, which asks and blocks the conflict until
+    /// a person answers), or other.
+    #[arg(long, value_enum, default_value = "other", hide_possible_values = true)]
     reason: ReasonArg,
-    /// With --reason conflict: the assignment (asg_…) or conflict (cfl_…)
-    /// it is about [default: the change's conflict].
+    /// With --reason conflict or intent: the assignment (asg_…) or conflict
+    /// (cfl_…) [default: the change's conflict].
     #[arg(long, value_name = "ID")]
     conflict: Option<String>,
     /// With --reason conflict: ask only while the conflict waits for a
-    /// person; refused once someone allowed or took it (`reef here` says
-    /// what next).
+    /// person; refused once someone allowed or took it.
     #[arg(long)]
     while_blocked: bool,
     /// The file it is about, repository-relative.
@@ -80,6 +80,9 @@ enum ReasonArg {
     Conflict,
     Blocked,
     Unclear,
+    /// The sides of the change's conflict want different behavior: asks, and
+    /// blocks the conflict until a person answers.
+    Intent,
     Other,
 }
 
@@ -90,9 +93,21 @@ impl From<ReasonArg> for v1::HelpReason {
             ReasonArg::Conflict => Self::Conflict,
             ReasonArg::Blocked => Self::Blocked,
             ReasonArg::Unclear => Self::Unclear,
+            ReasonArg::Intent => Self::Intent,
             ReasonArg::Other => Self::Other,
         }
     }
+}
+
+/// The assignment an escalation blocked, or the one it found moved (R3.29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct AskedAssignment {
+    /// The assignment.
+    id: String,
+    /// Where it is now.
+    state: Option<String>,
+    /// Why.
+    reason: Option<String>,
 }
 
 /// `reef ask`'s result: the help request, and with `--wait` the answer
@@ -101,6 +116,10 @@ impl From<ReasonArg> for v1::HelpReason {
 pub(crate) struct Asked {
     /// The help request.
     comment: Comment,
+    /// With `--reason intent`: the assignment the escalation blocked, or the
+    /// one it found moved (R3.29).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assignment: Option<AskedAssignment>,
     /// The first instruction taken for this session on the change, which is
     /// the answer unless another was waiting for it; absent without
     /// `--wait`, or when none came in time.
@@ -116,6 +135,8 @@ pub(crate) struct Asked {
 pub(crate) struct BriefAsked<'a> {
     comment: BriefComment<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    assignment: Option<AskedAssignment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     frame: Option<&'a str>,
 }
 
@@ -123,6 +144,7 @@ impl<'a> From<&'a Asked> for BriefAsked<'a> {
     fn from(asked: &'a Asked) -> Self {
         Self {
             comment: BriefComment::from(&asked.comment),
+            assignment: asked.assignment.clone(),
             frame: asked.frame.as_deref(),
         }
     }
@@ -141,7 +163,30 @@ impl TextRender for Asked {
     }
 }
 
+/// R3.29: what an escalation did, in one line: the assignment it blocked,
+/// or the one it found moved before it could. The question stands either
+/// way.
+fn note_escalation(ctx: &Ctx, assignment: Option<&v1::ConflictAssignment>) {
+    match assignment.map(|row| (row, row.state())) {
+        Some((row, v1::ConflictAssignmentState::Blocked)) => ctx.out.note(&format!(
+            "reef: conflict {} blocked until a person answers or allows it",
+            row.id
+        )),
+        Some((row, _)) => ctx.out.note(&format!(
+            "reef: warning: the conflict moved before it was escalated (now {}); your question stays open",
+            reef_client::json::assignment_state_name(row.state).unwrap_or("changed")
+        )),
+        None => ctx.out.note(
+            "reef: warning: the conflict moved before it was escalated; your question stays open",
+        ),
+    }
+}
+
 /// `reef ask`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the request, the escalation's line, and the answer it may wait for"
+)]
 pub(crate) async fn run(ctx: &Ctx, args: AskArgs) -> Result<(), CliError> {
     let scope = scope::resolve(ctx, &args.scope).await?;
     let advice = AdviceCtx {
@@ -153,11 +198,19 @@ pub(crate) async fn run(ctx: &Ctx, args: AskArgs) -> Result<(), CliError> {
         Some(lines) => super::comment::parse_lines(lines)?,
         None => (0, 0),
     };
-    let reason = if args.conflict.is_some() {
-        ReasonArg::Conflict
-    } else {
-        args.reason
+    // `--conflict` names the conflict an escalation is about without
+    // changing why it is asked (R3.29); any other reason it makes CONFLICT.
+    let reason = match (args.conflict.is_some(), args.reason) {
+        (_, ReasonArg::Intent) => ReasonArg::Intent,
+        (true, _) => ReasonArg::Conflict,
+        (false, reason) => reason,
     };
+    if args.while_blocked && reason == ReasonArg::Intent {
+        return Err(CliError::Usage(
+            "--while-blocked says the conflict waits for a person, which --reason intent is not about: it asks a person what to build, and blocks the conflict itself"
+                .to_owned(),
+        ));
+    }
     let session = client_session(args.client_session.clone());
     let request = CreateCommentRequest {
         repo: scope.repo_id.clone(),
@@ -187,6 +240,9 @@ pub(crate) async fn run(ctx: &Ctx, args: AskArgs) -> Result<(), CliError> {
         .map_err(|error| advice.refine(error))?;
     let asked = response.comment.unwrap_or_default();
     let change = reverse_hex(&asked.change_id);
+    if reason == ReasonArg::Intent {
+        note_escalation(ctx, response.assignment.as_ref());
+    }
     let answer = match args.wait {
         Some(wait) => {
             let claim = ClaimInstructionRequest {
@@ -222,8 +278,17 @@ pub(crate) async fn run(ctx: &Ctx, args: AskArgs) -> Result<(), CliError> {
             asked.id
         ));
     }
+    let assignment = response
+        .assignment
+        .as_ref()
+        .map(|assignment| AskedAssignment {
+            id: assignment.id.clone(),
+            state: reef_client::json::assignment_state_name(assignment.state).map(str::to_owned),
+            reason: reef_client::json::assignment_reason_name(assignment.reason).map(str::to_owned),
+        });
     let result = Asked {
         comment: Comment::from(&asked),
+        assignment,
         frame: answer.as_ref().map(frame),
         answer: answer.as_ref().map(Comment::from),
     };

@@ -29,6 +29,7 @@
 //! (`reef.conflict`): the rows are the truth, the operation the notice.
 
 pub mod follow;
+pub mod intent;
 pub mod messages;
 pub mod tier;
 
@@ -46,10 +47,11 @@ use reef_lib::jj::{ChangeIdHex, OpKind, OperationIdHex};
 
 use crate::daemon::AppState;
 use crate::db::{
-    AssignmentEventRow, AssignmentRow, DbError, OwnerColumns, ProvenanceFilter,
+    AssignmentEventRow, AssignmentRow, DbError, IntentColumns, OwnerColumns, ProvenanceFilter,
     ProvenanceSessionRow, TierColumns,
 };
 use crate::error::{Advice, Advise};
+use crate::lifecycle::Actor;
 use crate::model::{RepoId, Timestamp, WorkspaceId, WorkspaceRecord, WorkspaceState};
 use crate::policy::Loaded;
 use crate::service::conflicts::InputRead;
@@ -178,6 +180,9 @@ pub enum Reason {
     Ask,
     /// Blocked: out of attempts (R3.28).
     Attempts,
+    /// Blocked: its resolver escalated it, since the sides disagree on what
+    /// to build (R3.29).
+    Intent,
     /// A person gave the go-ahead, or granted attempts (R3.28).
     Allowed,
     /// Closed: the dependent left review itself (R3.11).
@@ -186,7 +191,7 @@ pub enum Reason {
 
 impl Reason {
     /// Every reason.
-    pub const ALL: [Reason; 19] = [
+    pub const ALL: [Reason; 20] = [
         Reason::Default,
         Reason::Followed,
         Reason::Returned,
@@ -204,6 +209,7 @@ impl Reason {
         Reason::Reopened,
         Reason::Ask,
         Reason::Attempts,
+        Reason::Intent,
         Reason::Allowed,
         Reason::Withdrawn,
     ];
@@ -228,6 +234,7 @@ impl Reason {
             Reason::Reopened => "reopened",
             Reason::Ask => "ask",
             Reason::Attempts => "attempts",
+            Reason::Intent => "intent",
             Reason::Allowed => "allowed",
             Reason::Withdrawn => "withdrawn",
         }
@@ -265,6 +272,65 @@ pub struct Caller {
     pub workspace: Option<String>,
     /// The web UI session the call came through (R3.35).
     pub web: Option<String>,
+    /// The call came from a paired device whose passkey verified it within
+    /// its window (R3.40, R3.29's part B): its answer is a person's.
+    pub device_verified: bool,
+    /// That device's person identity (R3.40).
+    pub device_identity_id: Option<String>,
+}
+
+/// Who a request's caller is, for the events it records and the rules that
+/// read the caller: both assignment and comment writes build it here, so a
+/// person is one in either (R3.28, R3.29).
+pub(crate) fn caller_of(
+    state: &AppState,
+    agent: Option<String>,
+    remote: Option<(String, String)>,
+    workspace: Option<&WorkspaceRecord>,
+    declared: Option<Actor>,
+    device: Option<&crate::remote::Device>,
+) -> Caller {
+    let (identity_id, _, session_id) =
+        crate::lifecycle::identity_for(state, workspace, remote.as_ref());
+    let (person_identity_id, _, _) = crate::lifecycle::identity_for(state, None, remote.as_ref());
+    let plain = agent
+        .as_deref()
+        .and_then(|marked| oplog::unmark(marked).agent)
+        .map(str::to_owned);
+    let web = agent
+        .as_deref()
+        .and_then(|marked| oplog::unmark(marked).web)
+        .map(str::to_owned);
+    // A verified device's call is a person's, as its comment writes are
+    // (R3.40): the token still records which phone it was.
+    let actor = if device.is_some_and(|device| device.verified) {
+        Actor::Human
+    } else if remote.is_some() {
+        Actor::Agent
+    } else {
+        declared.unwrap_or(if plain.is_some() {
+            Actor::Agent
+        } else {
+            Actor::Human
+        })
+    };
+    Caller {
+        actor: actor.as_str().to_owned(),
+        agent: plain,
+        marked_agent: agent,
+        // The device's identity, so its event names the person it was
+        // paired for (R3.29's part B).
+        identity_id: device
+            .map(|device| device.identity_id.clone())
+            .or(identity_id),
+        person_identity_id,
+        session_id,
+        remote,
+        workspace: workspace.map(|record| record.id.as_hex()),
+        web,
+        device_verified: device.is_some_and(|device| device.verified),
+        device_identity_id: device.map(|device| device.identity_id.clone()),
+    }
 }
 
 impl Caller {
@@ -348,8 +414,8 @@ pub enum AssignError {
     #[error("only the person who took a conflict over gives it back; an agent claims it")]
     ReleaseNeedsPerson,
     /// A claim, or an agent's assignment, of a conflict waiting for a
-    /// person (R3.28).
-    #[error("{}", blocked_text(assignment, *block, *attempts, *limit))]
+    /// person (R3.28, R3.29).
+    #[error("{}", blocked_text(assignment, *block, *attempts, *limit, help_request_id.as_deref()))]
     Blocked {
         /// The assignment.
         assignment: String,
@@ -359,6 +425,8 @@ pub enum AssignError {
         attempts: u32,
         /// Attempts allowed.
         limit: u32,
+        /// `intent`: the help request that is the question.
+        help_request_id: Option<String>,
     },
     /// An agent asked to give the go-ahead or grant attempts (R3.28).
     #[error("only a person gives the go-ahead on a conflict or grants it attempts")]
@@ -414,13 +482,23 @@ fn owned_text(owned: &[String]) -> String {
     }
 }
 
-fn blocked_text(assignment: &str, block: tier::Block, attempts: u32, limit: u32) -> String {
+fn blocked_text(
+    assignment: &str,
+    block: tier::Block,
+    attempts: u32,
+    limit: u32,
+    help: Option<&str>,
+) -> String {
     match block {
         tier::Block::Ask => format!(
             "assignment {assignment} waits for a person: its policy tier is `ask`, and nobody gave the go-ahead"
         ),
         tier::Block::Attempts => format!(
             "assignment {assignment} waits for a person: its {attempts} of {limit} attempts are used"
+        ),
+        tier::Block::Intent => format!(
+            "assignment {assignment} waits for a person: its resolver asked what to build ({})",
+            help.unwrap_or("no help request")
         ),
     }
 }
@@ -570,11 +648,12 @@ impl AssignError {
                 block,
                 attempts,
                 limit,
+                ..
             } => (
                 reason::ASSIGNMENT_BLOCKED,
                 vec![
                     ("assignment", assignment.clone()),
-                    ("blocked", block.as_str().to_owned()),
+                    ("reason", block.as_str().to_owned()),
                     ("attempts", attempts.to_string()),
                     ("limit", limit.to_string()),
                 ],
@@ -1448,6 +1527,7 @@ fn dependencies(
                     go_ahead_identity_id: None,
                     go_ahead_at: None,
                     approval: false,
+                    intent: IntentColumns::default(),
                 };
                 let event = event_of(None, &row, reason, None, &daemon, now);
                 changes.push((row, event));
@@ -1562,6 +1642,7 @@ fn undone(
                     go_ahead_identity_id: None,
                     go_ahead_at: None,
                     approval: false,
+                    intent: IntentColumns::default(),
                 };
                 let event = event_of(None, &row, reason, None, &daemon, now);
                 changes.push((row, event));
@@ -1742,6 +1823,7 @@ fn open_one(
         go_ahead_identity_id: None,
         go_ahead_at: None,
         approval: false,
+        intent: IntentColumns::default(),
     };
     let (next_state, reason) = tier::hand_off(&row, next_state, reason, &owner);
     row.attempts = u32::from(tier::starts_attempt(&row, next_state, reason, &owner));
@@ -2088,6 +2170,7 @@ fn blocked_error(row: &AssignmentRow, block: tier::Block) -> AssignError {
         block,
         attempts: row.attempts,
         limit: tier::limit(row),
+        help_request_id: row.intent.comment_id.clone(),
     }
 }
 
@@ -2515,6 +2598,7 @@ fn resolution_input(
         approval,
         resolver_actor,
         conflicted_commit: row.commit_id.clone(),
+        escalated: row.intent.at.is_some(),
     }
 }
 
@@ -2631,6 +2715,7 @@ mod tests {
             go_ahead_identity_id: None,
             go_ahead_at: None,
             approval: false,
+            intent: IntentColumns::default(),
         };
         assert!(check_open(&row, "", true).is_ok());
         assert!(check_open(&row, "cfl_1", true).is_ok());

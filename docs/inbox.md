@@ -14,13 +14,15 @@ The inbox is where a person running a fleet of agents sees what needs them. It i
 | A proposal with no executor | Its checks were asked for and no executor claims them | `reef executor run` ([executor](executor.md)) |
 | A proposal whose compute budget is spent | Its destination's `[budgets] proposal` cap is reached, and no person raised it for this tree ([policy](policy.md#compute-budgets), R3.20) | `reef evidence add --kind budget --result pass --actor human -r <change>`, or edit `[budgets]` |
 | A conflict nobody owns | Its owner's session ended and nobody queued it ([conflicts](conflicts.md)) | `reef conflict assign <id> --queue`, or take it |
-| A blocked conflict | Its tier asks a person first, or its attempts are spent | `reef conflict allow <id>` |
+| A blocked conflict | Its tier asks a person first, its attempts are spent, or its resolver escalated it: the sides want different behavior | `reef conflict allow <id>` |
 | A workspace that needs attention | Its watch failed, its final snapshot failed, a store is missing | Open the workspace |
 | Your instruction | It waits for your Confirm after its estimate | Open the proposal and Confirm or Cancel |
 
 **Watching** holds what is in flight: every other open proposal, with where the automatic service has it (a failed check or a rule its agent fixes is here, since the daemon tells the agent; so is a proposal held by its agent's or the repository's spent budget, which reopens by itself), every instruction pending, delivered or running, and every pair of active workspaces whose changes change the same file, as the map's ["Same files"](map.md#same-files) names them, linking to the map at their first shared file; a pair is not announced.
 
 **Landed since you last looked** is a digest per repository: how many changes landed, who proposed them, and the newest ten. It counts from your mark, or with none, from a day ago.
+
+**One item per escalation.** An escalated conflict puts two things in front of a person: its question, and the assignment that waits on the answer. The inbox shows one. The open question is the item, with its answer box, and it is worded as help with what to build; the blocked assignment is the item only once the question is withdrawn or expires, worded "A conflict whose sides want different behavior" ([conflicts](conflicts.md#what-to-build-or-how)).
 
 Each item has a stable key (`proposal:<repo>:<change>`, `help:<repo>:<comment>`, `overlap:<repo>:<workspace>-<workspace>`, and so on), the same whatever bucket it is in. A pair's key is its two workspace ids, so it stays while the pair does. `/repos/<repo>/items/<key>` in the web UI opens the item where it is decided: a proposal's page, or a help request's answer, open in the inbox.
 

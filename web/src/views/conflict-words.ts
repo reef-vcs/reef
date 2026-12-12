@@ -11,8 +11,11 @@ import {
   ConflictAttribution,
   ConflictFileKind,
   ConflictValueType,
+  IntentSignalKind,
   type ConflictAssignment,
+  type ConflictFile,
   type ConflictValue,
+  type IntentSignal,
 } from "../gen/reef/api/v1/conflicts_pb";
 import { shortId } from "../ui/ids";
 import type { ActionName } from "./conflict-actions";
@@ -50,6 +53,7 @@ export const REASON_WORDS: Record<ConflictAssignmentReason, string> = {
   [ConflictAssignmentReason.ATTEMPTS]: "out of attempts",
   [ConflictAssignmentReason.ALLOWED]: "a person gave the go-ahead",
   [ConflictAssignmentReason.WITHDRAWN]: "withdrawn",
+  [ConflictAssignmentReason.INTENT]: "its resolver asked what to build",
 };
 
 /** What policy gives a conflict. */
@@ -123,6 +127,11 @@ export function statusWords(assignment: ConflictAssignment): StatusPart[] {
         "Nobody owns it: Reef never recorded work on this change, so it is most likely a person's. No resolver is handed it until someone queues it or takes it over.",
       ];
     case ConflictAssignmentState.BLOCKED:
+      if (assignment.reason === ConflictAssignmentReason.INTENT) {
+        return [
+          "Its resolver asked a person what to build. Answering its question below lets it go on.",
+        ];
+      }
       return assignment.reason === ConflictAssignmentReason.ATTEMPTS
         ? [
             `It is out of attempts (${String(assignment.attempts)} of ${String(assignment.attemptLimit)}) and waits for a person.`,
@@ -193,6 +202,24 @@ export function tierWords(assignment: ConflictAssignment): string {
     return `${words} (no reef-policy.toml at trunk(): the defaults)`;
   }
   return `${words} (from [conflicts])`;
+}
+
+/**
+ * One intent signal, in the resolver's words (R3.29): a pattern that often
+ * means the sides want different behavior, never a verdict. Sides are
+ * numbered as `reef conflict show` numbers them, `term index / 2`.
+ */
+export function signalWords(signal: IntentSignal, file: ConflictFile): string {
+  const sides = signal.terms.map((term) => String(term / 2));
+  if (signal.kind === IntentSignalKind.ASSERTIONS) {
+    return `sides ${sides[0] ?? "?"} and ${sides[1] ?? "?"} change the same assertion differently (hunk ${String(signal.hunk)})`;
+  }
+  if (signal.hunk === undefined) {
+    return file.kind === ConflictFileKind.MODIFY_DELETE
+      ? `side ${sides[0] ?? "?"} deletes the file side ${sides[1] ?? "?"} changes`
+      : `side ${sides[0] ?? "?"} removes what side ${sides[1] ?? "?"} changes`;
+  }
+  return `side ${sides[0] ?? "?"} removes what side ${sides[1] ?? "?"} changes (hunk ${String(signal.hunk)})`;
 }
 
 /** What one term holds at a conflicted path. */

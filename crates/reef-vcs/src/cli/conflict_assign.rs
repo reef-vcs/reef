@@ -317,6 +317,20 @@ pub(crate) struct AssignmentShown {
     pub(crate) events: Vec<ConflictAssignmentEvent>,
 }
 
+/// Whether a person's go-ahead came at or after `escalation`: `tier::escalated`
+/// treats a go-ahead before it as the block and any later one as cleared, so
+/// the same millisecond counts as cleared here. Both are RFC 3339 with
+/// milliseconds, as the daemon writes them, so they compare as text.
+fn go_ahead_since(row: &ConflictAssignment, escalation: &json::ConflictEscalation) -> bool {
+    let (Some(go_ahead), Some(at)) = (
+        row.go_ahead_at.as_deref(),
+        escalation.escalated_at.as_deref(),
+    ) else {
+        return row.go_ahead_at.is_some() && escalation.escalated_at.is_none();
+    };
+    go_ahead >= at
+}
+
 fn render_assignment(row: &ConflictAssignment, w: &mut dyn Write) -> io::Result<()> {
     writeln!(
         w,
@@ -346,6 +360,26 @@ fn render_assignment(row: &ConflictAssignment, w: &mut dyn Write) -> io::Result<
     )?;
     if let Some(at) = &row.go_ahead_at {
         writeln!(w, "  go-ahead  {at}")?;
+    }
+    if let Some(escalation) = &row.escalation {
+        writeln!(
+            w,
+            "  escalated {} times; last {} by {} ({})",
+            escalation.escalations,
+            escalation.escalated_at.as_deref().unwrap_or("-"),
+            clean(&escalation.agent),
+            escalation.help_request_id
+        )?;
+        // R3.29: the question is answered, let go on by a person, or still
+        // waiting. `allow` leaves no answer id, so the row's own state says
+        // which.
+        if let Some(answer) = &escalation.answer_id {
+            writeln!(w, "  answered  by {answer}")?;
+        } else if row.state.as_deref() == Some("blocked") {
+            writeln!(w, "  waiting for a person")?;
+        } else if go_ahead_since(row, escalation) {
+            writeln!(w, "  allowed by a person")?;
+        }
     }
     if row.state.as_deref() == Some("blocked") {
         writeln!(
@@ -907,6 +941,7 @@ mod tests {
             go_ahead_identity_id: None,
             go_ahead_at: None,
             approval: false,
+            escalation: None,
         }
     }
 

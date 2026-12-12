@@ -76,6 +76,7 @@ fn reason_message(reason: Reason) -> v1::HelpReason {
         Reason::Blocked => v1::HelpReason::Blocked,
         Reason::Unclear => v1::HelpReason::Unclear,
         Reason::Other => v1::HelpReason::Other,
+        Reason::Intent => v1::HelpReason::Intent,
     }
 }
 
@@ -87,6 +88,7 @@ pub fn help_input_of(help: Option<&v1::HelpInput>) -> Option<HelpInput> {
         v1::HelpReason::Conflict => Reason::Conflict,
         v1::HelpReason::Blocked => Reason::Blocked,
         v1::HelpReason::Unclear => Reason::Unclear,
+        v1::HelpReason::Intent => Reason::Intent,
         v1::HelpReason::Other | v1::HelpReason::Unspecified => Reason::Other,
     };
     Some(HelpInput {

@@ -162,6 +162,7 @@ pub(super) fn comment(reason: Reason, comment: &v1::Comment, now: Timestamp) -> 
                 v1::HelpReason::Conflict => "a conflict",
                 v1::HelpReason::Blocked => "being blocked",
                 v1::HelpReason::Unclear => "an unclear task",
+                v1::HelpReason::Intent => "what to build",
                 v1::HelpReason::Other | v1::HelpReason::Unspecified => "",
             };
             let who = agent_or(agent, "An agent");
@@ -203,6 +204,10 @@ pub(super) fn comment(reason: Reason, comment: &v1::Comment, now: Timestamp) -> 
 pub(super) fn conflict(reason: Reason, assignment: &v1::ConflictAssignment) -> String {
     if reason == Reason::ConflictUnowned {
         return "A conflict nobody owns".to_owned();
+    }
+    // R3.29: its resolver asked a person what to build.
+    if assignment.reason() == v1::ConflictAssignmentReason::Intent {
+        return "A conflict whose sides want different behavior".to_owned();
     }
     let ask = assignment
         .tier

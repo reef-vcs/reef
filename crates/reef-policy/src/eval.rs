@@ -3200,7 +3200,17 @@ fn resolution(policy: &Policy, evaluator: &mut Evaluator) -> RuleResult {
         return RuleResult::new(NAME, RuleKind::Builtin, Status::NotApplicable);
     };
     let what = match needing.as_slice() {
-        [_] => format!("conflict {} (tier {})", first.assignment, first.tier),
+        // R3.29: an escalation is why, whatever the tier.
+        [_] => format!(
+            "conflict {} (tier {}{})",
+            first.assignment,
+            first.tier,
+            if first.escalated {
+                "; its resolver asked a person what to build"
+            } else {
+                ""
+            }
+        ),
         many => format!("{} conflicts ({} and others)", many.len(), first.assignment),
     };
     let mut result = signed(

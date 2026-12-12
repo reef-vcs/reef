@@ -16,6 +16,7 @@ pub mod backend;
 pub mod build;
 pub mod comments;
 pub mod config;
+pub mod conflict_signals;
 pub mod daemon;
 pub mod db;
 pub mod disk;

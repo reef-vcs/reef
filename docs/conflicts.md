@@ -170,6 +170,8 @@ Policy decides how far an agent may go with a conflict on its own ([ADR 0082](ad
 | `approve` (the default) | nothing | also a person's sign-off on the resolved tree |
 | `ask` | a person's go-ahead | also a person's sign-off on the resolved tree |
 
+An escalated conflict waits as `ask` does, whatever its tier, and its resolution needs a person's sign-off whatever the tier ([What to build, or how](#what-to-build-or-how)).
+
 The daemon looks the tier up when an assignment opens, when its conflict id changes, and when the policy at `trunk()` changes, from the conflict's paths and each `verified` side's identity, agent and actor (`reef conflict show --policy-input` prints that input). No policy file gives the defaults, `approve` and 3 attempts. An invalid policy, a `trunk()` that cannot be read, a conflict wider than 10,000 paths, or a lookup that fails, gives `ask`, with the error on the assignment; a failed lookup is tried again a minute later. Under the same policy a conflict that narrows (its resolver fixed the files a strict rule covers first) keeps the strictest tier and the smallest cap it had: the resolver's own progress never lifts a requirement. A new tier never takes a conflict from the resolver working on it: it applies at the next hand-off and when the conflict goes, and only a person, or a new policy at `trunk()`, lets a blocked conflict go on.
 
 ### Attempts
@@ -211,6 +213,47 @@ When an assignment closes `resolved`, the daemon records whether landing the cha
 A resolution is marked in the proposal flow: `reef proposal list` and `ListProposals` carry each resolution of the change (`ProposalEntry.resolutions`), and `reef proposal show` prints one line per resolution with its tier, attempts, whether it needs a sign-off, and the conflicted commit, which `reef conflict show -r <commit>` still reads for both sides and their provenance. Policy sees them as `change.resolutions`, and the built-in rule `builtin:resolution` blocks a change with a resolution that needs approval until a person's `signoff` is on its tree ([policy](policy.md#built-in-rules)). The gate also counts a resolution the daemon has not recorded yet: a change whose judged commit no longer carries the conflict while its assignment is still open is judged as the close will record it.
 
 A resolution moved into another change (the conflicted change abandoned and its content written anew, or squashed into another change) leaves no record; the new change is ordinary work under the policy's other rules.
+
+## What to build, or how
+
+The sides **disagree on what to build** when no single result gives both sides' tasks what they asked for. They set the same value differently, expect different outcomes from the same test, one removes what the other extends, or they make a user-visible choice differently: an API's shape, a flag, a message, a file format. That is a product decision, and it is a person's.
+
+The sides **differ in how** when one result can keep what both wanted. Both edited the same lines for compatible reasons, renamed, reformatted, or added unrelated code next to each other. That is the resolver's work.
+
+Reef cannot make that judgment: it sees text, not intent. A disagreement about a value matches no line pattern, so the resolver decides, and Reef points ([ADR 0114](adr/0114-intent-conflict-escalation.md)). `reef here`'s resolve step and `reef conflict show` state the test to apply:
+
+```text
+what or how  same behavior, different code: resolve it. Different behavior: a person decides, so ask first:
+             reef ask --reason intent --conflict asg_0123456789abcdef --tried "<what each side does>" -m "<the choice>"
+```
+
+Apply it to each conflicted hunk:
+
+1. Read both sides' descriptions, their `task`, and the instruction text (`reef explain` when a comment matches the hash).
+2. Ask whether one result gives both tasks what they asked for. If it does, resolve.
+3. If it does not, ask. When unsure, ask: an answer costs a person a minute, and a wrong guess costs a review that may not catch it. That bias is [ADR 0114](adr/0114-intent-conflict-escalation.md)'s choice, not an accident.
+
+**The escalation.** `reef ask --reason intent`, or `ask_for_help` with `reason: "intent"`, writes a help request ([comments](comments.md#help-requests)) and, in the same call, blocks the conflict's assignment with reason `intent`, whatever its tier. Only the resolver may escalate: the change's open assignment must be `ASSIGNED` and owned by the asking workspace, as a release tests it. Anything else is refused before anything is written (`FAILED_PRECONDITION`, reason `NOT_RESOLVER`), and an agent that may not claim it asks with `--reason conflict` instead. The question records the conflict and assignment ids, holds automatic landing as every open help request does, and shows in the inbox and on the conflict page.
+
+The assignment keeps its owner and its tier, so the page still says what policy decided, and counts its escalations. A policy refresh never lifts the block, because a refresh unblocks only a conflict that no longer waits for a person.
+
+**What lets it go on.** Only a person:
+
+- an answer to the question, from the daemon's machine or a paired phone verified within the last ten minutes ([phone](phone.md)): a reply instruction with no agent, or the phone's, which is recorded as the person with its token (R3.40). That one act answers the question and lets the same resolver go on, as the same attempt;
+- `reef conflict allow`, which withdraws the unanswered question (`conflict_unblocked`);
+- a person's `reef conflict assign --to` or `--queue`;
+- `reef conflict take`.
+
+An agent's answer, or one through an unpaired remote token, is delivered as R3.32 delivers any answer and unblocks nothing; the escalating agent then sees `ask` and waits for a person instead of asking again. Withdrawing the question (`reef comment withdraw`), or its seven-day expiry, leaves the conflict blocked: only a person lifts a block. The agent cannot undo its own escalation.
+
+**Landing.** An escalated resolution needs a person's sign-off whatever the tier, because escalating means asking first. `change.resolutions[].escalated` says which resolutions those are, and `builtin:resolution`'s message names the question ([policy](policy.md#built-in-rules)).
+
+**The signals.** `GetConflict` reports two patterns that often mean the sides want different behavior, per file. They are advice, and every surface says so:
+
+- `removal`: a modify/delete file, or a conflicted hunk one side empties while the other changes it. The signal names the removing side, then the changing one.
+- `assertions`: in a test, two sides replace or remove the same base assertion with different ones.
+
+They are found by line pattern over the hunks the resolver and the page already read, on conventional test paths (`tests/**`, `*_test.go` and the rest of [policy](policy.md#independent-tests)), plus Rust's inline `#[cfg(test)]` blocks. Nothing is stored. A signal never blocks a conflict, never changes a tier or an attempt, and no signal means only that these two patterns did not fire.
 
 ## Building on conflicts
 
@@ -277,4 +320,5 @@ The Conflicts tab, at `/repos/<repo>/conflicts` on a computer, lists the reposit
 | Conflicted paths in a policy input | 10,000; a wider conflict is `ask` |
 | Attempts one grant adds | 1 to 20 |
 | Unresolved conflicts a change may rest on through Reef | `[conflicts] ancestors`, 0 to 32, default 1 |
+| Intent signals | two-sided hunks only; test paths by convention |
 | Commits one backpressure check looks at | 10,000; past that, a count within the limit is allowed |

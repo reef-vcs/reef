@@ -501,7 +501,7 @@ What a policy sees about one change, built by the daemon. `reef schema policy in
 
 | Variable | What |
 | --- | --- |
-| `change` | `id`, `commit`, `tree`, `parents`, `description`, `author.name`, `author.email`, `empty`, `conflicted`; `paths`, every touched path, sorted (a rename contributes both); `files`, each `{path, old_path, status, binary, too_large, lines_added, lines_removed, size}` with `status` one of `added`, `modified`, `deleted`, `renamed`, `copied`; `lines_added`, `lines_removed`; `resolutions`, the conflicts the change resolved (R3.28), each `{assignment, tier, attempts, limit, approval, resolver_actor, conflicted_commit}` |
+| `change` | `id`, `commit`, `tree`, `parents`, `description`, `author.name`, `author.email`, `empty`, `conflicted`; `paths`, every touched path, sorted (a rename contributes both); `files`, each `{path, old_path, status, binary, too_large, lines_added, lines_removed, size}` with `status` one of `added`, `modified`, `deleted`, `renamed`, `copied`; `lines_added`, `lines_removed`; `resolutions`, the conflicts the change resolved (R3.28, R3.29), each `{assignment, tier, attempts, limit, approval, resolver_actor, conflicted_commit, escalated}` |
 | `evidence` | the evidence on `change.tree` whose signature verifies (a `behavioral-diff` object only when it is against `behavior_base`), by witness time then id: `id`, `kind`, `result` (`pass`, `fail`, `error`), `target`, `started_at`, `finished_at`, `added_at` (the witness time), `added_by_agent`, `artifacts` (`{name, sha256, media_type, state, size}`, `state` one of `stored`, `collected`, `absent`), `annotations`, `key` (below), `fresh` and `job` (whether an executor job accepted it fresh, R3.05), `self`, `attestors`, `transferred_from` (the submitted tree a landing took it from, R3.15, or an earlier version's tree, R3.48; empty on the judged tree), `behavior` (a `behavioral-diff` object's counts, R3.22: `{base_tree, tests, base_tests, newly_failing, newly_passing, newly_skipped, added, removed, unchanged}`; zero and empty for any other kind) |
 | `provenance` | every provenance record of `change.id`: `id`, `commit`, `tree`, `workspace`, `session`, `sequence`, `kind`, `agent`, `recorded_at`, `model`, `harness`, `task`, `instruction_sha256`, `client_session`, `signature` (`valid`, `invalid`), `key` |
 | `groups` | the policy's `[groups]`, from name to members as written |
@@ -584,7 +584,7 @@ Every rule is evaluated and reported, so a blocked change sees every reason at o
 
 **`builtin:budget`** (R3.20) is reported only when the destination's policy has `[budgets]`, right after `builtin:resolution`, and every policy without the table evaluates as before. It is `not_applicable` where the daemon did not measure the budget (a batch's tested evaluation, simulation); otherwise it names the figures, or, when a cap is spent and no person raised the tree, it is unsatisfied with a need per spent cap and the raise it needs (kind `budget`) ([Compute budgets](#compute-budgets)).
 
-**`builtin:resolution`** (R3.28) applies to a change with a resolution whose landing needs approval (`change.resolutions[].approval`: an `approve` or `ask` conflict, or one resolved while it waited for a person, by anyone but a person). It is satisfied by one `signoff` evidence on the change's tree from any person: `pass`, a bound key with actor `human` certified for a `person` identity, as `[[signoff]]` counts them (an agent's sign-off never does). A repository that wants particular approvers adds its own area: `[[signoff]]` with `when = 'change.resolutions.exists(r, r.approval)'` and its `groups`. In a stack, a sign-off on a member above counts, as for every sign-off.
+**`builtin:resolution`** (R3.28) applies to a change with a resolution whose landing needs approval (`change.resolutions[].approval`: an `approve` or `ask` conflict, one resolved while it waited for a person, or one its resolver escalated, by anyone but a person). It is satisfied by one `signoff` evidence on the change's tree from any person: `pass`, a bound key with actor `human` certified for a `person` identity, as `[[signoff]]` counts them (an agent's sign-off never does). A repository that wants particular approvers adds its own area: `[[signoff]]` with `when = 'change.resolutions.exists(r, r.approval)'` and its `groups`. An escalated resolution's message names the question its resolver asked ([conflicts](conflicts.md#what-to-build-or-how)). In a stack, a sign-off on a member above counts, as for every sign-off.
 
 ## Simulating a policy
 
@@ -615,6 +615,23 @@ reef policy simulate --no-baseline -o json            # the proposed policy's de
 - **Output.** Text lists the landings the proposed policy blocks (`--all`: every landing) with each unmet rule's reason, then a summary ("20 landings: 7 would have been blocked (3 newly, 4 also by the baseline; 5 only for missing evidence); 13 allowed") and how many landings each rule blocked. JSON has every landing with both decisions, the outcome, the unmet rules and the cost, and `truncated` when `--limit` stopped short; `--evaluations` adds each landing's full evaluations. It exits 0 whatever it reports.
 
 ## Recipes
+
+A product decision goes to the product owners: when a conflict's resolver escalated it, the sign-off comes from that group.
+
+```toml policy
+version = 1
+[owners]
+identities = ["alice"]
+
+[groups]
+product = ["alice", "bob"]
+
+[[signoff]]
+name = "product"
+paths = ["**"]
+when = 'change.resolutions.exists(r, r.escalated)'
+groups = ["product"]
+```
 
 A person looks at an expensive proposal: a sign-off from a maintainer once a change's own round passes an hour of executor time.
 

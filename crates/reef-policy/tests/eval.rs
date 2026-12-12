@@ -948,6 +948,7 @@ fn resolved(tier: &str, approval: bool) -> Resolution {
         approval,
         resolver_actor: "agent".to_owned(),
         conflicted_commit: "3333".to_owned(),
+        escalated: false,
     }
 }
 

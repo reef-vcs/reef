@@ -536,6 +536,7 @@ pub(super) enum HelpReason {
     Conflict,
     Blocked,
     Unclear,
+    Intent,
     Other,
 }
 
@@ -546,6 +547,7 @@ impl From<HelpReason> for v1::HelpReason {
             HelpReason::Conflict => Self::Conflict,
             HelpReason::Blocked => Self::Blocked,
             HelpReason::Unclear => Self::Unclear,
+            HelpReason::Intent => Self::Intent,
             HelpReason::Other => Self::Other,
         }
     }

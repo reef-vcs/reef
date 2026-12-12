@@ -588,3 +588,70 @@ fn a_landed_subject_is_cut() {
         assert_eq!(digest.newest[0].subject, format!("x{}", "ö".repeat(99)));
     }
 }
+
+/// An escalated assignment (R3.29) waiting on `question`.
+fn escalated(question: &str) -> v1::ConflictAssignment {
+    let mut assignment = assignment("asg_1", v1::ConflictAssignmentState::Blocked);
+    assignment.set_reason(v1::ConflictAssignmentReason::Intent);
+    assignment.escalation = Some(v1::ConflictEscalation {
+        help_request_id: question.to_owned(),
+        escalations: 1,
+        ..v1::ConflictEscalation::default()
+    });
+    assignment
+}
+
+/// An open help request with reason `intent`.
+fn intent_question(id: &str) -> v1::Comment {
+    let mut comment = help(id, 1_000);
+    if let Some(help) = comment.help.as_mut() {
+        help.set_reason(v1::HelpReason::Intent);
+        help.assignment_id = "asg_1".to_owned();
+    }
+    comment
+}
+
+fn sources(help: Vec<v1::Comment>, assignments: Vec<v1::ConflictAssignment>) -> Sources {
+    Sources {
+        repo: repo(),
+        proposals: Vec::new(),
+        help,
+        instructions: Vec::new(),
+        assignments,
+        workspaces: Vec::new(),
+        overlaps: Vec::new(),
+        now: Timestamp(2_000),
+    }
+}
+
+/// R3.29 test 20: an escalation is one item, the question with its answer
+/// box; withdrawn, the assignment takes its place, and both say what to
+/// build.
+#[test]
+fn one_item_per_escalation() {
+    let buckets = classify(sources(
+        vec![intent_question("cmt_1")],
+        vec![escalated("cmt_1")],
+    ));
+    let items = &buckets.needs_you_now;
+    assert_eq!(items.len(), 1, "{items:#?}");
+    assert_eq!(items[0].key, "help:aaaa000000000001:cmt_1");
+    assert_eq!(items[0].reason, Reason::Help);
+    assert!(
+        items[0].headline.contains("what to build"),
+        "{}",
+        items[0].headline
+    );
+
+    // With the question withdrawn, the assignment is the item.
+    let buckets = classify(sources(Vec::new(), vec![escalated("cmt_1")]));
+    let items = &buckets.needs_you_now;
+    assert_eq!(items.len(), 1, "{items:#?}");
+    assert_eq!(items[0].key, "conflict:aaaa000000000001:asg_1");
+    assert_eq!(items[0].reason, Reason::ConflictBlocked);
+    assert_eq!(
+        items[0].headline,
+        "A conflict whose sides want different behavior"
+    );
+    assert_eq!(items[0].next, ["reef", "conflict", "allow", "asg_1"]);
+}

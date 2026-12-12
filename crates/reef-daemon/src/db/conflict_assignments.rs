@@ -69,6 +69,26 @@ pub struct TierColumns {
     pub at: Option<Timestamp>,
 }
 
+/// A resolver's escalation of an assignment (R3.29, ADR 0114): the last
+/// time one of its resolvers asked a person what to build, who asked, the
+/// help request that is the question, and the answer that let it go on.
+/// All empty until a resolver escalates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntentColumns {
+    /// The last escalation's time; `None` for none.
+    pub at: Option<Timestamp>,
+    /// The session that escalated.
+    pub session_id: Option<String>,
+    /// Its agent.
+    pub agent: Option<String>,
+    /// The help request: the question.
+    pub comment_id: Option<String>,
+    /// The person's answer that let it go on.
+    pub answer_id: Option<String>,
+    /// How many times its resolvers escalated it.
+    pub escalations: u32,
+}
+
 /// One row of `conflict_assignments`. States, reasons and kinds are their
 /// column texts (`crate::assign`'s names).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +149,8 @@ pub struct AssignmentRow {
     pub go_ahead_at: Option<Timestamp>,
     /// Closed resolved: landing the change needs a person's sign-off.
     pub approval: bool,
+    /// Its resolvers' escalations (R3.29).
+    pub intent: IntentColumns,
 }
 
 /// One row of `conflict_assignment_events`.
@@ -200,7 +222,8 @@ const COLUMNS: &str = "repo_id, id, change_id, kind, commit_id, conflict_id, fir
      owner_ended_at, priority, queued_at, claims, events, opened_at, updated_at, \
      conflict_changed_at, closed_at, closed_commit_id, resolved_session_id, tier, attempt_cap, \
      tier_rule, tier_conflict_id, tier_policy_commit, tier_policy_sha256, tier_error, tier_at, \
-     attempts, granted, go_ahead_identity_id, go_ahead_at, approval";
+     attempts, granted, go_ahead_identity_id, go_ahead_at, approval, intent_at, \
+     intent_session_id, intent_agent, intent_comment_id, intent_answer_id, escalations";
 
 const EVENT_COLUMNS: &str = "repo_id, id, seq, assignment_id, change_id, conflict_id, from_state, \
      to_state, reason, owner_session_id, owner_workspace_id, owner_workspace_owner, \
@@ -278,6 +301,14 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<AssignmentRow> {
         go_ahead_identity_id: text_at(row, 39)?,
         go_ahead_at: time_at(row, 40)?,
         approval: integer_at(row, 41)? != 0,
+        intent: IntentColumns {
+            at: time_at(row, 42)?,
+            session_id: text_at(row, 43)?,
+            agent: text_at(row, 44)?,
+            comment_id: text_at(row, 45)?,
+            answer_id: text_at(row, 46)?,
+            escalations: u32_at(row, 47)?,
+        },
     })
 }
 
@@ -312,12 +343,14 @@ fn event_from_row(row: &Row<'_>) -> rusqlite::Result<AssignmentEventRow> {
 fn upsert_in(tx: &Transaction<'_>, row: &AssignmentRow) -> rusqlite::Result<()> {
     let o = &row.owner;
     let t = &row.tier;
+    let i = &row.intent;
     tx.execute(
         &format!(
             "INSERT INTO conflict_assignments({COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                      ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                     ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)
+                     ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47,
+                     ?48)
              ON CONFLICT(repo_id, id) DO UPDATE SET
                commit_id = excluded.commit_id, conflict_id = excluded.conflict_id,
                introduced = excluded.introduced, files_total = excluded.files_total,
@@ -339,7 +372,11 @@ fn upsert_in(tx: &Transaction<'_>, row: &AssignmentRow) -> rusqlite::Result<()> 
                tier_policy_sha256 = excluded.tier_policy_sha256, tier_error = excluded.tier_error,
                tier_at = excluded.tier_at, attempts = excluded.attempts, granted = excluded.granted,
                go_ahead_identity_id = excluded.go_ahead_identity_id,
-               go_ahead_at = excluded.go_ahead_at, approval = excluded.approval"
+               go_ahead_at = excluded.go_ahead_at, approval = excluded.approval,
+               intent_at = excluded.intent_at, intent_session_id = excluded.intent_session_id,
+               intent_agent = excluded.intent_agent,
+               intent_comment_id = excluded.intent_comment_id,
+               intent_answer_id = excluded.intent_answer_id, escalations = excluded.escalations"
         ),
         params![
             row.repo_id,
@@ -384,6 +421,12 @@ fn upsert_in(tx: &Transaction<'_>, row: &AssignmentRow) -> rusqlite::Result<()> 
             row.go_ahead_identity_id,
             row.go_ahead_at,
             row.approval,
+            i.at,
+            i.session_id,
+            i.agent,
+            i.comment_id,
+            i.answer_id,
+            i.escalations,
         ],
     )?;
     Ok(())
@@ -913,6 +956,7 @@ mod tests {
             go_ahead_identity_id: None,
             go_ahead_at: None,
             approval: false,
+            intent: IntentColumns::default(),
         }
     }
 

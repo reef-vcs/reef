@@ -6479,3 +6479,378 @@ async fn workspace_map_names_the_pair_and_the_landing() {
     assert!(!full["landed"].as_array().unwrap().is_empty(), "{full}");
     daemon.stop().await;
 }
+
+/// The spike's three files at `parent`, as `common::conflict::commit_with`
+/// writes them (R3.29).
+fn spike_files(
+    lib: &str,
+    legacy: Option<&str>,
+    word: &str,
+    limit: &str,
+) -> Vec<(&'static str, Option<String>)> {
+    vec![
+        (
+            "src/lib.rs",
+            Some(format!("pub fn retry_limit() -> u32 {{\n    {lib}\n}}\n")),
+        ),
+        (
+            "src/legacy.rs",
+            legacy.map(|by| format!("pub fn old_helper(x: u32) -> u32 {{\n    x + {by}\n}}\n")),
+        ),
+        (
+            "tests/limits.rs",
+            Some(format!(
+                "use reef_spike;\n\n#[test]\nfn retry_limit_is_{word}() {{\n    assert_eq!(reef_spike::retry_limit(), {limit});\n}}\n"
+            )),
+        ),
+    ]
+}
+
+/// Writes `files` into `ws` (deleting the `None`s) and snapshots it.
+async fn write_spike(
+    daemon: &TestDaemon,
+    ws: &v1::Workspace,
+    files: &[(&str, Option<String>)],
+) -> String {
+    for (path, text) in files {
+        let path = Path::new(&ws.path).join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match text {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    daemon
+        .client
+        .snapshot_workspace("", &ws.id, "")
+        .await
+        .unwrap()
+        .commit_id
+}
+
+/// R3.29 test 16: `reef ask --reason intent` and `reef conflict show` over
+/// the spike's scene: the what-or-how lines, the signals, the escalation's
+/// question and answer, and a refused `--while-blocked`.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one scene, then each read of it")]
+async fn intent_escalation_cli() {
+    let (daemon, repo) = fixture().await;
+    let root = repo.root.clone();
+    let files: Vec<(&str, Option<String>)> = spike_files("3", Some("1"), "three", "3");
+    let root_dir = root.clone();
+    let base = tokio::task::spawn_blocking(move || {
+        let borrowed: Vec<(&str, Option<&str>)> = files
+            .iter()
+            .map(|(path, text)| (*path, text.as_deref()))
+            .collect();
+        let head = common::conflict::head(&root_dir);
+        let base = common::conflict::commit_with(&root_dir, &head, &borrowed);
+        // The workspaces' own commit, whose parent holds the files: a
+        // workspace started at `base` would amend it.
+        common::conflict::commit_with(&root_dir, &base, &[])
+    })
+    .await
+    .unwrap();
+
+    let a = create_at(
+        &daemon,
+        &repo,
+        Some(create_workspace_request::Start::Change(base.clone())),
+    )
+    .await
+    .workspace
+    .unwrap();
+    let b = create_at(
+        &daemon,
+        &repo,
+        Some(create_workspace_request::Start::Change(base.clone())),
+    )
+    .await
+    .workspace
+    .unwrap();
+    let (a_text, b_text) = (
+        spike_files("5", None, "five", "5"),
+        spike_files("10", Some("2"), "ten", "10"),
+    );
+    let a_commit = write_spike(&daemon, &a, &a_text).await;
+    let b_commit = write_spike(&daemon, &b, &b_text).await;
+    let root_dir = root.clone();
+    let (b2, a2) = (b_commit.clone(), a_commit.clone());
+    let rebased =
+        tokio::task::spawn_blocking(move || common::conflict::rebase(&root_dir, &b2, &a2))
+            .await
+            .unwrap();
+
+    // The resolver: B's workspace, moved onto the rewrite so the change has
+    // one visible commit and the workspace edits the conflicted one.
+    let moved = run_in(&daemon, &root, &["ws", "move", &b.id, "--change", &rebased]).await;
+    assert!(moved.status.success(), "{}", stderr(&moved));
+    let resolver = b.clone();
+    let listed = ok(&daemon, &root, &["-o", "json", "conflict", "list"]).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    let assignment = listed[0]["assignment"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no assignment: {listed}"))
+        .to_owned();
+    let conflicted = listed[0]["change"]["commit_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rebased = conflicted;
+
+    // `conflict show --hunks`: the test to apply, and the signals.
+    let shown = run_in(
+        &daemon,
+        &root,
+        &["-o", "text", "conflict", "show", "-r", &rebased, "--hunks"],
+    )
+    .await;
+    let text = stdout(&shown);
+    assert!(text.contains("what or how"), "{text}");
+    assert!(
+        text.contains("reef ask --reason intent --conflict asg_"),
+        "{text}"
+    );
+    assert!(
+        text.contains("signal  side 0 deletes the file side 1 changes"),
+        "{text}"
+    );
+    assert!(
+        text.contains("signal  sides 0 and 1 change the same assertion differently"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "signals are found by line pattern; they suggest where to look and never decide"
+        ),
+        "{text}"
+    );
+
+    // `--help-all` lists the reason, and `--while-blocked` says nothing about
+    // an escalation: a usage error.
+    let all = stdout(&run_in(&daemon, &root, &["ask", "--help-all"]).await);
+    assert!(all.contains("intent"), "{all}");
+    let refused = run_in(
+        &daemon,
+        Path::new(&resolver.path),
+        &[
+            "ask",
+            &rebased,
+            "--reason",
+            "intent",
+            "--while-blocked",
+            "--tried",
+            "x",
+            "-m",
+            "y",
+        ],
+    )
+    .await;
+    refused.assert().code(2);
+
+    // The escalation, in every form, checked against `reef schema`; each
+    // run asks for a client session of its own, since one session's open
+    // question is one at a time.
+    let text = run_in(
+        &daemon,
+        Path::new(&resolver.path),
+        &[
+            "-o",
+            "text",
+            "ask",
+            &rebased,
+            "--workspace",
+            &b.id,
+            "--reason",
+            "intent",
+            "--tried",
+            "A returns 5, B returns 10",
+            "-m",
+            "Which retry limit?",
+            "--client-session",
+            "intent-cli-1",
+        ],
+    )
+    .await;
+    // The note is the CLI's, on stderr; stdout is the help request.
+    let noted = stderr(&text);
+    assert!(noted.contains("blocked until a person answers"), "{noted}");
+    // A person's assignment grants the go-ahead, so the conflict is the
+    // resolver's to escalate again: each form is its own question.
+    let assigned = run_in(
+        &daemon,
+        &root,
+        &[
+            "conflict",
+            "assign",
+            &assignment,
+            "--to",
+            &resolver.id,
+            "--actor",
+            "human",
+        ],
+    )
+    .await;
+    assert!(assigned.status.success(), "{}", stderr(&assigned));
+    let brief = run_in(
+        &daemon,
+        Path::new(&resolver.path),
+        &[
+            "-o",
+            "brief",
+            "ask",
+            &rebased,
+            "--workspace",
+            &b.id,
+            "--reason",
+            "intent",
+            "--tried",
+            "A returns 5, B returns 10",
+            "-m",
+            "Which retry limit?",
+            "--client-session",
+            "intent-cli-2",
+        ],
+    )
+    .await;
+    let brief_json = json(&brief);
+    assert_eq!(brief_json["assignment"]["reason"], "intent", "{brief_json}");
+    let assigned = run_in(
+        &daemon,
+        &root,
+        &[
+            "conflict",
+            "assign",
+            &assignment,
+            "--to",
+            &resolver.id,
+            "--actor",
+            "human",
+        ],
+    )
+    .await;
+    assert!(assigned.status.success(), "{}", stderr(&assigned));
+    let asked = run_in(
+        &daemon,
+        Path::new(&resolver.path),
+        &[
+            "-o",
+            "json",
+            "ask",
+            &rebased,
+            "--workspace",
+            &b.id,
+            "--reason",
+            "intent",
+            "--tried",
+            "A returns 5, B returns 10",
+            "-m",
+            "Which retry limit?",
+            "--client-session",
+            "intent-cli-3",
+        ],
+    )
+    .await;
+    common::schema::check(
+        &[
+            "ask",
+            "--reason",
+            "intent",
+            "--tried",
+            "A returns 5, B returns 10",
+            "-m",
+            "Which retry limit?",
+        ],
+        &asked,
+    );
+    let asked_json = json(&asked);
+    assert_eq!(asked_json["assignment"]["state"], "blocked", "{asked_json}");
+    assert_eq!(asked_json["assignment"]["reason"], "intent", "{asked_json}");
+    let help = asked_json["comment"]["id"].as_str().unwrap().to_owned();
+
+    // A person answers, and `conflict show` prints both texts.
+    let answered = run_in(
+        &daemon,
+        &root,
+        // `comment answer` resolves the comment's change, which a rewrite
+        // outside the daemon leaves divergent; naming the commit answers
+        // the same question.
+        &[
+            "comment",
+            "add",
+            &rebased,
+            "--instruction",
+            "--reply-to",
+            &help,
+            "-m",
+            "Use 10",
+        ],
+    )
+    .await;
+    assert!(answered.status.success(), "{}", stderr(&answered));
+    let text = stdout(
+        &run_in(
+            &daemon,
+            &root,
+            &["-o", "text", "conflict", "show", "-r", &rebased, "--hunks"],
+        )
+        .await,
+    );
+    assert!(text.contains("escalated  "), "{text}");
+    assert!(text.contains("Which retry limit?"), "{text}");
+    assert!(text.contains("answered   cmt_"), "{text}");
+    assert!(text.contains("Use 10"), "{text}");
+
+    // R3.29 finding: `conflict assignment` says what became of the
+    // question. Answered, then escalated again and let go on by `allow`,
+    // which leaves no answer id.
+    let shown = stdout(
+        &run_in(
+            &daemon,
+            &root,
+            &["-o", "text", "conflict", "assignment", &assignment],
+        )
+        .await,
+    );
+    assert!(shown.contains("answered  by cmt_"), "{shown}");
+    assert!(!shown.contains("waiting for a person"), "{shown}");
+    let again = run_in(
+        &daemon,
+        Path::new(&resolver.path),
+        &[
+            "ask",
+            &rebased,
+            "--workspace",
+            &b.id,
+            "--reason",
+            "intent",
+            "--tried",
+            "A returns 5, B returns 10",
+            "-m",
+            "Which retry limit?",
+            "--client-session",
+            "intent-cli-4",
+        ],
+    )
+    .await;
+    assert!(again.status.success(), "{}", stderr(&again));
+    let allowed = run_in(
+        &daemon,
+        &root,
+        &["conflict", "allow", &assignment, "--actor", "human"],
+    )
+    .await;
+    assert!(allowed.status.success(), "{}", stderr(&allowed));
+    let shown = stdout(
+        &run_in(
+            &daemon,
+            &root,
+            &["-o", "text", "conflict", "assignment", &assignment],
+        )
+        .await,
+    );
+    assert!(shown.contains("allowed by a person"), "{shown}");
+    assert!(!shown.contains("waiting for a person"), "{shown}");
+}
