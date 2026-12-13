@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 74;
+pub const API_REVISION: u32 = 75;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -282,6 +282,9 @@ pub const API_DIGESTS: &[&str] = &[
     "abbf900f17adb151b92130c47f40374508b2ed9bdbde36b2806384940844bfb7",
     // #480: PlanUndo, PlanUndoRequest, PlanUndoResponse.
     "697ed2eb208b61b8fc2af17a2e4bf31a7a994b16b02402919ed3987c2658ad3b",
+    // R3.40 (pull request 3): PushService, GetPushStatus, SubscribePush,
+    // UnsubscribePush, PushDelivery and PushSubscription.
+    "ca020816af0b037802287668f895b671150d7ff4fee0242b9cf5ec382b8a16a4",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -616,6 +619,16 @@ pub mod error {
     /// A device's own call from any caller but a paired device (R3.40).
     /// Metadata: `method`.
     pub const DEVICE_REQUIRED: &str = "DEVICE_REQUIRED";
+    /// A push subscription with `[remote] push = false`, or with no
+    /// `[remote] origin` (R3.40).
+    pub const PUSH_OFF: &str = "PUSH_OFF";
+    /// A push endpoint the outbound guard refuses (R3.40). Metadata:
+    /// `check`, one of `scheme`, `port`, `user`, `fragment`, `length`,
+    /// `host` or `address`. An address check names no address.
+    pub const PUSH_ENDPOINT_REFUSED: &str = "PUSH_ENDPOINT_REFUSED";
+    /// A push subscription's `p256dh` or `auth` that is not its size
+    /// (R3.40). Metadata: `field`.
+    pub const INVALID_PUSH_KEYS: &str = "INVALID_PUSH_KEYS";
 
     /// An envelope that is not Reef evidence (R3.01). Metadata: `check`,
     /// one of `size`, `envelope`, `payload_type`, `signatures`,
@@ -1423,8 +1436,9 @@ mod tests {
         // passkey request's resolution and a device's verification, identity
         // records and memory; and, as ADR 0118 amends it, the start of a web
         // undo's or revert's touch, which writes a challenge and changes no
-        // jj view.
-        const EXCEPT: [&str; 25] = [
+        // jj view; and, as ADR 0119 amends it, a device's push subscription,
+        // which is a record and memory, not jj state.
+        const EXCEPT: [&str; 27] = [
             "RenewLease",
             "ReportPresence",
             "ClearPresence",
@@ -1450,6 +1464,8 @@ mod tests {
             "VerifyDevice",
             "StartUndo",
             "StartRevert",
+            "SubscribePush",
+            "UnsubscribePush",
         ];
         for method in methods_of(&pool()) {
             if access(&path(&method)) != Some(v1::Access::Write) || EXCEPT.contains(&method.name())

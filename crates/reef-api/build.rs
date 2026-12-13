@@ -46,6 +46,7 @@ const V1: &[&str] = &[
     "proto/reef/api/v1/conflicts.proto",
     "proto/reef/api/v1/git.proto",
     "proto/reef/api/v1/inbox.proto",
+    "proto/reef/api/v1/push.proto",
 ];
 
 /// Frozen at 0.1.0 and served only for version detection.
