@@ -18,7 +18,6 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -26,7 +25,6 @@ use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL
 use reef_api::v1::RegisterSigstoreKeyRequest;
 use reef_evidence::session::Actor;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 use crate::{Client, ClientError, SessionKey};
@@ -342,25 +340,6 @@ fn parse_url<'a>(service: &'static str, url: &'a str) -> Result<Url<'a>, Keyless
     })
 }
 
-/// The TLS configuration for Sigstore's services: rustls on ring with the
-/// OS's roots.
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, _) =
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if added == 0 {
-        return Err("no trusted root certificate could be read from the OS".into());
-    }
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
-
 /// One HTTP/1.1 request; the body of a 2xx answer.
 async fn request(
     service: &'static str,
@@ -373,145 +352,81 @@ async fn request(
     let parsed = parse_url(service, url)?;
     let failed = |problem: String| KeylessError::Service { service, problem };
     let exchange = async {
-        let stream = tokio::net::TcpStream::connect((parsed.host, parsed.port))
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((parsed.host, parsed.port))
             .await
-            .map_err(|error| failed(error.to_string()))?;
+            .map_err(|error| failed(error.to_string()))?
+            .collect();
+        let mut stream = None;
+        let mut last = None;
+        for addr in addrs {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(connected) => {
+                    stream = Some((addr, connected));
+                    break;
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        let (addr, stream) = stream.ok_or_else(|| {
+            failed(last.map_or_else(
+                || format!("{} has no address", parsed.host),
+                |error| error.to_string(),
+            ))
+        })?;
         let host_header = match (parsed.host.contains(':'), parsed.port) {
             (true, port) => format!("[{}]:{port}", parsed.host),
             (false, 443) if parsed.tls => parsed.host.to_owned(),
             (false, 80) if !parsed.tls => parsed.host.to_owned(),
             (false, port) => format!("{}:{port}", parsed.host),
         };
-        let mut head = format!(
-            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: reef/{}\r\nAccept: application/json\r\nConnection: close\r\n",
-            parsed.path,
-            env!("CARGO_PKG_VERSION")
-        );
+        let mut headers = vec![
+            (
+                "User-Agent".to_owned(),
+                format!("reef/{}", env!("CARGO_PKG_VERSION")),
+            ),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
         if let Some(authorization) = authorization {
-            head.push_str("Authorization: ");
-            head.push_str(authorization);
-            head.push_str("\r\n");
+            headers.push(("Authorization".to_owned(), authorization.to_owned()));
         }
-        if let Some(body) = body {
-            let _ = write!(
-                head,
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                body.len()
-            );
+        if body.is_some() {
+            headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
         }
-        head.push_str("\r\n");
-        let head = Zeroizing::new(head);
-        if parsed.tls {
-            let config = tls_config().map_err(failed)?;
-            let name = rustls::pki_types::ServerName::try_from(parsed.host.to_owned())
-                .map_err(|error| failed(error.to_string()))?;
-            let stream = tokio_rustls::TlsConnector::from(config)
-                .connect(name, stream)
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-            exchange_on(stream, head.as_bytes(), body).await
+        let config = if parsed.tls {
+            Some(crate::http::os_roots().map_err(failed)?)
         } else {
-            exchange_on(stream, head.as_bytes(), body).await
-        }
-        .map_err(|error| failed(error.to_string()))
+            None
+        };
+        let answer = crate::http::send(
+            addr,
+            parsed.tls.then_some(parsed.host),
+            config,
+            &crate::http::Request {
+                method,
+                host_header: &host_header,
+                path: parsed.path,
+                headers: &headers,
+                body,
+                max_response: MAX_RESPONSE_BYTES,
+            },
+            timeout,
+        )
+        .await
+        .map_err(|error| failed(error.problem))?;
+        drop(stream);
+        Ok::<_, KeylessError>(answer)
     };
-    let raw = tokio::time::timeout(timeout, exchange)
+    let answer = tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| failed(format!("no answer within {}s", timeout.as_secs())))??;
-    let (status, answer) = parse_response(&raw).map_err(|problem| failed(problem.to_owned()))?;
-    if !(200..300).contains(&status) {
-        let start: String = String::from_utf8_lossy(&answer).chars().take(300).collect();
-        return Err(failed(format!("HTTP {status}: {start}")));
+    if !(200..300).contains(&answer.status) {
+        let start: String = String::from_utf8_lossy(&answer.body)
+            .chars()
+            .take(300)
+            .collect();
+        return Err(failed(format!("HTTP {}: {start}", answer.status)));
     }
-    Ok(answer)
-}
-
-async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    head: &[u8],
-    body: Option<&[u8]>,
-) -> std::io::Result<Vec<u8>> {
-    stream.write_all(head).await?;
-    if let Some(body) = body {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await?;
-    let mut raw = Vec::new();
-    let mut limited = (&mut stream).take(u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX));
-    // A TLS peer that closes without close_notify still gave its answer.
-    match limited.read_to_end(&mut raw).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
-        Err(error) => return Err(error),
-    }
-    Ok(raw)
-}
-
-/// An HTTP/1.1 answer's status and body, chunked or not.
-fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), &'static str> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or("the answer has no end of headers")?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| "the headers are not UTF-8")?;
-    let body = &raw[split + 4..];
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .ok_or("the answer has no status")?;
-    let mut chunked = false;
-    let mut length = None;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let value = value.trim();
-            match name.trim().to_ascii_lowercase().as_str() {
-                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
-                "content-length" => length = value.parse::<usize>().ok(),
-                _ => {}
-            }
-        }
-    }
-    if chunked {
-        return Ok((status, dechunk(body)?));
-    }
-    let body = match length {
-        Some(length) if length <= body.len() => &body[..length],
-        Some(_) => return Err("the answer is shorter than its Content-Length"),
-        None => body,
-    };
-    Ok((status, body.to_vec()))
-}
-
-fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::new();
-    loop {
-        let end = body
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or("a chunk has no size line")?;
-        let size = std::str::from_utf8(&body[..end])
-            .ok()
-            .and_then(|line| usize::from_str_radix(line.split(';').next()?.trim(), 16).ok())
-            .ok_or("a chunk's size is not hex")?;
-        body = &body[end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        let end = size
-            .checked_add(2)
-            .filter(|end| *end <= body.len())
-            .ok_or("a chunk is cut short")?;
-        if &body[size..end] != b"\r\n" {
-            return Err("a chunk does not end with CRLF");
-        }
-        if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
-            return Err("the answer is too large");
-        }
-        out.extend_from_slice(&body[..size]);
-        body = &body[end..];
-    }
+    Ok(answer.body)
 }
 
 /// PEM of `der` under `label`.
@@ -856,19 +771,6 @@ mod tests {
         assert!(parse_url("x", "http://127.0.0.1/a\r\nX: y").is_err());
         assert!(parse_url("x", "http://fulcio.example/").is_err());
         assert!(parse_url("x", "ftp://x/").is_err());
-    }
-
-    #[test]
-    fn responses_plain_and_chunked() {
-        let plain = b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}";
-        assert_eq!(parse_response(plain).unwrap(), (201, b"{}".to_vec()));
-        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-        assert_eq!(parse_response(chunked).unwrap(), (200, b"abcde".to_vec()));
-        assert!(parse_response(b"garbage").is_err());
-        let huge = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n0\r\n\r\n";
-        assert!(parse_response(huge).is_err());
-        let no_crlf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX0\r\n\r\n";
-        assert!(parse_response(no_crlf).is_err());
     }
 
     #[tokio::test]
