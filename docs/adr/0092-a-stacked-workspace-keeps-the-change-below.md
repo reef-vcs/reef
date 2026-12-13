@@ -1,6 +1,6 @@
 # 0092. A stacked workspace keeps the change below
 
-- Status: accepted
+- Status: accepted (amended by [0117](0117-a-workspaces-base-moves.md))
 - Date: 2026-11-21
 - Tickets: [#380](https://github.com/reef-vcs/reef/issues/380), [#381](https://github.com/reef-vcs/reef/issues/381) ([brief](../dev-tickets/phase-3/issue-380-381-stacked-import.md))
 - Amends: [0089](0089-another-clients-undo-keeps-a-workspaces-files.md) (decision 1, for a rebase of a workspace stacked above another change), [0087](0087-adopting-only-what-came-from-the-last-snapshot.md) (decision 2, for a merge's rebase of such a workspace), [0090](0090-reefs-import-keeps-the-commits-workspaces-use.md) (its Consequences on a branch moved back and on the jj CLI's import)

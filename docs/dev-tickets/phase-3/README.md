@@ -75,6 +75,7 @@ Phase 2 is complete and released as 0.2.0 to 0.4.0 (0.4.2 on jj-lib 0.47.0, 2026
 | #262, #327 | [issue-262-here-lifecycle.md](issue-262-here-lifecycle.md) | M | R1.26, R2.23, #114, R3.09, R3.10, R3.13, #258, #259, R3.25, #263 | R3.45 (`here` waits instead of landing where landing is automatic); #123's other brief views |
 | #476, #459, #449 | [issue-476-459-449-hardening.md](issue-476-459-449-hardening.md) (three pull requests) | M | R3.06, R3.22, R3.27, R3.28, R3.12, R3.32, #458, #447 | RX.02 (closes S-341's Seatbelt escape, a harness agent recorded as a person, an orphan's store mounts) |
 | #515 | [issue-515-overlaps-in-the-inbox.md](issue-515-overlaps-in-the-inbox.md) (two pull requests) | M | R3.33, #372, R3.36, #263 | none listed |
+| #396, #424 | [issue-396-424-stacked-workspace-safety.md](issue-396-424-stacked-workspace-safety.md) (two pull requests) | L | #380/#381, R3.26 | none listed |
 | RX.02 | not yet briefed (Security review of evidence and identity) | L | Phase 3 (cross-cutting) | none listed |
 | RX.03 | not yet briefed (Opt-in telemetry) | M | Phase 3 (cross-cutting) | none listed |
 

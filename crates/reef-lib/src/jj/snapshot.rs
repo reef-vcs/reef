@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt as _, TryStreamExt as _};
-use jj_lib::backend::{BackendError, CommitId, TreeId};
+use jj_lib::backend::{BackendError, ChangeId, CommitId, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::fsmonitor::FsmonitorSettings;
@@ -1739,7 +1739,17 @@ impl Log {
 /// recorded for it in `op`. A merge of three heads or more rebases after
 /// each head it merges in, so a predecessor can be a commit `op` wrote
 /// itself and rebased again: the move is from that commit's predecessors.
+///
+/// The merge's rebase counts only when a head agrees with it: a parent
+/// operation has a commit for the workspace, not one the merge made `now`
+/// from, whose parents are the same changes as `now`'s. A three-way merge
+/// builds parents no head has, so the changes are compared, not the commit
+/// ids; jj-lib pairs the commits a merge rebases by change id
+/// (`record_rewrites`), while a head made its own pairing, so a `jj split`
+/// or a `jj rebase -r` of the change below from a head loaded before the
+/// workspace's last snapshot puts `now` where the head did not (ADR 0117).
 async fn merged(
+    repo: &ReadonlyRepo,
     op: &Operation,
     log: &Log,
     commits: &mut Commits<'_>,
@@ -1747,6 +1757,7 @@ async fn merged(
     let Some(now) = commits.at(op).await? else {
         return Ok(Vec::new());
     };
+    let mut heads = Vec::with_capacity(op.parent_ids().len());
     for parent in op.parent_ids() {
         let Some(parent) = log.ops.get(parent) else {
             return Ok(Vec::new());
@@ -1754,14 +1765,64 @@ async fn merged(
         if commits.at(parent).await?.as_ref() == Some(&now) {
             return Ok(Vec::new());
         }
+        heads.push(parent);
     }
-    let moves = origins(op, &now).into_iter().map(|was| Move {
+    let from = origins(op, &now);
+    if from.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(now_parents) = parent_changes(repo, &now).await? else {
+        return Ok(Vec::new());
+    };
+    let mut agrees = false;
+    for head in heads {
+        let Some(head) = commits.at(head).await? else {
+            continue;
+        };
+        if from.contains(&head) {
+            continue;
+        }
+        if parent_changes(repo, &head).await? == Some(now_parents.clone()) {
+            agrees = true;
+            break;
+        }
+    }
+    if !agrees {
+        return Ok(Vec::new());
+    }
+    let moves = from.into_iter().map(|was| Move {
         op: op.clone(),
         was,
         now: now.clone(),
         merged: true,
     });
     Ok(moves.collect())
+}
+
+/// `commit`'s parents' change ids, sorted: a merge parent of one change is
+/// listed twice. `None` when the store has no such commit, which never
+/// agrees with anything ([`merged`]); any other failure to read one is the
+/// snapshot's.
+async fn parent_changes(
+    repo: &ReadonlyRepo,
+    commit: &CommitId,
+) -> Result<Option<Vec<ChangeId>>, SnapshotError> {
+    let store = repo.store();
+    let commit = match store.get_commit_async(commit).await {
+        Ok(commit) => commit,
+        Err(BackendError::ObjectNotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut changes = Vec::with_capacity(commit.parent_ids().len());
+    for parent in commit.parent_ids() {
+        changes.push(match store.get_commit_async(parent).await {
+            Ok(parent) => parent.change_id().clone(),
+            Err(BackendError::ObjectNotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        });
+    }
+    changes.sort();
+    Ok(Some(changes))
 }
 
 /// The commits `op` made `now` from: the predecessors jj recorded for it in
@@ -1979,7 +2040,7 @@ impl Walk<'_> {
         let mut moves = Vec::new();
         for op in &since {
             let [parent] = op.parent_ids() else {
-                moves.extend(merged(op, &log, &mut commits).await?);
+                moves.extend(merged(self.repo, op, &log, &mut commits).await?);
                 continue;
             };
             let Some(parent) = log.ops.get(parent) else {

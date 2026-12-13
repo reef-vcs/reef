@@ -103,7 +103,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0089](0089-another-clients-undo-keeps-a-workspaces-files.md) | Another client's undo keeps a workspace's files | accepted (amended by [0090](0090-reefs-import-keeps-the-commits-workspaces-use.md), [0092](0092-a-stacked-workspace-keeps-the-change-below.md)) |
 | [0090](0090-reefs-import-keeps-the-commits-workspaces-use.md) | Reef's import of git refs keeps the commits workspaces use | accepted (amended by [0092](0092-a-stacked-workspace-keeps-the-change-below.md)) |
 | [0091](0091-watching-the-inbox.md) | Watching the inbox: one board the daemon reads again on a trigger, and a stream of its differences | accepted (amended by [0093](0093-the-desktop-shell-and-raised-items.md) and [0116](0116-overlaps-in-the-inbox.md)) |
-| [0092](0092-a-stacked-workspace-keeps-the-change-below.md) | A stacked workspace keeps the change below | accepted |
+| [0092](0092-a-stacked-workspace-keeps-the-change-below.md) | A stacked workspace keeps the change below | accepted (amended by [0117](0117-a-workspaces-base-moves.md)) |
 | [0093](0093-the-desktop-shell-and-raised-items.md) | The desktop shell, and the daemon numbering what needs you | accepted |
 | [0094](0094-the-pinned-web-origin.md) | The pinned web origin: a name of each run under `reef.localhost`, pinned by its port | accepted |
 | [0095](0095-paired-devices.md) | Paired devices: a phone's token that only reads, at one address, from a code typed once | accepted |
@@ -128,3 +128,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0114](0114-intent-conflict-escalation.md) | Intent conflict escalation: the resolver decides and escalates, which blocks whatever the tier; a person's answer is the go-ahead; Reef's signals advise | accepted |
 | [0115](0115-seatbelt-process-mark.md) | A check's Seatbelt sandbox marks its processes | accepted |
 | [0116](0116-overlaps-in-the-inbox.md) | Overlaps in the inbox: a pair of active workspaces on the same files as one Watching item, read by the map's own read | accepted |
+| [0117](0117-a-workspaces-base-moves.md) | A workspace's base moves: merges follow a head's decision, and a moved workspace is told | accepted |
