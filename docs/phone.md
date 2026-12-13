@@ -1,8 +1,8 @@
 # Reef on your phone
 
-A phone on your network can have the triage inbox ([inbox](inbox.md)), every proposal and its diff on its Home Screen. Your own daemon serves them; there is no app store, no account with Reef and no relay. The phone holds a token of its own, and it ends when you say so. Its design is [ADR 0095](adr/0095-paired-devices.md).
+A phone on your network can have the triage inbox ([inbox](inbox.md)), every proposal and its diff on its Home Screen, and a banner when something needs you. Your own daemon serves them and sends the banners; there is no app store, no account with Reef and no relay. The phone holds a token that reads and, after a Face ID touch within the last ten minutes, decides; it ends when you say so. Its design is [ADR 0095](adr/0095-paired-devices.md) and [ADR 0119](adr/0119-web-push.md).
 
-The phone decides with its own passkey ([Its passkey](#its-passkey)): open **Passkeys** from the settings button. Notifications arrive with the last part of R3.40.
+The phone decides with its own passkey ([Its passkey](#its-passkey)): open **Passkeys** from the settings button. Notifications need nothing more than the switch in Settings, after the app is on the Home Screen.
 
 ## Set it up
 
@@ -66,6 +66,18 @@ The phone removes only its own passkey. Remove the computer's on the computer, o
 
 `/repos/<repo>/items/<key>` opens one inbox item wherever it is decided. For a help request that is its answer in the inbox, and an item that is gone says so.
 
+## Notifications
+
+Open **Settings**, then **This phone**, and turn **Notifications** on. The app asks iOS for permission and sends one welcome banner; if the push service refuses it, Settings says so at once instead of leaving you to guess. Nothing is sent before that tap, and the daemon makes no outbound request until a phone subscribes.
+
+What arrives is the inbox's needs-you-now bucket: an agent asking for help, a proposal waiting on your sign-off, a landing that came back, a conflict nobody owns. One item is one banner, up to three; more are one summary that opens the app's start page. The first board after you subscribe is quiet, so turning notifications on does not replay the inbox. A tap opens the exact proposal, help request or conflict, and a page that cannot reach the daemon says **Cannot reach Reef** with a Retry.
+
+The words are the daemon's headline and the repository's name, the same as the desktop app's banner. They are not an agent's text, but an agent writes a proposal's title, and a headline can name it. iOS shows previews according to its own notification settings; lock the phone and choose there if the words should not show.
+
+**Limits.** A subscription gets at most 60 banners an hour; after that one summary covers everything new until the hour turns. A need that is still waiting is sent once per raise, not repeated; a proposal rewritten in a loop raises again and reaches that hourly summary. A banner is not retracted when the item is answered, and a phone shows whatever the push service and iOS decided to deliver while it was off. Nothing is readable offline.
+
+A revoked or expired device, or **Unpair this phone**, deletes its subscription: the next need sends nothing. A backup restored into a daemon with a new VAPID key leaves the old subscription unusable; open the app, and its next open subscribes again, which Settings reports.
+
 ## End it
 
 ```sh
@@ -112,8 +124,9 @@ Set `listen` to the machine's tailnet IPv4 address (`tailscale ip -4`), so that 
 - **An inbox that takes much over 40 s to arrive does not load.** 142 kB at 3.3 kB/s (43 s) did, and 283 kB at 3.3 kB/s and 1.4 MB at 20 kB/s (over 70 s) did not: it waits in one queue with what tells the page, the browser and the daemon that the connection lives, and one of them gives it up.
 - **The app is one file**, so that a row opens though the connection died since the app loaded. The first load of a version is about 540 kB, 500 kB of it that file, and then nothing is asked of the network but the daemon's answers. If the file does not come, the page says **Loading Reef.** after 10 s, with a link that loads it again. If the page stays blank, close it and open it again.
 - **Five tabs at once**, if you read in a browser: each has three live streams, and a token may hold 16.
-- **Nothing is readable offline**, on purpose: the phone keeps no copy of your code. It keeps the token, its name and its end.
+- **Nothing is readable offline**, on purpose: the phone keeps no copy of your code. It keeps the token, its name, its end and its push subscription.
+- **A banner needs the daemon running and the push service reachable.** A Mac asleep sends the need when it wakes, not before; a corporate network that only allows a proxy gets no push, since the daemon reads no proxy variable. Focus modes on the phone decide whether a banner makes a sound.
 - **A program that runs as you** can read the TLS key, stop the daemon and serve its own page at the phone's address, which the app then opens with its token ([threat model](threat-model.md), S-281). A daemon on another machine, or under another user, closes that.
 - **Wrong codes slow their address down.** After 10 in a minute the daemon closes new connections from that address for a minute, and longer each time. A paired phone there keeps its pairing and reconnects when that ends. Over IPv6 every peer in one /64 counts as one address, so let `listen` name the IPv4 address.
 - **A link does not change a paired phone's session.** A page opened with a token in its link keeps the phone's own. Unpair first to use the link.
-- **What the app was tested on.** The browser tests run the pages at 375 by 812 in Chromium, Firefox and WebKit. The Home Screen app was tried as a prototype in the iOS 26.1 Simulator. On an iPhone (iOS 27.2.1, over Tailscale) a throwaway server of the same shape loaded trusted, its storage survived a restart of the phone, and links opened the exact page. On 2026-12-10 an iPhone (iOS 27.2.1) paired with pull request 1's code over Tailscale, read the inbox, a proposal and its diff, and reconnected after airplane mode. Pull request 2's decisions have not run on a real phone yet.
+- **What the app was tested on.** The browser tests run the pages at 375 by 812 in Chromium, Firefox and WebKit. The Home Screen app was tried as a prototype in the iOS 26.1 Simulator. On an iPhone (iOS 27.2.1, over Tailscale) a throwaway server of the same shape loaded trusted, its storage survived a restart of the phone, and links opened the exact page. On 2026-12-10 an iPhone (iOS 27.2.1) paired with pull request 1's code over Tailscale, read the inbox, a proposal and its diff, and reconnected after airplane mode. Pull request 2's decisions have not run on a real phone yet, and pull request 3's notifications await their real-phone check: the push path is tested against an in-process push service, not Apple's.

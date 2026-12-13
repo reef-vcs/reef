@@ -1,6 +1,6 @@
 # The desktop app
 
-Reef.app puts the triage inbox ([inbox](inbox.md)) in your Mac's menu bar and tells you, with a banner, when something needs you: an agent asking for help, a proposal waiting on your sign-off, a landing that came back, a conflict nobody owns. It is for the person running the fleet. Agents never need it: everything it shows comes from the daemon, and `reef inbox watch` prints the same news for an agent supervising others. Its design is [ADR 0093](adr/0093-the-desktop-shell-and-raised-items.md). macOS only for now; Linux and Windows come with R3.41, and the phone with R3.40.
+Reef.app puts the triage inbox ([inbox](inbox.md)) in your Mac's menu bar and tells you, with a banner, when something needs you: an agent asking for help, a proposal waiting on your sign-off, a landing that came back, a conflict nobody owns. It is for the person running the fleet. Agents never need it: everything it shows comes from the daemon, and `reef inbox watch` prints the same news for an agent supervising others. Its design is [ADR 0093](adr/0093-the-desktop-shell-and-raised-items.md). macOS only for now; Linux and Windows come with R3.41, and [the phone](phone.md) with R3.40.
 
 ## Build it
 
