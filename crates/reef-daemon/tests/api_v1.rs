@@ -15,6 +15,7 @@ use std::time::Duration;
 use hyper_util::rt::TokioIo;
 use prost::Message as _;
 use reef_api::v1::presence_service_client::PresenceServiceClient;
+use reef_api::v1::push_service_client::PushServiceClient;
 use reef_api::v1::{
     self, CreateWorkspaceRequest, ErrorKind, GetDaemonStatusRequest, IfNotJj,
     ListRepositoriesRequest, ListStoresRequest, ListWorkspacesRequest, MoveWorkspaceRequest,
@@ -66,6 +67,23 @@ async fn every_declared_rpc_is_implemented() {
     assert_eq!(
         reef_api::error::detail(&status).unwrap().reason,
         reef_api::error::INVALID_AGENT
+    );
+    // R3.40 44: push is a paired device's own, and the socket is no device.
+    let mut push = PushServiceClient::new(channel.clone());
+    let answer = push
+        .get_push_status(v1::GetPushStatusRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!answer.available, "no key reaches the socket");
+    let status = push
+        .subscribe_push(v1::SubscribePushRequest::default())
+        .await
+        .unwrap_err();
+    assert_implemented(&status, "SubscribePush");
+    assert_eq!(
+        reef_api::error::detail(&status).unwrap().reason,
+        reef_api::error::DEVICE_REQUIRED
     );
     let status = presence
         .clear_presence(v1::ClearPresenceRequest::default())

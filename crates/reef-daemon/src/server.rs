@@ -1,7 +1,7 @@
 //! The gRPC router: every service the daemon serves, behind
 //! [`CompatLayer`].
 //!
-//! The daemon serves the seventeen `reef.api.v1` services and, frozen,
+//! The daemon serves the eighteen `reef.api.v1` services and, frozen,
 //! `reef.daemon.v0.Daemon/Status` (R2.01, ADR 0029). A request for a method
 //! it does not serve gets tonic's bare `UNIMPLEMENTED`, which a client
 //! cannot tell from a bug; [`CompatLayer`] rewrites that answer so every
@@ -33,6 +33,7 @@ use reef_api::v1::maintenance_service_server::MaintenanceServiceServer;
 use reef_api::v1::operation_service_server::OperationServiceServer;
 use reef_api::v1::presence_service_server::PresenceServiceServer;
 use reef_api::v1::provenance_service_server::ProvenanceServiceServer;
+use reef_api::v1::push_service_server::PushServiceServer;
 use reef_api::v1::remote_service_server::RemoteServiceServer;
 use reef_api::v1::repository_service_server::RepositoryServiceServer;
 use reef_api::v1::status_service_server::StatusServiceServer;
@@ -73,7 +74,7 @@ use crate::service::workspaces::WorkspacesService;
 use crate::web::gate::{Gate, WebGateLayer};
 
 /// Every service [`routes`] registers, by full name.
-pub const SERVED: [&str; 26] = [
+pub const SERVED: [&str; 27] = [
     "reef.api.v1.ArtifactService",
     "reef.api.v1.ChangeService",
     "reef.api.v1.CommentService",
@@ -93,6 +94,7 @@ pub const SERVED: [&str; 26] = [
     "reef.api.v1.PolicyService",
     "reef.api.v1.PresenceService",
     "reef.api.v1.ProvenanceService",
+    "reef.api.v1.PushService",
     "reef.api.v1.RemoteService",
     "reef.api.v1.RepositoryService",
     "reef.api.v1.StatusService",
@@ -186,6 +188,9 @@ pub fn routes(state: &Arc<AppState>) -> Routes {
     .add_service(RemoteServiceServer::new(RemoteTokensService::new(
         Arc::clone(state),
     )))
+    .add_service(PushServiceServer::new(
+        crate::service::push::PushHandler::new(Arc::clone(state)),
+    ))
     .add_service(RepositoryServiceServer::new(RepositoriesService::new(
         Arc::clone(state),
     )))

@@ -169,6 +169,8 @@ pub fn advice_of(error: &(dyn Error + 'static)) -> Option<Advice> {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<WebError>() {
             error.advice()
+        } else if let Some(error) = error.downcast_ref::<crate::push::PushError>() {
+            error.advice()
         } else if let Some(error) = error.downcast_ref::<RemoteError>() {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<RevisionError>() {
@@ -794,6 +796,9 @@ fn reason_and_metadata(
                 reef_api::error::INVALID_PURPOSE,
                 meta(&[("bytes", bytes.to_string()), ("max_bytes", max.to_string())]),
             ))
+        } else if let Some(error) = error.downcast_ref::<crate::push::PushError>() {
+            let (reason, pairs) = error.reason();
+            (!reason.is_empty()).then(|| (reason, meta(&pairs)))
         } else if let Some(db) = wrapped_db(error) {
             db_reason(db)
         } else if let Some(error) = error.downcast_ref::<RevisionError>() {

@@ -43,7 +43,7 @@ pub mod policy;
 pub mod presence;
 pub mod provenance;
 pub mod publish;
-pub(crate) mod push;
+pub mod push;
 pub mod read;
 pub mod rebase;
 pub mod remote;

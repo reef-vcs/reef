@@ -2185,7 +2185,7 @@ async fn racing_redeems_make_one_device() {
 
 /// The writes a paired device makes with its token alone, or carrying its
 /// own touch (R3.40 pull request 2).
-const DEVICE_WRITES: [&str; 9] = [
+const DEVICE_WRITES: [&str; 11] = [
     "/reef.api.v1.InboxService/MarkInboxSeen",
     "/reef.api.v1.IdentityService/StartPasskeyRegistration",
     "/reef.api.v1.IdentityService/RegisterPasskey",
@@ -2195,6 +2195,8 @@ const DEVICE_WRITES: [&str; 9] = [
     "/reef.api.v1.EvidenceService/AddEvidence",
     "/reef.api.v1.IdentityService/StartDeviceVerification",
     "/reef.api.v1.IdentityService/VerifyDevice",
+    "/reef.api.v1.PushService/SubscribePush",
+    "/reef.api.v1.PushService/UnsubscribePush",
 ];
 
 /// The writes a paired device makes once verified (R3.40 pull request 2).
@@ -2443,4 +2445,59 @@ async fn the_app_installs_from_the_remote_listener() {
     // There is no service worker, and no path serves the app in its place.
     let (parts, _, _) = get("/sw.js").await;
     assert_eq!(parts.status, StatusCode::NOT_FOUND);
+}
+
+const SUBSCRIBE: &str = "/reef.api.v1.PushService/SubscribePush";
+
+// R3.40 44: a read token, a write token, the socket and the local web are
+// refused a subscription; a device's revoked token is refused and its row
+// goes with the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_device_subscribes() {
+    let (daemon, addr, _) = daemon_with(|config| {
+        paired_at(config);
+        config.remote_limits.max_requests_per_token = 1_000;
+    })
+    .await;
+    for (scope, want) in [
+        (RemoteScope::Read, reef_api::error::REMOTE_ACCESS_DENIED),
+        (RemoteScope::Write, reef_api::error::DEVICE_REQUIRED),
+    ] {
+        let token = token(&daemon, &format!("t{}", scope as i32), scope).await;
+        assert_eq!(
+            reason_at_origin(addr, SUBSCRIBE, &token).await,
+            want,
+            "{scope:?}"
+        );
+    }
+    // A device's call passes the gate and reaches the handler, which says
+    // what is wrong with an empty subscription rather than refusing it.
+    let code = start_pairing(&daemon, "phone").await;
+    let (row, secret) = redeem(addr, &code).await.unwrap();
+    let state = daemon.handle.state();
+    let random = ring::rand::SystemRandom::new();
+    let private =
+        ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &random)
+            .unwrap();
+    let p256dh = private.compute_public_key().unwrap().as_ref().to_vec();
+    state
+        .push
+        .subscribe_for_test(
+            state,
+            &row.id,
+            "https://fcm.googleapis.com/wp/one",
+            p256dh,
+            vec![7; 16],
+        )
+        .unwrap();
+    assert!(state.db.push_subscription(&row.id).unwrap().is_some());
+    daemon.client.revoke_remote_token("phone").await.unwrap();
+    assert!(
+        state.db.push_subscription(&row.id).unwrap().is_none(),
+        "a revoke deletes the subscription"
+    );
+    assert_eq!(
+        reason_at_origin(addr, SUBSCRIBE, &secret).await,
+        reef_api::error::REMOTE_TOKEN_INVALID
+    );
 }

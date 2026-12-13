@@ -93,6 +93,13 @@ pub(crate) struct Watch {
 }
 
 impl InboxWatch {
+    /// How many repository reads the task has made, for a test that says an
+    /// idle sender reads nothing.
+    #[cfg(feature = "testing")]
+    pub fn read_count(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
     /// A watcher of the board, starting the task if none runs.
     pub(crate) fn watch(&self, state: &Arc<AppState>) -> Watch {
         let mut held = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
