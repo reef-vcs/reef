@@ -2425,7 +2425,7 @@ async fn the_app_installs_from_the_remote_listener() {
     };
     let (index, _, _) = get("/").await;
     let csp = index.headers["content-security-policy"].to_str().unwrap();
-    assert!(csp.contains("worker-src 'none'"), "{csp}");
+    assert!(csp.contains("worker-src 'self'"), "{csp}");
     assert!(csp.contains("manifest-src 'self'"), "{csp}");
     for (path, content_type) in [
         ("app.webmanifest", "application/manifest+json"),
@@ -2442,9 +2442,19 @@ async fn the_app_installs_from_the_remote_listener() {
             assert_eq!(parts.status, StatusCode::NOT_FOUND, "{path}");
         }
     }
-    // There is no service worker, and no path serves the app in its place.
-    let (parts, _, _) = get("/sw.js").await;
-    assert_eq!(parts.status, StatusCode::NOT_FOUND);
+    // The app's worker is served at its fixed path (R3.40), and no other
+    // path serves it in the app's place.
+    let (parts, body, _) = get("/sw.js").await;
+    if reef_web::BUILT {
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(
+            parts.headers["content-type"],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(body.as_ref(), reef_web::get("sw.js").unwrap().bytes);
+    } else {
+        assert_eq!(parts.status, StatusCode::NOT_FOUND);
+    }
 }
 
 const SUBSCRIBE: &str = "/reef.api.v1.PushService/SubscribePush";

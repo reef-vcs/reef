@@ -2,6 +2,7 @@
 // at the left, then the slots a repository frame fills (its name, its tabs),
 // then the connection and settings at the right; the scrubber's strip sits
 // below the bar. In developer mode a pill says so, with the daemon's version.
+import type { Connection } from "../api/connection";
 import type { GetDaemonStatusResponse } from "../gen/reef/api/v1/daemon_pb";
 import type { Live } from "../live/share";
 import { ConnectionIndicator } from "./ConnectionIndicator";
@@ -13,6 +14,7 @@ import { Settings } from "./Settings";
 export function AppBar({
   live,
   status,
+  connection,
   onUnpair,
   onCrumb,
   onTabs,
@@ -21,6 +23,7 @@ export function AppBar({
   /** Null on the no-session page, which shows the brand alone. */
   live: Live | null;
   status: GetDaemonStatusResponse | null;
+  connection?: Connection | null | undefined;
   /** Forgets this device's token (R3.40). */
   onUnpair?: () => void;
   /** The slots' elements, for the repository frame's portals; stable setters. */
@@ -47,7 +50,7 @@ export function AppBar({
               </span>
             )}
             <ConnectionIndicator live={live} />
-            <Settings status={status} onUnpair={onUnpair} />
+            <Settings status={status} connection={connection} onUnpair={onUnpair} />
           </div>
         )}
       </div>

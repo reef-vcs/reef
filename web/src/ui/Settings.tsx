@@ -3,13 +3,100 @@
 // plain disclosure: Escape and a click outside close it, as does moving to
 // another page.
 import { useEffect, useId, useRef, useState } from "react";
+import { reefError } from "../api/errors";
+import type { Connection } from "../api/connection";
 import { device, type Device } from "../device";
+import type { GetPushStatusResponse } from "../gen/reef/api/v1/push_pb";
+import { installed, pushSupported, refresh, status, turnOff, turnOn } from "../push";
 import type { GetDaemonStatusResponse } from "../gen/reef/api/v1/daemon_pb";
 import { setDevMode, useDevMode } from "./dev-mode";
 import { SettingsIcon } from "./icons";
 import { Link, usePath } from "./router";
 
-function ThisPhone({ paired, onUnpair }: { paired: Device; onUnpair: (() => void) | undefined }) {
+function Notifications({ connection }: { connection: Connection | null | undefined }) {
+  if (!connection) return null;
+  return <NotificationsFor connection={connection} />;
+}
+
+function NotificationsFor({ connection }: { connection: Connection }) {
+  const [answer, setAnswer] = useState<GetPushStatusResponse | null>(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (pushSupported() && installed()) {
+      refresh(connection).catch(() => undefined);
+      status(connection).then(
+        (next) => {
+          if (live) setAnswer(next);
+        },
+        () => undefined,
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [connection]);
+  const available = answer?.available ?? false;
+  const on = answer?.subscribed ?? false;
+  const reason = !pushSupported()
+    ? "This browser has no notifications."
+    : !installed()
+      ? "Add Reef to the Home Screen to turn on notifications."
+      : message || answer?.last?.error || answer?.message || "";
+  async function flip() {
+    setBusy(true);
+    try {
+      if (on) {
+        await turnOff(connection);
+        setMessage("Notifications are off.");
+      } else {
+        setMessage((await turnOn(connection)).message);
+      }
+      setAnswer(await status(connection));
+    } catch (thrown) {
+      setMessage(reefError(thrown).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="setting">
+      <div>
+        <div className="setting-name">Notifications</div>
+        <div className="secondary">
+          {answer === null
+            ? "Reading this phone’s subscription."
+            : available
+              ? "A banner when something needs you, even with Reef closed."
+              : "Notifications are off on this daemon."}
+        </div>
+        {reason && <div className="secondary">{reason}</div>}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        className="switch"
+        aria-label="Notifications"
+        aria-checked={on}
+        disabled={busy || !available || !pushSupported() || !installed()}
+        onClick={() => {
+          void flip();
+        }}
+      />
+    </div>
+  );
+}
+
+function ThisPhone({
+  paired,
+  connection,
+  onUnpair,
+}: {
+  paired: Device;
+  connection?: Connection | null | undefined;
+  onUnpair: (() => void) | undefined;
+}) {
   const [asking, setAsking] = useState(false);
   const keep = useRef<HTMLButtonElement>(null);
   const ask = useRef<HTMLButtonElement>(null);
@@ -29,6 +116,7 @@ function ThisPhone({ paired, onUnpair }: { paired: Device; onUnpair: (() => void
           ` until ${new Date(paired.expiresAt).toLocaleDateString(undefined, { dateStyle: "medium" })}`}
         . It decides with a passkey of its own, which the computer approves.
       </p>
+      <Notifications connection={connection} />
       {asking ? (
         <>
           <p>
@@ -69,9 +157,11 @@ function ThisPhone({ paired, onUnpair }: { paired: Device; onUnpair: (() => void
 
 export function Settings({
   status,
+  connection,
   onUnpair,
 }: {
   status: GetDaemonStatusResponse | null;
+  connection?: Connection | null | undefined;
   onUnpair?: (() => void) | undefined;
 }) {
   const paired = device();
@@ -142,7 +232,7 @@ export function Settings({
               }}
             />
           </div>
-          {paired && <ThisPhone paired={paired} onUnpair={onUnpair} />}
+          {paired && <ThisPhone paired={paired} connection={connection} onUnpair={onUnpair} />}
           <div className="settings-about">
             <h2>About</h2>
             {status ? (

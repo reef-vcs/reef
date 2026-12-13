@@ -9,6 +9,7 @@ import { client, type Connection } from "./api/connection";
 import { isSessionInvalid, REMOTE_ORIGIN_CHANGED, reefError, type ReefError } from "./api/errors";
 import { useAgain } from "./api/streams";
 import { device, endDevice } from "./device";
+import { pushSupported, turnOff } from "./push";
 import { DaemonService, type GetDaemonStatusResponse } from "./gen/reef/api/v1/daemon_pb";
 import { animationFrame, type FrameScheduler } from "./live/frame";
 import { Live, type LiveEnvironment } from "./live/share";
@@ -137,6 +138,7 @@ function Shell({
         <AppBar
           live={live}
           status={status}
+          connection={connection}
           onUnpair={onUnpair}
           onCrumb={setCrumb}
           onTabs={setTabs}
@@ -220,6 +222,10 @@ export function App({
   });
   const [unpair] = useState(() => () => {
     live?.close();
+    if (connection && pushSupported()) {
+      // The token is about to go; tell the daemon before it does.
+      void turnOff(connection).catch(() => undefined);
+    }
     forget();
     setEnded(true);
   });

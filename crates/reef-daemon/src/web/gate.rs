@@ -46,12 +46,18 @@ use super::body::Held;
 use super::session::Sessions;
 use crate::error::status;
 
+/// The content policy, with the worker source a listener allows. The local
+/// listener allows none: a worker there would outlive its run. The remote
+/// listener allows its own `sw.js` (R3.40).
+fn policy(worker: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src {worker}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+}
+
 /// Headers on every response, assets and API alike.
 pub(crate) const SECURITY_HEADERS: &[(&str, &str)] = &[
-    (
-        "content-security-policy",
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-    ),
+    ("content-security-policy", ""),
     ("x-content-type-options", "nosniff"),
     ("referrer-policy", "no-referrer"),
     ("x-frame-options", "DENY"),
@@ -206,11 +212,26 @@ impl Gate {
 }
 
 /// Adds [`SECURITY_HEADERS`], and `Cache-Control: no-store` unless the
-/// response set its own.
-pub(crate) fn secure(mut response: http::Response<Body>) -> http::Response<Body> {
+/// response set its own. The local listener allows no service worker.
+pub(crate) fn secure(response: http::Response<Body>) -> http::Response<Body> {
+    secure_with(response, "'none'")
+}
+
+/// [`secure`] for the remote listener, whose page registers `sw.js`.
+pub(crate) fn secure_remote(response: http::Response<Body>) -> http::Response<Body> {
+    secure_with(response, "'self'")
+}
+
+fn secure_with(mut response: http::Response<Body>, worker: &str) -> http::Response<Body> {
     let headers = response.headers_mut();
     for (name, value) in SECURITY_HEADERS {
-        headers.insert(*name, HeaderValue::from_static(value));
+        if *name == "content-security-policy" {
+            if let Ok(value) = HeaderValue::from_str(&policy(worker)) {
+                headers.insert(*name, value);
+            }
+        } else {
+            headers.insert(*name, HeaderValue::from_static(value));
+        }
     }
     headers
         .entry(header::CACHE_CONTROL)

@@ -1,5 +1,6 @@
 // The web UI's build (R2.18, ADR 0047). `npm run build` writes the app into
 // crates/reef-web/assets, which reef-web's build.rs embeds in reef-daemon.
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 // `npm run dev` proxies API calls to a daemon's web listener: the `url` that
@@ -27,6 +28,19 @@ export default defineConfig({
     // raised by R3.36; 650 KiB before it, ADR 0108). The limit is decimal kB,
     // so 700 KiB (716,800 bytes) is 716.8 kB and the warning is 717.
     chunkSizeWarningLimit: 717,
+    rolldownOptions: {
+      // The service worker is a second entry with a fixed name at `/sw.js`:
+      // a browser registers it by that path, and it is not the app's file.
+      input: {
+        app: fileURLToPath(new URL("index.html", import.meta.url)),
+        sw: fileURLToPath(new URL("src/sw.ts", import.meta.url)),
+      },
+      output: {
+        entryFileNames: (chunk) => (chunk.name === "sw" ? "sw.js" : "assets/[name]-[hash].js"),
+        chunkFileNames: "assets/[name]-[hash].js",
+        assetFileNames: "assets/[name]-[hash][extname]",
+      },
+    },
   },
   server: {
     host: "127.0.0.1",
