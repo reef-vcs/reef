@@ -578,24 +578,43 @@ pub fn device_verification_challenge(challenge: &[u8; 32], token_id: &str) -> [u
     ))
 }
 
-/// A web undo's challenge payload: `undo\n<repository id>\n<operation id>\n`,
-/// the operation's full id.
-pub fn undo_payload(repo: &str, operation: &str) -> Vec<u8> {
-    format!("undo\n{repo}\n{operation}\n").into_bytes()
+/// A web undo's challenge payload: `undo\n<the daemon's challenge, unpadded
+/// base64url>\n<repository id>\n<operation id>\n`, the operation's full id
+/// (#478).
+pub fn undo_payload(nonce: &[u8; 32], repo: &str, operation: &str) -> Vec<u8> {
+    format!(
+        "undo\n{}\n{repo}\n{operation}\n",
+        URL_SAFE_NO_PAD.encode(nonce)
+    )
+    .into_bytes()
 }
 
 /// The `WebAuthn` challenge of an assertion approving the undo of
-/// `operation` in `repo`: SHA-256 of the [`pae`] of [`UNDO_PAYLOAD_TYPE`]
-/// and [`undo_payload`]. Checked with [`check_assertion`].
-pub fn undo_challenge(repo: &str, operation: &str) -> [u8; 32] {
-    sha256(&pae(UNDO_PAYLOAD_TYPE, &undo_payload(repo, operation)))
+/// `operation` in `repo`, over the daemon's `nonce`: SHA-256 of the [`pae`]
+/// of [`UNDO_PAYLOAD_TYPE`] and [`undo_payload`]. Checked with
+/// [`check_assertion`].
+pub fn undo_challenge(nonce: &[u8; 32], repo: &str, operation: &str) -> [u8; 32] {
+    sha256(&pae(
+        UNDO_PAYLOAD_TYPE,
+        &undo_payload(nonce, repo, operation),
+    ))
 }
 
 /// A web revert's challenge payload:
-/// `revert\n<repository id>\n<destination>\n<head>\n`, then each commit id
-/// and `\n`, in request order.
-pub fn revert_payload(repo: &str, destination: &str, head: &str, commits: &[String]) -> Vec<u8> {
-    let mut payload = format!("revert\n{repo}\n{destination}\n{head}\n");
+/// `revert\n<the daemon's challenge, unpadded base64url>\n<repository
+/// id>\n<destination>\n<head>\n`, then each commit id and `\n`, in request
+/// order (#478).
+pub fn revert_payload(
+    nonce: &[u8; 32],
+    repo: &str,
+    destination: &str,
+    head: &str,
+    commits: &[String],
+) -> Vec<u8> {
+    let mut payload = format!(
+        "revert\n{}\n{repo}\n{destination}\n{head}\n",
+        URL_SAFE_NO_PAD.encode(nonce)
+    );
     for commit in commits {
         payload.push_str(commit);
         payload.push('\n');
@@ -604,13 +623,20 @@ pub fn revert_payload(repo: &str, destination: &str, head: &str, commits: &[Stri
 }
 
 /// The `WebAuthn` challenge of an assertion approving a revert of `commits`
-/// onto `destination` at `head` in `repo`: SHA-256 of the [`pae`] of
-/// [`REVERT_PAYLOAD_TYPE`] and [`revert_payload`]. Naming the head, it
-/// approves a revert onto that state of the destination only.
-pub fn revert_challenge(repo: &str, destination: &str, head: &str, commits: &[String]) -> [u8; 32] {
+/// onto `destination` at `head` in `repo`, over the daemon's `nonce`:
+/// SHA-256 of the [`pae`] of [`REVERT_PAYLOAD_TYPE`] and
+/// [`revert_payload`]. Naming the head, it approves a revert onto that
+/// state of the destination only.
+pub fn revert_challenge(
+    nonce: &[u8; 32],
+    repo: &str,
+    destination: &str,
+    head: &str,
+    commits: &[String],
+) -> [u8; 32] {
     sha256(&pae(
         REVERT_PAYLOAD_TYPE,
-        &revert_payload(repo, destination, head, commits),
+        &revert_payload(nonce, repo, destination, head, commits),
     ))
 }
 

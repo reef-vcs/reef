@@ -24,7 +24,8 @@ use reef_api::v1::{
     ListChangesResponse, ListProposalsRequest, ListProposalsResponse, ListTransitionsRequest,
     ListTransitionsResponse, OperationKind, ReadChangeDescriptionRequest,
     ReadChangeDescriptionResponse, RebaseChangeRequest, RebaseChangeResponse, RevertChangeRequest,
-    RevertChangeResponse, TransitionChangeRequest, TransitionChangeResponse,
+    RevertChangeResponse, StartRevertRequest, StartRevertResponse, TransitionChangeRequest,
+    TransitionChangeResponse,
 };
 use reef_lib::jj::lifecycle::LifecycleState;
 use reef_lib::jj::log::{self, Describer};
@@ -77,6 +78,14 @@ impl ChangeService for ChangesHandler {
         request: Request<RebaseChangeRequest>,
     ) -> Result<Response<RebaseChangeResponse>, Status> {
         super::rebase::rebase_change(&self.state, request).await
+    }
+
+    #[tracing::instrument(skip_all, fields(repo))]
+    async fn start_revert(
+        &self,
+        request: Request<StartRevertRequest>,
+    ) -> Result<Response<StartRevertResponse>, Status> {
+        super::revert::start_revert(&self.state, request).await
     }
 
     #[tracing::instrument(skip_all, fields(repo))]

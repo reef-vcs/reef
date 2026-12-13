@@ -6,7 +6,10 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use reef_api::v1::{OperationKind, RevertChangeRequest, RevertChangeResponse};
+use reef_api::v1::{
+    OperationKind, RevertChangeRequest, RevertChangeResponse, StartRevertRequest,
+    StartRevertResponse,
+};
 use reef_lib::jj::ChangeIdHex;
 use reef_lib::jj::revert;
 use tonic::{Request, Response, Status};
@@ -31,16 +34,16 @@ struct Read {
 
 /// Resolves the destination and plans the revert at the repository's head:
 /// every refusal but a race is made here, before any touch is checked or
-/// anything is written.
+/// anything is written. `StartRevert` and `RevertChange` both run it.
 async fn read(
     state: &AppState,
     target: &Target,
-    request: &RevertChangeRequest,
+    (destination, expected, commits): (&str, &str, &[String]),
 ) -> Result<Read, Status> {
     let (named, expected, commits) = (
-        request.destination.trim().to_owned(),
-        request.expected_destination_commit.clone(),
-        request.commits.clone(),
+        destination.trim().to_owned(),
+        expected.to_owned(),
+        commits.to_vec(),
     );
     let read = target
         .handle
@@ -106,26 +109,46 @@ async fn read(
     })
 }
 
-/// Whether `error` is one of a revert's refusals, all made before it
-/// writes; any other error may come after its operation.
-fn refused_before_writing(error: &Status) -> bool {
-    use reef_api::error as reason;
-    crate::error::detail_of(error).is_some_and(|detail| {
-        [
-            reason::REVISION_REQUIRED,
-            reason::RANGE_TOO_LARGE,
-            reason::INVALID_COMMIT_ID,
-            reason::INVALID_DESTINATION,
-            reason::NO_DESTINATION,
-            reason::INVALID_REASON,
-            reason::INVALID_DESCRIPTION,
-            reason::EXPECTED_COMMIT_MISMATCH,
-            reason::NOT_ON_DESTINATION,
-            reason::REVERT_CONFLICTED,
-            reason::REVERT_EMPTY,
-        ]
-        .contains(&detail.reason.as_str())
-    })
+/// `StartRevert` (#478): the one-use challenge a web revert is made with.
+/// Every refusal the revert's own read makes is made here, before any
+/// challenge, so a revert that conflicts, is empty, or meets a moved head
+/// costs no touch.
+pub(super) async fn start_revert(
+    state: &Arc<AppState>,
+    request: Request<StartRevertRequest>,
+) -> Result<Response<StartRevertResponse>, Status> {
+    let channel = super::identity::channel_of(state, &request);
+    let request_ref = request.get_ref();
+    let target = target(state, &request_ref.repo, "")?;
+    let read = read(
+        state,
+        &target,
+        (
+            &request_ref.destination,
+            &request_ref.expected_destination_commit,
+            &request_ref.commits,
+        ),
+    )
+    .await?;
+    let origin = state.web.origin().unwrap_or_default();
+    let started = state
+        .identity
+        .start_revert(
+            &channel,
+            origin,
+            target.repo.id,
+            (&read.destination, &request_ref.expected_destination_commit),
+            &request_ref.commits,
+        )
+        .map_err(status)?;
+    Ok(Response::new(StartRevertResponse {
+        challenge: started.nonce.to_vec(),
+        expires_at: Some(convert::timestamp(started.expires)),
+        assertion_challenge: started.assertion_challenge.to_vec(),
+        rp_id: started.rp_id,
+        credential_ids: started.credential_ids,
+        destination: read.destination,
+    }))
 }
 
 /// `RevertChange`.
@@ -144,15 +167,27 @@ pub(super) async fn revert_change(
     }
     let request = request.into_inner();
     let target = target(state, &request.repo, "")?;
-    let read = read(state, &target, &request).await?;
-    let mut spent = None;
-    if let Channel::Web { session } = &channel {
+    let read = read(
+        state,
+        &target,
+        (
+            &request.destination,
+            &request.expected_destination_commit,
+            &request.commits,
+        ),
+    )
+    .await?;
+    if matches!(channel, Channel::Web { .. }) {
+        // The touch approves the revert over the challenge `StartRevert`
+        // issued this page (#478).
         let origin = state.web.origin().unwrap_or_default();
-        spent = state
+        let nonce = crate::identity::passkeys::challenge_of(&request.challenge).map_err(status)?;
+        state
             .identity
             .verify_revert(
-                (session, origin),
-                &target.repo.id.as_hex(),
+                &channel,
+                origin,
+                (&nonce, &target.repo.id.as_hex()),
                 (&read.destination, &request.expected_destination_commit),
                 &request.commits,
                 request.presence.as_ref(),
@@ -186,14 +221,8 @@ pub(super) async fn revert_change(
     .map_err(status);
     let outcome = match written {
         Ok(outcome) => outcome,
-        Err(refused) => {
-            if let Some(spent) = spent
-                && refused_before_writing(&refused)
-            {
-                state.identity.unspend(spent);
-            }
-            return Err(refused);
-        }
+        // A refused write spends its touch; the next try is a new challenge.
+        Err(refused) => return Err(refused),
     };
     let op_id = outcome.op_id.as_ref().map(ToString::to_string);
     let operation = written_operation(
@@ -222,40 +251,4 @@ pub(super) async fn revert_change(
     Ok(Response::new(fit_one_change(response, |response| {
         response.change.as_mut()
     })))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_refusals_give_an_approval_back() {
-        use reef_lib::jj::revert::RevertError;
-        for refused in [
-            RevertError::Empty,
-            RevertError::Conflicted {
-                paths: vec!["a.txt".into()],
-                total: 1,
-            },
-            RevertError::Moved {
-                expected: "ab".repeat(20).parse().unwrap(),
-                head: "cd".repeat(20).parse().unwrap(),
-            },
-            RevertError::NotOnDestination {
-                commit: "ab".repeat(20).parse().unwrap(),
-                walked_out: false,
-            },
-            RevertError::InvalidCommit("x".into()),
-            RevertError::TooMany(33),
-        ] {
-            let error = status(crate::workspace::ManagerError::Revert(refused));
-            assert!(refused_before_writing(&error), "{error:?}");
-        }
-        for failed in [
-            Status::internal("database or disk is full"),
-            Status::failed_precondition("no detail"),
-        ] {
-            assert!(!refused_before_writing(&failed), "{failed:?}");
-        }
-    }
 }

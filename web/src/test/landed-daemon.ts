@@ -1,8 +1,8 @@
 // An in-memory daemon for the landed history's tests (Connect's router
 // transport): a destination's history, live and per operation, the
 // explanations, the landings and the operations the test sets, the default
-// identity and its passkeys, `RevertChange`'s answer (R3.47 PR 2), and a
-// record of every request.
+// identity and its passkeys, `StartRevert`'s fixed one-use challenge (#478)
+// and `RevertChange`'s answer (R3.47 PR 2), and a record of every request.
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
@@ -14,10 +14,13 @@ import {
   LogEntrySchema,
   RevertChangeResponseSchema,
   SignatureSchema,
+  StartRevertResponseSchema,
   type Change,
   type ListChangesRequest,
   type RevertChangeRequest,
   type RevertChangeResponse,
+  type StartRevertRequest,
+  type StartRevertResponse,
 } from "../gen/reef/api/v1/changes_pb";
 import {
   ChangeExplanationSchema,
@@ -55,6 +58,7 @@ import {
 } from "../gen/reef/api/v1/repositories_pb";
 import { daemonError } from "./fakes";
 import { person } from "./identity-daemon";
+import { started } from "./oplog-daemon";
 
 export const REPO = "a3dda866c7e8f343";
 export const T = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -144,6 +148,9 @@ export class FakeLandedDaemon {
   passkeys: Passkey[] = [];
   revert: RevertChangeResponse | Error = create(RevertChangeResponseSchema, {});
   readonly revertCalls: RevertChangeRequest[] = [];
+  /** What `StartRevert` answers, or throws; unset for the fixed challenge. */
+  startRevert: StartRevertResponse | Error | undefined;
+  readonly startRevertCalls: StartRevertRequest[] = [];
 
   connection(): Connection {
     const transport = createRouterTransport(({ service }) => {
@@ -171,6 +178,15 @@ export class FakeLandedDaemon {
             atOperation: token.at,
             nextPageToken:
               next < history.length ? JSON.stringify({ skip: next, at: token.at }) : "",
+          });
+        },
+        startRevert: (request) => {
+          this.startRevertCalls.push(request);
+          if (this.startRevert instanceof Error) throw this.startRevert;
+          if (this.startRevert) return this.startRevert;
+          return create(StartRevertResponseSchema, {
+            ...started(this),
+            destination: request.destination || "main",
           });
         },
         revertChange: (request) => {

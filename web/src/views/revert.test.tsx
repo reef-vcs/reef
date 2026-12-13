@@ -12,7 +12,6 @@ import { OperationStore } from "../live/operations";
 import { PresenceStore } from "../live/presence";
 import type { Live } from "../live/share";
 import { base64url } from "../sign/bytes";
-import { revertChallenge } from "../sign/key";
 import { NO_SUPPORT } from "../sign/passkey";
 import {
   daemonError,
@@ -24,6 +23,7 @@ import {
 } from "../test/fakes";
 import { passkey } from "../test/identity-daemon";
 import { FakeLandedDaemon, REPO, change, explanation, landing } from "../test/landed-daemon";
+import { ASSERTION_CHALLENGE } from "../test/oplog-daemon";
 import { paired } from "../test/paired";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/testing-library";
 import { CREDENTIAL_ID, installAuthenticator, removeAuthenticator } from "../test/webauthn";
@@ -178,6 +178,11 @@ describe("Revert", () => {
     });
     await flush();
     const head = daemon.history[0]!.commitId;
+    expect(daemon.startRevertCalls).toHaveLength(1);
+    expect(daemon.startRevertCalls[0]?.repo).toBe(REPO);
+    expect(daemon.startRevertCalls[0]?.destination).toBe("main");
+    expect(daemon.startRevertCalls[0]?.expectedDestinationCommit).toBe(head);
+    expect(daemon.startRevertCalls[0]?.commits).toEqual([head]);
     const call = daemon.revertCalls[0]!;
     expect(call.repo).toBe(REPO);
     expect(call.destination).toBe("main");
@@ -186,9 +191,10 @@ describe("Revert", () => {
     expect(call.propose).toBe(true);
     expect(call.actor).toBe(TransitionActor.HUMAN);
     expect(call.presence?.credentialId).toEqual(CREDENTIAL_ID);
+    expect(call.challenge).toEqual(new Uint8Array(32).fill(7));
     const asked = authenticator.gets[0]!;
     expect(base64url(new Uint8Array(asked.challenge as ArrayBuffer))).toBe(
-      base64url(await revertChallenge(REPO, "main", head, [head])),
+      base64url(ASSERTION_CHALLENGE),
     );
     expect(within(section()).getByText(/^Proposed/)).toBeTruthy();
     expect(
@@ -216,6 +222,38 @@ describe("Revert", () => {
     await setup(daemon, 3);
     await click("Revert this commit");
     expect(daemon.revertCalls[0]?.commits).toEqual([daemon.history[3]!.commitId]);
+  });
+
+  it("a conflicted revert is answered before the touch", async () => {
+    const authenticator = installAuthenticator();
+    const daemon = withPasskey(history());
+    daemon.startRevert = daemonError(Code.FailedPrecondition, {
+      reason: "REVERT_CONFLICTED",
+      metadata: { paths: "same.txt", path_count: "1" },
+    });
+    await setup(daemon, 0);
+    await click("Revert this change");
+    expect(within(section()).getByText(/^It no longer reverts cleanly on main/)).toBeTruthy();
+    expect(within(section()).getByText("same.txt")).toBeTruthy();
+    expect(authenticator.gets).toHaveLength(0);
+    expect(daemon.revertCalls).toHaveLength(0);
+  });
+
+  it("no passkey at the start", async () => {
+    const authenticator = installAuthenticator();
+    const daemon = withPasskey(history());
+    daemon.startRevert = daemonError(Code.FailedPrecondition, {
+      reason: "PASSKEY_REQUIRED",
+      metadata: { identity: "ann", has_passkey: "false" },
+    });
+    await setup(daemon, 0);
+    await click("Revert this change");
+    expect(within(section()).getByText(/takes a touch of one of your passkeys/)).toBeTruthy();
+    expect(
+      within(section()).getByRole("link", { name: "Add a passkey" }).getAttribute("href"),
+    ).toBe("/passkeys");
+    expect(authenticator.gets).toHaveLength(0);
+    expect(daemon.revertCalls).toHaveLength(0);
   });
 
   it("a conflicted revert names its paths", async () => {

@@ -33,6 +33,17 @@ export class Authenticator {
     return credentials.length;
   }
 
+  /**
+   * The first credential's sign count, which rises by one with each
+   * assertion: one passkey touch, and nothing else, moves it (#478).
+   */
+  async signCount(): Promise<number> {
+    const { credentials } = await this.cdp.send("WebAuthn.getCredentials", {
+      authenticatorId: this.id,
+    });
+    return credentials[0]?.signCount ?? -1;
+  }
+
   async setUserVerified(isUserVerified: boolean) {
     await this.cdp.send("WebAuthn.setUserVerified", { authenticatorId: this.id, isUserVerified });
   }

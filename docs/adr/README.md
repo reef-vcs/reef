@@ -118,7 +118,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0104](0104-conflict-view.md) | The conflict view: one page over R3.25's read, and a person's conflict writes through the web listener | accepted |
 | [0105](0105-behavioral-diff-evidence.md) | Behavioral diff evidence: a base tree per job, outcomes parsed from a declared JUnit report, the diff signed in the predicate's behavior and counted only against the evaluation's base | accepted |
 | [0106](0106-evidence-across-edits.md) | Evidence and sign-offs across an edit: a change's earlier versions count where its own tree is judged when its diff is unchanged, by the destination's rules | accepted |
-| [0107](0107-landed-history-and-web-undo.md) | Landed history, undo and revert in the web UI: the destination's history at the scrubbed operation, an undo with a passkey touch, and a revert that lands under the policy | accepted |
+| [0107](0107-landed-history-and-web-undo.md) | Landed history, undo and revert in the web UI: the destination's history at the scrubbed operation, an undo with a passkey touch, and a revert that lands under the policy | accepted (amended for #478; see [0118](0118-one-use-web-touches.md)) |
 | [0108](0108-test-changes.md) | Test changes: a report over the whole diff, by path and line pattern, computed by the daemon | accepted |
 | [0109](0109-file-browser-and-symbol-search.md) | File browser with time axis and symbol search: a Files page over the existing reads at the scrubber's operation, and a prefix search of definitions as a new READ RPC | accepted |
 | [0110](0110-agent-scoped-undo.md) | Agent-scoped undo: whose operation it is, a person's undo as approval, and dependents rebased with an undone_operation conflict | accepted |
@@ -129,3 +129,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0115](0115-seatbelt-process-mark.md) | A check's Seatbelt sandbox marks its processes | accepted |
 | [0116](0116-overlaps-in-the-inbox.md) | Overlaps in the inbox: a pair of active workspaces on the same files as one Watching item, read by the map's own read | accepted |
 | [0117](0117-a-workspaces-base-moves.md) | A workspace's base moves: merges follow a head's decision, and a moved workspace is told | accepted |
+| [0118](0118-one-use-web-touches.md) | One-use touches for web undo and revert: a challenge the daemon issues, recorded by its digest, taken by one UPDATE | accepted |

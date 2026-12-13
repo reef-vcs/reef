@@ -65,6 +65,26 @@ export function RevertSection({
   const [state, setState] = useState<State>({ kind: "idle" });
   const offered = revertOffers(read, params);
   const label = params.dest || read.label;
+  // The person has no passkey here, or the start found none: the same words
+  // either way (#478).
+  const noPasskey = (first: string, destination: string) => {
+    const command = `reef revert ${first} --to ${shellQuote(destination)} --propose --repo ${shellQuote(repo)}`;
+    return (
+      <>
+        <p>
+          Reverting from the web UI takes a touch of one of your passkeys.{" "}
+          <Link to={href("/passkeys")}>Add a passkey</Link>, or run it in a terminal:
+        </p>
+        <p className="command">
+          <code>{command}</code> <Copy text={command} />
+        </p>
+      </>
+    );
+  };
+  const startNeedsPasskey =
+    state.kind === "failed" &&
+    state.failure.kind === "daemon" &&
+    state.failure.error.reason === "PASSKEY_REQUIRED";
 
   let body;
   if (offered.kind === "none") {
@@ -86,20 +106,8 @@ export function RevertSection({
     body = null;
   } else if (signer.kind === "failed") {
     body = <ErrorView error={signer.error} />;
-  } else if (signer.passkeys === 0) {
-    const first = offered.offers[0]?.commits.join(" ") ?? "";
-    const command = `reef revert ${first} --to ${shellQuote(offered.destination)} --propose --repo ${shellQuote(repo)}`;
-    body = (
-      <>
-        <p>
-          Reverting from the web UI takes a touch of one of your passkeys.{" "}
-          <Link to={href("/passkeys")}>Add a passkey</Link>, or run it in a terminal:
-        </p>
-        <p className="command">
-          <code>{command}</code> <Copy text={command} />
-        </p>
-      </>
-    );
+  } else if (signer.passkeys === 0 || startNeedsPasskey) {
+    body = noPasskey(offered.offers[0]?.commits.join(" ") ?? "", offered.destination);
   } else if (state.kind === "done") {
     const change = state.response.change;
     body = change ? (
@@ -114,14 +122,13 @@ export function RevertSection({
       <p role="status">Proposed the revert for {label}.</p>
     );
   } else {
-    const identity = signer.identity;
     const busy = state.kind === "busy";
     const start = async (commits: string[]) => {
       if (busy) return;
       try {
         const response = await runRevert(
           connection,
-          { repoId: repo, destination: offered.destination, head: offered.head, commits, identity },
+          { repoId: repo, destination: offered.destination, head: offered.head, commits },
           (step) => {
             setState({ kind: "busy", step });
           },

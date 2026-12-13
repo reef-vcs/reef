@@ -158,10 +158,20 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.ConflictService/ReleaseConflict",
         DeviceRule::Refused,
     ),
-    // R3.47: undo and revert stay on the computer until their touches have a
-    // daemon-issued nonce (#478).
+    // R3.47: undo and revert stay on the computer (ADR 0095 decision 13): the
+    // activity and landed panes are not laid out for a phone, and an undo can
+    // rebase other people's changes (R3.26). Their touches are one-use since
+    // #478 (ADR 0118), so that reason is gone.
+    (
+        "/reef.api.v1.OperationService/StartUndo",
+        DeviceRule::Refused,
+    ),
     (
         "/reef.api.v1.OperationService/UndoOperation",
+        DeviceRule::Refused,
+    ),
+    (
+        "/reef.api.v1.ChangeService/StartRevert",
         DeviceRule::Refused,
     ),
     (
@@ -234,6 +244,9 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         "/reef.api.v1.OperationService/UndoOperation",
         Rule::OwnOperation,
     ),
+    // A web page's one-use challenge, which no token starts: the handler
+    // refuses every other channel with PASSKEY_NEEDS_WEB (#478).
+    ("/reef.api.v1.OperationService/StartUndo", Rule::WebOnly),
     ("/reef.api.v1.FileService/EditFiles", Rule::None),
     ("/reef.api.v1.PresenceService/ReportPresence", Rule::None),
     ("/reef.api.v1.PresenceService/ClearPresence", Rule::None),
@@ -295,6 +308,8 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
     // A write token reverts as it rebases; the revert lands only through
     // the gate (R3.47).
     ("/reef.api.v1.ChangeService/RevertChange", Rule::None),
+    // A web page's one-use challenge, as StartUndo's (#478).
+    ("/reef.api.v1.ChangeService/StartRevert", Rule::WebOnly),
     (
         "/reef.api.v1.IdentityService/StartPasskeyRegistration",
         Rule::WebOnly,
@@ -412,7 +427,9 @@ mod tests {
             .collect();
         for refused in [
             "/reef.api.v1.FileService/EditFiles",
+            "/reef.api.v1.OperationService/StartUndo",
             "/reef.api.v1.OperationService/UndoOperation",
+            "/reef.api.v1.ChangeService/StartRevert",
             "/reef.api.v1.ChangeService/RevertChange",
             "/reef.api.v1.ConflictService/AssignConflict",
             "/reef.api.v1.ConflictService/ReleaseConflict",

@@ -469,8 +469,9 @@ async fn api_needs_a_session() {
 /// evidence a passkey approved; (R3.31) declines, comments, instructions'
 /// confirms and cancels, and landings; and (R3.35) conflict takeovers,
 /// go-aheads, queueing and give-backs; (R3.47) an undo and a revert with a
-/// passkey touch. Every other WRITE and every ADMIN method is refused.
-const WEB_WRITES: [&str; 16] = [
+/// passkey touch, and (#478) the one-use challenge each is made with. Every
+/// other WRITE and every ADMIN method is refused.
+const WEB_WRITES: [&str; 18] = [
     "/reef.api.v1.IdentityService/StartPasskeyRegistration",
     "/reef.api.v1.IdentityService/RegisterPasskey",
     "/reef.api.v1.IdentityService/RemovePasskey",
@@ -484,7 +485,9 @@ const WEB_WRITES: [&str; 16] = [
     "/reef.api.v1.InboxService/MarkInboxSeen",
     "/reef.api.v1.ConflictService/AssignConflict",
     "/reef.api.v1.ConflictService/ReleaseConflict",
+    "/reef.api.v1.OperationService/StartUndo",
     "/reef.api.v1.OperationService/UndoOperation",
+    "/reef.api.v1.ChangeService/StartRevert",
     "/reef.api.v1.ChangeService/RevertChange",
     "/reef.api.v1.IdentityService/ResolvePasskeyRequest",
 ];

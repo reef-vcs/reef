@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 72;
+pub const API_REVISION: u32 = 73;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -277,6 +277,9 @@ pub const API_DIGESTS: &[&str] = &[
     "49cd58bb0e5c7520991d2e2e0b120ac5c104f908cd51562a83700689430843c0",
     // #424: BaseMove, WorkspaceAbove, MovedWorkspace and the fields that carry them.
     "a89d66d48fe372942c4f0b44c852152fe2004e2fdac191b50a60258df26b6914",
+    // #478: StartUndo, StartRevert, UndoOperationRequest.challenge,
+    // RevertChangeRequest.challenge.
+    "abbf900f17adb151b92130c47f40374508b2ed9bdbde36b2806384940844bfb7",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -1416,8 +1419,10 @@ mod tests {
         // inbox's marks, a person's reading position; and, as ADR 0095 amends
         // it, a pairing's redeem, whose token is an access record, and a
         // passkey request's resolution and a device's verification, identity
-        // records and memory.
-        const EXCEPT: [&str; 23] = [
+        // records and memory; and, as ADR 0118 amends it, the start of a web
+        // undo's or revert's touch, which writes a challenge and changes no
+        // jj view.
+        const EXCEPT: [&str; 25] = [
             "RenewLease",
             "ReportPresence",
             "ClearPresence",
@@ -1441,6 +1446,8 @@ mod tests {
             "ResolvePasskeyRequest",
             "StartDeviceVerification",
             "VerifyDevice",
+            "StartUndo",
+            "StartRevert",
         ];
         for method in methods_of(&pool()) {
             if access(&path(&method)) != Some(v1::Access::Write) || EXCEPT.contains(&method.name())

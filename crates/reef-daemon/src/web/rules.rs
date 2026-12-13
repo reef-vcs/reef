@@ -76,6 +76,9 @@ pub(crate) enum Rule {
     /// touch is a live passkey's over that revert is
     /// `crate::identity::Identities::verify_revert`'s check (R3.47).
     Revert,
+    /// A person's one-use challenge for an undo or a revert, for this page
+    /// (`crate::identity::touches`, #478).
+    TouchStart,
     /// A paired device's pending passkey request, approved by an assertion
     /// of a live passkey of its identity at this page's RP ID, or confirmed
     /// with none when the identity has none there, or declined
@@ -102,6 +105,7 @@ impl Rule {
             Rule::GiveBack => "give_back",
             Rule::Undo => "undo",
             Rule::Revert => "revert",
+            Rule::TouchStart => "touch_start",
             Rule::PasskeyRequest => "passkey_request",
         }
     }
@@ -150,7 +154,9 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         "/reef.api.v1.ConflictService/ReleaseConflict",
         Rule::GiveBack,
     ),
+    ("/reef.api.v1.OperationService/StartUndo", Rule::TouchStart),
     ("/reef.api.v1.OperationService/UndoOperation", Rule::Undo),
+    ("/reef.api.v1.ChangeService/StartRevert", Rule::TouchStart),
     ("/reef.api.v1.ChangeService/RevertChange", Rule::Revert),
 ];
 
@@ -299,12 +305,14 @@ pub(crate) fn check_give_back(
 
 /// [`Rule::Undo`]: through the web listener, `UndoOperation` names no
 /// workspace, whose session the undo would snapshot and check out, and
-/// carries `presence`, so a page never undoes without a person's touch
-/// (R3.47).
+/// carries `presence` over the 32-byte `challenge` `StartUndo` issued this
+/// page, so a page never undoes without a person's touch (R3.47, #478).
 pub(crate) fn check_undo(web: bool, request: &UndoOperationRequest) -> Result<(), super::WebError> {
     refuse(
         web,
-        !request.workspace.is_empty() || request.presence.is_none(),
+        !request.workspace.is_empty()
+            || request.presence.is_none()
+            || request.challenge.len() != 32,
         "/reef.api.v1.OperationService/UndoOperation",
         Rule::Undo,
     )
@@ -312,12 +320,14 @@ pub(crate) fn check_undo(web: bool, request: &UndoOperationRequest) -> Result<()
 
 /// [`Rule::Revert`]: through the web listener, `RevertChange` is a
 /// person's, proposes what it makes, names the destination head the page
-/// showed, and carries a passkey touch (R3.47).
+/// showed, and carries a passkey touch over the 32-byte `challenge`
+/// `StartRevert` issued this page (R3.47, #478).
 pub(crate) fn check_revert(
     web: bool,
     request: &RevertChangeRequest,
 ) -> Result<(), super::WebError> {
     let refused = request.presence.is_none()
+        || request.challenge.len() != 32
         || !request.propose
         || request.expected_destination_commit.trim().is_empty()
         || !person(request.actor());
@@ -577,16 +587,26 @@ mod tests {
         let undo = UndoOperationRequest {
             operation_id: "ab".to_owned(),
             presence: Some(reef_api::v1::PasskeyAssertion::default()),
+            challenge: vec![0; 32],
             ..UndoOperationRequest::default()
         };
         assert!(check_undo(true, &undo).is_ok());
         for refused in [
             UndoOperationRequest {
                 presence: None,
+                challenge: Vec::new(),
                 ..undo.clone()
             },
             UndoOperationRequest {
                 workspace: "ws".to_owned(),
+                ..undo.clone()
+            },
+            UndoOperationRequest {
+                challenge: Vec::new(),
+                ..undo.clone()
+            },
+            UndoOperationRequest {
+                challenge: vec![0; 31],
                 ..undo.clone()
             },
         ] {
@@ -611,12 +631,14 @@ mod tests {
             propose: true,
             actor: TransitionActor::Human.into(),
             presence: Some(reef_api::v1::PasskeyAssertion::default()),
+            challenge: vec![0; 32],
             ..RevertChangeRequest::default()
         };
         assert!(check_revert(true, &revert).is_ok());
         for refused in [
             RevertChangeRequest {
                 presence: None,
+                challenge: Vec::new(),
                 ..revert.clone()
             },
             RevertChangeRequest {
@@ -629,6 +651,10 @@ mod tests {
             },
             RevertChangeRequest {
                 actor: TransitionActor::Agent.into(),
+                ..revert.clone()
+            },
+            RevertChangeRequest {
+                challenge: Vec::new(),
                 ..revert.clone()
             },
         ] {

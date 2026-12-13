@@ -264,12 +264,14 @@ service ChangeService {
   // Through the web UI's listener, `propose` is set, `actor` is a person's,
   // and `presence` is a user-verified assertion by a live passkey of the
   // default person identity over SHA-256(PAE("application/vnd.reef-vcs.revert",
-  // "revert\n" + repository id + "\n" + destination + "\n" +
+  // "revert\n" + the challenge StartRevert returned, unpadded base64url +
+  // "\n" + repository id + "\n" + destination + "\n" +
   // expected_destination_commit + "\n" + each commit id + "\n")), the
-  // destination as resolved, once per passkey that keeps no sign count;
-  // otherwise PERMISSION_DENIED with reason WEB_ACCESS_DENIED (metadata
-  // `rule` `revert`). `presence` through the socket is PASSKEY_NEEDS_WEB,
-  // through the remote listener PASSKEY_OVER_REMOTE.
+  // destination as resolved, over the challenge StartRevert issued this
+  // page and used once; otherwise PERMISSION_DENIED with reason
+  // WEB_ACCESS_DENIED (metadata `rule` `revert`). `presence` through the
+  // socket is PASSKEY_NEEDS_WEB, through the remote listener
+  // PASSKEY_OVER_REMOTE.
   //
   // Errors: INVALID_ARGUMENT with reason REVISION_REQUIRED (no commits),
   // INVALID_COMMIT_ID (metadata `commit_id`; not a full id, or named
@@ -288,6 +290,24 @@ service ChangeService {
   // PROPOSED's refusals from TransitionChange. Nothing is written on any
   // error.
   rpc RevertChange(RevertChangeRequest) returns (RevertChangeResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+  }
+  // Starts a web revert's one-use challenge (#478): 32 bytes for this web UI
+  // session's page, accepted for 2 minutes, approving a revert of `commits`
+  // onto `destination` at the head the page shows, recorded in the daemon's
+  // database. Through the web UI's listener only. Every refusal
+  // `RevertChange`'s own read makes is made here, before any challenge, so a
+  // revert that conflicts, is empty, or meets a moved head costs no touch.
+  //
+  // Errors: as for RevertChange's read: INVALID_ARGUMENT with reason
+  // REVISION_REQUIRED, INVALID_COMMIT_ID, INVALID_DESTINATION,
+  // INVALID_REASON or RANGE_TOO_LARGE; FAILED_PRECONDITION with reason
+  // NO_DESTINATION, EXPECTED_COMMIT_MISMATCH, NOT_ON_DESTINATION,
+  // REVERT_CONFLICTED or REVERT_EMPTY; FAILED_PRECONDITION with reason
+  // PASSKEY_REQUIRED (metadata `identity`, `has_passkey` `false`); and
+  // PASSKEY_NEEDS_WEB on the socket and PASSKEY_OVER_REMOTE through the
+  // remote listener.
+  rpc StartRevert(StartRevertRequest) returns (StartRevertResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }
 }
@@ -915,6 +935,41 @@ message RevertChangeRequest {
   string reason = 7;
   // Through the web UI only: the passkey touch (see RevertChange).
   PasskeyAssertion presence = 8;
+  // The challenge StartRevert returned for this revert (#478): 32 bytes,
+  // single use, from this page. Required through the web UI's listener, and
+  // taken whatever the revert then answers; refused without it, or with
+  // another length, as WEB_ACCESS_DENIED (rule `revert`) by the web gate,
+  // and as PASSKEY_ASSERTION_INVALID (metadata `check` `challenge`) when it
+  // was used, expired, started by another page or for another revert.
+  bytes challenge = 9;
+}
+
+// Start a web revert's one-use challenge.
+message StartRevertRequest {
+  // The repository.
+  string repo = 1;
+  // A local bookmark; empty for trunk()'s, which must then be local.
+  string destination = 2;
+  // The destination's head as the page saw it, a full commit id.
+  string expected_destination_commit = 3;
+  // Full commit ids on the destination's first-parent history, 1 to 32.
+  repeated string commits = 4;
+}
+
+// The challenge a web revert is made with.
+message StartRevertResponse {
+  // 32 random bytes, single use, for this page.
+  bytes challenge = 1;
+  // 2 minutes from now.
+  google.protobuf.Timestamp expires_at = 2;
+  // What the passkey signs.
+  bytes assertion_challenge = 3;
+  // The page's RP ID.
+  string rp_id = 4;
+  // The person's live passkeys at `rp_id`.
+  repeated bytes credential_ids = 5;
+  // The destination, as resolved.
+  string destination = 6;
 }
 
 // What a revert made.

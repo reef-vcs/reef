@@ -2,6 +2,7 @@
 // API only (ADR 0047: no runtime dependency runs beside the token). The
 // daemon checks every byte; the page only carries them.
 import type { MessageInitShape } from "@bufbuild/protobuf";
+import { timestampMs, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { reefError, type ReefError } from "../api/errors";
 import type {
   PasskeyAssertionSchema,
@@ -62,6 +63,16 @@ export function pageRpId(): string {
   return host.endsWith(`.${LOCAL_RP_ID}`) ? LOCAL_RP_ID : host;
 }
 
+/**
+ * How long a prompt has, in milliseconds, before the daemon's challenge
+ * `expires`: the WebAuthn `timeout` (0 when it is past, which floors the
+ * prompt at the browser's minimum rather than outliving the challenge).
+ */
+export function expiresIn(expires: Timestamp | undefined): number | undefined {
+  if (!expires) return undefined;
+  return Math.max(0, timestampMs(expires) - Date.now());
+}
+
 /** Those of `passkeys` this page can ask for. */
 export function atThisPage<P extends { rpId: string }>(passkeys: readonly P[]): P[] {
   const rpId = pageRpId();
@@ -77,11 +88,16 @@ function allow(ids: readonly Uint8Array[]): PublicKeyCredentialDescriptor[] {
   return ids.map((id) => ({ type: "public-key", id: buffer(id) }));
 }
 
-/** A user-verified assertion over `challenge` by one of `credentialIds`. */
+/**
+ * A user-verified assertion over `challenge` by one of `credentialIds`,
+ * ending the prompt after `timeout` milliseconds when given (#478: the
+ * daemon's challenge expires).
+ */
 export async function assert(request: {
   challenge: Uint8Array;
   rpId: string;
   credentialIds: readonly Uint8Array[];
+  timeout?: number | undefined;
 }): Promise<Assertion> {
   const credential = await credentials().get({
     publicKey: {
@@ -89,6 +105,7 @@ export async function assert(request: {
       rpId: request.rpId,
       allowCredentials: allow(request.credentialIds),
       userVerification: "required",
+      ...(request.timeout === undefined ? {} : { timeout: request.timeout }),
     },
   });
   if (!(credential instanceof PublicKeyCredential)) throw new Refused("No passkey was chosen.");

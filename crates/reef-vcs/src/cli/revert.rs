@@ -117,6 +117,7 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
         actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         reason: args.reason.unwrap_or_default(),
         presence: None,
+        challenge: Vec::new(),
     })))
     .await
     .map_err(|error| conflicted(&advice, error, &destination, &commits))?;

@@ -13,7 +13,8 @@
 //!    (RX.01, S-01); check `~/.reef`, the default workspace root's base,
 //!    the same way without creating it (#260, S-185); then take the
 //!    single-instance lock. A root daemon logs a warning (S-04).
-//! 2. Open the database and apply migrations; write the pid file. Apply the
+//! 2. Open the database and apply migrations; write the pid file. Sweep the
+//!    one-use web touches an hour past their expiry (#478). Apply the
 //!    lease restart grace (R1.15): every unended lease gets at least
 //!    `lease.restart_grace` from now, before anything can reclaim. If that
 //!    fails, the daemon does not start.
@@ -373,6 +374,13 @@ impl Daemon {
         let lock = InstanceLock::acquire(&paths.lock)?;
         crate::web::WebUi::sweep(&paths.ui);
         let db = Arc::new(Db::open(&paths.db)?);
+        match db.sweep_touches(crate::model::Timestamp::now()) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "swept expired web touches"),
+            Err(error) => {
+                tracing::warn!(error = %ErrorChain(&error), "web touch sweep failed");
+            }
+        }
         std::fs::write(&paths.pid, format!("{}\n", std::process::id())).map_err(|source| {
             StartError::PidFile {
                 path: paths.pid.clone(),

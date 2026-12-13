@@ -268,6 +268,7 @@ pub(crate) async fn undo(ctx: &Ctx, args: UndoArgs) -> Result<(), CliError> {
             workspace: scope.workspace_id(),
             operation_id: operation,
             presence: None,
+            challenge: Vec::new(),
             actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         }))
         .await

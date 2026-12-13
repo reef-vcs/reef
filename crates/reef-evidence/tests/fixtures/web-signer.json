@@ -13,6 +13,7 @@
     "identity": "alice",
     "identityId": "idn_8f3a0c2d91e4b675",
     "kind": "signoff",
+    "nonce": "PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw",
     "operation": "39d46466dfed7972e2606e3c484d640889129191cf3649f1439b4eba83bce13aa5ff67e1aeac9b7e19e705e6d1a209546dfcf18d4a2e0f0bed6492044393f8bf",
     "passkey": "pk_0123456789abcdef",
     "repo": "a3dda866c7e8f343",
@@ -26,7 +27,7 @@
   "proof": "B30oqQQJtxgF530eT1eZ1nyeLRByglD1Zo+tgexZKvBAQ49BnRhvotaHr6JEdxWtmsukdSMSQqq/5UdKHadVCA==",
   "publicKey": "MCowBQYDK2VwAyEAgUZkDwJJOvT7xU/jM4jnXcLJN64LdyfMKyr7G3UZmj4=",
   "removalChallenge": "azQimEY46fpQJFgc_Yf9feED73Dbb3pXh_HNiiIZqks",
-  "revertChallenge": "8uPna1n7HclcSQUdHWtN7ObTzIB2-pgbBTA5RUaIy2Y",
+  "revertChallenge": "g1eW37O1xlKelKwaJN5Wua-WmDp7Bl4Ud7L9wqJ3HPo",
   "statements": [
     {
       "envelope": "{\"payload\":\"eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJzdWJqZWN0IjpbeyJuYW1lIjoidHJlZSIsImRpZ2VzdCI6eyJnaXRUcmVlIjoiNGI4MjVkYzY0MmNiNmViOWEwNjBlNTRiZjhkNjkyODhmYmVlNDkwNCJ9fV0sInByZWRpY2F0ZVR5cGUiOiJ1cm46cmVlZi12Y3M6ZXZpZGVuY2U6djEiLCJwcmVkaWNhdGUiOnsia2luZCI6InNpZ25vZmYiLCJyZXN1bHQiOiJwYXNzIiwic3RhcnRlZE9uIjoiMjAyNi0xMS0xOVQxOTowNzo0Ni4xMDVaIiwiZmluaXNoZWRPbiI6IjIwMjYtMTEtMTlUMTk6MDc6NDYuMTA2WiJ9fQ==\",\"payloadType\":\"application/vnd.in-toto+json\",\"signatures\":[{\"keyid\":\"3d1869980ca0df18af43e8c49d464fe1f752418dca5d1f36cbef9371a12319d5\",\"sig\":\"J36+GaXzOz0L2YwNCXqBoHWhCVgDdSYn3pukwmA21OyNc2b48ORBqrsFSVKV6BmR7kVGvvlOiRTQPRUwa2JLCA==\"}]}",
@@ -41,5 +42,5 @@
       "target": "web/src/sign \"ü\" \\ ✓"
     }
   ],
-  "undoChallenge": "RYpiQWOU3t1V6NRDKXICjxwerne_G9F4xf0ZDvwEeUA"
+  "undoChallenge": "2TVhw5NwSEqBIG_43d5Vgqaui7EDifRcRwzJEcqPW_0"
 }

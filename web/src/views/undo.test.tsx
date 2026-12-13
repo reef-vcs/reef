@@ -1,7 +1,8 @@
-// R3.47 tests 30 to 36: Undo in the activity pane over an in-memory log and
-// a fake authenticator: no passkey, one touch and one call, nothing to undo,
-// later work listed, operations never undone, one a destination holds, a
-// cancelled prompt, and the places that only read.
+// R3.47 tests 30 to 36, #478 tests 16: Undo in the activity pane over an
+// in-memory log and a fake authenticator: no passkey, one start, one touch
+// over the daemon's challenge and one call, a start that finds no passkey,
+// nothing to undo, later work listed, operations never undone, one a
+// destination holds, a cancelled prompt, and the places that only read.
 import { create } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -21,10 +22,9 @@ import { OperationStore } from "../live/operations";
 import type { Live } from "../live/share";
 import { OperationWindow } from "../log/window";
 import { base64url } from "../sign/bytes";
-import { undoChallenge } from "../sign/key";
 import { daemonError, immediateFrames, operationsFrame, settle } from "../test/fakes";
 import { passkey } from "../test/identity-daemon";
-import { FakeOplog, REPO, T } from "../test/oplog-daemon";
+import { ASSERTION_CHALLENGE, FakeOplog, REPO, T } from "../test/oplog-daemon";
 import { paired } from "../test/paired";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/testing-library";
 import { CREDENTIAL_ID, installAuthenticator, removeAuthenticator } from "../test/webauthn";
@@ -151,16 +151,23 @@ describe("Undo", () => {
     fireEvent.click(undoButton()!);
     release(undefined);
     await settled();
+    expect(oplog.startUndoCalls).toHaveLength(1);
+    expect(oplog.startUndoCalls[0]?.repo).toBe(REPO);
+    expect(oplog.startUndoCalls[0]?.operationId).toBe(op.id);
     expect(oplog.undoCalls).toHaveLength(1);
     const call = oplog.undoCalls[0]!;
     expect(call.repo).toBe(REPO);
     expect(call.operationId).toBe(op.id);
     expect(call.workspace).toBe("");
     expect(call.presence?.credentialId).toEqual(CREDENTIAL_ID);
+    expect(call.challenge).toEqual(new Uint8Array(32).fill(7));
     const asked = authenticator.gets[0]!;
     expect(base64url(new Uint8Array(asked.challenge as ArrayBuffer))).toBe(
-      base64url(await undoChallenge(REPO, op.id)),
+      base64url(ASSERTION_CHALLENGE),
     );
+    // The prompt ends with the challenge, 2 minutes out (#478).
+    expect(asked.timeout).toBeGreaterThan(0);
+    expect(asked.timeout).toBeLessThanOrEqual(120_000);
     expect(asked.allowCredentials?.map((c) => new Uint8Array(c.id as ArrayBuffer))).toEqual([
       CREDENTIAL_ID,
     ]);
@@ -168,6 +175,24 @@ describe("Undo", () => {
     expect(within(pane()).getByRole("link", { name: "Open the undo" }).getAttribute("href")).toBe(
       `/repos/${REPO}/activity?op=undone0000000001`,
     );
+  });
+
+  it("no passkey at the start", async () => {
+    const authenticator = installAuthenticator();
+    const { oplog } = await setup((oplog) => {
+      withPasskey(oplog);
+      oplog.startUndo = daemonError(Code.FailedPrecondition, {
+        reason: "PASSKEY_REQUIRED",
+        metadata: { identity: "ann", has_passkey: "false" },
+      });
+    });
+    await clickUndo();
+    expect(within(pane()).getByText(/takes a touch of one of your passkeys/)).toBeTruthy();
+    expect(within(pane()).getByRole("link", { name: "Add a passkey" }).getAttribute("href")).toBe(
+      "/passkeys",
+    );
+    expect(authenticator.gets).toHaveLength(0);
+    expect(oplog.undoCalls).toHaveLength(0);
   });
 
   it("says what it rebased", async () => {

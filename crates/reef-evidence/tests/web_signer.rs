@@ -21,7 +21,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use reef_evidence::session::{Actor, ProofFor, sign_proof, verify_proof};
 use reef_evidence::webauthn::{
     ApprovalFor, Approves, PasskeyChange, approval_challenge, passkey_change_challenge,
-    revert_challenge, undo_challenge,
+    revert_challenge, undo_challenge, undo_payload,
 };
 use reef_evidence::{
     Claim, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, TreeDigest, Verified,
@@ -48,6 +48,8 @@ const REVERTED: [&str; 2] = [
 ];
 /// 2026-11-19T19:07:46.105Z, a time with milliseconds.
 const STARTED_MS: u64 = 1_795_115_266_105;
+/// The daemon's 32-byte challenge, as `StartUndo` issues it (#478).
+const NONCE: [u8; 32] = [0x3c; 32];
 
 fn path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/web-signer.json")
@@ -122,8 +124,8 @@ fn fixture() -> Value {
         approves: &approves(&first),
     });
     let removal = passkey_change_challenge(PasskeyChange::Remove { passkey: PASSKEY });
-    let undo = undo_challenge(REPO, OPERATION);
-    let revert = revert_challenge(REPO, DESTINATION, HEAD, &reverted());
+    let undo = undo_challenge(&NONCE, REPO, OPERATION);
+    let revert = revert_challenge(&NONCE, REPO, DESTINATION, HEAD, &reverted());
     json!({
         "inputs": {
             "seed": STANDARD.encode(SEED),
@@ -140,6 +142,7 @@ fn fixture() -> Value {
             "passkey": PASSKEY,
             "repo": REPO,
             "operation": OPERATION,
+            "nonce": URL_SAFE_NO_PAD.encode(NONCE),
             "destination": DESTINATION,
             "head": HEAD,
             "commits": REVERTED,
@@ -253,16 +256,29 @@ fn challenges_are_the_derived_ones() {
             .unwrap(),
         removal
     );
-    let undo = undo_challenge(REPO, OPERATION);
+    let nonce: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(text(&stored["inputs"], "nonce"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(nonce, NONCE);
+    let undo = undo_challenge(&nonce, REPO, OPERATION);
     assert_eq!(
         URL_SAFE_NO_PAD
             .decode(text(&stored, "undoChallenge"))
             .unwrap(),
         undo
     );
-    assert_ne!(undo_challenge(PASSKEY, ""), removal);
-    assert_ne!(undo, undo_challenge(REPO, &OPERATION[..16]));
-    let revert = revert_challenge(REPO, DESTINATION, HEAD, &reverted());
+    assert_ne!(undo_challenge(&nonce, PASSKEY, ""), removal);
+    assert_ne!(undo, undo_challenge(&nonce, REPO, &OPERATION[..16]));
+    // The payload of the old, derived form has one line fewer, so no touch
+    // made before #478 matches a challenge now.
+    assert_ne!(
+        undo_payload(&nonce, REPO, OPERATION),
+        format!("undo\n{REPO}\n{OPERATION}\n").into_bytes()
+    );
+    assert_ne!(undo, undo_challenge(&[0x3d; 32], REPO, OPERATION));
+    let revert = revert_challenge(&nonce, REPO, DESTINATION, HEAD, &reverted());
     assert_eq!(
         URL_SAFE_NO_PAD
             .decode(text(&stored, "revertChallenge"))
@@ -272,11 +288,12 @@ fn challenges_are_the_derived_ones() {
     let mut swapped = reverted();
     swapped.reverse();
     for other in [
-        revert_challenge(REPO, DESTINATION, REVERTED[0], &reverted()),
-        revert_challenge(REPO, "release", HEAD, &reverted()),
-        revert_challenge(REPO, DESTINATION, HEAD, &reverted()[..1]),
-        revert_challenge(REPO, DESTINATION, HEAD, &swapped),
-        undo_challenge(REPO, HEAD),
+        revert_challenge(&nonce, REPO, DESTINATION, REVERTED[0], &reverted()),
+        revert_challenge(&nonce, REPO, "release", HEAD, &reverted()),
+        revert_challenge(&nonce, REPO, DESTINATION, HEAD, &reverted()[..1]),
+        revert_challenge(&nonce, REPO, DESTINATION, HEAD, &swapped),
+        revert_challenge(&[0x3d; 32], REPO, DESTINATION, HEAD, &reverted()),
+        undo_challenge(&nonce, REPO, HEAD),
     ] {
         assert_ne!(revert, other);
     }

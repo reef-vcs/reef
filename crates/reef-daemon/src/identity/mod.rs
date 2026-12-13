@@ -29,9 +29,10 @@ pub mod read;
 pub mod requests;
 pub mod retention;
 pub mod sigstore;
+pub mod touches;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -907,6 +908,9 @@ pub struct Identities {
     approvals: approvals::Approvals,
     /// Paired devices' passkey requests, in memory (R3.40).
     requests: requests::Requests,
+    /// How long a web undo's or revert's challenge is accepted, in
+    /// milliseconds: [`touches::TOUCH_LIFETIME`], lowered by tests (#478).
+    touch_lifetime: AtomicU64,
 }
 
 impl std::fmt::Debug for Identities {
@@ -997,6 +1001,7 @@ impl Identities {
             passkeys: passkeys::Passkeys::default(),
             approvals: approvals::Approvals::default(),
             requests: requests::Requests::default(),
+            touch_lifetime: AtomicU64::new(touches::millis(touches::TOUCH_LIFETIME)),
         })
     }
 

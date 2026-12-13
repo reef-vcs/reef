@@ -204,10 +204,10 @@ impl Advise for WebError {
                     "Through the web UI a person gives back only their own takeover, naming no workspace; use the CLI for anything else."
                 }
                 "undo" => {
-                    "Through the web UI an undo names no workspace and carries a passkey touch over the operation (`presence`); run `reef undo <op>` in a terminal for anything else."
+                    "Through the web UI an undo names no workspace and carries a passkey touch over the operation (`presence`) and the 32-byte `challenge` StartUndo gave this page; run `reef undo <op>` in a terminal for anything else."
                 }
                 "revert" => {
-                    "Through the web UI a revert is a person's, proposed at once, at the destination head the page showed (`expected_destination_commit`), with a passkey touch; run `reef revert` in a terminal for anything else."
+                    "Through the web UI a revert is a person's, proposed at once, at the destination head the page showed (`expected_destination_commit`), with a passkey touch over the 32-byte `challenge` StartRevert gave this page; run `reef revert` in a terminal for anything else."
                 }
                 _ => {
                     "The web UI allows this write only under its rule in web/rules.rs; use the CLI."

@@ -1,12 +1,12 @@
-// Undo from the activity feed (R3.47): which operations the daemon never
-// undoes, in words, so a page never spends a touch on a refusal; the read of
-// the later work an undo was refused for; and the call itself, one passkey
-// touch over the repository and the operation, then one UndoOperation. The
-// daemon stays the judge of every case.
+// Undo from the activity feed (R3.47, #478): which operations the daemon
+// never undoes, in words, so a page never spends a touch on a refusal; the
+// read of the later work an undo was refused for; and the calls themselves:
+// StartUndo for the daemon's one-use challenge, one passkey touch over it,
+// then one UndoOperation with the challenge. The daemon stays the judge of
+// every case.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { client, type Connection } from "../api/connection";
 import type { ReefError } from "../api/errors";
-import { IdentityService, type Identity } from "../gen/reef/api/v1/identity_pb";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import {
   OperationKind,
@@ -15,8 +15,7 @@ import {
   type Operation,
   type UndoOperationResponse,
 } from "../gen/reef/api/v1/operations_pb";
-import { undoChallenge } from "../sign/key";
-import { assert, atThisPage, pageRpId, Refused } from "../sign/passkey";
+import { assert, expiresIn } from "../sign/passkey";
 
 /** The daemon's reason for an operation later work changed again. */
 export const OPERATION_SUPERSEDED = "OPERATION_SUPERSEDED";
@@ -108,31 +107,34 @@ export function laterRequest(
 
 export type UndoStep = "touching" | "sending";
 
-/** One touch, then one UndoOperation; resolves to the daemon's answer. */
+/**
+ * StartUndo's one-use challenge, one touch over it, then one UndoOperation
+ * carrying it (#478); resolves to the daemon's answer.
+ */
 export async function runUndo(
   connection: Connection,
-  facts: { operation: Operation; identity: Identity },
+  facts: { operation: Operation },
   step: (step: UndoStep) => void,
 ): Promise<UndoOperationResponse> {
-  const { operation, identity } = facts;
+  const { operation } = facts;
   step("touching");
-  const { passkeys } = await client(connection, IdentityService).listPasskeys({
-    identity: identity.id,
-  });
-  // Only this page's: a phone's passkey asserts at its own address.
-  const local = atThisPage(passkeys);
-  if (local.length === 0) throw new Refused("Add a passkey first.");
   // The daemon's own spelling of both: the repository's id and the
   // operation's full id, as GetOperation gave them.
+  const started = await client(connection, OperationService).startUndo({
+    repo: operation.repoId,
+    operationId: operation.id,
+  });
   const presence = await assert({
-    challenge: await undoChallenge(operation.repoId, operation.id),
-    rpId: pageRpId(),
-    credentialIds: local.map((passkey) => passkey.credentialId),
+    challenge: started.assertionChallenge,
+    rpId: started.rpId,
+    credentialIds: started.credentialIds,
+    timeout: expiresIn(started.expiresAt),
   });
   step("sending");
   return client(connection, OperationService).undoOperation({
     repo: operation.repoId,
-    operationId: operation.id,
+    operationId: started.operationId,
+    challenge: started.challenge,
     presence,
   });
 }

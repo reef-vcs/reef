@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,9 +34,10 @@ use reef_evidence::webauthn::{
 };
 
 use super::issue::Channel;
+use super::touches::{self, Approves, Starter};
 use super::{Identities, IdentityError, Refusal, audit, new_id};
 use crate::db::{IdentityRow, PasskeyInserted, PasskeyRemover, PasskeyRow, PasskeyUsed};
-use crate::model::Timestamp;
+use crate::model::{RepoId, Timestamp};
 
 /// The RP ID of the web UI's listener, which serves at a name of its run
 /// under it.
@@ -88,23 +90,11 @@ pub const CHALLENGE_LIFETIME: Duration = Duration::from_mins(5);
 /// oldest.
 const MAX_CHALLENGES: usize = 64;
 
-/// The most undo and revert approvals remembered as spent; one more forgets
-/// the oldest.
-const MAX_SPENT_TOUCHES: usize = 4_096;
-
 /// The longest label, in bytes.
 const MAX_LABEL_BYTES: usize = 64;
 
 /// The algorithms a registration offers, in order of preference.
 pub const ALGORITHMS: [Algorithm; 3] = [Algorithm::EdDsa, Algorithm::Es256, Algorithm::Rs256];
-
-/// Who started a registration: a local web UI session, or a paired
-/// device's token (R3.40). Only the same one may finish it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Starter {
-    Web(String),
-    Device(String),
-}
 
 /// A registration challenge in flight.
 #[derive(Debug)]
@@ -114,46 +104,12 @@ struct Started {
     expires: Instant,
 }
 
-/// The passkey state `Identities` holds: registration challenges, the lock
-/// every change to the passkeys takes, and the undo touches spent.
+/// The passkey state `Identities` holds: registration challenges, and the
+/// lock every change to the passkeys takes.
 #[derive(Debug, Default)]
 pub(crate) struct Passkeys {
     challenges: Mutex<HashMap<[u8; 32], Started>>,
     changes: Mutex<()>,
-    spent: Mutex<Spent>,
-}
-
-/// Undo and revert approvals already given by passkeys that keep no sign
-/// count (a synced one reports 0 every time, so the count cannot refuse its
-/// touch sent again), by the SHA-256 of the passkey's id and the write's
-/// challenge (R3.47, S-349, S-355).
-#[derive(Debug, Default)]
-struct Spent {
-    seen: std::collections::HashSet<[u8; 32]>,
-    order: std::collections::VecDeque<[u8; 32]>,
-}
-
-impl Spent {
-    /// Records `touch`; false when it was spent already.
-    fn spend(&mut self, touch: [u8; 32]) -> bool {
-        if !self.seen.insert(touch) {
-            return false;
-        }
-        self.order.push_back(touch);
-        while self.order.len() > MAX_SPENT_TOUCHES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.seen.remove(&oldest);
-            }
-        }
-        true
-    }
-
-    /// Forgets `approval`, spent by a write that then wrote nothing.
-    fn unspend(&mut self, approval: &[u8; 32]) {
-        if self.seen.remove(approval) {
-            self.order.retain(|kept| kept != approval);
-        }
-    }
 }
 
 /// A web write a passkey touch approves (R3.47).
@@ -172,19 +128,19 @@ impl Write {
         }
     }
 
-    /// The terminal's way to do it without a touch.
-    fn terminal(self) -> &'static str {
-        match self {
-            Write::Undo => "run `reef undo <op>`",
-            Write::Revert => "run `reef revert <commit>`",
-        }
-    }
-
     /// The audit line's action.
     fn action(self) -> &'static str {
         match self {
             Write::Undo => "undo",
             Write::Revert => "revert",
+        }
+    }
+
+    /// The RPC, for a refusal that says why a channel cannot touch.
+    fn method(self) -> &'static str {
+        match self {
+            Write::Undo => "UndoOperation",
+            Write::Revert => "RevertChange",
         }
     }
 }
@@ -291,6 +247,22 @@ pub struct Registration {
     pub needs_approval: bool,
 }
 
+/// What `StartUndo` or `StartRevert` issued (#478): the one-use challenge,
+/// when it expires, and what the page signs.
+#[derive(Clone, Debug)]
+pub struct StartedTouch {
+    /// The daemon's 32 bytes; the page sends them back as `challenge`.
+    pub nonce: [u8; 32],
+    /// When it stops being accepted.
+    pub expires: Timestamp,
+    /// The assertion challenge, derived from `nonce`: what the passkey signs.
+    pub assertion_challenge: [u8; 32],
+    /// The page's RP ID.
+    pub rp_id: String,
+    /// The person's live passkeys at that RP ID.
+    pub credential_ids: Vec<Vec<u8>>,
+}
+
 /// What `RegisterPasskey` did.
 #[derive(Debug)]
 pub enum Registered {
@@ -345,6 +317,17 @@ pub(crate) fn invalid(error: AssertionError) -> IdentityError {
         check: error.check.as_str(),
         message: error.message,
     }
+}
+
+/// The 32 bytes of a web write's `challenge`, or
+/// `PASSKEY_ASSERTION_INVALID` (`check` `challenge`) for another length.
+pub(crate) fn challenge_of(challenge: &[u8]) -> Result<[u8; 32], IdentityError> {
+    challenge
+        .try_into()
+        .map_err(|_| IdentityError::PasskeyInvalid {
+            check: "challenge",
+            message: "a challenge is 32 bytes".to_owned(),
+        })
 }
 
 /// `assertion` as `reef_evidence`'s.
@@ -665,69 +648,209 @@ impl Identities {
         Ok(removed)
     }
 
-    /// A web undo's presence (R3.47): a user-verified assertion by a live
-    /// passkey of the default person identity over
-    /// [`webauthn::undo_challenge`] of `repo` and the full `operation`,
-    /// from the web listener's `origin`, once (see `Identities::presence`).
+    /// Starts a web undo's one-use touch (#478): a 32-byte challenge for
+    /// this page, accepted for [`touches::TOUCH_LIFETIME`], recorded in the
+    /// daemon's database by its digest, approving the undo of `operation` by
+    /// its full id. It answers what the passkey signs and which of the
+    /// person's live passkeys this page may use; a person with none here is
+    /// `PASSKEY_REQUIRED`.
+    pub fn start_undo(
+        &self,
+        channel: &Channel,
+        local_origin: &str,
+        repo: RepoId,
+        operation: &str,
+    ) -> Result<StartedTouch, IdentityError> {
+        let (starter, page, identity) = self.touch_page(channel, local_origin, Write::Undo)?;
+        self.start_touch(
+            &starter,
+            &page,
+            &identity,
+            repo,
+            &Approves::Undo {
+                repo: repo.as_hex(),
+                operation: operation.to_owned(),
+            },
+            |nonce| webauthn::undo_challenge(nonce, &repo.as_hex(), operation),
+        )
+    }
+
+    /// Starts a web revert's one-use touch (#478): as
+    /// [`Identities::start_undo`], approving a revert of `commits` onto the
+    /// resolved `destination` at its `head`.
+    pub fn start_revert(
+        &self,
+        channel: &Channel,
+        local_origin: &str,
+        repo: RepoId,
+        (destination, head): (&str, &str),
+        commits: &[String],
+    ) -> Result<StartedTouch, IdentityError> {
+        let (starter, page, identity) = self.touch_page(channel, local_origin, Write::Revert)?;
+        self.start_touch(
+            &starter,
+            &page,
+            &identity,
+            repo,
+            &Approves::Revert {
+                repo: repo.as_hex(),
+                destination: destination.to_owned(),
+                head: head.to_owned(),
+                commits: commits.to_vec(),
+            },
+            |nonce| webauthn::revert_challenge(nonce, &repo.as_hex(), destination, head, commits),
+        )
+    }
+
+    /// The starter, the page, and the default person a web touch is for
+    /// (R3.40, #478): `PASSKEY_NEEDS_WEB` on the socket and
+    /// `PASSKEY_OVER_REMOTE` remotely, a paired device included, and
+    /// `PASSKEY_REQUIRED` when the person has no live passkey at the page.
+    fn touch_page(
+        &self,
+        channel: &Channel,
+        local_origin: &str,
+        write: Write,
+    ) -> Result<(Starter, PageOrigin, IdentityRow), IdentityError> {
+        let starter = Starter::Web(web_only(channel, write.method())?.to_owned());
+        let page = PageOrigin::local(local_origin);
+        let identity = self.person("")?;
+        if self.passkeys_at(&identity.id, &page)?.is_empty() {
+            return Err(IdentityError::PresenceRequired {
+                identity: identity.name,
+                has_passkey: false,
+                what: write.what(),
+            });
+        }
+        Ok((starter, page, identity))
+    }
+
+    /// The challenge `advises` draws is recorded, and what `StartUndo` or
+    /// `StartRevert` answers: the nonce, when it expires, what the passkey
+    /// signs, and the person's live passkeys at the page.
+    fn start_touch(
+        &self,
+        starter: &Starter,
+        page: &PageOrigin,
+        identity: &IdentityRow,
+        repo: RepoId,
+        approves: &Approves,
+        advises: impl FnOnce(&[u8; 32]) -> [u8; 32],
+    ) -> Result<StartedTouch, IdentityError> {
+        let lifetime = Duration::from_millis(self.touch_lifetime.load(Ordering::Relaxed));
+        let (nonce, expires) = touches::issue(
+            &self.db,
+            starter,
+            page,
+            &identity.id,
+            repo,
+            approves,
+            lifetime,
+        )?;
+        Ok(StartedTouch {
+            nonce,
+            expires,
+            assertion_challenge: advises(&nonce),
+            rp_id: page.rp_id.clone(),
+            credential_ids: self
+                .passkeys_at(&identity.id, page)?
+                .into_iter()
+                .map(|row| row.credential_id)
+                .collect(),
+        })
+    }
+
+    /// A web undo's presence (R3.47, #478): a user-verified assertion by a
+    /// live passkey over [`webauthn::undo_challenge`] of the challenge
+    /// `nonce` `StartUndo` issued this page for `repo` and the full
+    /// `operation`, taken once, from the web listener's `origin`, before the
+    /// assertion is checked. The passkey that gave it.
     pub fn verify_undo(
         &self,
-        web_session: &str,
-        origin: &str,
-        repo: &str,
-        operation: &str,
+        channel: &Channel,
+        local_origin: &str,
+        (nonce, repo, operation): (&[u8; 32], &str, &str),
         assertion: Option<&v1::PasskeyAssertion>,
-    ) -> Result<Option<[u8; 32]>, IdentityError> {
+    ) -> Result<PasskeyRow, IdentityError> {
         self.presence(
             Write::Undo,
-            (web_session, origin),
-            &webauthn::undo_challenge(repo, operation),
+            channel,
+            local_origin,
+            nonce,
+            &Approves::Undo {
+                repo: repo.to_owned(),
+                operation: operation.to_owned(),
+            },
+            |nonce| webauthn::undo_challenge(nonce, repo, operation),
             operation,
             assertion,
         )
     }
 
-    /// A web revert's presence (R3.47): a user-verified assertion by a live
-    /// passkey of the default person identity over
-    /// [`webauthn::revert_challenge`] of `repo`, the resolved `destination`,
-    /// its `head` and `commits` in request order, from the web listener's
-    /// `origin`, once (see `Identities::presence`). It approves making and
-    /// proposing the revert, never landing it: it is no sign-off.
+    /// A web revert's presence (R3.47, #478): a user-verified assertion by
+    /// a live passkey over [`webauthn::revert_challenge`] of the challenge
+    /// `nonce` `StartRevert` issued this page for `repo`, the resolved
+    /// `destination`, its `head` and `commits` in request order, taken once,
+    /// from the web listener's `origin`, before the assertion is checked. It
+    /// approves making and proposing the revert, never landing it: it is no
+    /// sign-off.
     pub fn verify_revert(
         &self,
-        (web_session, origin): (&str, &str),
-        repo: &str,
+        channel: &Channel,
+        local_origin: &str,
+        (nonce, repo): (&[u8; 32], &str),
         (destination, head): (&str, &str),
         commits: &[String],
         assertion: Option<&v1::PasskeyAssertion>,
-    ) -> Result<Option<[u8; 32]>, IdentityError> {
+    ) -> Result<PasskeyRow, IdentityError> {
         self.presence(
             Write::Revert,
-            (web_session, origin),
-            &webauthn::revert_challenge(repo, destination, head, commits),
+            channel,
+            local_origin,
+            nonce,
+            &Approves::Revert {
+                repo: repo.to_owned(),
+                destination: destination.to_owned(),
+                head: head.to_owned(),
+                commits: commits.to_vec(),
+            },
+            |nonce| webauthn::revert_challenge(nonce, repo, destination, head, commits),
             &commits.join(","),
             assertion,
         )
     }
 
-    /// A web write's presence: a user-verified assertion by a live passkey
-    /// of the default person identity over `challenge`, from the web
-    /// listener's `origin`, once: a touch sent again is refused by its sign
-    /// count (`counter`), or, for a passkey that keeps none, by the approval
-    /// of this challenge it already gave (`spent`). For such a passkey, the
-    /// approval spent, which [`Identities::unspend`] gives back when the
-    /// write is refused before it writes. `subject` names what it approved,
-    /// for the audit line.
+    /// A web write's presence (#478): `nonce` is the challenge `StartUndo`
+    /// or `StartRevert` issued this page for `approves`, and `derive` makes
+    /// the assertion challenge from it. The challenge is taken first, so the
+    /// first try spends it, right or wrong; then a user-verified assertion
+    /// by a live passkey of the default person identity over that challenge,
+    /// at the page the challenge was issued to, from the web listener's
+    /// `origin`. `subject` names what it approved, for the audit line.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what the take needs, then what the assertion check needs"
+    )]
     fn presence(
         &self,
         write: Write,
-        (web_session, origin): (&str, &str),
-        challenge: &[u8; 32],
+        channel: &Channel,
+        local_origin: &str,
+        nonce: &[u8; 32],
+        approves: &Approves,
+        derive: impl FnOnce(&[u8; 32]) -> [u8; 32],
         subject: &str,
         assertion: Option<&v1::PasskeyAssertion>,
-    ) -> Result<Option<[u8; 32]>, IdentityError> {
+    ) -> Result<PasskeyRow, IdentityError> {
+        let session = web_only(channel, write.method())?;
+        let starter = Starter::Web(session.to_owned());
+        let page = PageOrigin::local(local_origin);
         let identity = self.person("")?;
-        let page = PageOrigin::local(origin);
-        let has_passkey = !self.passkeys_at(&identity.id, &page)?.is_empty();
+        let taken = touches::take(&self.db, &starter, &page, nonce, approves)?;
+        let challenge = derive(&taken.nonce);
+        let has_passkey = !self
+            .passkeys_at(&taken.identity_id, &taken.page)?
+            .is_empty();
         let Some(assertion) = assertion.filter(|_| has_passkey) else {
             return Err(IdentityError::PresenceRequired {
                 identity: identity.name,
@@ -735,50 +858,10 @@ impl Identities {
                 what: write.what(),
             });
         };
-        let (row, _, _) = self.verify_assertion(&identity.id, assertion, challenge, &page)?;
-        // A passkey with no sign count signs the same bytes for every touch
-        // over one challenge, and an ECDSA signature has a second valid
-        // form, so what is spent is the passkey's approval of this
-        // challenge, not the signature.
-        let mut spent = None;
-        if row.sign_count == 0 {
-            let mut approval = ring::digest::Context::new(&ring::digest::SHA256);
-            approval.update(row.id.as_bytes());
-            approval.update(&[0]);
-            approval.update(challenge);
-            let mut key = [0_u8; 32];
-            key.copy_from_slice(approval.finish().as_ref());
-            let fresh = self
-                .passkeys
-                .spent
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .spend(key);
-            if !fresh {
-                return Err(IdentityError::PasskeyInvalid {
-                    check: "spent",
-                    message: format!(
-                        "passkey {} keeps no sign count and approved {} already; {} in a terminal to do it again",
-                        row.id,
-                        write.what(),
-                        write.terminal()
-                    ),
-                });
-            }
-            spent = Some(key);
-        }
-        audit::presence_used(write.action(), &row, web_session, subject);
-        Ok(spent)
-    }
-
-    /// Gives back an approval [`Identities::presence`] spent, when the write
-    /// it approved was refused before it wrote (R3.47).
-    pub(crate) fn unspend(&self, approval: [u8; 32]) {
-        self.passkeys
-            .spent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unspend(&approval);
+        let (row, _, _) =
+            self.verify_assertion(&taken.identity_id, assertion, &challenge, &taken.page)?;
+        audit::presence_used(write.action(), &row, session, subject);
+        Ok(row)
     }
 
     /// `ResetPasskeys`: every live passkey of `named` removed, and every
