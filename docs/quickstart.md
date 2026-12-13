@@ -246,6 +246,18 @@ reef log -r 'change_id(ztxnkruw)'
 
 Abandon the one to drop with `reef abandon <commit id>`; the workspace on it moves to the other.
 
+## A workspace on another's change
+
+A workspace can start on top of another change: `reef ws create --new-on <commit>`, such as a reviewer's workspace on a change an agent pushed. When a write of the change below rewrites it, a snapshot, a describe, an abandon or a rebase, jj rebases the workspace above onto the new commit, and Reef checks the new files out there: what it builds and tests is the change below as it now is.
+
+The moved workspace is told. `reef here` and `reef status` print who moved its change, how many times, and the command that shows what changed under it:
+
+```text
+Base moved: Workspace 36ec39108499b805 (bob@reviewer) moved this change once since 18:49 UTC (last: abandon of change qwkr…, op e1d0…); see what changed under you: reef diff --from 2ff00516… --summary
+```
+
+And `reef here` in the workspace below names who is built on its change, before any edit. The notice ends when the moved workspace's own write moves its change (`reef rebase`, `reef ws move`), when its change is abandoned, or when it is released. Nothing is refused: the move happens either way, and the moved workspace can go on from the new base or rebase off it.
+
 ## Shared dependency stores
 
 Twenty workspaces should not mean twenty `node_modules`. Declare a store in `reef.toml` and commit it; Reef reads `reef.toml` from the commit a workspace starts on, not from disk.

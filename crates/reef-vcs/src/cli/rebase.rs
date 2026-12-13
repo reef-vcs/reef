@@ -210,6 +210,9 @@ impl TextRender for Rebased {
         for note in &self.notes {
             writeln!(w, "{note}")?;
         }
+        for line in super::render::moved_lines(&self.moved_workspaces) {
+            writeln!(w, "{line}")?;
+        }
         for conflict in &self.conflicts {
             let more = conflict.paths_total as usize
                 - conflict.paths.len().min(conflict.paths_total as usize);

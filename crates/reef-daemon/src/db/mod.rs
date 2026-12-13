@@ -32,6 +32,7 @@ use crate::model::{Timestamp, ids::ID_HEX_LEN};
 mod artifacts;
 pub(crate) mod automatic;
 mod base_cache;
+pub(crate) mod base_moves;
 pub(crate) mod batches;
 pub(crate) mod charges;
 pub(crate) mod comments;
@@ -83,6 +84,7 @@ pub use provenance::{
 };
 pub use remote_tokens::{Digest, RemoteTokenRow, TokenScope};
 
+pub use base_moves::BaseMoveRow;
 pub use batches::{BatchFilter, BatchMemberRow, BatchRow, BatchTrialRow, StoredBatch};
 pub use comments::{
     ClaimQuery, CommentEventRow, CommentFilter, CommentRow, HelpColumns, InstructionColumns,
@@ -117,8 +119,9 @@ pub use undo::{UndoDependentRow, UndoRecordRow};
 /// (R3.35), `0040_job_base` (R3.22), `0041_reverts` (R3.47) and
 /// `0044_undo_records` (R3.26; `0042` and `0043` are the sibling tickets'
 /// slots), `0046_evidence_link_base` (#477; `0045` is R3.18's slot) and
-/// `0047_intent_escalation` (R3.29) and `0050_remote_passkeys` (R3.40's
-/// second pull request; `0048` and `0049` are the sibling tickets' slots).
+/// `0047_intent_escalation` (R3.29), `0050_remote_passkeys` (R3.40's
+/// second pull request; `0048` and `0049` are the sibling tickets' slots)
+/// and `0051_base_moves` (#424).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -263,6 +266,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0050_remote_passkeys",
         include_str!("migrations/0050_remote_passkeys.sql"),
+    ),
+    (
+        "0051_base_moves",
+        include_str!("migrations/0051_base_moves.sql"),
     ),
 ];
 
@@ -1062,7 +1069,8 @@ mod tests {
                 "0044_undo_records",
                 "0046_evidence_link_base",
                 "0047_intent_escalation",
-                "0050_remote_passkeys"
+                "0050_remote_passkeys",
+                "0051_base_moves"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1131,7 +1139,8 @@ mod tests {
                 "0044_undo_records",
                 "0046_evidence_link_base",
                 "0047_intent_escalation",
-                "0050_remote_passkeys"
+                "0050_remote_passkeys",
+                "0051_base_moves"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

@@ -13,6 +13,7 @@ package reef.api.v1;
 import "reef/api/v1/changes.proto";
 import "reef/api/v1/operations.proto";
 import "reef/api/v1/options.proto";
+import "reef/api/v1/workspaces.proto";
 
 // Pushing changes to git remotes.
 service GitService {
@@ -202,6 +203,9 @@ message PublishChangeResponse {
   Change change = 5;
   // Sentences for a person, such as why nothing changed.
   repeated string notes = 6;
+  // The workspaces its describe moved, whose changes were built on this one
+  // (#424).
+  repeated MovedWorkspace moved_workspaces = 7;
 }
 
 // Fetch branches from a git remote.

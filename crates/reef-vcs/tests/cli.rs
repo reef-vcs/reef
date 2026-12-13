@@ -3198,3 +3198,155 @@ async fn explain_cli() {
     let both = run(reef(&daemon), &["explain", "lib.py", "--symbol", "f"]).await;
     assert_eq!(both.status.code(), Some(2), "{}", stderr(&both));
 }
+
+/// #424's tests 9: W1 (alice) with `x.txt` = `v1`, described, and W2 (bob)
+/// built on W1's commit, both as CLI paths and ids.
+async fn moved_workspaces(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+) -> (PathBuf, PathBuf, String, String) {
+    use reef_api::v1::{CreateWorkspaceRequest, DescribeChangeRequest, GetWorkspaceRequest};
+    let client = &daemon.client;
+    let mut w1 = client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: "alice@host".to_owned(),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::write(Path::new(&w1.path).join("x.txt"), "v1\n").unwrap();
+    client
+        .snapshot_workspace(&repo.id, &w1.id, "")
+        .await
+        .unwrap();
+    client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            workspace: w1.id.clone(),
+            revision: "@".to_owned(),
+            description: "pushed change".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    w1 = client
+        .get_workspace(GetWorkspaceRequest {
+            workspace: w1.id.clone(),
+            ..GetWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    let w2 = client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: "bob@host".to_owned(),
+            start: Some(reef_api::v1::create_workspace_request::Start::NewOn(
+                w1.commit_id.clone(),
+            )),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::write(Path::new(&w2.path).join("b.txt"), "b\n").unwrap();
+    client
+        .snapshot_workspace(&repo.id, &w2.id, "")
+        .await
+        .unwrap();
+    (
+        PathBuf::from(&w1.path),
+        PathBuf::from(&w2.path),
+        w1.id,
+        w2.id,
+    )
+}
+
+/// #424: `reef here` in the moved workspace names who moved its change, how
+/// often, and the diff that shows what changed under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_prints_who_moved_the_change_below() {
+    let (daemon, repo) = with_repo().await;
+    let (w1, w2, w1_id, _) = moved_workspaces(&daemon, &repo).await;
+    std::fs::write(w1.join("x.txt"), "v2\n").unwrap();
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &w1_id, "")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let here = json(&run(reef_at(&daemon, &w2), &["here"]).await);
+        if here["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("moved this change")
+        {
+            let hint = here["hint"].as_str().unwrap();
+            assert!(hint.contains(&w1_id), "{hint}");
+            assert!(hint.contains("alice@host"), "{hint}");
+            assert!(
+                hint.contains("reef diff --from") && hint.contains("--summary"),
+                "{hint}"
+            );
+            assert_eq!(std::fs::read_to_string(w2.join("x.txt")).unwrap(), "v2\n");
+            // `reef status` prints it as a line.
+            let status = stdout(&run(reef_at(&daemon, &w2), &["-o", "text", "status"]).await);
+            assert!(status.contains("Base moved: Workspace "), "{status}");
+            assert!(status.contains(&w1_id), "{status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "W2's hint: {here}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #424: `reef abandon` names the workspaces it moved, and `reef here` in
+/// the writer names who is built on its change.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandon_prints_the_workspaces_it_moved() {
+    let (daemon, repo) = with_repo().await;
+    let (w1, _, _, w2_id) = moved_workspaces(&daemon, &repo).await;
+    let output = run(reef_at(&daemon, &w1), &["-o", "text", "abandon", "@"]).await;
+    output.clone().assert().success();
+    let text = stderr(&output);
+    assert!(text.contains("moved workspace"), "{text}");
+    assert!(
+        text.contains(&w2_id.chars().take(12).collect::<String>()),
+        "{text}"
+    );
+    assert!(text.contains("bob@host"), "{text}");
+    assert!(text.contains(" from ") && text.contains(" to "), "{text}");
+    // The JSON carries them too.
+    let (daemon, repo) = with_repo().await;
+    let (w1, _, _, w2_id) = moved_workspaces(&daemon, &repo).await;
+    let value = json(&run(reef_at(&daemon, &w1), &["-o", "json", "abandon", "@"]).await);
+    let moved = value["moved_workspaces"].as_array().unwrap();
+    assert_eq!(moved.len(), 1, "{value}");
+    assert_eq!(moved[0]["id"], w2_id.as_str(), "{value}");
+    assert_eq!(moved[0]["owner"], "bob@host");
+    assert!(moved[0]["from_commit_id"].is_string(), "{value}");
+}
+
+/// #424: `reef here` in the writer names who is built on its change, before
+/// any edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_prints_who_is_built_on_the_change() {
+    let (daemon, repo) = with_repo().await;
+    let (w1, _, _, w2_id) = moved_workspaces(&daemon, &repo).await;
+    let here = json(&run(reef_at(&daemon, &w1), &["here"]).await);
+    let hint = here["hint"].as_str().unwrap();
+    assert!(hint.contains("Built on this change:"), "{hint}");
+    assert!(hint.contains(&w2_id), "{hint}");
+    assert!(hint.contains("bob@host"), "{hint}");
+    assert_eq!(here["workspaces_above"][0]["id"], w2_id.as_str());
+    // `reef status` prints who is built on it as a line.
+    let status = stdout(&run(reef_at(&daemon, &w1), &["-o", "text", "status"]).await);
+    assert!(status.contains("Built on by: "), "{status}");
+    assert!(status.contains(&w2_id), "{status}");
+}

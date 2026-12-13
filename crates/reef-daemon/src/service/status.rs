@@ -131,6 +131,7 @@ impl StatusService for StatusHandler {
             Some(snapshot_first(state, &target, target.workspace.is_some(), arrived, agent).await?)
         };
         let head = state.reads.current(&target.handle).await.map_err(status)?;
+        let above_head = Arc::clone(&head);
         let reads = Arc::clone(&state.reads);
         let (stop, _guard) = state.reads.stop();
         let read_target = target.clone();
@@ -356,6 +357,12 @@ impl StatusService for StatusHandler {
                 if let Some(workspace) = workspace.as_mut() {
                     (workspace.overlaps, workspace.overlap_count) =
                         crate::overlap::messages(state, target.repo.id, read.overlaps);
+                    // #424: its notice, and who is built on its change.
+                    workspace.base_move = crate::base_moves::of_workspace(state, record.id);
+                    let (above, count) =
+                        crate::base_moves::above(state, &inspected.record, Some(above_head)).await;
+                    workspace.workspaces_above = above;
+                    workspace.workspaces_above_count = count;
                     // R3.26: the change's open undone-operation mark.
                     let only = [record.change_id.clone()];
                     workspace.undone_operation =

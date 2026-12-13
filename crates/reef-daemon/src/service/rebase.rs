@@ -113,6 +113,7 @@ pub(super) async fn rebase_change(
                 fetched,
                 fetch_operation,
                 notes,
+                moved_workspaces: crate::base_moves::messages(&rewritten.moved),
                 ..RebaseChangeResponse::default()
             },
             |response| response.change.as_mut(),
@@ -124,6 +125,7 @@ pub(super) async fn rebase_change(
     response.snapshot = snapshot;
     response.fetched = fetched;
     response.fetch_operation = fetch_operation;
+    response.moved_workspaces = crate::base_moves::messages(&rewritten.moved);
     Ok(Response::new(fit_one_change(response, |response| {
         response.change.as_mut()
     })))

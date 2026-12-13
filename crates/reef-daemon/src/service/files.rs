@@ -299,7 +299,11 @@ impl FileService for FilesHandler {
         crate::lifecycle::messages::fill(&self.state, target.repo.id, change.iter_mut(), None)
             .await;
         Ok(Response::new(fit_one_change(
-            EditFilesResponse { change, operation },
+            EditFilesResponse {
+                change,
+                operation,
+                moved_workspaces: crate::base_moves::messages(&rewritten.moved),
+            },
             |response| response.change.as_mut(),
         )))
     }

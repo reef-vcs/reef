@@ -75,6 +75,18 @@ pub fn rfc3339_millis(millis: i64) -> String {
         .unwrap_or_else(|| format!("{millis}ms"))
 }
 
+/// The time of day an RFC 3339 timestamp names, `18:49` (UTC): a sentence
+/// that says when something started, such as a base move's first (#424).
+/// `None` for text that is not one. Read from the text, since parsing needs
+/// a `time` feature this crate does not turn on.
+pub fn clock_of(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once('T')?;
+    let hour = rest.get(0..2)?;
+    let minute = rest.get(3..5)?;
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(hour) && digits(minute)).then(|| format!("{hour}:{minute}"))
+}
+
 /// A `google.protobuf.Timestamp` as Unix milliseconds.
 pub fn millis_of(time: &prost_types::Timestamp) -> i64 {
     time.seconds
@@ -499,6 +511,120 @@ pub struct Workspace {
     /// on what an undo took back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undone_operation: Option<Box<UndoneOperation>>,
+    /// Another write moved this workspace's change onto a new parent
+    /// (#424): its notice. Absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_move: Option<BaseMove>,
+    /// The other active workspaces built on this workspace's change (#424),
+    /// at most 10, newest first: what editing or abandoning it moves.
+    /// Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workspaces_above: Vec<WorkspaceAbove>,
+    /// Such workspaces, in all; absent when none.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub workspaces_above_count: u32,
+}
+
+/// Another write moved a workspace's change onto a new parent (#424): the
+/// latest such move, and how many since the notice opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct BaseMove {
+    /// The workspace the moving operation was recorded for; absent when it
+    /// named none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_workspace_id: Option<String>,
+    /// That workspace's owner, else the operation's agent; may be empty.
+    /// Untrusted text.
+    pub by_owner: String,
+    /// What moved it: `snapshot`, `describe`, `abandon`, `rebase` or
+    /// `edit`; `null` when the row predates them or is unknown.
+    #[schemars(schema_with = "operation_kind_name_schema_or_null")]
+    pub kind: Option<String>,
+    /// The latest moving operation, full hex.
+    pub operation_id: String,
+    /// The change below whose write moved it, in hex.
+    pub below_change_id: String,
+    /// The same change id in jj's reverse hex.
+    pub below_change_id_reverse_hex: String,
+    /// Its commit before the first move.
+    pub from_commit_id: String,
+    /// Its commit after the latest.
+    pub to_commit_id: String,
+    /// How many moves since the notice opened.
+    pub moves: u32,
+    /// When the notice opened.
+    pub first_at: Option<String>,
+    /// When the latest move was recorded.
+    pub last_at: Option<String>,
+}
+
+impl From<&v1::BaseMove> for BaseMove {
+    fn from(moved: &v1::BaseMove) -> Self {
+        Self {
+            by_workspace_id: text(&moved.by_workspace_id),
+            by_owner: moved.by_owner.clone(),
+            kind: name(operation_kind_name(moved.kind)),
+            operation_id: moved.operation_id.clone(),
+            below_change_id: moved.below_change_id.clone(),
+            below_change_id_reverse_hex: reverse_hex(&moved.below_change_id),
+            from_commit_id: moved.from_commit_id.clone(),
+            to_commit_id: moved.to_commit_id.clone(),
+            moves: moved.moves,
+            first_at: time(moved.first_at.as_ref()),
+            last_at: time(moved.last_at.as_ref()),
+        }
+    }
+}
+
+/// An active workspace built on another workspace's change (#424).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WorkspaceAbove {
+    /// The workspace.
+    pub id: String,
+    /// Its owner, untrusted text.
+    pub owner: String,
+    /// Its working-copy commit, as of its last snapshot or check-out.
+    pub commit_id: String,
+}
+
+impl From<&v1::WorkspaceAbove> for WorkspaceAbove {
+    fn from(above: &v1::WorkspaceAbove) -> Self {
+        Self {
+            id: above.workspace_id.clone(),
+            owner: above.owner.clone(),
+            commit_id: above.commit_id.clone(),
+        }
+    }
+}
+
+/// A workspace a write moved onto a new parent (#424), as the write's
+/// answer names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MovedWorkspace {
+    /// The moved workspace.
+    pub id: String,
+    /// Its owner, untrusted text.
+    pub owner: String,
+    /// Its commit before the write.
+    pub from_commit_id: String,
+    /// And after it.
+    pub to_commit_id: String,
+}
+
+impl From<&v1::MovedWorkspace> for MovedWorkspace {
+    fn from(moved: &v1::MovedWorkspace) -> Self {
+        Self {
+            id: moved.workspace_id.clone(),
+            owner: moved.owner.clone(),
+            from_commit_id: moved.from_commit_id.clone(),
+            to_commit_id: moved.to_commit_id.clone(),
+        }
+    }
+}
+
+/// A write's moved workspaces as its answer's JSON lists them.
+pub fn moved_workspaces(moved: &[v1::MovedWorkspace]) -> Vec<MovedWorkspace> {
+    moved.iter().map(MovedWorkspace::from).collect()
 }
 
 /// Another open change that changes a path a workspace's change changes
@@ -837,6 +963,13 @@ impl From<&v1::Workspace> for Workspace {
                 .undone_operation
                 .as_deref()
                 .map(|undone| Box::new(UndoneOperation::from(undone))),
+            base_move: ws.base_move.as_ref().map(BaseMove::from),
+            workspaces_above: ws
+                .workspaces_above
+                .iter()
+                .map(WorkspaceAbove::from)
+                .collect(),
+            workspaces_above_count: ws.workspaces_above_count,
         }
     }
 }
@@ -4041,6 +4174,9 @@ pub struct Described {
     pub change: Option<Change>,
     /// The operation; `null` when the description was already that.
     pub operation: Option<Operation>,
+    /// The workspaces it moved, whose changes were built on this one
+    /// (#424).
+    pub moved_workspaces: Vec<MovedWorkspace>,
     /// The scope's workspace afterwards; `null` in repository scope.
     pub workspace: Option<Workspace>,
 }
@@ -4054,6 +4190,7 @@ impl Described {
         Self {
             change: response.change.as_ref().map(Change::from),
             operation: operation(response.operation.as_ref()),
+            moved_workspaces: moved_workspaces(&response.moved_workspaces),
             workspace,
         }
     }
@@ -4186,6 +4323,9 @@ pub struct Published {
     pub describe: Option<Operation>,
     /// The change published.
     pub change: Option<Change>,
+    /// The workspaces its describe moved, whose changes were built on this
+    /// one (#424).
+    pub moved_workspaces: Vec<MovedWorkspace>,
     /// The scope's workspace afterwards; `null` in repository scope.
     pub workspace: Option<Workspace>,
     /// Sentences for a person.
@@ -4215,6 +4355,7 @@ impl Published {
             snapshot: operation(response.snapshot.as_ref()),
             describe: operation(response.describe.as_ref()),
             change: response.change.as_ref().map(Change::from),
+            moved_workspaces: moved_workspaces(&response.moved_workspaces),
             workspace,
             notes: response.notes.clone(),
             next,
@@ -4229,6 +4370,9 @@ pub struct Abandoned {
     pub abandoned_commit_id: String,
     /// The operation.
     pub operation: Option<Operation>,
+    /// The workspaces it moved, whose changes were built on this one
+    /// (#424).
+    pub moved_workspaces: Vec<MovedWorkspace>,
     /// The scope's workspace afterwards; `null` in repository scope.
     pub workspace: Option<Workspace>,
 }
@@ -4242,6 +4386,7 @@ impl Abandoned {
         Self {
             abandoned_commit_id: response.abandoned_commit_id.clone(),
             operation: operation(response.operation.as_ref()),
+            moved_workspaces: moved_workspaces(&response.moved_workspaces),
             workspace,
         }
     }
@@ -4354,6 +4499,9 @@ pub struct Edited {
     pub change: Option<Change>,
     /// The operation that recorded the edits.
     pub operation: Option<Operation>,
+    /// The workspaces it moved, whose changes were built on this one
+    /// (#424).
+    pub moved_workspaces: Vec<MovedWorkspace>,
     /// The scope's workspace afterwards; `null` in repository scope.
     pub workspace: Option<Workspace>,
 }
@@ -4364,6 +4512,7 @@ impl Edited {
         Self {
             change: response.change.as_ref().map(Change::from),
             operation: operation(response.operation.as_ref()),
+            moved_workspaces: moved_workspaces(&response.moved_workspaces),
             workspace,
         }
     }
@@ -7014,6 +7163,8 @@ pub struct Rebased {
     pub started_new_change: bool,
     /// Sentences for a person.
     pub notes: Vec<String>,
+    /// The workspaces it moved, other than the one it named (#424).
+    pub moved_workspaces: Vec<MovedWorkspace>,
     /// The scope's workspace afterwards; `null` in repository scope.
     pub workspace: Option<Workspace>,
     /// What to run next: `reef conflict show -r <change>` after a conflict,
@@ -7087,6 +7238,7 @@ impl Rebased {
             up_to_date: response.up_to_date,
             started_new_change: response.started_new_change,
             notes: response.notes.clone(),
+            moved_workspaces: moved_workspaces(&response.moved_workspaces),
             workspace,
             next,
         }

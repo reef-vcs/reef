@@ -574,6 +574,16 @@ No row moved by more than its run-to-run spread. With nothing to find, a status'
 | --- | ---: | ---: | --- |
 | `map_open_changes`: 21 workspaces, 20 overlaps each, warm | 5.46 ms (5.39–5.53) | 5.57 ms (5.49–5.63) | < 50 ms, warm |
 
+**A moved workspace's notice (#424, 2026-12-12).** `index_clean_built_on` is `index_clean` with the same fleet and one more workspace built on this workspace's change, which a snapshot of this one moved, so it carries the notice: a status reads its own `base_move` (one keyed query, empty here) and one `index().is_ancestor` per other active workspace for `workspaces_above`, and never a revset over the graph. Release build on the M2 Max, one run each; the gate is a mean within 5% of `index_clean_open_changes`, the same fleet without the descendant check. Both presets pass it: the mean moved by less than the runs' own spread.
+
+| `status/<preset>/…` | `medium` (10,014 files) | `large` (100,014 files) | Delta, `large` |
+| --- | ---: | ---: | ---: |
+| `index_clean_open_changes`: 20 other workspaces' open changes | 12.381 ms (12.254–12.521) | 12.339 ms (12.177–12.511) | |
+| `index_clean_built_on`: one built on this change, carrying a notice | 12.348 ms (12.261–12.417) | 12.264 ms (12.152–12.400) | −0.61% |
+
+`workspaces_above` costs one index lookup per other active workspace and nothing over the graph, so it stays proportional to the fleet and not to the repository: 21 lookups here, and the mean moved by 0.03 ms (`medium`) and 0.08 ms (`large`), inside each run's own spread.
+
+
 The cost is per workspace, not per file: the two presets differ by 0.1 ms. It does not stay linear past 100 working copies: at the 200-workspace cap it was 2 to 3 s before #515, and the table below records what it is now. The page paces its reads by four times the last one ([ADR 0113](adr/0113-workspace-map.md)). The fixture's trunk is older than an hour, so this row measures the walk's early stop; the one tree diff a new landing costs is covered by `workspace_map::landed_paths_cover_the_last_hour`.
 
 **Overlaps at fleet size (#515, 2026-12-10).** `overlap_cost` grows one repository of active workspaces on `Preset::Small` with `main` two hours back, each workspace writing one file and snapshotting, and times one cold and nine warm `GetWorkspaceMap` reads at 50, 100 and 200 workspaces. Two scenes: "shared", every workspace writes `shared.txt`, so every pair overlaps; "apart", each writes its own file. Release build on the M2 Max. The before column is the probe in [#515's brief](dev-tickets/phase-3/issue-515-overlaps-in-the-inbox.md), run on `main` at `30f532fd`; it was not rerun on this branch, so treat those numbers as that machine's, that day's. The after column is PR 1's head.

@@ -53,7 +53,7 @@ use reef_lib::telemetry::elapsed_ms;
 use tracing::Instrument as _;
 
 use super::create::{import_meta, refresh_for_resolve};
-use super::{Manager, ManagerError, WorkspaceEntry};
+use super::{Manager, ManagerError, MovedWorkspace, WorkspaceEntry, base_moves};
 use crate::db::Db;
 use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
 use crate::repo::{RepoHandle, RepoHead};
@@ -263,6 +263,9 @@ pub struct Rewritten {
     pub rebase: Option<RebaseOutcome>,
     /// For a revert, the commit it made (R3.47).
     pub made: Option<CommitIdHex>,
+    /// The workspaces it moved, other than the one it named: each is told,
+    /// and its notice names this write (#424, ADR 0117 decision 2).
+    pub moved: Vec<MovedWorkspace>,
 }
 
 /// What a rebase planned at step 4 and wrote (#259).
@@ -295,6 +298,10 @@ struct Written {
     started: Vec<(String, CommitIdHex)>,
     rebase: Option<RebaseOutcome>,
     made: Option<CommitIdHex>,
+    /// The change the write is about, for the notices of the workspaces it
+    /// moves (#424): the written change, or an abandon's target, which has
+    /// no change afterwards.
+    below_change: Option<String>,
     /// Working copies before and after.
     before: Vec<WorkingCopy>,
     after: Vec<WorkingCopy>,
@@ -364,6 +371,13 @@ impl Manager {
         let op_agent = agent
             .clone()
             .or_else(|| named.as_ref().map(|entry| entry.record().owner));
+        // Who a moved workspace's notice names: the named workspace's owner,
+        // else the operation's agent (#424).
+        let by_owner = named
+            .as_ref()
+            .map(|entry| entry.record().owner)
+            .or_else(|| op_agent.as_deref().map(owner_of_marked))
+            .unwrap_or_default();
         let handle = self.handle(repo)?;
 
         // 1.
@@ -439,8 +453,19 @@ impl Manager {
 
         // 5.
         self.scheduler.follow_hold_point().await;
-        let moved = self
-            .follow(&order, &locked, &written, agent.as_deref())
+        let (moved, moved_workspaces) = self
+            .follow(
+                &order,
+                &locked,
+                &written,
+                agent.as_deref(),
+                Notice {
+                    repo,
+                    named: workspace,
+                    by_owner: &by_owner,
+                    kind: write.kind(),
+                },
+            )
             .await;
         self.reconcile_divergence(repo, &handle, &moved).await;
         drop(scans);
@@ -464,6 +489,7 @@ impl Manager {
             started: written.started,
             rebase: written.rebase,
             made: written.made,
+            moved: moved_workspaces,
         })
     }
 
@@ -516,19 +542,25 @@ impl Manager {
     /// lets go of it. A
     /// Reef workspace the write moved without locking it (created or moved
     /// meanwhile) is logged; it follows, or carries, at its next snapshot.
-    /// Returns the locked workspaces that moved.
+    ///
+    /// Each workspace the write moved, locked or not, other than the one it
+    /// named and any on the change it wrote, gets the notice that this write
+    /// moved its base (#424, ADR 0117 decisions 2 to 5); an undo and a
+    /// landing record none. Returns the locked workspaces that moved, and
+    /// the ones the answer names.
     async fn follow(
         &self,
         order: &[WorkspaceId],
         locked: &[&Arc<WorkspaceEntry>],
         written: &Written,
         agent: Option<&str>,
-    ) -> BTreeSet<WorkspaceId> {
-        let moved: HashMap<&str, (&WorkingCopy, &WorkingCopy)> =
-            moved_copies(&written.before, &written.after)
-                .into_iter()
-                .map(|(before, after)| (after.workspace.as_str(), (before, after)))
-                .collect();
+        notice: Notice<'_>,
+    ) -> (BTreeSet<WorkspaceId>, Vec<MovedWorkspace>) {
+        let copies = moved_copies(&written.before, &written.after);
+        let moved: HashMap<&str, (&WorkingCopy, &WorkingCopy)> = copies
+            .iter()
+            .map(|(before, after)| (after.workspace.as_str(), (*before, *after)))
+            .collect();
         let locked_names: BTreeSet<String> = locked
             .iter()
             .map(|entry| entry.paths.id.jj_workspace_name())
@@ -572,7 +604,91 @@ impl Manager {
                 tracing::warn!(workspace_id = %id, error = %ErrorChain(&error), "cannot take the rewritten commit now; the workspace adopts it at its next snapshot");
             }
         }
-        followed_ids
+        // After the follows: a snapshot that carried a moved workspace's
+        // edits rewrote its commit again, and the answer names where it is.
+        let moved_workspaces = self.notice(&copies, written, &notice);
+        (followed_ids, moved_workspaces)
+    }
+
+    /// Records the notice of each workspace the write moved, and returns the
+    /// ones it names in its answer (#424): every moved Reef workspace other
+    /// than the named one and any on the change the write is about. A
+    /// named workspace the write moved is cleared instead, as is one whose
+    /// change an abandon abandoned: the write decided its base, or ended
+    /// it. An undo and a landing record nothing.
+    fn notice(
+        &self,
+        copies: &[(&WorkingCopy, &WorkingCopy)],
+        written: &Written,
+        notice: &Notice<'_>,
+    ) -> Vec<MovedWorkspace> {
+        let Notice {
+            repo,
+            named,
+            by_owner,
+            kind,
+        } = *notice;
+        if !matches!(
+            kind,
+            OpKind::Describe | OpKind::Abandon | OpKind::Rebase | OpKind::Edit | OpKind::Transition
+        ) {
+            return Vec::new();
+        }
+        let (Some(operation), Some(below)) =
+            (written.op_id.as_ref(), written.below_change.as_deref())
+        else {
+            return Vec::new();
+        };
+        let mut moved = Vec::new();
+        for (before, after) in copies {
+            let Some(text) = after.workspace.strip_prefix("reef-") else {
+                continue;
+            };
+            let Ok(id) = text.parse::<WorkspaceId>() else {
+                continue;
+            };
+            let owner = self
+                .entry(id)
+                .map(|entry| entry.record().owner)
+                .or_else(|| self.db.workspace(id).ok().map(|record| record.owner))
+                .unwrap_or_default();
+            let own_change = after.change_id.as_str() == below;
+            if Some(id) == named || (kind == OpKind::Abandon && own_change) {
+                // Its own decision about its base, or its change abandoned.
+                base_moves::clear(&self.db, id);
+                continue;
+            }
+            if own_change {
+                // The same change (ADR 0018): not a base move.
+                continue;
+            }
+            let to = self
+                .entry(id)
+                .map(|entry| entry.record().commit_id)
+                .filter(|commit| commit != before.commit_id.as_str())
+                .unwrap_or_else(|| after.commit_id.to_string());
+            base_moves::record(
+                &self.db,
+                &base_moves::BaseMove {
+                    repo,
+                    workspace: id,
+                    by_workspace: named,
+                    by_owner,
+                    kind: kind_of(kind),
+                    operation_id: operation.as_str(),
+                    below_change: below,
+                    from_commit: before.commit_id.as_str(),
+                    to_commit: &to,
+                },
+            );
+            moved.push(MovedWorkspace {
+                id,
+                owner,
+                from_commit_id: before.commit_id.to_string(),
+                to_commit_id: to,
+            });
+        }
+        moved
     }
 
     /// Step 5's marks, read from the head after the follows (whose
@@ -711,6 +827,63 @@ fn check(write: &Write) -> Result<(), ManagerError> {
         | Write::Rebase { .. } => {}
     }
     Ok(())
+}
+
+/// What a write tells the workspaces it moves (#424, ADR 0117 decision 2).
+struct Notice<'a> {
+    /// The repository.
+    repo: RepoId,
+    /// The workspace the write named, whose own decision about its base the
+    /// write is: it is not told.
+    named: Option<WorkspaceId>,
+    /// Who the notice names: the named workspace's owner, else the
+    /// operation's agent.
+    by_owner: &'a str,
+    /// What the write is, not the operation kind a supersede has.
+    kind: OpKind,
+}
+
+/// A write's kind as a notice records it.
+/// Who to name when a write moved a workspace and named no workspace of its
+/// own: the agent, else the remote token's name, else a person on the web.
+/// The operation's agent carries the listener's marks; none reaches a notice.
+fn owner_of_marked(marked: &str) -> String {
+    let oplog::Marked { agent, remote, web } = oplog::unmark(marked);
+    if let Some(agent) = agent {
+        return agent.to_owned();
+    }
+    if let Some(remote) = remote {
+        return remote.name;
+    }
+    if web.is_some() {
+        return "a person on the web".to_owned();
+    }
+    String::new()
+}
+
+fn kind_of(kind: OpKind) -> reef_api::v1::OperationKind {
+    match kind {
+        OpKind::Describe => reef_api::v1::OperationKind::Describe,
+        OpKind::Abandon => reef_api::v1::OperationKind::Abandon,
+        OpKind::Rebase => reef_api::v1::OperationKind::Rebase,
+        OpKind::Edit => reef_api::v1::OperationKind::Edit,
+        OpKind::Transition => reef_api::v1::OperationKind::Transition,
+        OpKind::Snapshot
+        | OpKind::CreateWorkspace
+        | OpKind::ReleaseWorkspace
+        | OpKind::MoveWorkspace
+        | OpKind::Undo
+        | OpKind::ImportRefs
+        | OpKind::Land
+        | OpKind::Batch
+        | OpKind::Comment
+        | OpKind::ConflictAssignment
+        | OpKind::Publish
+        | OpKind::Fetch
+        | OpKind::Revert
+        | OpKind::External
+        | OpKind::Other => reef_api::v1::OperationKind::Unspecified,
+    }
 }
 
 /// `(before, after)` of every working copy whose commit changed.
@@ -1036,6 +1209,7 @@ async fn commit(
         started: Vec::new(),
         rebase: None,
         made: None,
+        below_change: None,
         before,
         after: Vec::new(),
     };
@@ -1076,6 +1250,13 @@ async fn commit(
         Write::Abandon { revision, expected } => {
             let found =
                 resolve_target(head, &repo, (revision, Check::Writable), expected, &target).await?;
+            // Read before the abandon hides the commit (#424).
+            written.below_change = head
+                .repo
+                .change_id_of(&found.commit_id)
+                .await
+                .ok()
+                .map(|change| change.to_string());
             meta.description = format!("{}{}", oplog::ABANDON_PREFIX, found.commit_id);
             let abandoned = head.repo.abandon_commit(&found.commit_id, &meta).await?;
             written.op_id = Some(abandoned.op_id);
@@ -1263,6 +1444,12 @@ async fn commit(
             }
         }
     }
+    if written.below_change.is_none() {
+        written.below_change = written
+            .change
+            .as_ref()
+            .map(|change| change.change_id.to_string());
+    }
     match rewrite::working_copies(&repo).await {
         Ok(after) => {
             if let Some(outcome) = &mut written.rebase {
@@ -1279,4 +1466,21 @@ async fn commit(
         }
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owner_of_marked;
+
+    // The operation's agent carries the listener's marks (`RemoteToken::mark`,
+    // `oplog::mark_web`). A notice names the agent or the token, never the
+    // marks (#424, S-408).
+    #[test]
+    fn a_notices_owner_carries_no_listener_mark() {
+        assert_eq!(owner_of_marked("alice"), "alice");
+        assert_eq!(owner_of_marked("alice\u{1}tok_1\u{1}laptop"), "alice");
+        assert_eq!(owner_of_marked("\u{1}tok_1\u{1}laptop"), "laptop");
+        assert_eq!(owner_of_marked("\u{2}session-1"), "a person on the web");
+        assert_eq!(owner_of_marked(""), "");
+    }
 }

@@ -290,6 +290,10 @@ impl From<WorkspaceView<'_>> for v1::Workspace {
             missing_dependency: None,
             // Set by GetWorkspace and GetStatus (R3.26 PR 2).
             undone_operation: None,
+            // Set by GetWorkspace, GetStatus and ListWorkspaces (#424).
+            base_move: None,
+            workspaces_above: Vec::new(),
+            workspaces_above_count: 0,
         }
     }
 }

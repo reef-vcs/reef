@@ -18,6 +18,7 @@
 //! waits on the base cache's per-tree lock, not on the repository thread.
 
 mod abandoned;
+pub(crate) mod base_moves;
 mod create;
 pub(crate) mod disk;
 mod gc;
@@ -44,6 +45,7 @@ use reef_lib::jj::{
 };
 use reef_lib::spec::SpecError;
 
+pub use base_moves::MovedWorkspace;
 pub use create::ROOT_CHECKOUT;
 pub(crate) use create::{import_meta, refresh_for_resolve};
 pub use gc::JjStep;

@@ -116,6 +116,7 @@ impl GitService for GitHandler {
         let mut revision = request.revision.clone();
         let mut expected = request.expected_commit_id.clone();
         let mut describe = None;
+        let mut moved = Vec::new();
         let mut dry_description = None;
         if describing && request.dry_run {
             if !request.description.trim().is_empty() {
@@ -138,6 +139,7 @@ impl GitService for GitHandler {
             )
             .await?;
             describe = operation;
+            moved.clone_from(&rewritten.moved);
             // The plan resolves the described commit by id: a describe
             // hides the commit a commit-id revision named.
             if let Some(info) = &rewritten.change {
@@ -268,6 +270,7 @@ impl GitService for GitHandler {
                 describe,
                 change,
                 notes,
+                moved_workspaces: crate::base_moves::messages(&moved),
             },
             |response| response.change.as_mut(),
         )))

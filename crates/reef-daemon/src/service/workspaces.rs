@@ -575,6 +575,7 @@ impl WorkspaceService for WorkspacesService {
             |(record, _)| newest_first(record.created_at.0, &record.id.as_hex()),
         );
         let mut workspaces = listed(&self.state, repo, &rows)?;
+        crate::base_moves::attach(&self.state, &mut workspaces);
         attach_provenance(&self.state, &mut workspaces).await?;
         let records: Vec<WorkspaceRecord> = rows.iter().map(|(record, _)| record.clone()).collect();
         attach_disk(&self.state, repo, &records, &mut workspaces);
@@ -685,6 +686,12 @@ impl WorkspaceService for WorkspacesService {
                 workspace.missing_dependency = stepped.missing_dependency.map(Box::new);
                 workspace.undone_operation = stepped.undone_operation.map(Box::new);
             }
+            // #424: its notice, and who is built on its change.
+            workspace.base_move = crate::base_moves::of_workspace(&self.state, inspected.record.id);
+            let (above, count) =
+                crate::base_moves::above(&self.state, &inspected.record, None).await;
+            workspace.workspaces_above = above;
+            workspace.workspaces_above_count = count;
         }
         Ok(Response::new(GetWorkspaceResponse {
             workspace: workspace.pop(),
