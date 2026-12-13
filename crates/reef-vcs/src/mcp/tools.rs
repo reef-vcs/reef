@@ -599,6 +599,10 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "a web page's one-use passkey challenge; an agent reverts without a touch",
     ),
     (
+        "/reef.api.v1.OperationService/PlanUndo",
+        "the web UI's dry run, judging the caller as a web undo does; an agent's undo returns the same refusal",
+    ),
+    (
         "/reef.api.v1.OperationService/StartUndo",
         "a web page's one-use passkey challenge; an agent undoes without a touch",
     ),

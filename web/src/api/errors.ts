@@ -1,7 +1,7 @@
 // The daemon's errors as the app shows them: the message, and the
 // `ErrorDetail`'s hint and `next` commands (ADR 0029 decision 14).
 import { Code, ConnectError } from "@connectrpc/connect";
-import { ErrorDetailSchema, ErrorKind } from "../gen/reef/api/v1/error_pb";
+import { ErrorDetailSchema, ErrorKind, type ErrorDetail } from "../gen/reef/api/v1/error_pb";
 
 export interface ReefError {
   code: Code;
@@ -43,6 +43,35 @@ export function reefError(error: unknown): ReefError {
     hint: detail?.hint ?? "",
     next: detail?.next ?? [],
     metadata: { ...detail?.metadata },
+  };
+}
+
+/** The code an `ErrorKind` travels as (ADR 0029's table). */
+const CODE_OF_KIND: Partial<Record<ErrorKind, Code>> = {
+  [ErrorKind.NOT_FOUND]: Code.NotFound,
+  [ErrorKind.ALREADY_EXISTS]: Code.AlreadyExists,
+  [ErrorKind.INVALID_ARGUMENT]: Code.InvalidArgument,
+  [ErrorKind.CONFLICT]: Code.FailedPrecondition,
+  [ErrorKind.UNAVAILABLE]: Code.Unavailable,
+  [ErrorKind.PERMISSION_DENIED]: Code.PermissionDenied,
+  [ErrorKind.IO]: Code.Internal,
+  [ErrorKind.INTERNAL]: Code.Internal,
+  [ErrorKind.UNSUPPORTED]: Code.Unimplemented,
+};
+
+/**
+ * A `ReefError` for a refusal a read answered as data, such as `PlanUndo`'s
+ * (#480), so one set of words serves a plan and a write's answer.
+ */
+export function refusalError(detail: ErrorDetail): ReefError {
+  return {
+    code: CODE_OF_KIND[detail.kind] ?? Code.Unknown,
+    kind: kindName(detail.kind),
+    reason: detail.reason,
+    message: detail.chain.join(": "),
+    hint: detail.hint,
+    next: detail.next,
+    metadata: { ...detail.metadata },
   };
 }
 

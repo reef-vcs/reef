@@ -3,20 +3,23 @@
 // over the daemon's challenge and one call, a start that finds no passkey,
 // nothing to undo, later work listed, operations never undone, one a
 // destination holds, a cancelled prompt, and the places that only read.
-import { create } from "@bufbuild/protobuf";
+import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import { DEVICE_READS } from "../device";
 import { NO_SUPPORT } from "../sign/passkey";
 import { ChangeTransitionSchema } from "../gen/reef/api/v1/lifecycle_pb";
+import { ErrorDetailSchema, ErrorKind } from "../gen/reef/api/v1/error_pb";
 import {
   OperationEffectsSchema,
   OperationKind,
   OperationSchema,
+  PlanUndoResponseSchema,
   UndoOperationResponseSchema,
   UndoneDependentSchema,
   type Operation,
+  type PlanUndoResponse,
 } from "../gen/reef/api/v1/operations_pb";
 import { OperationStore } from "../live/operations";
 import type { Live } from "../live/share";
@@ -110,6 +113,12 @@ async function settled() {
 const withPasskey = (oplog: FakeOplog) => {
   oplog.passkeys = [passkey(oplog.identity, "MacBook Touch ID", 1)];
 };
+
+/** What `PlanUndo` answers: a refusal detail, as the daemon sends it. */
+const refuses = (init: MessageInitShape<typeof ErrorDetailSchema>): PlanUndoResponse =>
+  create(PlanUndoResponseSchema, {
+    refusal: create(ErrorDetailSchema, { kind: ErrorKind.INVALID_ARGUMENT, ...init }),
+  });
 
 describe("Undo", () => {
   it("no passkey", async () => {
@@ -296,6 +305,83 @@ describe("Undo", () => {
       ),
     ).toBeTruthy();
     expect(undoButton()).toBeNull();
+  });
+
+  it("the plan hides Undo for a landing", async () => {
+    const authenticator = installAuthenticator();
+    const { oplog } = await setup((oplog) => {
+      withPasskey(oplog);
+      oplog.plan = refuses({
+        reason: "OPERATION_NOT_UNDOABLE",
+        metadata: { bookmark: "main", moved_off: "false" },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        within(pane()).getByText(/^Not undone from here: It would take back what landed on main/),
+      ).toBeTruthy();
+    });
+    expect(undoButton()).toBeNull();
+    expect(authenticator.gets).toHaveLength(0);
+    expect(oplog.undoCalls).toHaveLength(0);
+    expect(oplog.planUndoCalls).toHaveLength(1);
+    cleanup();
+    await setup((oplog) => {
+      withPasskey(oplog);
+      oplog.plan = refuses({
+        reason: "OPERATION_NOT_UNDOABLE",
+        metadata: { bookmark: "release", moved_off: "true" },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        within(pane()).getByText(
+          /^Not undone from here: release no longer holds what this operation made/,
+        ),
+      ).toBeTruthy();
+    });
+    expect(undoButton()).toBeNull();
+    expect(authenticator.gets).toHaveLength(0);
+  });
+
+  it("later work is listed before any touch", async () => {
+    const authenticator = installAuthenticator();
+    const { oplog, ops } = await setup((oplog, ops) => {
+      withPasskey(oplog);
+      ops[0]!.effects = create(OperationEffectsSchema, {
+        changes: [{ changeId: "c1".padEnd(32, "0") }],
+      });
+      oplog.plan = refuses({ reason: "OPERATION_SUPERSEDED" });
+    });
+    await waitFor(() => {
+      expect(within(pane()).getByText(/^Later operations changed what it did\./)).toBeTruthy();
+    });
+    const later = await waitFor(() => {
+      const found = oplog.listCalls.find((call) => call.filter?.changes.length);
+      expect(found).toBeDefined();
+      return found;
+    });
+    expect(later?.filter?.changes).toEqual(["c1".padEnd(32, "0")]);
+    expect(
+      within(pane())
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    ).toContain(`/repos/${REPO}/activity?op=${ops[1]!.id}`);
+    expect(undoButton()).toBeNull();
+    expect(authenticator.gets).toHaveLength(0);
+    expect(oplog.undoCalls).toHaveLength(0);
+  });
+
+  it("a failed plan offers Undo", async () => {
+    installAuthenticator();
+    const { oplog } = await setup((oplog) => {
+      withPasskey(oplog);
+      oplog.plan = daemonError(Code.Unavailable, { hint: "not now" });
+    });
+    await waitFor(() => {
+      expect(undoButton()).toBeTruthy();
+    });
+    expect(oplog.planUndoCalls).toHaveLength(1);
   });
 
   it("a cancelled prompt", async () => {

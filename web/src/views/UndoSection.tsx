@@ -1,12 +1,13 @@
-// The activity pane's Undo (R3.47): one passkey touch over the repository and
-// the selected operation, then one UndoOperation naming no workspace. An
-// operation the daemon never undoes says why instead of offering a button;
-// one that later work changed again lists that work, to undo first; one a
-// destination's history holds says so once the daemon refuses it, and the
-// button goes.
-import { useEffect, useState } from "react";
+// The activity pane's Undo (R3.47, #480): one passkey touch over the
+// repository and the selected operation, then one UndoOperation naming no
+// workspace. An operation the daemon never undoes says why instead of
+// offering a button; PlanUndo is read as the pane opens, so a refusal the
+// daemon alone can judge costs no touch; one that later work changed again
+// lists that work, to undo first; one a destination's history holds says so
+// before the button appears.
+import { useEffect, useRef, useState } from "react";
 import { client, type Connection } from "../api/connection";
-import { isSessionInvalid, reefError, type ReefError } from "../api/errors";
+import { isSessionInvalid, reefError, refusalError, type ReefError } from "../api/errors";
 import { device, DEVICE_READS } from "../device";
 import {
   OperationService,
@@ -29,6 +30,7 @@ import {
   landedRefusal,
   laterRequest,
   OPERATION_SUPERSEDED,
+  planWords,
   runUndo,
   undoRefusal,
   type UndoStep,
@@ -44,6 +46,9 @@ const STEP_WORDS: Record<UndoStep, string> = {
   touching: "Touch your passkey to undo it.",
   sending: "Undoing it.",
 };
+
+const IDLE_WORDS =
+  "Undo reverts what this operation did, now: what it created goes, what it hid comes back, and the bookmarks and working copies it moved go back. Later operations stay. Workspaces it moves are snapshotted first, and edits made since are kept.";
 
 /** The later operations a refused undo names, read once. */
 function Later({
@@ -123,6 +128,39 @@ export function UndoSection({
   const signer = useSigner(connection, onSessionInvalid);
   const [state, setState] = useState<State>({ kind: "idle" });
   const refusal = undoRefusal(operation);
+  // #480: the daemon's dry run, once, as the pane opens, after every case
+  // that needs no read. `undefined` while it reads; `null` when there is
+  // nothing to refuse, or the read failed (the undo is judged when sent).
+  const needsRead =
+    !refusal && !device() && hasPasskeySupport() && signer.kind === "loaded" && signer.passkeys > 0;
+  const [plan, setPlan] = useState<ReefError | null | undefined>(undefined);
+  const asked = useRef(false);
+  useEffect(() => {
+    if (!needsRead || asked.current) return;
+    asked.current = true;
+    const controller = new AbortController();
+    let current = true;
+    client(connection, OperationService)
+      .planUndo(
+        { repo: operation.repoId, operationId: operation.id },
+        { signal: controller.signal },
+      )
+      .then(
+        (response) => {
+          if (current) setPlan(response.refusal ? refusalError(response.refusal) : null);
+        },
+        (thrown: unknown) => {
+          const error = reefError(thrown);
+          if (isSessionInvalid(error)) onSessionInvalid();
+          else if (current) setPlan(null);
+        },
+      );
+    return () => {
+      current = false;
+      controller.abort();
+    };
+  }, [needsRead, connection, operation, onSessionInvalid]);
+  const view = planWords(plan ?? null);
   const landed =
     state.kind === "failed" && state.failure.kind === "daemon"
       ? landedRefusal(state.failure.error)
@@ -162,6 +200,26 @@ export function UndoSection({
     body = <ErrorView error={signer.error} />;
   } else if (signer.passkeys === 0 || startNeedsPasskey) {
     body = noPasskey;
+  } else if (state.kind === "idle" && plan === undefined) {
+    // Reading the plan: the idle words, and no button until it answers.
+    body = <p className="secondary">{IDLE_WORDS}</p>;
+  } else if (state.kind === "idle" && view.kind === "refused") {
+    body = <p className="secondary">Not undone from here: {view.words}</p>;
+  } else if (state.kind === "idle" && view.kind === "later") {
+    body = (
+      <>
+        <p className="error">
+          Later operations changed what it did. Undo them first, newest first:
+        </p>
+        <Later
+          connection={connection}
+          repo={repo}
+          at={at}
+          operation={operation}
+          onSessionInvalid={onSessionInvalid}
+        />
+      </>
+    );
   } else {
     const busy = state.kind === "busy";
     const start = async () => {
@@ -202,13 +260,7 @@ export function UndoSection({
       const superseded = failed?.kind === "daemon" && failed.error.reason === OPERATION_SUPERSEDED;
       body = (
         <>
-          {state.kind === "idle" && (
-            <p className="secondary">
-              Undo reverts what this operation did, now: what it created goes, what it hid comes
-              back, and the bookmarks and working copies it moved go back. Later operations stay.
-              Workspaces it moves are snapshotted first, and edits made since are kept.
-            </p>
-          )}
+          {state.kind === "idle" && <p className="secondary">{IDLE_WORDS}</p>}
           {state.kind === "busy" && <p role="status">{STEP_WORDS[state.step]}</p>}
           {superseded && (
             <>

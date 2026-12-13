@@ -19,6 +19,7 @@ package reef.api.v1;
 import "google/protobuf/timestamp.proto";
 import "reef/api/v1/assignments.proto";
 import "reef/api/v1/comment_event.proto";
+import "reef/api/v1/error.proto";
 import "reef/api/v1/identity.proto";
 import "reef/api/v1/lifecycle.proto";
 import "reef/api/v1/options.proto";
@@ -64,6 +65,14 @@ service OperationService {
   // `repo_id`) when a walk from `operation_id` reaches operations garbage
   // collection removed.
   rpc GetOperation(GetOperationRequest) returns (GetOperationResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // What UndoOperation would refuse for this caller before it writes (#480),
+  // as data: the dry run the web UI's activity pane reads before it offers
+  // Undo. Writes nothing and takes no touch. Not judged: a workspace snapshot
+  // failing, and more than 256 dependents. Errors: as for GetOperation.
+  rpc PlanUndo(PlanUndoRequest) returns (PlanUndoResponse) {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = NO_SIDE_EFFECTS;
   }
@@ -132,7 +141,9 @@ service OperationService {
   // root operation, a merge of concurrent operations, one that adds or
   // forgets a workspace (create, release), a workspace move (move it back
   // instead), one that changed git refs or git's HEAD, and one that would
-  // take a landing back (R3.47), with metadata `bookmark` and `commit_id`:
+  // take a landing back (R3.47), with metadata `bookmark`, `commit_id` and
+  // `moved_off` (which is `"true"` when only a recorded landed head holds
+  // the commit, #480):
   // it made a commit now in the history of `trunk()`'s bookmark or of a
   // bookmark something landed or is queued to land on (any side, local or
   // on a git remote, whether or not ahead), or under a destination head a
@@ -492,6 +503,25 @@ message GetOperationRequest {
 message GetOperationResponse {
   // The operation, with its effects.
   Operation operation = 1;
+}
+
+// The dry run of an undo (#480).
+message PlanUndoRequest {
+  // The repository.
+  string repo = 1;
+  // The operation to undo, as an id or unique prefix.
+  string operation_id = 2;
+}
+
+// What an undo would say before it writes.
+message PlanUndoResponse {
+  // The full id the undo would undo.
+  string operation_id = 1;
+  // Unset when the undo would be tried. Otherwise the refusal UndoOperation
+  // returns: reason OPERATION_NOT_UNDOABLE (with `bookmark`, `commit_id`,
+  // `moved_off` for a landing), OPERATION_SUPERSEDED, OPERATION_NOT_IN_HISTORY
+  // or OPERATION_NOT_OWNED, with its metadata, message chain and hint.
+  ErrorDetail refusal = 2;
 }
 
 // Undo one operation.

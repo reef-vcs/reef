@@ -589,7 +589,7 @@ fn state_of_row(row: Option<&LifecycleRow>) -> LifecycleState {
 
 /// A transition about to be recorded: its row (pending) and the attribute's
 /// record of it.
-struct Planned {
+pub(crate) struct Planned {
     row: TransitionRow,
     /// Who the change's proposal belongs to afterwards, when this
     /// transition restores it (an undo); `None` to follow [`update_for`]'s
@@ -1653,24 +1653,22 @@ pub async fn undo(
     .map_err(|_| LifecycleError::Thread(RepoThreadError::Panicked { id: repo }))?
 }
 
+/// The inverse transition each row of `op_id` would record, after every
+/// refusal an undo of a lifecycle operation makes before it writes: not in
+/// this daemon's records, an observed or landing transition, one the change
+/// has moved past, and a restore to `queued`. [`undo`] records what it
+/// returns; `PlanUndo` (#480) runs it and writes nothing.
 #[expect(
     clippy::too_many_lines,
     reason = "the checks per transition, then the inverse rows"
 )]
-#[tracing::instrument(skip_all, fields(repo = %repo, op_id = %op_id))]
-async fn undo_inner(
+pub(crate) fn plan_rows(
     state: &AppState,
     repo: RepoId,
-    workspace: Option<&WorkspaceRecord>,
-    (agent, remote): (Option<String>, Option<(String, String)>),
-    (op_id, view): (&OperationIdHex, bool),
+    op_id: &OperationIdHex,
+    (agent, remote): (Option<&str>, Option<&(String, String)>),
     actor: Actor,
-    undo_attr: oplog::UndoAttr,
-) -> Result<UndoOutcome, LifecycleError> {
-    let create_lock = state.manager.repo_lock(repo);
-    let shared = Arc::new(create_lock.read_owned().await);
-    let lifecycle_lock = state.lifecycle.lock(repo);
-    let _held = lifecycle_lock.lock().await;
+) -> Result<Vec<Planned>, LifecycleError> {
     let refuse = |why| {
         LifecycleError::Undo(UndoError::NotUndoable {
             op: op_id.clone(),
@@ -1683,7 +1681,7 @@ async fn undo_inner(
             "its lifecycle transitions are not in this daemon's records",
         ));
     }
-    let (unmarked, remote_name, web) = caller_parts(agent.as_deref());
+    let (unmarked, remote_name, web) = caller_parts(agent);
     let mut planned = Vec::with_capacity(rows.len());
     for row in &rows {
         if row.cause == TransitionCause::Observed.as_str() {
@@ -1763,9 +1761,8 @@ async fn undo_inner(
                 identity_id: None,
                 identity_name: None,
                 session_id: None,
-                remote_token: remote.as_ref().map(|(id, _)| id.clone()),
+                remote_token: remote.map(|(id, _)| id.clone()),
                 remote_token_name: remote
-                    .as_ref()
                     .map(|(_, name)| name.clone())
                     .or_else(|| remote_name.clone()),
                 created_at: Timestamp::now(),
@@ -1776,6 +1773,30 @@ async fn undo_inner(
             },
         });
     }
+    Ok(planned)
+}
+
+#[tracing::instrument(skip_all, fields(repo = %repo, op_id = %op_id))]
+async fn undo_inner(
+    state: &AppState,
+    repo: RepoId,
+    workspace: Option<&WorkspaceRecord>,
+    (agent, remote): (Option<String>, Option<(String, String)>),
+    (op_id, view): (&OperationIdHex, bool),
+    actor: Actor,
+    undo_attr: oplog::UndoAttr,
+) -> Result<UndoOutcome, LifecycleError> {
+    let create_lock = state.manager.repo_lock(repo);
+    let shared = Arc::new(create_lock.read_owned().await);
+    let lifecycle_lock = state.lifecycle.lock(repo);
+    let _held = lifecycle_lock.lock().await;
+    let planned = plan_rows(
+        state,
+        repo,
+        op_id,
+        (agent.as_deref(), remote.as_ref()),
+        actor,
+    )?;
     let agent = agent.or_else(|| workspace.map(|record| record.owner.clone()));
     if view {
         let request = WriteRequest {

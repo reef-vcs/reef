@@ -1357,6 +1357,176 @@ async fn revert_never_moves_a_landed_history() {
     );
 }
 
+// 20. `check_revert` (#480) refuses what `revert_operation` refuses, over
+// the scenes of the `revert_*` tests, and writes no operation.
+#[tokio::test]
+async fn check_revert_refuses_what_revert_refuses() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    bookmark(&mut tx, "main", &base);
+    fx.commit(tx, "setup").await;
+
+    // Each scene: the plan and the undo refuse the same kind, and the plan
+    // writes nothing.
+    let same = async |fx: &mut Fixture, op: &OperationIdHex, landings: &Landings| {
+        let before = fx.op();
+        let checked = undo::check_revert(&fx.head(), op, false, landings).await;
+        assert_eq!(fx.op(), before, "check_revert wrote an operation");
+        let reverted = fx
+            .repo
+            .revert_operation(op, &meta(OpKind::Undo), landings)
+            .await;
+        let kind = |error: &UndoError| error.kind();
+        assert_eq!(
+            checked.as_ref().err().map(kind),
+            reverted.as_ref().err().map(kind),
+            "{op}: the plan {checked:?}, the undo {reverted:?}"
+        );
+        assert!(
+            reverted.is_err(),
+            "{op} was reverted, not refused: {reverted:?}"
+        );
+    };
+
+    // The root operation.
+    let root: OperationIdHex = fx
+        .head()
+        .op_store()
+        .root_operation_id()
+        .hex()
+        .parse()
+        .unwrap();
+    same(&mut fx, &root, &Landings::default()).await;
+
+    // Written and never published.
+    let mut tx = fx.tx();
+    new_commit(&mut tx, &[], &[("u", "1")], "unpublished").await;
+    let unpublished = tx.write("unpublished").await.unwrap();
+    let unpublished: OperationIdHex = unpublished.operation().id().hex().parse().unwrap();
+    same(&mut fx, &unpublished, &Landings::default()).await;
+
+    // A commit it made is on `main` now.
+    let mut tx = fx.tx();
+    let landed = new_commit(&mut tx, &[&base], &[("a", "1"), ("l", "1")], "landed").await;
+    let landed_op = fx.commit(tx, "make landed").await;
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &landed);
+    fx.commit(tx, "land it").await;
+    same(&mut fx, &landed_op, &Landings::default()).await;
+
+    // It moved a protected bookmark onto a commit not under where it was.
+    let mut tx = fx.tx();
+    let on = new_commit(&mut tx, &[&base], &[("a", "1"), ("b", "1")], "b").await;
+    let on_op = fx.commit(tx, "make b").await;
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &on);
+    fx.commit(tx, "set main to b").await;
+    same(&mut fx, &on_op, &Landings::default()).await;
+
+    // Something it changed changed again since.
+    let mut tx = fx.tx();
+    let c = new_commit(&mut tx, &[&base], &[("c", "1")], "c").await;
+    fx.commit(tx, "make c").await;
+    let first = fx.describe(&c, "one").await.unwrap();
+    let c1 = fx.get(&first.commit_id).await;
+    fx.describe(&c1, "two").await.unwrap();
+    same(&mut fx, &first.op_id, &Landings::default()).await;
+
+    // A review branch's commit is undone, and its plan is quiet too.
+    let mut tx = fx.tx();
+    let review = new_commit(&mut tx, &[&base], &[("r", "1")], "review").await;
+    let review_op = fx.commit(tx, "make review").await;
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "review", &review);
+    fx.commit(tx, "mark review").await;
+    let before = fx.op();
+    let plan = undo::check_revert(&fx.head(), &review_op, false, &Landings::default())
+        .await
+        .unwrap();
+    assert!(plan.workspaces.is_empty(), "{plan:?}");
+    assert_eq!(fx.op(), before, "check_revert wrote an operation");
+}
+
+// 21. #480: a landing a person took back by hand still blocks the undo, and
+// the refusal says the bookmark no longer holds the commit.
+#[tokio::test]
+async fn a_landing_taken_back_by_hand_is_moved_off() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    bookmark(&mut tx, "main", &base);
+    fx.commit(tx, "setup").await;
+    let mut tx = fx.tx();
+    let made = new_commit(&mut tx, &[&base], &[("a", "1"), ("l", "1")], "landed").await;
+    let op = fx.commit(tx, "make it").await;
+    let landings = Landings {
+        destinations: vec!["main".to_owned()],
+        landed: vec![("main".to_owned(), hex(&made))],
+    };
+
+    // `main` still holds it: the landing is where it landed.
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &made);
+    fx.commit(tx, "land it").await;
+    let error = undo::check_revert(&fx.head(), &op, false, &landings)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UndoError::Landed {
+                moved_off: false,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+
+    // Moved back by hand: only the recorded landed head holds it.
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &base);
+    fx.commit(tx, "move it back").await;
+    for error in [
+        undo::check_revert(&fx.head(), &op, false, &landings)
+            .await
+            .unwrap_err(),
+        fx.repo
+            .revert_operation(&op, &meta(OpKind::Undo), &landings)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, UndoError::Landed { moved_off: true, bookmark, .. } if bookmark == "main"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "operation {op} cannot be undone: it would take back commit {}, which landed on main and was later taken off it by hand",
+                hex(&made)
+            )
+        );
+    }
+
+    // The bookmark branch: an operation moved `main` onto a commit by hand,
+    // and `main` was moved back after it. `moved_off` says so there too.
+    let mut tx = fx.tx();
+    let set = new_commit(&mut tx, &[&base], &[("a", "1"), ("b", "1")], "set by hand").await;
+    bookmark(&mut tx, "main", &set);
+    let set_op = fx.commit(tx, "jj bookmark set main").await;
+    let mut tx = fx.tx();
+    bookmark(&mut tx, "main", &base);
+    fx.commit(tx, "move it back again").await;
+    let error = undo::check_revert(&fx.head(), &set_op, false, &landings)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, UndoError::Landed { moved_off: true, bookmark, .. } if bookmark == "main"),
+        "{error:?}"
+    );
+}
+
 fn set_remote(tx: &mut Transaction, name: &str, remote: &str, target: RefTarget) {
     tx.repo_mut().set_remote_bookmark(
         RefName::new(name).to_remote_symbol(RemoteName::new(remote)),

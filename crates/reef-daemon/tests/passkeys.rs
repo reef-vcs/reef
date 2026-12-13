@@ -3603,16 +3603,17 @@ async fn a_touch_is_good_once_for_its_own_start() {
     let status = undo(touch_b, challenge_b, &op.id).await.unwrap_err();
     assert_eq!(check(&status), "challenge", "{status:?}");
 
-    // With its lifetime spent, a fresh challenge is expired already.
+    // With its lifetime spent, a fresh challenge is expired already. Its
+    // operation is one the plan would try, so the start still issues it.
     daemon
         .handle
         .state()
         .identity
         .set_touch_lifetime(Duration::ZERO);
-    let c = start_undo(&page, &repo.id, &op.id).await;
+    let c = start_undo(&page, &repo.id, &other.id).await;
     let (touch_c, challenge_c) =
         touch_at(&page, &mut passkey, (&c.challenge, &c.assertion_challenge));
-    let status = undo(touch_c, challenge_c, &op.id).await.unwrap_err();
+    let status = undo(touch_c, challenge_c, &other.id).await.unwrap_err();
     assert_eq!(check(&status), "challenge", "{status:?}");
     assert!(status.message().contains("expired"), "{status:?}");
     daemon.stop().await;
@@ -3865,10 +3866,11 @@ async fn a_synced_passkey_undoes_an_operation_again() {
     daemon.stop().await;
 }
 
-// #478 test 7 (S-412): an undo the daemon refuses spends its challenge; the
-// next try is a new start.
+// #478 test 7, #480: an undo the daemon would refuse is refused at the
+// start, before any touch; once the later work is undone, a new start
+// undoes it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_undo_spends_its_challenge() {
+async fn a_refused_undo_is_refused_before_its_touch() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
     let page = ui(client).await;
@@ -3887,22 +3889,20 @@ async fn a_refused_undo_spends_its_challenge() {
         .unwrap()
         .operation
         .unwrap();
-    let send = |presence: PasskeyAssertion, challenge: Vec<u8>| {
-        let mut operations = page.operations();
-        let request = web_undo(&repo.id, &first.id, Some(presence), challenge);
-        async move { operations.undo_operation(request).await }
-    };
-    let started = start_undo(&page, &repo.id, &first.id).await;
-    let (touch, challenge) = touch_at(
-        &page,
-        &mut passkey,
-        (&started.challenge, &started.assertion_challenge),
+    let status = page
+        .operations()
+        .start_undo(v1::StartUndoRequest {
+            repo: repo.id.clone(),
+            operation_id: first.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    let (code, reason, _) = refusal(&status);
+    assert_eq!(
+        (code, reason.as_str()),
+        (Code::FailedPrecondition, "OPERATION_SUPERSEDED"),
+        "{status:?}"
     );
-    let status = send(touch.clone(), challenge.clone()).await.unwrap_err();
-    assert_eq!(reason(&status), "OPERATION_SUPERSEDED", "{status:?}");
-    let status = send(touch, challenge).await.unwrap_err();
-    assert_eq!(check(&status), "challenge", "{status:?}");
-    assert!(status.message().contains("used already"), "{status:?}");
 
     // Once the later work is undone, a new start undoes it.
     client
@@ -3915,7 +3915,10 @@ async fn a_refused_undo_spends_its_challenge() {
         &mut passkey,
         (&started.challenge, &started.assertion_challenge),
     );
-    send(touch, challenge).await.unwrap();
+    page.operations()
+        .undo_operation(web_undo(&repo.id, &first.id, Some(touch), challenge))
+        .await
+        .unwrap();
     daemon.stop().await;
 }
 
@@ -4028,10 +4031,10 @@ async fn a_web_undo_by_an_identity_with_no_passkey_is_refused() {
     daemon.stop().await;
 }
 
-// R3.47 (S-348): a touch never takes a landing back. The operation that
-// made a commit later fast-forwarded onto `main` is refused before
-// anything is written, `main` stays on the landed commit, and the touch is
-// spent.
+// R3.47 (S-348), #480: a touch never takes a landing back. The operation
+// that made a commit later fast-forwarded onto `main` is refused at the
+// start, so the pane spends no touch on it, and `main` stays on the landed
+// commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_web_undo_never_takes_a_landing_back() {
     let (daemon, repo) = fixture().await;
@@ -4066,20 +4069,12 @@ async fn a_web_undo_never_takes_a_landing_back() {
     let landing = propose_and_land(client, &repo.id, &change).await;
     assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
     for _ in 0..2 {
-        let started = start_undo(&page, &repo.id, &made.id).await;
-        let (touch, challenge) = touch_at(
-            &page,
-            &mut passkey,
-            (&started.challenge, &started.assertion_challenge),
-        );
         let status = page
             .operations()
-            .undo_operation(web_undo(
-                &repo.id,
-                &made.id,
-                Some(touch.clone()),
-                challenge.clone(),
-            ))
+            .start_undo(v1::StartUndoRequest {
+                repo: repo.id.clone(),
+                operation_id: made.id.clone(),
+            })
             .await
             .unwrap_err();
         let (code, reason, metadata) = refusal(&status);
@@ -4089,24 +4084,7 @@ async fn a_web_undo_never_takes_a_landing_back() {
             "{status:?}"
         );
         assert_eq!(metadata.get("bookmark").map(String::as_str), Some("main"));
-        // The refusal spends the challenge: the same touch again is refused
-        // as used, so the next try is a new start (#478, ADR 0118 decision 6).
-        let again = page
-            .operations()
-            .undo_operation(web_undo(&repo.id, &made.id, Some(touch), challenge))
-            .await
-            .unwrap_err();
-        let (code, reason, metadata) = refusal(&again);
-        assert_eq!(
-            (code, reason.as_str()),
-            (Code::InvalidArgument, "PASSKEY_ASSERTION_INVALID"),
-            "{again:?}"
-        );
-        assert_eq!(
-            metadata.get("check").map(String::as_str),
-            Some("challenge"),
-            "{again:?}"
-        );
+        assert_eq!(metadata.get("moved_off").map(String::as_str), Some("false"));
     }
     let main = client
         .get_change(GetChangeRequest {

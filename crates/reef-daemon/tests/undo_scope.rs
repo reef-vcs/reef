@@ -14,15 +14,27 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use hyper_util::client::legacy::Client as HttpClient;
+use hyper_util::rt::TokioExecutor;
+use reef_api::v1::operation_service_client::OperationServiceClient;
 use reef_api::v1::{
     self, CreateWorkspaceRequest, EditFilesRequest, FileEdit, ListOperationsRequest,
-    ListTransitionsRequest, ProvenanceDeclaration, RemoteScope, TransitionChangeRequest,
-    UndoOperationRequest, Workspace, edit_files_request, file_edit,
+    ListTransitionsRequest, PlanUndoRequest, ProvenanceDeclaration, RemoteScope,
+    TransitionChangeRequest, UndoOperationRequest, Workspace, edit_files_request, file_edit,
 };
 use reef_daemon::client::Client;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
+use reef_daemon::testing::{
+    SyntheticRepo, TestDaemon, WebConnector, no_automatic_snapshots, test_settings, web_connector,
+};
 use reef_testing::synth::Preset;
+use tonic::body::Body;
+use tonic::codegen::http::Uri;
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
+use tonic::{Request as TonicRequest, Status};
+use tonic_web::{GrpcWebClientLayer, GrpcWebClientService};
+use tower::Layer as _;
 
 fn plain(config: &mut reef_daemon::config::Config) {
     no_automatic_snapshots(config);
@@ -719,5 +731,76 @@ async fn undone_transitions_record_the_actor() {
         .find(|transition| transition.cause() == v1::TransitionCause::Undo)
         .unwrap();
     assert_eq!(undone_transition.actor(), v1::TransitionActor::Human);
+    daemon.stop().await;
+}
+
+// ---- the web page, over gRPC-web, for a read that names a person ----
+
+#[derive(Clone)]
+struct Bearer(String);
+
+impl Interceptor for Bearer {
+    fn call(&mut self, mut request: TonicRequest<()>) -> Result<TonicRequest<()>, Status> {
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.0).parse().unwrap(),
+        );
+        Ok(request)
+    }
+}
+
+type Web = InterceptedService<
+    GrpcWebClientService<HttpClient<WebConnector, tonic_web::GrpcWebCall<Body>>>,
+    Bearer,
+>;
+
+/// The operation service as a web UI page calls it: a browser session's
+/// token at the run's origin.
+async fn page(client: &Client) -> OperationServiceClient<Web> {
+    let session = client.create_web_session(false, "").await.unwrap();
+    let token = session
+        .session_url
+        .split_once("#session=")
+        .unwrap()
+        .1
+        .to_owned();
+    let http = HttpClient::builder(TokioExecutor::new()).build(web_connector());
+    let service = GrpcWebClientLayer::new().layer(http);
+    OperationServiceClient::with_origin(
+        InterceptedService::new(service, Bearer(token)),
+        session.url.parse::<Uri>().unwrap(),
+    )
+}
+
+// #480 test 24: the plan judges the caller as the undo does. An agent names
+// no workspace in the request, so its plan of one is refused; a person's and
+// the web page's are not.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_undo_judges_the_caller() {
+    let (daemon, repo) = fixture().await;
+    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+    let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
+    let operation = write(&alpha, &a, "a.txt", "one\n").await;
+    let request = || PlanUndoRequest {
+        repo: repo.id.clone(),
+        operation_id: operation.clone(),
+    };
+
+    let refused = alpha.plan_undo(request()).await.unwrap();
+    assert_eq!(
+        refused
+            .refusal
+            .as_ref()
+            .map(|refusal| refusal.reason.as_str()),
+        Some("OPERATION_NOT_OWNED"),
+        "{refused:#?}"
+    );
+
+    let person = daemon.client.plan_undo(request()).await.unwrap();
+    assert!(person.refusal.is_none(), "{person:#?}");
+
+    let mut operations = page(&daemon.client).await;
+    let from_the_page = operations.plan_undo(request()).await.unwrap().into_inner();
+    assert!(from_the_page.refusal.is_none(), "{from_the_page:#?}");
     daemon.stop().await;
 }
