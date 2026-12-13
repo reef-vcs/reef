@@ -97,7 +97,8 @@ pub enum UndoError {
     /// onto a commit not under where it was, so the revert would move the
     /// bookmark off it.
     #[error(
-        "operation {op} cannot be undone: it would take back commit {commit}, which landed on {bookmark}, and a landing is never undone"
+        "operation {op} cannot be undone: it would take back commit {commit}, which landed on {bookmark}{}",
+        landed_tail(*.moved_off)
     )]
     Landed {
         /// The operation.
@@ -108,6 +109,10 @@ pub enum UndoError {
         /// destination's, `name@remote` for a remote-tracking one; for a
         /// recorded landed head, the destination it landed on.
         bookmark: String,
+        /// Whether only a recorded landed head holds the commit: the
+        /// bookmark was moved back, or the commit abandoned, after it
+        /// landed (#480).
+        moved_off: bool,
     },
     /// The operation is not an ancestor of the head.
     #[error("operation {0} is not in the history of the head operation")]
@@ -147,6 +152,16 @@ impl Classify for UndoError {
             Self::Backend(error) => classify_by_source(error),
             Self::Checkout(error) => classify_by_source(error),
         }
+    }
+}
+
+/// What [`UndoError::Landed`] adds when the bookmark moved off the commit
+/// after it landed (#480).
+fn landed_tail(moved_off: bool) -> &'static str {
+    if moved_off {
+        " and was later taken off it by hand"
+    } else {
+        ""
     }
 }
 
@@ -516,11 +531,19 @@ fn protected_names(head: &ReadonlyRepo, landings: &Landings) -> Vec<String> {
 /// bookmark that holds it: every side of each of `names`, local and on
 /// every remote (git's own refs aside), whether or not it is ahead of the
 /// local one; then each recorded landed head the index holds.
+struct LandedHeads {
+    /// Each head and the bookmark that holds it, one per commit, the
+    /// bookmarks' sides first.
+    heads: Vec<(String, CommitId)>,
+    /// The index in `heads` where the recorded landed heads start.
+    recorded_from: usize,
+}
+
 async fn landed_heads(
     head: &ReadonlyRepo,
     names: &[String],
     landings: &Landings,
-) -> Result<Vec<(String, CommitId)>, UndoError> {
+) -> Result<LandedHeads, UndoError> {
     let view = head.view();
     let mut heads: Vec<(String, CommitId)> = Vec::new();
     for name in names {
@@ -540,15 +563,19 @@ async fn landed_heads(
             }
         }
     }
+    let mut seen = HashSet::new();
+    heads.retain(|(_, id)| seen.insert(id.clone()));
+    let recorded_from = heads.len();
     for (destination, commit) in &landings.landed {
         let id = commit.to_id();
-        if head.index().has_id(&id).await.map_err(index_error)? {
+        if head.index().has_id(&id).await.map_err(index_error)? && seen.insert(id.clone()) {
             heads.push((destination.clone(), id));
         }
     }
-    let mut seen = HashSet::new();
-    heads.retain(|(_, id)| seen.insert(id.clone()));
-    Ok(heads)
+    Ok(LandedHeads {
+        heads,
+        recorded_from,
+    })
 }
 
 /// Refuses reverting `changed` when it would take a landing back (S-348):
@@ -569,10 +596,11 @@ async fn refuse_landed(
     if changed.added.is_empty() && changed.bookmarks.is_empty() {
         return Ok(());
     }
-    let landed = |commit: &CommitId, bookmark: String| UndoError::Landed {
+    let landed = |commit: &CommitId, bookmark: String, moved_off: bool| UndoError::Landed {
         op: OperationIdHex::of(changed.op.id()),
         commit: CommitIdHex::of(commit),
         bookmark,
+        moved_off,
     };
     let names = protected_names(head, landings);
     for moved in &changed.bookmarks {
@@ -590,60 +618,102 @@ async fn refuse_landed(
                     continue 'held;
                 }
             }
-            return Err(landed(id, moved.label()));
+            // Only a recorded landed head holds it when no protected
+            // bookmark does now: the bookmark was moved back, or the commit
+            // abandoned, after it landed (#480).
+            let heads = landed_heads(head, &names, landings).await?;
+            let mut moved_off = true;
+            for (index, (_, held)) in heads.heads.iter().enumerate() {
+                if index >= heads.recorded_from {
+                    break;
+                }
+                if head
+                    .index()
+                    .is_ancestor(id, held)
+                    .await
+                    .map_err(index_error)?
+                {
+                    moved_off = false;
+                    break;
+                }
+            }
+            return Err(landed(id, moved.label(), moved_off));
         }
     }
     if changed.added.is_empty() {
         return Ok(());
     }
     let heads = landed_heads(head, &names, landings).await?;
-    let ids: Vec<CommitId> = heads.iter().map(|(_, id)| id.clone()).collect();
+    let ids: Vec<CommitId> = heads.heads.iter().map(|(_, id)| id.clone()).collect();
     let under = ResolvedRevsetExpression::commits(changed.added.clone())
         .intersection(&ResolvedRevsetExpression::commits(ids).ancestors())
         .evaluate(head)
         .map_err(index_error)?;
-    let Some(commit) = under
-        .stream()
-        .next()
-        .await
-        .transpose()
-        .map_err(index_error)?
-    else {
-        return Ok(());
-    };
-    let mut holder = None;
-    for (bookmark, id) in &heads {
-        if head
-            .index()
-            .is_ancestor(&commit, id)
-            .await
-            .map_err(index_error)?
-        {
-            holder = Some(bookmark);
+    // Prefer a commit a protected bookmark still holds, so the message names
+    // one the flag describes when an operation made several (#480).
+    let mut on_bookmark: Option<(CommitId, Option<(usize, &String)>)> = None;
+    let mut first: Option<(CommitId, Option<(usize, &String)>)> = None;
+    let mut under = under.stream();
+    while let Some(commit) = under.next().await.transpose().map_err(index_error)? {
+        let mut holder = None;
+        for (index, (bookmark, id)) in heads.heads.iter().enumerate() {
+            if head
+                .index()
+                .is_ancestor(&commit, id)
+                .await
+                .map_err(index_error)?
+            {
+                holder = Some((index, bookmark));
+                break;
+            }
+        }
+        if holder.is_some_and(|(index, _)| index < heads.recorded_from) {
+            on_bookmark = Some((commit, holder));
             break;
         }
+        if first.is_none() {
+            first = Some((commit, holder));
+        }
     }
+    let Some((commit, holder)) = on_bookmark.or(first) else {
+        return Ok(());
+    };
+    // Only a recorded landed head holds it: the bookmark was moved back, or
+    // the commit abandoned, after it landed (#480).
+    let moved_off = holder.is_some_and(|(index, _)| index >= heads.recorded_from);
     // The evaluation found it under one of `heads`: refuse even if no
     // single walk names which.
-    let bookmark = holder.or_else(|| heads.first().map(|(name, _)| name));
-    Err(landed(&commit, bookmark.cloned().unwrap_or_default()))
+    let bookmark = holder
+        .map(|(_, name)| name)
+        .or_else(|| heads.heads.first().map(|(name, _)| name));
+    Err(landed(
+        &commit,
+        bookmark.cloned().unwrap_or_default(),
+        moved_off,
+    ))
 }
 
-/// Plans reverting `op_id` at `head`: refuses an operation that is not
-/// [`undoable`] (`with_transitions`), not in the head's history, or that
-/// made a commit on a landed history ([`UndoError::Landed`], with what
-/// `landings` recorded), and lists the workspaces the revert
-/// would move. Whether it is superseded is checked when it is written,
-/// after the caller has snapshotted those workspaces.
-pub async fn plan_revert(
+/// The operation [`plan_revert`] and [`check_revert`] judge, loaded and
+/// already refused for everything but a later move.
+async fn planned(
     head: &Arc<ReadonlyRepo>,
     op_id: &OperationIdHex,
     with_transitions: bool,
     landings: &Landings,
-) -> Result<RevertPlan, UndoError> {
+) -> Result<Changed, UndoError> {
     let op = load_revertible(head, op_id, with_transitions).await?;
     let changed = changed(head, op).await?;
     refuse_landed(head, &changed, landings).await?;
+    Ok(changed)
+}
+
+/// The plan for reverting `changed` at `head`: the workspaces the revert
+/// would move.
+async fn plan_of(
+    head: &Arc<ReadonlyRepo>,
+    op_id: &OperationIdHex,
+    changed: &Changed,
+) -> Result<RevertPlan, UndoError> {
     let mut workspaces: BTreeSet<String> = changed
         .working_copies
         .iter()
@@ -666,6 +736,44 @@ pub async fn plan_revert(
         op_id: op_id.clone(),
         workspaces: workspaces.into_iter().collect(),
     })
+}
+
+/// Plans reverting `op_id` at `head`: refuses an operation that is not
+/// [`undoable`] (`with_transitions`), not in the head's history, or that
+/// made a commit on a landed history ([`UndoError::Landed`], with what
+/// `landings` recorded), and lists the workspaces the revert
+/// would move. Whether it is superseded is checked when it is written,
+/// after the caller has snapshotted those workspaces.
+pub async fn plan_revert(
+    head: &Arc<ReadonlyRepo>,
+    op_id: &OperationIdHex,
+    with_transitions: bool,
+    landings: &Landings,
+) -> Result<RevertPlan, UndoError> {
+    let changed = planned(head, op_id, with_transitions, landings).await?;
+    plan_of(head, op_id, &changed).await
+}
+
+/// Checks what `Repo::revert_operation` would refuse for `op_id` at `head`
+/// before it writes, without writing: [`plan_revert`]'s refusals, then
+/// whether something the operation changed changed again since
+/// ([`UndoError::Superseded`]), which the revert checks after snapshotting
+/// its workspaces. The dry run the web UI reads before it offers Undo
+/// (#480); the undo itself keeps its own checks.
+pub async fn check_revert(
+    head: &Arc<ReadonlyRepo>,
+    op_id: &OperationIdHex,
+    with_transitions: bool,
+    landings: &Landings,
+) -> Result<RevertPlan, UndoError> {
+    let changed = planned(head, op_id, with_transitions, landings).await?;
+    if let Some(what) = moved_since(head, &changed).await? {
+        return Err(UndoError::Superseded {
+            op: op_id.clone(),
+            what,
+        });
+    }
+    plan_of(head, op_id, &changed).await
 }
 
 impl Repo {

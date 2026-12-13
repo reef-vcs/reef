@@ -5,6 +5,8 @@
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { describe, expect, it } from "vitest";
+import { refusalError, type ReefError } from "../api/errors";
+import { ErrorDetailSchema, ErrorKind } from "../gen/reef/api/v1/error_pb";
 import { LifecycleState, TransitionCause } from "../gen/reef/api/v1/lifecycle_pb";
 import { OperationKind, OperationSchema, type Operation } from "../gen/reef/api/v1/operations_pb";
 import { base64url } from "../sign/bytes";
@@ -12,7 +14,7 @@ import { pageRpId } from "../sign/passkey";
 import { passkey } from "../test/identity-daemon";
 import { ASSERTION_CHALLENGE, FakeOplog, T } from "../test/oplog-daemon";
 import { installAuthenticator, removeAuthenticator } from "../test/webauthn";
-import { laterRequest, runUndo, undoRefusal } from "./undo-logic";
+import { laterRequest, planWords, runUndo, undoRefusal } from "./undo-logic";
 
 const REPO = "a3dda866c7e8f343";
 
@@ -79,6 +81,59 @@ describe("refusals", () => {
       expect(undoRefusal(op({ kind })), OperationKind[kind]).toBeNull();
     }
     expect(undoRefusal(transition(TransitionCause.REQUEST))).toBeNull();
+  });
+});
+
+describe("the plan", () => {
+  const refusal = (init: MessageInitShape<typeof ErrorDetailSchema>): ReefError =>
+    refusalError(
+      create(ErrorDetailSchema, {
+        kind: ErrorKind.INVALID_ARGUMENT,
+        chain: ["the daemon's message"],
+        ...init,
+      }),
+    );
+
+  it("says what the daemon would decide, one row per case", () => {
+    expect(planWords(null)).toEqual({ kind: "go" });
+    expect(
+      planWords(
+        refusal({
+          reason: "OPERATION_NOT_UNDOABLE",
+          metadata: { bookmark: "main", moved_off: "false" },
+          hint: "Land a change that reverses what landed on main instead.",
+        }),
+      ),
+    ).toEqual({
+      kind: "refused",
+      words:
+        "It would take back what landed on main, and a landing is never undone. Land a change that reverses it instead.",
+    });
+    expect(
+      planWords(
+        refusal({
+          reason: "OPERATION_NOT_UNDOABLE",
+          metadata: { bookmark: "release", moved_off: "true" },
+        }),
+      ),
+    ).toEqual({
+      kind: "refused",
+      words:
+        "release no longer holds what this operation made: it was moved back or abandoned by hand after it landed, and a landing is never undone. Make the change again in a workspace.",
+    });
+    expect(planWords(refusal({ reason: "OPERATION_SUPERSEDED" }))).toEqual({ kind: "later" });
+    expect(
+      planWords(
+        refusal({
+          reason: "OPERATION_NOT_IN_HISTORY",
+          hint: "Undo it where it was recorded.",
+        }),
+      ),
+    ).toEqual({ kind: "refused", words: "Undo it where it was recorded." });
+    expect(planWords(refusal({ reason: "OPERATION_NOT_OWNED" }))).toEqual({
+      kind: "refused",
+      words: "the daemon's message",
+    });
   });
 });
 

@@ -1,8 +1,8 @@
 // The history views in a real browser against a real daemon (R3.47, #478):
 // the landed history explained, live, scrubbed and switched, at a phone's
 // width too; an undo from the activity feed with a passkey touch over the
-// daemon's challenge, refused for later work and never offered for a
-// landing, one assertion per undo; and a revert of a landing from the landed
+// daemon's challenge, one assertion per undo; the pane's plan refusing later
+// work and a landing before any touch (#480); and a revert of a landing from the landed
 // history, landed through the gate (R3.47 PR 2), whose refusals cost no
 // touch.
 import { addPasskey, Authenticator, webAuthn } from "./passkey";
@@ -102,14 +102,63 @@ test("undo from the activity feed with a passkey", async ({ page, reef, browserN
   const d2 = await describe(reef, ws.id, "second words");
   const d3 = await describe(reef, ws.id, "third words");
   await page.goto(`${url}repos/${reef.repo}/activity?op=${d2}`);
-  await button.click();
+  // The plan names the later work before any touch (#480).
   await expect(undo.getByText(/^Later operations changed what it did\./)).toBeVisible();
   await expect(undo.locator(`a[href*="op=${d3}"]`)).toBeVisible();
+  await expect(button).toHaveCount(0);
+  expect(await passkey.signCount()).toBe(before + 2);
 
   const landed = await land(reef, "landed", "landed.txt", "Land a change");
   await page.goto(`${url}repos/${reef.repo}/activity?op=${landed.operation_id}`);
   await expect(undo.getByText(/^Not undone from here/)).toBeVisible();
   await expect(button).toHaveCount(0);
+});
+
+test("the feed says why before it offers Undo", async ({ page, reef, browserName }) => {
+  test.skip(
+    browserName !== "chromium",
+    "passkeys need a virtual authenticator, which only Chromium's CDP WebAuthn domain gives Playwright",
+  );
+  const session = await reef.session();
+  const { url } = session;
+  const cdp = await webAuthn(page);
+  const passkey = await Authenticator.add(cdp);
+  await page.goto(session.sessionUrl);
+  await expect.poll(() => new URL(page.url()).hash).toBe("");
+  await page.goto(`${url}passkeys`);
+  await addPasskey(page, reef.identity, "Virtual Touch ID");
+
+  // The describe that made the commit main holds (#480): the plan refuses
+  // it, and no touch is spent learning that.
+  const landed = await land(reef, "plan", "config.txt", "Parse the config");
+  expect(landed.operation_id).toMatch(/^[0-9a-f]{128}$/);
+  const workspace = reef.workspaces[reef.workspaces.length - 1];
+  if (!workspace) throw new Error("the landing made no workspace");
+  const operations = (await reef.reef([
+    "op",
+    "log",
+    "--repo",
+    reef.repo,
+    "--kind",
+    "describe",
+    "--workspace",
+    workspace.id,
+    "-o",
+    "json",
+  ])) as { id: string; kind: string; workspace_id?: string }[];
+  const described = operations.find(
+    (operation) => operation.kind === "describe" && operation.workspace_id === workspace.id,
+  );
+  if (!described) throw new Error("the workspace's describe is not in the log");
+  const touches = await passkey.signCount();
+
+  const undo = page.getByRole("region", { name: "Undo" });
+  await page.goto(`${url}repos/${reef.repo}/activity?op=${described.id}`);
+  await expect(
+    undo.getByText(/^Not undone from here: It would take back what landed on main/),
+  ).toBeVisible();
+  await expect(undo.getByRole("button", { name: "Undo with a passkey" })).toHaveCount(0);
+  expect(await passkey.signCount()).toBe(touches);
 });
 
 test("land a revert from the landed history", async ({ page, reef, browserName }) => {

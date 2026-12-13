@@ -549,12 +549,14 @@ fn undo_reason(error: &UndoError) -> Option<(&'static str, BTreeMap<String, Stri
             op,
             commit,
             bookmark,
+            moved_off,
         } => (
             reason::OPERATION_NOT_UNDOABLE,
             meta(&[
                 ("operation_id", op.to_string()),
                 ("commit_id", commit.to_string()),
                 ("bookmark", bookmark.clone()),
+                ("moved_off", moved_off.to_string()),
             ]),
         ),
         UndoError::NotInHistory(op) => (reason::OPERATION_NOT_IN_HISTORY, operation(op)),
@@ -998,9 +1000,19 @@ fn undo_advice(error: &UndoError) -> Option<Advice> {
         UndoError::Superseded { .. } => Some(Advice::hint(
             "Later operations changed what it did; undo them first, newest first (ListOperations with a change filter lists them).",
         )),
-        UndoError::Landed { bookmark, .. } => Some(Advice::hint(format!(
-            "Land a change that reverses what landed on {bookmark} instead."
-        ))),
+        UndoError::Landed {
+            bookmark,
+            commit,
+            moved_off,
+            ..
+        } => Some(Advice::hint(if *moved_off {
+            format!(
+                "{bookmark} no longer holds commit {}: it was moved back, or the commit abandoned, after it landed, and Reef never undoes a landed commit. Make the change again in a workspace, or revert the operation with jj outside Reef.",
+                commit.short()
+            )
+        } else {
+            format!("Land a change that reverses what landed on {bookmark} instead.")
+        })),
         _ => None,
     }
 }
@@ -1679,6 +1691,37 @@ mod tests {
         assert_eq!(
             detail_of(&required).unwrap().reason,
             reef_api::error::REVISION_REQUIRED
+        );
+    }
+
+    /// #480 test 25: a landing whose bookmark moved off the commit says
+    /// the bookmark moved, and carries `moved_off`.
+    #[test]
+    fn a_moved_off_landing_says_so() {
+        use reef_lib::jj::undo::UndoError;
+        let op: reef_lib::jj::OperationIdHex = "ef".repeat(64).parse().unwrap();
+        let commit: reef_lib::jj::CommitIdHex = "ab".repeat(20).parse().unwrap();
+        let error = UndoError::Landed {
+            op,
+            commit: commit.clone(),
+            bookmark: "main".into(),
+            moved_off: true,
+        };
+        let status = status(error);
+        assert_eq!(
+            detail_of(&status).unwrap().metadata.get("moved_off"),
+            Some(&"true".to_owned())
+        );
+        assert!(status.message().contains("taken off it by hand"));
+        let hint = advice_in(&status).hint;
+        assert!(
+            hint.contains("main no longer holds commit abababababab"),
+            "{hint}"
+        );
+        assert!(hint.contains("moved back"), "{hint}");
+        assert!(
+            hint.contains("Make the change again in a workspace"),
+            "{hint}"
         );
     }
 

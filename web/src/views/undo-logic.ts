@@ -80,7 +80,31 @@ export function undoRefusal(operation: Operation): string | null {
 export function landedRefusal(error: ReefError): string | null {
   const bookmark = error.metadata["bookmark"];
   if (error.reason !== OPERATION_NOT_UNDOABLE || !bookmark) return null;
+  if (error.metadata["moved_off"] === "true") {
+    return `${bookmark} no longer holds what this operation made: it was moved back or abandoned by hand after it landed, and a landing is never undone. Make the change again in a workspace.`;
+  }
   return `It would take back what landed on ${bookmark}, and a landing is never undone. Land a change that reverses it instead.`;
+}
+
+/** What the pane shows before it offers Undo (#480). */
+export type UndoPlan = { kind: "go" } | { kind: "later" } | { kind: "refused"; words: string };
+
+/**
+ * The daemon's plan, in the pane's words: one row per case it decides. A
+ * landing a person took back by hand says the bookmark moved; any other
+ * refusal is its hint, else its message. The same function reads the plan at
+ * pane open and nothing else.
+ */
+export function planWords(refusal: ReefError | null): UndoPlan {
+  if (!refusal) return { kind: "go" };
+  if (refusal.reason === OPERATION_NOT_UNDOABLE && refusal.metadata["bookmark"]) {
+    return {
+      kind: "refused",
+      words: landedRefusal(refusal) ?? (refusal.hint || refusal.message),
+    };
+  }
+  if (refusal.reason === OPERATION_SUPERSEDED) return { kind: "later" };
+  return { kind: "refused", words: refusal.hint || refusal.message };
 }
 
 /** The ListOperations request for later work on `operation`'s changes; null without effects. */

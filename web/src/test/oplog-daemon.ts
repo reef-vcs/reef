@@ -4,9 +4,10 @@
 // time, concurrent heads, and a garbage collection that renames every id.
 // Pre-GC ids still answer `GetOperation`; a walk from one, or a token pinned
 // before the GC, fails with `OPERATION_LOG_REWRITTEN`, as the daemon's do.
-// `StartUndo` issues a fixed one-use challenge (#478), `UndoOperation`
-// answers what the test sets (R3.47), and the identity service serves the
-// default identity and its passkeys.
+// `PlanUndo` answers what the test sets, and nothing if it sets nothing
+// (#480); `StartUndo` issues a fixed one-use challenge (#478);
+// `UndoOperation` answers what the test sets (R3.47); and the identity
+// service serves the default identity and its passkeys.
 import { clone, create } from "@bufbuild/protobuf";
 import { timestampFromMs, timestampMs } from "@bufbuild/protobuf/wkt";
 import { Code, createRouterTransport } from "@connectrpc/connect";
@@ -23,12 +24,15 @@ import {
   OperationKind,
   OperationSchema,
   OperationService,
+  PlanUndoResponseSchema,
   SnapshotKind,
   StartUndoResponseSchema,
   UndoOperationResponseSchema,
   type GetOperationRequest,
   type ListOperationsRequest,
   type Operation,
+  type PlanUndoRequest,
+  type PlanUndoResponse,
   type StartUndoRequest,
   type StartUndoResponse,
   type UndoOperationRequest,
@@ -116,10 +120,13 @@ export class FakeOplog {
   readonly identity = person("ann");
   readonly undoCalls: UndoOperationRequest[] = [];
   readonly startUndoCalls: StartUndoRequest[] = [];
+  readonly planUndoCalls: PlanUndoRequest[] = [];
   /** What `UndoOperation` answers, or throws. */
   undo: UndoOperationResponse | Error = create(UndoOperationResponseSchema, {});
   /** What `StartUndo` answers, or throws; unset for the fixed challenge. */
   startUndo: StartUndoResponse | Error | undefined;
+  /** What `PlanUndo` answers, or throws; unset for no refusal. */
+  plan: PlanUndoResponse | Error | undefined;
 
   constructor(readonly repo: string = REPO) {
     this.rootId = "0".repeat(16);
@@ -207,6 +214,14 @@ export class FakeOplog {
         },
       });
       service(OperationService, {
+        planUndo: (request) => {
+          this.planUndoCalls.push(request);
+          if (this.plan instanceof Error) throw this.plan;
+          return create(PlanUndoResponseSchema, {
+            operationId: request.operationId,
+            ...this.plan,
+          });
+        },
         startUndo: (request) => {
           this.startUndoCalls.push(request);
           if (this.startUndo instanceof Error) throw this.startUndo;

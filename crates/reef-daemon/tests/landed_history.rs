@@ -14,11 +14,12 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_api::v1::{
-    self, AddEvidenceRequest, CreateIdentityRequest, CreateWorkspaceRequest, DescribeChangeRequest,
-    EditFilesRequest, FileEdit, GetChangeRequest, GetLandingRequest, IdentityKind as Kind,
-    LandChangeRequest, LandingOutcome as Outcome, LandingReason as Reason, ListProvenanceRequest,
-    TransitionChangeRequest, UndoOperationRequest, create_workspace_request, edit_files_request,
-    file_edit,
+    self, AddEvidenceRequest, CommentKind, CreateCommentRequest, CreateIdentityRequest,
+    CreateWorkspaceRequest, DescribeChangeRequest, EditFilesRequest, FileEdit, GetChangeRequest,
+    GetLandingRequest, IdentityKind as Kind, LandChangeRequest, LandingOutcome as Outcome,
+    LandingReason as Reason, ListOperationsRequest, ListProvenanceRequest, ListTransitionsRequest,
+    PlanUndoRequest, TransitionChangeRequest, UndoOperationRequest, create_workspace_request,
+    edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
@@ -810,5 +811,196 @@ async fn work_on_a_landing_and_review_branches_still_undo() {
         change_at(client, &repo.id, "main").await.commit_id,
         made.commit_id
     );
+    daemon.stop().await;
+}
+
+/// `PlanUndo` (#480) of `operation`.
+async fn plan(client: &Client, repo: &str, operation: &str) -> v1::PlanUndoResponse {
+    client
+        .plan_undo(PlanUndoRequest {
+            repo: repo.to_owned(),
+            operation_id: operation.to_owned(),
+        })
+        .await
+        .unwrap()
+}
+
+/// The plan's refusal, after checking the undo would answer the same
+/// reason.
+async fn refused_like_the_undo(client: &Client, repo: &str, operation: &str) -> v1::ErrorDetail {
+    let refusal = plan(client, repo, operation).await.refusal;
+    let undone = undo(client, repo, operation)
+        .await
+        .err()
+        .map(|error| reason(&error));
+    assert_eq!(
+        refusal.as_ref().map(|refusal| refusal.reason.clone()),
+        undone,
+        "the plan and the undo disagree on {operation}"
+    );
+    refusal.unwrap_or_else(|| panic!("the plan refused nothing for {operation}"))
+}
+
+// #480 test 22: the plan says what the undo refuses, scene by scene: an
+// operation under a landing, a lifecycle transition a landing recorded, a
+// comment, and one later work changed again; an undoable describe has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_undo_says_what_undo_refuses() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("0s", "")).await;
+
+    // The describe that made the commit `main` holds.
+    let (made, made_op) = made_on(client, &repo.id, &main.commit_id, "a.txt", "made").await;
+    let landing = land(client, &repo.id, &made.commit_id, 60_000).await;
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let refusal = refused_like_the_undo(client, &repo.id, &made_op).await;
+    assert_eq!(refusal.reason, "OPERATION_NOT_UNDOABLE");
+    assert_eq!(
+        refusal.metadata.get("bookmark").map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        refusal.metadata.get("moved_off").map(String::as_str),
+        Some("false")
+    );
+
+    // The land operation itself records a lifecycle transition with cause
+    // landing.
+    let refusal = refused_like_the_undo(client, &repo.id, &landing.operation_id).await;
+    assert_eq!(refusal.reason, "OPERATION_NOT_UNDOABLE");
+
+    // A comment's operation.
+    let (draft, _) = made_on(client, &repo.id, &made.commit_id, "b.txt", "draft").await;
+    let noted = client
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            revision: draft.commit_id.clone(),
+            kind: CommentKind::Note.into(),
+            text: "a note".to_owned(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap();
+    let refusal = refused_like_the_undo(client, &repo.id, &noted.operation.unwrap().id).await;
+    assert_eq!(refusal.reason, "OPERATION_NOT_UNDOABLE");
+
+    // A describe a later describe rewrote.
+    let first = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: draft.commit_id.clone(),
+            description: "first words".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let rewritten = first.change.unwrap();
+    let second = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: rewritten.commit_id.clone(),
+            description: "second words".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let first_op = first.operation.unwrap().id;
+    let refusal = refused_like_the_undo(client, &repo.id, &first_op).await;
+    assert_eq!(refusal.reason, "OPERATION_SUPERSEDED");
+
+    // That describe itself is undoable, and the plan says so.
+    let second_op = second.operation.unwrap().id;
+    let planned = plan(client, &repo.id, &second_op).await;
+    assert!(planned.refusal.is_none(), "{planned:#?}");
+    assert_eq!(planned.operation_id, second_op);
+    daemon.stop().await;
+}
+
+/// The three things a plan must leave alone: the operation heads, the undo
+/// records, and the transitions.
+async fn untouched(
+    client: &Client,
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+) -> (String, (u64, u64), usize) {
+    let head = client
+        .list_operations_page(ListOperationsRequest {
+            repo: repo.id.clone(),
+            page_size: 1,
+            ..ListOperationsRequest::default()
+        })
+        .await
+        .unwrap()
+        .operations
+        .first()
+        .map(|operation| operation.id.clone())
+        .unwrap_or_default();
+    let counts = daemon
+        .handle
+        .state()
+        .db
+        .undo_counts(repo.id.parse().unwrap())
+        .unwrap();
+    let transitions = client
+        .list_transitions(
+            ListTransitionsRequest {
+                repo: repo.id.clone(),
+                ..ListTransitionsRequest::default()
+            },
+            usize::MAX,
+        )
+        .await
+        .unwrap()
+        .items
+        .len();
+    (head, counts, transitions)
+}
+
+// #480 test 23: the plan writes nothing. Every scene that has something to
+// refuse, and one that does not, leaves the heads, the undo records and the
+// transitions as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_undo_writes_nothing() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("0s", "")).await;
+    let (made, made_op) = made_on(client, &repo.id, &main.commit_id, "a.txt", "made").await;
+    let landing = land(client, &repo.id, &made.commit_id, 60_000).await;
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let (draft, draft_op) = made_on(client, &repo.id, &made.commit_id, "b.txt", "draft").await;
+    let first = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: draft.commit_id.clone(),
+            description: "first words".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let rewritten = first.change.unwrap();
+    let second = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: rewritten.commit_id.clone(),
+            description: "second words".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap();
+
+    for operation in [
+        &made_op,
+        &landing.operation_id,
+        &first.operation.unwrap().id,
+        &draft_op,
+        &second.operation.unwrap().id,
+    ] {
+        let before = untouched(client, &daemon, &repo).await;
+        let planned = plan(client, &repo.id, operation).await;
+        assert_eq!(planned.operation_id, *operation);
+        let after = untouched(client, &daemon, &repo).await;
+        assert_eq!(before, after, "the plan of {operation} wrote something");
+    }
     daemon.stop().await;
 }

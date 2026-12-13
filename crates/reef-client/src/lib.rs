@@ -75,9 +75,9 @@ use reef_api::v1::symbol_service_client::SymbolServiceClient;
 use reef_api::v1::workspace_service_client::WorkspaceServiceClient;
 use reef_api::v1::{
     AbandonChangeRequest, AbandonChangeResponse, DescribeChangeRequest, DescribeChangeResponse,
-    EditFilesRequest, EditFilesResponse, ListFilesRequest, ListFilesResponse, ReadFileRequest,
-    ReadFileResponse, SubscribeOperationsRequest, SubscribeOperationsResponse,
-    UndoOperationRequest, UndoOperationResponse,
+    EditFilesRequest, EditFilesResponse, ListFilesRequest, ListFilesResponse, PlanUndoRequest,
+    PlanUndoResponse, ReadFileRequest, ReadFileResponse, SubscribeOperationsRequest,
+    SubscribeOperationsResponse, UndoOperationRequest, UndoOperationResponse,
 };
 use reef_api::v1::{
     AddEvidenceRequest, AddEvidenceResponse, Evidence, GetEvidenceRequest, GetEvidenceResponse,
@@ -1649,6 +1649,17 @@ impl Client {
             PresenceServiceClient::with_interceptor(self.channel.clone(), self.agent.clone());
         self.call("SubscribePresence", client.subscribe_presence(request))
             .await
+    }
+
+    /// `OperationService.PlanUndo` (#480): what an undo would refuse, before
+    /// it writes anything.
+    pub async fn plan_undo(
+        &self,
+        request: PlanUndoRequest,
+    ) -> Result<PlanUndoResponse, ClientError> {
+        let mut client =
+            OperationServiceClient::with_interceptor(self.channel.clone(), self.agent.clone());
+        self.call("PlanUndo", client.plan_undo(request)).await
     }
 
     /// `OperationService.UndoOperation` (R2.03).

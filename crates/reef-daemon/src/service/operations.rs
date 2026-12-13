@@ -22,8 +22,9 @@ use reef_api::v1::operation_service_server::OperationService;
 use reef_api::v1::subscribe_operations_request::Start as StartAt;
 use reef_api::v1::{
     self, GetOperationRequest, GetOperationResponse, ListOperationsRequest, ListOperationsResponse,
-    StartUndoRequest, StartUndoResponse, SubscribeOperationsRequest, SubscribeOperationsResponse,
-    UndoOperationRequest, UndoOperationResponse,
+    PlanUndoRequest, PlanUndoResponse, StartUndoRequest, StartUndoResponse,
+    SubscribeOperationsRequest, SubscribeOperationsResponse, UndoOperationRequest,
+    UndoOperationResponse,
 };
 use reef_lib::error::{Classify, ErrorKind};
 use reef_lib::jj::effects::OpEffects;
@@ -146,6 +147,124 @@ async fn lifecycle_operation(
         .await
         .ok()
         .flatten()
+}
+
+/// The marks an undo's caller carries: its agent, a remote token, or the web
+/// UI session whose call recorded it (R3.31).
+#[derive(Clone, Copy)]
+struct Marks<'a> {
+    agent: Option<&'a str>,
+    remote: Option<&'a crate::remote::Caller>,
+    web: Option<&'a str>,
+}
+
+impl Marks<'_> {
+    /// The remote token's id and name, as a transition row records them.
+    fn token(&self) -> Option<(String, String)> {
+        self.remote
+            .map(|caller| (caller.token_id.clone(), caller.token_name.clone()))
+    }
+}
+
+/// Who asks to undo `target`'s operation (R3.26): a web page or a person
+/// with no agent name, a remote listener's token, or an agent naming its
+/// workspace. `name` is the unmarked agent a record states.
+fn undo_caller(
+    target: &super::reading::Target,
+    marks: &Marks<'_>,
+    declared: Option<crate::lifecycle::Actor>,
+) -> (crate::undo::scope::UndoCaller, Option<String>) {
+    use crate::undo::scope::UndoCaller;
+    let (name, _, web) = crate::lifecycle::caller_parts(marks.agent);
+    let caller = if web.is_some() {
+        // A web undo is a person's, with its touch checked separately.
+        UndoCaller::Person
+    } else if let Some((id, _)) = &marks.token() {
+        // Through the remote listener the caller is its token's, whatever
+        // it declares.
+        UndoCaller::Token {
+            id: id.clone(),
+            workspace: target.workspace.as_ref().map(|record| record.id),
+        }
+    } else if crate::lifecycle::person_caller(declared, name.as_deref(), false) {
+        UndoCaller::Person
+    } else {
+        UndoCaller::Agent {
+            workspace: target.workspace.as_ref().map(|record| record.id),
+        }
+    };
+    (caller, name)
+}
+
+/// What `UndoOperation` would refuse before it writes (#480), in its own
+/// order: comments, who may undo it (R3.26), the inverse rows of a lifecycle
+/// operation, and the view's revert. Writes nothing.
+async fn plan_undo(
+    state: &Arc<AppState>,
+    target: &super::reading::Target,
+    entry: &OpEntry,
+    caller: &crate::undo::scope::UndoCaller,
+    marks: &Marks<'_>,
+) -> Result<(), Status> {
+    if let Some(entry) = comment_operation(target, &entry.id.to_string()).await {
+        return Err(status(reef_lib::jj::undo::UndoError::NotUndoable {
+            op: entry.id,
+            why: "it records comments; cancel an instruction with `reef comment cancel` instead",
+        }));
+    }
+    let owner = crate::undo::scope::OpOwner::of(entry);
+    let facts = crate::undo::scope::facts(state, &owner, caller).map_err(status)?;
+    crate::undo::scope::check(&entry.id.to_string(), &owner, caller, &facts)
+        .map_err(|refusal| status(refusal.in_repo(target.repo.id)))?;
+    let lifecycle = lifecycle_operation(target, &entry.id.to_string()).await;
+    if let Some((_, view)) = &lifecycle {
+        let token = marks.token();
+        crate::lifecycle::plan_rows(
+            state,
+            target.repo.id,
+            &entry.id,
+            (marks.agent, token.as_ref()),
+            match caller {
+                crate::undo::scope::UndoCaller::Person => crate::lifecycle::Actor::Human,
+                _ => crate::lifecycle::Actor::Agent,
+            },
+        )
+        .map_err(status)?;
+        if !view {
+            return Ok(());
+        }
+    }
+    // The view's revert, as `Write::Undo` plans it, with what landings
+    // recorded (S-348).
+    let head = state.reads.loaded(&target.handle).await.map_err(status)?;
+    let landings = state.db.undo_landings(target.repo.id).map_err(status)?;
+    let with_transitions = lifecycle.is_some();
+    let op_id = entry.id.clone();
+    let plan = state
+        .reads
+        .run(&target.handle, move || async move {
+            reef_lib::jj::undo::check_revert(&head, &op_id, with_transitions, &landings)
+                .await
+                .map_err(status)
+        })
+        .await
+        .map_err(status)?;
+    plan.map(|_| ())
+}
+
+/// Whether `error` is one of an undo's refusals, which `PlanUndo` answers as
+/// data, rather than a failure to read.
+fn refusal_of(error: &Status) -> bool {
+    use reef_api::error as reason;
+    crate::error::detail_of(error).is_some_and(|detail| {
+        [
+            reason::OPERATION_SUPERSEDED,
+            reason::OPERATION_NOT_UNDOABLE,
+            reason::OPERATION_NOT_IN_HISTORY,
+            reason::OPERATION_NOT_OWNED,
+        ]
+        .contains(&detail.reason.as_str())
+    })
 }
 
 /// What an undo wrote: its response, its own operation, and the changes it
@@ -678,6 +797,38 @@ impl OperationService for OperationsHandler {
         }))
     }
 
+    // #480: what an undo would refuse, before the pane offers one.
+    #[tracing::instrument(skip_all, fields(repo))]
+    async fn plan_undo(
+        &self,
+        request: Request<PlanUndoRequest>,
+    ) -> Result<Response<PlanUndoResponse>, Status> {
+        let state = &self.state;
+        let request_ref = request.get_ref();
+        let target = target(state, &request_ref.repo, "")?;
+        let entry = operation_entry(&target, &request_ref.operation_id).await?;
+        let agent = super::caller_of(&request)?;
+        let web_session = super::web_of(&request).map(|caller| caller.session.clone());
+        let marks = Marks {
+            agent: agent.as_deref(),
+            remote: super::remote_of(&request),
+            web: web_session.as_deref(),
+        };
+        let (caller, _name) = undo_caller(&target, &marks, None);
+        let operation_id = entry.id.to_string();
+        match plan_undo(state, &target, &entry, &caller, &marks).await {
+            Ok(()) => Ok(Response::new(PlanUndoResponse {
+                operation_id,
+                refusal: None,
+            })),
+            Err(refused) if refusal_of(&refused) => Ok(Response::new(PlanUndoResponse {
+                operation_id,
+                refusal: crate::error::detail_of(&refused),
+            })),
+            Err(error) => Err(error),
+        }
+    }
+
     // #478: the one-use challenge a web undo is made with.
     #[tracing::instrument(skip_all, fields(repo))]
     async fn start_undo(
@@ -685,6 +836,9 @@ impl OperationService for OperationsHandler {
         request: Request<StartUndoRequest>,
     ) -> Result<Response<StartUndoResponse>, Status> {
         let channel = super::identity::channel_of(&self.state, &request);
+        // The web UI's listener only, before any other refusal: no other
+        // channel starts a touch.
+        crate::identity::passkeys::web_only(&channel, "StartUndo").map_err(status)?;
         let state = &self.state;
         let request_ref = request.get_ref();
         // The challenge approves one operation by its full id, resolved now,
@@ -692,6 +846,17 @@ impl OperationService for OperationsHandler {
         // again later.
         let target = target(state, &request_ref.repo, "")?;
         let entry = operation_entry(&target, &request_ref.operation_id).await?;
+        // #480: what the undo would refuse is answered before the touch, so
+        // nobody spends one on a refusal.
+        let agent = super::caller_of(&request)?;
+        let web_session = super::web_of(&request).map(|caller| caller.session.clone());
+        let marks = Marks {
+            agent: agent.as_deref(),
+            remote: super::remote_of(&request),
+            web: web_session.as_deref(),
+        };
+        let (caller, _name) = undo_caller(&target, &marks, None);
+        plan_undo(state, &target, &entry, &caller, &marks).await?;
         let origin = state.web.origin().unwrap_or_default();
         let started = state
             .identity
@@ -713,8 +878,13 @@ impl OperationService for OperationsHandler {
         request: Request<UndoOperationRequest>,
     ) -> Result<Response<UndoOperationResponse>, Status> {
         let agent = super::caller_of(&request)?;
-        let remote = super::remote_of(&request)
-            .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
+        let web_session = super::web_of(&request).map(|caller| caller.session.clone());
+        let marks = Marks {
+            agent: agent.as_deref(),
+            remote: super::remote_of(&request),
+            web: web_session.as_deref(),
+        };
+        let remote = marks.token();
         // R3.47: an undo through the web listener names no workspace and
         // carries a passkey touch; `presence` is the web UI's alone.
         let channel = super::identity::channel_of(&self.state, &request);
@@ -732,35 +902,21 @@ impl OperationService for OperationsHandler {
         if let Some(record) = &target.workspace {
             // A token names only a workspace it created, as ReleaseWorkspace
             // does (R3.26 decision 3).
-            crate::remote::rules::check_owned(super::remote_of(&request), record)?;
+            crate::remote::rules::check_owned(marks.remote, record)?;
         }
-        let actor = crate::lifecycle::messages::actor_of(request_ref.actor);
-        let (name, _, web) = crate::lifecycle::caller_parts(agent.as_deref());
-        let caller = if web.is_some() {
-            // A web undo is a person's, with its touch checked below.
-            crate::undo::scope::UndoCaller::Person
-        } else if let Some((id, _)) = &remote {
-            // Through the remote listener the caller is its token's,
-            // whatever it declares.
-            crate::undo::scope::UndoCaller::Token {
-                id: id.clone(),
-                workspace: target.workspace.as_ref().map(|record| record.id),
-            }
-        } else if crate::lifecycle::person_caller(actor, name.as_deref(), false) {
-            crate::undo::scope::UndoCaller::Person
-        } else {
-            crate::undo::scope::UndoCaller::Agent {
-                workspace: target.workspace.as_ref().map(|record| record.id),
-            }
-        };
+        let declared = crate::lifecycle::messages::actor_of(request_ref.actor);
+        let (caller, name) = undo_caller(&target, &marks, declared);
         let owner = crate::undo::scope::OpOwner::of(&entry);
         let facts = crate::undo::scope::facts(state, &owner, &caller).map_err(status)?;
         let scope = crate::undo::scope::check(&entry.id.to_string(), &owner, &caller, &facts)
             .map_err(|refusal| status(refusal.in_repo(target.repo.id)))?;
-        let actor = match (&caller, scope) {
-            (crate::undo::scope::UndoCaller::Person, _) => crate::lifecycle::Actor::Human,
+        let actor = match caller {
+            crate::undo::scope::UndoCaller::Person => crate::lifecycle::Actor::Human,
             _ => crate::lifecycle::Actor::Agent,
         };
+        // The request's own fields take its body; the marks' borrows end
+        // here.
+        let web = marks.web.map(str::to_owned);
         let request = request.into_inner();
         if matches!(channel, crate::identity::issue::Channel::Web { .. }) {
             // The touch approves one operation by its full id, over the
@@ -1070,6 +1226,7 @@ mod tests {
                 op: op.clone(),
                 commit: "ab".repeat(20).parse().unwrap(),
                 bookmark: "main".into(),
+                moved_off: false,
             })),
         ] {
             assert!(refused_before_writing(&refused), "{refused:?}");
