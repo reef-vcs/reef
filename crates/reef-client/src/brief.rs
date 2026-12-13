@@ -744,6 +744,8 @@ impl<'a> From<&'a json::WorkspaceStatus> for WorkspaceStatus<'a> {
 #[schemars(rename = "brief.Published")]
 pub struct Published<'a> {
     publication: Publication<'a>,
+    #[serde(skip_serializing_if = "<[json::MovedWorkspace]>::is_empty")]
+    moved_workspaces: &'a [json::MovedWorkspace],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     notes: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -774,6 +776,7 @@ impl<'a> From<&'a json::Published> for Published<'a> {
                 update: publication.update.as_deref(),
                 dry_run: publication.dry_run,
             },
+            moved_workspaces: &published.moved_workspaces,
             notes: &published.notes,
             next: published.next.as_deref(),
         }
@@ -801,6 +804,8 @@ pub struct Rebased<'a> {
     conflict_count: u32,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     notes: &'a [String],
+    #[serde(skip_serializing_if = "<[json::MovedWorkspace]>::is_empty")]
+    moved_workspaces: &'a [json::MovedWorkspace],
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<&'a str>,
 }
@@ -815,6 +820,7 @@ impl<'a> From<&'a json::Rebased> for Rebased<'a> {
             rebased_count: rebased.rebased_count,
             conflict_count: rebased.conflict_count,
             notes: &rebased.notes,
+            moved_workspaces: &rebased.moved_workspaces,
             next: rebased.next.as_deref(),
         }
     }
@@ -871,6 +877,9 @@ mod tests {
             disk: None,
             overlaps: Vec::new(),
             overlap_count: 0,
+            base_move: None,
+            workspaces_above: Vec::new(),
+            workspaces_above_count: 0,
             step: None,
             lifecycle: None,
             conflicted_path_count: 0,

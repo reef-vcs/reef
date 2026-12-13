@@ -186,6 +186,7 @@ impl Manager {
             at: Timestamp::now(),
             detail: (!details.is_empty()).then(|| details.join("; ")),
         };
+        // Its end clears its notice (#424), in the same transaction.
         self.db.finish_workspace(id, state, lease_end, &reclaim)?;
         self.disk.forget(id);
         self.end_sessions(id);

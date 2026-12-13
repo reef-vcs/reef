@@ -498,6 +498,12 @@ impl Repo {
         Ok(commit.description().to_owned())
     }
 
+    /// `commit`'s change id, read before a write hides the commit.
+    pub async fn change_id_of(&self, commit: &CommitIdHex) -> Result<ChangeIdHex, RewriteError> {
+        let commit = self.repo.store().get_commit_async(&commit.to_id()).await?;
+        Ok(ChangeIdHex::of(commit.change_id()))
+    }
+
     /// Abandons `commit` in one operation recorded with `meta`, which this
     /// [`Repo`] adopts. The caller checks the commit with [`writable`]
     /// first.

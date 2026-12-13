@@ -6,12 +6,19 @@ use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_client::json::{
-    Created, GcReport, Inspected, Lease, Moved, Overlap, Repository, Status, Store, Workspace,
+    BaseMove, Created, GcReport, Inspected, Lease, Moved, MovedWorkspace, Overlap, Repository,
+    Status, Store, Workspace, WorkspaceAbove,
 };
 
 use serde::Serialize;
 
 use super::out::{TextRender, TextRow, block};
+
+/// An id in these lines: the first 12 characters, as the other text forms
+/// show ids.
+fn short(id: &str) -> String {
+    id.chars().take(12).collect()
+}
 
 /// Owners and other free text are cut to this many characters in tables.
 const NAME_WIDTH: usize = 40;
@@ -339,6 +346,101 @@ pub(crate) fn overlap_lines(overlaps: &[Overlap], overlap_count: u32) -> Vec<Str
     lines
 }
 
+/// Who moved a workspace's change (#424): `Workspace <id> (<owner>)`, or a
+/// write outside one.
+fn mover_text(moved: &BaseMove) -> String {
+    let owner = moved.by_owner.as_str();
+    match (&moved.by_workspace_id, owner.is_empty()) {
+        (Some(id), true) => format!("Workspace {id}"),
+        (Some(id), false) => format!("Workspace {id} ({owner})"),
+        (None, true) => "A write outside a workspace".to_owned(),
+        (None, false) => format!("A write outside a workspace ({owner})"),
+    }
+}
+
+/// The notice a moved workspace shows (#424), in one sentence: who moved
+/// its change, how often and when last, and the diff that shows what
+/// changed under it. `reef here`, `reef status` and `reef ws inspect`
+/// print it.
+pub(crate) fn base_moved_text(moved: &BaseMove) -> String {
+    let times = match moved.moves {
+        1 => "once".to_owned(),
+        n => format!("{n} times"),
+    };
+    let since = moved
+        .first_at
+        .as_deref()
+        .and_then(reef_client::json::clock_of)
+        .map_or_else(String::new, |at| format!(" since {at} UTC"));
+    let last = match moved.kind.as_deref() {
+        Some(kind) => format!(
+            " (last: {kind} of change {}, op {})",
+            short(&moved.below_change_id_reverse_hex),
+            short(&moved.operation_id)
+        ),
+        None => format!(" (last op {})", short(&moved.operation_id)),
+    };
+    format!(
+        "{} moved this change {times}{since}{last}; see what changed under you: reef diff --from {} --summary",
+        mover_text(moved),
+        short(&moved.from_commit_id)
+    )
+}
+
+/// Who is built on a workspace's change (#424), as one sentence: the first
+/// listed, and how many more. `None` when none is.
+pub(crate) fn built_on_text(above: &[WorkspaceAbove], count: u32) -> Option<String> {
+    let first = above.first()?;
+    let total = count.max(u32::try_from(above.len()).unwrap_or(u32::MAX));
+    let mut names = format!("{} ({})", first.id, first.owner);
+    if total > 1 {
+        let _ = write!(names, ", and {} more ({total} in all)", total - 1);
+    }
+    Some(format!(
+        "Built on this change: {names}. Editing or abandoning it moves them."
+    ))
+}
+
+/// The workspaces built on one's change (#424), one `id (owner)` per line,
+/// then a count of the rest: `reef status` and `reef ws inspect` print them
+/// under `Built on by:`.
+pub(crate) fn built_on_lines(above: &[WorkspaceAbove], count: u32) -> Vec<String> {
+    let mut lines: Vec<String> = above
+        .iter()
+        .map(|workspace| format!("{} ({})", workspace.id, workspace.owner))
+        .collect();
+    let more = usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(lines.len());
+    if more > 0 {
+        lines.push(format!("... and {more} more"));
+    }
+    lines
+}
+
+/// One workspace a write moved (#424): `moved workspace dc59… (bob) from
+/// 2ff0… to 22e1…`.
+pub(crate) fn moved_line(moved: &MovedWorkspace) -> String {
+    let who = if moved.owner.is_empty() {
+        short(&moved.id)
+    } else {
+        format!("{} ({})", short(&moved.id), moved.owner)
+    };
+    format!(
+        "moved workspace {who} from {} to {}",
+        short(&moved.from_commit_id),
+        short(&moved.to_commit_id)
+    )
+}
+
+/// The `moved:` lines a write prints, one per workspace it moved (#424).
+pub(crate) fn moved_lines(moved: &[MovedWorkspace]) -> Vec<String> {
+    moved
+        .iter()
+        .map(|moved| format!("moved: {}", moved_line(moved)))
+        .collect()
+}
+
 /// One line for a disk level that is not `ok` (#272), as `ws list` prints
 /// it on stderr: `reef: disk low: 18 GiB free (floor 24 GiB); new
 /// workspaces are refused; next: reef ws release <id>`.
@@ -452,6 +554,16 @@ impl TextRender for Inspected {
         block(w, &pairs)?;
         for line in overlap_lines(&self.workspace.overlaps, self.workspace.overlap_count) {
             writeln!(w, "{line}")?;
+        }
+        // #424: who moved its change, and who is built on it.
+        if let Some(moved) = &self.workspace.base_move {
+            writeln!(w, "Base moved: {}", base_moved_text(moved))?;
+        }
+        for line in built_on_lines(
+            &self.workspace.workspaces_above,
+            self.workspace.workspaces_above_count,
+        ) {
+            writeln!(w, "Built on by: {line}")?;
         }
         if !self.recent_snapshots.is_empty() {
             writeln!(w, "recent_snapshots:")?;

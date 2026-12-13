@@ -491,6 +491,70 @@ message Workspace {
   // The change's newest open UNDONE_OPERATION conflict (R3.26): it was
   // built on what an undo took back. Set where `missing_dependency` is.
   UndoneOperation undone_operation = 34;
+  // Another write moved this workspace's change onto a new parent (#424):
+  // its notice, unset when there is none. Set by GetWorkspace, GetStatus
+  // (one workspace) and ListWorkspaces; unset at an operation.
+  BaseMove base_move = 35;
+  // The other active workspaces of the repository built on this
+  // workspace's change (#424), at most 10, newest created first: their
+  // working-copy commits descend from this workspace's. Set by GetWorkspace
+  // and GetStatus at head for an active workspace; empty elsewhere, at an
+  // operation, and when there are none.
+  repeated WorkspaceAbove workspaces_above = 36;
+  // Such workspaces, in all.
+  uint32 workspaces_above_count = 37;
+}
+
+// Another write moved a workspace's change onto a new parent (#424): the
+// latest such move, and how many since the notice opened. It ends when the
+// workspace's own write moves its change, its change is abandoned, or it is
+// released.
+message BaseMove {
+  // The workspace the moving operation was recorded for; empty when it
+  // named none (a repository-scope write).
+  string by_workspace_id = 1;
+  // That workspace's owner, else the operation's agent; empty when neither
+  // is known. Untrusted text.
+  string by_owner = 2;
+  // What moved it.
+  OperationKind kind = 3;
+  // The latest moving operation, full hex.
+  string operation_id = 4;
+  // The change below whose write moved it, in hex.
+  string below_change_id = 5;
+  // Its commit before the first move.
+  string from_commit_id = 6;
+  // Its commit after the latest.
+  string to_commit_id = 7;
+  // How many moves since the notice opened; at least 1.
+  uint32 moves = 8;
+  // When the notice opened.
+  google.protobuf.Timestamp first_at = 9;
+  // When the latest move was recorded.
+  google.protobuf.Timestamp last_at = 10;
+}
+
+// An active workspace built on another workspace's change (#424).
+message WorkspaceAbove {
+  // The workspace.
+  string workspace_id = 1;
+  // Its owner, untrusted text.
+  string owner = 2;
+  // Its working-copy commit, as of its last snapshot or check-out.
+  string commit_id = 3;
+}
+
+// A workspace a write moved onto a new parent (#424), as the write's answer
+// names it. The workspace's own notice has the operation and how many.
+message MovedWorkspace {
+  // The moved workspace.
+  string workspace_id = 1;
+  // Its owner, untrusted text.
+  string owner = 2;
+  // Its commit before the write.
+  string from_commit_id = 3;
+  // And after it.
+  string to_commit_id = 4;
 }
 
 // Another open change that changes a path a workspace's change changes

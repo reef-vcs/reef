@@ -47,7 +47,9 @@ use tracing::Instrument as _;
 
 use super::create::{import_meta, resolve_start};
 use super::stores::{StorePlan, StoreRules, StoreTarget};
-use super::{Manager, ManagerError, MissingStores, Moved, Start, WorkspaceEntry, op_meta};
+use super::{
+    Manager, ManagerError, MissingStores, Moved, Start, WorkspaceEntry, base_moves, op_meta,
+};
 use crate::backend::{BaseEntry, SwapOutcome};
 use crate::model::{Attention, WorkspaceId, WorkspaceState};
 use crate::repo::RepoHandle;
@@ -319,6 +321,8 @@ impl Manager {
             attention,
             divergent,
         )?;
+        // The workspace decided its own base (#424).
+        base_moves::clear(&self.db, entry.paths.id);
         Ok(())
     }
 

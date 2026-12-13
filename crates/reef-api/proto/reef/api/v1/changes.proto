@@ -40,6 +40,7 @@ import "reef/api/v1/lifecycle.proto";
 import "reef/api/v1/operations.proto";
 import "reef/api/v1/options.proto";
 import "reef/api/v1/policy.proto";
+import "reef/api/v1/workspaces.proto";
 
 // The log, and reading and rewriting changes.
 service ChangeService {
@@ -500,6 +501,8 @@ message DescribeChangeResponse {
   Change change = 1;
   // The operation that rewrote it.
   Operation operation = 2;
+  // The workspaces it moved, whose changes were built on this one (#424).
+  repeated MovedWorkspace moved_workspaces = 3;
 }
 
 // Abandon a change.
@@ -521,6 +524,8 @@ message AbandonChangeResponse {
   string abandoned_commit_id = 1;
   // The operation that abandoned it.
   Operation operation = 2;
+  // The workspaces it moved, whose changes were built on this one (#424).
+  repeated MovedWorkspace moved_workspaces = 3;
 }
 
 // Move a change through its lifecycle.
@@ -887,6 +892,8 @@ message RebaseChangeResponse {
   repeated string notes = 14;
   // The fetch's operation; unset when no fetch ran or nothing changed.
   Operation fetch_operation = 15;
+  // The workspaces it moved, other than the one it named (#424).
+  repeated MovedWorkspace moved_workspaces = 16;
 }
 
 // Revert commits of a destination with a new change (R3.47).

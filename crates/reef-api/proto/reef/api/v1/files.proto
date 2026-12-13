@@ -8,6 +8,7 @@ package reef.api.v1;
 import "reef/api/v1/changes.proto";
 import "reef/api/v1/operations.proto";
 import "reef/api/v1/options.proto";
+import "reef/api/v1/workspaces.proto";
 
 // The virtual workspace API.
 service FileService {
@@ -247,6 +248,8 @@ message EditFilesResponse {
   Change change = 1;
   // The operation that recorded it.
   Operation operation = 2;
+  // The workspaces it moved, whose changes were built on this one (#424).
+  repeated MovedWorkspace moved_workspaces = 3;
 }
 
 // One edit of one path.

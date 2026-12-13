@@ -180,6 +180,18 @@ fn inside(ws: &v1::Workspace, in_run: bool, held: bool, disk: Option<&DiskStatus
         hint.push(' ');
         hint.push_str(&overlap);
     }
+    // #424: who moved its base, and who is built on it.
+    if let Some(moved) = &workspace.base_move {
+        hint.push(' ');
+        hint.push_str(&super::render::base_moved_text(moved));
+    }
+    if let Some(built_on) = super::render::built_on_text(
+        &workspace.workspaces_above,
+        workspace.workspaces_above_count,
+    ) {
+        hint.push(' ');
+        hint.push_str(&built_on);
+    }
     if disk.is_none() {
         workspace.disk = None;
     }
@@ -812,7 +824,8 @@ fn change_line(ws: &Workspace) -> String {
 /// `changed_file_count` when read, even 0; `next` when not empty; `state`
 /// when not `active`; `held`, `divergent`, `attention` and
 /// `conflicted_path_count` when set; `disk`, `disk_status`, `push`,
-/// `overlaps` and `overlap_count` when present. Dropped: `repo_id`,
+/// `overlaps` and `overlap_count`, `base_move` and `workspaces_above` when
+/// present. Dropped: `repo_id`,
 /// `owner`, `purpose`, `change_id`, `commit_id`, `backend`, `created_at`,
 /// `last_snapshot_at`, `last_snapshot_op`, `lease`, `watcher`,
 /// `watch_state`, `local_snapshot_count`, `stores`, `provenance`,
@@ -867,6 +880,12 @@ pub(crate) struct BriefInside<'a> {
     /// Such changes, in all.
     #[serde(skip_serializing_if = "is_zero")]
     overlap_count: u32,
+    /// Another write moved its change onto a new parent (#424).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_move: Option<&'a reef_client::json::BaseMove>,
+    /// Active workspaces built on its change (#424).
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    workspaces_above: &'a [reef_client::json::WorkspaceAbove],
     /// What to do, in a sentence or two.
     hint: &'a str,
     /// The command that does it.
@@ -906,6 +925,8 @@ impl<'a> From<&'a Inside> for BriefInside<'a> {
                 .map(reef_client::brief::Overlap::from)
                 .collect(),
             overlap_count: ws.overlap_count,
+            base_move: ws.base_move.as_ref(),
+            workspaces_above: &ws.workspaces_above,
             hint: &here.hint,
             next: &here.next,
         }

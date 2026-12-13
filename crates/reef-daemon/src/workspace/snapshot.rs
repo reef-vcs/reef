@@ -49,6 +49,7 @@ use std::time::Instant;
 
 use futures::FutureExt as _;
 use reef_lib::error::ErrorChain;
+use reef_lib::jj::rewrite::WorkingCopy;
 use reef_lib::jj::snapshot::UntrackedReasonKind;
 use reef_lib::jj::{
     ChangeIdHex, CommitIdHex, FullScanReason, IgnoreSources, OpKind, OpMeta, OperationIdHex,
@@ -57,7 +58,7 @@ use reef_lib::jj::{
 use reef_lib::telemetry::elapsed_ms;
 use tracing::Instrument as _;
 
-use super::{Manager, ManagerError, SnapshotSpec, WorkspaceEntry};
+use super::{Manager, ManagerError, SnapshotSpec, WorkspaceEntry, base_moves};
 
 /// What [`Manager::snapshot_for_read`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +99,7 @@ pub struct ReadAnswer {
 }
 use crate::backend::BackendError;
 use crate::db::Db;
-use crate::model::{Attention, Timestamp, WorkspaceId, WorkspaceState};
+use crate::model::{Attention, RepoId, Timestamp, WorkspaceId, WorkspaceState};
 use crate::snapshot::index::{self, SnapshotEntry};
 use crate::snapshot::journal::covered;
 use crate::snapshot::{
@@ -144,8 +145,39 @@ struct Ran {
     conflict: bool,
     /// Other workspaces whose commit its rebase of descendants moved,
     /// descendants first: each follows with a snapshot of its own (#91,
-    /// #202).
-    moved: Vec<WorkspaceId>,
+    /// #202), and carries the notice that this snapshot moved its base
+    /// (#424).
+    moved: Vec<MovedCopy>,
+}
+
+/// A workspace a commit's rebase of descendants moved, with its working
+/// copy on either side: what the follow records and what it checks out.
+pub(super) struct MovedCopy {
+    /// The moved workspace.
+    pub(super) id: WorkspaceId,
+    /// Its working copy before the move.
+    pub(super) before: WorkingCopy,
+    /// And after it.
+    pub(super) after: WorkingCopy,
+    /// This snapshot owes its follow: it marked the workspace first, so it
+    /// is the one to snapshot it. A move it did not mark still shows in the
+    /// notice.
+    pub(super) follow: bool,
+}
+
+/// Who moved the workspaces a snapshot's rebase of descendants moved, for
+/// their notices (#424).
+pub(super) struct MovedBy {
+    /// The repository.
+    pub(super) repo: RepoId,
+    /// The workspace that was snapshotted.
+    pub(super) workspace: WorkspaceId,
+    /// Its owner, untrusted text.
+    pub(super) owner: String,
+    /// The snapshot's operation, full hex.
+    pub(super) operation: String,
+    /// The snapshot's change.
+    pub(super) change: String,
 }
 
 /// Whether the snapshot wrote an operation.
@@ -635,7 +667,16 @@ impl Manager {
                 .await;
         }
         self.verify_stores(entry, &outcome, &record.commit_id).await;
-        self.follow_moved(ran.moved);
+        self.follow_moved(
+            ran.moved,
+            MovedBy {
+                repo: record.repo_id,
+                workspace: id,
+                owner: record.owner.clone(),
+                operation: outcome.op_id.to_string(),
+                change: outcome.change_id.clone(),
+            },
+        );
         self.scheduler.run_hooks(&outcome);
         // A full scan that succeeded saw every write made before it began;
         // a narrowed one, every path journaled when it took the journal
@@ -743,7 +784,7 @@ impl Manager {
         before: &ReadonlyRepo,
         committed: &SnapshotCommit,
         skip: &str,
-    ) -> Vec<WorkspaceId> {
+    ) -> Vec<MovedCopy> {
         let moved = match reef_lib::jj::rewrite::moved_working_copies(before, &committed.repo, skip)
             .await
         {
@@ -756,20 +797,28 @@ impl Manager {
         moved
             .into_iter()
             // Another workspace on the same change is ADR 0018's: it adopts,
-            // or diverges, at its own next snapshot.
+            // or diverges, at its own next snapshot, and is no base move.
             .filter(|(_, now)| now.change_id != committed.change_id)
-            .filter_map(|(_, now)| now.workspace.strip_prefix("reef-")?.parse().ok())
-            .filter(|id| {
-                self.entry(*id)
-                    .is_some_and(|entry| !entry.follow_pending.swap(true, Ordering::AcqRel))
+            .filter_map(|(was, now)| {
+                let id = now.workspace.strip_prefix("reef-")?.parse().ok()?;
+                let entry = self.entry(id)?;
+                Some(MovedCopy {
+                    id,
+                    before: was,
+                    after: now,
+                    follow: !entry.follow_pending.swap(true, Ordering::AcqRel),
+                })
             })
             .collect()
     }
 
-    /// Snapshots each workspace in `moved`, in order, after the snapshot
-    /// that moved them: an idle one checks its new tree out (#202), a busy
-    /// one carries its edits onto it (#91). Runs as its own task.
-    fn follow_moved(&self, moved: Vec<WorkspaceId>) {
+    /// Records the notice of each workspace in `moved`, then snapshots the
+    /// ones this snapshot owes a follow, in order: an idle one checks its
+    /// new tree out (#202), a busy one carries its edits onto it (#91). The
+    /// notice (#424) names `by`: the workspace, its owner, the operation and
+    /// the change whose snapshot moved them. Runs as its own task, off the
+    /// repository thread.
+    fn follow_moved(&self, moved: Vec<MovedCopy>, by: MovedBy) {
         if moved.is_empty() {
             return;
         }
@@ -777,21 +826,44 @@ impl Manager {
             return;
         };
         let task = async move {
-            for id in moved {
+            for moved in moved {
+                let id = moved.id;
                 // A snapshot of it that loaded a head since has followed.
-                let owed = manager
+                let owed = moved.follow
+                    && manager
+                        .entry(id)
+                        .is_some_and(|entry| entry.follow_pending.swap(false, Ordering::AcqRel));
+                if owed {
+                    let kind = SnapshotKind::Explicit;
+                    if let Err(error) = manager
+                        .snapshot_with(id, kind, description(kind, id, None), None)
+                        .await
+                    {
+                        tracing::info!(workspace_id = %id, error = %ErrorChain(&error), "cannot follow a rebased commit now; the workspace follows at its next snapshot");
+                    }
+                }
+                // After the follow: a snapshot that carried the workspace's
+                // edits rewrote its commit again, and the notice's `to` is
+                // where it is now.
+                let to = manager
                     .entry(id)
-                    .is_some_and(|entry| entry.follow_pending.swap(false, Ordering::AcqRel));
-                if !owed {
-                    continue;
-                }
-                let kind = SnapshotKind::Explicit;
-                if let Err(error) = manager
-                    .snapshot_with(id, kind, description(kind, id, None), None)
-                    .await
-                {
-                    tracing::info!(workspace_id = %id, error = %ErrorChain(&error), "cannot follow a rebased commit now; the workspace follows at its next snapshot");
-                }
+                    .map(|entry| entry.record().commit_id)
+                    .filter(|commit| commit != moved.before.commit_id.as_str())
+                    .unwrap_or_else(|| moved.after.commit_id.to_string());
+                base_moves::record(
+                    &manager.db,
+                    &base_moves::BaseMove {
+                        repo: by.repo,
+                        workspace: id,
+                        by_workspace: Some(by.workspace),
+                        by_owner: &by.owner,
+                        kind: reef_api::v1::OperationKind::Snapshot,
+                        operation_id: &by.operation,
+                        below_change: &by.change,
+                        from_commit: moved.before.commit_id.as_str(),
+                        to_commit: &to,
+                    },
+                );
             }
         };
         tokio::spawn(task.instrument(tracing::Span::current()));
@@ -1056,8 +1128,9 @@ impl Pipeline<'_> {
 /// What [`Pipeline::commit`] wrote.
 struct Committed {
     commit: SnapshotCommit,
-    /// The other workspaces it moved, to follow (#91, #202).
-    moved: Vec<WorkspaceId>,
+    /// The other workspaces it moved, to follow (#91, #202), and to tell
+    /// (#424).
+    moved: Vec<MovedCopy>,
     /// `Some(disk)`: the commit has files that are not on disk yet, the
     /// tree the scan read being `disk`: the scan was carried onto a write's
     /// commit, or merged onto an ancestor's rebase of its commit.
@@ -1287,7 +1360,7 @@ fn walk_reason(trigger: &Trigger, ran: &Ran) -> Option<WalkReason> {
 /// carried commit has one.
 fn log_outcome(
     outcome: &SnapshotOutcome,
-    repo: crate::model::RepoId,
+    repo: RepoId,
     (updated_files, conflict): (u32, bool),
     stale: Option<WalkReason>,
     begun: Instant,

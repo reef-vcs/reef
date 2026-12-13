@@ -150,6 +150,7 @@ pub(crate) async fn describe(ctx: &Ctx, args: DescribeArgs) -> Result<(), CliErr
         (_, None) => "described".to_owned(),
     };
     ctx.out.done(&described, &note)?;
+    note_moved(ctx, &described.moved_workspaces);
     note_divergence(ctx, described.workspace.as_ref());
     Ok(())
 }
@@ -173,6 +174,7 @@ pub(crate) async fn abandon(ctx: &Ctx, args: AbandonArgs) -> Result<(), CliError
     let abandoned = Abandoned::from_response(&response, workspace);
     let note = format!("abandoned {}", short(&abandoned.abandoned_commit_id));
     ctx.out.done(&abandoned, &note)?;
+    note_moved(ctx, &abandoned.moved_workspaces);
     note_divergence(ctx, abandoned.workspace.as_ref());
     Ok(())
 }
@@ -220,6 +222,14 @@ pub(crate) async fn workspace_after(ctx: &Ctx, id: Option<&str>) -> Option<Works
             ));
             None
         }
+    }
+}
+
+/// The `moved:` lines a write prints for the workspaces it moved (#424),
+/// in text mode; its JSON carries them.
+pub(crate) fn note_moved(ctx: &Ctx, moved: &[reef_client::json::MovedWorkspace]) {
+    for line in super::render::moved_lines(moved) {
+        ctx.out.note(&line);
     }
 }
 

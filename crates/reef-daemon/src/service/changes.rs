@@ -392,8 +392,13 @@ impl ChangeService for ChangesHandler {
         let mut change = rewritten.change.as_ref().map(convert::change);
         crate::lifecycle::messages::fill(&self.state, target.repo.id, change.iter_mut(), None)
             .await;
+        let moved_workspaces = crate::base_moves::messages(&rewritten.moved);
         Ok(Response::new(fit_one_change(
-            DescribeChangeResponse { change, operation },
+            DescribeChangeResponse {
+                change,
+                operation,
+                moved_workspaces,
+            },
             |response| response.change.as_mut(),
         )))
     }
@@ -419,6 +424,7 @@ impl ChangeService for ChangesHandler {
                 .map(|id| id.to_string())
                 .unwrap_or_default(),
             operation,
+            moved_workspaces: crate::base_moves::messages(&rewritten.moved),
         }))
     }
 

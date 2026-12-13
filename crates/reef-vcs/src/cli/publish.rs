@@ -115,6 +115,9 @@ impl TextRender for Published {
         for note in &self.notes {
             writeln!(w, "{note}")?;
         }
+        for line in super::render::moved_lines(&self.moved_workspaces) {
+            writeln!(w, "{line}")?;
+        }
         let hint = publication.pull_request.as_ref();
         if let Some(url) = hint
             .map(|hint| hint.url.as_str())

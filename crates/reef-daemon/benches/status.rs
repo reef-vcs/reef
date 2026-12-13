@@ -17,7 +17,10 @@
 //!   open changes sharing a path with this one, each named as an overlap
 //!   (#263);
 //! - `map_open_changes`: `GetWorkspaceMap` over the same 21 workspaces
-//!   (R3.36), each listed with its 20 overlaps from a warm cache.
+//!   (R3.36), each listed with its 20 overlaps from a warm cache;
+//! - `index_clean_built_on`: `index_clean` with the same fleet and one more
+//!   workspace built on this one's change, carrying a base move (#424): a
+//!   status reads its notice and one `is_ancestor` per other workspace.
 //!
 //! An `index_*` call that answers other than `index` panics: that is Phase
 //! 2's "without a tree walk", checked on every run. Results are in
@@ -39,8 +42,8 @@ use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use reef_api::v1::{
-    CreateWorkspaceRequest, GetStatusRequest, GetWorkspaceMapRequest, StatusSource,
-    StatusWalkReason, WorkspaceStatus,
+    CreateWorkspaceRequest, GetStatusRequest, GetWorkspaceMapRequest, GetWorkspaceRequest,
+    StatusSource, StatusWalkReason, WorkspaceStatus,
 };
 use reef_daemon::config::WatcherBackend;
 use reef_daemon::testing::TestDaemon;
@@ -266,6 +269,53 @@ fn bench(c: &mut Criterion) {
                     "{} workspaces, not {} overlaps each",
                     answer.workspaces.len(),
                     OPEN_CHANGES
+                );
+            }
+            total
+        });
+    });
+    // #424: a workspace built on this one's change, which a snapshot of
+    // this one moves, so it carries the notice too.
+    rt.block_on(daemon.client.snapshot_workspace("", &ws.id, ""))
+        .unwrap();
+    let mine = rt
+        .block_on(daemon.client.get_workspace(GetWorkspaceRequest {
+            workspace: ws.id.clone(),
+            ..GetWorkspaceRequest::default()
+        }))
+        .unwrap()
+        .workspace
+        .unwrap()
+        .commit_id;
+    rt.block_on(daemon.client.create_workspace(CreateWorkspaceRequest {
+        repo: repo.id.clone(),
+        owner: "bench-built-on@reef".to_owned(),
+        start: Some(reef_api::v1::create_workspace_request::Start::NewOn(mine)),
+        ..CreateWorkspaceRequest::default()
+    }))
+    .unwrap();
+    std::fs::write(
+        root.join("bench-built-on.txt"),
+        "x
+",
+    )
+    .unwrap();
+    rt.block_on(daemon.client.snapshot_workspace("", &ws.id, ""))
+        .unwrap();
+    settle();
+    group.bench_function("index_clean_built_on", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let begun = Instant::now();
+                let answer = status(false);
+                total += begun.elapsed();
+                index(&answer, "index_clean_built_on");
+                let workspace = answer.workspace.as_ref().unwrap();
+                assert_eq!(workspace.workspaces_above_count, 1);
+                assert!(
+                    workspace.base_move.is_none(),
+                    "this workspace was not moved"
                 );
             }
             total

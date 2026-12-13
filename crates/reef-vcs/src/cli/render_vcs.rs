@@ -226,6 +226,16 @@ impl TextRender for RepoStatus {
                 {
                     writeln!(w, "{line}")?;
                 }
+                // #424: who moved its change, and who is built on it.
+                if let Some(moved) = &workspace.base_move {
+                    writeln!(w, "Base moved: {}", super::render::base_moved_text(moved))?;
+                }
+                for line in super::render::built_on_lines(
+                    &workspace.workspaces_above,
+                    workspace.workspaces_above_count,
+                ) {
+                    writeln!(w, "Built on by: {line}")?;
+                }
             }
         }
         if let Some(repo) = &self.repository {
