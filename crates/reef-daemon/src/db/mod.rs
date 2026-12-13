@@ -2,7 +2,8 @@
 //! workspaces, leases, the reclaim log, the base cache, shared stores,
 //! remote tokens, evidence (ADR 0055), the artifact store's index (ADR
 //! 0056), operator identities and session keys (ADR 0057), provenance (ADR
-//! 0058), and executor jobs (ADR 0059), in one SQLite file per machine.
+//! 0058), executor jobs (ADR 0059), and paired devices' push subscriptions
+//! (ADR 0119), in one SQLite file per machine.
 //!
 //! [`Db`] owns one connection behind a [`std::sync::Mutex`]; every method
 //! takes the lock for one short statement or transaction, so `&Db` can be
@@ -47,6 +48,7 @@ mod leases;
 pub(crate) mod lifecycle;
 mod passkeys;
 mod provenance;
+pub(crate) mod push;
 mod reclaims;
 mod remote_tokens;
 mod repositories;
@@ -83,6 +85,7 @@ pub use passkeys::{PasskeyInserted, PasskeyRemover, PasskeyRow, PasskeyUsed};
 pub use provenance::{
     DeclaredColumns, ProvenanceFilter, ProvenanceRow, ProvenanceSessionRow, StoredProvenance,
 };
+pub use push::{Cursor, NewPushRow, PushResult, PushRow};
 pub use remote_tokens::{Digest, RemoteTokenRow, TokenScope};
 
 pub use base_moves::BaseMoveRow;
@@ -123,7 +126,8 @@ pub use undo::{UndoDependentRow, UndoRecordRow};
 /// slots), `0046_evidence_link_base` (#477; `0045` is R3.18's slot) and
 /// `0047_intent_escalation` (R3.29), `0050_remote_passkeys` (R3.40's
 /// second pull request; `0048` and `0049` are the sibling tickets' slots),
-/// `0051_base_moves` (#424) and `0052_web_touches` (#478).
+/// `0051_base_moves` (#424), `0052_web_touches` (#478) and `0053_push`
+/// (R3.40's third pull request).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -277,6 +281,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0052_web_touches",
         include_str!("migrations/0052_web_touches.sql"),
     ),
+    ("0053_push", include_str!("migrations/0053_push.sql")),
 ];
 
 /// The schema version (`user_version`) of a fully migrated database: the
@@ -598,6 +603,12 @@ impl Db {
             insert.execute((META_CREATED_AT, created_at))?;
             Ok(())
         })
+    }
+
+    /// SQLite's count of rows changed since the connection opened, for a
+    /// test that says nothing wrote.
+    pub fn total_changes(&self) -> u64 {
+        self.lock().total_changes()
     }
 
     /// The database's `PRAGMA user_version`, which after a successful open
@@ -1077,7 +1088,8 @@ mod tests {
                 "0047_intent_escalation",
                 "0050_remote_passkeys",
                 "0051_base_moves",
-                "0052_web_touches"
+                "0052_web_touches",
+                "0053_push"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1148,7 +1160,8 @@ mod tests {
                 "0047_intent_escalation",
                 "0050_remote_passkeys",
                 "0051_base_moves",
-                "0052_web_touches"
+                "0052_web_touches",
+                "0053_push"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
