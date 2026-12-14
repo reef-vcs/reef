@@ -436,13 +436,34 @@ describe("the proposal page", () => {
     expect(screen.getAllByRole("textbox").length).toBeGreaterThan(0);
   });
 
+  it("hands focus back to Decline when the form is kept", async () => {
+    installAuthenticator();
+    Element.prototype.scrollIntoView = vi.fn();
+    await open(daemonWithDiff());
+    await act(() => {
+      button("Decline").click();
+    });
+    await act(() => {
+      button("Keep it").click();
+    });
+    expect(screen.queryByLabelText(/Why/)).toBeNull();
+    expect(document.activeElement).toBe(button("Decline"));
+  });
+
   it("declines with a reason, at the commit and state the page showed", async () => {
     installAuthenticator();
+    // jsdom has no layout, and so no scrollIntoView.
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = scrolled;
     const daemon = daemonWithDiff();
     await open(daemon);
     await act(() => {
       button("Decline").click();
     });
+    // On a phone the form is at the end of the page: opening it brings it there.
+    const why = screen.getByLabelText(/Why/);
+    expect(document.activeElement).toBe(why);
+    expect(scrolled.mock.contexts).toEqual([why.closest("form")]);
     const submit = screen.getAllByRole<HTMLButtonElement>("button", { name: "Decline" })[1];
     expect(submit?.disabled).toBe(true);
     fireEvent.input(screen.getByLabelText(/Why/), { target: { value: "No test for the race." } });

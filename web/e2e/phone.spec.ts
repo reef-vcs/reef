@@ -269,6 +269,19 @@ test("a paired phone reads, decides once verified, and ends when told", async ({
         /no passkey for this address|no passkey support/,
       );
       await expect(page.getByRole("button", { name: "Decline" })).toBeEnabled();
+      // Its form is at the end of the page, under the diff: opening it brings it there.
+      await page.getByRole("button", { name: "Decline" }).click();
+      const why = page.getByLabel(/^Why/);
+      await expect(why).toBeInViewport({ ratio: 1 });
+      await expect(why).toBeFocused();
+      // In view and not under the sticky bar.
+      expect(
+        await why.evaluate((field) => {
+          const box = field.getBoundingClientRect();
+          return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === field;
+        }),
+      ).toBe(true);
+      await page.getByRole("button", { name: "Keep it" }).click();
       await noSidewaysScroll(page, "a proposal on a paired phone");
     });
 

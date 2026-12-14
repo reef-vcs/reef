@@ -9,7 +9,15 @@
 // moves to the new version: a sign-off is bound to one tree, and the page
 // never signs or declines a tree nobody looked at. All text from the API is
 // rendered as text.
-import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { client, type Connection } from "../api/connection";
 import { CommentKind, HelpState } from "../gen/reef/api/v1/comment_event_pb";
 import type { Evidence } from "../gen/reef/api/v1/evidence_pb";
@@ -411,8 +419,18 @@ function DeclineForm({
 }) {
   const [reason, setReason] = useState("");
   const [stack, setStack] = useState(false);
+  // On a phone the form sits at the end of the page, under the diff, so
+  // opening it brings it to the person (R3.40). A layout effect runs in the
+  // tap's own commit, which is when iOS opens the keyboard for a focus.
+  const form = useRef<HTMLFormElement>(null);
+  const why = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    why.current?.focus({ preventScroll: true });
+    form.current?.scrollIntoView({ block: "nearest" });
+  }, []);
   return (
     <form
+      ref={form}
       className="decline-form"
       onSubmit={(event) => {
         event.preventDefault();
@@ -422,6 +440,7 @@ function DeclineForm({
       <label>
         Why (the agent reads this as its next instruction)
         <textarea
+          ref={why}
           required
           value={reason}
           onChange={(event) => {
@@ -500,6 +519,7 @@ export function Proposal({
     if (subject) document.title = `${subject} · Proposal — Reef`;
   }, [subject]);
 
+  const declineToggle = useRef<HTMLButtonElement>(null);
   const busy = action.kind === "working";
   const run = useCallback(
     (name: ActionName, step: Step, write: (onStep: (step: Step) => void) => Promise<string>) => {
@@ -659,6 +679,7 @@ export function Proposal({
           disabled={busy || declineOff !== null}
           aria-describedby={declineOff && !busy ? "decide-why" : undefined}
           aria-expanded={declining}
+          ref={declineToggle}
           onClick={() => {
             setDeclining((open) => !open);
           }}
@@ -697,12 +718,16 @@ export function Proposal({
           onDecline={onDecline}
           onCancel={() => {
             setDeclining(false);
+            declineToggle.current?.focus();
           }}
         />
       )}
-      {action.kind === "working" && <p className="secondary">{STEP_WORDS[action.step]}</p>}
-      {action.kind === "done" && <p role="status">{action.words}</p>}
-      {action.kind === "failed" && <FailureView failure={action.failure} />}
+      {/* On a phone, beside the decision, where the person is (R3.40). */}
+      <div className="proposal-outcome">
+        {action.kind === "working" && <p className="secondary">{STEP_WORDS[action.step]}</p>}
+        {action.kind === "done" && <p role="status">{action.words}</p>}
+        {action.kind === "failed" && <FailureView failure={action.failure} />}
+      </div>
       <Intent repo={repo} read={read} />
       <EvidenceSection read={read} />
       <ProposalTests
