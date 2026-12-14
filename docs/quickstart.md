@@ -335,7 +335,7 @@ Compare the fingerprint with `reef remote show` on the daemon's machine, over a 
 - A token is `read` by default and expires in 30 days: `--scope write` lets it describe, abandon, undo, edit and create workspaces; `--expires never` keeps it until `reef remote token revoke`. `remote token list` shows when each was last used and from where; `rotate --overlap 1d` gives a new secret while the old one still works.
 - In remote mode a command needs `--workspace` or `--repo`: this machine's directory is not on the daemon's. `here`, `ws run`, `ui`, `init`, `mcp`, `daemon` (except `status`), `config`, `backup`, `ws gc`, `store build`, `repo register`, `remote token` and `remote pair` run only on the daemon's machine.
 - The web UI is at the URL `token create` prints (the link holds the token). With the generated certificate, the browser warns once; compare the fingerprint in its details before accepting.
-- `reef remote pair iphone` puts the inbox, every proposal and its diff on your phone's Home Screen, with a token that only reads: [docs/phone.md](phone.md).
+- `reef remote pair iphone` puts the inbox, every proposal and its diff on your phone's Home Screen, with a token of its own; it decides with a passkey of its own: [docs/phone.md](phone.md).
 - Until Reef has had an external security review, serve the listener on a private network (a VPN or a cloud VPC), not the open internet. A `read` token sees presence and workspace purposes, which carry agents' command lines.
 
 ## Configuration

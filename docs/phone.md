@@ -1,8 +1,8 @@
 # Reef on your phone
 
-A phone on your network can have the triage inbox ([inbox](inbox.md)), every proposal and its diff on its Home Screen. Your own daemon serves them; there is no app store, no account with Reef and no relay. The phone holds a token that only reads, and it ends when you say so. Its design is [ADR 0095](adr/0095-paired-devices.md).
+A phone on your network can have the triage inbox ([inbox](inbox.md)), every proposal and its diff on its Home Screen. Your own daemon serves them; there is no app store, no account with Reef and no relay. The phone holds a token of its own, and it ends when you say so. Its design is [ADR 0095](adr/0095-paired-devices.md).
 
-For now the phone **reads only**. You accept, decline, answer and comment in the web UI on the computer Reef runs on. Deciding on the phone, with a passkey, and notifications arrive with the next two parts of R3.40.
+The phone decides with its own passkey ([Its passkey](#its-passkey)): open **Passkeys** from the settings button. Notifications arrive with the last part of R3.40.
 
 ## Set it up
 

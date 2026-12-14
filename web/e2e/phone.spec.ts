@@ -352,7 +352,11 @@ test("a paired phone reads, decides once verified, and ends when told", async ({
     await test.step("Settings names it; a revoke ends it", async () => {
       await page.getByRole("button", { name: "Settings" }).click();
       const phone = page.getByRole("region", { name: "This phone" });
-      await expect(phone.getByText(/^Paired as iphone until .* It only reads\.$/)).toBeVisible();
+      await expect(
+        phone.getByText(
+          /^Paired as iphone until .* It decides with a passkey of its own, which the computer approves\.$/,
+        ),
+      ).toBeVisible();
       await noSidewaysScroll(page, "Settings");
       // Over the proposal's sticky action bar, not under it.
       await phone.getByRole("button", { name: "Unpair this phone" }).click();
@@ -667,7 +671,9 @@ test("a phone's passkey, approved on the computer, accepts a proposal", async ({
     const card = phone.getByRole("region", { name: new RegExp(`^${reef.identity}`) });
 
     await test.step("the phone adds a passkey, which waits for the computer", async () => {
-      await phone.goto("/passkeys");
+      // Through Settings, as a Home Screen app has no address bar.
+      await phone.getByRole("button", { name: "Settings" }).click();
+      await phone.getByRole("link", { name: "Passkeys" }).click();
       await card.getByLabel("Label").fill("iPhone Face ID");
       await card.getByRole("button", { name: "Add a passkey" }).click();
       await expect(card.getByText(/must match/)).toBeVisible();
