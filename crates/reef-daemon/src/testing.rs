@@ -334,6 +334,12 @@ pub mod push {
         state.push.wake();
     }
 
+    /// How many passes the sender has made: a test that says a wait no row
+    /// needs does not keep it busy reads this before and after.
+    pub fn passes(state: &Arc<AppState>) -> u64 {
+        state.push.passes()
+    }
+
     /// Stores a subscription as `SubscribePush` would, without the welcome:
     /// a test's way to a row.
     pub fn subscribe(

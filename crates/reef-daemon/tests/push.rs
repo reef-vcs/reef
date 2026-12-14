@@ -117,19 +117,32 @@ impl Server {
     }
 
     fn transport(&self) -> TestTransport {
-        let port = self.addr.port();
         let refuse = Arc::clone(&self.refuse);
+        let answers = vec!["127.0.0.1".parse().unwrap()];
         TestTransport {
             resolver: Arc::new(move |_| {
                 if refuse.load(Ordering::Relaxed) {
                     Vec::new()
                 } else {
-                    vec!["127.0.0.1".parse().unwrap()]
+                    answers.clone()
                 }
             }),
             roots: Arc::clone(&self.roots),
             allow_private: true,
-            port,
+            port: self.addr.port(),
+        }
+    }
+
+    /// A transport whose name answers `answers` in that order, all at this
+    /// server's port: the guard tries them until one connects.
+    fn transport_via(&self, answers: &[&str]) -> TestTransport {
+        let answers: Vec<std::net::IpAddr> =
+            answers.iter().map(|addr| addr.parse().unwrap()).collect();
+        TestTransport {
+            resolver: Arc::new(move |_| answers.clone()),
+            roots: Arc::clone(&self.roots),
+            allow_private: true,
+            port: self.addr.port(),
         }
     }
 
@@ -221,8 +234,15 @@ async fn daemon() -> (TestDaemon, String) {
     (daemon, id)
 }
 
-/// A device token row and a subscription for it.
+/// A device token row and a subscription for it, at the one endpoint every
+/// test but a pair of rows shares.
 fn subscribe(daemon: &TestDaemon, token: &str) {
+    subscribe_at(daemon, token, "https://fcm.googleapis.com/wp/one");
+}
+
+/// The same, at an endpoint of its own: a subscription is keyed by endpoint,
+/// so two live rows need two.
+fn subscribe_at(daemon: &TestDaemon, token: &str, endpoint: &str) {
     let state = daemon.handle.state();
     state
         .db
@@ -251,14 +271,7 @@ fn subscribe(daemon: &TestDaemon, token: &str) {
         ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &random)
             .unwrap();
     let p256dh = private.compute_public_key().unwrap().as_ref().to_vec();
-    push::subscribe(
-        state,
-        token,
-        "https://fcm.googleapis.com/wp/one",
-        p256dh,
-        vec![7; 16],
-    )
-    .unwrap();
+    push::subscribe(state, token, endpoint, p256dh, vec![7; 16]).unwrap();
     push::start(state);
 }
 
@@ -426,6 +439,32 @@ async fn statuses_mean_one_thing() {
     assert!(row(&daemon, "psh_route").unwrap().last_error.is_some());
 }
 
+// Review: an unreachable first answer is no failure. The name answers with an
+// IPv6 loopback address nothing listens on and then the server's IPv4 one,
+// and the delivery is accepted at the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_first_answer_falls_through() {
+    let server = Server::start().await;
+    let (daemon, repo) = daemon().await;
+    let state = daemon.handle.state();
+    push::set_transport(state, server.transport_via(&["::1", "127.0.0.1"]));
+    ask(&daemon, &repo).await;
+    subscribe(&daemon, "psh_fall");
+    settled(&daemon, "psh_fall").await;
+    set_cursor(&daemon, "psh_fall", 0);
+    push::wake(state);
+    until("the second address's answer", || server.requests() == 1).await;
+    until("the accepted row", || {
+        row(&daemon, "psh_fall").is_some_and(|row| row.last_status == Some(201))
+    })
+    .await;
+    assert_eq!(
+        server.requests(),
+        1,
+        "one message, at the address that answers"
+    );
+}
+
 // R3.40 42: the cursor moves only after an accepted message; a failed send
 // then an answered item sends nothing; a restart sends nothing again; a
 // crash between send and cursor sends once more with the same topic.
@@ -532,6 +571,55 @@ async fn an_idle_subscription_costs_nothing() {
     assert_eq!(state.inbox.read_count(), reads, "no board read while idle");
     assert_eq!(state.db.total_changes(), writes, "no write while idle");
     assert_eq!(server.requests(), 0);
+}
+
+// Review: a row deleted while its retry waits leaves no deadline behind. The
+// other row's first board is quiet, so past the deleted row's wait the task
+// has nothing to do: it makes no pass, reads no board and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_rows_wait_does_not_keep_the_task_busy() {
+    let server = Server::start().await;
+    let (daemon, repo) = daemon().await;
+    let state = daemon.handle.state();
+    push::set_transport(state, server.transport());
+    ask(&daemon, &repo).await;
+    subscribe_at(&daemon, "psh_gone", "https://fcm.googleapis.com/wp/gone");
+    settled(&daemon, "psh_gone").await;
+    subscribe_at(&daemon, "psh_kept", "https://fcm.googleapis.com/wp/kept");
+    settled(&daemon, "psh_kept").await;
+    // The item is news to the row that is about to go, and to no other.
+    set_cursor(&daemon, "psh_gone", 0);
+    // A 429 asking for a second schedules a wait the test can outlive.
+    server.set_status(429);
+    server.retry_after.store(1, Ordering::Relaxed);
+    let before = server.requests();
+    push::wake(state);
+    until("the slow answer", || server.requests() > before).await;
+    until("its wait", || {
+        row(&daemon, "psh_gone").is_some_and(|row| row.last_status == Some(429))
+    })
+    .await;
+    // Unpaired, revoked or gone: the row is deleted while its wait stands.
+    state.db.delete_push_subscription("psh_gone").unwrap();
+    push::wake(state);
+    // Five seconds past the old deadline, five times the wait: a pass for the
+    // wake and any board change, and no timer the deleted row left behind.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let passes = push::passes(state);
+    let reads = state.inbox.read_count();
+    let writes = state.db.total_changes();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let spun = push::passes(state) - passes;
+    assert!(
+        spun <= 2,
+        "a deleted row's wait spun the task: {spun} passes in five seconds"
+    );
+    assert_eq!(
+        state.inbox.read_count(),
+        reads,
+        "no board read while it waits"
+    );
+    assert_eq!(state.db.total_changes(), writes, "no write while it waits");
 }
 
 // R3.40 45: another VAPID key skips the row, and the status says to

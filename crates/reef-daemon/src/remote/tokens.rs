@@ -539,9 +539,13 @@ impl Tokens {
             return Err(Refusal::Revoked);
         }
         if row.expires_at.is_some_and(|at| at <= now) {
-            let id = entry.row.id.clone();
-            entry.end();
-            self.fire_end(&id);
+            // Once: the entry is loaded ended, and every later request with
+            // an expired secret finds it cancelled.
+            if !entry.ended.is_cancelled() {
+                let id = entry.row.id.clone();
+                entry.end();
+                self.fire_end(&id);
+            }
             return Err(Refusal::Expired);
         }
         entry.unflushed = Some((now, peer.to_string()));
@@ -911,5 +915,35 @@ mod tests {
             .find(|r| r.name == "kept")
             .unwrap();
         assert_eq!(kept_row.last_used_from.as_deref(), Some("127.0.0.1:5000"));
+    }
+
+    // Review: an expired token ends once, not once per request.
+    #[test]
+    fn an_expired_token_ends_once() {
+        let tokens = tokens(&Limits::default());
+        let (_, token) = tokens
+            .create(
+                "short",
+                TokenScope::Read,
+                Some(Duration::from_millis(1)),
+                None,
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&ends);
+        tokens.on_end(Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        for _ in 0..3 {
+            assert!(matches!(
+                tokens.verify(Some(&token), peer()),
+                Err(Refusal::Expired)
+            ));
+        }
+        assert_eq!(ends.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // The sweep finds it already ended, so it fires nothing either.
+        tokens.sweep();
+        assert_eq!(ends.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

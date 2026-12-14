@@ -1,8 +1,9 @@
 //! The one way out of the daemon (R3.40, ADR 0119), shared with R3.46: a
 //! URL is parsed against a host allowlist, its name is resolved once, every
-//! answer is checked for a public unicast address, and the connection goes
-//! to the checked address. No proxy variable is read, no redirect is
-//! followed, and nothing of the answer's body or headers is returned.
+//! answer is checked for a public unicast address, and the connection tries
+//! the checked addresses in order until one connects. No proxy variable is
+//! read, no redirect is followed, and nothing of the answer's body or
+//! headers is returned.
 //!
 //! Push is the first caller: the four push services, port 443, never a
 //! private address. R3.46 widens [`Hosts`] and its own policy may allow
@@ -47,12 +48,14 @@ impl Policy {
     };
 }
 
-/// A checked destination: the address the connection goes to, and the name
-/// the certificate is for.
+/// A checked destination: the addresses the connection may go to, and the
+/// name the certificate is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
-    /// The checked address, always port 443.
-    pub addr: SocketAddr,
+    /// Every checked address, one per answer, in the resolver's order and
+    /// all on the same port: 443 but in a test. The first that connects is
+    /// the exchange, so an unreachable first family is no failure.
+    pub addrs: Vec<SocketAddr>,
     /// The DNS name, as the URL gave it.
     pub host: String,
     /// `https://<host>`: the VAPID JWT's `aud`.
@@ -299,17 +302,22 @@ pub(crate) async fn parse(
     if !allowed(&parts.host, policy.hosts) {
         return Err(Refused::Host);
     }
-    let addrs = transport.resolve(&parts.host).await?;
-    if !address::all_public(&addrs) && !transport.private_allowed(*policy) {
+    let answers = transport.resolve(&parts.host).await?;
+    if !address::all_public(&answers) && !transport.private_allowed(*policy) {
         return Err(Refused::Address);
     }
-    let ip = *addrs.first().ok_or(Refused::Address)?;
+    if answers.is_empty() {
+        return Err(Refused::Address);
+    }
     #[cfg(any(test, feature = "testing"))]
     let port = transport.port.unwrap_or(443);
     #[cfg(not(any(test, feature = "testing")))]
     let port = 443;
     Ok(Target {
-        addr: SocketAddr::new(ip, port),
+        addrs: answers
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect(),
         origin: format!("https://{}", parts.host),
         host: parts.host,
         path: parts.path,
@@ -331,7 +339,7 @@ pub(crate) async fn post(
 ) -> Result<reef_client::http::Answer, SendError> {
     let config = transport.tls()?;
     reef_client::http::send(
-        &[target.addr],
+        &target.addrs,
         Some(&target.host),
         Some(config),
         &reef_client::http::Request {
@@ -377,9 +385,14 @@ pub(crate) enum Verdict {
     Failing,
 }
 
+/// A 429 asks for at least this long: `Retry-After: 0` is not "retry now".
+pub(crate) const SLOW_MIN: Duration = Duration::from_secs(1);
+/// A 429 asks for at most this long.
+pub(crate) const SLOW_MAX: Duration = Duration::from_hours(1);
+
 /// The one table for every status (S-420): 2xx is done, 404 and 410 end the
-/// subscription, 429 waits its `Retry-After`, and every other status,
-/// redirects included, fails.
+/// subscription, 429 waits its `Retry-After` within [`SLOW_MIN`] and
+/// [`SLOW_MAX`], and every other status, redirects included, fails.
 pub(crate) fn classify(status: u16, retry_after: Option<Duration>) -> Verdict {
     match status {
         200..=299 => Verdict::Accepted,
@@ -387,7 +400,7 @@ pub(crate) fn classify(status: u16, retry_after: Option<Duration>) -> Verdict {
         429 => Verdict::Slow(
             retry_after
                 .unwrap_or(Duration::from_mins(1))
-                .min(Duration::from_hours(1)),
+                .clamp(SLOW_MIN, SLOW_MAX),
         ),
         _ => Verdict::Failing,
     }
@@ -442,8 +455,28 @@ mod tests {
             .unwrap();
             assert_eq!(target.host, host);
             assert_eq!(target.origin, format!("https://{host}"));
-            assert_eq!(target.addr.port(), 443);
+            assert_eq!(target.addrs.len(), 1);
+            assert_eq!(target.addrs[0].port(), 443);
         }
+    }
+
+    // Review: every checked answer is kept, on the one port, so an
+    // unreachable first family is no failure.
+    #[tokio::test]
+    async fn every_checked_answer_is_a_target_address() {
+        let a: IpAddr = "8.8.8.8".parse().unwrap();
+        let b: IpAddr = "1.1.1.1".parse().unwrap();
+        let target = parse(
+            "https://fcm.googleapis.com/x",
+            &Policy::PUSH,
+            &transport(vec![a, b]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            target.addrs,
+            [SocketAddr::new(a, 443), SocketAddr::new(b, 443)]
+        );
     }
 
     #[tokio::test]
@@ -582,7 +615,12 @@ mod tests {
         );
         assert_eq!(
             classify(429, Some(Duration::from_hours(9))),
-            Verdict::Slow(Duration::from_hours(1))
+            Verdict::Slow(SLOW_MAX)
+        );
+        // Review: a zero `Retry-After` never means retry now.
+        assert!(
+            matches!(classify(429, Some(Duration::ZERO)), Verdict::Slow(wait) if wait >= SLOW_MIN),
+            "a zero Retry-After waits at least {SLOW_MIN:?}"
         );
         for status in [301, 302, 400, 403, 405, 413, 500, 503] {
             assert_eq!(classify(status, None), Verdict::Failing, "{status}");

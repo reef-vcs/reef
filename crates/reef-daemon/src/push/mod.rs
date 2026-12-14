@@ -11,7 +11,8 @@
 //! banners are possible and losses are not.
 //!
 //! The task waits for the board rather than polling: idle costs no read and
-//! no write (S-420's laptop cost). Only a pending retry schedules a timer.
+//! no write (S-420's laptop cost). Only a live row's retry schedules a timer,
+//! and never one sooner than [`MIN_WAIT`].
 
 pub(crate) mod crypto;
 pub(crate) mod message;
@@ -22,6 +23,9 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
+
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use reef_client::web::WebPath;
 use tokio::sync::Notify;
@@ -40,6 +44,9 @@ use message::Notification;
 
 /// A burst settles this long before a pass reads the board.
 const SETTLE: Duration = Duration::from_secs(1);
+/// A pass is never followed by a shorter wait than this: a deadline already
+/// in the past is waited out, not run at once.
+const MIN_WAIT: Duration = Duration::from_secs(1);
 /// A failing delivery's first retry, doubled to [`MAX_BACKOFF`].
 const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_hours(1);
@@ -208,6 +215,10 @@ pub(crate) struct Push {
     vapid: Mutex<Option<Arc<Vapid>>>,
     jwt: Mutex<Option<Jwt>>,
     transport: Mutex<Arc<Transport>>,
+    /// How many passes this daemon's task has made, for a test that says a
+    /// wait the rows no longer need does not keep it busy.
+    #[cfg(any(test, feature = "testing"))]
+    passes: Arc<AtomicU64>,
 }
 
 impl Default for Push {
@@ -218,6 +229,8 @@ impl Default for Push {
             vapid: Mutex::new(None),
             jwt: Mutex::new(None),
             transport: Mutex::new(Arc::new(Transport::default())),
+            #[cfg(any(test, feature = "testing"))]
+            passes: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -254,6 +267,12 @@ impl Push {
     /// The number of stored subscriptions; a test's window into the task.
     pub(crate) fn subscriptions(state: &AppState) -> Result<usize, PushError> {
         Ok(state.db.push_subscriptions()?.len())
+    }
+
+    /// How many passes the task has made; a test's window into its cost.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn passes(&self) -> u64 {
+        self.passes.load(Ordering::Relaxed)
     }
 
     /// Starts the one task if a subscription exists and none runs.
@@ -599,10 +618,15 @@ async fn run(state: Arc<AppState>, push: Arc<Push>, stop: CancellationToken) {
                 pass(&state, &push, &board, &mut retry, &mut backoff, &mut caps).await;
             }
         }
+        // A deadline already in the past is waited out rather than run at
+        // once: a pass that ran long, or a retry a row no longer needs, must
+        // not turn the loop into a spin.
         let next = retry.values().min().copied();
         let sleep = async {
             match next {
-                Some(at) => tokio::time::sleep_until(at).await,
+                Some(at) => {
+                    tokio::time::sleep_until(at.max(Instant::now() + MIN_WAIT)).await;
+                }
                 None => std::future::pending::<()>().await,
             }
         };
@@ -718,9 +742,12 @@ async fn pass(
             return;
         }
     };
+    reap(rows.iter().map(|row| row.id.as_str()), retry, backoff, caps);
     if rows.is_empty() {
         return;
     }
+    #[cfg(any(test, feature = "testing"))]
+    push.passes.fetch_add(1, Ordering::Relaxed);
     let key = match push.vapid(state) {
         Ok(key) => key,
         Err(error) => {
@@ -918,6 +945,22 @@ async fn pass(
     }
 }
 
+/// Forgets the retry, backoff and cap of every row that is gone: a row is
+/// deleted by an unpair, a revoke, a re-subscribe, the 7-day delete or a 404,
+/// and its wait must not outlive it, or the task wakes for a deadline no row
+/// needs.
+fn reap<'a>(
+    live: impl Iterator<Item = &'a str>,
+    retry: &mut BTreeMap<String, Instant>,
+    backoff: &mut HashMap<String, Duration>,
+    caps: &mut HashMap<String, Cap>,
+) {
+    let live: std::collections::BTreeSet<&str> = live.collect();
+    retry.retain(|id, _| live.contains(id.as_str()));
+    backoff.retain(|id, _| live.contains(id.as_str()));
+    caps.retain(|id, _| live.contains(id.as_str()));
+}
+
 /// When to try this subscription again.
 fn schedule(
     id: &str,
@@ -1011,6 +1054,37 @@ mod tests {
         assert_eq!(retry["psh_a"], now + Duration::from_secs(90));
         schedule("psh_a", 403, None, &mut retry, &mut backoff, now);
         assert_eq!(retry["psh_a"], now + HARD_RETRY);
+    }
+
+    // Review: a row deleted while its retry waits leaves no state behind, so
+    // no deadline no row needs can wake the task.
+    #[test]
+    fn a_gone_rows_wait_is_reaped() {
+        let now = Instant::now();
+        let mut retry = BTreeMap::from([
+            ("psh_gone".to_owned(), now),
+            ("psh_here".to_owned(), now + FIRST_BACKOFF),
+        ]);
+        let mut backoff = HashMap::from([
+            ("psh_gone".to_owned(), FIRST_BACKOFF),
+            ("psh_here".to_owned(), FIRST_BACKOFF),
+        ]);
+        let mut caps = HashMap::from([
+            ("psh_gone".to_owned(), Cap::new(now)),
+            ("psh_here".to_owned(), Cap::new(now)),
+        ]);
+        reap(
+            ["psh_here"].into_iter(),
+            &mut retry,
+            &mut backoff,
+            &mut caps,
+        );
+        assert_eq!(retry.keys().collect::<Vec<_>>(), ["psh_here"]);
+        assert_eq!(backoff.keys().collect::<Vec<_>>(), ["psh_here"]);
+        assert_eq!(caps.keys().collect::<Vec<_>>(), ["psh_here"]);
+        // No row at all leaves no wait, which is what the task sleeps on.
+        reap(std::iter::empty(), &mut retry, &mut backoff, &mut caps);
+        assert!(retry.is_empty() && backoff.is_empty() && caps.is_empty());
     }
 
     #[test]
