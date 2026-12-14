@@ -84,6 +84,58 @@ test("the service worker serves the offline page and shows a push", async ({
       return seen;
     });
     expect(shown).toEqual([{ title: "Needs a sign-off", navigate: "https://evil.example/steal" }]);
+
+    // A tap opens the page it names, and only this origin's. `openWindow` is
+    // stubbed: what a tap does with no window in front is the browser's.
+    const tapped = await worker.evaluate(async (origin: string) => {
+      const scope = self as unknown as {
+        clients: { openWindow(url: string): Promise<unknown> };
+        dispatchEvent(event: Event): boolean;
+      };
+      const opened: string[] = [];
+      // A browser opens the window and takes the event's `waitUntil` while the
+      // event runs: the tap's user activation is gone after an await, and
+      // `waitUntil` after the event returns throws. `returned` marks where the
+      // event ends, so a call moved into a later microtask or task is caught.
+      let returned = false;
+      let lateOpens = 0;
+      let lateWaits = 0;
+      scope.clients.openWindow = (url: string) => {
+        if (returned) lateOpens += 1;
+        opened.push(url);
+        return Promise.resolve(null);
+      };
+      // A worker cannot construct a `Notification`, which a real
+      // `NotificationEvent` converts its `notification` to, so the event
+      // carries the two things the handler reads.
+      const waits: Promise<unknown>[] = [];
+      let closed = 0;
+      const tap = (navigate: string) => {
+        returned = false;
+        const event = Object.assign(new Event("notificationclick"), {
+          notification: {
+            data: { navigate },
+            close: () => {
+              closed += 1;
+            },
+          },
+          waitUntil: (promise: Promise<unknown>) => {
+            if (returned) lateWaits += 1;
+            waits.push(promise);
+          },
+        });
+        scope.dispatchEvent(event);
+        returned = true;
+      };
+      tap(`${origin}/repos/reef/proposals/prp_01`);
+      tap("https://evil.example/steal");
+      await Promise.all(waits);
+      return { opened, closed, lateOpens, lateWaits };
+    }, origin);
+    expect(tapped.opened).toEqual([`${origin}/repos/reef/proposals/prp_01`, `${origin}/`]);
+    expect(tapped.closed).toBe(2);
+    expect(tapped.lateOpens).toBe(0);
+    expect(tapped.lateWaits).toBe(0);
   } finally {
     await secure.close();
   }

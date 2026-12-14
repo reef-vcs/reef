@@ -20,25 +20,30 @@ function Notifications({ connection }: { connection: Connection | null | undefin
 
 function NotificationsFor({ connection }: { connection: Connection }) {
   const [answer, setAnswer] = useState<GetPushStatusResponse | null>(null);
+  const [on, setOn] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    let live = true;
+    // One run's flag: a new connection's run waits on its own, so the run it
+    // replaced cannot write its answer over the new one's.
+    const run = { live: true };
     if (pushSupported() && installed()) {
-      refresh(connection).catch(() => undefined);
-      status(connection).then(
-        (next) => {
-          if (live) setAnswer(next);
-        },
-        () => undefined,
-      );
+      void (async () => {
+        // The row the read reports is the one the refresh stores, so the read
+        // comes second: read beside it, the answer is the one before the row.
+        await refresh(connection).catch(() => undefined);
+        const next = await status(connection).catch(() => null);
+        if (run.live && next) {
+          setAnswer(next);
+          setOn(next.subscribed);
+        }
+      })();
     }
     return () => {
-      live = false;
+      run.live = false;
     };
   }, [connection]);
   const available = answer?.available ?? false;
-  const on = answer?.subscribed ?? false;
   const reason = !pushSupported()
     ? "This browser has no notifications."
     : !installed()
@@ -49,11 +54,19 @@ function NotificationsFor({ connection }: { connection: Connection }) {
     try {
       if (on) {
         await turnOff(connection);
+        setOn(false);
         setMessage("Notifications are off.");
-      } else {
-        setMessage((await turnOn(connection)).message);
+        return;
       }
-      setAnswer(await status(connection));
+      const turned = await turnOn(connection);
+      // The daemon's row is what the tap did; a read that follows may fail,
+      // and failing must not turn a switch the person turned on off again.
+      setOn(turned.on);
+      setMessage(turned.message);
+      const next = await status(connection).catch(() => null);
+      if (!next) return;
+      setAnswer(next);
+      setOn(next.subscribed);
     } catch (thrown) {
       setMessage(reefError(thrown).message);
     } finally {
