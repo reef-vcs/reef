@@ -5,11 +5,12 @@
 //! configuration; [`send`] connects to the first of the addresses it is
 //! given that answers, so a second lookup cannot change where a request
 //! goes, and one attempt is one connection. No redirect is followed: a 3xx
-//! is the caller's to classify. The answer ends at its body's declared
-//! length, its last chunk, or the peer's close, whichever comes first: a
-//! service that answers and keeps the connection open is not waited out.
-//! The body is read up to a caller's bound, and `Retry-After` is read when
-//! the answer has it.
+//! is the caller's to classify. The answer ends as soon as it is whole: at
+//! its head when its status carries no body (1xx, 204, 304), at its body's
+//! declared length, at its last chunk, or at the peer's close. A service
+//! that answers and keeps the connection open is not waited out. The body
+//! is read up to a caller's bound, and `Retry-After` is read when the
+//! answer has it.
 
 use std::fmt::Write as _;
 use std::io;
@@ -213,6 +214,8 @@ fn answer_complete(raw: &[u8], end: usize, framing: Framing, cap: usize) -> bool
     let start = end + 4;
     let body = &raw[start..];
     match framing {
+        // A 1xx, 204 or 304 answer ends at the empty line after its head.
+        Framing::NoBody => true,
         // Without a length or a last chunk, only the peer's close ends it.
         Framing::UntilEof => false,
         Framing::Chunked => chunked_complete(body),
@@ -226,6 +229,9 @@ fn answer_complete(raw: &[u8], end: usize, framing: Framing, cap: usize) -> bool
 /// How an answer's body ends.
 #[derive(Clone, Copy)]
 enum Framing {
+    /// A 1xx, 204 or 304 status: the head ends the answer, whatever its
+    /// headers say (RFC 9112 §6.3).
+    NoBody,
     /// No `Content-Length` and no chunked encoding: the peer's close.
     UntilEof,
     /// `Transfer-Encoding: chunked`: the last, zero-size chunk.
@@ -234,28 +240,74 @@ enum Framing {
     Length(usize),
 }
 
-fn framing_of(raw: &[u8], end: usize) -> Framing {
-    let Ok(head) = std::str::from_utf8(&raw[..end]) else {
-        return Framing::UntilEof;
-    };
-    let mut chunked = false;
-    let mut length = None;
-    for line in head.split("\r\n").skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            let value = value.trim();
-            match name.trim().to_ascii_lowercase().as_str() {
-                // A chunked body's length overrides any `Content-Length`.
-                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
-                "content-length" => length = value.parse::<usize>().ok(),
-                _ => {}
+/// An answer's head, read once: the status line's code and the headers
+/// that decide the body, plus `Retry-After`. The read loop takes how the
+/// body ends from it, and [`parse_response`] takes the answer from it.
+struct Head {
+    /// The status line's code, when the head holds one.
+    status: Option<u16>,
+    /// `Transfer-Encoding` names chunked.
+    chunked: bool,
+    /// `Content-Length`, when it reads as a number.
+    length: Option<usize>,
+    /// `Retry-After` in seconds, capped at an hour.
+    retry_after: Option<Duration>,
+}
+
+impl Head {
+    /// Reads the head that ends at `end`, or `None` when it is not UTF-8.
+    fn parse(raw: &[u8], end: usize) -> Option<Head> {
+        let head = std::str::from_utf8(&raw[..end]).ok()?;
+        let mut lines = head.split("\r\n");
+        let mut head = Head {
+            status: lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok()),
+            chunked: false,
+            length: None,
+            retry_after: None,
+        };
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                match name.trim().to_ascii_lowercase().as_str() {
+                    // A chunked body's length overrides any `Content-Length`.
+                    "transfer-encoding" => {
+                        head.chunked = value.to_ascii_lowercase().contains("chunked");
+                    }
+                    "content-length" => head.length = value.parse().ok(),
+                    "retry-after" => {
+                        head.retry_after = value
+                            .parse::<u64>()
+                            .ok()
+                            .map(|seconds| Duration::from_secs(seconds.min(3600)));
+                    }
+                    _ => {}
+                }
             }
         }
+        Some(head)
     }
-    match (chunked, length) {
-        (true, _) => Framing::Chunked,
-        (false, Some(length)) => Framing::Length(length),
-        (false, None) => Framing::UntilEof,
+
+    /// How the body after this head ends.
+    fn framing(&self) -> Framing {
+        match self.status {
+            // A 1xx, 204 or 304 answer has no body, its headers to the
+            // contrary (RFC 9112 §6.3).
+            Some(status) if (100..200).contains(&status) || status == 204 || status == 304 => {
+                Framing::NoBody
+            }
+            _ if self.chunked => Framing::Chunked,
+            _ => self.length.map_or(Framing::UntilEof, Framing::Length),
+        }
     }
+}
+
+/// How the body after the head ending at `end` ends. A head that is not
+/// UTF-8 tells nothing, so only the peer's close ends it.
+fn framing_of(raw: &[u8], end: usize) -> Framing {
+    Head::parse(raw, end).map_or(Framing::UntilEof, |head| head.framing())
 }
 
 /// Whether `body` holds a chunked body through its zero-size chunk and the
@@ -293,34 +345,10 @@ fn head_end(raw: &[u8]) -> Option<usize> {
 
 /// An HTTP/1.1 answer's status, `Retry-After` and body, chunked or not.
 fn parse_response(raw: &[u8], max_response: usize) -> Result<Answer, String> {
-    let split = head_end(raw).ok_or("the answer has no end of headers")?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| "the headers are not UTF-8")?;
-    let body = &raw[split + 4..];
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .ok_or("the answer has no status")?;
-    let mut chunked = false;
-    let mut length = None;
-    let mut retry_after = None;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let value = value.trim();
-            match name.trim().to_ascii_lowercase().as_str() {
-                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
-                "content-length" => length = value.parse::<usize>().ok(),
-                "retry-after" => {
-                    retry_after = value
-                        .parse::<u64>()
-                        .ok()
-                        .map(|seconds| Duration::from_secs(seconds.min(3600)));
-                }
-                _ => {}
-            }
-        }
-    }
+    let end = head_end(raw).ok_or("the answer has no end of headers")?;
+    let head = Head::parse(raw, end).ok_or("the headers are not UTF-8")?;
+    let status = head.status.ok_or("the answer has no status")?;
+    let body = &raw[end + 4..];
     // An answer larger than the caller's bound is cut, not an error: no
     // caller reads a body past its bound, and a push answer's body is
     // dropped.
@@ -330,22 +358,22 @@ fn parse_response(raw: &[u8], max_response: usize) -> Result<Answer, String> {
         return Ok(Answer {
             status,
             body: body.to_vec(),
-            retry_after,
+            retry_after: head.retry_after,
         });
     }
-    let body = if chunked {
-        dechunk(body, max_response)?
-    } else {
-        match length {
-            Some(length) if length <= body.len() => body[..length].to_vec(),
-            Some(_) => return Err("the answer is shorter than its Content-Length".into()),
-            None => body[..body.len().min(max_response)].to_vec(),
-        }
+    let body = match head.framing() {
+        // A 1xx, 204 or 304 answer carries no body, whatever its headers
+        // say it would.
+        Framing::NoBody => Vec::new(),
+        Framing::Chunked => dechunk(body, max_response)?,
+        Framing::Length(length) if length <= body.len() => body[..length].to_vec(),
+        Framing::Length(_) => return Err("the answer is shorter than its Content-Length".into()),
+        Framing::UntilEof => body.to_vec(),
     };
     Ok(Answer {
         status,
         body,
-        retry_after,
+        retry_after: head.retry_after,
     })
 }
 
@@ -406,6 +434,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(answer.retry_after, None);
+    }
+
+    // RFC 9112 §6.3: a 1xx, 204 or 304 answer has no body whatever its
+    // headers say, and a chunked body overrides a `Content-Length`.
+    #[test]
+    fn a_no_body_status_ends_at_its_head() {
+        let framing = |answer: &str| {
+            let raw = answer.as_bytes();
+            let end = head_end(raw).unwrap();
+            Head::parse(raw, end).unwrap().framing()
+        };
+        for status in [100, 101, 204, 304] {
+            assert!(
+                matches!(
+                    framing(&format!(
+                        "HTTP/1.1 {status} x\r\nContent-Length: 42\r\n\r\n"
+                    )),
+                    Framing::NoBody
+                ),
+                "{status} carries no body"
+            );
+        }
+        assert!(matches!(
+            framing("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 42\r\n\r\n"),
+            Framing::Chunked
+        ));
+        assert!(matches!(
+            framing("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"),
+            Framing::Length(42)
+        ));
+        assert!(matches!(
+            framing("HTTP/1.1 200 OK\r\n\r\n"),
+            Framing::UntilEof
+        ));
     }
 }
 
@@ -531,6 +593,49 @@ mod server_tests {
         .unwrap();
         assert_eq!(answer.status, 200);
         assert_eq!(answer.body, b"hello");
+    }
+
+    // RFC 9112 §6.3: a 304 ends at the empty line after its head, whatever
+    // its `Content-Length` says (RFC 9110 lets a 304 carry one). A peer that
+    // keeps the connection open is not waited out.
+    #[tokio::test]
+    async fn a_304_ends_at_its_head_not_its_content_length() {
+        let addr = serve_holding(
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n".to_vec(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let answer = send(
+            &[addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 304);
+        assert_eq!(answer.body, [0_u8; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_204_ends_at_its_head() {
+        let addr = serve_holding(
+            b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let answer = send(
+            &[addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 204);
+        assert_eq!(answer.body, [0_u8; 0]);
     }
 
     #[tokio::test]
