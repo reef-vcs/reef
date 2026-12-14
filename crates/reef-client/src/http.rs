@@ -5,8 +5,11 @@
 //! configuration; [`send`] connects to the first of the addresses it is
 //! given that answers, so a second lookup cannot change where a request
 //! goes, and one attempt is one connection. No redirect is followed: a 3xx
-//! is the caller's to classify. The answer's body is read up to a caller's
-//! bound, and `Retry-After` is read when the answer has it.
+//! is the caller's to classify. The answer ends at its body's declared
+//! length, its last chunk, or the peer's close, whichever comes first: a
+//! service that answers and keeps the connection open is not waited out.
+//! The body is read up to a caller's bound, and `Retry-After` is read when
+//! the answer has it.
 
 use std::fmt::Write as _;
 use std::io;
@@ -161,7 +164,7 @@ async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     head: &[u8],
     body: Option<&[u8]>,
-    max_response: usize,
+    cap: usize,
 ) -> io::Result<Vec<u8>> {
     stream.write_all(head).await?;
     if let Some(body) = body {
@@ -169,26 +172,128 @@ async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
     }
     stream.flush().await?;
     let mut raw = Vec::new();
-    let mut limited = (&mut stream).take(u64::try_from(max_response).unwrap_or(u64::MAX));
-    // A TLS peer that closes without close_notify still gave its answer.
-    match limited.read_to_end(&mut raw).await {
-        Ok(_) => {}
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-            ) && !raw.is_empty() => {}
-        Err(error) => return Err(error),
+    let mut limited = (&mut stream).take(u64::try_from(cap).unwrap_or(u64::MAX));
+    let mut chunk = [0_u8; 8 << 10];
+    let mut framing = None;
+    loop {
+        // Stop as soon as the answer is complete. A peer that keeps the
+        // connection open after its body would otherwise be waited out.
+        if let Some((end, framing)) = framing
+            && answer_complete(&raw, end, framing, cap)
+        {
+            return Ok(raw);
+        }
+        if raw.len() >= cap {
+            return Ok(raw);
+        }
+        match limited.read(&mut chunk).await {
+            Ok(0) => return Ok(raw),
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+            // A TLS peer that closes without close_notify still gave its answer.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                ) && !raw.is_empty() =>
+            {
+                return Ok(raw);
+            }
+            Err(error) => return Err(error),
+        }
+        if framing.is_none()
+            && let Some(end) = head_end(&raw)
+        {
+            framing = Some((end, framing_of(&raw, end)));
+        }
     }
-    Ok(raw)
+}
+
+/// Whether the answer in `raw`, whose head ends at `end`, has all its body.
+fn answer_complete(raw: &[u8], end: usize, framing: Framing, cap: usize) -> bool {
+    let start = end + 4;
+    let body = &raw[start..];
+    match framing {
+        // Without a length or a last chunk, only the peer's close ends it.
+        Framing::UntilEof => false,
+        Framing::Chunked => chunked_complete(body),
+        Framing::Length(length) => {
+            // Past the caller's bound a body is cut, not read whole.
+            body.len() >= length.min(cap.saturating_sub(start))
+        }
+    }
+}
+
+/// How an answer's body ends.
+#[derive(Clone, Copy)]
+enum Framing {
+    /// No `Content-Length` and no chunked encoding: the peer's close.
+    UntilEof,
+    /// `Transfer-Encoding: chunked`: the last, zero-size chunk.
+    Chunked,
+    /// `Content-Length`: exactly that many bytes.
+    Length(usize),
+}
+
+fn framing_of(raw: &[u8], end: usize) -> Framing {
+    let Ok(head) = std::str::from_utf8(&raw[..end]) else {
+        return Framing::UntilEof;
+    };
+    let mut chunked = false;
+    let mut length = None;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            match name.trim().to_ascii_lowercase().as_str() {
+                // A chunked body's length overrides any `Content-Length`.
+                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                "content-length" => length = value.parse::<usize>().ok(),
+                _ => {}
+            }
+        }
+    }
+    match (chunked, length) {
+        (true, _) => Framing::Chunked,
+        (false, Some(length)) => Framing::Length(length),
+        (false, None) => Framing::UntilEof,
+    }
+}
+
+/// Whether `body` holds a chunked body through its zero-size chunk and the
+/// empty line after it, trailers included.
+fn chunked_complete(mut body: &[u8]) -> bool {
+    loop {
+        let Some(end) = body.windows(2).position(|window| window == b"\r\n") else {
+            return false;
+        };
+        let Ok(line) = std::str::from_utf8(&body[..end]) else {
+            return false;
+        };
+        let Some(size) = line
+            .split(';')
+            .next()
+            .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())
+        else {
+            return false;
+        };
+        body = &body[end + 2..];
+        if size == 0 {
+            return body.starts_with(b"\r\n")
+                || body.windows(4).any(|window| window == b"\r\n\r\n");
+        }
+        let Some(end) = size.checked_add(2).filter(|end| *end <= body.len()) else {
+            return false;
+        };
+        body = &body[end..];
+    }
+}
+
+fn head_end(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 /// An HTTP/1.1 answer's status, `Retry-After` and body, chunked or not.
 fn parse_response(raw: &[u8], max_response: usize) -> Result<Answer, String> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or("the answer has no end of headers")?;
+    let split = head_end(raw).ok_or("the answer has no end of headers")?;
     let head = std::str::from_utf8(&raw[..split]).map_err(|_| "the headers are not UTF-8")?;
     let body = &raw[split + 4..];
     let mut lines = head.split("\r\n");
@@ -323,6 +428,21 @@ mod server_tests {
         addr
     }
 
+    /// Writes a complete answer and then keeps the connection open for
+    /// `hold`: a push service that does not close after its body.
+    async fn serve_holding(answer: Vec<u8>, hold: Duration) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &answer).await;
+            tokio::time::sleep(hold).await;
+        });
+        addr
+    }
+
     fn request(path: &str) -> Request<'_> {
         Request {
             method: "POST",
@@ -347,6 +467,70 @@ mod server_tests {
             .unwrap();
         assert_eq!(answer.status, 301);
         assert_eq!(answer.body.len(), 0);
+    }
+
+    // A push service answers 201 with no body and keeps the connection open.
+    // The answer is complete at its `Content-Length`, so it arrives well
+    // inside the timeout, not at the close.
+    #[tokio::test]
+    async fn an_answer_ends_at_its_length_not_the_close() {
+        let addr = serve_holding(
+            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let answer = send(
+            &[addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.body, [0_u8; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_content_length_body_ends_at_its_length() {
+        let addr = serve_holding(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let answer = send(
+            &[addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, b"ok");
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_ends_at_its_last_chunk() {
+        let addr = serve_holding(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .to_vec(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let answer = send(
+            &[addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, b"hello");
     }
 
     #[tokio::test]

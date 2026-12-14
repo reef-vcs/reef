@@ -44,6 +44,8 @@ struct Server {
     connections: AtomicUsize,
     seen: Mutex<Vec<Seen>>,
     refuse: Arc<AtomicBool>,
+    /// How long a complete answer's connection stays open before the close.
+    hold: AtomicU16,
 }
 
 impl Server {
@@ -81,6 +83,7 @@ impl Server {
             connections: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
             refuse: Arc::new(AtomicBool::new(false)),
+            hold: AtomicU16::new(0),
         });
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let mine = Arc::clone(&server);
@@ -109,6 +112,11 @@ impl Server {
                     };
                     let answer = format!("HTTP/1.1 {status} X\r\n{extra}Content-Length: 0\r\n\r\n");
                     let _ = stream.write_all(answer.as_bytes()).await;
+                    // A push service may answer and keep the connection open.
+                    let hold = mine.hold.load(Ordering::Relaxed);
+                    if hold > 0 {
+                        tokio::time::sleep(Duration::from_millis(u64::from(hold))).await;
+                    }
                     let _ = stream.shutdown().await;
                 });
             }
@@ -852,5 +860,53 @@ async fn a_device_subscribes_through_the_listener() {
     assert_eq!(
         reported.application_server_key,
         socket.application_server_key
+    );
+}
+
+// A push service may answer a welcome and keep the connection open. The
+// answer ends at its `Content-Length`, so the subscription records 201 and
+// returns the stored row well before the close.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_ends_at_its_length_not_the_close() {
+    let server = Server::start().await;
+    server.hold.store(2000, Ordering::Relaxed);
+    let (daemon, _repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, listener_on).await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let addr = listening(&daemon).await;
+    let client = roots(&daemon);
+    let state = daemon.handle.state();
+    push::set_transport(state, server.transport());
+    let (token, secret) = pair(&daemon, addr, &client).await;
+
+    let random = ring::rand::SystemRandom::new();
+    let private =
+        ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &random)
+            .unwrap();
+    let p256dh = private.compute_public_key().unwrap().as_ref().to_vec();
+    let request = reef_api::v1::SubscribePushRequest {
+        endpoint: "https://fcm.googleapis.com/wp/one".to_owned(),
+        p256dh,
+        auth: vec![7; 16],
+    };
+    let started = tokio::time::Instant::now();
+    let (status, body) = call(addr, &client, SUBSCRIBE, &secret, &request).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200);
+    let answer: reef_api::v1::SubscribePushResponse =
+        prost::Message::decode(body.as_slice()).unwrap();
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "the welcome waited for the close: {elapsed:?}"
+    );
+    let welcome = answer.welcome.expect("the answer names the welcome");
+    assert_eq!(welcome.status, 201);
+    let stored = row(&daemon, &token.id).expect("the row was stored");
+    assert_eq!(stored.last_status, Some(201), "the welcome was accepted");
+    assert_eq!(
+        answer
+            .subscription
+            .and_then(|subscription| subscription.last)
+            .map(|last| last.status),
+        Some(201)
     );
 }
