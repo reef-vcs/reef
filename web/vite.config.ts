@@ -32,7 +32,9 @@ export default defineConfig({
       // The service worker is a second entry with a fixed name at `/sw.js`:
       // a browser registers it by that path, and it is not the app's file.
       input: {
-        app: fileURLToPath(new URL("index.html", import.meta.url)),
+        // `index` keeps the app's chunk `assets/index-<hash>.js`, which the
+        // offline test and the "one file" budget name.
+        index: fileURLToPath(new URL("index.html", import.meta.url)),
         sw: fileURLToPath(new URL("src/sw.ts", import.meta.url)),
       },
       output: {
