@@ -140,6 +140,24 @@ impl std::fmt::Debug for Transport {
     }
 }
 
+/// A test's transport: the resolver and roots it chose, and the loopback
+/// port its server answers on.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn transport_for_test(
+    resolver: Resolver,
+    roots: Arc<ClientConfig>,
+    allow_private: bool,
+    port: u16,
+) -> Transport {
+    Transport {
+        resolver: Some(resolver),
+        roots: Some(roots),
+        allow_private,
+        port: Some(port),
+        ..Transport::default()
+    }
+}
+
 impl Transport {
     /// The TLS configuration: a test's roots, or the operating system's,
     /// built once.
@@ -313,7 +331,7 @@ pub(crate) async fn post(
 ) -> Result<reef_client::http::Answer, SendError> {
     let config = transport.tls()?;
     reef_client::http::send(
-        target.addr,
+        &[target.addr],
         Some(&target.host),
         Some(config),
         &reef_client::http::Request {

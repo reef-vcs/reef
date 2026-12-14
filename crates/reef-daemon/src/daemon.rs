@@ -183,7 +183,7 @@ pub struct AppState {
     /// The board `WatchInbox` streams read (#372).
     pub inbox: crate::service::inbox::watch::InboxWatch,
     /// The Web Push sender and its VAPID key (R3.40).
-    pub push: Arc<crate::push::Push>,
+    pub(crate) push: Arc<crate::push::Push>,
 }
 
 impl fmt::Debug for AppState {

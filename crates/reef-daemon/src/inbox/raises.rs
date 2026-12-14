@@ -212,9 +212,10 @@ mod tests {
         assert_eq!(through_again, through);
     }
 
-    // R3.40 41: a board numbers every raise it lists, and its newest raise
-    // covers them, in every repository; the sender's one global number is
-    // their largest.
+    // Settle numbers a repository's raises and leaves its newest as the
+    // repository's number; the sender's one global number is the largest.
+    // R3.40 41 itself is the published board's invariant, at the stream
+    // layer: `tests/inbox_watch.rs`, `no_published_board_lacks_a_raise_...`.
     #[test]
     fn a_boards_number_covers_every_waiting_raise_across_repositories() {
         let db = Db::open_in_memory().unwrap();

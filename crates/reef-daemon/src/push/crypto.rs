@@ -214,6 +214,21 @@ pub(crate) struct Keys<'a> {
     pub auth: &'a [u8],
 }
 
+/// One ephemeral ECDH agreement with the subscription's point (R3.40): 65
+/// bytes starting `0x04` are only a P-256 point if the curve takes them, so
+/// [`SubscribePush`](crate::service::push) asks here before it stores a row.
+pub(crate) fn agree(keys: &Keys<'_>) -> Result<(), PushError> {
+    let random = SystemRandom::new();
+    let private =
+        EphemeralPrivateKey::generate(&ECDH_P256, &random).map_err(|_| PushError::Random)?;
+    ring::agreement::agree_ephemeral(
+        private,
+        &UnparsedPublicKey::new(&ECDH_P256, keys.p256dh),
+        |_shared| Ok::<(), PushError>(()),
+    )
+    .map_err(|_| PushError::InvalidKeys { field: "p256dh" })?
+}
+
 /// An encrypted body: the `aes128gcm` header and the single record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Body {
@@ -490,6 +505,33 @@ mod tests {
             first
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+    }
+
+    // Review R1: 65 bytes starting `0x04` are the shape of a point; the
+    // curve decides whether it is one, and says which key is wrong.
+    #[test]
+    fn a_point_off_the_curve_is_refused() {
+        let random = SystemRandom::new();
+        let private = EphemeralPrivateKey::generate(&ECDH_P256, &random).unwrap();
+        let public = private.compute_public_key().unwrap();
+        assert!(
+            agree(&Keys {
+                p256dh: public.as_ref(),
+                auth: &[1_u8; 16],
+            })
+            .is_ok()
+        );
+        let mut nowhere = vec![0x04_u8];
+        nowhere.extend([0_u8; 64]);
+        let error = agree(&Keys {
+            p256dh: &nowhere,
+            auth: &[1_u8; 16],
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, PushError::InvalidKeys { field: "p256dh" }),
+            "{error}"
         );
     }
 

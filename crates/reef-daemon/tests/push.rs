@@ -17,7 +17,7 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_
 use reef_api::v1::{CommentKind, CreateCommentRequest, HelpInput, HelpReason};
 use reef_daemon::config::Config;
 use reef_daemon::db::{Cursor, Digest, RemoteTokenRow, TokenScope};
-use reef_daemon::push::TestTransport;
+use reef_daemon::testing::push::{self, TestTransport};
 use reef_daemon::testing::{TestDaemon, no_automatic_snapshots};
 use reef_testing::synth::Preset;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -251,17 +251,15 @@ fn subscribe(daemon: &TestDaemon, token: &str) {
         ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &random)
             .unwrap();
     let p256dh = private.compute_public_key().unwrap().as_ref().to_vec();
-    state
-        .push
-        .subscribe_for_test(
-            state,
-            token,
-            "https://fcm.googleapis.com/wp/one",
-            p256dh,
-            vec![7; 16],
-        )
-        .unwrap();
-    state.push.ensure_running(state);
+    push::subscribe(
+        state,
+        token,
+        "https://fcm.googleapis.com/wp/one",
+        p256dh,
+        vec![7; 16],
+    )
+    .unwrap();
+    push::start(state);
 }
 
 /// Asks for help once, which raises one needs-you-now item; its id.
@@ -350,16 +348,16 @@ async fn statuses_mean_one_thing() {
     let server = Server::start().await;
     let (daemon, repo) = daemon().await;
     let state = daemon.handle.state();
-    state.push.set_test_transport(server.transport());
+    push::set_transport(state, server.transport());
     let comment = ask(&daemon, &repo).await;
     let _ = comment;
 
     // A 201 moves the cursor, and nothing is failing.
     subscribe(&daemon, "psh_ok");
-    state.push.ensure_running(state);
+    push::start(state);
     settled(&daemon, "psh_ok").await;
     set_cursor(&daemon, "psh_ok", 0);
-    state.push.wake();
+    push::wake(state);
     until("a first push", || server.requests() == 1).await;
     until("its cursor", || {
         cursor(&daemon, "psh_ok").is_some_and(|c| c.through > 0)
@@ -385,7 +383,7 @@ async fn statuses_mean_one_thing() {
         set_cursor(&daemon, token, 0);
         server.set_status(status);
         let before = server.requests();
-        state.push.wake();
+        push::wake(state);
         until("a gone answer", || server.requests() > before).await;
         until("the row to go", || row(&daemon, token).is_none()).await;
     }
@@ -406,7 +404,7 @@ async fn statuses_mean_one_thing() {
             .retry_after
             .store(u16::from(status == 429), Ordering::Relaxed);
         let before = server.requests();
-        state.push.wake();
+        push::wake(state);
         until("an answer", || server.requests() > before).await;
         until("its row", || {
             row(&daemon, token).is_some_and(|row| row.last_status == Some(status))
@@ -420,7 +418,7 @@ async fn statuses_mean_one_thing() {
     subscribe(&daemon, "psh_route");
     settled(&daemon, "psh_route").await;
     set_cursor(&daemon, "psh_route", 0);
-    state.push.wake();
+    push::wake(state);
     until("an unanswered push", || {
         row(&daemon, "psh_route").is_some_and(|row| row.last_status == Some(0))
     })
@@ -436,9 +434,9 @@ async fn the_cursor_follows_an_accepted_message() {
     let server = Server::start().await;
     let (daemon, repo) = daemon().await;
     let state = daemon.handle.state();
-    state.push.set_test_transport(server.transport());
+    push::set_transport(state, server.transport());
     subscribe(&daemon, "psh_one");
-    state.push.ensure_running(state);
+    push::start(state);
     settled(&daemon, "psh_one").await;
     let comment = ask(&daemon, &repo).await;
     until("a push", || {
@@ -451,7 +449,7 @@ async fn the_cursor_follows_an_accepted_message() {
     // A crash between the send and its cursor write: the same raise sends
     // again with the same topic.
     set_cursor(&daemon, "psh_one", 0);
-    state.push.wake();
+    push::wake(state);
     until("the second send", || server.requests() == 2).await;
     assert_eq!(
         server.topics()[1],
@@ -465,7 +463,7 @@ async fn the_cursor_follows_an_accepted_message() {
     set_cursor(&daemon, "psh_fail", 0);
     server.set_status(500);
     let before = server.requests();
-    state.push.wake();
+    push::wake(state);
     until("a failed send", || server.requests() > before).await;
     assert_eq!(cursor(&daemon, "psh_fail").unwrap().through, 0);
 
@@ -482,17 +480,13 @@ async fn the_cursor_follows_an_accepted_message() {
     server.set_status(201);
     let before = server.requests();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    state.push.wake();
+    push::wake(state);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(server.requests(), before, "an answered item sends nothing");
 
     // A restart keeps the cursor, so nothing is sent again.
     let daemon = daemon.restart().await;
-    daemon
-        .handle
-        .state()
-        .push
-        .set_test_transport(server.transport());
+    push::set_transport(daemon.handle.state(), server.transport());
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(server.requests(), before, "a restart sends nothing again");
 }
@@ -513,11 +507,7 @@ async fn push_off_deletes_and_stops() {
         row(&daemon, "psh_off").is_none(),
         "push off deletes the row"
     );
-    daemon
-        .handle
-        .state()
-        .push
-        .set_test_transport(server.transport());
+    push::set_transport(daemon.handle.state(), server.transport());
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(server.connections.load(Ordering::Relaxed), 0);
 }
@@ -529,9 +519,9 @@ async fn an_idle_subscription_costs_nothing() {
     let server = Server::start().await;
     let (daemon, _) = daemon().await;
     let state = daemon.handle.state();
-    state.push.set_test_transport(server.transport());
+    push::set_transport(state, server.transport());
     subscribe(&daemon, "psh_idle");
-    state.push.ensure_running(state);
+    push::start(state);
     settled(&daemon, "psh_idle").await;
     // Let the board settle, then watch a real interval: nothing polls, so
     // the counts cannot move without a trigger.
@@ -551,26 +541,26 @@ async fn another_key_skips_the_row() {
     let server = Server::start().await;
     let (daemon, repo) = daemon().await;
     let state = daemon.handle.state();
-    state.push.set_test_transport(server.transport());
+    push::set_transport(state, server.transport());
     ask(&daemon, &repo).await;
     subscribe(&daemon, "psh_key");
     settled(&daemon, "psh_key").await;
     set_cursor(&daemon, "psh_key", 0);
-    state.push.wake();
+    push::wake(state);
     until("the first send", || server.requests() == 1).await;
     // Another key, as a restore makes: the row is still there, under the
     // old fingerprint.
     std::fs::remove_file(state.config.paths.remote.join("push.pem")).unwrap();
     let daemon = daemon.restart().await;
     let state = daemon.handle.state();
-    state.push.set_test_transport(server.transport());
+    push::set_transport(state, server.transport());
     set_cursor(&daemon, "psh_key", 0);
     let before = server.requests();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    state.push.wake();
+    push::wake(state);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(server.requests(), before, "another key's row is skipped");
-    let status = state.push.status_for_test(state, "psh_key").unwrap();
+    let status = push::status(state, "psh_key").unwrap();
     assert!(status.available);
     assert!(!status.subscribed);
     assert!(
@@ -581,5 +571,198 @@ async fn another_key_skips_the_row() {
     assert!(
         row(&daemon, "psh_key").is_some(),
         "the row waits for a re-subscribe"
+    );
+}
+
+// ---- a device's own subscription, through the listener (R3.40 8) ----
+
+const SUBSCRIBE: &str = "/reef.api.v1.PushService/SubscribePush";
+const PUSH_STATUS: &str = "/reef.api.v1.PushService/GetPushStatus";
+const REDEEM: &str = "/reef.api.v1.RemoteService/RedeemPairing";
+const AT_ORIGIN: &str = "phone.test:7470";
+
+/// Push on, and the listener on loopback at the origin the tests pair at.
+fn listener_on(config: &mut Config) {
+    push_on(config);
+    config.file.remote.enabled = true;
+    "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
+}
+
+/// The listener's address, once it has bound.
+async fn listening(daemon: &TestDaemon) -> std::net::SocketAddr {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(addr) = daemon.handle.state().remote.bound_addr() {
+            return addr;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the listener never bound"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A client that trusts the listener's generated certificate, as the phone
+/// did when it was paired.
+fn roots(daemon: &TestDaemon) -> Arc<rustls::ClientConfig> {
+    let text = std::fs::read_to_string(daemon.state_dir().join("remote/cert.pem")).unwrap();
+    let der = reef_evidence::keys::pem_decode(&text, "CERTIFICATE").unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(der.to_vec())).unwrap();
+    reef_client::http::config(roots).unwrap()
+}
+
+/// One unary gRPC-web call at the listener: the answer's HTTP status, and
+/// its message when it carries one. A refusal is trailers only.
+async fn call(
+    addr: std::net::SocketAddr,
+    client: &Arc<rustls::ClientConfig>,
+    path: &str,
+    bearer: &str,
+    message: &impl prost::Message,
+) -> (u16, Vec<u8>) {
+    let encoded = message.encode_to_vec();
+    let mut framed = vec![0];
+    framed.extend_from_slice(&u32::try_from(encoded.len()).unwrap().to_be_bytes());
+    framed.extend(encoded);
+    let headers = [
+        (
+            "content-type".to_owned(),
+            "application/grpc-web+proto".to_owned(),
+        ),
+        ("origin".to_owned(), ORIGIN.to_owned()),
+        ("authorization".to_owned(), format!("Bearer {bearer}")),
+    ];
+    let answer = reef_client::http::send(
+        &[addr],
+        Some("phone.test"),
+        Some(Arc::clone(client)),
+        &reef_client::http::Request {
+            method: "POST",
+            host_header: AT_ORIGIN,
+            path,
+            headers: &headers,
+            body: Some(&framed),
+            max_response: 64 << 10,
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    // `0x00` opens a gRPC-web message; a trailer frame opens `0x80`.
+    let body = if answer.body.first() == Some(&0) && answer.body.len() >= 5 {
+        let length = u32::from_be_bytes(answer.body[1..5].try_into().unwrap()) as usize;
+        answer.body[5..5 + length].to_vec()
+    } else {
+        Vec::new()
+    };
+    (answer.status, body)
+}
+
+/// Pairs a device through the listener: its token row and its bearer.
+async fn pair(
+    daemon: &TestDaemon,
+    addr: std::net::SocketAddr,
+    client: &Arc<rustls::ClientConfig>,
+) -> (reef_api::v1::RemoteToken, String) {
+    let code = daemon
+        .client
+        .start_pairing("iphone", "", None)
+        .await
+        .unwrap()
+        .code;
+    let (status, body) = call(
+        addr,
+        client,
+        REDEEM,
+        &format!("reef_pair_{code}"),
+        &reef_api::v1::RedeemPairingRequest {},
+    )
+    .await;
+    assert_eq!(status, 200, "the pairing was redeemed");
+    let answer: reef_api::v1::RedeemPairingResponse =
+        prost::Message::decode(body.as_slice()).unwrap();
+    (answer.token.unwrap(), answer.secret)
+}
+
+// R3.40 8 and 44: a paired device subscribes through the listener. A blob
+// shaped like a point that is no P-256 point is refused and stored nowhere;
+// a real one is stored, its welcome reaches the push service once, and
+// GetPushStatus at the origin names the key, the row and the delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_subscribes_through_the_listener() {
+    let server = Server::start().await;
+    let (daemon, _repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, listener_on).await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let addr = listening(&daemon).await;
+    let client = roots(&daemon);
+    let state = daemon.handle.state();
+    push::set_transport(state, server.transport());
+    let (token, secret) = pair(&daemon, addr, &client).await;
+
+    // 65 bytes starting `0x04` are the shape of a point, not a point.
+    let mut not_a_point = vec![0x04_u8];
+    not_a_point.extend([0_u8; 64]);
+    let random = ring::rand::SystemRandom::new();
+    let private =
+        ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &random)
+            .unwrap();
+    let p256dh = private.compute_public_key().unwrap().as_ref().to_vec();
+    let subscribe = |p256dh: Vec<u8>| reef_api::v1::SubscribePushRequest {
+        endpoint: "https://fcm.googleapis.com/wp/one".to_owned(),
+        p256dh,
+        auth: vec![7; 16],
+    };
+    let (status, body) = call(addr, &client, SUBSCRIBE, &secret, &subscribe(not_a_point)).await;
+    assert_eq!(status, 200, "a refusal is still a gRPC-web answer");
+    assert!(body.is_empty(), "a refused subscription answers none");
+    assert!(
+        row(&daemon, &token.id).is_none(),
+        "an invalid point is stored nowhere"
+    );
+
+    let (status, body) = call(addr, &client, SUBSCRIBE, &secret, &subscribe(p256dh)).await;
+    assert_eq!(status, 200);
+    let answer: reef_api::v1::SubscribePushResponse =
+        prost::Message::decode(body.as_slice()).unwrap();
+    until("the welcome", || server.requests() == 1).await;
+    let stored = row(&daemon, &token.id).expect("the row was stored");
+    assert_eq!(stored.last_status, Some(201), "the welcome was accepted");
+    let welcome = answer.welcome.expect("the answer names the welcome");
+    assert_eq!(welcome.status, 201);
+    assert_eq!(
+        welcome.status,
+        i32::from(stored.last_status.unwrap_or_default()),
+        "the answer's welcome is the delivery the row kept"
+    );
+    assert_eq!(
+        answer
+            .subscription
+            .and_then(|subscription| subscription.last)
+            .map(|last| last.status),
+        Some(201)
+    );
+
+    // GetPushStatus over the listener: the same answer the socket-side
+    // helper gives, with the key the row was made for.
+    let (status, body) = call(
+        addr,
+        &client,
+        PUSH_STATUS,
+        &secret,
+        &reef_api::v1::GetPushStatusRequest {},
+    )
+    .await;
+    assert_eq!(status, 200);
+    let reported: reef_api::v1::GetPushStatusResponse =
+        prost::Message::decode(body.as_slice()).unwrap();
+    let socket = push::status(state, &token.id).unwrap();
+    assert!(reported.available, "{reported:?}");
+    assert!(reported.subscribed, "{reported:?}");
+    assert_ne!(reported.application_server_key, "");
+    assert_eq!(
+        reported.application_server_key,
+        socket.application_server_key
     );
 }

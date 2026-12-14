@@ -9,7 +9,7 @@ import { client, type Connection } from "./api/connection";
 import { isSessionInvalid, REMOTE_ORIGIN_CHANGED, reefError, type ReefError } from "./api/errors";
 import { useAgain } from "./api/streams";
 import { device, endDevice } from "./device";
-import { pushSupported, turnOff } from "./push";
+import { pushSupported, refresh, turnOff } from "./push";
 import { DaemonService, type GetDaemonStatusResponse } from "./gen/reef/api/v1/daemon_pb";
 import { animationFrame, type FrameScheduler } from "./live/frame";
 import { Live, type LiveEnvironment } from "./live/share";
@@ -253,6 +253,15 @@ export function App({
       live.close();
     };
   }, [live, end]);
+
+  // Each open compares the subscription's key with the daemon's and makes
+  // it again when they differ: a restored daemon has a new VAPID key, and
+  // the old subscription is unusable (brief, "VAPID"). The panel reads the
+  // result itself; this is the app's own check, before any panel opens.
+  useEffect(() => {
+    if (!connection || !device()) return;
+    void refresh(connection).catch(() => undefined);
+  }, [connection]);
 
   if (ended || !connection || !live) return <NoSession onPaired={onPaired} moved={moved} />;
   return (

@@ -98,6 +98,14 @@ impl PushService for PushHandler {
         if request.auth.len() != 16 {
             return Err(status(PushError::InvalidKeys { field: "auth" }));
         }
+        // The size is the shape, not the curve: a blob that is no P-256 point
+        // would be stored and then fail every send until the seven-day
+        // deletion, so the agreement is made once here instead.
+        crate::push::crypto::agree(&crate::push::crypto::Keys {
+            p256dh: &request.p256dh,
+            auth: &request.auth,
+        })
+        .map_err(status)?;
         let key = self.state.push.vapid(&self.state).map_err(status)?;
         self.state
             .push

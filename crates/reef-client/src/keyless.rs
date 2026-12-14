@@ -356,23 +356,9 @@ async fn request(
             .await
             .map_err(|error| failed(error.to_string()))?
             .collect();
-        let mut stream = None;
-        let mut last = None;
-        for addr in addrs {
-            match tokio::net::TcpStream::connect(addr).await {
-                Ok(connected) => {
-                    stream = Some((addr, connected));
-                    break;
-                }
-                Err(error) => last = Some(error),
-            }
+        if addrs.is_empty() {
+            return Err(failed(format!("{} has no address", parsed.host)));
         }
-        let (addr, stream) = stream.ok_or_else(|| {
-            failed(last.map_or_else(
-                || format!("{} has no address", parsed.host),
-                |error| error.to_string(),
-            ))
-        })?;
         let host_header = match (parsed.host.contains(':'), parsed.port) {
             (true, port) => format!("[{}]:{port}", parsed.host),
             (false, 443) if parsed.tls => parsed.host.to_owned(),
@@ -398,7 +384,7 @@ async fn request(
             None
         };
         let answer = crate::http::send(
-            addr,
+            &addrs,
             parsed.tls.then_some(parsed.host),
             config,
             &crate::http::Request {
@@ -413,7 +399,6 @@ async fn request(
         )
         .await
         .map_err(|error| failed(error.problem))?;
-        drop(stream);
         Ok::<_, KeylessError>(answer)
     };
     let answer = tokio::time::timeout(timeout, exchange)

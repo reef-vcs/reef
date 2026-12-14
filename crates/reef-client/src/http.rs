@@ -2,10 +2,11 @@
 //! keyless signing used, shared with the daemon's outbound guard.
 //!
 //! The caller parses the URL, resolves the name and builds the TLS
-//! configuration; [`send`] connects to the address it is given, so a second
-//! lookup cannot change where a request goes. No redirect is followed: a
-//! 3xx is the caller's to classify. The answer's body is read up to a
-//! caller's bound, and `Retry-After` is read when the answer has it.
+//! configuration; [`send`] connects to the first of the addresses it is
+//! given that answers, so a second lookup cannot change where a request
+//! goes, and one attempt is one connection. No redirect is followed: a 3xx
+//! is the caller's to classify. The answer's body is read up to a caller's
+//! bound, and `Retry-After` is read when the answer has it.
 
 use std::fmt::Write as _;
 use std::io;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use zeroize::Zeroizing;
 
 /// The roots the operating system trusts, for a client configuration.
 pub fn os_roots() -> Result<Arc<rustls::ClientConfig>, String> {
@@ -91,49 +93,64 @@ impl HttpError {
     }
 }
 
-/// Sends `request` to `addr`, over TLS named `server_name` with `config`
-/// when both are given, else plain TCP, and reads the answer within
-/// `timeout`.
+/// Sends `request` to the first of `addrs` that connects, over TLS named
+/// `server_name` with `config` when both are given, else plain TCP, and
+/// reads the answer within `timeout`. Each address is one connection: a
+/// refused one is tried next, and a connection that opens is the attempt.
 pub async fn send(
-    addr: SocketAddr,
+    addrs: &[SocketAddr],
     server_name: Option<&str>,
     config: Option<Arc<rustls::ClientConfig>>,
     request: &Request<'_>,
     timeout: Duration,
 ) -> Result<Answer, HttpError> {
+    // The head carries `Authorization`: a keyless credential or the VAPID
+    // JWT, so it is wiped when the exchange ends.
+    let mut head = Zeroizing::new(String::with_capacity(512));
+    let _ = write!(
+        head,
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        request.method, request.path, request.host_header
+    );
+    for (name, value) in request.headers {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    if let Some(body) = request.body {
+        let _ = write!(head, "Content-Length: {}\r\n", body.len());
+    }
+    head.push_str("\r\n");
+    let read_cap = request.max_response.saturating_add(64 << 10);
     let exchange = async {
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            request.method, request.path, request.host_header
-        );
-        for (name, value) in request.headers {
-            let _ = write!(head, "{name}: {value}\r\n");
-        }
-        if let Some(body) = request.body {
-            let _ = write!(head, "Content-Length: {}\r\n", body.len());
-        }
-        head.push_str("\r\n");
-        let stream = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|error| HttpError::new(error.to_string()))?;
-        let read_cap = request.max_response.saturating_add(64 << 10);
-        let raw = match (server_name, config) {
-            (Some(name), Some(config)) => {
-                let name = rustls::pki_types::ServerName::try_from(name.to_owned())
-                    .map_err(|error| HttpError::new(error.to_string()))?;
-                let stream = tokio_rustls::TlsConnector::from(config)
-                    .connect(name, stream)
+        let mut last = None;
+        for addr in addrs {
+            let stream = match tokio::net::TcpStream::connect(addr).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last = Some(error.to_string());
+                    continue;
+                }
+            };
+            let raw = match (server_name, config.as_ref()) {
+                (Some(name), Some(config)) => {
+                    let name = rustls::pki_types::ServerName::try_from(name.to_owned())
+                        .map_err(|error| HttpError::new(error.to_string()))?;
+                    let stream = tokio_rustls::TlsConnector::from(Arc::clone(config))
+                        .connect(name, stream)
+                        .await
+                        .map_err(|error| HttpError::new(error.to_string()))?;
+                    exchange_on(stream, head.as_bytes(), request.body, read_cap)
+                        .await
+                        .map_err(|error| HttpError::new(error.to_string()))?
+                }
+                _ => exchange_on(stream, head.as_bytes(), request.body, read_cap)
                     .await
-                    .map_err(|error| HttpError::new(error.to_string()))?;
-                exchange_on(stream, head.as_bytes(), request.body, read_cap)
-                    .await
-                    .map_err(|error| HttpError::new(error.to_string()))?
-            }
-            _ => exchange_on(stream, head.as_bytes(), request.body, read_cap)
-                .await
-                .map_err(|error| HttpError::new(error.to_string()))?,
-        };
-        parse_response(&raw, request.max_response).map_err(HttpError::new)
+                    .map_err(|error| HttpError::new(error.to_string()))?,
+            };
+            return parse_response(&raw, request.max_response).map_err(HttpError::new);
+        }
+        Err(HttpError::new(last.unwrap_or_else(|| {
+            "there is no address to connect to".to_owned()
+        })))
     };
     tokio::time::timeout(timeout, exchange)
         .await
@@ -325,7 +342,7 @@ mod server_tests {
             Duration::ZERO,
         )
         .await;
-        let answer = send(addr, None, None, &request("/x"), Duration::from_secs(2))
+        let answer = send(&[addr], None, None, &request("/x"), Duration::from_secs(2))
             .await
             .unwrap();
         assert_eq!(answer.status, 301);
@@ -339,9 +356,15 @@ mod server_tests {
             Duration::from_secs(2),
         )
         .await;
-        let error = send(addr, None, None, &request("/x"), Duration::from_millis(50))
-            .await
-            .unwrap_err();
+        let error = send(
+            &[addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
         assert!(error.problem.contains("no answer"), "{error}");
     }
 
@@ -350,10 +373,57 @@ mod server_tests {
         let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\n\r\n".to_vec();
         answer.extend(std::iter::repeat_n(b'a', 128 << 10));
         let addr = serve(answer, Duration::ZERO).await;
-        let answer = send(addr, None, None, &request("/x"), Duration::from_secs(2))
+        let answer = send(&[addr], None, None, &request("/x"), Duration::from_secs(2))
             .await
             .unwrap();
         assert_eq!(answer.status, 200);
         assert_eq!(answer.body.len(), 4096);
+    }
+
+    // Review R1: one attempt is one connection. A caller's address list is
+    // tried in order, and a successful send opens the server's connection
+    // once: no probe holds a second one open.
+    #[tokio::test]
+    async fn a_send_opens_one_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counted = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counted.fetch_add(1, Ordering::Relaxed);
+                let mut request = [0_u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        // A port nothing listens on, refused at once, then the server's.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let answer = send(
+            &[closed_addr, addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 201);
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            1,
+            "one attempt is one connection"
+        );
     }
 }

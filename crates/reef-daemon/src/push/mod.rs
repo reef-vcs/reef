@@ -57,7 +57,7 @@ const TTL: u32 = 43_200;
 
 /// A push subscription's or sender's failure.
 #[derive(Debug, thiserror::Error)]
-pub enum PushError {
+pub(crate) enum PushError {
     /// `[remote] push = false`, or no `[remote] origin`.
     #[error("push is off")]
     Off,
@@ -110,12 +110,6 @@ pub enum PushError {
         /// The bound.
         limit: usize,
     },
-    /// The push service gave no answer.
-    #[error("the push service gave no answer: {problem}")]
-    Send {
-        /// The reason, without an address.
-        problem: String,
-    },
     /// A subscription row's query failed.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -159,7 +153,6 @@ impl reef_lib::error::Classify for PushError {
             | PushError::Random
             | PushError::Keys
             | PushError::MessageTooLong { .. } => ErrorKind::Internal,
-            PushError::Send { .. } => ErrorKind::Unavailable,
         }
     }
 }
@@ -209,7 +202,7 @@ struct Jwt {
 }
 
 /// The daemon's push sender: the one task, the one key, and its wake.
-pub struct Push {
+pub(crate) struct Push {
     shared: Arc<Mutex<Weak<Shared>>>,
     wake: Arc<Notify>,
     vapid: Mutex<Option<Arc<Vapid>>>,
@@ -238,20 +231,6 @@ impl std::fmt::Debug for Push {
 /// What the task holds alive; dropped when the task ends.
 struct Shared {
     _stop: DropGuard,
-}
-
-/// A test's transport, replacing the resolver and the roots.
-#[cfg(feature = "testing")]
-#[derive(Clone)]
-pub struct TestTransport {
-    /// Resolves a host to the addresses the test wants.
-    pub resolver: outbound::Resolver,
-    /// The roots the test's server's CA signs with.
-    pub roots: Arc<rustls::ClientConfig>,
-    /// Whether the guard accepts the test server on loopback.
-    pub allow_private: bool,
-    /// The test server's port.
-    pub port: u16,
 }
 
 impl Push {
@@ -290,7 +269,7 @@ impl Push {
     }
 
     /// Starts the task, or wakes the one that runs.
-    pub fn ensure_running(self: &Arc<Self>, state: &Arc<AppState>) {
+    pub(crate) fn ensure_running(self: &Arc<Self>, state: &Arc<AppState>) {
         if !Self::available(state) {
             return;
         }
@@ -329,7 +308,7 @@ impl Push {
     }
 
     /// Wakes the task, after a subscription was deleted or added.
-    pub fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.wake.notify_one();
     }
 
@@ -345,54 +324,15 @@ impl Push {
             })
     }
 
-    /// [`Push::status`], for a test.
+    /// Replaces the transport, for a test: `crate::testing::push` builds one
+    /// a test server can answer.
     #[cfg(feature = "testing")]
-    pub fn status_for_test(
-        &self,
-        state: &AppState,
-        token_id: &str,
-    ) -> Result<reef_api::v1::GetPushStatusResponse, PushError> {
-        self.status(state, token_id)
-    }
-
-    /// Stores a subscription as `SubscribePush` would, without the welcome:
-    /// a test's way to a row.
-    #[cfg(feature = "testing")]
-    pub fn subscribe_for_test(
-        &self,
-        state: &AppState,
-        token_id: &str,
-        endpoint: &str,
-        p256dh: Vec<u8>,
-        auth: Vec<u8>,
-    ) -> Result<(), PushError> {
-        let key = self.vapid(state)?;
-        state
-            .db
-            .upsert_push_subscription(&crate::db::push::NewPushRow {
-                token_id: token_id.to_owned(),
-                endpoint: endpoint.to_owned(),
-                p256dh,
-                auth,
-                vapid_key: key.fingerprint().to_owned(),
-            })?;
-        Ok(())
-    }
-
-    /// Replaces the transport, for a test.
-    #[cfg(feature = "testing")]
-    pub fn set_test_transport(&self, transport: TestTransport) {
+    pub(crate) fn set_transport(&self, transport: Transport) {
         let mut held = self
             .transport
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *held = Arc::new(Transport {
-            resolver: Some(transport.resolver),
-            roots: Some(transport.roots),
-            allow_private: transport.allow_private,
-            port: Some(transport.port),
-            ..Transport::default()
-        });
+        *held = Arc::new(transport);
     }
 
     fn transport(&self) -> Arc<Transport> {
@@ -683,11 +623,79 @@ async fn run(state: Arc<AppState>, push: Arc<Push>, stop: CancellationToken) {
     }
 }
 
-/// One subscription's hourly budget.
+/// One subscription's hourly budget: at most [`PER_HOUR`] messages, then one
+/// summary of everything new until the hour turns.
 struct Cap {
     start: Instant,
     count: u32,
-    summarized: bool,
+    /// Whether this hour's overflow summary was accepted. A summary over more
+    /// than three items in one pass is not one, so it spends nothing here.
+    overflowed: bool,
+}
+
+impl Cap {
+    fn new(now: Instant) -> Cap {
+        Cap {
+            start: now,
+            count: 0,
+            overflowed: false,
+        }
+    }
+
+    /// Books one accepted message, and the hour's one overflow summary when
+    /// it was that. A summary over more than three items in one pass is not
+    /// one, so it never sets the flag.
+    fn accepted(&mut self, overflow: bool) {
+        self.count += 1;
+        self.overflowed |= overflow;
+    }
+
+    /// What this pass may send in place of `plan`: the plan itself, one
+    /// summary over its news when the hour's messages are spent, or nothing
+    /// once that summary went.
+    fn allow(
+        &mut self,
+        now: Instant,
+        plan: Plan,
+        cursor: Option<Cursor>,
+        epoch: &str,
+    ) -> Option<Allowed> {
+        if now.duration_since(self.start) >= HOUR {
+            *self = Cap::new(now);
+        }
+        if self.count < PER_HOUR {
+            return Some(Allowed {
+                plan,
+                cursor,
+                overflow: false,
+            });
+        }
+        if self.overflowed {
+            return None;
+        }
+        let mut news = plan.news().to_vec();
+        if news.is_empty() {
+            return None;
+        }
+        news.sort_by(|a, b| (a.raise, &a.key).cmp(&(b.raise, &b.key)));
+        let cursor = Cursor {
+            epoch: epoch.to_owned(),
+            through: news.iter().map(|item| item.raise).max().unwrap_or(0),
+        };
+        Some(Allowed {
+            plan: Plan::Summary(news),
+            cursor: Some(cursor),
+            overflow: true,
+        })
+    }
+}
+
+/// What one pass may send for a subscription.
+struct Allowed {
+    plan: Plan,
+    cursor: Option<Cursor>,
+    /// Whether this is the hour's overflow summary.
+    overflow: bool,
 }
 
 /// One pass over the newest board, for every subscription.
@@ -780,41 +788,22 @@ async fn pass(
                 continue;
             }
         }
-        let cap = caps.entry(row.id.clone()).or_insert_with(|| Cap {
-            start: now_instant,
-            count: 0,
-            summarized: false,
-        });
-        if now_instant.duration_since(cap.start) >= HOUR {
-            *cap = Cap {
-                start: now_instant,
-                count: 0,
-                summarized: false,
-            };
-        }
-        let over = cap.count >= PER_HOUR && cap.summarized;
-        if over {
+        let cap = caps
+            .entry(row.id.clone())
+            .or_insert_with(|| Cap::new(now_instant));
+        let Some(Allowed {
+            plan,
+            cursor,
+            overflow,
+        }) = cap.allow(now_instant, plan, cursor, &epoch)
+        else {
             continue;
-        }
-        let (plan, cursor) = if cap.count >= PER_HOUR && !cap.summarized {
-            let mut news = plan.news().to_vec();
-            if news.is_empty() {
-                continue;
-            }
-            news.sort_by(|a, b| (a.raise, &a.key).cmp(&(b.raise, &b.key)));
-            let cursor = Cursor {
-                epoch: epoch.clone(),
-                through: news.iter().map(|item| item.raise).max().unwrap_or(0),
-            };
-            (Plan::Summary(news), Some(cursor))
-        } else {
-            (plan, cursor)
         };
         match plan {
             Plan::Quiet => {}
             Plan::Items(news) => {
                 for item in news {
-                    cap.count += 1;
+                    cap.accepted(false);
                     let notification = item_notification(&origin, &names, &item);
                     let sent = push.deliver(state, &row, &notification, &item.key).await;
                     match sent {
@@ -872,8 +861,6 @@ async fn pass(
                 if news.is_empty() {
                     continue;
                 }
-                cap.count += 1;
-                cap.summarized = true;
                 let notification = Notification {
                     title: summary_title(news.len()),
                     body: "Reef".to_owned(),
@@ -898,6 +885,9 @@ async fn pass(
                         {
                             tracing::warn!(error = %reef_lib::error::ErrorChain(&error), "cannot write a push cursor");
                         }
+                        // A refused overflow summary is tried again; an
+                        // accepted one spends the hour's.
+                        cap.accepted(overflow);
                         retry.remove(&row.id);
                         backoff.remove(&row.id);
                     }
@@ -1026,5 +1016,64 @@ mod tests {
     #[test]
     fn the_summary_threshold_is_the_desktops() {
         assert_eq!(plan::SUMMARY_OVER, 3);
+    }
+
+    // Review R1: the hour's one overflow summary has its own flag. A summary
+    // over four items in one pass is not that one, so 59 more messages still
+    // leave the 61st raise its summary; a spent hour then sends nothing.
+    #[test]
+    fn the_overflow_summary_is_its_own_flag() {
+        let now = Instant::now();
+        let cursor = |through: u64| Cursor {
+            epoch: "e".to_owned(),
+            through,
+        };
+        let news = |raise: u64| plan::News {
+            key: format!("item:{raise}"),
+            repo_id: String::new(),
+            headline: String::new(),
+            raise,
+        };
+        let mut cap = Cap::new(now);
+        let four = Plan::Summary((1..=4).map(news).collect());
+        let first = cap.allow(now, four, Some(cursor(4)), "e").unwrap();
+        assert!(!first.overflow, "four at once are the plan's own summary");
+        cap.accepted(first.overflow);
+        for raise in 5..=63 {
+            let allowed = cap
+                .allow(
+                    now,
+                    Plan::Items(vec![news(raise)]),
+                    Some(cursor(raise)),
+                    "e",
+                )
+                .unwrap();
+            assert!(!allowed.overflow);
+            cap.accepted(allowed.overflow);
+        }
+        assert_eq!(cap.count, 60);
+        let over = cap
+            .allow(now, Plan::Items(vec![news(64)]), Some(cursor(64)), "e")
+            .unwrap();
+        assert!(over.overflow, "the 61st message is one summary");
+        assert!(matches!(&over.plan, Plan::Summary(news) if news.len() == 1));
+        assert_eq!(over.cursor.unwrap().through, 64);
+        cap.accepted(over.overflow);
+        assert!(
+            cap.allow(now, Plan::Items(vec![news(65)]), Some(cursor(65)), "e")
+                .is_none(),
+            "one summary an hour"
+        );
+        // The hour turns and the budget comes back.
+        let again = cap
+            .allow(
+                now + HOUR,
+                Plan::Items(vec![news(66)]),
+                Some(cursor(66)),
+                "e",
+            )
+            .unwrap();
+        assert!(!again.overflow);
+        assert_eq!(cap.count, 0);
     }
 }

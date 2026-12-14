@@ -2490,16 +2490,14 @@ async fn only_a_device_subscribes() {
         ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &random)
             .unwrap();
     let p256dh = private.compute_public_key().unwrap().as_ref().to_vec();
-    state
-        .push
-        .subscribe_for_test(
-            state,
-            &row.id,
-            "https://fcm.googleapis.com/wp/one",
-            p256dh,
-            vec![7; 16],
-        )
-        .unwrap();
+    reef_daemon::testing::push::subscribe(
+        state,
+        &row.id,
+        "https://fcm.googleapis.com/wp/one",
+        p256dh,
+        vec![7; 16],
+    )
+    .unwrap();
     assert!(state.db.push_subscription(&row.id).unwrap().is_some());
     daemon.client.revoke_remote_token("phone").await.unwrap();
     assert!(
