@@ -70,4 +70,29 @@ describe("the Notifications switch", () => {
     await act(() => Promise.resolve());
     expect(checked()).toBe("true");
   });
+
+  it("does not write a replaced connection's answer over the new one's", async () => {
+    const first = { label: "first" } as unknown as Connection;
+    const second = { label: "second" } as unknown as Connection;
+    let answerFirst: (value: { available: boolean; subscribed: boolean }) => void = () => undefined;
+    push.status.mockImplementation((which: Connection) =>
+      which === first
+        ? new Promise((resolve) => {
+            answerFirst = resolve;
+          })
+        : new Promise(() => undefined),
+    );
+    paired();
+    window.history.replaceState(null, "", "/states");
+    const view = render(<Settings status={null} connection={first} />);
+    await act(() => {
+      screen.getByRole("button", { name: "Settings" }).click();
+    });
+    view.rerender(<Settings status={null} connection={second} />);
+    // The first run's read lands after the second run began.
+    await act(() => {
+      answerFirst({ available: true, subscribed: true });
+    });
+    expect(checked()).toBe("false");
+  });
 });

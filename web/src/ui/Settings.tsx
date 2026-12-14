@@ -23,22 +23,24 @@ function NotificationsFor({ connection }: { connection: Connection }) {
   const [on, setOn] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
-  const live = useRef(true);
   useEffect(() => {
-    live.current = true;
+    // One run's flag: a new connection's run waits on its own, so the run it
+    // replaced cannot write its answer over the new one's.
+    const run = { live: true };
     if (pushSupported() && installed()) {
       void (async () => {
         // The row the read reports is the one the refresh stores, so the read
         // comes second: read beside it, the answer is the one before the row.
         await refresh(connection).catch(() => undefined);
         const next = await status(connection).catch(() => null);
-        if (!live.current || !next) return;
-        setAnswer(next);
-        setOn(next.subscribed);
+        if (run.live && next) {
+          setAnswer(next);
+          setOn(next.subscribed);
+        }
       })();
     }
     return () => {
-      live.current = false;
+      run.live = false;
     };
   }, [connection]);
   const available = answer?.available ?? false;
