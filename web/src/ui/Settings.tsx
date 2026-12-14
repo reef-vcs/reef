@@ -27,7 +27,7 @@ function ThisPhone({ paired, onUnpair }: { paired: Device; onUnpair: (() => void
         Paired as {paired.name}
         {paired.expiresAt !== null &&
           ` until ${new Date(paired.expiresAt).toLocaleDateString(undefined, { dateStyle: "medium" })}`}
-        . It only reads.
+        . It decides with a passkey of its own, which the computer approves.
       </p>
       {asking ? (
         <>
@@ -154,7 +154,7 @@ export function Settings({
             )}
             <p className="settings-links">
               <Link to="/states">State colors</Link>
-              {!paired && <Link to="/passkeys">Passkeys</Link>}
+              <Link to="/passkeys">Passkeys</Link>
               <a href="/THIRD_PARTY_LICENSES.txt">Third-party licenses</a>
             </p>
           </div>

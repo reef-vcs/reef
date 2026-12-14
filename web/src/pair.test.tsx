@@ -276,8 +276,10 @@ describe("a paired phone", () => {
     await act(() => {
       screen.getByRole("button", { name: "Settings" }).click();
     });
-    expect(screen.getByText(/^Paired as iphone until .*2027.*only reads/)).toBeTruthy();
-    expect(screen.queryByRole("link", { name: "Passkeys" })).toBeNull();
+    expect(
+      screen.getByText(/^Paired as iphone until .*2027.*decides with a passkey of its own/),
+    ).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Passkeys" })).toBeTruthy();
     await act(() => {
       screen.getByRole("button", { name: "Unpair this phone" }).click();
     });
