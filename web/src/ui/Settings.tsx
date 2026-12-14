@@ -20,25 +20,28 @@ function Notifications({ connection }: { connection: Connection | null | undefin
 
 function NotificationsFor({ connection }: { connection: Connection }) {
   const [answer, setAnswer] = useState<GetPushStatusResponse | null>(null);
+  const [on, setOn] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const live = useRef(true);
   useEffect(() => {
-    let live = true;
+    live.current = true;
     if (pushSupported() && installed()) {
-      refresh(connection).catch(() => undefined);
-      status(connection).then(
-        (next) => {
-          if (live) setAnswer(next);
-        },
-        () => undefined,
-      );
+      void (async () => {
+        // The row the read reports is the one the refresh stores, so the read
+        // comes second: read beside it, the answer is the one before the row.
+        await refresh(connection).catch(() => undefined);
+        const next = await status(connection).catch(() => null);
+        if (!live.current || !next) return;
+        setAnswer(next);
+        setOn(next.subscribed);
+      })();
     }
     return () => {
-      live = false;
+      live.current = false;
     };
   }, [connection]);
   const available = answer?.available ?? false;
-  const on = answer?.subscribed ?? false;
   const reason = !pushSupported()
     ? "This browser has no notifications."
     : !installed()
@@ -49,11 +52,19 @@ function NotificationsFor({ connection }: { connection: Connection }) {
     try {
       if (on) {
         await turnOff(connection);
+        setOn(false);
         setMessage("Notifications are off.");
-      } else {
-        setMessage((await turnOn(connection)).message);
+        return;
       }
-      setAnswer(await status(connection));
+      const turned = await turnOn(connection);
+      // The daemon's row is what the tap did; a read that follows may fail,
+      // and failing must not turn a switch the person turned on off again.
+      setOn(turned.on);
+      setMessage(turned.message);
+      const next = await status(connection).catch(() => null);
+      if (!next) return;
+      setAnswer(next);
+      setOn(next.subscribed);
     } catch (thrown) {
       setMessage(reefError(thrown).message);
     } finally {

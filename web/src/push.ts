@@ -48,11 +48,17 @@ export async function status(connection: Connection) {
   return client(connection, PushService).getPushStatus({});
 }
 
+/** What a subscription left behind: the daemon's row, and the welcome's words. */
+interface Subscribed {
+  on: boolean;
+  message: string;
+}
+
 async function subscribe(
   connection: Connection,
   registration: ServiceWorkerRegistration,
   serverKey: Uint8Array<ArrayBuffer>,
-): Promise<{ ok: boolean; message: string }> {
+): Promise<Subscribed> {
   const existing = await registration.pushManager.getSubscription();
   if (existing && !same(keyOf(existing), serverKey)) await existing.unsubscribe();
   const subscription =
@@ -62,31 +68,32 @@ async function subscribe(
       applicationServerKey: serverKey,
     }));
   const keys = subscription.toJSON().keys;
-  if (!keys?.p256dh || !keys.auth) return { ok: false, message: "The browser gave no keys." };
+  if (!keys?.p256dh || !keys.auth) return { on: false, message: "The browser gave no keys." };
   const answer = await client(connection, PushService).subscribePush({
     endpoint: subscription.endpoint,
     p256dh: decode(keys.p256dh),
     auth: decode(keys.auth),
   });
-  const code = answer.welcome?.status ?? 0;
+  // The row is what notifications hang on. The welcome's delivery is a
+  // message, not the answer: a push service that refused it leaves the row.
   return {
-    ok: code >= 200 && code < 300,
+    on: answer.subscription != null,
     message:
       answer.message ||
-      (code >= 200 && code < 300 ? "Notifications are on" : "Notifications could not start."),
+      (answer.subscription != null ? "Notifications are on" : "Notifications could not start."),
   };
 }
 
 /** Turns notifications on, as the person's tap. */
-export async function turnOn(connection: Connection): Promise<{ ok: boolean; message: string }> {
-  if (!pushSupported()) return { ok: false, message: "This browser has no notifications." };
-  if (!installed()) return { ok: false, message: "Add Reef to the Home Screen first." };
+export async function turnOn(connection: Connection): Promise<Subscribed> {
+  if (!pushSupported()) return { on: false, message: "This browser has no notifications." };
+  if (!installed()) return { on: false, message: "Add Reef to the Home Screen first." };
   const permission = await Notification.requestPermission();
   if (permission !== "granted")
-    return { ok: false, message: "Notifications are blocked in Settings." };
+    return { on: false, message: "Notifications are blocked in Settings." };
   const answer = await status(connection);
   if (!answer.available)
-    return { ok: false, message: answer.message || "Notifications are off on this daemon." };
+    return { on: false, message: answer.message || "Notifications are off on this daemon." };
   return subscribe(connection, await worker(), decode(answer.applicationServerKey));
 }
 

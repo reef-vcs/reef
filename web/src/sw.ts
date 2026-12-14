@@ -7,7 +7,6 @@ interface Scope {
   skipWaiting(): Promise<void>;
   clients: {
     claim(): Promise<void>;
-    matchAll(options: { type: "window"; includeUncontrolled: boolean }): Promise<Opened[]>;
     openWindow(url: string): Promise<unknown>;
   };
   registration: { showNotification(title: string, options?: NotificationOptions): Promise<void> };
@@ -21,7 +20,6 @@ type Fetched = Extendable & {
 };
 type Pushed = Extendable & { data: { json(): unknown } | null };
 type Clicked = Extendable & { notification: Notification };
-type Opened = { focus(): Promise<unknown>; navigate(url: string): Promise<unknown> };
 const worker = self as unknown as Scope;
 
 worker.addEventListener("install", () => {
@@ -69,19 +67,10 @@ worker.addEventListener("notificationclick", (event) => {
   clicked.notification.close();
   const data: unknown = clicked.notification.data;
   const open = target(record(data) ? data.navigate : undefined, worker.location.origin);
-  clicked.waitUntil(
-    (async () => {
-      for (const client of await worker.clients.matchAll({
-        type: "window",
-        includeUncontrolled: true,
-      })) {
-        await client.focus();
-        await client.navigate(open);
-        return;
-      }
-      await worker.clients.openWindow(open);
-    })(),
-  );
+  // The tap's user activation is gone after an await, and iOS opens nothing
+  // for a window asked for without it; a Home Screen app's `navigate` is not
+  // dependable either. So the first call, inside the event, is the one.
+  clicked.waitUntil(worker.clients.openWindow(open));
 });
 
 function record(value: unknown): value is Record<string, unknown> {

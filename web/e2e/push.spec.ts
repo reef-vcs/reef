@@ -84,6 +84,45 @@ test("the service worker serves the offline page and shows a push", async ({
       return seen;
     });
     expect(shown).toEqual([{ title: "Needs a sign-off", navigate: "https://evil.example/steal" }]);
+
+    // A tap opens the page it names, and only this origin's. `openWindow` is
+    // stubbed: what a tap does with no window in front is the browser's.
+    const tapped = await worker.evaluate(async (origin: string) => {
+      const scope = self as unknown as {
+        clients: { openWindow(url: string): Promise<unknown> };
+        dispatchEvent(event: Event): boolean;
+      };
+      const opened: string[] = [];
+      scope.clients.openWindow = (url: string) => {
+        opened.push(url);
+        return Promise.resolve(null);
+      };
+      // A worker cannot construct a `Notification`, which a real
+      // `NotificationEvent` converts its `notification` to, so the event
+      // carries the two things the handler reads.
+      const waits: Promise<unknown>[] = [];
+      let closed = 0;
+      const tap = (navigate: string) => {
+        const event = Object.assign(new Event("notificationclick"), {
+          notification: {
+            data: { navigate },
+            close: () => {
+              closed += 1;
+            },
+          },
+          waitUntil: (promise: Promise<unknown>) => {
+            waits.push(promise);
+          },
+        });
+        scope.dispatchEvent(event);
+      };
+      tap(`${origin}/repos/reef/proposals/prp_01`);
+      tap("https://evil.example/steal");
+      await Promise.all(waits);
+      return { opened, closed };
+    }, origin);
+    expect(tapped.opened).toEqual([`${origin}/repos/reef/proposals/prp_01`, `${origin}/`]);
+    expect(tapped.closed).toBe(2);
   } finally {
     await secure.close();
   }
