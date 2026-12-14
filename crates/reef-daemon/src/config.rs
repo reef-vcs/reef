@@ -196,7 +196,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
     (
         "remote",
         &[
-            "enabled", "listen", "names", "tls_cert", "tls_key", "origin",
+            "enabled", "listen", "names", "tls_cert", "tls_key", "origin", "push",
         ],
     ),
     ("status_index", &["enabled", "sync_timeout"]),
@@ -1371,6 +1371,10 @@ pub struct RemoteSection {
     /// `https://mac.example.ts.net:7470`: where devices are paired and their
     /// tokens work. `https`, and a host in `names`. Empty: no pairing.
     pub origin: String,
+    /// Whether a paired device may subscribe to Web Push (R3.40). Default
+    /// true; false refuses subscriptions, deletes the rows and stops the
+    /// sender.
+    pub push: bool,
 }
 
 impl Default for RemoteSection {
@@ -1382,6 +1386,7 @@ impl Default for RemoteSection {
             tls_cert: String::new(),
             tls_key: String::new(),
             origin: String::new(),
+            push: true,
         }
     }
 }
@@ -2355,6 +2360,7 @@ impl Config {
                     ("tls_cert", s(&f.remote.tls_cert)),
                     ("tls_key", s(&f.remote.tls_key)),
                     ("origin", s(&f.remote.origin)),
+                    ("push", f.remote.push.to_string()),
                 ],
             ),
             (

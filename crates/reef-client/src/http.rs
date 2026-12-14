@@ -1,0 +1,429 @@
+//! One HTTP/1.1 exchange over rustls on ring (R3.42, R3.40): the 120 lines
+//! keyless signing used, shared with the daemon's outbound guard.
+//!
+//! The caller parses the URL, resolves the name and builds the TLS
+//! configuration; [`send`] connects to the first of the addresses it is
+//! given that answers, so a second lookup cannot change where a request
+//! goes, and one attempt is one connection. No redirect is followed: a 3xx
+//! is the caller's to classify. The answer's body is read up to a caller's
+//! bound, and `Retry-After` is read when the answer has it.
+
+use std::fmt::Write as _;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use zeroize::Zeroizing;
+
+/// The roots the operating system trusts, for a client configuration.
+pub fn os_roots() -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _) =
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if added == 0 {
+        return Err("no trusted root certificate could be read from the OS".into());
+    }
+    config_with(provider, roots)
+}
+
+/// A client configuration over `roots`: TLS 1.2 or 1.3, ring, and HTTP/1.1
+/// as the only protocol.
+pub fn config(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfig>, String> {
+    config_with(Arc::new(rustls::crypto::ring::default_provider()), roots)
+}
+
+fn config_with(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    roots: rustls::RootCertStore,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// One request's head and body, in HTTP/1.1.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    /// `GET` or `POST`.
+    pub method: &'a str,
+    /// The `Host` header's value, with a port when it is not the default.
+    pub host_header: &'a str,
+    /// The path and query, starting with `/`.
+    pub path: &'a str,
+    /// Every other header, in order.
+    pub headers: &'a [(String, String)],
+    /// The body, whose `Content-Length` is written for it.
+    pub body: Option<&'a [u8]>,
+    /// The answer's body is read to at most this many bytes.
+    pub max_response: usize,
+}
+
+/// An answer's status, body, and `Retry-After`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The HTTP status.
+    pub status: u16,
+    /// The body, cut at the request's bound.
+    pub body: Vec<u8>,
+    /// `Retry-After` in seconds, when the answer names one.
+    pub retry_after: Option<Duration>,
+}
+
+/// An exchange that failed: no connection, a TLS error, or a malformed
+/// answer.
+#[derive(Debug, thiserror::Error)]
+#[error("{problem}")]
+pub struct HttpError {
+    /// What went wrong, without a body or a header's value.
+    pub problem: String,
+}
+
+impl HttpError {
+    fn new(problem: impl Into<String>) -> HttpError {
+        HttpError {
+            problem: problem.into(),
+        }
+    }
+}
+
+/// Sends `request` to the first of `addrs` that connects, over TLS named
+/// `server_name` with `config` when both are given, else plain TCP, and
+/// reads the answer within `timeout`. Each address is one connection: a
+/// refused one is tried next, and a connection that opens is the attempt.
+pub async fn send(
+    addrs: &[SocketAddr],
+    server_name: Option<&str>,
+    config: Option<Arc<rustls::ClientConfig>>,
+    request: &Request<'_>,
+    timeout: Duration,
+) -> Result<Answer, HttpError> {
+    // The head carries `Authorization`: a keyless credential or the VAPID
+    // JWT, so it is wiped when the exchange ends.
+    let mut head = Zeroizing::new(String::with_capacity(512));
+    let _ = write!(
+        head,
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        request.method, request.path, request.host_header
+    );
+    for (name, value) in request.headers {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    if let Some(body) = request.body {
+        let _ = write!(head, "Content-Length: {}\r\n", body.len());
+    }
+    head.push_str("\r\n");
+    let read_cap = request.max_response.saturating_add(64 << 10);
+    let exchange = async {
+        let mut last = None;
+        for addr in addrs {
+            let stream = match tokio::net::TcpStream::connect(addr).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last = Some(error.to_string());
+                    continue;
+                }
+            };
+            let raw = match (server_name, config.as_ref()) {
+                (Some(name), Some(config)) => {
+                    let name = rustls::pki_types::ServerName::try_from(name.to_owned())
+                        .map_err(|error| HttpError::new(error.to_string()))?;
+                    let stream = tokio_rustls::TlsConnector::from(Arc::clone(config))
+                        .connect(name, stream)
+                        .await
+                        .map_err(|error| HttpError::new(error.to_string()))?;
+                    exchange_on(stream, head.as_bytes(), request.body, read_cap)
+                        .await
+                        .map_err(|error| HttpError::new(error.to_string()))?
+                }
+                _ => exchange_on(stream, head.as_bytes(), request.body, read_cap)
+                    .await
+                    .map_err(|error| HttpError::new(error.to_string()))?,
+            };
+            return parse_response(&raw, request.max_response).map_err(HttpError::new);
+        }
+        Err(HttpError::new(last.unwrap_or_else(|| {
+            "there is no address to connect to".to_owned()
+        })))
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| HttpError::new(format!("no answer within {}s", timeout.as_secs())))?
+}
+
+async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    head: &[u8],
+    body: Option<&[u8]>,
+    max_response: usize,
+) -> io::Result<Vec<u8>> {
+    stream.write_all(head).await?;
+    if let Some(body) = body {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+    let mut raw = Vec::new();
+    let mut limited = (&mut stream).take(u64::try_from(max_response).unwrap_or(u64::MAX));
+    // A TLS peer that closes without close_notify still gave its answer.
+    match limited.read_to_end(&mut raw).await {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) && !raw.is_empty() => {}
+        Err(error) => return Err(error),
+    }
+    Ok(raw)
+}
+
+/// An HTTP/1.1 answer's status, `Retry-After` and body, chunked or not.
+fn parse_response(raw: &[u8], max_response: usize) -> Result<Answer, String> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("the answer has no end of headers")?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|_| "the headers are not UTF-8")?;
+    let body = &raw[split + 4..];
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or("the answer has no status")?;
+    let mut chunked = false;
+    let mut length = None;
+    let mut retry_after = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            match name.trim().to_ascii_lowercase().as_str() {
+                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                "content-length" => length = value.parse::<usize>().ok(),
+                "retry-after" => {
+                    retry_after = value
+                        .parse::<u64>()
+                        .ok()
+                        .map(|seconds| Duration::from_secs(seconds.min(3600)));
+                }
+                _ => {}
+            }
+        }
+    }
+    // An answer larger than the caller's bound is cut, not an error: no
+    // caller reads a body past its bound, and a push answer's body is
+    // dropped.
+    let cut = body.len() > max_response;
+    let body = &body[..body.len().min(max_response)];
+    if cut {
+        return Ok(Answer {
+            status,
+            body: body.to_vec(),
+            retry_after,
+        });
+    }
+    let body = if chunked {
+        dechunk(body, max_response)?
+    } else {
+        match length {
+            Some(length) if length <= body.len() => body[..length].to_vec(),
+            Some(_) => return Err("the answer is shorter than its Content-Length".into()),
+            None => body[..body.len().min(max_response)].to_vec(),
+        }
+    };
+    Ok(Answer {
+        status,
+        body,
+        retry_after,
+    })
+}
+
+fn dechunk(mut body: &[u8], max_response: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let end = body
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or("a chunk has no size line")?;
+        let size = std::str::from_utf8(&body[..end])
+            .ok()
+            .and_then(|line| usize::from_str_radix(line.split(';').next()?.trim(), 16).ok())
+            .ok_or("a chunk's size is not hex")?;
+        body = &body[end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        let end = size
+            .checked_add(2)
+            .filter(|end| *end <= body.len())
+            .ok_or("a chunk is cut short")?;
+        if &body[size..end] != b"\r\n" {
+            return Err("a chunk does not end with CRLF".into());
+        }
+        if out.len().saturating_add(size) > max_response {
+            return Err("the answer is too large".into());
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[end..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_reads_its_retry_after() {
+        let answer = parse_response(
+            b"HTTP/1.1 429 Too Many\r\nRetry-After: 120\r\nContent-Length: 2\r\n\r\nno",
+            4096,
+        )
+        .unwrap();
+        assert_eq!(answer.status, 429);
+        assert_eq!(answer.retry_after, Some(Duration::from_secs(120)));
+        assert_eq!(answer.body, b"no");
+    }
+
+    #[test]
+    fn retry_after_is_capped_and_only_seconds() {
+        let answer =
+            parse_response(b"HTTP/1.1 429 x\r\nRetry-After: 999999\r\n\r\nbody", 4096).unwrap();
+        assert_eq!(answer.retry_after, Some(Duration::from_secs(3600)));
+        let answer = parse_response(
+            b"HTTP/1.1 429 x\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\nb",
+            4096,
+        )
+        .unwrap();
+        assert_eq!(answer.retry_after, None);
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn serve(answer: Vec<u8>, delay: Duration) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            tokio::time::sleep(delay).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &answer).await;
+        });
+        addr
+    }
+
+    fn request(path: &str) -> Request<'_> {
+        Request {
+            method: "POST",
+            host_header: "fcm.googleapis.com",
+            path,
+            headers: &[],
+            body: Some(b"{}"),
+            max_response: 4096,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_an_answer_not_a_follow() {
+        let addr = serve(
+            b"HTTP/1.1 301 Moved\r\nLocation: https://elsewhere.example/\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
+            Duration::ZERO,
+        )
+        .await;
+        let answer = send(&[addr], None, None, &request("/x"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 301);
+        assert_eq!(answer.body.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_ends_at_its_timeout() {
+        let addr = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let error = send(
+            &[addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.problem.contains("no answer"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_large_answer_is_cut_at_the_bound() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\n\r\n".to_vec();
+        answer.extend(std::iter::repeat_n(b'a', 128 << 10));
+        let addr = serve(answer, Duration::ZERO).await;
+        let answer = send(&[addr], None, None, &request("/x"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body.len(), 4096);
+    }
+
+    // Review R1: one attempt is one connection. A caller's address list is
+    // tried in order, and a successful send opens the server's connection
+    // once: no probe holds a second one open.
+    #[tokio::test]
+    async fn a_send_opens_one_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counted = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counted.fetch_add(1, Ordering::Relaxed);
+                let mut request = [0_u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        // A port nothing listens on, refused at once, then the server's.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let answer = send(
+            &[closed_addr, addr],
+            None,
+            None,
+            &request("/x"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 201);
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            1,
+            "one attempt is one connection"
+        );
+    }
+}

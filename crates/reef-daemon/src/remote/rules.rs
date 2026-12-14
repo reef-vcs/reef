@@ -192,6 +192,12 @@ pub(crate) const DEVICE: &[(&str, DeviceRule)] = &[
         "/reef.api.v1.IdentityService/VerifyDevice",
         DeviceRule::Token,
     ),
+    // Its push subscription (R3.40, ADR 0119).
+    ("/reef.api.v1.PushService/SubscribePush", DeviceRule::Token),
+    (
+        "/reef.api.v1.PushService/UnsubscribePush",
+        DeviceRule::Token,
+    ),
 ];
 
 /// The device's rule for the write at `path`: [`DeviceRule::Refused`] for
@@ -341,6 +347,8 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
         "/reef.api.v1.IdentityService/VerifyDevice",
         Rule::DeviceOnly,
     ),
+    ("/reef.api.v1.PushService/SubscribePush", Rule::DeviceOnly),
+    ("/reef.api.v1.PushService/UnsubscribePush", Rule::DeviceOnly),
 ];
 
 /// `CreateWorkspace`'s rule: a remote caller cannot name the directory.
@@ -418,6 +426,8 @@ mod tests {
                 "/reef.api.v1.EvidenceService/AddEvidence",
                 "/reef.api.v1.IdentityService/StartDeviceVerification",
                 "/reef.api.v1.IdentityService/VerifyDevice",
+                "/reef.api.v1.PushService/SubscribePush",
+                "/reef.api.v1.PushService/UnsubscribePush",
             ]
         );
         let verified: BTreeSet<&str> = DEVICE

@@ -34,6 +34,7 @@ pub mod page;
 pub mod policy;
 pub mod presence;
 pub mod provenance;
+pub mod push;
 pub mod remote;
 pub mod repositories;
 pub mod status;

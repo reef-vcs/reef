@@ -56,7 +56,7 @@ use super::{Caller, RemoteError, access_name, audit};
 use crate::db::TokenScope;
 use crate::error::status;
 use crate::web::assets;
-use crate::web::gate::{GRPC_WEB, authority, bearer, is_api_path, plain, secure};
+use crate::web::gate::{GRPC_WEB, authority, bearer, is_api_path, plain, secure_remote};
 
 /// The native gRPC content types.
 const GRPC: [&str; 2] = ["application/grpc", "application/grpc+proto"];
@@ -419,12 +419,12 @@ where
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
         let grpc_web = match self.gate.screen(&request) {
             Ok(grpc_web) => grpc_web,
-            Err(response) => return Box::pin(async move { Ok(secure(*response)) }),
+            Err(response) => return Box::pin(async move { Ok(secure_remote(*response)) }),
         };
         let Some(peer) = request.extensions().get::<Peer>().cloned() else {
             // Every connection of this listener has a peer; refuse rather
             // than serve one that does not.
-            return Box::pin(async move { Ok(secure(plain(StatusCode::FORBIDDEN))) });
+            return Box::pin(async move { Ok(secure_remote(plain(StatusCode::FORBIDDEN))) });
         };
         let admitted = self.gate.admit(&request, peer.addr);
         if admitted.is_ok() {
@@ -449,7 +449,9 @@ where
                 request.extensions_mut().insert(pairing);
                 None
             }
-            Err(error) => return Box::pin(async move { Ok(secure(refusal(error, grpc_web))) }),
+            Err(error) => {
+                return Box::pin(async move { Ok(secure_remote(refusal(error, grpc_web))) });
+            }
         };
         // The service that was polled ready serves this request; a clone
         // takes its place.
@@ -465,13 +467,13 @@ where
             // clients other than tonic refuse (R2.06).
             if super::streams::is_trailers_only(&parts.headers) {
                 drop(held);
-                return Ok(secure(http::Response::from_parts(parts, body)));
+                return Ok(secure_remote(http::Response::from_parts(parts, body)));
             }
             let body = match held {
                 Some(held) => super::streams::Holding::body(body, held),
                 None => body,
             };
-            Ok(secure(http::Response::from_parts(parts, body)))
+            Ok(secure_remote(http::Response::from_parts(parts, body)))
         })
     }
 }

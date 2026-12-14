@@ -212,6 +212,33 @@ mod tests {
         assert_eq!(through_again, through);
     }
 
+    // Settle numbers a repository's raises and leaves its newest as the
+    // repository's number; the sender's one global number is the largest.
+    // R3.40 41 itself is the published board's invariant, at the stream
+    // layer: `tests/inbox_watch.rs`, `no_published_board_lacks_a_raise_...`.
+    #[test]
+    fn a_boards_number_covers_every_waiting_raise_across_repositories() {
+        let db = Db::open_in_memory().unwrap();
+        let settle_repo = |repo: &str, items: &[v1::InboxItem]| {
+            let repo: RepoId = repo.parse().unwrap();
+            let mut board = board(items);
+            settle(&db, repo, &mut board, None).unwrap();
+            let max = board
+                .items
+                .values()
+                .filter(|item| item.bucket() == v1::InboxBucket::NeedsYouNow)
+                .map(|item| item.raised)
+                .max()
+                .unwrap_or(0);
+            assert_eq!(board.raised_through, max, "{repo:?}");
+            max
+        };
+        let a = settle_repo(REPO, &[signoff("a", "c1"), signoff("b", "c1")]);
+        let b = settle_repo("bbbb000000000001", &[signoff("c", "c1")]);
+        assert!(a > 0 && b > a, "{a} then {b}");
+        assert_eq!(a.max(b), b, "the largest raise is the board's number");
+    }
+
     #[test]
     fn a_new_commit_or_ask_raises_again_and_a_restarts_reading_does_not() {
         let db = Db::open_in_memory().unwrap();

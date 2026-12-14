@@ -1,0 +1,126 @@
+// Web Push for a paired phone (R3.40, ADR 0119): the daemon tells a device
+// when something needs its person, from the raise ledger.
+syntax = "proto3";
+
+package reef.api.v1;
+
+import "google/protobuf/timestamp.proto";
+import "reef/api/v1/options.proto";
+
+// A paired device's Web Push subscription.
+service PushService {
+  // The VAPID key a phone subscribes with, and what its subscription's last
+  // delivery gave. Available only through the remote listener to a paired
+  // device; every other caller reads `available = false`, so no key reaches
+  // a socket or web call. Creates the daemon's key on the first call.
+  //
+  // Errors: none. A daemon with no `[remote] origin`, or `[remote] push =
+  // false`, answers `available = false`.
+  rpc GetPushStatus(GetPushStatusRequest) returns (GetPushStatusResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+  }
+
+  // Stores the caller's subscription and sends one welcome message, whose
+  // delivery the answer reports. One per device; subscribing again replaces
+  // it. Refused unless the caller is a paired device.
+  //
+  // Errors: PERMISSION_DENIED with reason DEVICE_REQUIRED (metadata
+  // `method`); FAILED_PRECONDITION with reason PUSH_OFF (`[remote] push =
+  // false`, or no `[remote] origin`); INVALID_ARGUMENT with reason
+  // PUSH_ENDPOINT_REFUSED (metadata `check`), or INVALID_PUSH_KEYS
+  // (metadata `field`) for `p256dh` or `auth` that is not the right size.
+  rpc SubscribePush(SubscribePushRequest) returns (SubscribePushResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+  }
+
+  // Deletes the caller's subscription. Repeating it changes nothing.
+  // Refused unless the caller is a paired device.
+  //
+  // Errors: PERMISSION_DENIED with reason DEVICE_REQUIRED (metadata
+  // `method`).
+  rpc UnsubscribePush(UnsubscribePushRequest) returns (UnsubscribePushResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+// Asks for this device's push status.
+message GetPushStatusRequest {}
+
+// What a device's push subscription is doing.
+message GetPushStatusResponse {
+  // Whether push is on: `[remote] origin` is set and `[remote] push` is
+  // true, and the caller is a paired device.
+  bool available = 1;
+  // The VAPID public key, base64url of its 65-byte uncompressed P-256
+  // point: what `PushManager.subscribe` takes as
+  // `applicationServerKey`. Empty when not available.
+  string application_server_key = 2;
+  // Whether a subscription is stored for the calling device and was made
+  // for this daemon's current key. False with `available` true means the
+  // phone should subscribe again, for example after a restore made a new
+  // key.
+  bool subscribed = 3;
+  // The last message the daemon sent, if it sent one.
+  PushDelivery last = 4;
+  // One sentence for the person, such as "Notifications are on" or
+  // "Notifications stopped. Turn them on again." Empty when the daemon has
+  // nothing to say. Never an agent's text.
+  string message = 5;
+}
+
+// What one message's delivery gave.
+message PushDelivery {
+  // When it was sent.
+  google.protobuf.Timestamp sent_at = 1;
+  // The push service's HTTP status; 0 for no answer (a timeout or no
+  // route).
+  int32 status = 2;
+  // The daemon's words for a refusal or a failure, at most 200 bytes, such
+  // as "The push service refused it (HTTP 403)". Empty when accepted.
+  string error = 3;
+  // Since when deliveries have failed; unset while they succeed.
+  google.protobuf.Timestamp failing_since = 4;
+}
+
+// Stores this device's subscription.
+message SubscribePushRequest {
+  // The endpoint `PushSubscription.endpoint` gave: https, port 443, at most
+  // 1,024 bytes, at one of the push services `outbound` allows.
+  string endpoint = 1;
+  // The subscription's `keys.p256dh`: the phone's 65-byte uncompressed
+  // P-256 point.
+  bytes p256dh = 2;
+  // The subscription's `keys.auth`: 16 bytes.
+  bytes auth = 3;
+}
+
+// The stored subscription and the welcome's delivery.
+message SubscribePushResponse {
+  // The row as stored.
+  PushSubscription subscription = 1;
+  // The welcome message's delivery.
+  PushDelivery welcome = 2;
+  // The welcome's result in one sentence: "Notifications are on", or "The
+  // push service refused it (HTTP 403)".
+  string message = 3;
+}
+
+// One device's stored subscription.
+message PushSubscription {
+  // `psh_` and 16 hex characters.
+  string id = 1;
+  // When it was stored.
+  google.protobuf.Timestamp created_at = 2;
+  // The last message sent to it, if any.
+  PushDelivery last = 3;
+}
+
+// Deletes this device's subscription.
+message UnsubscribePushRequest {}
+
+// Whether a subscription was there to delete.
+message UnsubscribePushResponse {
+  // False when the device had none.
+  bool removed = 1;
+}

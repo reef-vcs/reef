@@ -79,12 +79,18 @@ impl Entry {
     }
 }
 
+/// What to tell when a token ends.
+pub(crate) type EndHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The tokens.
 pub struct Tokens {
     db: Arc<Db>,
     limits: Limits,
     /// Every token, by id, live or ended.
     entries: Mutex<HashMap<String, Entry>>,
+    /// What to tell when a token ends: a paired device's push subscription
+    /// goes and its sender wakes (R3.40).
+    ended_hooks: Mutex<Vec<EndHook>>,
 }
 
 impl std::fmt::Debug for Tokens {
@@ -261,7 +267,27 @@ impl Tokens {
             db,
             limits,
             entries: Mutex::new(entries),
+            ended_hooks: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Registers `hook`, called with a token's id when it ends.
+    pub(crate) fn on_end(&self, hook: EndHook) {
+        self.ended_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
+    }
+
+    fn fire_end(&self, id: &str) {
+        let hooks = self
+            .ended_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for hook in hooks {
+            hook(id);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
@@ -337,8 +363,10 @@ impl Tokens {
             replaced.as_deref(),
         )?;
         if let Some(entry) = replaced.as_ref().and_then(|id| entries.get_mut(id)) {
+            let id = entry.row.id.clone();
             entry.row.revoked_at = Some(row.created_at);
             entry.end();
+            self.fire_end(&id);
         }
         Ok(Paired {
             row,
@@ -480,9 +508,11 @@ impl Tokens {
                 name: name.to_owned(),
             });
         };
-        self.db.revoke_remote_token(&entry.row.id, now)?;
+        let id = entry.row.id.clone();
+        self.db.revoke_remote_token(&id, now)?;
         entry.row.revoked_at = Some(now);
         entry.end();
+        self.fire_end(&id);
         Ok(entry.row.clone())
     }
 
@@ -509,7 +539,13 @@ impl Tokens {
             return Err(Refusal::Revoked);
         }
         if row.expires_at.is_some_and(|at| at <= now) {
-            entry.end();
+            // Once: the entry is loaded ended, and every later request with
+            // an expired secret finds it cancelled.
+            if !entry.ended.is_cancelled() {
+                let id = entry.row.id.clone();
+                entry.end();
+                self.fire_end(&id);
+            }
             return Err(Refusal::Expired);
         }
         entry.unflushed = Some((now, peer.to_string()));
@@ -692,7 +728,9 @@ impl Tokens {
         let now = Timestamp::now();
         for entry in self.lock().values_mut() {
             if !entry.row.is_live(now) && !entry.ended.is_cancelled() {
+                let id = entry.row.id.clone();
                 entry.end();
+                self.fire_end(&id);
             }
         }
     }
@@ -877,5 +915,35 @@ mod tests {
             .find(|r| r.name == "kept")
             .unwrap();
         assert_eq!(kept_row.last_used_from.as_deref(), Some("127.0.0.1:5000"));
+    }
+
+    // Review: an expired token ends once, not once per request.
+    #[test]
+    fn an_expired_token_ends_once() {
+        let tokens = tokens(&Limits::default());
+        let (_, token) = tokens
+            .create(
+                "short",
+                TokenScope::Read,
+                Some(Duration::from_millis(1)),
+                None,
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&ends);
+        tokens.on_end(Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        for _ in 0..3 {
+            assert!(matches!(
+                tokens.verify(Some(&token), peer()),
+                Err(Refusal::Expired)
+            ));
+        }
+        assert_eq!(ends.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // The sweep finds it already ended, so it fires nothing either.
+        tokens.sweep();
+        assert_eq!(ends.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

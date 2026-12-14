@@ -130,3 +130,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0116](0116-overlaps-in-the-inbox.md) | Overlaps in the inbox: a pair of active workspaces on the same files as one Watching item, read by the map's own read | accepted |
 | [0117](0117-a-workspaces-base-moves.md) | A workspace's base moves: merges follow a head's decision, and a moved workspace is told | accepted |
 | [0118](0118-one-use-web-touches.md) | One-use touches for web undo and revert: a challenge the daemon issues, recorded by its digest, taken by one UPDATE | accepted |
+| [0119](0119-web-push.md) | Web Push from the raise ledger: one sender over the board, RFC 8291 bodies, and the daemon's first outbound guard | accepted |

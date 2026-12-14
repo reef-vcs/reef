@@ -182,6 +182,8 @@ pub struct AppState {
     pub map_pair_reads: std::sync::atomic::AtomicU64,
     /// The board `WatchInbox` streams read (#372).
     pub inbox: crate::service::inbox::watch::InboxWatch,
+    /// The Web Push sender and its VAPID key (R3.40).
+    pub(crate) push: Arc<crate::push::Push>,
 }
 
 impl fmt::Debug for AppState {
@@ -381,6 +383,22 @@ impl Daemon {
                 tracing::warn!(error = %ErrorChain(&error), "web touch sweep failed");
             }
         }
+        match db.sweep_push_subscriptions(crate::model::Timestamp::now()) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "swept ended push subscriptions"),
+            Err(error) => {
+                tracing::warn!(error = %ErrorChain(&error), "push subscription sweep failed");
+            }
+        }
+        if !config.file.remote.push {
+            match db.clear_push_subscriptions() {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "deleted push subscriptions: push is off"),
+                Err(error) => {
+                    tracing::warn!(error = %ErrorChain(&error), "cannot delete push subscriptions");
+                }
+            }
+        }
         std::fs::write(&paths.pid, format!("{}\n", std::process::id())).map_err(|source| {
             StartError::PidFile {
                 path: paths.pid.clone(),
@@ -505,8 +523,20 @@ impl Daemon {
             map_landed: crate::map::LandedCache::default(),
             map_pair_reads: std::sync::atomic::AtomicU64::new(0),
             inbox: crate::service::inbox::watch::InboxWatch::default(),
+            push: Arc::new(crate::push::Push::default()),
         });
 
+        // A revoked or expired device's subscription goes with its token,
+        // and the sender wakes to see it (R3.40).
+        let weak = Arc::downgrade(&state);
+        state
+            .remote
+            .tokens()
+            .on_end(Arc::new(move |token_id: &str| {
+                if let Some(state) = weak.upgrade() {
+                    state.push.ended(&state.db, token_id);
+                }
+            }));
         // Before any snapshot can run (R2.10).
         state
             .manager
@@ -558,6 +588,8 @@ impl Daemon {
         );
         // 11. The remote listener, after the socket serves.
         crate::remote::RemoteListener::start(&state);
+        // A subscription that outlived a restart resumes its news.
+        state.push.start(&state);
         let task = tokio::spawn(supervise(Arc::clone(&state), server, lock));
         Ok(DaemonHandle {
             state,

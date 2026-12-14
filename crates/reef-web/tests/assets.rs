@@ -120,13 +120,39 @@ fn table_is_sound() {
 }
 
 #[test]
+fn service_worker_is_fixed_and_sound() {
+    if !BUILT {
+        eprintln!("skipped: the placeholder is embedded");
+        return;
+    }
+    let worker = get("sw.js").expect("sw.js");
+    assert_eq!(worker.path, "sw.js");
+    assert!(!worker.immutable, "a fixed name is not cached for good");
+    assert_eq!(worker.content_type, "text/javascript; charset=utf-8");
+    let script = text(worker.bytes);
+    assert!(script.contains("`fetch`") || script.contains("\"fetch\""));
+    assert!(script.contains("showNotification"));
+    assert!(!script.contains("caches."), "the worker caches nothing");
+}
+
+#[test]
 fn bundle_budget() {
     if !BUILT {
         eprintln!("skipped: the placeholder is embedded");
         return;
     }
-    let total: usize = all().iter().map(|a| a.bytes.len()).sum();
-    let scripts: Vec<_> = all().iter().filter(|a| a.path.ends_with(".js")).collect();
+    // The service worker is counted apart: it is not the app's file, and a
+    // browser registers it by its fixed path (R3.40).
+    let worker = get("sw.js").expect("sw.js at the root");
+    let total: usize = all()
+        .iter()
+        .filter(|a| a.path != "sw.js")
+        .map(|a| a.bytes.len())
+        .sum();
+    let scripts: Vec<_> = all()
+        .iter()
+        .filter(|a| a.path.ends_with(".js") && a.path != "sw.js")
+        .collect();
     // The licenses file is text the browser never loads; it is not app weight.
     let licenses = get("THIRD_PARTY_LICENSES.txt").map_or(0, |a| a.bytes.len());
     // 800 KiB in all (user, 2026-12-07, R3.36; ADR 0113). 750 KiB since R3.23
@@ -141,7 +167,15 @@ fn bundle_budget() {
     // loaded (R3.40; user, 2026-11-23). Each page had its own since R2.21.
     assert_eq!(scripts.len(), 1, "{scripts:?}");
     let js = scripts[0].bytes.len();
-    eprintln!("assets: {total} bytes, JavaScript: {js} bytes");
+    eprintln!(
+        "assets: {total} bytes, JavaScript: {js} bytes, service worker: {} bytes",
+        worker.bytes.len()
+    );
+    assert!(
+        worker.bytes.len() < 12 << 10,
+        "the service worker is {} bytes, over 12 KiB",
+        worker.bytes.len()
+    );
     // 700 KiB of JavaScript (user, 2026-12-07, R3.36; ADR 0113). 650 KiB
     // since R3.23 and R3.38 (ADR 0108), 600 KiB since R3.34 and R3.37
     // (ADR 0100), 500 KiB since R2.20.

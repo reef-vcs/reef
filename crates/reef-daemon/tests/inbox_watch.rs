@@ -996,6 +996,132 @@ async fn a_board_started_while_a_repository_is_busy_sends_the_others_first() {
     assert!(every_synced + quick >= STALL, "{report}");
 }
 
+/// The board's invariant (R3.40 41), over what the stream has published: its
+/// number is its largest waiting raise, and no raise below that one is
+/// missing from the board.
+fn board_invariant(watched: &Watched, waiting: &[String]) {
+    let largest = watched
+        .repos
+        .values()
+        .map(|held| held.raised_through)
+        .max()
+        .unwrap_or(0);
+    for key in waiting {
+        let item = watched
+            .item(key)
+            .unwrap_or_else(|| panic!("the board lacks {key}, below its number {largest}"));
+        assert_eq!(item.bucket(), InboxBucket::NeedsYouNow, "{key}");
+        assert!(
+            item.raised > 0 && item.raised <= largest,
+            "{key} at {} against {largest}",
+            item.raised
+        );
+    }
+    // One ledger numbers every repository's raises: two waiting items never
+    // share a number, or the sender's one number would hide one of them.
+    let mut numbered: BTreeMap<u64, &str> = BTreeMap::new();
+    for held in watched.repos.values() {
+        for item in held
+            .items
+            .values()
+            .filter(|item| item.bucket() == InboxBucket::NeedsYouNow)
+        {
+            if item.raised == 0 {
+                continue;
+            }
+            if let Some(other) = numbered.insert(item.raised, &item.key) {
+                panic!("{} and {} share the raise {}", other, item.key, item.raised);
+            }
+        }
+    }
+    for (repo, held) in &watched.repos {
+        let mine = held
+            .items
+            .values()
+            .filter(|item| item.bucket() == InboxBucket::NeedsYouNow)
+            .map(|item| item.raised)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            held.raised_through, mine,
+            "{repo} numbers its raises as its last step"
+        );
+    }
+}
+
+// R3.40 41: with reads of two repositories held and let go in either order,
+// no published board lacks a raise below its largest one that still waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_published_board_lacks_a_raise_below_its_largest() {
+    for held_first in ["a", "b"] {
+        let (daemon, a) = fixture().await;
+        let client = &daemon.client;
+        let b = second(&daemon).await;
+        let on_a = commit_on(client, &a.id, "root()", &[("a.txt", "a\n")]).await;
+        let on_b = commit_on(client, &b, "root()", &[("b.txt", "b\n")]).await;
+        let asked = ask(client, &a.id, &on_a.commit_id, "agent-a0").await;
+        let a_key = format!("help:{}:{}", a.id, asked.id);
+        let asked = ask(client, &b, &on_b.commit_id, "agent-b0").await;
+        let b_key = format!("help:{b}:{}", asked.id);
+        let mut watched = Watched::open(client, &[]).await;
+        watched
+            .until("both repositories' raises", |w| {
+                w.item(&a_key).is_some() && w.item(&b_key).is_some()
+            })
+            .await;
+        let mut waiting = vec![a_key.clone(), b_key.clone()];
+        board_invariant(&watched, &waiting);
+        let before = watched
+            .repos
+            .values()
+            .map(|held| held.raised_through)
+            .max()
+            .unwrap_or(0);
+        assert!(before > 0, "both raises are numbered");
+
+        // The first repository's thread is held while the second raises:
+        // the board that answers the second still holds the first's raise.
+        let (held, raising, raise_revision, raise_session) = if held_first == "a" {
+            (a.id.clone(), b.clone(), on_b.commit_id.clone(), "agent-b1")
+        } else {
+            (b.clone(), a.id.clone(), on_a.commit_id.clone(), "agent-a1")
+        };
+        let stalled = hold(&daemon, &held, STALL);
+        let asked = ask(client, &raising, &raise_revision, raise_session).await;
+        let raised = format!("help:{raising}:{}", asked.id);
+        waiting.push(raised.clone());
+        watched
+            .until("the other repository's raise", |w| {
+                w.item(&raised).is_some()
+            })
+            .await;
+        board_invariant(&watched, &waiting);
+        stalled.await.unwrap();
+
+        // Let go, the held repository raises too: one board holds all three.
+        let (raise_revision, raise_session) = if held_first == "a" {
+            (on_a.commit_id.clone(), "agent-a2")
+        } else {
+            (on_b.commit_id.clone(), "agent-b2")
+        };
+        let asked = ask(client, &held, &raise_revision, raise_session).await;
+        let late = format!("help:{held}:{}", asked.id);
+        waiting.push(late.clone());
+        watched
+            .until("the held repository's raise", |w| w.item(&late).is_some())
+            .await;
+        board_invariant(&watched, &waiting);
+        let after = watched
+            .repos
+            .values()
+            .map(|held| held.raised_through)
+            .max()
+            .unwrap_or(0);
+        assert!(after > before, "{before} then {after}");
+        agrees(&mut watched, client, "after both orders").await;
+    }
+}
+
 /// Makes every write to the raise ledger fail, as a disk that cannot take one
 /// does, until [`accept_ledger_writes`].
 fn refuse_ledger_writes(daemon: &TestDaemon) {

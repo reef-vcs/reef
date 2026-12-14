@@ -286,3 +286,91 @@ pub fn short_tmp() -> PathBuf {
         std::env::temp_dir()
     }
 }
+
+/// The Web Push sender's test surface (R3.40, ADR 0119). The sender's own
+/// module is the crate's, so a test reaches it here: a transport whose
+/// resolver and roots it chooses, and the two ways to a row without a phone.
+pub mod push {
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    use crate::AppState;
+    use crate::db::push::NewPushRow;
+    use crate::outbound::transport_for_test;
+
+    /// Resolves a host to the addresses a test wants.
+    pub type TestResolver = Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync>;
+
+    /// A test's transport: the resolver, the roots its server's CA signs
+    /// with, and the loopback address and port it may reach.
+    pub struct TestTransport {
+        /// Resolves a host to the addresses the test wants.
+        pub resolver: TestResolver,
+        /// The roots the test's server's CA signs with.
+        pub roots: Arc<rustls::ClientConfig>,
+        /// Whether the guard accepts the test server on loopback.
+        pub allow_private: bool,
+        /// The test server's port.
+        pub port: u16,
+    }
+
+    /// Sends every push through `transport`.
+    pub fn set_transport(state: &Arc<AppState>, transport: TestTransport) {
+        state.push.set_transport(transport_for_test(
+            transport.resolver,
+            transport.roots,
+            transport.allow_private,
+            transport.port,
+        ));
+    }
+
+    /// Starts the sender, or wakes the one that runs.
+    pub fn start(state: &Arc<AppState>) {
+        state.push.ensure_running(state);
+    }
+
+    /// Wakes the sender.
+    pub fn wake(state: &Arc<AppState>) {
+        state.push.wake();
+    }
+
+    /// How many passes the sender has made: a test that says a wait no row
+    /// needs does not keep it busy reads this before and after.
+    pub fn passes(state: &Arc<AppState>) -> u64 {
+        state.push.passes()
+    }
+
+    /// Stores a subscription as `SubscribePush` would, without the welcome:
+    /// a test's way to a row.
+    pub fn subscribe(
+        state: &Arc<AppState>,
+        token_id: &str,
+        endpoint: &str,
+        p256dh: Vec<u8>,
+        auth: Vec<u8>,
+    ) -> Result<(), String> {
+        let key = state.push.vapid(state).map_err(|error| error.to_string())?;
+        state
+            .db
+            .upsert_push_subscription(&NewPushRow {
+                token_id: token_id.to_owned(),
+                endpoint: endpoint.to_owned(),
+                p256dh,
+                auth,
+                vapid_key: key.fingerprint().to_owned(),
+            })
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// A device's push status, as `GetPushStatus` answers it.
+    pub fn status(
+        state: &Arc<AppState>,
+        token_id: &str,
+    ) -> Result<reef_api::v1::GetPushStatusResponse, String> {
+        state
+            .push
+            .status(state, token_id)
+            .map_err(|error| error.to_string())
+    }
+}

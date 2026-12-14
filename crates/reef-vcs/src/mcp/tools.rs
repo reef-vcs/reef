@@ -847,6 +847,18 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "only a paired device verifies itself, with Face ID or Touch ID (R3.40)",
     ),
     (
+        "/reef.api.v1.PushService/GetPushStatus",
+        "a paired phone's own: it reads the key it subscribes with and the last delivery (R3.40)",
+    ),
+    (
+        "/reef.api.v1.PushService/SubscribePush",
+        "only a paired phone subscribes; an agent never receives a banner (R3.40)",
+    ),
+    (
+        "/reef.api.v1.PushService/UnsubscribePush",
+        "only a paired phone turns its own notifications off (R3.40)",
+    ),
+    (
         "/reef.api.v1.ChangeService/ReadChangeDescription",
         "a stream; get_change reads the whole through it when the answer says description_cut",
     ),

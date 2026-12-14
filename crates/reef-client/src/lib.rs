@@ -24,6 +24,7 @@ pub mod backup;
 pub mod brief;
 pub mod build;
 pub mod error;
+pub mod http;
 pub mod inbox;
 pub mod json;
 pub mod keyless;

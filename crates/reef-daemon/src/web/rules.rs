@@ -84,6 +84,9 @@ pub(crate) enum Rule {
     /// with none when the identity has none there, or declined
     /// (`crate::identity::requests`, R3.40).
     PasskeyRequest,
+    /// A paired device's own call, refused to every web session: the push
+    /// subscription (R3.40).
+    DeviceOnly,
 }
 
 impl Rule {
@@ -107,6 +110,7 @@ impl Rule {
             Rule::Revert => "revert",
             Rule::TouchStart => "touch_start",
             Rule::PasskeyRequest => "passkey_request",
+            Rule::DeviceOnly => "device_only",
         }
     }
 }
@@ -158,7 +162,15 @@ pub(crate) const TABLE: &[(&str, Rule)] = &[
     ("/reef.api.v1.OperationService/UndoOperation", Rule::Undo),
     ("/reef.api.v1.ChangeService/StartRevert", Rule::TouchStart),
     ("/reef.api.v1.ChangeService/RevertChange", Rule::Revert),
+    ("/reef.api.v1.PushService/SubscribePush", Rule::DeviceOnly),
+    ("/reef.api.v1.PushService/UnsubscribePush", Rule::DeviceOnly),
 ];
+
+/// [`Rule::DeviceOnly`]: a paired device's own call, refused to a web
+/// session.
+pub(crate) fn check_device_only(web: bool, method: &str) -> Result<(), super::WebError> {
+    refuse(web, true, method, Rule::DeviceOnly)
+}
 
 /// A web call `rule` refuses.
 pub(crate) fn denied(method: &str, rule: Rule) -> super::WebError {
