@@ -365,6 +365,7 @@ fn channel_name(value: i32) -> Option<&'static str> {
         Ok(v1::DeliveryChannel::Hook) => "hook",
         Ok(v1::DeliveryChannel::Mcp) => "mcp",
         Ok(v1::DeliveryChannel::Sdk) => "sdk",
+        Ok(v1::DeliveryChannel::Webhook) => "webhook",
         Err(_) => json::UNKNOWN,
     })
 }

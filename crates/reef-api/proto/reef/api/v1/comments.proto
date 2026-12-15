@@ -113,9 +113,10 @@ service CommentService {
   // an operator identity.
   //
   // Errors: FAILED_PRECONDITION with reason CLAIM_SCOPE_REQUIRED (no
-  // workspace, client session or change); the revision reasons for
-  // `change`; NOT_FOUND with reason COMMENT_NOT_FOUND for `comment_id`;
-  // PERMISSION_DENIED with reason REMOTE_COMMENT_NOT_OWNED or
+  // workspace, client session or change); INVALID_ARGUMENT with reason
+  // CLAIM_ID_REQUIRED (channel WEBHOOK without `comment_id`); the revision
+  // reasons for `change`; NOT_FOUND with reason COMMENT_NOT_FOUND for
+  // `comment_id`; PERMISSION_DENIED with reason REMOTE_COMMENT_NOT_OWNED or
   // REMOTE_IDENTITY_REQUIRED.
   rpc ClaimInstruction(ClaimInstructionRequest) returns (ClaimInstructionResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
@@ -146,6 +147,47 @@ enum DeliveryChannel {
   DELIVERY_CHANNEL_MCP = 3;
   // A client calling ClaimInstruction itself.
   DELIVERY_CHANNEL_SDK = 4;
+  // A runner that a webhook woke, claiming the instruction it named (R3.46).
+  // A claim with it must name `comment_id`.
+  DELIVERY_CHANNEL_WEBHOOK = 5;
+}
+
+// Where an instruction's push to a runner stands (R3.46).
+enum WebhookState {
+  // Not set.
+  WEBHOOK_STATE_UNSPECIFIED = 0;
+  // Not yet answered with a 2xx; `next_attempt_at` says when it is tried.
+  WEBHOOK_STATE_WAITING = 1;
+  // The runner answered 2xx. The instruction is still taken only by a claim.
+  WEBHOOK_STATE_SENT = 2;
+  // Seven attempts failed, the runner answered 410, or the endpoint left
+  // config.toml. A session still takes the instruction by pull.
+  WEBHOOK_STATE_GAVE_UP = 3;
+  // The instruction left PENDING before a 2xx: taken, cancelled or expired.
+  WEBHOOK_STATE_SKIPPED = 4;
+}
+
+// An instruction's push to the runner a `[[webhooks]]` entry names (R3.46).
+message WebhookDelivery {
+  // The entry's `name`.
+  string endpoint = 1;
+  // Where it stands.
+  WebhookState state = 2;
+  // The `webhook-id` header: `msg_` and 32 hex digits, the same on every
+  // attempt.
+  string webhook_id = 3;
+  // Attempts made so far, at most 7.
+  uint32 attempts = 4;
+  // The last answer's HTTP status; 0 for none.
+  uint32 last_status = 5;
+  // Why the last attempt failed, in the daemon's words; empty for none.
+  string last_error = 6;
+  // When the instruction became pending and the delivery was written.
+  google.protobuf.Timestamp created_at = 7;
+  // When the next attempt runs; unset once final.
+  google.protobuf.Timestamp next_attempt_at = 8;
+  // When the runner answered 2xx; unset until then.
+  google.protobuf.Timestamp sent_at = 9;
 }
 
 // Where an instruction's target came from.
@@ -342,6 +384,9 @@ message Instruction {
   google.protobuf.Timestamp started_at = 13;
   // When it finished, failed or was cancelled.
   google.protobuf.Timestamp finished_at = 14;
+  // Its push to a runner (R3.46); unset when no `[[webhooks]]` entry
+  // matched.
+  WebhookDelivery webhook = 15;
 }
 
 // What an agent sends with a help request, besides the comment's text
@@ -591,7 +636,8 @@ message ClaimInstructionRequest {
   bool take = 6;
   // Move it to RUNNING, not DELIVERED.
   bool start = 7;
-  // How it is being delivered.
+  // How it is being delivered. WEBHOOK must name `comment_id`; without it,
+  // INVALID_ARGUMENT with reason CLAIM_ID_REQUIRED.
   DeliveryChannel channel = 8;
 }
 

@@ -3,6 +3,7 @@ syntax = "proto3";
 
 package reef.api.v1;
 
+import "google/protobuf/timestamp.proto";
 import "reef/api/v1/options.proto";
 import "reef/api/v1/remote.proto";
 import "reef/api/v1/workspaces.proto";
@@ -109,6 +110,27 @@ message GetDaemonStatusResponse {
   uint32 pushes_attention = 15;
   // The web UI's listener (#346).
   WebUiStatus web_ui = 16;
+  // The `[[webhooks]]` entries (R3.46). Over the socket only: empty for a
+  // remote or web UI caller.
+  repeated WebhookEndpoint webhooks = 17;
+}
+
+// A `[[webhooks]]` entry and how its deliveries go (R3.46).
+message WebhookEndpoint {
+  // The entry's `name`.
+  string name = 1;
+  // `scheme://host[:port]`: never the URL's path or query.
+  string address = 2;
+  // Deliveries waiting for an attempt.
+  uint32 waiting = 3;
+  // The latest attempt's HTTP status; 0 for none.
+  uint32 last_status = 4;
+  // The latest attempt's error; empty for none.
+  string last_error = 5;
+  // When the latest attempt ran; unset for none.
+  google.protobuf.Timestamp last_attempt_at = 6;
+  // Whether it is asked for quotes.
+  bool quote = 7;
 }
 
 // The web UI's loopback listener (R2.18, #346).

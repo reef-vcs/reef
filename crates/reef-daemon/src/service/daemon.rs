@@ -111,6 +111,7 @@ pub(crate) async fn daemon_status(
                 .pushes_needing_attention(since)
                 .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
         },
+        webhooks: Vec::new(),
     })
 }
 

@@ -111,6 +111,7 @@ pub fn channel_of(value: i32) -> &'static str {
         Ok(v1::DeliveryChannel::Cli) => "cli",
         Ok(v1::DeliveryChannel::Hook) => "hook",
         Ok(v1::DeliveryChannel::Mcp) => "mcp",
+        Ok(v1::DeliveryChannel::Webhook) => "webhook",
         _ => "sdk",
     }
 }
@@ -146,6 +147,7 @@ fn channel_message(text: &str) -> v1::DeliveryChannel {
         "hook" => v1::DeliveryChannel::Hook,
         "mcp" => v1::DeliveryChannel::Mcp,
         "sdk" => v1::DeliveryChannel::Sdk,
+        "webhook" => v1::DeliveryChannel::Webhook,
         _ => v1::DeliveryChannel::Unspecified,
     }
 }
@@ -229,6 +231,7 @@ pub fn comment_message(
         delivered_at: columns.delivered_at.map(timestamp),
         started_at: columns.started_at.map(timestamp),
         finished_at: columns.finished_at.map(timestamp),
+        webhook: None,
     });
     let help = row.help.as_ref().map(|columns| v1::HelpRequest {
         state: column_help_state(&columns.state).into(),
