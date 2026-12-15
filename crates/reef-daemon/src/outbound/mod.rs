@@ -333,13 +333,13 @@ fn split(url: &str) -> Result<Parts, Refused> {
     if rest.contains('#') {
         return Err(Refused::Fragment);
     }
-    if rest.contains('@') {
-        return Err(Refused::User);
-    }
     let (authority, path) = match rest.find(['/', '?']) {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, "/"),
     };
+    if authority.contains('@') {
+        return Err(Refused::User);
+    }
     if authority.is_empty() {
         return Err(Refused::Host);
     }
@@ -452,6 +452,8 @@ fn check_webhook_parts(parts: &Parts) -> Result<(), Refused> {
 /// The port a target connects on: the URL's port when it names one, else a
 /// test's, else the scheme's default.
 fn target_port(parts: &Parts, transport: &Transport) -> u16 {
+    #[cfg(not(any(test, feature = "testing")))]
+    let _ = transport;
     #[cfg(any(test, feature = "testing"))]
     let test = transport.port;
     #[cfg(not(any(test, feature = "testing")))]
@@ -891,6 +893,17 @@ mod tests {
         assert_eq!(target.origin, "https://runner.example.com");
         assert_eq!(target.path, "/x");
         assert!(target.tls);
+
+        // An `@` in the path or query is not userinfo.
+        let target = parse(
+            "https://runner.example.com/hook?to=ops@example.com",
+            &Policy::webhook(false),
+            &public,
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.host, "runner.example.com");
+        assert_eq!(target.path, "/hook?to=ops@example.com");
         assert_eq!(target.addrs, [SocketAddr::from(([8, 8, 8, 8], 443))]);
 
         let target = parse(

@@ -139,13 +139,15 @@ pub(crate) fn parse_secret(line: &str) -> Result<Secret, &'static str> {
     let encoded = line
         .strip_prefix("whsec_")
         .ok_or("the line does not start with whsec_")?;
-    let bytes = STANDARD
-        .decode(encoded)
-        .map_err(|_| "the secret is not standard base64 with padding")?;
+    let bytes = Zeroizing::new(
+        STANDARD
+            .decode(encoded)
+            .map_err(|_| "the secret is not standard base64 with padding")?,
+    );
     if !SECRET_BYTES.contains(&bytes.len()) {
         return Err("a secret is 24 to 64 bytes");
     }
-    Ok(Secret(Zeroizing::new(bytes)))
+    Ok(Secret(bytes))
 }
 
 /// `v1,<base64 HMAC-SHA256(secret, "{id}.{timestamp}.{body}")>` per secret,
