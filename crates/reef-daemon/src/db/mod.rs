@@ -56,6 +56,7 @@ mod reverts;
 mod stores;
 mod touches;
 pub(crate) mod undo;
+pub(crate) mod webhooks;
 pub(crate) mod workspace_disk;
 mod workspaces;
 
@@ -102,6 +103,7 @@ pub use lifecycle::{
 };
 pub use touches::{Took, TouchRow};
 pub use undo::{UndoDependentRow, UndoRecordRow};
+pub use webhooks::{AttemptOutcome, EndpointSummary, WebhookDeliveryRow};
 
 /// The migrations, in number order. A migration's number is fixed by the
 /// Phase 1 plan, not by landing order: `0002_base_cache` (R1.02),
@@ -126,8 +128,8 @@ pub use undo::{UndoDependentRow, UndoRecordRow};
 /// slots), `0046_evidence_link_base` (#477; `0045` is R3.18's slot) and
 /// `0047_intent_escalation` (R3.29), `0050_remote_passkeys` (R3.40's
 /// second pull request; `0048` and `0049` are the sibling tickets' slots),
-/// `0051_base_moves` (#424), `0052_web_touches` (#478) and `0053_push`
-/// (R3.40's third pull request).
+/// `0051_base_moves` (#424), `0052_web_touches` (#478), `0053_push`
+/// (R3.40's third pull request) and `0054_webhook_deliveries` (R3.46).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -282,6 +284,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/0052_web_touches.sql"),
     ),
     ("0053_push", include_str!("migrations/0053_push.sql")),
+    (
+        "0054_webhook_deliveries",
+        include_str!("migrations/0054_webhook_deliveries.sql"),
+    ),
 ];
 
 /// The schema version (`user_version`) of a fully migrated database: the
@@ -1089,7 +1095,8 @@ mod tests {
                 "0050_remote_passkeys",
                 "0051_base_moves",
                 "0052_web_touches",
-                "0053_push"
+                "0053_push",
+                "0054_webhook_deliveries"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1161,7 +1168,8 @@ mod tests {
                 "0050_remote_passkeys",
                 "0051_base_moves",
                 "0052_web_touches",
-                "0053_push"
+                "0053_push",
+                "0054_webhook_deliveries"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
