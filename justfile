@@ -105,13 +105,15 @@ web-dev:
 web-clean:
     rm -rf crates/reef-web/assets web/src/gen
 
-# The desktop app (shell/, macOS only): format, cargo deny, clippy with warnings denied and a debug
-# bundle, as CI's `shell` job runs. Unmaintained crates are allowed: Tauri's Linux toolkit (gtk-rs)
-# brings proc-macro-error, which has no patched release (RUSTSEC-2024-0370).
+# The desktop app (shell/, macOS and Linux): format, cargo deny, clippy with warnings denied, the
+# app's tests and a debug bundle, as CI's `shell` and `shell-linux` jobs run. shell/deny.toml names
+# #408's ignores for proc-macro-error (RUSTSEC-2024-0370, Tauri 2's GTK3 toolkit) and humantime
+# (RUSTSEC-2026-0542, through reef-evidence); any other unmaintained crate fails here by name.
 shell-check:
     cd shell && cargo fmt --check
-    cargo deny --manifest-path shell/Cargo.toml check -A unmaintained advisories bans licenses sources
+    cd shell && cargo deny check advisories bans licenses sources
     cd shell && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../target}/shell" cargo clippy -- -D warnings
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD}/target/shell" cargo test --manifest-path shell/Cargo.toml
     APPLE_SIGNING_IDENTITY=- scripts/shell-build.sh debug
 
 # A debug Reef.app that starts an installed reef, signed with APPLE_SIGNING_IDENTITY, else your
