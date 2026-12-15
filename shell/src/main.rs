@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod notify;
 mod window;
 
@@ -40,16 +40,16 @@ impl Platform for App {
     }
 
     fn post(&self, note: &Note) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         notify::post(note);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         tracing::info!(title = %note.title, "a notification (not posted on this platform yet)");
     }
 
     fn retract(&self, ids: &[String]) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         notify::retract(ids);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = ids;
     }
 
@@ -116,9 +116,14 @@ impl App {
             MenuAction::Open(path) => shell.send(Command::Open(path)),
             MenuAction::StartDaemon => shell.send(Command::StartDaemon),
             MenuAction::RestartDaemon => shell.send(Command::RestartDaemon),
+            #[cfg(target_os = "macos")]
             MenuAction::NotificationSettings => {
                 let identifier = self.handle.config().identifier.clone();
                 open(format!("x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={identifier}").as_ref());
+            }
+            #[cfg(not(target_os = "macos"))]
+            MenuAction::NotificationSettings => {
+                tracing::warn!("notification settings are only on macOS");
             }
             MenuAction::OpenAtLogin(on) => {
                 let choice = if on { Choice::On } else { Choice::Off };
@@ -133,11 +138,38 @@ impl App {
 }
 
 fn open(what: &std::ffi::OsStr) {
-    if let Err(error) = std::process::Command::new("/usr/bin/open")
-        .arg(what)
-        .spawn()
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(target_os = "linux")]
+    let opener = "xdg-open";
+    match std::process::Command::new(opener).arg(what).spawn() {
+        Ok(mut child) => {
+            // Reap the child so the app keeps no zombies.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => tracing::warn!(%error, "open failed"),
+    }
+}
+
+/// Where the autostart plugin keeps this platform's login item.
+fn login_item(handle: &AppHandle) -> Option<PathBuf> {
+    let home = handle.path().home_dir().ok()?;
+    let name = &handle.package_info().name;
+    #[cfg(target_os = "macos")]
     {
-        tracing::warn!(%error, "open failed");
+        Some(
+            home.join("Library/LaunchAgents")
+                .join(format!("{name}.plist")),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(
+            home.join(".config/autostart")
+                .join(format!("{name}.desktop")),
+        )
     }
 }
 
@@ -158,18 +190,14 @@ fn open_at_login(handle: &AppHandle, chosen: Option<Choice>) -> Shown {
         None => Choice::load(&file),
     };
     // The autostart plugin writes the canonical path, and its `is_enabled`
-    // says only that its plist exists, wherever it points.
+    // says only that its login item exists, wherever it points.
     let exe = std::env::current_exe()
         .and_then(|exe| exe.canonicalize())
         .ok();
-    let plist = handle.path().home_dir().ok().map(|home| {
-        home.join("Library/LaunchAgents")
-            .join(format!("{}.plist", handle.package_info().name))
-    });
+    let item = login_item(handle);
     let agent = || {
-        plist
-            .as_ref()
-            .and_then(|plist| std::fs::read_to_string(plist).ok())
+        item.as_ref()
+            .and_then(|item| std::fs::read_to_string(item).ok())
     };
     let development = cfg!(debug_assertions);
     let launcher = handle.autolaunch();
@@ -228,7 +256,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let shell = tauri::async_runtime::block_on(async move { Shell::start(platform, config) });
     let _ = SHELL.set(shell.clone());
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     notify::init(shell.clone());
 
     shell.send(Command::OpenAtLogin(open_at_login(&handle, None)));
@@ -244,6 +272,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             shell.send(Command::Link(url.to_string()));
         }
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        match link::Launch::parse(&args[1..]) {
+            link::Launch::Quit => {
+                handle.exit(0);
+                return Ok(());
+            }
+            link::Launch::Open => shell.send(Command::Open(reef_client::web::WebPath::start())),
+            // The deep-link plugin delivers a link through `get_current`.
+            link::Launch::Link(_) | link::Launch::Login => {}
+        }
+    }
     Ok(())
 }
 
@@ -251,11 +293,31 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_env("REEF_LOG"))
         .init();
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Single instance must be registered first: a second launch hands its
+    // arguments to the running app and exits before the other plugins run.
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|handle, args, _cwd| {
+        match link::Launch::parse(&args[1..]) {
+            link::Launch::Quit => handle.exit(0),
+            link::Launch::Open => {
+                if let Some(shell) = shell() {
+                    shell.send(Command::Open(reef_client::web::WebPath::start()));
+                }
+            }
+            // The plugin's deep-link feature delivers a link to `on_open_url`.
+            link::Launch::Link(_) | link::Launch::Login => {}
+        }
+    }));
+    #[cfg(target_os = "linux")]
+    let autostart_args = Some(vec!["--login"]);
+    #[cfg(not(target_os = "linux"))]
+    let autostart_args = None;
+    let app = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
-            None,
+            autostart_args,
         ))
         .setup(setup)
         .build(tauri::generate_context!())

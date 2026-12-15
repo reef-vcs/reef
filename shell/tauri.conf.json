@@ -13,8 +13,13 @@
     "targets": ["app", "dmg"],
     "category": "DeveloperTool",
     "shortDescription": "Version control for fleets of coding agents",
+    "longDescription": "Reef puts the triage inbox in your Mac's menu bar or Linux's system tray and tells you, with a banner, when something needs you: an agent asking for help, a proposal waiting on your sign-off, a landing that came back, a conflict nobody owns.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.png"],
-    "macOS": { "minimumSystemVersion": "13.0", "signingIdentity": "-", "exceptionDomain": "reef.localhost" }
+    "macOS": { "minimumSystemVersion": "13.0", "signingIdentity": "-", "exceptionDomain": "reef.localhost" },
+    "linux": {
+      "deb": { "desktopTemplate": "linux/reef.desktop", "section": "devel", "recommends": ["xdg-utils"] },
+      "rpm": { "desktopTemplate": "linux/reef.desktop", "release": "1" }
+    }
   },
   "plugins": {
     "deep-link": { "desktop": { "schemes": ["reef"] } }

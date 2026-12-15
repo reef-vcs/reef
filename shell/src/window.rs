@@ -3,6 +3,8 @@
 
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(target_os = "linux")]
+use gtk::prelude::GtkWindowExt;
 use reef_shell::{Command, Page};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -53,7 +55,18 @@ pub fn show(handle: &AppHandle, page: Page) {
     let Some(url) = url else {
         return tracing::warn!("a page the window cannot load");
     };
+    // GNOME on Wayland raises the window for a banner click only with the
+    // activation token the notification service gave the banner.
+    #[cfg(target_os = "linux")]
+    let token = super::notify::take_activation_token();
     if let Some(window) = handle.get_webview_window(MAIN) {
+        #[cfg(target_os = "linux")]
+        if let Some(token) = token.as_deref() {
+            match window.gtk_window() {
+                Ok(gtk) => gtk.set_startup_id(token),
+                Err(error) => tracing::warn!(%error, "no gtk window for the activation token"),
+            }
+        }
         let _ = window.navigate(url);
         let _ = window.show();
         let _ = window.set_focus();
@@ -77,17 +90,25 @@ pub fn show(handle: &AppHandle, page: Page) {
             NewWindowResponse::Deny
         })
         .on_page_load(|_, payload| {
-            if payload.event() == PageLoadEvent::Finished
-                && let Some(shell) = super::shell()
-            {
+            if payload.event() == PageLoadEvent::Finished {
                 let mut url = payload.url().clone();
                 url.set_fragment(None);
-                shell.send(Command::Visited(url.to_string()));
+                tracing::info!(page = %url, "the window loaded a page");
+                if let Some(shell) = super::shell() {
+                    shell.send(Command::Visited(url.to_string()));
+                }
             }
         })
         .build();
     match built {
         Ok(window) => {
+            #[cfg(target_os = "linux")]
+            if let Some(token) = token.as_deref() {
+                match window.gtk_window() {
+                    Ok(gtk) => gtk.set_startup_id(token),
+                    Err(error) => tracing::warn!(%error, "no gtk window for the activation token"),
+                }
+            }
             #[cfg(target_os = "macos")]
             let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
             window.on_window_event(|event| {
