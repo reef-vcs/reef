@@ -52,6 +52,19 @@ pub struct Listed {
     pub open: WebPath,
 }
 
+/// Whether banners reach the person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Notices {
+    /// They do, or the platform cannot tell.
+    #[default]
+    On,
+    /// The person turned them off (macOS).
+    Off,
+    /// No notification service answers (Linux: nothing owns
+    /// `org.freedesktop.Notifications` on the session bus).
+    Unavailable,
+}
+
 /// What the menu shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -61,11 +74,22 @@ pub struct View {
     pub needs_total: u32,
     /// The newest needs-you-now items, newest first.
     pub needs: Vec<Listed>,
-    /// The person turned notifications off for the app.
-    pub notifications_off: bool,
+    /// Whether banners reach the person.
+    pub notices: Notices,
     /// Whether the app opens at login.
     pub open_at_login: Shown,
 }
+
+/// The menu's words for a copy of the app that will not be at its path at
+/// the next login: a mounted disk image or translocated copy on macOS, a
+/// debug build elsewhere.
+#[cfg(target_os = "macos")]
+pub const ELSEWHERE: &str = "Open at login: move Reef to Applications";
+/// The menu's words for a copy of the app that will not be at its path at
+/// the next login: a mounted disk image or translocated copy on macOS, a
+/// debug build elsewhere.
+#[cfg(not(target_os = "macos"))]
+pub const ELSEWHERE: &str = "Open at login: not from a development build";
 
 /// What a menu item does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,17 +258,21 @@ pub fn menu(view: &View) -> MenuSpec {
             items.push(action("Start the daemon", MenuAction::StartDaemon));
         }
     }
-    if view.notifications_off {
-        items.push(action(
+    match view.notices {
+        Notices::Off => items.push(action(
             "Notifications are off: open Settings",
             MenuAction::NotificationSettings,
-        ));
+        )),
+        Notices::Unavailable => items.push(MenuItem::Label(
+            "Banners are off: no notification service is running".to_owned(),
+        )),
+        Notices::On => {}
     }
     items.push(MenuItem::Separator);
     items.push(action("Open Reef", MenuAction::Open(WebPath::start())));
     let login = view.open_at_login == Shown::On;
     items.push(match view.open_at_login {
-        Shown::Elsewhere => MenuItem::Label("Open at login: move Reef to Applications".to_owned()),
+        Shown::Elsewhere => MenuItem::Label(ELSEWHERE.to_owned()),
         Shown::On | Shown::Off => MenuItem::Check {
             label: "Open at login".to_owned(),
             on: login,
@@ -289,7 +317,7 @@ mod tests {
                     open: WebPath::parse(&format!("/repos/r/items/help:r:{n}")).unwrap(),
                 })
                 .collect(),
-            notifications_off: false,
+            notices: Notices::On,
             open_at_login: Shown::On,
         }
     }
@@ -366,10 +394,46 @@ mod tests {
         }
         assert_eq!(
             login(Shown::Elsewhere),
-            Some(MenuItem::Label(
-                "Open at login: move Reef to Applications".to_owned()
-            ))
+            Some(MenuItem::Label(ELSEWHERE.to_owned()))
         );
+    }
+
+    #[test]
+    fn no_notification_service_is_a_label() {
+        let spec = |notices| {
+            let mut view = view(Conn::Up(daemon(1)), 0, 0);
+            view.notices = notices;
+            menu(&view)
+        };
+        let unavailable = spec(Notices::Unavailable);
+        assert!(
+            labels(&unavailable)
+                .contains(&"Banners are off: no notification service is running".to_owned()),
+            "{:?}",
+            labels(&unavailable)
+        );
+        assert!(!unavailable.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action {
+                action: MenuAction::NotificationSettings,
+                ..
+            }
+        )));
+        let on = spec(Notices::On);
+        assert!(
+            !labels(&on)
+                .iter()
+                .any(|label| label.starts_with("Notifications are off")
+                    || label.starts_with("Banners are off"))
+        );
+        let off = spec(Notices::Off);
+        assert!(off.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action {
+                label,
+                action: MenuAction::NotificationSettings,
+            } if label == "Notifications are off: open Settings"
+        )));
     }
 
     #[test]

@@ -70,10 +70,11 @@ pub enum Shown {
 
 /// What the app does with `choice`: `exe` is its canonical path (none when
 /// it does not resolve), `development` a debug build, which runs from a
-/// build directory, and `agent` the launch agent's plist, if there is one.
-/// Off removes the launch agent from any copy, one that does not read as
-/// text included; on writes it only from a lasting path, and only when it
-/// opens another.
+/// build directory, and `agent` the login item's file (a launch agent's
+/// plist on macOS, an XDG autostart entry on Linux), if there is one. Off
+/// removes the login item from any copy, one that does not read as text
+/// included; on writes it only from a lasting path, and only when it opens
+/// another.
 pub fn act(choice: Choice, exe: Option<&Path>, development: bool, agent: Option<&str>) -> Act {
     match (choice, lasting(exe, development)) {
         (Choice::Off, _) => Act::Disable,
@@ -104,11 +105,23 @@ fn passing(exe: &Path) -> bool {
             .any(|part| part == Component::Normal("AppTranslocation".as_ref()))
 }
 
-/// Whether the launch agent `agent` (its plist, if there is one) opens the
-/// app at `exe`: its program is `exe`, as the autostart plugin writes it.
+/// Whether the login item `agent` (its file, if there is one) opens the app
+/// at `exe`: a macOS launch agent's plist naming `exe`, or an XDG autostart
+/// entry whose `Exec=` line's first word is `exe`, as the autostart plugin
+/// writes them.
 fn opens(agent: Option<&str>, exe: &Path) -> bool {
+    let Some(agent) = agent else {
+        return false;
+    };
     let program = format!("<string>{}</string>", exe.display());
-    agent.is_some_and(|agent| agent.contains(&program))
+    if agent.contains(&program) {
+        return true;
+    }
+    let exe = exe.display().to_string();
+    agent
+        .lines()
+        .filter_map(|line| line.strip_prefix("Exec="))
+        .any(|command| command.split(' ').next() == Some(exe.as_str()))
 }
 
 #[cfg(test)]
@@ -127,6 +140,12 @@ mod tests {
             "<plist version=\"1.0\"><dict><key>Label</key><string>Reef</string>\
              <key>ProgramArguments</key><array><string>{program}</string></array>\
              <key>RunAtLoad</key><true/></dict></plist>"
+        )
+    }
+
+    fn autostart(exec: &str) -> String {
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Reef\nExec={exec}\nX-GNOME-Autostart-enabled=true\n"
         )
     }
 
@@ -231,5 +250,18 @@ mod tests {
         );
         let longer = agent("/Applications/Reef.app/Contents/MacOS/reef-app-old");
         assert_eq!(shown(exe, false, Some(&longer)), Shown::Off);
+    }
+
+    #[test]
+    fn an_xdg_autostart_entry_opens_this_copy() {
+        let exe = Path::new("/usr/bin/reef-app");
+        assert!(opens(Some(&autostart("/usr/bin/reef-app --login")), exe));
+        assert!(!opens(Some(&autostart("/opt/x/reef-app")), exe));
+        assert!(!opens(Some(&autostart("/usr/bin/reef-app-old")), exe));
+        assert!(!opens(
+            Some("[Desktop Entry]\nType=Application\nName=Reef\n"),
+            exe
+        ));
+        assert!(opens(Some(&agent("/usr/bin/reef-app")), exe));
     }
 }
