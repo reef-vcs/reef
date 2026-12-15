@@ -934,7 +934,12 @@ fn effective_toml_round_trips_odd_values() {
 
 #[test]
 fn effective_toml_round_trips() {
-    let config = load_file("[lease]\ndefault = \"2h\"\n[workspace]\nbackend = \"copy\"\n").unwrap();
+    let config = load_file(concat!(
+        "[lease]\ndefault = \"2h\"\n[workspace]\nbackend = \"copy\"\n",
+        "[[webhooks]]\nname = \"runner\"\nurl = \"http://127.0.0.1:8787/reef\"\n",
+        "secret_file = \"/tmp/runner.secret\"\n",
+    ))
+    .unwrap();
     let text = config.to_effective_toml();
     let back: FileConfig = toml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     assert_eq!(back, config.effective_file());
@@ -948,7 +953,9 @@ fn effective_toml_round_trips() {
     let mut printed = Vec::new();
     let mut section = "";
     for line in text.lines() {
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+        if line == "[[webhooks]]" {
+            section = "webhooks";
+        } else if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = name;
         } else if let Some((key, _)) = line.split_once(" = ") {
             printed.push(format!("{section}.{key}"));
@@ -969,12 +976,34 @@ fn effective_toml_round_trips() {
 #[test]
 fn keys_match_the_struct() {
     let config = Config::with_defaults(Paths::in_state_dir(Path::new("/tmp/reef-k")).unwrap());
-    let table = toml::Table::try_from(config.effective_file()).unwrap();
+    let mut file = config.effective_file();
+    file.webhooks.push(WebhookEntry {
+        name: "runner".to_owned(),
+        url: "http://127.0.0.1:8787/reef".to_owned(),
+        secret_file: PathBuf::from("/tmp/runner.secret"),
+        repos: Vec::new(),
+        harnesses: Vec::new(),
+        quote: false,
+        delay: Duration::ZERO,
+        allow_private: false,
+    });
+    let table = toml::Table::try_from(file).unwrap();
     let fields: Vec<(String, Vec<String>)> = table
         .iter()
         .map(|(section, value)| {
-            let mut keys: Vec<_> = value.as_table().unwrap().keys().cloned().collect();
+            let tables: Vec<&toml::Table> = match value {
+                toml::Value::Table(table) => vec![table],
+                toml::Value::Array(entries) => {
+                    entries.iter().filter_map(toml::Value::as_table).collect()
+                }
+                _ => panic!("{section} is not a table"),
+            };
+            let mut keys: Vec<_> = tables
+                .iter()
+                .flat_map(|table| table.keys().cloned())
+                .collect();
             keys.sort();
+            keys.dedup();
             (section.clone(), keys)
         })
         .collect();
@@ -1158,4 +1187,126 @@ fn the_web_ui_port_is_fixed_in_the_default_state_directory() {
     assert_eq!(config.file.ui.listen, "127.0.0.1:0");
     let paths = Paths::in_state_dir(other.path()).unwrap();
     assert_eq!(Config::with_defaults(paths).file.ui.listen, "127.0.0.1:0");
+}
+
+// Test 14.
+#[test]
+fn webhooks_parse_and_default() {
+    let config = load_file(concat!(
+        "[[webhooks]]\n",
+        "name = \"runner\"\n",
+        "url = \"http://127.0.0.1:8787/reef\"\n",
+        "secret_file = \"/Users/alice/.config/reef/runner.secret\"\n",
+        "[[webhooks]]\n",
+        "name = \"second\"\n",
+        "url = \"https://runner.example.com/hook\"\n",
+        "secret_file = \"/Users/alice/.config/reef/second.secret\"\n",
+        "repos = [\"a3dda866c7e8f343\"]\n",
+        "harnesses = [\"claude-code\"]\n",
+        "quote = true\n",
+        "delay = \"2m\"\n",
+        "allow_private = true\n",
+    ))
+    .unwrap();
+    assert_eq!(config.file.webhooks.len(), 2);
+    assert_eq!(
+        config.file.webhooks[0],
+        WebhookEntry {
+            name: "runner".to_owned(),
+            url: "http://127.0.0.1:8787/reef".to_owned(),
+            secret_file: PathBuf::from("/Users/alice/.config/reef/runner.secret"),
+            repos: Vec::new(),
+            harnesses: Vec::new(),
+            quote: false,
+            delay: Duration::ZERO,
+            allow_private: false,
+        }
+    );
+    assert!(config.file.webhooks[1].quote);
+    assert_eq!(config.file.webhooks[1].delay, Duration::from_mins(2));
+    assert!(config.file.webhooks[1].allow_private);
+    assert_eq!(config.file.webhooks[1].repos, ["a3dda866c7e8f343"]);
+    assert_eq!(config.file.webhooks[1].harnesses, ["claude-code"]);
+}
+
+// Test 15.
+#[test]
+fn webhook_config_refusals() {
+    const URL: &str = "https://runner.example.com/x";
+    const SECRET: &str = "/Users/alice/runner.secret";
+    let entry = |name: &str, url: &str, secret_file: &str, extra: &str| {
+        format!(
+            "[[webhooks]]\nname = \"{name}\"\nurl = \"{url}\"\nsecret_file = \"{secret_file}\"\n{extra}"
+        )
+    };
+    let nine = (0..9)
+        .map(|index| entry(&format!("runner-{index}"), URL, SECRET, ""))
+        .collect::<String>();
+    let err = load_file(&nine).unwrap_err();
+    let ConfigError::Invalid { key, reason, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(key, "webhooks");
+    assert_eq!(reason, "at most 8 entries");
+
+    let duplicate = format!(
+        "{}{}",
+        entry("runner", URL, SECRET, ""),
+        entry("runner", URL, SECRET, "")
+    );
+    let err = load_file(&duplicate).unwrap_err();
+    let ConfigError::Invalid { key, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(key, "webhooks[1].name");
+
+    let long_harness = format!("harnesses = [\"{}\"]\n", "a".repeat(65));
+    for (text, expected) in [
+        (entry("Name!", URL, SECRET, ""), "webhooks[0].name"),
+        (
+            entry("runner", "http://example.com/x", SECRET, ""),
+            "webhooks[0].url",
+        ),
+        (
+            entry("runner", URL, "runner.secret", ""),
+            "webhooks[0].secret_file",
+        ),
+        (
+            entry("runner", URL, SECRET, "delay = \"2h\"\n"),
+            "webhooks[0].delay",
+        ),
+        (
+            entry("runner", URL, SECRET, "repos = [\"\"]\n"),
+            "webhooks[0].repos",
+        ),
+        (
+            entry("runner", URL, SECRET, "harnesses = [\"\"]\n"),
+            "webhooks[0].harnesses",
+        ),
+        (
+            entry("runner", URL, SECRET, &long_harness),
+            "webhooks[0].harnesses",
+        ),
+    ] {
+        let err = load_file(&text).unwrap_err();
+        let ConfigError::Invalid { key, reason, .. } = &err else {
+            panic!("{text:?}: {err:?}");
+        };
+        assert_eq!(key, expected, "{text:?}");
+        if expected == "webhooks[0].url" {
+            assert!(reason.contains("scheme"), "{reason}");
+        }
+    }
+
+    let unknown = format!(
+        "{}{}",
+        entry("runner", URL, SECRET, ""),
+        "[[webhooks]]\nname = \"second\"\nurl = \"https://runner.example.com/y\"\n\
+         secret_file = \"/Users/alice/second.secret\"\nsecret = \"no\"\n",
+    );
+    let err = load_file(&unknown).unwrap_err();
+    let ConfigError::UnknownKey { key, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(key, "webhooks[1].secret");
 }

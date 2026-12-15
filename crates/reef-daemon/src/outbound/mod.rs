@@ -34,7 +34,7 @@ pub(crate) enum Hosts {
     /// `config.toml`.
     #[allow(
         dead_code,
-        reason = "config validation reads the webhook policy in the next R3.46 commit"
+        reason = "the webhook policy is tested here and delivery uses it in the next release (R3.46 PR 2)"
     )]
     Webhook,
 }
@@ -59,7 +59,7 @@ impl Policy {
     /// carrier-grade NAT addresses only when `allow_private`.
     #[allow(
         dead_code,
-        reason = "config validation reads the webhook policy in the next R3.46 commit"
+        reason = "the webhook policy is tested here and delivery uses it in the next release (R3.46 PR 2)"
     )]
     pub(crate) const fn webhook(allow_private: bool) -> Policy {
         Policy {
@@ -432,10 +432,6 @@ fn under(host: &str, base: &str) -> bool {
 
 /// The syntax checks of a webhook URL, without a lookup: `config.rs`'s
 /// `validate` calls it.
-#[allow(
-    dead_code,
-    reason = "config validation calls it in the next R3.46 commit"
-)]
 pub(crate) fn check_webhook_url(url: &str) -> Result<(), Refused> {
     let parts = split(url)?;
     check_webhook_parts(&parts)
