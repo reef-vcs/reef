@@ -121,9 +121,21 @@ shell-check:
 shell-build:
     scripts/shell-build.sh debug
 
-# The debug Reef.app on your own daemon; REEF_SOCKET and REEF_STATE_DIR pick another.
+# The debug app on your own daemon; REEF_SOCKET and REEF_STATE_DIR pick another. On Linux, a debug
+# build registers no reef:// handler; the .deb and .rpm installs do.
 shell-run:
-    open -n "$(scripts/shell-build.sh debug)/Reef.app" --env REEF_SOCKET="${REEF_SOCKET:-}" --env REEF_STATE_DIR="${REEF_STATE_DIR:-}"
+    if [[ "$(uname -s)" == Linux ]]; then \
+        app="$(scripts/shell-build.sh debug)/reef-app"; \
+        REEF_SOCKET="${REEF_SOCKET:-}" REEF_STATE_DIR="${REEF_STATE_DIR:-}" "$app"; \
+    else \
+        open -n "$(scripts/shell-build.sh debug)/Reef.app" --env REEF_SOCKET="${REEF_SOCKET:-}" --env REEF_STATE_DIR="${REEF_STATE_DIR:-}"; \
+    fi
+
+# The Linux app against a scratch daemon on a virtual display, with a real notification server
+# (R3.41, S1 to S5). Needs `just shell-check`, `just web-build` and both binaries built first.
+shell-smoke:
+    if [[ "$(uname -s)" != Linux ]]; then echo "shell-smoke runs on Linux only" >&2; exit 2; fi
+    scripts/shell-smoke-linux.sh target/shell/debug/reef-app target/debug
 
 # The Python SDK (R2.06, ADR 0054) needs uv (https://docs.astral.sh/uv/); nothing else here does.
 # Its gRPC code and methods are generated from the protos at every build and never committed.
