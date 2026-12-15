@@ -20,6 +20,8 @@ just ci      # everything CI runs, in CI order
 
 `just ci` checks the API schema with [buf](https://buf.build/docs/installation) (`brew install bufbuild/buf/buf`, or a release binary on Linux). Building never needs it, nor `protoc`.
 
+Building the desktop app (`just shell-build`) on Linux needs `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev` and `librsvg2-dev` (`sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev` on Ubuntu 22.04 and later). The app's CI job runs `.deb` and `.rpm` builds and a smoke test of the app against a scratch daemon.
+
 `just` with no arguments lists every recipe; read the [justfile](justfile) for what each one does. The pre-commit hook runs rustfmt and clippy; skip it with `git commit --no-verify` or `REEF_SKIP_HOOKS=1` when you need to. jj runs no git hooks, so in a jj checkout or a Reef workspace, run `just preflight` before pushing: rustfmt, the doc links, the installer lint and the API schema (each skipped with a warning without shellcheck or buf), cargo deny, clippy, rustdoc with warnings denied (`just doc`), and the agent files. It lints only the platform it runs on and does not run the API schema's breaking check (`just api-breaking`), so CI can still fail where it passed.
 
 `just ci` also lints the installer with [ShellCheck](https://www.shellcheck.net) (`brew install shellcheck` or `apt-get install shellcheck`).
@@ -96,7 +98,7 @@ The schema in `crates/reef-api/proto/reef/api/v1` is the API of record ([ADR 002
 
 ## Working on the web UI
 
-The web UI is a TypeScript app in `web/`, written against React's API and built with Preact in React's place (Vite and Vitest alias `react` and `react-dom` to `preact/compat`, #252), which the daemon embeds and serves on a loopback listener at `http://<run>.reef.localhost:<port>` ([ADR 0047](docs/adr/0047-web-ui-transport-and-local-listener.md), [ADR 0085](docs/adr/0085-verified-human-presence.md)). Import from `react` and type against React's types as usual; the unit tests render through `src/test/testing-library.ts`, the Preact Testing Library with React Testing Library's `act`. It needs Node at the version in `web/.node-version` (24); nothing else in the repository does.
+The web UI is a TypeScript app in `web/`, written against React's API and built with Preact in React's place (Vite and Vitest alias `react` and `react-dom` to `preact/compat`, #252), which the daemon embeds and serves on a loopback listener at `http://<run>.reef.localhost:<port>` ([ADR 0047](docs/adr/0047-web-ui-transport-and-local-listener.md), [ADR 0085](docs/adr/0085-verified-human-presence.md)). Import from `react` and type against React's types as usual; the unit tests render through `src/test/testing-library.ts`, the Preact Testing Library with React Testing Library's `act`. The web UI and the desktop app's build need Node at the version in `web/.node-version` (24); nothing else in the repository does.
 
 ```sh
 just web-install   # npm ci in web/, then generate the TypeScript client from the protos
