@@ -478,8 +478,23 @@ pub(crate) struct Author {
     web_session: Option<String>,
 }
 
+/// A runner's quote for an instruction (R3.46).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct Reported {
+    /// Model input tokens.
+    input_tokens: u64,
+    /// Model output tokens.
+    output_tokens: u64,
+    /// An amount of money, as decimal text; empty when none.
+    amount: String,
+    /// Its currency, three upper-case ASCII letters; empty with no amount.
+    currency: String,
+    /// Who reported it: `webhook:<name>`.
+    source: String,
+}
+
 /// What Reef recorded that predicts an instruction's cost. Model tokens
-/// and price are not visible to Reef.
+/// and price are not visible to Reef unless a runner quoted them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub(crate) struct Estimate {
     /// SHA-256 of the estimate.
@@ -509,6 +524,9 @@ pub(crate) struct Estimate {
     harness: Option<String>,
     /// What is unknown, a sentence each.
     unknown: Vec<String>,
+    /// What a runner quoted for it, when one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reported: Option<Reported>,
 }
 
 /// The session an instruction is for.
@@ -682,6 +700,17 @@ impl Comment {
     }
 }
 
+/// A runner's quote as the CLI's JSON.
+fn reported_message(reported: &v1::ReportedCost) -> Reported {
+    Reported {
+        input_tokens: reported.input_tokens,
+        output_tokens: reported.output_tokens,
+        amount: reported.amount.clone(),
+        currency: reported.currency.clone(),
+        source: reported.source.clone(),
+    }
+}
+
 impl From<&v1::Comment> for Comment {
     fn from(comment: &v1::Comment) -> Self {
         Self {
@@ -732,6 +761,7 @@ impl From<&v1::Comment> for Comment {
                     model: text(&estimate.model),
                     harness: text(&estimate.harness),
                     unknown: estimate.unknown.clone(),
+                    reported: estimate.reported.as_ref().map(reported_message),
                 }),
                 target: instruction.target.as_ref().map(|target| Target {
                     source: name(source_name(target.source)),
@@ -1693,10 +1723,40 @@ fn estimate_lines(estimate: &Estimate) -> Vec<String> {
     if let Some(model) = &estimate.model {
         lines.push(format!("model: {} (declared)", clean(model)));
     }
+    if let Some(reported) = &estimate.reported {
+        let mut words = format!(
+            "{} input and {} output tokens",
+            grouped(reported.input_tokens),
+            grouped(reported.output_tokens)
+        );
+        if !reported.amount.is_empty() {
+            let _ = write!(
+                words,
+                ", {} {}",
+                clean(&reported.amount),
+                clean(&reported.currency)
+            );
+        }
+        let _ = write!(words, " ({})", clean(&reported.source));
+        lines.push(format!("quoted: {words}"));
+    }
     for unknown in &estimate.unknown {
         lines.push(format!("unknown: {unknown}"));
     }
     lines
+}
+
+/// `n` with commas between thousands.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// One line under the state for an instruction's webhook, by its state.

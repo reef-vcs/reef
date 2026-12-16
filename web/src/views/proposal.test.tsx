@@ -15,7 +15,7 @@ import {
   ProposalDependencySchema,
 } from "../gen/reef/api/v1/changes_pb";
 import { CommentKind, HelpState, InstructionState } from "../gen/reef/api/v1/comment_event_pb";
-import { CommentSchema } from "../gen/reef/api/v1/comments_pb";
+import { CommentSchema, WebhookState } from "../gen/reef/api/v1/comments_pb";
 import {
   EvidenceResult,
   EvidenceSchema,
@@ -1263,5 +1263,97 @@ describe("the proposal page", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/reef evidence artifact read/)).toBeNull();
+  });
+
+  it("shows the runner's words by webhook state, and none when unset", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    const instruction = (
+      id: string,
+      text: string,
+      state: InstructionState,
+      webhook?: WebhookState,
+    ) =>
+      create(CommentSchema, {
+        id,
+        changeId: CHANGE,
+        kind: CommentKind.INSTRUCTION,
+        text,
+        author: { agent: "claude@mac" },
+        instruction: {
+          state,
+          ...(webhook === undefined ? {} : { webhook: { state: webhook } }),
+        },
+      });
+    daemon.comments = [
+      instruction(
+        "cmt_00000000000000w1",
+        "comment for waiting runner",
+        InstructionState.PENDING,
+        WebhookState.WAITING,
+      ),
+      instruction(
+        "cmt_00000000000000w2",
+        "comment for told runner",
+        InstructionState.DELIVERED,
+        WebhookState.SENT,
+      ),
+      instruction(
+        "cmt_00000000000000w3",
+        "comment for unreached runner",
+        InstructionState.PENDING,
+        WebhookState.GAVE_UP,
+      ),
+      instruction(
+        "cmt_00000000000000w4",
+        "comment for skipped runner",
+        InstructionState.DELIVERED,
+        WebhookState.SKIPPED,
+      ),
+      instruction("cmt_00000000000000w5", "comment without a runner", InstructionState.PENDING),
+    ];
+    await open(daemon);
+    const line = (text: string) => {
+      const item = screen.getByText(text).closest("li.comment");
+      return item?.querySelector(".comment-head .secondary")?.textContent ?? "";
+    };
+    expect(line("comment for waiting runner")).toContain(
+      "waiting for the agent · runner not reached yet",
+    );
+    expect(line("comment for told runner")).toContain("delivered to the agent · told runner");
+    expect(line("comment for unreached runner")).toContain(
+      "waiting for the agent · runner not reached; waiting for the agent",
+    );
+    expect(line("comment for skipped runner")).not.toContain("runner");
+    expect(line("comment without a runner")).not.toContain("runner");
+  });
+
+  it("shows a runner's quote in the estimate", async () => {
+    installAuthenticator();
+    const daemon = daemonWithDiff();
+    daemon.reported = {
+      inputTokens: 52000n,
+      outputTokens: 4000n,
+      amount: "0.31",
+      currency: "USD",
+      source: "webhook:runner",
+    };
+    await open(daemon);
+    fireEvent.input(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Add a test for the race." },
+    });
+    await act(() => {
+      screen.getByRole("checkbox", { name: /Send as an instruction/ }).click();
+    });
+    await act(() => {
+      button("Send the instruction").click();
+    });
+    await flush();
+    const confirm = await screen.findByRole("group", { name: "Confirm the instruction" });
+    expect(
+      within(confirm).getByText(
+        "The runner quoted 52,000 input and 4,000 output tokens, 0.31 USD (webhook:runner).",
+      ),
+    ).toBeTruthy();
   });
 });

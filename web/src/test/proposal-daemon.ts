@@ -18,6 +18,7 @@ import { CommentKind, HelpState, InstructionState } from "../gen/reef/api/v1/com
 import {
   CommentSchema,
   CommentService,
+  type ReportedCostSchema,
   type Comment,
   type CreateCommentRequest,
   type UpdateInstructionRequest,
@@ -114,6 +115,8 @@ export class ProposalDaemon extends IdentityDaemon {
    * returned no report), and its failure. */
   tests: TestChanges | undefined = create(TestChangesSchema, {});
   testsFailure: Error | undefined;
+  /** The quote a runner reports for a new instruction, when a test sets one. */
+  reported: MessageInitShape<typeof ReportedCostSchema> | undefined;
   expand: (request: GetDiffRequest) => GetDiffResponse = () => create(GetDiffResponseSchema, {});
   readonly failures: Partial<Record<Method, Error>> = {};
   readonly declined: TransitionChangeRequest[] = [];
@@ -231,6 +234,7 @@ export class ProposalDaemon extends IdentityDaemon {
                       checksKnown: true,
                       checks: 2,
                       checkWallMs: 40_000n,
+                      ...(this.reported ? { reported: this.reported } : {}),
                       unknown: ["Model tokens and price are not visible to Reef."],
                     },
                   },
