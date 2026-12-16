@@ -679,9 +679,34 @@ impl TextRender for Status {
                     format!("{count} need attention (`reef landing pushes`)"),
                 )
             }))
+            .chain(
+                self.webhooks
+                    .iter()
+                    .map(|endpoint| ("webhook", webhook_line(endpoint))),
+            )
             .collect::<Vec<_>>(),
         )
     }
+}
+
+/// `daemon status`'s line for one `[[webhooks]]` entry (R3.46).
+fn webhook_line(endpoint: &reef_client::json::WebhookEndpoint) -> String {
+    let last = if endpoint.last_status == 0 {
+        "none".to_owned()
+    } else {
+        match endpoint
+            .last_attempt_at
+            .as_deref()
+            .and_then(reef_client::json::clock_seconds_of)
+        {
+            Some(at) => format!("{} at {at}", endpoint.last_status),
+            None => endpoint.last_status.to_string(),
+        }
+    };
+    format!(
+        "{} {}: {} waiting, last {last}",
+        endpoint.name, endpoint.address, endpoint.waiting
+    )
 }
 
 /// `daemon status`'s build limit line (#271).

@@ -259,6 +259,7 @@ struct ShowArgs {
 
 /// `reef comment next`.
 #[derive(Debug, clap::Args)]
+#[expect(clippy::struct_excessive_bools, reason = "clap flags")]
 pub(crate) struct NextArgs {
     /// Take from this change [default: the workspace's, and the session's anywhere].
     #[arg(long, value_name = "REV")]
@@ -266,6 +267,12 @@ pub(crate) struct NextArgs {
     /// The session's client session [default: the harness's, from its environment].
     #[arg(long, value_name = "ID")]
     client_session: Option<String>,
+    /// Claim this one instruction by id.
+    #[arg(long, value_name = "ID")]
+    id: Option<String>,
+    /// Claim the instruction a webhook named: needs --id, and never waits.
+    #[arg(long, requires = "id", conflicts_with_all = ["hook", "wait"])]
+    webhook: bool,
     /// Take an instruction meant for another session on the change.
     #[arg(long)]
     take: bool,
@@ -370,6 +377,17 @@ fn channel_name(value: i32) -> Option<&'static str> {
     })
 }
 
+fn webhook_state_name(value: i32) -> Option<&'static str> {
+    Some(match v1::WebhookState::try_from(value) {
+        Ok(v1::WebhookState::Unspecified) => return None,
+        Ok(v1::WebhookState::Waiting) => "waiting",
+        Ok(v1::WebhookState::Sent) => "sent",
+        Ok(v1::WebhookState::GaveUp) => "gave_up",
+        Ok(v1::WebhookState::Skipped) => "skipped",
+        Err(_) => json::UNKNOWN,
+    })
+}
+
 fn source_name(value: i32) -> Option<&'static str> {
     Some(match v1::TargetSource::try_from(value) {
         Ok(v1::TargetSource::Unspecified) => return None,
@@ -407,6 +425,7 @@ names_schema! {
     cause_schema = json::instruction_cause_name;
     actor_schema = json::transition_actor_name;
     channel_schema = channel_name;
+    webhook_state_schema = webhook_state_name;
     source_schema = source_name;
     side_schema = side_name;
     help_state_schema = json::help_state_name;
@@ -532,7 +551,7 @@ pub(crate) struct Instruction {
     claimed_workspace_id: Option<String>,
     /// The agent that took it.
     claimed_agent: Option<String>,
-    /// How: `cli`, `hook`, `mcp` or `sdk`.
+    /// How: `cli`, `hook`, `mcp`, `sdk` or `webhook`.
     #[schemars(schema_with = "channel_schema")]
     channel: Option<String>,
     /// Whether a session other than the target took it.
@@ -547,6 +566,36 @@ pub(crate) struct Instruction {
     started_at: Option<String>,
     /// When it ended.
     finished_at: Option<String>,
+    /// Its push to a runner, when a `[[webhooks]]` entry matched.
+    webhook: Option<Webhook>,
+}
+
+/// An instruction's push to the runner a `[[webhooks]]` entry names (R3.46).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the JSON field is webhook_id, the message's name for it"
+)]
+pub(crate) struct Webhook {
+    /// The entry's name.
+    endpoint: String,
+    /// `waiting`, `sent`, `gave_up` or `skipped`.
+    #[schemars(schema_with = "webhook_state_schema")]
+    state: Option<String>,
+    /// The `webhook-id` header.
+    webhook_id: String,
+    /// Attempts made so far.
+    attempts: u32,
+    /// The last answer's HTTP status; absent for none.
+    last_status: Option<u32>,
+    /// Why the last attempt failed; absent for none.
+    last_error: Option<String>,
+    /// When it became pending and the delivery was written.
+    created_at: Option<String>,
+    /// When the next attempt runs; absent once final.
+    next_attempt_at: Option<String>,
+    /// When the runner answered 2xx; absent until then.
+    sent_at: Option<String>,
 }
 
 /// A help request's state, and what the agent asked (R3.32).
@@ -703,6 +752,17 @@ impl From<&v1::Comment> for Comment {
                 delivered_at: time(instruction.delivered_at.as_ref()),
                 started_at: time(instruction.started_at.as_ref()),
                 finished_at: time(instruction.finished_at.as_ref()),
+                webhook: instruction.webhook.as_ref().map(|webhook| Webhook {
+                    endpoint: webhook.endpoint.clone(),
+                    state: name(webhook_state_name(webhook.state)),
+                    webhook_id: webhook.webhook_id.clone(),
+                    attempts: webhook.attempts,
+                    last_status: (webhook.last_status > 0).then_some(webhook.last_status),
+                    last_error: text(&webhook.last_error),
+                    created_at: time(webhook.created_at.as_ref()),
+                    next_attempt_at: time(webhook.next_attempt_at.as_ref()),
+                    sent_at: time(webhook.sent_at.as_ref()),
+                }),
             }),
             help: comment.help.as_ref().map(|help| Help {
                 state: name(json::help_state_name(help.state)),
@@ -775,6 +835,8 @@ pub(crate) struct BriefComment<'a> {
     check_wall_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_wall_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook: Option<&'a str>,
 }
 
 /// `text` cut to at most [`BRIEF_TEXT`] bytes on a character boundary.
@@ -819,6 +881,11 @@ impl<'a> From<&'a Comment> for BriefComment<'a> {
             agent_wall_ms: estimate
                 .filter(|estimate| estimate.agent_known)
                 .map(|estimate| estimate.agent_wall_ms),
+            webhook: comment
+                .instruction
+                .as_ref()
+                .and_then(|instruction| instruction.webhook.as_ref())
+                .and_then(|webhook| webhook.state.as_deref()),
         }
     }
 }
@@ -1445,10 +1512,15 @@ async fn next(ctx: &Ctx, args: NextArgs) -> Result<(), CliError> {
         workspace: scope.workspace_id(),
         client_session: session.clone(),
         change: args.change.clone().unwrap_or_default(),
-        comment_id: String::new(),
+        comment_id: args.id.clone().unwrap_or_default(),
         take: args.take,
         start: args.start,
-        channel: v1::DeliveryChannel::Cli.into(),
+        channel: if args.webhook {
+            v1::DeliveryChannel::Webhook
+        } else {
+            v1::DeliveryChannel::Cli
+        }
+        .into(),
     };
     let claimed = Box::pin(claim_or_wait(ctx, request, args.wait))
         .await
@@ -1461,6 +1533,11 @@ async fn next(ctx: &Ctx, args: NextArgs) -> Result<(), CliError> {
             .filter(|session| !session.is_empty())
             .unwrap_or(session);
         declare_instruction(ctx, &declared, &comment.text_sha256).await;
+    } else if args.webhook {
+        ctx.out.note(&format!(
+            "reef: instruction {} was taken already, or is not pending; nothing to run",
+            args.id.as_deref().unwrap_or_default()
+        ));
     } else {
         ctx.out
             .note("reef: no instruction to take; --wait DURATION waits for one");
@@ -1622,6 +1699,57 @@ fn estimate_lines(estimate: &Estimate) -> Vec<String> {
     lines
 }
 
+/// One line under the state for an instruction's webhook, by its state.
+fn webhook_line(webhook: &Webhook) -> Option<String> {
+    let clock = |at: Option<&str>| {
+        at.and_then(json::clock_seconds_of)
+            .unwrap_or_else(|| "-".to_owned())
+    };
+    match webhook.state.as_deref() {
+        Some("waiting") => {
+            if webhook.attempts == 0 {
+                Some(format!(
+                    "waiting for runner (first attempt at {})",
+                    clock(webhook.next_attempt_at.as_deref())
+                ))
+            } else {
+                let what = match (webhook.last_status, webhook.last_error.as_deref()) {
+                    (Some(status), _) => {
+                        format!("attempt {} answered {status}", webhook.attempts)
+                    }
+                    (None, Some(error)) => {
+                        format!("attempt {} failed: {}", webhook.attempts, clean(error))
+                    }
+                    (None, None) => format!("attempt {}", webhook.attempts),
+                };
+                Some(format!(
+                    "waiting for runner ({what}; next at {})",
+                    clock(webhook.next_attempt_at.as_deref())
+                ))
+            }
+        }
+        Some("sent") => Some(format!(
+            "sent to runner at {}",
+            clock(webhook.sent_at.as_deref())
+        )),
+        Some("gave_up") => {
+            let why = webhook
+                .last_error
+                .as_deref()
+                .map_or_else(|| "no answer".to_owned(), clean);
+            Some(format!(
+                "gave up on runner after {} attempts ({why}); a session takes it with reef comment next",
+                webhook.attempts
+            ))
+        }
+        Some("skipped") => Some(format!(
+            "skipped ({})",
+            webhook.last_error.as_deref().map(clean).unwrap_or_default()
+        )),
+        _ => None,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "a line per field: the comment's, an instruction's, a help request's"
@@ -1679,6 +1807,11 @@ fn comment_pairs(comment: &Comment) -> Vec<(&'static str, String)> {
             let _ = write!(state, " ({cause})");
         }
         pairs.push(("state", state));
+        if let Some(webhook) = &instruction.webhook
+            && let Some(line) = webhook_line(webhook)
+        {
+            pairs.push(("webhook", line));
+        }
         if let Some(target) = &instruction.target {
             let session = target
                 .client_session
