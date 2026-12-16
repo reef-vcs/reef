@@ -430,19 +430,20 @@ pub(crate) fn duration_millis(duration: Duration) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use super::*;
 
     /// The quoted values of every `CHECK (<column> IN (...))` in the
-    /// migrations, by column.
-    fn check_sets() -> BTreeMap<String, BTreeSet<String>> {
+    /// migrations, as sorted `(column, values)` pairs so that two tables
+    /// constraining the same column name both stay visible.
+    fn check_sets() -> Vec<(String, BTreeSet<String>)> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db/migrations");
         let mut sql = String::new();
         for entry in std::fs::read_dir(dir).unwrap() {
             sql.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
         }
-        let mut sets = BTreeMap::new();
+        let mut sets = Vec::new();
         for (index, _) in sql.match_indices("CHECK (") {
             let rest = &sql[index + "CHECK (".len()..];
             let (column, rest) = rest.split_once(" IN (").unwrap();
@@ -451,8 +452,9 @@ mod tests {
                 .split(',')
                 .map(|value| value.trim().trim_matches('\'').to_owned())
                 .collect();
-            sets.insert(column.trim().to_owned(), values);
+            sets.push((column.trim().to_owned(), values));
         }
+        sets.sort();
         sets
     }
 
@@ -463,10 +465,20 @@ mod tests {
     #[test]
     fn check_constraints_match_the_enums() {
         let sets = check_sets();
-        let expected = BTreeMap::from([
+        let mut expected = vec![
             (
                 "state".to_owned(),
                 names(WorkspaceState::ALL, WorkspaceState::as_str),
+            ),
+            // R3.46: `webhook_deliveries.state`, a second `state` CHECK.
+            (
+                "state".to_owned(),
+                BTreeSet::from([
+                    "waiting".to_owned(),
+                    "sent".to_owned(),
+                    "gave_up".to_owned(),
+                    "skipped".to_owned(),
+                ]),
             ),
             (
                 "end_reason".to_owned(),
@@ -501,7 +513,8 @@ mod tests {
                 "algorithm".to_owned(),
                 BTreeSet::from(["ed25519".to_owned()]),
             ),
-        ]);
+        ];
+        expected.sort();
         assert_eq!(sets, expected);
     }
 
