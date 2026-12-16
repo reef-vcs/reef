@@ -2,6 +2,34 @@
 
 Reef.app puts the triage inbox ([inbox](inbox.md)) in your Mac's menu bar or Linux's system tray and tells you, with a banner, when something needs you: an agent asking for help, a proposal waiting on your sign-off, a landing that came back, a conflict nobody owns. It is for the person running the fleet. Agents never need it: everything it shows comes from the daemon, and `reef inbox watch` prints the same news for an agent supervising others. Its design is [ADR 0093](adr/0093-the-desktop-shell-and-raised-items.md), with [ADR 0121](adr/0121-the-desktop-shell-on-linux.md) for Linux. macOS and Linux; Windows comes later in R3.49, and [the phone](phone.md) with R3.40.
 
+## Install
+
+On Linux, the release carries `Reef-<version>-<target>.deb` and `Reef-<version>-<target>.rpm` for `x86_64` and `aarch64`, built on Ubuntu 22.04 for Ubuntu 22.04 and later, Debian 12 and later, and Fedora 40 and later. Download the package for your architecture, `SHA256SUMS`, `SHA256SUMS.asc` and `reef-release.asc` from the release. The package is signed with the release GPG key (R3.41, [ADR 0121](adr/0121-the-desktop-shell-on-linux.md#signing)); `apt` and `dnf` do not check these signatures on a file installed by path, so check before installing. There are no apt or dnf repositories yet (R4.17).
+
+Check the key once: `gpg --show-keys reef-release.asc` prints its fingerprint, which must match the fingerprint of the committed `packaging/linux/reef-release.asc` (the release's `reef-release.asc` is a copy of that file).
+
+For the `.deb`:
+
+```sh
+gpg --import reef-release.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+gpg --verify Reef-<version>-<target>.deb.asc Reef-<version>-<target>.deb
+sudo apt install ./Reef-<version>-<target>.deb
+```
+
+For the `.rpm`:
+
+```sh
+sudo rpm --import reef-release.asc
+rpm -K Reef-<version>-<target>.rpm    # prints "digests signatures OK"
+sudo dnf install ./Reef-<version>-<target>.rpm
+```
+
+`gh attestation verify <file> --repo reef-vcs/reef` also checks any asset's build provenance, as for the tarballs.
+
+The package installs `reef`, `reef-daemon` and `reef-app` in `/usr/bin` and `Reef.desktop` in `/usr/share/applications`. A `reef` from `install.sh` in `~/.local/bin` comes first on most `PATH`s and is the one the app starts the daemon with; where `/usr/bin` comes first, the package's `reef` runs, from the same release.
+
 ## Build it
 
 ```
