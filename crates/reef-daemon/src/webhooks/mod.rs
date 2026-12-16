@@ -328,13 +328,44 @@ impl Webhooks {
     }
 
     /// Starts the one task when entries exist, after reconciling pending
-    /// instructions; with no entry it starts nothing.
+    /// instructions and giving up waiting rows for endpoints no longer in
+    /// config; with no entry it starts nothing, but still gives those up.
     pub(crate) fn start(self: &Arc<Self>, state: &Arc<AppState>) {
+        if !self.entries.is_empty() {
+            self.reconcile(state);
+        }
+        self.give_up_removed_endpoints(state);
         if self.entries.is_empty() {
             return;
         }
-        self.reconcile(state);
         self.ensure_running(state);
+    }
+
+    /// Gives up every waiting row whose endpoint is no longer configured.
+    fn give_up_removed_endpoints(&self, state: &AppState) {
+        let endpoints = match state.db.waiting_webhook_endpoints() {
+            Ok(endpoints) => endpoints,
+            Err(error) => {
+                tracing::warn!(
+                    error = %reef_lib::error::ErrorChain(&error),
+                    "cannot read waiting webhook endpoints"
+                );
+                return;
+            }
+        };
+        for endpoint in endpoints {
+            if self.endpoint_for(&endpoint).is_some() {
+                continue;
+            }
+            let error = format!("the endpoint `{endpoint}` is no longer in config.toml");
+            if let Err(error) = state.db.give_up_webhook_deliveries(&endpoint, &error) {
+                tracing::warn!(
+                    error = %reef_lib::error::ErrorChain(&error),
+                    endpoint = %endpoint,
+                    "cannot give up webhook deliveries for a removed endpoint"
+                );
+            }
+        }
     }
 
     fn ensure_running(self: &Arc<Self>, state: &Arc<AppState>) {
@@ -437,7 +468,16 @@ async fn run(state: Arc<AppState>, webhooks: Arc<Webhooks>, stop: CancellationTo
                 );
             }
         }
-        let next = state.db.next_webhook_attempt_at().ok().flatten();
+        let next = match state.db.next_webhook_attempt_at() {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::warn!(
+                    error = %reef_lib::error::ErrorChain(&error),
+                    "cannot read the next webhook attempt"
+                );
+                Some(Timestamp(Timestamp::now().0.saturating_add(1_000)))
+            }
+        };
         let sleep = async {
             match next {
                 Some(at) => {

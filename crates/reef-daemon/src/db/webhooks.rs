@@ -180,9 +180,10 @@ impl Db {
         })
     }
 
-    /// Records one attempt before it is sent: attempts + 1,
-    /// `last_attempt_at = now`, `next_attempt_at = retry_at`. Returns the
-    /// new count, or `None` when the row left `waiting`.
+    /// Records one attempt before it is sent, only while the row is
+    /// `waiting` and due at `now`: attempts + 1, `last_attempt_at = now`,
+    /// `next_attempt_at = retry_at`. Returns the new count, or `None` when
+    /// the row left `waiting` or another sender already moved it past `now`.
     pub fn start_webhook_attempt(
         &self,
         id: &str,
@@ -194,12 +195,42 @@ impl Db {
                 "UPDATE webhook_deliveries
                  SET attempts = attempts + 1, last_attempt_at = ?2, next_attempt_at = ?3
                  WHERE id = ?1 AND state = 'waiting'
+                   AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?2
                  RETURNING attempts",
                 params![id, now, retry_at],
                 |row| row.get::<_, i64>(0),
             )
             .optional()
             .map(|attempts| attempts.and_then(|attempts| u32::try_from(attempts).ok()))
+        })
+    }
+
+    /// Distinct endpoints with at least one `waiting` row.
+    pub fn waiting_webhook_endpoints(&self) -> Result<Vec<String>, DbError> {
+        self.with(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT endpoint FROM webhook_deliveries WHERE state = 'waiting'",
+            )?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect()
+        })
+    }
+
+    /// Marks every `waiting` row for `endpoint` `gave_up` with `error`,
+    /// keeping its `last_status`.
+    pub fn give_up_webhook_deliveries(
+        &self,
+        endpoint: &str,
+        error: &str,
+    ) -> Result<usize, DbError> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE webhook_deliveries
+                 SET state = 'gave_up', next_attempt_at = NULL, last_error = ?2
+                 WHERE endpoint = ?1 AND state = 'waiting'",
+                params![endpoint, error],
+            )
         })
     }
 
@@ -498,6 +529,12 @@ mod tests {
             .start_webhook_attempt(&id(1), Timestamp(11), Timestamp(12))
             .unwrap();
         assert_eq!(attempts, Some(1));
+        assert_eq!(
+            db.start_webhook_attempt(&id(1), Timestamp(11), Timestamp(13))
+                .unwrap(),
+            None,
+            "another sender cannot claim a row waiting for its retry"
+        );
         let row = db
             .webhook_deliveries_for(repo, &["cmt_0000000000000001"])
             .unwrap()

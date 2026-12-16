@@ -1490,3 +1490,77 @@ async fn daemon_status_lists_endpoints_on_the_socket_only() {
         v1::WebhookState::Sent
     );
 }
+
+// 47.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_gives_up_deliveries_for_a_removed_endpoint_with_no_entries() {
+    let (daemon, repo) = daemon_with(|_| {}).await;
+    let repo_id: RepoId = repo.id.parse().unwrap();
+    let later = Timestamp(Timestamp::now().0 + 60 * 60 * 1000);
+    daemon
+        .handle
+        .state()
+        .db
+        .insert_webhook_delivery(
+            repo_id,
+            "cmt_00000000000000b1",
+            "removed",
+            &format!("msg_{:032x}", 0xb1_u8),
+            later,
+            Timestamp::now(),
+        )
+        .unwrap();
+    let daemon = daemon.stop_keeping().await.start().await;
+    let row = delivery(&daemon, "cmt_00000000000000b1").expect("the waiting row");
+    assert_eq!(row.state, "gave_up");
+    assert_eq!(row.next_attempt_at, None);
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("the endpoint `removed` is no longer in config.toml")
+    );
+    assert_eq!(
+        webhooks::passes(daemon.handle.state()),
+        0,
+        "no entry starts no task"
+    );
+}
+
+// 48.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_gives_up_deliveries_for_a_removed_endpoint_while_another_remains() {
+    let runner = plain_runner().await;
+    let secrets = secret(&[&OLD_SECRET]);
+    let (daemon, repo) = one_entry(&runner.url(), &secrets.path).await;
+    let repo_id: RepoId = repo.id.parse().unwrap();
+    let now = Timestamp::now();
+    let later = Timestamp(now.0 + 60 * 60 * 1000);
+    for (comment, endpoint, n) in [
+        ("cmt_00000000000000b2", "removed", 0xb2_u8),
+        ("cmt_00000000000000b3", "runner", 0xb3),
+    ] {
+        daemon
+            .handle
+            .state()
+            .db
+            .insert_webhook_delivery(
+                repo_id,
+                comment,
+                endpoint,
+                &format!("msg_{n:032x}"),
+                later,
+                now,
+            )
+            .unwrap();
+    }
+    let daemon = daemon.restart().await;
+    let removed = delivery(&daemon, "cmt_00000000000000b2").expect("removed row");
+    assert_eq!(removed.state, "gave_up");
+    assert_eq!(
+        removed.last_error.as_deref(),
+        Some("the endpoint `removed` is no longer in config.toml")
+    );
+    let kept = delivery(&daemon, "cmt_00000000000000b3").expect("kept row");
+    assert_eq!(kept.state, "waiting");
+    assert_eq!(kept.next_attempt_at, Some(later));
+    assert_eq!(runner.count(), 0);
+}
