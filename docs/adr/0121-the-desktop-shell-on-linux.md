@@ -30,7 +30,7 @@ The app was macOS-shaped in a handful of places: notifications were `cfg(target_
 - A banner left from an earlier run is not retracted, as on macOS (#407): the server's ids die with the process.
 - Windows work starts with R3.49 and RX.05, not this shell.
 - A load of a page in the app's window logs `tracing::info!(page = %url, "the window loaded a page")` after the fragment is removed; the smoke test waits on that line and the fragment holding the session token is never logged.
-- The zbus 5 advisory ignores in `shell/deny.toml` stay until `tauri-plugin-single-instance` moves to zbus 6; removing a named ignore then is deliberate.
+- The zbus 5 advisory ignores in `shell/deny.toml` stay until the app leaves zbus 5 (both `tauri-plugin-single-instance` and the notification adapter use it); removing a named ignore then is deliberate.
 
 ## Alternatives
 

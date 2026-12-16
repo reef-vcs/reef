@@ -213,4 +213,30 @@ while kill -0 "$app_pid" 2>/dev/null; do
 done
 wait "$app_pid" || true
 "$reef" daemon status >/dev/null
-echo "shell-smoke: S1 to S5 passed"
+
+# A first-instance --quit exits at once, before it can write the autostart
+# item or start the daemon.
+autostart="$HOME/.config/autostart/Reef.desktop"
+rm -f "$autostart"
+"$app" --quit >"$root/first-quit.log" 2>&1 &
+first_quit_pid=$!
+deadline=$((SECONDS + 10))
+while kill -0 "$first_quit_pid" 2>/dev/null; do
+    if ((SECONDS >= deadline)); then
+        echo "shell-smoke: a first-instance --quit did not exit within 10s" >&2
+        kill "$first_quit_pid" 2>/dev/null
+        exit 1
+    fi
+    sleep 0.1
+done
+if ! wait "$first_quit_pid"; then
+    echo "shell-smoke: a first-instance --quit exited nonzero" >&2
+    cat "$root/first-quit.log" >&2
+    exit 1
+fi
+if [[ -e "$autostart" ]]; then
+    echo "shell-smoke: a first-instance --quit recreated $autostart" >&2
+    cat "$root/first-quit.log" >&2
+    exit 1
+fi
+echo "shell-smoke: S1 to S5 and a first-instance quit passed"

@@ -88,6 +88,11 @@ impl Posted {
         self.by_id.insert(id, (key, open));
     }
 
+    /// Whether `id` is one this run posted and still knows.
+    pub fn knows(&self, id: u32) -> bool {
+        self.by_id.contains_key(&id)
+    }
+
     /// Forgets `id` and returns the page it opened, if it was a known one.
     /// The key stays mapped so a later retract still names the banner.
     pub fn closed(&mut self, id: u32) -> Option<WebPath> {
@@ -202,8 +207,11 @@ fn spawn_signals(proxy: &Proxy<'static>, shell: &ShellHandle, posted: &Arc<Mutex
                         }
                     }
                     Some("ActivationToken") => {
-                        if let Ok((_, token)) = message.body().deserialize::<(u32, String)>() {
-                            *lock(&TOKEN) = Some(token);
+                        if let Ok((id, token)) = message.body().deserialize::<(u32, String)>() {
+                            let known = lock(&posted).knows(id);
+                            if known {
+                                *lock(&TOKEN) = Some(token);
+                            }
                         }
                     }
                     Some("NotificationClosed") => {
@@ -226,6 +234,19 @@ mod tests {
 
     fn path(open: &str) -> WebPath {
         WebPath::parse(open).unwrap()
+    }
+
+    #[test]
+    fn knows_names_only_posted_ids() {
+        let mut posted = Posted::default();
+        assert!(!posted.knows(1), "an id this run did not post is unknown");
+        posted.posted("a".to_owned(), 1, path("/repos/r/items/help:r:1"));
+        assert!(posted.knows(1));
+        posted.posted("a".to_owned(), 2, path("/repos/r/items/help:r:1"));
+        assert!(!posted.knows(1), "a replaced id is forgotten");
+        assert!(posted.knows(2));
+        posted.closed(2);
+        assert!(!posted.knows(2), "a closed id is forgotten");
     }
 
     #[test]

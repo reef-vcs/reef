@@ -218,6 +218,18 @@ fn bundled() -> Option<PathBuf> {
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Parse this process's launch before any startup side effect: a first
+    // `--quit` must not write the autostart item or start the daemon.
+    #[cfg(target_os = "linux")]
+    let launch = {
+        let args: Vec<String> = std::env::args().collect();
+        let launch = link::Launch::parse(args.get(1..).unwrap_or(&[]));
+        if matches!(launch, link::Launch::Quit) {
+            app.handle().exit(0);
+            return Ok(());
+        }
+        launch
+    };
     #[cfg(target_os = "macos")]
     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     let handle = app.handle().clone();
@@ -274,17 +286,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let args: Vec<String> = std::env::args().collect();
-        match link::Launch::parse(&args[1..]) {
-            link::Launch::Quit => {
-                handle.exit(0);
-                return Ok(());
-            }
-            link::Launch::Open => shell.send(Command::Open(reef_client::web::WebPath::start())),
-            // The deep-link plugin delivers a link through `get_current`.
-            link::Launch::Link(_) | link::Launch::Login => {}
-        }
+    if let link::Launch::Open = launch {
+        shell.send(Command::Open(reef_client::web::WebPath::start()));
     }
     Ok(())
 }
@@ -298,7 +301,7 @@ fn main() {
     // arguments to the running app and exits before the other plugins run.
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|handle, args, _cwd| {
-        match link::Launch::parse(&args[1..]) {
+        match link::Launch::parse(args.get(1..).unwrap_or(&[])) {
             link::Launch::Quit => handle.exit(0),
             link::Launch::Open => {
                 if let Some(shell) = shell() {

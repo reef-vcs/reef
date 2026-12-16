@@ -107,8 +107,9 @@ web-clean:
 
 # The desktop app (shell/, macOS and Linux): format, cargo deny, clippy with warnings denied, the
 # app's tests and a debug bundle, as CI's `shell` and `shell-linux` jobs run. shell/deny.toml names
-# #408's ignores for proc-macro-error and humantime and zbus 5's zvariant_derive; any other
-# unmaintained crate fails here by name.
+# #408's ignores for proc-macro-error and humantime and the zbus 5 crates `zvariant`, `zbus_names`
+# and `zvariant_derive` that `tauri-plugin-single-instance` brings; the notification adapter uses
+# zbus directly. Any other unmaintained crate fails here by name.
 shell-check:
     cd shell && cargo fmt --check
     cd shell && cargo deny check advisories bans licenses sources
