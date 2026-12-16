@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::link::DeepLink;
-use crate::menu::{Conn, Daemon, Listed, MenuSpec, View};
+use crate::menu::{Conn, Daemon, Listed, MenuSpec, Notices, View};
 use crate::notice::{Note, Notifier, Step};
 
 /// The oldest daemon the shell works with: the first with the raise ledger.
@@ -80,8 +80,8 @@ pub enum Command {
     /// The menu's Restart the daemon (one too old, with no active
     /// workspace).
     RestartDaemon,
-    /// Whether the person allows notifications.
-    Notifications(bool),
+    /// Whether banners reach the person.
+    Notifications(Notices),
     /// Whether the app opens at login.
     OpenAtLogin(login::Shown),
 }
@@ -291,7 +291,7 @@ struct State<P> {
     notifier: Notifier,
     window: Option<Window>,
     visited: WebPath,
-    notifications_off: bool,
+    notices: Notices,
     open_at_login: login::Shown,
     menu: Option<MenuSpec>,
     asked: Option<Ask>,
@@ -316,7 +316,7 @@ impl<P: Platform> State<P> {
             conn: self.conn.clone(),
             needs_total: self.held.total(),
             needs: self.held.newest(&self.names),
-            notifications_off: self.notifications_off,
+            notices: self.notices,
             open_at_login: self.open_at_login,
         }
     }
@@ -465,8 +465,8 @@ impl<P: Platform> State<P> {
             Command::WindowClosed => self.window = None,
             Command::StartDaemon => self.asked = Some(Ask::Start),
             Command::RestartDaemon => self.asked = Some(Ask::Restart),
-            Command::Notifications(on) => {
-                self.notifications_off = !on;
+            Command::Notifications(notices) => {
+                self.notices = notices;
                 self.redraw();
             }
             Command::OpenAtLogin(on) => {
@@ -557,7 +557,7 @@ async fn run<P: Platform>(
         notifier,
         window: None,
         visited: WebPath::start(),
-        notifications_off: false,
+        notices: Notices::On,
         open_at_login: login::Shown::Off,
         menu: None,
         asked: Some(Ask::Start),

@@ -1,3 +1,4 @@
 # Tauri writes its capability schemas here at every build.
 /gen/
 /binaries/
+/node_modules/

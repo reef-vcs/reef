@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+Comment={{comment}}
+Categories={{categories}}
+Exec={{exec}} %u
+Icon={{icon}}
+StartupWMClass={{exec}}
+Terminal=false
+MimeType=x-scheme-handler/reef;
+Actions=quit;
+
+[Desktop Action quit]
+Name=Quit Reef (agents keep running)
+Exec={{exec}} --quit

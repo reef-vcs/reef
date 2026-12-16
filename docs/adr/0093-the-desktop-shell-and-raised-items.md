@@ -33,6 +33,7 @@ The window cannot be a page the app serves: the web listener accepts only its ow
 
 ## Consequences
 
+- Linux (R3.41) implements the same core in `shell/` with a D-Bus notification adapter, single instance with forwarded launches, XDG autostart, a tray where the desktop has one and a Quit desktop action, and `.deb` and `.rpm` bundles; see [0121](0121-the-desktop-shell-on-linux.md).
 - R3.40's push sender keeps one number per endpoint and pushes items raised above it, linking `/repos/<repo>/items/<key>`. That is not the one mark per stream rejected above: a stream's frames can lag each other, and the board a sender reads cannot, since each repository's read numbers its raises before the board shows it.
 - A proposal rewritten while it waits for a sign-off (a rebase included) is news again.
 - The first connection to a repository announces nothing already waiting; the menu bar count shows it.

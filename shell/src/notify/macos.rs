@@ -18,6 +18,7 @@ use objc2_user_notifications::{
     UNUserNotificationCenterDelegate,
 };
 use reef_client::web::WebPath;
+use reef_shell::menu::Notices;
 use reef_shell::notice::Note;
 use reef_shell::{Command, ShellHandle};
 
@@ -91,7 +92,12 @@ pub fn init(shell: ShellHandle) {
             }
             tracing::debug!(granted = granted.as_bool(), "notification permission");
             if let Some(shell) = SHELL.get() {
-                shell.send(Command::Notifications(granted.as_bool()));
+                let notices = if granted.as_bool() {
+                    Notices::On
+                } else {
+                    Notices::Off
+                };
+                shell.send(Command::Notifications(notices));
             }
         });
         UNUserNotificationCenter::currentNotificationCenter()
@@ -141,7 +147,11 @@ pub fn refresh() {
                 | UNAuthorizationStatus::Ephemeral
         );
         if let Some(shell) = SHELL.get() {
-            shell.send(Command::Notifications(on));
+            shell.send(Command::Notifications(if on {
+                Notices::On
+            } else {
+                Notices::Off
+            }));
         }
     });
     UNUserNotificationCenter::currentNotificationCenter()

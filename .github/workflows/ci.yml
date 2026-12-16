@@ -373,6 +373,57 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$app/Contents/Info.plist"
 
+  # The desktop app on Linux (R3.41): format, cargo deny, clippy, the app's tests and the debug
+  # .deb and .rpm, then the smoke test of the app against a scratch daemon on a virtual display.
+  shell-linux:
+    name: desktop app (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: web/.node-version
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-workspaces: ". -> target\nshell -> ../target/shell"
+          cache-save-if: ${{ env.RUST_CACHE_SAVE }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.19
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1"
+      - name: Packages
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb dunst dbus-x11 xdg-utils desktop-file-utils
+      - name: The web UI and the daemon
+        run: |
+          just web-build
+          cargo build -p reef-vcs -p reef-daemon
+      - name: Format, lint and bundle
+        run: just shell-check
+      - name: The desktop file and dependencies
+        run: |
+          deb="$(ls target/shell/debug/bundle/deb/*.deb)"
+          scratch="$(mktemp -d)"
+          dpkg-deb -x "$deb" "$scratch"
+          desktop-file-validate "$scratch/usr/share/applications/Reef.desktop"
+          dpkg-deb -f "$deb" Depends
+          rm -rf "$scratch"
+      - name: Smoke test
+        run: |
+          set -o pipefail
+          just shell-smoke 2>&1 | tee shell-smoke.log
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: shell-linux-logs
+          path: shell-smoke.log
+          if-no-files-found: ignore
+          retention-days: 7
+
   # The overlay backends (R1.09, ADR 0016): fuse-overlayfs unprivileged, then
   # kernel overlayfs as root. The root step runs last, and target/ goes back to
   # the runner user after it, or the cache save fails on root-owned files. Main's runs took
@@ -742,7 +793,7 @@ jobs:
     # always(), not !cancelled(): a skipped required check counts as passing on GitHub, so this
     # job must run and fail when anything it needs was cancelled.
     if: always()
-    needs: [plan, fmt, api, deny, lint, check, overlayfs, synth-determinism, cli-shape, web, web-e2e, python, typescript, executor-sandbox-macos, shell]
+    needs: [plan, fmt, api, deny, lint, check, overlayfs, synth-determinism, cli-shape, web, web-e2e, python, typescript, executor-sandbox-macos, shell, shell-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -766,8 +817,9 @@ jobs:
           # Skipped on a pull request without the `macos` label.
           EXECUTOR_MAC: ${{ needs.executor-sandbox-macos.result }}
           SHELL_MAC: ${{ needs.shell.result }}
+          SHELL_LINUX: ${{ needs.shell-linux.result }}
         run: |
           echo "$NEEDS"
-          [[ "$PLAN" == "success" && "$FMT" == "success" &&"$API" == "success" && "$DENY" == "success" && "$LINT" == "success" && "$CHECK" == "success" && "$OVERLAYFS" == "success" && "$SYNTH" == "success" && "$CLI_SHAPE" == "success" && "$WEB" == "success" && "$WEB_E2E" == "success" && "$PYTHON" == "success" && "$TYPESCRIPT" == "success" ]]
+          [[ "$PLAN" == "success" && "$FMT" == "success" &&"$API" == "success" && "$DENY" == "success" && "$LINT" == "success" && "$CHECK" == "success" && "$OVERLAYFS" == "success" && "$SYNTH" == "success" && "$CLI_SHAPE" == "success" && "$WEB" == "success" && "$WEB_E2E" == "success" && "$PYTHON" == "success" && "$TYPESCRIPT" == "success" && "$SHELL_LINUX" == "success" ]]
           [[ "$EXECUTOR_MAC" == "success" || "$EXECUTOR_MAC" == "skipped" ]]
           [[ "$SHELL_MAC" == "success" || "$SHELL_MAC" == "skipped" ]]
