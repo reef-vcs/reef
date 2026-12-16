@@ -25,7 +25,7 @@ url = "http://127.0.0.1:8787/reef"               # required; https, or http to a
 secret_file = "/Users/alice/.config/reef/runner.secret"   # required; absolute; 0600; whsec_ lines
 repos = []                                       # repository ids (16 hex) or registered roots; empty: every repository
 harnesses = []                                   # the target's declared harness, e.g. "claude-code"; empty: any, and none
-quote = false                                    # ask this runner for a quote before confirmation (next release)
+quote = false                                    # ask this runner for a quote before confirmation
 delay = "0s"                                     # wait before the first attempt: 0s to 1h
 allow_private = false                            # admit private and carrier-grade NAT addresses (never link-local or metadata)
 ```
@@ -37,7 +37,7 @@ allow_private = false                            # admit private and carrier-gra
 | `secret_file` | An absolute path to the signing secret file, readable only by its owner (`0600` or `0400`). It holds one to four non-blank lines, each `whsec_` followed by standard base64 of 24 to 64 bytes; the first line is the current secret and further lines are kept for rotation. The daemon does not read it at config load |
 | `repos` | Repository ids (16 hex characters) or registered roots this entry matches; empty matches every repository |
 | `harnesses` | The target's declared harness names, each at most 64 bytes; empty matches any harness, and instructions whose target declared none |
-| `quote` | Whether to ask this runner for a quote before confirmation (next release) |
+| `quote` | Whether to ask this runner for a quote before confirmation |
 | `delay` | How long to wait before the first attempt, from `0s` to `1h` |
 | `allow_private` | Admit private and carrier-grade NAT addresses. Link-local and the cloud metadata addresses are never admitted |
 
@@ -135,6 +135,43 @@ Every message is a JSON object of at most 16 KiB:
 help request's text, what it tried or its question, the estimate's other
 parts, a remote token, a web session, the daemon's socket path, or a secret.
 The runner gets the text from its claim, through Reef's own access rules.
+
+## Quotes
+
+An entry with `quote = true` is asked for a quote before a person confirms
+an instruction. Reef asks only for an instruction written awaiting
+confirmation, immediately after the write and outside the comment lock, and
+waits at most 5 seconds. A one-call confirmation within ceilings, an answer,
+the daemon's own instructions and an entry with `quote = false` are never
+asked.
+
+The request is one signed `instruction.quote` message with the same headers
+and signature as above, a fresh `webhook-id` that is not stored or retried,
+and the `instruction.pending` payload without `claim` and with the creation
+time as `timestamp`. Its `webhook-id` is a new one on each quote request.
+
+A runner answers 2xx with a JSON object of at most 4 KiB:
+
+```json
+{"input_tokens": 52000, "output_tokens": 4000, "amount": "0.31", "currency": "USD"}
+```
+
+- `input_tokens` and `output_tokens` are integers from 0 to 1,000,000,000.
+- `amount` is decimal text matching `^[0-9]{1,9}(\.[0-9]{1,6})?$`.
+- `currency` is three upper-case ASCII letters and is required with `amount`.
+- At least one token count or `amount` is present. Unknown fields are
+  ignored. Anything else is no quote.
+
+A quote fills the estimate's `reported` cost (`input_tokens`,
+`output_tokens`, `amount`, `currency`, `source` `webhook:<name>`) and drops
+"model tokens and price are not visible to Reef" from `unknown`. It is
+stored only while the instruction still awaits confirmation, so a confirm
+during the 5 seconds keeps the estimate it was confirmed with; the
+`CreateComment` answer carries the re-read estimate. A failure adds
+`the runner <name> gave no quote: <why>` to `unknown`, where `<why>` is
+`no answer within 5 s`, `status <n>`, `the URL was refused (<check>)` or
+`the answer is not a quote`. The quote is the runner's word: Reef checks its
+type and range, and no confirmation ceiling reads it.
 
 ## Headers and verification
 
@@ -264,6 +301,16 @@ class Handler(BaseHTTPRequestHandler):
         if not verified(body, self.headers):
             self.send_error(401)
             return
+        payload = json.loads(body)
+        if payload.get("type") == "instruction.quote":
+            quote = json.dumps({"input_tokens": 52000, "output_tokens": 4000,
+                                "amount": "0.31", "currency": "USD"}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(quote)))
+            self.end_headers()
+            self.wfile.write(quote)
+            return
         self.send_response(200)
         self.send_header("content-length", "0")
         self.end_headers()
@@ -272,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
             if ids in seen:
                 return
             seen.add(ids)
-        threading.Thread(target=work, args=(json.loads(body),), daemon=True).start()
+        threading.Thread(target=work, args=(payload,), daemon=True).start()
     def log_message(self, *args):
         pass
 

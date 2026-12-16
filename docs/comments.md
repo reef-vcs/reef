@@ -63,7 +63,7 @@ When a session takes an instruction, the Reef client that took it declares the t
 | checks | The latest finished run of each check ([executor protocol](executor-protocol.md)) on the tree of the change's recorded proposal commit, else its visible commit: how many, and their wall and CPU time. Re-running them after a fix costs about the same. |
 | agent time | The median time from delivery to done of earlier instructions that finished `done`: on this change, else to this client session, else the repository's last 50. |
 | model, harness | What the target session declared, unverified. |
-| unknown | A sentence for each part with nothing to go on, and always "model tokens and price are not visible to Reef". |
+| unknown | A sentence for each part with nothing to go on, and always "model tokens and price are not visible to Reef", unless a runner quoted them ([webhooks.md](webhooks.md#quotes)). |
 
 The estimate is computed once, when the instruction is written, and stored with its time and digest: it is what the author was shown. It is not a budget; nothing stops a session spending more.
 
