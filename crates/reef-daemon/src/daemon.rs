@@ -184,6 +184,8 @@ pub struct AppState {
     pub inbox: crate::service::inbox::watch::InboxWatch,
     /// The Web Push sender and its VAPID key (R3.40).
     pub(crate) push: Arc<crate::push::Push>,
+    /// The webhook sender and its configured runners (R3.46).
+    pub(crate) webhooks: Arc<crate::webhooks::Webhooks>,
 }
 
 impl fmt::Debug for AppState {
@@ -486,6 +488,7 @@ impl Daemon {
             }
         };
         manager.set_build(Arc::clone(&build));
+        let webhooks = Arc::new(crate::webhooks::Webhooks::new(&config.file.webhooks, &db));
         let state = Arc::new(AppState {
             config,
             db,
@@ -524,6 +527,7 @@ impl Daemon {
             map_pair_reads: std::sync::atomic::AtomicU64::new(0),
             inbox: crate::service::inbox::watch::InboxWatch::default(),
             push: Arc::new(crate::push::Push::default()),
+            webhooks,
         });
 
         // A revoked or expired device's subscription goes with its token,
@@ -572,6 +576,8 @@ impl Daemon {
         crate::presence::attention::start(&state);
         // Instructions made moot by transitions, and expired ones (R3.12).
         crate::comments::start(&state);
+        // Pending instructions reconciled, then the webhook sender (R3.46).
+        state.webhooks.start(&state);
         // Resolver assignments follow the log (R3.27).
         crate::assign::follow::start(&state);
         let router = server::router(&state);

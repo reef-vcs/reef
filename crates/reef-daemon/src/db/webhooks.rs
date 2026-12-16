@@ -359,6 +359,30 @@ impl Db {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl Db {
+    /// Sets every waiting row due now, for a test that drives retries
+    /// without sleeping out the schedule.
+    pub(crate) fn make_webhook_deliveries_due(&self) -> Result<usize, DbError> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE webhook_deliveries SET next_attempt_at = 0 WHERE state = 'waiting'",
+                [],
+            )
+        })
+    }
+
+    /// Every delivery row, oldest first, for a test.
+    pub(crate) fn all_webhook_deliveries(&self) -> Result<Vec<WebhookDeliveryRow>, DbError> {
+        self.with(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM webhook_deliveries ORDER BY created_at, id"
+            ))?;
+            statement.query_map([], row_of)?.collect()
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

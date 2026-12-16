@@ -220,10 +220,6 @@ pub const KEYS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// At most this many `[[webhooks]]` entries (R3.46).
-const MAX_WEBHOOKS: usize = 8;
-/// A webhook entry's longest `delay` (R3.46).
-const MAX_WEBHOOK_DELAY: Duration = Duration::from_hours(1);
 /// A webhook entry's longest harness name, in bytes (R3.46).
 const MAX_HARNESS_BYTES: usize = 64;
 
@@ -2707,10 +2703,10 @@ fn validate_webhooks(webhooks: &[WebhookEntry], path: &Path) -> Result<(), Confi
         key,
         reason,
     };
-    if webhooks.len() > MAX_WEBHOOKS {
+    if webhooks.len() > crate::webhooks::MAX_ENDPOINTS {
         return Err(invalid(
             "webhooks".to_owned(),
-            format!("at most {MAX_WEBHOOKS} entries"),
+            format!("at most {} entries", crate::webhooks::MAX_ENDPOINTS),
         ));
     }
     let mut names = BTreeSet::new();
@@ -2737,10 +2733,13 @@ fn validate_webhooks(webhooks: &[WebhookEntry], path: &Path) -> Result<(), Confi
                 format!("{} must be an absolute path", entry.secret_file.display()),
             ));
         }
-        if entry.delay > MAX_WEBHOOK_DELAY {
+        if entry.delay > crate::webhooks::MAX_DELAY {
             return Err(invalid(
                 key("delay"),
-                format!("must be at most {}", format_duration(MAX_WEBHOOK_DELAY)),
+                format!(
+                    "must be at most {}",
+                    format_duration(crate::webhooks::MAX_DELAY)
+                ),
             ));
         }
         if entry.repos.iter().any(String::is_empty) {

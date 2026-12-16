@@ -262,7 +262,7 @@ fn explain(
             .map_err(status)?
         {
             comments.entry(row.text_sha256.clone()).or_insert_with(|| {
-                crate::comments::messages::comment_message(&row, None, false, false)
+                crate::comments::messages::comment_message(&row, None, false, false, None)
             });
         }
     }

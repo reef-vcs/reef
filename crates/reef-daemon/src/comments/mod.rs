@@ -334,6 +334,9 @@ pub enum CommentError {
     /// A claim with nothing to match on.
     #[error("name the workspace, client session or change to take an instruction for")]
     ClaimScopeRequired,
+    /// A webhook channel claim without a comment id (R3.46).
+    #[error("a claim with channel webhook must name comment_id")]
+    ClaimIdRequired,
     /// Too many comments on the change.
     #[error("the change has {max} comments already")]
     TooManyComments {
@@ -494,6 +497,7 @@ impl Classify for CommentError {
             | Self::CeilingsRequired
             | Self::StateRequired
             | Self::HelpRequired
+            | Self::ClaimIdRequired
             | Self::InvalidConflict { .. } => ErrorKind::InvalidArgument,
             Self::NotFound { .. } | Self::AssignmentNotFound { .. } => ErrorKind::NotFound,
             Self::NotAnInstruction { .. }
@@ -558,6 +562,7 @@ impl CommentError {
                 ],
             ),
             Self::ClaimScopeRequired => (reason::CLAIM_SCOPE_REQUIRED, Vec::new()),
+            Self::ClaimIdRequired => (reason::CLAIM_ID_REQUIRED, Vec::new()),
             Self::FinalChange { change, state } => (
                 reason::CHANGE_FINAL,
                 vec![("change_id", change.clone()), ("state", state.clone())],
@@ -643,6 +648,10 @@ impl Advise for CommentError {
             )),
             Self::ClaimScopeRequired => Some(Advice::hint(
                 "Run it in the session's workspace, or name its client session or the change.",
+            )),
+            Self::ClaimIdRequired => Some(Advice::run(
+                "A runner claims the instruction its webhook named, by id.",
+                ["reef", "comment", "next", "--id", "<id>", "--webhook"],
             )),
             Self::TooManyInstructions { .. } => Some(Advice::hint(
                 "Finish or cancel some of the unfinished instructions first.",
@@ -1068,6 +1077,7 @@ async fn record(
             rows.push(row);
         }
     }
+    state.webhooks.after_events(state, repo, &rows);
     Ok((op_id, rows))
 }
 
@@ -1844,7 +1854,7 @@ pub struct ClaimRequest {
     pub take: bool,
     /// Start it.
     pub start: bool,
-    /// `cli`, `hook`, `mcp` or `sdk`.
+    /// `cli`, `hook`, `mcp`, `sdk` or `webhook`.
     pub channel: &'static str,
     /// The call's agent, marked with its remote token.
     pub agent: Option<String>,
@@ -1870,6 +1880,9 @@ pub async fn claim(
     reason = "the scope, the match, the remote rule, then the record"
 )]
 async fn claim_inner(state: &AppState, request: ClaimRequest) -> Result<MoveOutcome, CommentError> {
+    if request.channel == "webhook" && request.comment_id.trim().is_empty() {
+        return Err(CommentError::ClaimIdRequired);
+    }
     let client_session = request.client_session.trim().to_owned();
     if client_session.is_empty() && request.workspace.is_none() && request.change.trim().is_empty()
     {
