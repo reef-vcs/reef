@@ -6,11 +6,12 @@
 #
 #   scripts/sign-linux-packages.sh <dist>
 #
-# With LINUX_SIGNING_KEY set (a publish, or a release_key workflow_dispatch), the key is imported
-# from stdin and its fingerprint must equal LINUX_SIGNING_KEY_ID and the committed
-# packaging/linux/reef-release.asc, whose contents are copied to <dist>/reef-release.asc. Without
-# it (pull requests and ordinary dry runs), a throwaway RSA 4096 key is generated and exported to
-# <dist>/reef-release.asc; nothing it signs is ever published.
+# With RELEASE_KEY=true (a publish, or a release_key workflow_dispatch), all three of
+# LINUX_SIGNING_KEY, LINUX_SIGNING_PASSPHRASE and LINUX_SIGNING_KEY_ID are required before anything
+# is signed; the key is imported from stdin and its fingerprint must equal LINUX_SIGNING_KEY_ID and
+# the committed packaging/linux/reef-release.asc, whose contents are copied to
+# <dist>/reef-release.asc. Without it (pull requests and ordinary dry runs), a throwaway RSA 4096
+# key is generated and exported to <dist>/reef-release.asc; nothing it signs is ever published.
 #
 # Never run with `set -x`: the key and passphrase live in the environment.
 
@@ -20,6 +21,26 @@ dist_arg=${1:?usage: $0 <dist>}
 dist=$(cd "$dist_arg" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 public_key="$root/packaging/linux/reef-release.asc"
+
+release_key=${RELEASE_KEY:-false}
+case "$release_key" in
+    true | 1) release_key=true ;;
+    false | 0) release_key=false ;;
+    *)
+        echo "error: RELEASE_KEY must be true or false, not '$release_key'" >&2
+        exit 1
+        ;;
+esac
+if [[ "$release_key" == true ]]; then
+    missing=()
+    [[ -z "${LINUX_SIGNING_KEY:-}" ]] && missing+=(LINUX_SIGNING_KEY)
+    [[ -z "${LINUX_SIGNING_PASSPHRASE:-}" ]] && missing+=(LINUX_SIGNING_PASSPHRASE)
+    [[ -z "${LINUX_SIGNING_KEY_ID:-}" ]] && missing+=(LINUX_SIGNING_KEY_ID)
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo "error: RELEASE_KEY=true requires ${missing[*]}; refusing to sign with a throwaway key" >&2
+        exit 1
+    fi
+fi
 
 : "${RUNNER_TEMP:?RUNNER_TEMP must be set to a scratch directory}"
 GNUPGHOME=$(mktemp -d "$RUNNER_TEMP/gnupg.XXXXXX")

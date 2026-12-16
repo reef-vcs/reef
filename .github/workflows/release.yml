@@ -32,8 +32,12 @@ on:
       - scripts/**
       - shell/tauri.conf.json
       - shell/linux/**
+      - shell/Cargo.toml
+      - shell/Cargo.lock
+      - shell/src/**
       - shell/package.json
       - shell/package-lock.json
+      - crates/reef-shell/**
       - crates/reef-vcs/build.rs
       - crates/reef-web/build.rs
       - crates/reef-web/placeholder/**
@@ -132,16 +136,20 @@ jobs:
           echo "reef $version, publish: $publish"
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "publish=$publish" >>"$GITHUB_OUTPUT"
-      # A publish needs the Linux signing key and its committed public half before any build
-      # (R3.41, S-427); a dry run signs with a throwaway key unless `release_key` asks for the real
-      # one.
+      # A publish or a release_key dry run needs all three Linux signing secrets and the committed
+      # public half before any build (R3.41, S-427); every other dry run signs with a throwaway key.
       - name: Linux signing key
-        if: steps.version.outputs.publish == 'true'
+        if: steps.version.outputs.publish == 'true' || inputs.release_key
         env:
+          PUBLISH: ${{ steps.version.outputs.publish }}
           HAS_LINUX_KEY: ${{ secrets.LINUX_SIGNING_KEY != '' && secrets.LINUX_SIGNING_PASSPHRASE != '' && secrets.LINUX_SIGNING_KEY_ID != '' }}
         run: |
           if [[ "$HAS_LINUX_KEY" != true || ! -f packaging/linux/reef-release.asc ]]; then
-            echo "::error::publishing needs the Linux signing key; see R3.41's Operator setup"
+            if [[ "$PUBLISH" == true ]]; then
+              echo "::error::publishing needs the Linux signing key; see R3.41's Operator setup"
+            else
+              echo "::error::the release_key dry run needs the Linux signing key; see R3.41's Operator setup"
+            fi
             exit 1
           fi
 
@@ -381,6 +389,7 @@ jobs:
           [[ "$(ls ./*-schema.json ./*-api.binpb | wc -l)" -eq 2 ]]
       - name: Sign packages and checksums
         env:
+          RELEASE_KEY: ${{ needs.check-version.outputs.publish == 'true' || inputs.release_key }}
           LINUX_SIGNING_KEY: ${{ (needs.check-version.outputs.publish == 'true' || inputs.release_key) && secrets.LINUX_SIGNING_KEY || '' }}
           LINUX_SIGNING_PASSPHRASE: ${{ (needs.check-version.outputs.publish == 'true' || inputs.release_key) && secrets.LINUX_SIGNING_PASSPHRASE || '' }}
           LINUX_SIGNING_KEY_ID: ${{ (needs.check-version.outputs.publish == 'true' || inputs.release_key) && secrets.LINUX_SIGNING_KEY_ID || '' }}
