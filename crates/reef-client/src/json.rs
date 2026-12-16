@@ -87,6 +87,24 @@ pub fn clock_of(text: &str) -> Option<String> {
     (digits(hour) && digits(minute)).then(|| format!("{hour}:{minute}"))
 }
 
+/// The time of day an RFC 3339 timestamp names, `18:49:07` (UTC), with
+/// seconds: for a runner's attempt times (R3.46). `None` for other text.
+pub fn clock_seconds_of(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once('T')?;
+    let time = rest.get(0..8)?;
+    let bytes = time.as_bytes();
+    (bytes.get(2) == Some(&b':')
+        && bytes.get(5) == Some(&b':')
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if index == 2 || index == 5 {
+                *byte == b':'
+            } else {
+                byte.is_ascii_digit()
+            }
+        }))
+    .then(|| time.to_owned())
+}
+
 /// A `google.protobuf.Timestamp` as Unix milliseconds.
 pub fn millis_of(time: &prost_types::Timestamp) -> i64 {
     time.seconds
@@ -1276,6 +1294,42 @@ pub struct Status {
     pub pushes_attention: Option<u32>,
     /// The web UI's listener (#346); `null` from an older daemon.
     pub web_ui: Option<WebUiStatus>,
+    /// The `[[webhooks]]` entries (R3.46); empty over the remote listener or
+    /// from a daemon before it.
+    pub webhooks: Vec<WebhookEndpoint>,
+}
+
+/// A `[[webhooks]]` entry and how its deliveries go (R3.46).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WebhookEndpoint {
+    /// The entry's name.
+    pub name: String,
+    /// `scheme://host[:port]`: never the URL's path or query.
+    pub address: String,
+    /// Deliveries waiting for an attempt.
+    pub waiting: u32,
+    /// The latest attempt's HTTP status; 0 for none.
+    pub last_status: u32,
+    /// The latest attempt's error; `null` for none.
+    pub last_error: Option<String>,
+    /// When the latest attempt ran; `null` for none.
+    pub last_attempt_at: Option<String>,
+    /// Whether it is asked for quotes.
+    pub quote: bool,
+}
+
+impl From<&v1::WebhookEndpoint> for WebhookEndpoint {
+    fn from(endpoint: &v1::WebhookEndpoint) -> Self {
+        Self {
+            name: endpoint.name.clone(),
+            address: endpoint.address.clone(),
+            waiting: endpoint.waiting,
+            last_status: endpoint.last_status,
+            last_error: text(&endpoint.last_error),
+            last_attempt_at: endpoint.last_attempt_at.as_ref().map(rfc3339),
+            quote: endpoint.quote,
+        }
+    }
 }
 
 /// The machine-wide build limit, as `daemon status` prints it (#271).
@@ -1615,6 +1669,7 @@ impl From<&v1::GetDaemonStatusResponse> for Status {
             disk: status.disk.as_deref().map(DiskStatus::from),
             pushes_attention: (status.pushes_attention > 0).then_some(status.pushes_attention),
             web_ui: status.web_ui.as_ref().map(WebUiStatus::from),
+            webhooks: status.webhooks.iter().map(WebhookEndpoint::from).collect(),
         }
     }
 }
@@ -1647,6 +1702,7 @@ impl From<&reef_api::v0::StatusResponse> for Status {
             disk: None,
             pushes_attention: None,
             web_ui: None,
+            webhooks: Vec::new(),
         }
     }
 }

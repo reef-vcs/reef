@@ -45,7 +45,7 @@ impl Daemon for V0DaemonService {
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        let status = daemon_status(&self.state, false).await?;
+        let status = daemon_status(&self.state, false, false).await?;
         Ok(Response::new(StatusResponse {
             version: status.version,
             pid: status.pid,

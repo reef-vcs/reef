@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 75;
+pub const API_REVISION: u32 = 76;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -285,6 +285,9 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.40 (pull request 3): PushService, GetPushStatus, SubscribePush,
     // UnsubscribePush, PushDelivery and PushSubscription.
     "ca020816af0b037802287668f895b671150d7ff4fee0242b9cf5ec382b8a16a4",
+    // R3.46: DeliveryChannel.WEBHOOK, WebhookState, WebhookDelivery,
+    // Instruction.webhook, WebhookEndpoint, GetDaemonStatusResponse.webhooks.
+    "1e9c8f2536d173768cb36fbd325511c7aa21755a45eb37421063cf7d6df74bdf",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -1089,6 +1092,8 @@ pub mod error {
     /// `ClaimInstruction` naming no workspace, client session or change
     /// (R3.12).
     pub const CLAIM_SCOPE_REQUIRED: &str = "CLAIM_SCOPE_REQUIRED";
+    /// `ClaimInstruction` with channel WEBHOOK and no `comment_id` (R3.46).
+    pub const CLAIM_ID_REQUIRED: &str = "CLAIM_ID_REQUIRED";
     /// A change with 1,000 comments already (R3.12). Metadata: `max`.
     pub const TOO_MANY_COMMENTS: &str = "TOO_MANY_COMMENTS";
     /// A change with 16 unfinished instructions, or a session with 64

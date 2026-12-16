@@ -36,6 +36,7 @@ impl DaemonStatusService {
 pub(crate) async fn daemon_status(
     state: &AppState,
     skip_backends: bool,
+    socket_only: bool,
 ) -> Result<GetDaemonStatusResponse, Status> {
     let paths = &state.config.paths;
     let repositories = state.db.repositories().map_err(status)?.len();
@@ -111,6 +112,11 @@ pub(crate) async fn daemon_status(
                 .pushes_needing_attention(since)
                 .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
         },
+        webhooks: if socket_only {
+            state.webhooks.statuses(state)
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -120,9 +126,14 @@ impl DaemonService for DaemonStatusService {
         &self,
         request: Request<GetDaemonStatusRequest>,
     ) -> Result<Response<GetDaemonStatusResponse>, Status> {
+        let socket_only = request
+            .extensions()
+            .get::<crate::remote::Caller>()
+            .is_none()
+            && super::web_of(&request).is_none();
         let skip_backends = request.into_inner().skip_backends;
         Ok(Response::new(
-            daemon_status(&self.state, skip_backends).await?,
+            daemon_status(&self.state, skip_backends, socket_only).await?,
         ))
     }
 

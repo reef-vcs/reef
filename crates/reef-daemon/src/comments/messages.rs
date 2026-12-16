@@ -7,7 +7,7 @@ use reef_lib::jj::oplog::OpEntry;
 
 use super::help::{HelpInput, HelpState, Reason};
 use super::{Estimate, Kind, State};
-use crate::db::CommentRow;
+use crate::db::{CommentRow, WebhookDeliveryRow};
 use crate::lifecycle::messages::actor_message;
 use crate::model::Timestamp;
 use crate::service::convert::timestamp;
@@ -111,6 +111,7 @@ pub fn channel_of(value: i32) -> &'static str {
         Ok(v1::DeliveryChannel::Cli) => "cli",
         Ok(v1::DeliveryChannel::Hook) => "hook",
         Ok(v1::DeliveryChannel::Mcp) => "mcp",
+        Ok(v1::DeliveryChannel::Webhook) => "webhook",
         _ => "sdk",
     }
 }
@@ -146,6 +147,7 @@ fn channel_message(text: &str) -> v1::DeliveryChannel {
         "hook" => v1::DeliveryChannel::Hook,
         "mcp" => v1::DeliveryChannel::Mcp,
         "sdk" => v1::DeliveryChannel::Sdk,
+        "webhook" => v1::DeliveryChannel::Webhook,
         _ => v1::DeliveryChannel::Unspecified,
     }
 }
@@ -181,6 +183,31 @@ pub fn estimate_message(json: &str) -> v1::InstructionEstimate {
     }
 }
 
+fn webhook_state_message(text: &str) -> v1::WebhookState {
+    match text {
+        "waiting" => v1::WebhookState::Waiting,
+        "sent" => v1::WebhookState::Sent,
+        "gave_up" => v1::WebhookState::GaveUp,
+        "skipped" => v1::WebhookState::Skipped,
+        _ => v1::WebhookState::Unspecified,
+    }
+}
+
+/// A delivery as a message.
+pub fn webhook_message(row: &WebhookDeliveryRow) -> v1::WebhookDelivery {
+    v1::WebhookDelivery {
+        endpoint: row.endpoint.clone(),
+        state: webhook_state_message(&row.state).into(),
+        webhook_id: row.id.clone(),
+        attempts: row.attempts,
+        last_status: row.last_status.map_or(0, u32::from),
+        last_error: row.last_error.clone().unwrap_or_default(),
+        created_at: Some(timestamp(row.created_at)),
+        next_attempt_at: row.next_attempt_at.map(timestamp),
+        sent_at: row.sent_at.map(timestamp),
+    }
+}
+
 /// A committed comment as a message; `last_seen` is its target's client
 /// session's, `outdated` whether its anchored file changed since, and
 /// `conflict_moved` whether a help request's conflict id is no longer its
@@ -190,6 +217,7 @@ pub fn comment_message(
     last_seen: Option<Timestamp>,
     outdated: bool,
     conflict_moved: bool,
+    webhook: Option<&WebhookDeliveryRow>,
 ) -> v1::Comment {
     let anchor = row.path.as_ref().map(|path| v1::CommentAnchor {
         path: path.clone(),
@@ -229,6 +257,7 @@ pub fn comment_message(
         delivered_at: columns.delivered_at.map(timestamp),
         started_at: columns.started_at.map(timestamp),
         finished_at: columns.finished_at.map(timestamp),
+        webhook: webhook.map(webhook_message),
     });
     let help = row.help.as_ref().map(|columns| v1::HelpRequest {
         state: column_help_state(&columns.state).into(),

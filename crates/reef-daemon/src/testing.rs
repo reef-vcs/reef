@@ -374,3 +374,51 @@ pub mod push {
             .map_err(|error| error.to_string())
     }
 }
+
+/// The webhook sender's test surface (R3.46). The sender's module is the
+/// crate's, so a test reaches it here: a transport whose resolver and roots
+/// it chooses, a way to make waiting rows due without sleeping, and a view
+/// of the delivery rows and passes.
+pub mod webhooks {
+    use std::sync::Arc;
+
+    use super::push::TestTransport;
+    use crate::AppState;
+    use crate::db::WebhookDeliveryRow;
+    use crate::outbound::transport_for_test;
+
+    /// Sends every attempt through `transport`.
+    pub fn set_transport(state: &Arc<AppState>, transport: TestTransport) {
+        state.webhooks.set_transport(transport_for_test(
+            transport.resolver,
+            transport.roots,
+            transport.allow_private,
+            transport.port,
+        ));
+    }
+
+    /// Wakes the sender.
+    pub fn wake(state: &Arc<AppState>) {
+        state.webhooks.wake();
+    }
+
+    /// Makes every waiting row due now and wakes the sender: retries are
+    /// driven by this, never by sleeping out the schedule.
+    pub fn make_due(state: &Arc<AppState>) {
+        if let Err(error) = state.db.make_webhook_deliveries_due() {
+            tracing::warn!(error = %reef_lib::error::ErrorChain(&error), "cannot make webhook deliveries due");
+        }
+        state.webhooks.wake();
+    }
+
+    /// Every delivery row, oldest first.
+    pub fn deliveries(state: &Arc<AppState>) -> Vec<WebhookDeliveryRow> {
+        state.db.all_webhook_deliveries().unwrap_or_default()
+    }
+
+    /// How many passes the sender has made: a test that says an idle sender
+    /// costs nothing reads this before and after.
+    pub fn passes(state: &Arc<AppState>) -> u64 {
+        state.webhooks.passes()
+    }
+}

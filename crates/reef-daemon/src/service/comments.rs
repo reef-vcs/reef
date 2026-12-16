@@ -131,6 +131,11 @@ pub(super) async fn messages(
             }
         }
     }
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    let deliveries = state
+        .db
+        .webhook_deliveries_for(target.repo.id, &ids)
+        .unwrap_or_default();
     rows.iter()
         .enumerate()
         .map(|(index, row)| {
@@ -143,7 +148,13 @@ pub(super) async fn messages(
                         state.db.client_session_last_seen(session).ok().flatten()
                     })
                 });
-            comment_message(row, last_seen, outdated[index], moved[index])
+            comment_message(
+                row,
+                last_seen,
+                outdated[index],
+                moved[index],
+                deliveries.get(&row.id),
+            )
         })
         .collect()
 }

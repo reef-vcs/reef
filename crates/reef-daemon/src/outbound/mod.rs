@@ -32,10 +32,6 @@ pub(crate) enum Hosts {
     Push,
     /// The one host a `[[webhooks]]` URL names: the operator wrote it in
     /// `config.toml`.
-    #[allow(
-        dead_code,
-        reason = "the webhook policy is tested here and delivery uses it in the next release (R3.46 PR 2)"
-    )]
     Webhook,
 }
 
@@ -57,10 +53,6 @@ impl Policy {
 
     /// A webhook entry's policy: its URL's host, and private and
     /// carrier-grade NAT addresses only when `allow_private`.
-    #[allow(
-        dead_code,
-        reason = "the webhook policy is tested here and delivery uses it in the next release (R3.46 PR 2)"
-    )]
     pub(crate) const fn webhook(allow_private: bool) -> Policy {
         Policy {
             hosts: Hosts::Webhook,
@@ -435,6 +427,17 @@ fn under(host: &str, base: &str) -> bool {
 pub(crate) fn check_webhook_url(url: &str) -> Result<(), Refused> {
     let parts = split(url)?;
     check_webhook_parts(&parts)
+}
+
+/// `scheme://host[:port]`, never the URL's path or query: what logs and
+/// daemon status show of a `[[webhooks]]` entry.
+pub(crate) fn webhook_address(url: &str) -> Result<String, Refused> {
+    let parts = split(url)?;
+    Ok(format!(
+        "{}://{}",
+        parts.scheme.as_str(),
+        parts.host_header()
+    ))
 }
 
 /// The webhook policy's checks on a URL that need no lookup: `http` only

@@ -18,6 +18,8 @@ mod common;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicUsize};
 use std::time::Duration;
 
 use assert_cmd::Command;
@@ -6333,7 +6335,7 @@ async fn rebase_cli() {
 }
 
 /// Opens `root` at its head with jj-lib.
-fn load_repo(root: &Path) -> std::sync::Arc<jj_lib::repo::ReadonlyRepo> {
+fn load_repo(root: &Path) -> Arc<jj_lib::repo::ReadonlyRepo> {
     use jj_lib::default_backend_factories::{
         default_backend_factories, default_working_copy_factories,
     };
@@ -6853,4 +6855,332 @@ async fn intent_escalation_cli() {
     );
     assert!(shown.contains("allowed by a person"), "{shown}");
     assert!(!shown.contains("waiting for a person"), "{shown}");
+}
+
+/// A plain HTTP runner for the webhook CLI tests (R3.46): answers `status`
+/// and counts requests.
+struct WebhookRunner {
+    addr: std::net::SocketAddr,
+    status: Arc<AtomicU16>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl WebhookRunner {
+    async fn start(status: u16) -> WebhookRunner {
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = Arc::new(AtomicU16::new(status));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (answer, count) = (Arc::clone(&status), Arc::clone(&requests));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                count.fetch_add(1, Ordering::Relaxed);
+                let answer = Arc::clone(&answer);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut raw = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    let mut head_end = None;
+                    let mut length = 0;
+                    while head_end.is_none() {
+                        let n = match tcp.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buffer[..n]);
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = Some(at);
+                            let head = String::from_utf8_lossy(&raw[..at]);
+                            for line in head.lines() {
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    let at = head_end.unwrap();
+                    while raw.len() < at + 4 + length {
+                        match tcp.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let code = answer.load(Ordering::Relaxed);
+                    let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+                    let _ = tcp.write_all(reply.as_bytes()).await;
+                    let _ = tcp.shutdown().await;
+                });
+            }
+        });
+        WebhookRunner {
+            addr,
+            status,
+            requests,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/hook", self.addr.port())
+    }
+
+    fn set_status(&self, status: u16) {
+        use std::sync::atomic::Ordering;
+        self.status.store(status, Ordering::Relaxed);
+    }
+
+    fn count(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.requests.load(Ordering::Relaxed)
+    }
+}
+
+fn webhook_secret() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runner.secret");
+    std::fs::write(&path, "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, path)
+}
+
+async fn webhook_daemon(url: &str, secret: &Path, delay: Duration) -> (TestDaemon, SyntheticRepo) {
+    let entry = reef_daemon::config::WebhookEntry {
+        name: "runner".to_owned(),
+        url: url.to_owned(),
+        secret_file: secret.to_owned(),
+        repos: Vec::new(),
+        harnesses: Vec::new(),
+        quote: false,
+        delay,
+        allow_private: false,
+    };
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, move |config| {
+        no_automatic_snapshots(config);
+        config.file.webhooks.push(entry);
+    })
+    .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    (daemon, repo)
+}
+
+fn delivery_row(daemon: &TestDaemon, id: &str) -> Option<reef_daemon::db::WebhookDeliveryRow> {
+    reef_daemon::testing::webhooks::deliveries(daemon.handle.state())
+        .into_iter()
+        .find(|row| row.comment_id == id)
+}
+
+async fn wait_delivery(
+    daemon: &TestDaemon,
+    id: &str,
+    what: &str,
+    ready: impl Fn(&reef_daemon::db::WebhookDeliveryRow) -> bool,
+) -> reef_daemon::db::WebhookDeliveryRow {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(row) = delivery_row(daemon, id)
+            && ready(&row)
+        {
+            return row;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn add_and_confirm(daemon: &TestDaemon, dir: &Path, text: &str) -> String {
+    let added = ok(
+        daemon,
+        dir,
+        &["-o", "json", "comment", "add", "--instruction", "-m", text],
+    )
+    .await;
+    let id = added["comment"]["id"].as_str().unwrap().to_owned();
+    ok(daemon, dir, &["-o", "json", "comment", "confirm", &id]).await;
+    id
+}
+
+/// R3.46 test 47: a runner claims the instruction its webhook named by id.
+#[tokio::test(flavor = "multi_thread")]
+async fn comment_next_by_id_over_webhook() {
+    let (daemon, repo) = fixture().await;
+    let workspace = create(&daemon, &repo).await;
+    let dir = path(&workspace);
+    let id = add_and_confirm(&daemon, &dir, "by webhook").await;
+    let claimed = ok(
+        &daemon,
+        &dir,
+        &["-o", "json", "comment", "next", "--id", &id, "--webhook"],
+    )
+    .await;
+    assert_eq!(claimed["comment"]["id"], id, "{claimed}");
+    assert_eq!(
+        claimed["comment"]["instruction"]["channel"], "webhook",
+        "{claimed}"
+    );
+    assert_eq!(
+        claimed["comment"]["instruction"]["state"], "delivered",
+        "{claimed}"
+    );
+    assert!(
+        claimed["frame"]
+            .as_str()
+            .is_some_and(|frame| frame.contains("by webhook")),
+        "{claimed}"
+    );
+
+    let again = run_in(
+        &daemon,
+        &dir,
+        &["-o", "json", "comment", "next", "--id", &id, "--webhook"],
+    )
+    .await;
+    again.clone().assert().success();
+    let value: Value = serde_json::from_str(&stdout(&again)).unwrap();
+    assert!(value["comment"].is_null(), "{value}");
+    assert_eq!(
+        stderr(&again).trim(),
+        format!("reef: instruction {id} was taken already, or is not pending; nothing to run")
+    );
+
+    let usage = run_in(&daemon, &dir, &["comment", "next", "--webhook"]).await;
+    assert_eq!(usage.status.code(), Some(2), "{}", stderr(&usage));
+    assert!(stderr(&usage).contains("--id"), "{}", stderr(&usage));
+}
+
+/// R3.46 test 48: `reef comment show` prints each webhook state's line, and
+/// its JSON and brief JSON carry the delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn comment_show_prints_the_webhook() {
+    let runner = WebhookRunner::start(503).await;
+    let (_secrets, secret) = webhook_secret();
+    let (daemon, repo) = webhook_daemon(&runner.url(), &secret, Duration::from_hours(1)).await;
+    let workspace = create(&daemon, &repo).await;
+    let dir = path(&workspace);
+    let state = daemon.handle.state();
+
+    // Waiting before the first attempt.
+    let waiting = add_and_confirm(&daemon, &dir, "waiting").await;
+    let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &waiting]).await);
+    assert!(
+        shown.contains("webhook:") && shown.contains("waiting for runner (first attempt at "),
+        "{shown}"
+    );
+
+    // Waiting after an attempt answered 503.
+    reef_daemon::testing::webhooks::make_due(state);
+    wait_delivery(&daemon, &waiting, "attempt 503", |row| {
+        row.attempts == 1 && row.last_status == Some(503)
+    })
+    .await;
+    let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &waiting]).await);
+    assert!(
+        shown.contains("webhook:")
+            && shown.contains("waiting for runner (attempt 1 answered 503; next at "),
+        "{shown}"
+    );
+
+    // Sent.
+    runner.set_status(200);
+    let sent = add_and_confirm(&daemon, &dir, "sent").await;
+    reef_daemon::testing::webhooks::make_due(state);
+    wait_delivery(&daemon, &sent, "sent", |row| row.state == "sent").await;
+    let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &sent]).await);
+    assert!(
+        shown.contains("webhook:") && shown.contains("sent to runner at "),
+        "{shown}"
+    );
+    let full = ok(&daemon, &dir, &["-o", "json", "comment", "show", &sent]).await;
+    let webhook = &full["comment"]["instruction"]["webhook"];
+    assert_eq!(webhook["endpoint"], "runner", "{full}");
+    assert_eq!(webhook["state"], "sent", "{full}");
+    assert_eq!(webhook["last_status"], 200, "{full}");
+    assert!(
+        webhook["webhook_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("msg_")),
+        "{full}"
+    );
+    assert!(webhook["sent_at"].is_string(), "{full}");
+    let brief = ok(&daemon, &dir, &["-o", "brief", "comment", "show", &sent]).await;
+    assert_eq!(brief["webhook"], "sent", "{brief}");
+
+    // Gave up after seven attempts.
+    runner.set_status(500);
+    let gave_up = add_and_confirm(&daemon, &dir, "gave up").await;
+    reef_daemon::testing::webhooks::make_due(state);
+    for attempt in 1..=7_u32 {
+        wait_delivery(&daemon, &gave_up, "seven attempts", |row| {
+            row.attempts == attempt
+        })
+        .await;
+        if attempt < 7 {
+            reef_daemon::testing::webhooks::make_due(state);
+        }
+    }
+    wait_delivery(&daemon, &gave_up, "gave up", |row| row.state == "gave_up").await;
+    let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &gave_up]).await);
+    assert!(
+        shown.contains("webhook:") && shown.contains("gave up on runner after 7 attempts ("),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("a session takes it with reef comment next"),
+        "{shown}"
+    );
+
+    // Skipped when a session claims first.
+    let skipped = add_and_confirm(&daemon, &dir, "skipped").await;
+    daemon
+        .client
+        .claim_instruction(v1::ClaimInstructionRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            comment_id: skipped.clone(),
+            channel: v1::DeliveryChannel::Hook.into(),
+            ..v1::ClaimInstructionRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_delivery(&daemon, &skipped, "skipped", |row| row.state == "skipped").await;
+    let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &skipped]).await);
+    assert!(
+        shown.contains("webhook:") && shown.contains("skipped (taken (channel "),
+        "{shown}"
+    );
+    assert!(runner.count() >= 8, "attempts reached the runner");
+}
+
+/// R3.46 test 49: `reef daemon status` prints each endpoint in text and
+/// JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_status_prints_webhooks() {
+    let runner = WebhookRunner::start(200).await;
+    let (_secrets, secret) = webhook_secret();
+    let (daemon, repo) = webhook_daemon(&runner.url(), &secret, Duration::ZERO).await;
+    let workspace = create(&daemon, &repo).await;
+    let dir = path(&workspace);
+    let id = add_and_confirm(&daemon, &dir, "status").await;
+    wait_delivery(&daemon, &id, "sent", |row| row.state == "sent").await;
+    let root = repo.root.clone();
+    let status = ok(&daemon, &root, &["-o", "json", "daemon", "status"]).await;
+    assert_eq!(status["webhooks"].as_array().unwrap().len(), 1, "{status}");
+    let endpoint = &status["webhooks"][0];
+    assert_eq!(endpoint["name"], "runner", "{status}");
+    let address = format!("http://127.0.0.1:{}", runner.addr.port());
+    assert_eq!(endpoint["address"], address, "{status}");
+    assert_eq!(endpoint["waiting"], 0, "{status}");
+    assert_eq!(endpoint["last_status"], 200, "{status}");
+    assert!(!endpoint["address"].as_str().unwrap().contains("/hook"));
+    assert!(endpoint["last_attempt_at"].is_string(), "{status}");
+    let shown = stdout(&run_in(&daemon, &root, &["-o", "text", "daemon", "status"]).await);
+    assert!(
+        shown.contains(&format!("runner {address}: 0 waiting, last 200 at ")),
+        "{shown}"
+    );
+    assert!(shown.contains("webhook"), "{shown}");
 }

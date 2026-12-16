@@ -601,6 +601,23 @@ async fn outputs_match_their_schemas() {
         .await;
     let third = text(&written["comment"]["id"]);
     script.both(&c_dir, &["comment", "cancel", &third]).await;
+    // R3.46: a runner claims the instruction a webhook named by id.
+    let written = script
+        .json(
+            &c_dir,
+            &["comment", "add", "--instruction", "-m", "by webhook"],
+        )
+        .await;
+    let by_webhook = text(&written["comment"]["id"]);
+    script
+        .json(&c_dir, &["comment", "confirm", &by_webhook])
+        .await;
+    script
+        .both(
+            &c_dir,
+            &["comment", "next", "--id", &by_webhook, "--webhook"],
+        )
+        .await;
     // Help requests (R3.32): asked once per session, answered from outside
     // the asking workspace (from inside, it would answer itself), listed,
     // and withdrawn; a second withdrawal records nothing.
