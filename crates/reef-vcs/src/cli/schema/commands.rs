@@ -91,6 +91,7 @@ pub(crate) const REQUIRES: &[(&[&str], &str, &[&str])] = &[
     (&["comment", "add"], "max_agent_time", &["confirm"]),
     (&["comment", "add"], "max_check_time", &["confirm"]),
     (&["comment", "add"], "old", &["path"]),
+    (&["comment", "next"], "webhook", &["id"]),
     (&["diff"], "call_sites", &["symbols", "expand"]),
     (&["diff"], "source", &["symbols", "expand"]),
     (&["diff"], "test_policy", &["tests"]),
