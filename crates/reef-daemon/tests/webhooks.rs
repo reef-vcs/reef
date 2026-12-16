@@ -841,9 +841,14 @@ async fn seven_attempts_then_pull() {
     let row = wait_delivery(&daemon, &comment.id, "attempt 1", |row| row.attempts == 1).await;
     let webhook_id = row.id.clone();
     for attempt in 2..=7_u32 {
-        webhooks::make_due(daemon.handle.state());
-        wait_delivery(&daemon, &comment.id, "the next attempt", |row| {
-            row.attempts == attempt
+        // Keep marking the row due until the attempt starts: a wake while the
+        // prior attempt is still in flight is overwritten by its finish.
+        until("the next attempt", || {
+            if delivery(&daemon, &comment.id).is_some_and(|row| row.attempts == attempt) {
+                return true;
+            }
+            webhooks::make_due(daemon.handle.state());
+            false
         })
         .await;
     }
@@ -1230,7 +1235,7 @@ async fn a_rotated_secret_signs_twice_without_a_restart() {
     let (comment, _, _) = instruction_on(client, &repo, "rotated").await;
     confirm(client, &repo.id, &comment.id).await;
     wait_delivery(&daemon, &comment.id, "first attempt", |row| {
-        row.attempts == 1
+        row.attempts == 1 && row.last_status == Some(503)
     })
     .await;
     until("first request", || runner.count() == 1).await;
