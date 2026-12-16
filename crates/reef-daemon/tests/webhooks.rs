@@ -80,6 +80,7 @@ struct Runner {
     retry_after: AtomicU16,
     location: Mutex<Option<String>>,
     delay_ms: AtomicU16,
+    body: Mutex<Vec<u8>>,
     seen: Mutex<Vec<Seen>>,
     roots: Option<Arc<rustls::ClientConfig>>,
     sni: Arc<Mutex<Vec<String>>>,
@@ -94,6 +95,7 @@ impl Runner {
             retry_after: AtomicU16::new(0),
             location: Mutex::new(None),
             delay_ms: AtomicU16::new(0),
+            body: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
             roots: None,
             sni: Arc::new(Mutex::new(Vec::new())),
@@ -132,6 +134,14 @@ impl Runner {
         *self.location.lock().unwrap() = location.map(str::to_owned);
     }
 
+    fn set_delay(&self, millis: u16) {
+        self.delay_ms.store(millis, Ordering::Relaxed);
+    }
+
+    fn set_body(&self, body: impl Into<Vec<u8>>) {
+        *self.body.lock().unwrap() = body.into();
+    }
+
     async fn answer<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S, request: Seen) {
         self.seen.lock().unwrap().push(request);
         let delay = self.delay_ms.load(Ordering::Relaxed);
@@ -141,7 +151,8 @@ impl Runner {
         let status = self.status.load(Ordering::Relaxed);
         let retry = self.retry_after.load(Ordering::Relaxed);
         let location = self.location.lock().unwrap().clone();
-        let mut head = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n");
+        let body = self.body.lock().unwrap().clone();
+        let mut head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n", body.len());
         if retry > 0 {
             let _ = write!(head, "Retry-After: {retry}\r\n");
         }
@@ -150,6 +161,7 @@ impl Runner {
         }
         head.push_str("\r\n");
         let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
         let _ = stream.shutdown().await;
     }
 }
@@ -365,6 +377,18 @@ async fn one_entry(url: &str, secret: &Path) -> (TestDaemon, SyntheticRepo) {
     let entry = entry("runner", url, secret);
     daemon_with(move |config| config.file.webhooks.push(entry)).await
 }
+
+/// One entry that asks for quotes; its deliveries wait an hour so only
+/// quote requests reach the runner in these tests.
+async fn one_quote_entry(url: &str, secret: &Path) -> (TestDaemon, SyntheticRepo) {
+    let mut entry = entry("runner", url, secret);
+    entry.quote = true;
+    entry.delay = Duration::from_hours(1);
+    daemon_with(move |config| config.file.webhooks.push(entry)).await
+}
+
+const QUOTE_BODY: &str =
+    r#"{"input_tokens":52000,"output_tokens":4000,"amount":"0.31","currency":"USD"}"#;
 
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -808,10 +832,12 @@ async fn the_webhook_id_survives_a_restart() {
     let first_timestamp: i64 = first.header("webhook-timestamp").unwrap().parse().unwrap();
 
     let stopped = daemon.stop_keeping().await;
-    let daemon = stopped.start().await;
-    // The attempt's header timestamp is later than the first one's.
+    // Wait before the restart, so a due row at start cannot be tried
+    // against the runner's old 503 before the status is changed, and the
+    // attempt's header timestamp is later than the first one's.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     runner.set_status(200);
+    let daemon = stopped.start().await;
     webhooks::make_due(daemon.handle.state());
     wait_delivery(&daemon, &comment.id, "second attempt sent", |row| {
         row.state == "sent" && row.attempts == 2
@@ -1568,4 +1594,427 @@ async fn start_gives_up_deliveries_for_a_removed_endpoint_while_another_remains(
     assert_eq!(kept.state, "waiting");
     assert_eq!(kept.next_attempt_at, Some(later));
     assert_eq!(runner.count(), 0);
+}
+
+// 61.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quote_fills_the_estimate() {
+    let runner = plain_runner().await;
+    runner.set_body(QUOTE_BODY);
+    let secrets = secret(&[&OLD_SECRET]);
+    let (daemon, repo) = one_quote_entry(&runner.url(), &secrets.path).await;
+    let client = &daemon.client;
+    let (_workspace, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let comment = add_instruction(client, &repo.id, &commit, "TEXT-MARKER quoted").await;
+    let instruction = comment.instruction.as_ref().unwrap();
+    let estimate = instruction.estimate.as_ref().unwrap();
+    let reported = estimate.reported.as_ref().expect("a quote");
+    assert_eq!(reported.input_tokens, 52000);
+    assert_eq!(reported.output_tokens, 4000);
+    assert_eq!(reported.amount, "0.31");
+    assert_eq!(reported.currency, "USD");
+    assert_eq!(reported.source, "webhook:runner");
+    assert!(
+        !estimate
+            .unknown
+            .iter()
+            .any(|line| line == reef_daemon::comments::TOKENS_UNKNOWN),
+        "{:?}",
+        estimate.unknown
+    );
+
+    let stored = client
+        .get_comment(GetCommentRequest {
+            repo: repo.id.clone(),
+            id: comment.id.clone(),
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    let stored_estimate = stored
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap();
+    assert_eq!(stored_estimate.digest, estimate.digest);
+    assert_eq!(stored_estimate.reported.as_ref(), Some(reported));
+
+    assert_eq!(runner.count(), 1);
+    let seen = &runner.requests()[0];
+    assert_eq!(seen.method, "POST");
+    assert_eq!(seen.path, "/hook");
+    assert_eq!(seen.header("content-type"), Some("application/json"));
+    assert!(
+        seen.header("user-agent")
+            .is_some_and(|agent| agent.starts_with("reef/")),
+        "{seen:?}"
+    );
+    let id = seen.header("webhook-id").unwrap();
+    assert!(is_webhook_id(id), "{id}");
+    let timestamp: i64 = seen.header("webhook-timestamp").unwrap().parse().unwrap();
+    let now = Timestamp::now().0 / 1000;
+    assert!((now - timestamp).abs() <= 5, "{now} vs {timestamp}");
+    assert!(verify(seen, &OLD_SECRET), "signature");
+    let body = seen.json();
+    assert_eq!(body["type"], "instruction.quote");
+    assert_eq!(body["data"]["instruction"]["id"], comment.id);
+    assert!(body["data"].get("claim").is_none(), "{body}");
+    assert!(
+        !String::from_utf8_lossy(&seen.body).contains("TEXT-MARKER"),
+        "the quote carries no text"
+    );
+}
+
+// 62.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_or_slow_quote_is_no_quote() {
+    let runner = plain_runner().await;
+    let secrets = secret(&[&OLD_SECRET]);
+    let (daemon, repo) = one_quote_entry(&runner.url(), &secrets.path).await;
+    let client = &daemon.client;
+
+    // A 503.
+    runner.set_status(503);
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let comment = add_instruction(client, &repo.id, &commit, "503").await;
+    let estimate = comment
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap();
+    assert!(estimate.reported.is_none());
+    assert!(
+        estimate
+            .unknown
+            .iter()
+            .any(|line| line == "the runner runner gave no quote: status 503"),
+        "{:?}",
+        estimate.unknown
+    );
+
+    // A 2xx that is not a quote.
+    runner.set_status(200);
+    runner.set_body(r#"{"answer":"later"}"#);
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let comment = add_instruction(client, &repo.id, &commit, "not a quote").await;
+    let estimate = comment
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap();
+    assert!(estimate.reported.is_none());
+    assert!(
+        estimate
+            .unknown
+            .iter()
+            .any(|line| line == "the runner runner gave no quote: the answer is not a quote"),
+        "{:?}",
+        estimate.unknown
+    );
+
+    // An answer held past the 5 s timeout.
+    runner.set_body(QUOTE_BODY);
+    runner.set_delay(6_000);
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let started = std::time::Instant::now();
+    let comment = add_instruction(client, &repo.id, &commit, "slow").await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "the slow quote took {elapsed:?}"
+    );
+    runner.set_delay(0);
+    let estimate = comment
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap();
+    assert!(estimate.reported.is_none());
+    assert!(
+        estimate
+            .unknown
+            .iter()
+            .any(|line| line == "the runner runner gave no quote: no answer within 5 s"),
+        "{:?}",
+        estimate.unknown
+    );
+}
+
+// 63.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quote_never_holds_the_comment_lock() {
+    let runner = plain_runner().await;
+    let secrets = secret(&[&OLD_SECRET]);
+    let (daemon, repo) = one_quote_entry(&runner.url(), &secrets.path).await;
+    let client = &daemon.client;
+
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let first = add_instruction(client, &repo.id, &commit, "claim me").await;
+    confirm(client, &repo.id, &first.id).await;
+
+    runner.set_delay(4_000);
+    runner.set_body(QUOTE_BODY);
+    let before = runner.count();
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let creating = {
+        let client = client.clone();
+        let repo_id = repo.id.clone();
+        let commit = commit.clone();
+        tokio::spawn(async move {
+            client
+                .create_comment(CreateCommentRequest {
+                    repo: repo_id,
+                    revision: commit,
+                    kind: CommentKind::Instruction.into(),
+                    text: "held quote".into(),
+                    ..CreateCommentRequest::default()
+                })
+                .await
+                .unwrap()
+        })
+    };
+    until("the quote request", || runner.count() == before + 1).await;
+    let started = std::time::Instant::now();
+    let claimed = client
+        .claim_instruction(ClaimInstructionRequest {
+            repo: repo.id.clone(),
+            comment_id: first.id.clone(),
+            client_session: SESSION.into(),
+            channel: DeliveryChannel::Cli.into(),
+            ..ClaimInstructionRequest::default()
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "a claim waited {elapsed:?} for another instruction's quote"
+    );
+    assert_eq!(
+        claimed.instruction.as_ref().unwrap().state(),
+        InstructionState::Delivered
+    );
+    let response = creating.await.unwrap();
+    assert_eq!(
+        response
+            .comment
+            .unwrap()
+            .instruction
+            .unwrap()
+            .estimate
+            .unwrap()
+            .reported
+            .unwrap()
+            .input_tokens,
+        52000
+    );
+    runner.set_delay(0);
+}
+
+// 64.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_quote_without_a_person_to_read_it() {
+    let runner = plain_runner().await;
+    runner.set_body(QUOTE_BODY);
+    let secrets = secret(&[&OLD_SECRET]);
+    let (daemon, repo) = one_quote_entry(&runner.url(), &secrets.path).await;
+    let client = &daemon.client;
+
+    // A one-call confirm within ceilings is written pending.
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let confirmed = client
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            revision: commit.clone(),
+            kind: CommentKind::Instruction.into(),
+            text: "one call".into(),
+            confirm: true,
+            ceilings: Some(v1::InstructionCeilings {
+                max_check_wall_ms: 1_000,
+                max_agent_wall_ms: 0,
+                allow_unknown: true,
+            }),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    let instruction = confirmed.instruction.as_ref().unwrap();
+    assert_eq!(instruction.state(), InstructionState::Pending);
+    assert!(instruction.estimate.as_ref().unwrap().reported.is_none());
+    assert_eq!(runner.count(), 0, "a one-call confirm asks no quote");
+
+    // An answer is written pending.
+    let (workspace, commit) = prepared(client, &repo, "asker", HARNESS).await;
+    let asked = client
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            revision: commit.clone(),
+            kind: CommentKind::HelpRequest.into(),
+            text: "Which?".into(),
+            help: Some(HelpInput {
+                reason: HelpReason::Decision.into(),
+                tried: "read docs".into(),
+                question: "TOML or YAML?".into(),
+                conflict: String::new(),
+                while_blocked: false,
+            }),
+            client_session: "asker-session".into(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    let answer = client
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            revision: commit.clone(),
+            reply_to: asked.id.clone(),
+            kind: CommentKind::Instruction.into(),
+            text: "Use TOML.".into(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    let instruction = answer.instruction.as_ref().unwrap();
+    assert_eq!(instruction.state(), InstructionState::Pending);
+    assert!(instruction.estimate.as_ref().unwrap().reported.is_none());
+    assert_eq!(runner.count(), 0, "an answer asks no quote");
+
+    // An entry with quote = false asks nothing.
+    let quiet = plain_runner().await;
+    let secrets = secret(&[&OLD_SECRET]);
+    let mut entry = entry("runner", &quiet.url(), &secrets.path);
+    entry.delay = Duration::from_hours(1);
+    let (daemon, repo) = daemon_with(move |config| config.file.webhooks.push(entry)).await;
+    let client = &daemon.client;
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    let comment = add_instruction(client, &repo.id, &commit, "quiet").await;
+    let estimate = comment
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap();
+    assert!(estimate.reported.is_none());
+    assert!(
+        estimate
+            .unknown
+            .iter()
+            .any(|line| line == reef_daemon::comments::TOKENS_UNKNOWN),
+        "{:?}",
+        estimate.unknown
+    );
+    assert_eq!(quiet.count(), 0, "quote = false sends no quote request");
+}
+
+// 65.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirm_during_the_quote_keeps_the_estimate_it_saw() {
+    let runner = plain_runner().await;
+    let secrets = secret(&[&OLD_SECRET]);
+    let (daemon, repo) = one_quote_entry(&runner.url(), &secrets.path).await;
+    let client = &daemon.client;
+    let (_, commit) = prepared(client, &repo, SESSION, HARNESS).await;
+    runner.set_delay(2_000);
+    runner.set_body(QUOTE_BODY);
+    let creating = {
+        let client = client.clone();
+        let repo_id = repo.id.clone();
+        let commit = commit.clone();
+        tokio::spawn(async move {
+            client
+                .create_comment(CreateCommentRequest {
+                    repo: repo_id,
+                    revision: commit,
+                    kind: CommentKind::Instruction.into(),
+                    text: "confirm meanwhile".into(),
+                    ..CreateCommentRequest::default()
+                })
+                .await
+                .unwrap()
+        })
+    };
+    until("the quote request", || runner.count() == 1).await;
+    let listed = client
+        .list_comments(
+            ListCommentsRequest {
+                repo: repo.id.clone(),
+                ..ListCommentsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let pending = listed
+        .items
+        .iter()
+        .find(|item| item.text == "confirm meanwhile")
+        .expect("the instruction is written");
+    let original = pending
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap()
+        .clone();
+    let id = pending.id.clone();
+    let confirmed = confirm(client, &repo.id, &id).await;
+    assert_eq!(
+        confirmed.instruction.as_ref().unwrap().state(),
+        InstructionState::Pending
+    );
+    let response = creating.await.unwrap();
+    let returned = response.comment.unwrap();
+    let returned_estimate = returned
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap();
+    assert!(returned_estimate.reported.is_none(), "the quote is dropped");
+    assert_eq!(returned_estimate.digest, original.digest);
+    let stored = client
+        .get_comment(GetCommentRequest {
+            repo: repo.id.clone(),
+            id,
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    assert_eq!(
+        stored.instruction.as_ref().unwrap().state(),
+        InstructionState::Pending
+    );
+    let stored_estimate = stored
+        .instruction
+        .as_ref()
+        .unwrap()
+        .estimate
+        .as_ref()
+        .unwrap();
+    assert!(stored_estimate.reported.is_none());
+    assert_eq!(stored_estimate.digest, original.digest);
+    assert_eq!(stored_estimate.unknown, original.unknown);
+    runner.set_delay(0);
 }

@@ -1,6 +1,7 @@
-//! The `instruction.pending` message (R3.46, ADR 0120): ids, counts and
-//! names, never the instruction's text, its anchor, its help text or the
-//! estimate's other parts. The runner gets the text from its claim.
+//! The `instruction.pending` and `instruction.quote` messages (R3.46,
+//! ADR 0120): ids, counts and names, never the instruction's text, its
+//! anchor, its help text or the estimate's other parts. The runner gets the
+//! text from its claim.
 
 use reef_api::v1;
 use serde::Serialize;
@@ -10,6 +11,8 @@ use crate::model::{RepositoryRecord, WorkspaceRecord};
 
 /// The message type for a pending instruction.
 const INSTRUCTION_PENDING: &str = "instruction.pending";
+/// The message type asking a runner for a quote.
+const INSTRUCTION_QUOTE: &str = "instruction.quote";
 
 /// A message over [`MAX_PAYLOAD`].
 #[derive(Debug, thiserror::Error)]
@@ -31,7 +34,8 @@ struct Data<'a> {
     repo: Repo,
     change: Change<'a>,
     target: Target<'a>,
-    claim: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -100,6 +104,36 @@ pub(crate) fn instruction_pending(
     repo: &RepositoryRecord,
     workspace: Option<&WorkspaceRecord>,
 ) -> Result<Vec<u8>, TooLong> {
+    message(
+        INSTRUCTION_PENDING,
+        endpoint,
+        comment,
+        repo,
+        workspace,
+        true,
+    )
+}
+
+/// The message asking `endpoint` for a quote for `comment` (an instruction
+/// awaiting confirmation): the pending message's payload without `claim`
+/// and with the creation time.
+pub(crate) fn instruction_quote(
+    endpoint: &str,
+    comment: &v1::Comment,
+    repo: &RepositoryRecord,
+    workspace: Option<&WorkspaceRecord>,
+) -> Result<Vec<u8>, TooLong> {
+    message(INSTRUCTION_QUOTE, endpoint, comment, repo, workspace, false)
+}
+
+fn message(
+    kind: &str,
+    endpoint: &str,
+    comment: &v1::Comment,
+    repo: &RepositoryRecord,
+    workspace: Option<&WorkspaceRecord>,
+    with_claim: bool,
+) -> Result<Vec<u8>, TooLong> {
     let instruction = comment.instruction.as_ref();
     let target = instruction.and_then(|instruction| instruction.target.as_ref());
     let timestamp = instruction
@@ -107,27 +141,30 @@ pub(crate) fn instruction_pending(
         .or(comment.created_at.as_ref())
         .map_or_else(String::new, reef_client::json::rfc3339);
     let root = repo.root.display().to_string();
-    let mut claim: Vec<String> = vec![
-        "reef".to_owned(),
-        "comment".to_owned(),
-        "next".to_owned(),
-        "--repo".to_owned(),
-        root.clone(),
-        "--id".to_owned(),
-        comment.id.clone(),
-        "--webhook".to_owned(),
-    ];
     let client_session = target
         .map(|target| target.client_session.as_str())
         .and_then(non_empty);
-    if let Some(session) = client_session {
-        claim.push("--client-session".to_owned());
-        claim.push(session.to_owned());
-    } else {
-        claim.push("--take".to_owned());
-        claim.push("--change".to_owned());
-        claim.push(comment.change_id.clone());
-    }
+    let claim = with_claim.then(|| {
+        let mut claim: Vec<String> = vec![
+            "reef".to_owned(),
+            "comment".to_owned(),
+            "next".to_owned(),
+            "--repo".to_owned(),
+            root.clone(),
+            "--id".to_owned(),
+            comment.id.clone(),
+            "--webhook".to_owned(),
+        ];
+        if let Some(session) = client_session {
+            claim.push("--client-session".to_owned());
+            claim.push(session.to_owned());
+        } else {
+            claim.push("--take".to_owned());
+            claim.push("--change".to_owned());
+            claim.push(comment.change_id.clone());
+        }
+        claim
+    });
     let workspace_id = target
         .map(|target| target.workspace_id.as_str())
         .and_then(non_empty);
@@ -142,7 +179,7 @@ pub(crate) fn instruction_pending(
         .and_then(|estimate| non_empty(&estimate.model));
     let author = comment.author.as_ref();
     let payload = Envelope {
-        kind: INSTRUCTION_PENDING,
+        kind,
         timestamp,
         data: Data {
             endpoint,

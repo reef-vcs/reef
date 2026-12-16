@@ -6,6 +6,7 @@
 //! retries survive restarts.
 
 pub(crate) mod payload;
+pub(crate) mod quote;
 pub(crate) mod schedule;
 pub(crate) mod sign;
 
@@ -52,8 +53,7 @@ pub(crate) const RECONCILE_WINDOW: Duration = Duration::from_hours(1);
 const RECONCILE_LIMIT: usize = 500;
 /// The most due rows one pass takes.
 pub(crate) const DUE_BATCH: usize = 64;
-/// How long a quote may take (PR 3).
-#[allow(dead_code, reason = "the quote is PR 3 of R3.46")]
+/// How long a quote may take.
 pub(crate) const QUOTE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a committed comment event asks of delivery (R3.46, d1).
@@ -274,6 +274,48 @@ impl Webhooks {
             .as_ref()
             .and_then(|columns| columns.target_harness.as_deref());
         self.select(&record, harness).cloned()
+    }
+
+    /// Whether any `[[webhooks]]` entry is configured.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Asks the matching entry for a quote when it sets `quote`, for an
+    /// instruction awaiting confirmation; `None` when no entry matched, it
+    /// does not quote, or the quote could not be attempted.
+    pub(crate) async fn quote(
+        &self,
+        state: &AppState,
+        repo: RepoId,
+        comment: &CommentRow,
+    ) -> Option<(String, quote::Reply)> {
+        let record = state.db.repository(repo).ok()?;
+        let harness = comment.instruction.as_ref()?.target_harness.as_deref();
+        let entry = self.select(&record, harness)?;
+        if !entry.quote {
+            return None;
+        }
+        let last_seen = comment
+            .instruction
+            .as_ref()
+            .and_then(|columns| columns.target_client_session.as_deref())
+            .and_then(|session| state.db.client_session_last_seen(session).ok().flatten());
+        let message =
+            crate::comments::messages::comment_message(comment, last_seen, false, false, None);
+        let workspace = comment
+            .instruction
+            .as_ref()
+            .and_then(|columns| columns.target_workspace_id.as_deref())
+            .and_then(|id| id.parse::<WorkspaceId>().ok())
+            .and_then(|id| state.db.workspace(id).ok())
+            .filter(|workspace| workspace.repo_id == repo);
+        let body =
+            payload::instruction_quote(&entry.name, &message, &record, workspace.as_ref()).ok()?;
+        let transport = self.transport();
+        let timestamp = Timestamp::now().0.div_euclid(1000);
+        let reply = quote::ask(entry, &transport, &body, timestamp).await?;
+        Some((entry.name.clone(), reply))
     }
 
     /// The seam at the end of `comments::record`: enqueues for an
@@ -703,17 +745,7 @@ async fn deliver(
         }
     };
     let timestamp = now.0.div_euclid(1000);
-    let signature = sign::signature(&secrets, &row.id, timestamp, &body);
-    let headers = vec![
-        ("content-type".to_owned(), "application/json".to_owned()),
-        (
-            "user-agent".to_owned(),
-            format!("reef/{}", env!("CARGO_PKG_VERSION")),
-        ),
-        ("webhook-id".to_owned(), row.id.clone()),
-        ("webhook-timestamp".to_owned(), timestamp.to_string()),
-        ("webhook-signature".to_owned(), signature),
-    ];
+    let headers = signed_headers(&secrets, &row.id, timestamp, &body);
     let answer = outbound::post(&target, &headers, &body, &transport, outbound::TIMEOUT).await;
     match answer {
         Ok(answer) => match schedule::verdict(answer.status) {
@@ -750,6 +782,26 @@ async fn deliver(
             retry_or_give_up(attempt, retry_at, None, Some(format!("no answer: {error}")))
         }
     }
+}
+
+/// The signed headers every message carries (section 4).
+fn signed_headers(
+    secrets: &[sign::Secret],
+    id: &str,
+    timestamp: i64,
+    body: &[u8],
+) -> Vec<(String, String)> {
+    let signature = sign::signature(secrets, id, timestamp, body);
+    vec![
+        ("content-type".to_owned(), "application/json".to_owned()),
+        (
+            "user-agent".to_owned(),
+            format!("reef/{}", env!("CARGO_PKG_VERSION")),
+        ),
+        ("webhook-id".to_owned(), id.to_owned()),
+        ("webhook-timestamp".to_owned(), timestamp.to_string()),
+        ("webhook-signature".to_owned(), signature),
+    ]
 }
 
 #[cfg(test)]
