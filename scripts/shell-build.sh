@@ -4,14 +4,16 @@
 #   scripts/shell-build.sh debug               a debug Reef.app on macOS, or the debug .deb and
 #                                              .rpm on Linux; it starts an installed reef
 #   scripts/shell-build.sh release <bin-dir> <target>
-#                                              Reef.app and its .dmg for <target>, with
-#                                              <bin-dir>'s reef and reef-daemon inside
+#                                              Reef.app and its .dmg on macOS, or the .deb and .rpm
+#                                              on Linux, for <target>, with <bin-dir>'s reef and
+#                                              reef-daemon inside
 #
 # Signing: a debug build signs with APPLE_SIGNING_IDENTITY, else the keychain's first "Apple
 # Development" identity, else ad hoc. macOS keeps an app's notification permission across builds
 # only for a signature with a team; an ad-hoc app is pinned to its exact code (ADR 0093). A release
-# build is ad hoc. It builds into $CARGO_TARGET_DIR/shell (or target/shell) and prints the bundle's
-# directory.
+# build is ad hoc. The Linux packages are unsigned here; the release workflow signs them in its
+# checksums job (R3.41), and this script never sets TAURI_SIGNING_RPM_KEY. It builds into
+# $CARGO_TARGET_DIR/shell (or target/shell) and prints the bundle's directory.
 
 set -euo pipefail
 
@@ -69,10 +71,22 @@ case "$mode" in
         config="$target_dir/release.conf.json"
         printf '{"version": "%s", "bundle": {"externalBin": ["binaries/reef", "binaries/reef-daemon"]}}\n' \
             "$("$root/scripts/version.sh")" >"$config"
-        export APPLE_SIGNING_IDENTITY=-
-        (cd "$root/shell" && CARGO_TARGET_DIR=$target_dir "${tauri[@]}" build \
-            --target "$triple" --config "$config" --bundles app,dmg -- --locked >&2)
-        check_ats "$target_dir/$triple/release/bundle/macos"
+        case "$(uname -s)" in
+            Darwin)
+                export APPLE_SIGNING_IDENTITY=-
+                (cd "$root/shell" && CARGO_TARGET_DIR=$target_dir "${tauri[@]}" build \
+                    --target "$triple" --config "$config" --bundles app,dmg -- --locked >&2)
+                check_ats "$target_dir/$triple/release/bundle/macos"
+                ;;
+            Linux)
+                (cd "$root/shell" && CARGO_TARGET_DIR=$target_dir "${tauri[@]}" build \
+                    --target "$triple" --config "$config" --bundles deb,rpm -- --locked >&2)
+                ;;
+            *)
+                echo "the desktop app builds on macOS and Linux" >&2
+                exit 2
+                ;;
+        esac
         echo "$target_dir/$triple/release/bundle"
         ;;
     *)
