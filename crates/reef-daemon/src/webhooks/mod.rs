@@ -11,6 +11,7 @@ pub(crate) mod sign;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+#[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
