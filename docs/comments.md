@@ -32,7 +32,7 @@ Every write (a comment, and each move of an instruction) is an operation of kind
 | --- | --- | --- |
 | `awaiting_confirmation` | Written, with its estimate; nothing delivered | `reef comment add --instruction` |
 | `pending` | Confirmed; waiting for its session | `reef comment confirm`, or `add --confirm` within ceilings; `reef comment release` hands a delivered one back (the request names `delivered` as the state it expects, so a confirmation sent again never hands a taken one out twice) |
-| `delivered` | A client took it for a session | `reef comment next`, a hook, `reef mcp` |
+| `delivered` | A client took it for a session | `reef comment next`, a hook, `reef mcp`, a runner a webhook woke (channel `webhook`) |
 | `running` | The session said it started | `reef comment start`, or taken with `reef comment next --start`. Hooks and `reef mcp` take it as `delivered`, so one cut off before it reached the model can be released |
 | `done` | Finished | `reef comment done`, or the change proposed again after the instruction was delivered (cause `reproposed`) |
 | `failed` | Could not be done | `reef comment fail -m WHY`, or running for 7 days untouched (cause `expired`) |
@@ -50,7 +50,7 @@ When an instruction is written, Reef resolves its **target**:
 
 The target is a **client session**, the harness's own session id, because that is what resumes; a Reef workspace's session ends when the workspace is released, and the harness's usually outlives it. A claim takes the oldest pending instruction whose target is the caller's client session (from the harness's environment, `--client-session`, or `REEF_CLIENT_SESSION`), or whose target declared none and is the caller's workspace. `reef comment next --take --change REV` takes one meant for another session on that change, and the instruction says `taken`.
 
-Reef cannot tell whether a harness session is still running. `target.last_seen_at` is the latest of the client session's declarations, provenance records and claims, and nothing more.
+Reef cannot tell whether a harness session is still running. `target.last_seen_at` is the latest of the client session's declarations, provenance records and claims, and nothing more. A claim records how it came: its channel is `cli`, `hook`, `mcp`, `sdk` or `webhook`.
 
 When a session takes an instruction, the Reef client that took it declares the text's SHA-256 as the instruction of every active workspace of that client session, so the provenance records of the work it does name the instruction ([provenance](provenance.md)). A client of the API does the same with `DeclareProvenance`.
 
@@ -75,6 +75,7 @@ Confirming is a second call, so a person or a program sees the estimate first. `
 - **`reef mcp`.** `wait_for_operations` with kind `comment` on your change returns, besides the operations, `instructions`: each one for the server's client session that the wait saw confirmed, taken and framed. Reading the log with `list_operations` takes nothing.
 - **`reef comment next`.** Takes the next instruction for this session, with `--wait DURATION` following the operation stream until one is confirmed. `--start` starts it.
 - **The API.** `CommentService.ClaimInstruction`, which never blocks; wait on `SubscribeOperations` filtered to kind `comment`.
+- **A runner a webhook woke** ([webhooks.md](webhooks.md)): it claims by id with `reef comment next --id … --webhook`, then resumes or restarts the session.
 
 Every one hands the model the same frame:
 
@@ -86,7 +87,7 @@ rename parse_all to parse
 When done, propose the change again (reef propose), or run reef comment fail cmt_8f3a0c2d91e4b675 -m WHY.
 ```
 
-**When the session has ended**, the instruction stays pending until it is taken, cancelled or expires. Any agent asked to pick it up runs `reef comment next --take --change <change>`. Restarting a session that has ended is a runner's job; R3.46's webhooks will wake one.
+**When the session has ended**, the instruction stays pending until it is taken, cancelled or expires. Any agent asked to pick it up runs `reef comment next --take --change <change>`. A [runner](webhooks.md) configured in `[[webhooks]]` is told, and can restart it.
 
 **The daemon's own instructions.** On a destination that lands automatically ([landing](landing.md#automatic-landing)), when a change comes back for a reason its author can fix (a check failed, it conflicts, it changed after it was proposed), the daemon writes one instruction to the session that proposed it: author `reef-landing`, actor `daemon`, no identity, already `pending` (there is no estimate to confirm: it sends an agent back to its own proposal). Its text is a fixed template with ids, the reason and the policy's check names, never a check's output (S-228). At most one per change, commit and text, and none while one of the daemon's is unfinished on the change (S-229).
 
@@ -126,5 +127,4 @@ reef comment answer cmt_5d1e0a93c2b74f18 -m "Keep parse"              # the answ
 
 ## What later tickets add
 
-- **R3.46**: webhooks that push confirmed instructions to a runner the operator controls, and a runner's report of tokens and price into the estimate.
 - **R3.20**: compute budgets in policy, which may read stored estimates.

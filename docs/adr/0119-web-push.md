@@ -4,6 +4,7 @@
 - Date: 2026-12-13
 - Ticket: R3.40, pull request 3 ([brief](../dev-tickets/phase-3/R3.40-phone-web-app.md))
 - Builds on: [0093](0093-the-desktop-shell-and-raised-items.md) (the raise ledger), [0095](0095-paired-devices.md) (a paired device and its page), [0091](0091-watching-the-inbox.md) (one board for every viewer), [0049](0049-remote-listener.md) (the remote listener)
+- Extended by [0120](0120-instruction-webhooks.md): the webhook policy of the guard.
 
 ## Context
 
