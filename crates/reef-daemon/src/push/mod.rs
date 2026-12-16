@@ -499,7 +499,14 @@ impl Push {
                 format!("reef/{}", env!("CARGO_PKG_VERSION")),
             ),
         ];
-        let answer = outbound::post(&target, &headers, &body.bytes, &transport).await;
+        let answer = outbound::post(
+            &target,
+            &headers,
+            &body.bytes,
+            &transport,
+            outbound::TIMEOUT,
+        )
+        .await;
         let now = Timestamp::now();
         match answer {
             Ok(answer) => {

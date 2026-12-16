@@ -205,7 +205,27 @@ pub const KEYS: &[(&str, &[&str])] = &[
         "build",
         &["limit", "jobs", "nice", "make_jobserver", "cargo_config"],
     ),
+    (
+        "webhooks",
+        &[
+            "name",
+            "url",
+            "secret_file",
+            "repos",
+            "harnesses",
+            "quote",
+            "delay",
+            "allow_private",
+        ],
+    ),
 ];
+
+/// At most this many `[[webhooks]]` entries (R3.46).
+const MAX_WEBHOOKS: usize = 8;
+/// A webhook entry's longest `delay` (R3.46).
+const MAX_WEBHOOK_DELAY: Duration = Duration::from_hours(1);
+/// A webhook entry's longest harness name, in bytes (R3.46).
+const MAX_HARNESS_BYTES: usize = 64;
 
 /// The metadata database's file name in the state directory.
 pub const DB_FILE: &str = "reef.sqlite3";
@@ -240,6 +260,34 @@ pub struct Paths {
     /// The daemon's issuing authority key, `<state>/identity` (R3.03): never
     /// in a backup.
     pub identity: PathBuf,
+}
+
+/// One `[[webhooks]]` entry (R3.46, ADR 0120).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookEntry {
+    /// The entry's name, `[a-z0-9][a-z0-9-]{0,31}`, unique among entries.
+    pub name: String,
+    /// Where the daemon posts: `https`, or `http` to a loopback host.
+    pub url: String,
+    /// The signing secret file: absolute, `0600` or stricter, `whsec_` lines.
+    pub secret_file: PathBuf,
+    /// Repository ids (16 hex) or registered roots; empty: every repository.
+    #[serde(default)]
+    pub repos: Vec<String>,
+    /// The target's declared harness; empty: any, and none.
+    #[serde(default)]
+    pub harnesses: Vec<String>,
+    /// Ask this runner for a quote before confirmation (PR 3).
+    #[serde(default)]
+    pub quote: bool,
+    /// Wait before the first attempt: 0s to 1h.
+    #[serde(default, with = "duration")]
+    pub delay: Duration,
+    /// Admit private and carrier-grade NAT addresses (never link-local or
+    /// cloud metadata).
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 /// `config.toml` as written, every absent key at its default. The `Option`
@@ -304,6 +352,8 @@ pub struct FileConfig {
     pub overlaps: OverlapsSection,
     /// `[build]` (#271).
     pub build: BuildSection,
+    /// `[[webhooks]]` (R3.46): runners told of pending instructions.
+    pub webhooks: Vec<WebhookEntry>,
 }
 
 /// `[daemon]`: where the daemon listens and records its pid.
@@ -2107,6 +2157,56 @@ impl Config {
                 let _ = writeln!(out, "{key} = {value}  # source: {source}");
             }
         }
+        let source = self
+            .sources
+            .get("webhooks")
+            .copied()
+            .unwrap_or(Source::Default);
+        for entry in &self.file.webhooks {
+            let _ = write!(out, "\n[[webhooks]]\n");
+            let values = [
+                ("name", toml::Value::String(entry.name.clone()).to_string()),
+                ("url", toml::Value::String(entry.url.clone()).to_string()),
+                (
+                    "secret_file",
+                    toml::Value::String(entry.secret_file.to_string_lossy().into_owned())
+                        .to_string(),
+                ),
+                (
+                    "repos",
+                    toml::Value::Array(
+                        entry
+                            .repos
+                            .iter()
+                            .cloned()
+                            .map(toml::Value::String)
+                            .collect(),
+                    )
+                    .to_string(),
+                ),
+                (
+                    "harnesses",
+                    toml::Value::Array(
+                        entry
+                            .harnesses
+                            .iter()
+                            .cloned()
+                            .map(toml::Value::String)
+                            .collect(),
+                    )
+                    .to_string(),
+                ),
+                ("quote", entry.quote.to_string()),
+                (
+                    "delay",
+                    toml::Value::String(format_duration(entry.delay)).to_string(),
+                ),
+                ("allow_private", entry.allow_private.to_string()),
+            ];
+            for (key, value) in values {
+                let _ = writeln!(out, "{key} = {value}  # source: {source}");
+            }
+        }
         out
     }
 
@@ -2436,11 +2536,16 @@ fn parse_file(path: &Path, text: &str) -> Result<(FileConfig, BTreeSet<String>),
             },
         }
     })?;
-    let keys = table
-        .iter()
-        .filter_map(|(section, value)| Some((section, value.as_table()?)))
-        .flat_map(|(section, keys)| keys.keys().map(move |key| format!("{section}.{key}")))
-        .collect();
+    let mut keys = BTreeSet::new();
+    for (section, value) in &table {
+        if let Some(entries) = value.as_table() {
+            for key in entries.keys() {
+                keys.insert(format!("{section}.{key}"));
+            }
+        } else if value.is_array() {
+            keys.insert(section.clone());
+        }
+    }
     Ok((file, keys))
 }
 
@@ -2455,11 +2560,27 @@ fn unknown_key(table: &toml::Table, name: &str) -> String {
         };
     }
     for (section, value) in table {
-        if let (Some(keys), Some(entries)) = (known(section), value.as_table())
-            && entries.contains_key(name)
-            && !keys.contains(&name)
-        {
-            return format!("{section}.{name}");
+        let Some(keys) = known(section) else {
+            continue;
+        };
+        if keys.contains(&name) {
+            continue;
+        }
+        match value {
+            toml::Value::Table(entries) if entries.contains_key(name) => {
+                return format!("{section}.{name}");
+            }
+            toml::Value::Array(entries) => {
+                for (index, entry) in entries.iter().enumerate() {
+                    if entry
+                        .as_table()
+                        .is_some_and(|entries| entries.contains_key(name))
+                    {
+                        return format!("{section}[{index}].{name}");
+                    }
+                }
+            }
+            _ => {}
         }
     }
     name.to_owned()
@@ -2567,6 +2688,87 @@ fn retention_ok(retention: Duration) -> bool {
         || (Duration::from_hours(24)..=Duration::from_hours(10 * 365 * 24)).contains(&retention)
 }
 
+/// Whether `name` is a webhook entry's name: `[a-z0-9][a-z0-9-]{0,31}`.
+fn webhook_name_ok(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    name.len() <= 32
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// The `[[webhooks]]` rules of [`validate`]: each entry holds, or names its
+/// key and why not.
+fn validate_webhooks(webhooks: &[WebhookEntry], path: &Path) -> Result<(), ConfigError> {
+    let invalid = |key: String, reason: String| ConfigError::Invalid {
+        path: path.to_owned(),
+        key,
+        reason,
+    };
+    if webhooks.len() > MAX_WEBHOOKS {
+        return Err(invalid(
+            "webhooks".to_owned(),
+            format!("at most {MAX_WEBHOOKS} entries"),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, entry) in webhooks.iter().enumerate() {
+        let key = |name: &str| format!("webhooks[{index}].{name}");
+        if !webhook_name_ok(&entry.name) {
+            return Err(invalid(
+                key("name"),
+                format!("{:?} must match [a-z0-9][a-z0-9-]{{0,31}}", entry.name),
+            ));
+        }
+        if !names.insert(entry.name.as_str()) {
+            return Err(invalid(key("name"), "must be unique".to_owned()));
+        }
+        if let Err(refused) = crate::outbound::check_webhook_url(&entry.url) {
+            return Err(invalid(
+                key("url"),
+                format!("the URL was refused ({})", refused.check()),
+            ));
+        }
+        if !entry.secret_file.is_absolute() {
+            return Err(invalid(
+                key("secret_file"),
+                format!("{} must be an absolute path", entry.secret_file.display()),
+            ));
+        }
+        if entry.delay > MAX_WEBHOOK_DELAY {
+            return Err(invalid(
+                key("delay"),
+                format!("must be at most {}", format_duration(MAX_WEBHOOK_DELAY)),
+            ));
+        }
+        if entry.repos.iter().any(String::is_empty) {
+            return Err(invalid(
+                key("repos"),
+                "must not contain an empty string".to_owned(),
+            ));
+        }
+        if entry.harnesses.iter().any(String::is_empty) {
+            return Err(invalid(
+                key("harnesses"),
+                "must not contain an empty string".to_owned(),
+            ));
+        }
+        if let Some(long) = entry
+            .harnesses
+            .iter()
+            .find(|harness| harness.len() > MAX_HARNESS_BYTES)
+        {
+            return Err(invalid(
+                key("harnesses"),
+                format!("{long:?} is over {MAX_HARNESS_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The rules values must keep beyond their types.
 #[expect(clippy::too_many_lines, reason = "one row per bound")]
 fn validate(file: &FileConfig, path: &Path) -> Result<(), ConfigError> {
@@ -2595,6 +2797,7 @@ fn validate(file: &FileConfig, path: &Path) -> Result<(), ConfigError> {
             reason: "must not be empty".to_owned(),
         });
     }
+    validate_webhooks(&file.webhooks, path)?;
     let rules = lease_rules(lease).into_iter().chain([
         (
             watcher.debounce < watcher.fallback_interval,

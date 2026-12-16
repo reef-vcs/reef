@@ -57,8 +57,10 @@ fn show_prints_loadable_toml_with_sources() {
     let config: FileConfig = toml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     assert_eq!(config.lease.default.as_secs(), 30 * 60);
     let keys: Vec<_> = text.lines().filter(|line| line.contains(" = ")).collect();
+    // No `[[webhooks]]` table is printed when the file has no entry.
     let expected: usize = reef_daemon::config::KEYS
         .iter()
+        .filter(|(section, _)| *section != "webhooks")
         .map(|(_, keys)| keys.len())
         .sum();
     assert_eq!(keys.len(), expected, "{text}");
@@ -172,4 +174,51 @@ fn missing_named_config_exits_3() {
     assert_eq!(output.status.code(), Some(3));
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(text.contains(&missing.display().to_string()), "{text}");
+}
+
+// Test 16.
+#[test]
+fn config_show_prints_webhooks() {
+    let tmp = state_dir();
+    let text = concat!(
+        "[[webhooks]]\n",
+        "name = \"runner\"\n",
+        "url = \"http://127.0.0.1:8787/reef\"\n",
+        "secret_file = \"/Users/alice/.config/reef/runner.secret\"\n",
+        "delay = \"2m\"\n",
+        "[[webhooks]]\n",
+        "name = \"backup\"\n",
+        "url = \"https://runner.example.com/hook\"\n",
+        "secret_file = \"/Users/alice/.config/reef/backup.secret\"\n",
+        "repos = [\"a3dda866c7e8f343\"]\n",
+        "harnesses = [\"claude-code\"]\n",
+        "quote = true\n",
+        "allow_private = true\n",
+    );
+    std::fs::write(tmp.path().join("config.toml"), text).unwrap();
+    let shown = stdout(&reef(tmp.path(), &["config", "show"], &[]));
+    let tables: Vec<&str> = shown.split("[[webhooks]]").skip(1).collect();
+    assert_eq!(tables.len(), 2, "{shown}");
+    for table in tables {
+        for key in [
+            "name",
+            "url",
+            "secret_file",
+            "repos",
+            "harnesses",
+            "quote",
+            "delay",
+            "allow_private",
+        ] {
+            assert!(
+                table
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{key} = "))),
+                "{key} missing\n{shown}"
+            );
+        }
+    }
+    let back: FileConfig = toml::from_str(&shown).unwrap_or_else(|e| panic!("{e}\n{shown}"));
+    let loaded: FileConfig = toml::from_str(text).unwrap();
+    assert_eq!(back.webhooks, loaded.webhooks);
 }
