@@ -88,7 +88,7 @@ pub(crate) fn parse(body: &[u8]) -> Option<Quote> {
             Some(text.to_owned())
         }
     };
-    if amount.is_some() && currency.is_none() {
+    if amount.is_some() != currency.is_some() {
         return None;
     }
     let has_tokens = !matches!(input, Tokens::Absent) || !matches!(output, Tokens::Absent);
@@ -144,8 +144,9 @@ fn valid_amount(text: &str) -> bool {
 }
 
 /// Sends one signed `instruction.quote` message with a fresh `webhook-id`
-/// and waits at most [`QUOTE_TIMEOUT`]; `None` when no request could be
-/// made (a secret file that cannot be read).
+/// and waits at most [`QUOTE_TIMEOUT`] for the whole exchange, name
+/// resolution included; `None` when no request could be made (a secret
+/// file that cannot be read).
 pub(super) async fn ask(
     entry: &WebhookEntry,
     transport: &outbound::Transport,
@@ -163,24 +164,30 @@ pub(super) async fn ask(
             return None;
         }
     };
-    let target = match outbound::parse(
-        &entry.url,
-        &outbound::Policy::webhook(entry.allow_private),
-        transport,
-    )
-    .await
-    {
-        Ok(target) => target,
-        Err(refused) => return Some(Reply::NoQuote(Why::Refused(refused))),
+    let request = async {
+        let target = match outbound::parse(
+            &entry.url,
+            &outbound::Policy::webhook(entry.allow_private),
+            transport,
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(refused) => return Reply::NoQuote(Why::Refused(refused)),
+        };
+        let id = sign::new_webhook_id();
+        let headers = signed_headers(&secrets, &id, timestamp, body);
+        match outbound::post(&target, &headers, body, transport, QUOTE_TIMEOUT).await {
+            Ok(answer) if (200..=299).contains(&answer.status) => match parse(&answer.body) {
+                Some(quote) => Reply::Quoted(quote),
+                None => Reply::NoQuote(Why::NotQuote),
+            },
+            Ok(answer) => Reply::NoQuote(Why::Status(answer.status)),
+            Err(_) => Reply::NoQuote(Why::Timeout),
+        }
     };
-    let id = sign::new_webhook_id();
-    let headers = signed_headers(&secrets, &id, timestamp, body);
-    match outbound::post(&target, &headers, body, transport, QUOTE_TIMEOUT).await {
-        Ok(answer) if (200..=299).contains(&answer.status) => match parse(&answer.body) {
-            Some(quote) => Some(Reply::Quoted(quote)),
-            None => Some(Reply::NoQuote(Why::NotQuote)),
-        },
-        Ok(answer) => Some(Reply::NoQuote(Why::Status(answer.status))),
+    match tokio::time::timeout(QUOTE_TIMEOUT, request).await {
+        Ok(reply) => Some(reply),
         Err(_) => Some(Reply::NoQuote(Why::Timeout)),
     }
 }
@@ -237,6 +244,7 @@ mod tests {
             br#"{"amount":"10","currency":"usd"}"#,
             br#"{"amount":"10","currency":"US"}"#,
             br#"{"currency":"USD"}"#,
+            br#"{"input_tokens":1,"currency":"USD"}"#,
             br"[]",
             br"{}",
             br#"{"input_tokens":1} trailing"#,
