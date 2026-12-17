@@ -10,6 +10,7 @@ import { CommentKind, HelpState, InstructionState } from "../gen/reef/api/v1/com
 import {
   CommentService,
   LineSide,
+  WebhookState,
   type Comment,
   type InstructionEstimate,
 } from "../gen/reef/api/v1/comments_pb";
@@ -39,6 +40,14 @@ const HELP_WORDS: Record<HelpState, string> = {
   [HelpState.WITHDRAWN]: "withdrawn",
 };
 
+const WEBHOOK_WORDS: Record<WebhookState, string> = {
+  [WebhookState.UNSPECIFIED]: "",
+  [WebhookState.WAITING]: "runner not reached yet",
+  [WebhookState.SENT]: "told runner",
+  [WebhookState.GAVE_UP]: "runner not reached; waiting for the agent",
+  [WebhookState.SKIPPED]: "",
+};
+
 function seconds(ms: bigint): string {
   const s = Number(ms) / 1000;
   return s < 90 ? `${s.toFixed(0)} s` : `${(s / 60).toFixed(0)} min`;
@@ -57,6 +66,12 @@ export function estimateWords(estimate: InstructionEstimate | undefined): string
     words.push(
       `The agent: about ${seconds(estimate.agentWallMs)}, the median of ${plural(estimate.agentSamples, "earlier instruction")}.`,
     );
+  }
+  if (estimate.reported) {
+    const reported = estimate.reported;
+    const tokens = `${Number(reported.inputTokens).toLocaleString("en-US")} input and ${Number(reported.outputTokens).toLocaleString("en-US")} output tokens`;
+    const price = reported.amount ? `, ${reported.amount} ${reported.currency}` : "";
+    words.push(`The runner quoted ${tokens}${price} (${reported.source}).`);
   }
   return [...words, ...estimate.unknown];
 }
@@ -137,6 +152,9 @@ function CommentItem({
           <Time at={comment.createdAt} />
           {comment.outdated && " · outdated: the lines changed since"}
           {instruction && ` · ${INSTRUCTION_WORDS[instruction.state]}`}
+          {instruction?.webhook &&
+            WEBHOOK_WORDS[instruction.webhook.state] &&
+            ` · ${WEBHOOK_WORDS[instruction.webhook.state]}`}
           {help && ` · ${HELP_WORDS[help.state]}`}
         </span>
       </p>

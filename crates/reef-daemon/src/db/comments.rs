@@ -620,6 +620,28 @@ impl Db {
         self.in_transaction(|tx| commit_event_in(tx, repo, id, operation_id, recorded_at))
     }
 
+    /// Stores a new estimate and digest for an instruction still awaiting
+    /// confirmation; one moved since keeps the estimate it was confirmed
+    /// with. Returns the comment row as it is now.
+    pub fn set_instruction_estimate(
+        &self,
+        repo: RepoId,
+        id: &str,
+        estimate: &str,
+        digest: &str,
+    ) -> Result<Option<CommentRow>, DbError> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE comments SET estimate = ?3, estimate_digest = ?4
+                 WHERE repo_id = ?1 AND id = ?2 AND status = 'committed'
+                   AND state = 'awaiting_confirmation'",
+                params![repo, id, estimate, digest],
+            )?;
+            Ok(())
+        })?;
+        self.comment(repo, id)
+    }
+
     /// Every pending event, of every repository, oldest first.
     pub fn pending_comment_events(&self) -> Result<Vec<CommentEventRow>, DbError> {
         self.with(|conn| {

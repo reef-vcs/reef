@@ -178,7 +178,13 @@ pub fn estimate_message(json: &str) -> v1::InstructionEstimate {
         agent_basis: estimate.agent_basis,
         model: estimate.model,
         harness: estimate.harness,
-        reported: None,
+        reported: estimate.reported.map(|reported| v1::ReportedCost {
+            input_tokens: reported.input_tokens,
+            output_tokens: reported.output_tokens,
+            amount: reported.amount,
+            currency: reported.currency,
+            source: reported.source,
+        }),
         unknown: estimate.unknown,
     }
 }

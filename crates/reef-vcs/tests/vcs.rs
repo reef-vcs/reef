@@ -18,8 +18,8 @@ mod common;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use assert_cmd::Command;
@@ -6863,6 +6863,7 @@ struct WebhookRunner {
     addr: std::net::SocketAddr,
     status: Arc<AtomicU16>,
     requests: Arc<AtomicUsize>,
+    body: Arc<Mutex<String>>,
 }
 
 impl WebhookRunner {
@@ -6872,7 +6873,12 @@ impl WebhookRunner {
         let addr = listener.local_addr().unwrap();
         let status = Arc::new(AtomicU16::new(status));
         let requests = Arc::new(AtomicUsize::new(0));
-        let (answer, count) = (Arc::clone(&status), Arc::clone(&requests));
+        let body = Arc::new(Mutex::new(String::new()));
+        let (answer, count, body_in_server) = (
+            Arc::clone(&status),
+            Arc::clone(&requests),
+            Arc::clone(&body),
+        );
         tokio::spawn(async move {
             loop {
                 let Ok((mut tcp, _)) = listener.accept().await else {
@@ -6880,6 +6886,7 @@ impl WebhookRunner {
                 };
                 count.fetch_add(1, Ordering::Relaxed);
                 let answer = Arc::clone(&answer);
+                let body = Arc::clone(&body_in_server);
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                     let mut raw = Vec::new();
@@ -6912,7 +6919,11 @@ impl WebhookRunner {
                         }
                     }
                     let code = answer.load(Ordering::Relaxed);
-                    let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+                    let reply_body = body.lock().unwrap().clone();
+                    let reply = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Length: {}\r\n\r\n{reply_body}",
+                        reply_body.len()
+                    );
                     let _ = tcp.write_all(reply.as_bytes()).await;
                     let _ = tcp.shutdown().await;
                 });
@@ -6922,7 +6933,12 @@ impl WebhookRunner {
             addr,
             status,
             requests,
+            body,
         }
+    }
+
+    fn set_body(&self, body: &str) {
+        body.clone_into(&mut self.body.lock().unwrap());
     }
 
     fn url(&self) -> String {
@@ -6957,6 +6973,26 @@ async fn webhook_daemon(url: &str, secret: &Path, delay: Duration) -> (TestDaemo
         harnesses: Vec::new(),
         quote: false,
         delay,
+        allow_private: false,
+    };
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, move |config| {
+        no_automatic_snapshots(config);
+        config.file.webhooks.push(entry);
+    })
+    .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    (daemon, repo)
+}
+
+async fn quote_daemon(url: &str, secret: &Path) -> (TestDaemon, SyntheticRepo) {
+    let entry = reef_daemon::config::WebhookEntry {
+        name: "runner".to_owned(),
+        url: url.to_owned(),
+        secret_file: secret.to_owned(),
+        repos: Vec::new(),
+        harnesses: Vec::new(),
+        quote: true,
+        delay: Duration::from_hours(1),
         allow_private: false,
     };
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, move |config| {
@@ -7183,4 +7219,53 @@ async fn daemon_status_prints_webhooks() {
         "{shown}"
     );
     assert!(shown.contains("webhook"), "{shown}");
+}
+
+/// R3.46 test 67: `reef comment show` prints the runner's quote, and JSON
+/// carries it.
+#[tokio::test(flavor = "multi_thread")]
+async fn comment_show_prints_the_quote() {
+    let runner = WebhookRunner::start(200).await;
+    runner.set_body(
+        r#"{"input_tokens":52000,"output_tokens":4000,"amount":"0.31","currency":"USD"}"#,
+    );
+    let (_secrets, secret) = webhook_secret();
+    let (daemon, repo) = quote_daemon(&runner.url(), &secret).await;
+    let workspace = create(&daemon, &repo).await;
+    let dir = path(&workspace);
+    let added = ok(
+        &daemon,
+        &dir,
+        &[
+            "-o",
+            "json",
+            "comment",
+            "add",
+            "--instruction",
+            "-m",
+            "quote please",
+        ],
+    )
+    .await;
+    let id = added["comment"]["id"].as_str().unwrap().to_owned();
+    let reported = &added["comment"]["instruction"]["estimate"]["reported"];
+    assert_eq!(reported["input_tokens"], 52000, "{added}");
+    assert_eq!(reported["output_tokens"], 4000, "{added}");
+    assert_eq!(reported["amount"], "0.31", "{added}");
+    assert_eq!(reported["currency"], "USD", "{added}");
+    assert_eq!(reported["source"], "webhook:runner", "{added}");
+    assert_eq!(runner.count(), 1, "one quote request");
+
+    let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &id]).await);
+    assert!(
+        shown.contains("quoted: 52,000 input and 4,000 output tokens, 0.31 USD (webhook:runner)"),
+        "{shown}"
+    );
+    let full = ok(&daemon, &dir, &["-o", "json", "comment", "show", &id]).await;
+    let reported = &full["comment"]["instruction"]["estimate"]["reported"];
+    assert_eq!(reported["input_tokens"], 52000, "{full}");
+    assert_eq!(reported["output_tokens"], 4000, "{full}");
+    assert_eq!(reported["amount"], "0.31", "{full}");
+    assert_eq!(reported["currency"], "USD", "{full}");
+    assert_eq!(reported["source"], "webhook:runner", "{full}");
 }

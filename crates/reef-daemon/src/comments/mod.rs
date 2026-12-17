@@ -706,8 +706,26 @@ impl Advise for CommentError {
     }
 }
 
+/// What a runner quoted for an instruction (R3.46, d4): the runner's word,
+/// labelled with the endpoint that gave it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reported {
+    /// Model input tokens.
+    pub input_tokens: u64,
+    /// Model output tokens.
+    pub output_tokens: u64,
+    /// An amount of money, as decimal text; empty when the runner gave none.
+    #[serde(default)]
+    pub amount: String,
+    /// Its currency, three upper-case ASCII letters; empty with no amount.
+    #[serde(default)]
+    pub currency: String,
+    /// Who reported it: `webhook:<name>`.
+    pub source: String,
+}
+
 /// The estimate of an instruction's cost, as stored (JSON) and reported:
-/// what Reef recorded, never tokens or price.
+/// what Reef recorded, and a runner's quote when one gave it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Estimate {
     /// SHA-256 of this JSON with `digest` empty and `computed_at` 0.
@@ -738,6 +756,10 @@ pub struct Estimate {
     pub harness: String,
     /// What is unknown, a sentence each.
     pub unknown: Vec<String>,
+    /// What a runner quoted for it; omitted until one does, so a stored
+    /// estimate keeps its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Reported>,
 }
 
 impl Estimate {
@@ -1228,11 +1250,70 @@ pub async fn create(
     request: CreateRequest,
 ) -> Result<CreateOutcome, CommentError> {
     let state = Arc::clone(state);
+    let inner = Arc::clone(&state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    tokio::spawn(async move { create_inner(&state, request).await }.instrument(span))
-        .await
-        .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))?
+    let mut outcome =
+        tokio::spawn(async move { create_inner(&inner, request).await }.instrument(span))
+            .await
+            .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))??;
+    let awaiting = outcome
+        .comment
+        .instruction
+        .as_ref()
+        .is_some_and(|columns| columns.state == State::AwaitingConfirmation.as_str());
+    if awaiting && !state.webhooks.is_empty() {
+        quote_estimate(&state, repo, &mut outcome.comment).await;
+    }
+    Ok(outcome)
+}
+
+/// Asks the matching runner for a quote when the instruction was written
+/// awaiting confirmation, and stores the estimate again with the quote or
+/// the reason there is none. Runs after the comment lock is dropped.
+async fn quote_estimate(state: &AppState, repo: RepoId, comment: &mut CommentRow) {
+    let Some((name, reply)) = Box::pin(state.webhooks.quote(state, repo, comment)).await else {
+        return;
+    };
+    let Some(columns) = comment.instruction.as_ref() else {
+        return;
+    };
+    let Ok(mut estimate) = serde_json::from_str::<Estimate>(&columns.estimate) else {
+        return;
+    };
+    match reply {
+        crate::webhooks::quote::Reply::Quoted(quote) => {
+            estimate.unknown.retain(|line| line != TOKENS_UNKNOWN);
+            estimate.reported = Some(Reported {
+                input_tokens: quote.input_tokens,
+                output_tokens: quote.output_tokens,
+                amount: quote.amount,
+                currency: quote.currency,
+                source: format!("webhook:{name}"),
+            });
+        }
+        crate::webhooks::quote::Reply::NoQuote(why) => {
+            estimate
+                .unknown
+                .push(format!("the runner {name} gave no quote: {why}"));
+        }
+    }
+    estimate.seal(Timestamp::now());
+    let json = serde_json::to_string(&estimate).unwrap_or_default();
+    match state
+        .db
+        .set_instruction_estimate(repo, &comment.id, &json, &estimate.digest)
+    {
+        Ok(Some(row)) => *comment = row,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = %ErrorChain(&error),
+                comment = %comment.id,
+                "cannot store a runner's quote"
+            );
+        }
+    }
 }
 
 #[expect(
@@ -2663,6 +2744,24 @@ mod tests {
         b.seal(Timestamp(2));
         assert_eq!(a.digest, b.digest);
         assert_ne!(a.computed_at, b.computed_at);
+    }
+
+    #[test]
+    fn an_estimate_without_a_quote_keeps_its_digest() {
+        // An estimate stored before `reported` existed.
+        let before = r#"{"digest":"","computed_at":0,"checks_known":true,"checks":2,"check_wall_ms":1000,"check_cpu_ms":500,"agent_known":false,"agent_wall_ms":0,"agent_samples":0,"agent_basis":"","model":"sonnet","harness":"claude-code","unknown":["model tokens and price are not visible to Reef"]}"#;
+        let mut estimate: Estimate = serde_json::from_str(before).unwrap();
+        assert!(estimate.reported.is_none());
+        let mut bare = estimate.clone();
+        bare.digest = String::new();
+        bare.computed_at = 0;
+        assert_eq!(
+            serde_json::to_string(&bare).unwrap(),
+            before,
+            "a missing quote is omitted, not serialized as null"
+        );
+        estimate.seal(Timestamp(123));
+        assert_eq!(estimate.digest, sha256_hex(before.as_bytes()));
     }
 
     // #459: a write through the remote listener is recorded as an agent's
