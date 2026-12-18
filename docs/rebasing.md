@@ -66,7 +66,7 @@ Already on the destination's head, a rebase records nothing (`up_to_date`) and e
 
 ## A workspace whose change has landed
 
-When a workspace's change reaches `trunk()`, or `main@origin` when that is ahead of your local `main` (landed by Reef, merged on the host and fetched, or a bookmark moved by hand), the daemon gives the workspace a new empty change on top of it, so its next edit is a new change rather than an amendment of what landed ([#248](https://github.com/reef-vcs/reef/issues/248)). For a proposed change this happens in the operation that records the landing. Until the daemon acts, and for a commit under a tag, a snapshot never rewrites a landed commit: it starts the new change itself, and its operation's description says so. `reef rebase` on a workspace whose change has landed starts the new change on the destination.
+When a workspace's change reaches `trunk()`, or `main@origin` when that is ahead of your local `main` (landed by Reef, merged on the host and fetched, or a bookmark moved by hand), the daemon gives the workspace a new empty change on top of it, so its next edit is a new change rather than an amendment of what landed ([#248](https://github.com/reef-vcs/reef/issues/248)). For a proposed change this happens in the operation that records the landing. Until the daemon acts, and for a commit under a tag, a snapshot never rewrites a landed commit: it starts the new change itself, and its operation's description says so. `reef rebase` on a workspace whose change has landed starts the new change on the destination. A commit on another landing destination (a bookmark something landed on, or is queued to land on) is treated the same way, and no rebase moves it (#479).
 
 ## `reef here`
 

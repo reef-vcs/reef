@@ -417,7 +417,8 @@ pub mod error {
     /// longer has those edits (R3.47).
     pub const REVERT_EMPTY: &str = "REVERT_EMPTY";
     /// A write to an immutable commit (`immutable()`, which includes the
-    /// root). Metadata: `commit_id`.
+    /// root), or to one landed on a landing destination (#479). Metadata:
+    /// `commit_id`; `head`, the destination's side that holds it.
     pub const IMMUTABLE_REVISION: &str = "IMMUTABLE_REVISION";
     /// A write to a commit that is not visible at head; it would bring it
     /// back. Metadata: `commit_id`.

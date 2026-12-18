@@ -93,6 +93,13 @@ pub(crate) async fn try_held(
     if changes.is_empty() {
         return Some(UndoneRead::default());
     }
+    let destinations = match state.db.landing_destinations(repo) {
+        Ok(destinations) => destinations,
+        Err(error) => {
+            tracing::warn!(%repo, error = %ErrorChain(&error), "cannot read landing destinations");
+            return None;
+        }
+    };
     let tip = state.events.tip(repo)?;
     let handle = state.manager.handle(repo).ok()?;
     let read = state
@@ -107,7 +114,7 @@ pub(crate) async fn try_held(
                     Err(error) => return Err(error),
                 };
                 visible.insert(change.clone());
-                match revset::immutable_head(&tip, &commit).await {
+                match revset::immutable_head(&tip, &destinations, &commit).await {
                     Ok(Some(_)) => {
                         immutable.insert(change);
                     }

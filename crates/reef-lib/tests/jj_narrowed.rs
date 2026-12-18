@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jj_lib::object_id::ObjectId as _;
+use reef_lib::jj::revset::Destinations;
 use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::{CommitIdHex, FullScanReason, IgnoreSources, Repo, RepoPath, commit_snapshot};
 use reef_lib::jj::{OpKind, OpMeta};
@@ -46,7 +47,13 @@ async fn narrowed_snapshot(repo: &mut Repo, paths: &[&str]) -> (bool, bool) {
     let prefixes: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let head = Arc::clone(repo.head());
     let pending = repo
-        .begin_snapshot(None, None, &IgnoreSources::default(), Some(&prefixes))
+        .begin_snapshot(
+            None,
+            None,
+            &IgnoreSources::default(),
+            Some(&prefixes),
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     let (narrowed, changed) = (pending.narrowed(), pending.changed());
@@ -59,6 +66,7 @@ async fn narrowed_snapshot(repo: &mut Repo, paths: &[&str]) -> (bool, bool) {
         &head,
         pending.plan(),
         &OpMeta::new(OpKind::Snapshot, "narrowed"),
+        &Destinations::none(),
     )
     .await
     .unwrap();
@@ -180,7 +188,13 @@ async fn full_reason_says_why_a_scan_was_not_narrowed() {
     write(&root, "a.txt", "one\n");
     let reason = async |repo: &mut Repo, prefixes: Option<Vec<PathBuf>>| {
         let pending = repo
-            .begin_snapshot(None, None, &IgnoreSources::default(), prefixes.as_deref())
+            .begin_snapshot(
+                None,
+                None,
+                &IgnoreSources::default(),
+                prefixes.as_deref(),
+                &Destinations::none(),
+            )
             .await
             .unwrap();
         let reason = pending.full_reason();

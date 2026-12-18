@@ -126,14 +126,31 @@ async fn commit_on(
 /// Sets a local bookmark from outside the daemon, as `jj bookmark set`
 /// would.
 async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
-    let (root, name, commit) = (repo.root.clone(), name.to_owned(), commit.to_owned());
-    tokio::task::spawn_blocking(move || {
+    let (name, commit) = (name.to_owned(), commit.to_owned());
+    by_hand(repo, "bookmark set", move |tx| {
         use jj_lib::backend::CommitId;
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        tx.set_local_bookmark_target(
+            RefName::new(&name),
+            RefTarget::normal(CommitId::try_from_hex(&commit).unwrap()),
+        );
+    })
+    .await;
+}
+
+/// Writes `edit` from outside the daemon in one operation described
+/// `description`, as the jj CLI would.
+async fn by_hand(
+    repo: &SyntheticRepo,
+    description: &str,
+    edit: impl FnOnce(&mut jj_lib::repo::MutableRepo) + Send + 'static,
+) {
+    let (root, description) = (repo.root.clone(), description.to_owned());
+    tokio::task::spawn_blocking(move || {
         use jj_lib::default_backend_factories::{
             default_backend_factories, default_working_copy_factories,
         };
-        use jj_lib::op_store::RefTarget;
-        use jj_lib::ref_name::RefName;
         let settings = test_settings();
         let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
             .create(&root)
@@ -146,11 +163,8 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
             .unwrap();
         let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
         let mut tx = repo.start_transaction();
-        tx.repo_mut().set_local_bookmark_target(
-            RefName::new(&name),
-            RefTarget::normal(CommitId::try_from_hex(&commit).unwrap()),
-        );
-        pollster::block_on(tx.commit("bookmark set")).unwrap();
+        edit(tx.repo_mut());
+        pollster::block_on(tx.commit(description)).unwrap();
     })
     .await
     .unwrap();
@@ -1261,5 +1275,148 @@ async fn what_is_on_a_destination_is_not_proposed_again() {
         "{refused:?}"
     );
     release_holds(client, &repo.id, &landed.commit_id).await;
+    daemon.stop().await;
+}
+
+// #479: the landing service still lands on a destination whose history it
+// protects, and a draft on what landed there stays a draft to describe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_keeps_landing() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (_, _, landed) = landed_on_release(client, &repo).await;
+    let (draft, _) = made_on(client, &repo.id, &landed.commit_id, "n.txt", "next").await;
+    let described = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: draft.commit_id.clone(),
+            description: "next, described".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    release_holds(client, &repo.id, &landed.commit_id).await;
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            revision: described.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            destination: "release".to_owned(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let again = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: described.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(again.outcome(), Outcome::Landed, "{again:#?}");
+    release_holds(client, &repo.id, &described.commit_id).await;
+    daemon.stop().await;
+}
+
+// #479: a bookmark that is only proposed to is not a destination yet: its
+// history stays a draft's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bookmark_only_proposed_to_stays_mutable() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(client, &repo, &policy("0s", "")).await;
+    let (own, _) = made_on(client, &repo.id, &main.commit_id, "s.txt", "staging's own").await;
+    bookmark(&repo, "staging", &own.commit_id).await;
+    let (draft, _) = made_on(client, &repo.id, &own.commit_id, "d.txt", "draft").await;
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            revision: draft.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            destination: "staging".to_owned(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: "staging".to_owned(),
+            description: "staging's own, described".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    daemon.stop().await;
+}
+
+// #479: a person who moves a destination back by hand takes what it
+// dropped out of its history, as with trunk; what it still holds stays
+// landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_moved_back_by_hand_frees_what_it_dropped() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (_, own, landed) = landed_on_release(client, &repo).await;
+    bookmark(&repo, "release", &own.commit_id).await;
+    let describe = |revision: &str| DescribeChangeRequest {
+        repo: repo.id.clone(),
+        revision: revision.to_owned(),
+        description: "reworked".to_owned(),
+        ..DescribeChangeRequest::default()
+    };
+    client
+        .describe_change(describe(&landed.commit_id))
+        .await
+        .unwrap();
+    let refused = client
+        .describe_change(describe(&own.commit_id))
+        .await
+        .unwrap_err();
+    refused_on_release(&refused, &own.commit_id);
+    daemon.stop().await;
+}
+
+// #479: a person rewrites a destination with jj outside Reef, as for
+// trunk; the daemon reads the rewrite, and its result is landed too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_rewrites_a_destination_outside_reef() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (_, _, landed) = landed_on_release(client, &repo).await;
+    let old = landed.commit_id.clone();
+    by_hand(&repo, "describe by hand", move |tx| {
+        use jj_lib::backend::CommitId;
+        use jj_lib::repo::Repo as _;
+        let id = CommitId::try_from_hex(&old).unwrap();
+        let commit = pollster::block_on(tx.store().get_commit_async(&id)).unwrap();
+        pollster::block_on(
+            tx.rewrite_commit(&commit)
+                .set_description("fixed by hand\n")
+                .write(),
+        )
+        .unwrap();
+        pollster::block_on(tx.rebase_descendants()).unwrap();
+    })
+    .await;
+    let rewritten = change_at(client, &repo.id, "release").await;
+    assert_ne!(rewritten.commit_id, landed.commit_id);
+    assert_eq!(rewritten.description, "fixed by hand\n");
+    let refused = client
+        .describe_change(DescribeChangeRequest {
+            repo: repo.id.clone(),
+            revision: rewritten.commit_id.clone(),
+            description: "rewritten".to_owned(),
+            ..DescribeChangeRequest::default()
+        })
+        .await
+        .unwrap_err();
+    refused_on_release(&refused, &rewritten.commit_id);
     daemon.stop().await;
 }

@@ -26,7 +26,7 @@ use jj_lib::transaction::Transaction;
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::effects::{self, ChangeEffectKind};
 use reef_lib::jj::oplog::{self, ATTR_AGENT, ATTR_KIND, ATTR_SNAPSHOT_KIND, ATTR_WORKSPACE};
-use reef_lib::jj::revset::RevsetScope;
+use reef_lib::jj::revset::{self, Destinations, ImmutableHead, RevsetScope};
 use reef_lib::jj::rewrite::{self, RewriteError};
 use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::undo::{self, Landings, UndoError};
@@ -123,7 +123,14 @@ impl Fixture {
     }
 
     async fn writable(&self, commit: &Commit) -> Result<rewrite::Writable, RewriteError> {
-        rewrite::writable(&self.head(), &commit.id().hex(), None, &self.scope()).await
+        rewrite::writable(
+            &self.head(),
+            &commit.id().hex(),
+            None,
+            &self.scope(),
+            &Destinations::none(),
+        )
+        .await
     }
 
     async fn describe(&mut self, commit: &Commit, text: &str) -> Option<rewrite::Described> {
@@ -289,7 +296,7 @@ fn set_wc(tx: &mut Transaction, name: &str, commit: &Commit) {
 
 fn destinations(names: &[&str]) -> Landings {
     Landings {
-        destinations: names.iter().map(|name| (*name).to_owned()).collect(),
+        destinations: Destinations::new(names.iter().map(|name| (*name).to_owned())),
         landed: Vec::new(),
     }
 }
@@ -689,9 +696,15 @@ async fn rewrites_refuse_immutable_and_hidden() {
     assert_eq!(rewrite::parse_expected(&head, "").unwrap(), None);
     let stale = rewrite::parse_expected(&head, &work.id().hex()).unwrap();
     let current = fx.wc_free_head_of(work.change_id());
-    let error = rewrite::writable(&head, &current.hex(), stale.as_ref(), &fx.scope())
-        .await
-        .unwrap_err();
+    let error = rewrite::writable(
+        &head,
+        &current.hex(),
+        stale.as_ref(),
+        &fx.scope(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, RewriteError::Mismatch { .. }), "{error:?}");
 }
 
@@ -714,6 +727,75 @@ impl Fixture {
 }
 
 // 6
+// #479: what landed on a destination other than trunk is landed for every
+// write: under the local bookmark, and under a remote's side ahead of it;
+// never what is only beside it. Trunk answers first, and trunk's remote
+// side ahead of it stays writable as before.
+#[tokio::test]
+async fn a_destination_holds_what_landed_on_it() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    let landed = new_commit(&mut tx, &[&base], &[("a", "2")], "landed").await;
+    let ahead = new_commit(&mut tx, &[&landed], &[("a", "3")], "ahead").await;
+    let beside = new_commit(&mut tx, &[&base], &[("b", "1")], "beside").await;
+    let fetched = new_commit(&mut tx, &[&base], &[("c", "1")], "fetched").await;
+    bookmark(&mut tx, "main", &base);
+    set_remote(
+        &mut tx,
+        "main",
+        "origin",
+        RefTarget::normal(fetched.id().clone()),
+    );
+    bookmark(&mut tx, "release", &landed);
+    set_remote(
+        &mut tx,
+        "release",
+        "origin",
+        RefTarget::normal(ahead.id().clone()),
+    );
+    fx.commit(tx, "setup").await;
+    let head = fx.head();
+    let release = Destinations::new(["release".to_owned(), "main".to_owned()]);
+    let landed_head = async |commit: &Commit| {
+        revset::immutable_head(&head, &release, &hex(commit))
+            .await
+            .unwrap()
+    };
+    let on = |name: &str| Some(ImmutableHead::Destination(name.to_owned()));
+    assert_eq!(landed_head(&landed).await, on("release"));
+    assert_eq!(landed_head(&ahead).await, on("release@origin"));
+    assert_eq!(landed_head(&beside).await, None);
+    assert_eq!(
+        landed_head(&base).await,
+        Some(ImmutableHead::Trunk("main".to_owned()))
+    );
+    assert_eq!(
+        landed_head(&fetched).await,
+        Some(ImmutableHead::Trunk("main@origin".to_owned()))
+    );
+    let none = revset::immutable_head(&head, &Destinations::none(), &hex(&landed)).await;
+    assert_eq!(none.unwrap(), None, "no records: only trunk's history");
+
+    let writable = async |commit: &Commit| {
+        rewrite::writable(&head, &commit.id().hex(), None, &fx.scope(), &release).await
+    };
+    for (commit, side) in [(&landed, "release"), (&ahead, "release@origin")] {
+        let error = writable(commit).await.unwrap_err();
+        assert!(
+            matches!(&error, RewriteError::Landed { head, .. } if head == side),
+            "{error:?}"
+        );
+        assert_eq!(error.kind(), ErrorKind::Conflict);
+    }
+    for commit in [&base, &head.store().root_commit()] {
+        let error = writable(commit).await.unwrap_err();
+        assert!(matches!(error, RewriteError::Immutable(_)), "{error:?}");
+    }
+    writable(&beside).await.unwrap();
+    writable(&fetched).await.unwrap();
+}
+
 #[tokio::test]
 async fn revert_operation() {
     let mut fx = Fixture::new().await;
@@ -1461,7 +1543,7 @@ async fn a_landing_taken_back_by_hand_is_moved_off() {
     let made = new_commit(&mut tx, &[&base], &[("a", "1"), ("l", "1")], "landed").await;
     let op = fx.commit(tx, "make it").await;
     let landings = Landings {
-        destinations: vec!["main".to_owned()],
+        destinations: Destinations::new(["main".to_owned()]),
         landed: vec![("main".to_owned(), hex(&made))],
     };
 
@@ -1730,7 +1812,7 @@ async fn revert_keeps_a_recorded_landing() {
     bookmark(&mut tx, "release-2", &fix);
     fx.commit(tx, "landed on release, renamed release-2").await;
     let landings = Landings {
-        destinations: vec!["release".to_owned()],
+        destinations: Destinations::new(["release".to_owned()]),
         landed: vec![("release".to_owned(), hex(&fix))],
     };
     let error = fx

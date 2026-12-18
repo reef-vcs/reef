@@ -226,6 +226,10 @@ async fn moving_changes(
     mode: RebaseMode,
 ) -> Result<(Vec<ChangeIdHex>, Option<RebasePlan>), Status> {
     let head = state.reads.current(&target.handle).await.map_err(status)?;
+    let destinations = state
+        .db
+        .landing_destinations(target.repo.id)
+        .map_err(status)?;
     let read_target = target.clone();
     let (revision, onto) = (request.revision.clone(), request.onto.clone());
     state
@@ -239,7 +243,7 @@ async fn moving_changes(
                 expected: None,
                 remote: None,
             };
-            let plan = match rebase::plan(&head, &request, &target.scope()).await {
+            let plan = match rebase::plan(&head, &request, &target.scope(), &destinations).await {
                 Ok(plan) => plan,
                 Err(error) => {
                     // The write plans again and imports a colocated

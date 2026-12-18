@@ -17,7 +17,6 @@ use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_store::{OpStoreError, RefTarget, View};
 use jj_lib::op_walk::closest_common_ancestors;
 use jj_lib::operation::Operation;
-use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoaderError};
 use jj_lib::revset::{ResolvedRevsetExpression, RevsetExpression};
 use jj_lib::rewrite::{RebaseOptions, RebasedCommit};
@@ -499,16 +498,26 @@ async fn moved_since(head: &ReadonlyRepo, changed: &Changed) -> Result<Option<St
 
 /// What the daemon's landing records add to the history an undo never
 /// moves (S-348), beside `trunk()`'s.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Landings {
     /// The bookmarks a landing landed on, or is queued to land on: each
     /// side of each, local and on every remote, is protected as `trunk()`'s
     /// bookmarks are.
-    pub destinations: Vec<String>,
+    pub destinations: revset::Destinations,
     /// `(destination, head)` of each landing that landed: the destination's
     /// head after it, protected after the bookmark is renamed, deleted,
     /// moved back or conflicted.
     pub landed: Vec<(String, CommitIdHex)>,
+}
+
+impl Default for Landings {
+    /// No landing: only `trunk()`'s history is kept.
+    fn default() -> Landings {
+        Landings {
+            destinations: revset::Destinations::none(),
+            landed: Vec::new(),
+        }
+    }
 }
 
 fn index_error(error: impl std::error::Error + Send + Sync + 'static) -> UndoError {
@@ -519,7 +528,7 @@ fn index_error(error: impl std::error::Error + Send + Sync + 'static) -> UndoErr
 /// [`revset::trunk_names`], then `landings.destinations`.
 fn protected_names(head: &ReadonlyRepo, landings: &Landings) -> Vec<String> {
     let mut names = revset::trunk_names(head);
-    for name in &landings.destinations {
+    for name in landings.destinations.names() {
         if !names.contains(name) {
             names.push(name.clone());
         }
@@ -544,27 +553,8 @@ async fn landed_heads(
     names: &[String],
     landings: &Landings,
 ) -> Result<LandedHeads, UndoError> {
-    let view = head.view();
-    let mut heads: Vec<(String, CommitId)> = Vec::new();
-    for name in names {
-        let name_ref = RefName::new(name);
-        for id in view.get_local_bookmark(name_ref).adds().flatten() {
-            heads.push((name.clone(), id.clone()));
-        }
-        for (remote, _) in view.remote_views() {
-            if remote.as_str() == GIT_REMOTE {
-                continue;
-            }
-            let target = &view
-                .get_remote_bookmark(name_ref.to_remote_symbol(remote))
-                .target;
-            for id in target.adds().flatten() {
-                heads.push((format!("{name}@{}", remote.as_str()), id.clone()));
-            }
-        }
-    }
-    let mut seen = HashSet::new();
-    heads.retain(|(_, id)| seen.insert(id.clone()));
+    let mut heads = revset::destination_heads(head, names);
+    let mut seen: HashSet<CommitId> = heads.iter().map(|(_, id)| id.clone()).collect();
     let recorded_from = heads.len();
     for (destination, commit) in &landings.landed {
         let id = commit.to_id();

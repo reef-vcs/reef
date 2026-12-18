@@ -198,11 +198,121 @@ pub async fn is_ancestor(
         .await
 }
 
+/// The bookmarks the daemon's landings landed on, or are queued to land
+/// on (#479): their history is landed, as `trunk()`'s is. Plain data from
+/// the daemon's records, since reef-lib reads no database (ADR 0007).
+/// Sorted, without duplicates. There is no `Default`: no destination is
+/// written [`Destinations::none`], so a reader sees the choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destinations(Vec<String>);
+
+impl Destinations {
+    /// The set of `names`.
+    pub fn new(names: impl IntoIterator<Item = String>) -> Destinations {
+        let names: std::collections::BTreeSet<String> = names.into_iter().collect();
+        Destinations(names.into_iter().collect())
+    }
+
+    /// No destination beside `trunk()`: a repository with no daemon's
+    /// records, as in tests and benchmarks.
+    pub fn none() -> Destinations {
+        Destinations(Vec::new())
+    }
+
+    /// The names, sorted.
+    pub fn names(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Each side of each bookmark of `names` in `repo`'s view, local and on
+/// every remote but git's, with its label (`release`, `release@origin`),
+/// one per commit, in the order of `names`.
+pub(crate) fn destination_heads(repo: &ReadonlyRepo, names: &[String]) -> Vec<(String, CommitId)> {
+    let view = repo.view();
+    let mut heads: Vec<(String, CommitId)> = Vec::new();
+    for name in names {
+        let name_ref = RefName::new(name);
+        for id in view.get_local_bookmark(name_ref).adds().flatten() {
+            heads.push((name.clone(), id.clone()));
+        }
+        for (remote, _) in view.remote_views() {
+            if remote.as_str() == "git" {
+                continue;
+            }
+            let target = &view
+                .get_remote_bookmark(name_ref.to_remote_symbol(remote))
+                .target;
+            for id in target.adds().flatten() {
+                heads.push((format!("{name}@{}", remote.as_str()), id.clone()));
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    heads.retain(|(_, id)| seen.insert(id.clone()));
+    heads
+}
+
+/// The label of the first of `heads` that `commit` is, or is an ancestor
+/// of. One lazy walk from the heads answers whether any holds it, and
+/// stops at the commit's position, so a new commit costs little however
+/// many heads there are (issue #248's snapshot check); naming the head
+/// walks only then.
+async fn holding(
+    repo: &ReadonlyRepo,
+    commit: &CommitId,
+    heads: Vec<(String, CommitId)>,
+) -> Result<Option<String>, RevisionError> {
+    if heads.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<CommitId> = heads.iter().map(|(_, id)| id.clone()).collect();
+    let under = jj_lib::revset::ResolvedRevsetExpression::commits(vec![commit.clone()])
+        .intersection(&jj_lib::revset::ResolvedRevsetExpression::commits(ids).ancestors())
+        .evaluate(repo)
+        .map_err(RevisionError::Evaluation)?;
+    if under.is_empty().await.map_err(RevisionError::Evaluation)? {
+        return Ok(None);
+    }
+    for (label, head) in heads {
+        if repo
+            .index()
+            .is_ancestor(commit, &head)
+            .await
+            .map_err(|error| RevisionError::Other(error.into()))?
+        {
+            return Ok(Some(label));
+        }
+    }
+    Ok(None)
+}
+
+/// The side of a landing destination `commit` is, or is an ancestor of, in
+/// `repo`'s view (#479): `release`, or `release@origin` for a remote's.
+/// `trunk()`'s bookmarks are left to [`immutable_head`]'s own rule.
+pub async fn destination_head(
+    repo: &ReadonlyRepo,
+    destinations: &Destinations,
+    commit: &CommitIdHex,
+) -> Result<Option<String>, RevisionError> {
+    let trunk = trunk_names(repo);
+    let names: Vec<String> = destinations
+        .names()
+        .iter()
+        .filter(|name| !trunk.contains(name))
+        .cloned()
+        .collect();
+    holding(repo, &commit.to_id(), destination_heads(repo, &names)).await
+}
+
 /// What makes a commit immutable: the head of `immutable()` it is under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImmutableHead {
     /// It is in `::trunk()`; the bookmark, as [`Trunk::bookmark`].
     Trunk(String),
+    /// It has landed on another destination ([`destination_head`]): the
+    /// bookmark's side, `release` or `release@origin`.
+    Destination(String),
     /// It is an ancestor of this tag (or the tag's commit).
     Tag(String),
 }
@@ -211,7 +321,9 @@ impl ImmutableHead {
     /// The head's name: the bookmark, or the tag.
     pub fn name(&self) -> &str {
         match self {
-            ImmutableHead::Trunk(name) | ImmutableHead::Tag(name) => name,
+            ImmutableHead::Trunk(name)
+            | ImmutableHead::Destination(name)
+            | ImmutableHead::Tag(name) => name,
         }
     }
 }
@@ -219,29 +331,32 @@ impl ImmutableHead {
 impl std::fmt::Display for ImmutableHead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ImmutableHead::Trunk(bookmark) => f.write_str(bookmark),
+            ImmutableHead::Trunk(bookmark) | ImmutableHead::Destination(bookmark) => {
+                f.write_str(bookmark)
+            }
             ImmutableHead::Tag(tag) => write!(f, "tag {tag}"),
         }
     }
 }
 
 /// Whether `commit` is in Reef's `immutable()` (`::(trunk() | tags())`,
-/// the root aside), or under [`trunk_ahead`], in `repo`'s view, and under
-/// which head: `trunk()` first, then its remote bookmark when ahead, then
-/// the tags in name order. One index ancestry test for `trunk()`; the
-/// tags are tested with one lazy walk from their heads, which stops at the
-/// commit's position, so a new commit costs little whatever the number of
-/// tags (issue #248's snapshot check).
+/// the root aside), under [`trunk_ahead`], or under one of `destinations`
+/// ([`destination_head`]), in `repo`'s view, and under which head:
+/// `trunk()` first, then its remote bookmark when ahead, then the
+/// destinations, then the tags in name order. One index ancestry test for
+/// `trunk()`; the destinations and the tags are each tested with one lazy
+/// walk from their heads, which stops at the commit's position.
 pub async fn immutable_head(
     repo: &ReadonlyRepo,
+    destinations: &Destinations,
     commit: &CommitIdHex,
 ) -> Result<Option<ImmutableHead>, RevisionError> {
-    let commit = &commit.to_id();
+    let id = &commit.to_id();
     let index_error = |error: jj_lib::index::IndexError| RevisionError::Other(error.into());
     if let Some(trunk) = trunk(repo)
         && repo
             .index()
-            .is_ancestor(commit, &trunk.commit_id.to_id())
+            .is_ancestor(id, &trunk.commit_id.to_id())
             .await
             .map_err(index_error)?
     {
@@ -252,39 +367,21 @@ pub async fn immutable_head(
     if let Some(ahead) = trunk_ahead(repo).await.map_err(index_error)?
         && repo
             .index()
-            .is_ancestor(commit, &ahead.commit_id.to_id())
+            .is_ancestor(id, &ahead.commit_id.to_id())
             .await
             .map_err(index_error)?
     {
         return Ok(Some(ImmutableHead::Trunk(ahead.bookmark)));
+    }
+    if let Some(head) = destination_head(repo, destinations, commit).await? {
+        return Ok(Some(ImmutableHead::Destination(head)));
     }
     let tags: Vec<(String, CommitId)> = repo
         .view()
         .local_tags()
         .filter_map(|(name, target)| Some((name.as_str().to_owned(), target.as_normal()?.clone())))
         .collect();
-    if tags.is_empty() {
-        return Ok(None);
-    }
-    let heads: Vec<CommitId> = tags.iter().map(|(_, id)| id.clone()).collect();
-    let under = jj_lib::revset::ResolvedRevsetExpression::commits(vec![commit.clone()])
-        .intersection(&jj_lib::revset::ResolvedRevsetExpression::commits(heads).ancestors())
-        .evaluate(repo)
-        .map_err(RevisionError::Evaluation)?;
-    if under.is_empty().await.map_err(RevisionError::Evaluation)? {
-        return Ok(None);
-    }
-    for (name, target) in tags {
-        if repo
-            .index()
-            .is_ancestor(commit, &target)
-            .await
-            .map_err(index_error)?
-        {
-            return Ok(Some(ImmutableHead::Tag(name)));
-        }
-    }
-    Ok(None)
+    Ok(holding(repo, id, tags).await?.map(ImmutableHead::Tag))
 }
 
 /// What a revset is parsed against besides the view.

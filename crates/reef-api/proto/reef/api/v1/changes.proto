@@ -12,6 +12,9 @@
 // `trunk`, locally then on `origin`), or `root()` when there is none;
 // `immutable_heads()` is `trunk() | tags()`; `immutable()` is
 // `::(immutable_heads() | root())`; and `mutable()` is `~immutable()`.
+// Writes also refuse what landed on a landing destination (a bookmark a
+// landing landed on, or is queued to land on), as on `trunk()`, though
+// `immutable()` leaves it out: IMMUTABLE_REVISION with metadata `head`.
 // `at_operation` is an operation id or unique prefix of lowercase hex: the
 // read answers from that operation's view; empty means the current head.
 // A commit created after that operation, named by commit id, resolves as
@@ -92,7 +95,8 @@ service ChangeService {
   // `expected_commit_id` that is not a full commit id; metadata
   // `commit_id`) or INVALID_DESCRIPTION (a NUL); FAILED_PRECONDITION with
   // reason EXPECTED_COMMIT_MISMATCH (metadata `expected_commit_id`,
-  // `commit_id`), IMMUTABLE_REVISION or HIDDEN_REVISION (metadata
+  // `commit_id`), IMMUTABLE_REVISION (metadata `commit_id`, and `head`
+  // for a commit landed on a destination) or HIDDEN_REVISION (metadata
   // `commit_id`), IDENTITY_UNSET or SIGNOFF_WITHOUT_DESCRIPTION (`signoff`
   // and `reset_author`, #258), SNAPSHOT_FAILED (metadata `workspace_id`),
   // or for a `workspace` that is not active.
@@ -139,7 +143,9 @@ service ChangeService {
   // `description_cut` says (#441); ReadChangeDescription has the whole.
   //
   // PROPOSED refuses an immutable, hidden, empty or conflicted change, and
-  // one commit of a divergent change. A recorded change with no visible
+  // one commit of a divergent change. Every transition refuses a commit
+  // landed on a landing destination, and a stack proposal a member of the
+  // stack below that is. A recorded change with no visible
   // commit can still be withdrawn, declined or superseded, named by its
   // change id. Through the remote listener (R2.08):
   // any write token proposes a DRAFT change; only the token that proposed
@@ -174,7 +180,8 @@ service ChangeService {
   // (empty for SUPERSEDED, or set for another state) or STACK_NOT_ALLOWED
   // (`stack` with SUPERSEDED); FAILED_PRECONDITION
   // with reason EXPECTED_COMMIT_MISMATCH (metadata `expected_commit_id`,
-  // `commit_id`), IMMUTABLE_REVISION or HIDDEN_REVISION (metadata
+  // `commit_id`), IMMUTABLE_REVISION (metadata `commit_id`, and `head`
+  // for a commit landed on a destination) or HIDDEN_REVISION (metadata
   // `commit_id`), TRANSITION_NOT_ALLOWED (metadata `change_id`, `state`,
   // `to`), EXPECTED_STATE_MISMATCH (metadata `expected_state`, `state`),
   // CHANGE_EMPTY, CHANGE_CONFLICTED or CHANGE_DIVERGENT (metadata
@@ -222,7 +229,8 @@ service ChangeService {
   // conflicts is written and succeeds, listing the conflicts it introduced.
   // Nothing to move records nothing: `operation` is unset and `up_to_date`
   // true. When `revision` is the workspace's working-copy commit and it has
-  // landed (is immutable), the workspace starts a new empty change on the
+  // landed (is immutable, or on a landing destination), the workspace
+  // starts a new empty change on the
   // destination instead. Writes no lifecycle transition: a PROPOSED change
   // reads `amended` until proposed again. Not idempotent.
   //

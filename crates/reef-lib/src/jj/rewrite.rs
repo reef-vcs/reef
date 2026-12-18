@@ -19,7 +19,7 @@ use jj_lib::transaction::TransactionCommitError;
 use super::log::Describer;
 use super::oplog::OpMeta;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
-use super::revset::{self, RevisionError, RevsetScope};
+use super::revset::{self, Destinations, RevisionError, RevsetScope};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
 /// A commit a write may rewrite, as [`writable`] found it.
@@ -86,6 +86,16 @@ pub enum RewriteError {
     /// The commit is in `immutable()`.
     #[error("commit {0} is immutable")]
     Immutable(CommitIdHex),
+    /// The commit has landed on a destination other than `trunk()`
+    /// ([`revset::destination_head`], #479).
+    #[error("commit {commit_id} has landed on {head}")]
+    Landed {
+        /// The commit.
+        commit_id: CommitIdHex,
+        /// The destination's side that holds it: `release`, or
+        /// `release@origin`.
+        head: String,
+    },
     /// The commit is not visible at head; rewriting it would bring it back.
     #[error("commit {0} is hidden; rewriting it would make it visible again")]
     Hidden(CommitIdHex),
@@ -117,6 +127,7 @@ impl Classify for RewriteError {
             Self::InvalidCommitId(_) | Self::InvalidDescription => ErrorKind::InvalidArgument,
             Self::Mismatch { .. }
             | Self::Immutable(_)
+            | Self::Landed { .. }
             | Self::Hidden(_)
             | Self::SignoffWithoutDescription => ErrorKind::Conflict,
             Self::Backend(error) => classify_by_source(error),
@@ -184,12 +195,14 @@ pub fn with_signoff(description: &str, name: &str, email: &str) -> Result<String
 }
 
 /// Resolves `revision` in `repo` for a describe or an abandon: exactly one
-/// commit (R2.02's resolution), `expected` if given, mutable, and visible.
+/// commit (R2.02's resolution), `expected` if given, mutable, not landed on
+/// any of `destinations`, and visible.
 pub async fn writable(
     repo: &ReadonlyRepo,
     revision: &str,
     expected: Option<&CommitIdHex>,
     scope: &RevsetScope<'_>,
+    destinations: &Destinations,
 ) -> Result<Writable, RewriteError> {
     let resolved = revset::resolve_revision(repo, revision, scope).await?;
     if let Some(expected) = expected
@@ -205,6 +218,12 @@ pub async fn writable(
         .await?;
     if info.immutable {
         return Err(RewriteError::Immutable(resolved.commit_id));
+    }
+    if let Some(head) = revset::destination_head(repo, destinations, &resolved.commit_id).await? {
+        return Err(RewriteError::Landed {
+            commit_id: resolved.commit_id,
+            head,
+        });
     }
     if info.hidden {
         return Err(RewriteError::Hidden(resolved.commit_id));
@@ -448,7 +467,8 @@ impl Repo {
     }
 
     /// Gives each of `workspaces` (jj names) whose working-copy commit is
-    /// immutable (it has landed: on `trunk()` or under a tag) a new empty
+    /// immutable (it has landed: on `trunk()`, on one of `destinations`, or
+    /// under a tag) a new empty
     /// working-copy commit on it, as `jj new` does, in one operation
     /// recorded with `meta`, which this [`Repo`] adopts (issue #248). Names
     /// with no working-copy commit, or a mutable one, are skipped. Writes
@@ -458,6 +478,7 @@ impl Repo {
     pub async fn start_on_landed(
         &mut self,
         workspaces: &[String],
+        destinations: &Destinations,
         meta: &OpMeta,
     ) -> Result<StartedOnLanded, RewriteError> {
         let repo = std::sync::Arc::clone(&self.repo);
@@ -467,7 +488,7 @@ impl Repo {
             let Some(id) = repo.view().get_wc_commit_id(WorkspaceName::new(name)) else {
                 continue;
             };
-            if revset::immutable_head(&repo, &CommitIdHex::of(id))
+            if revset::immutable_head(&repo, destinations, &CommitIdHex::of(id))
                 .await?
                 .is_none()
             {

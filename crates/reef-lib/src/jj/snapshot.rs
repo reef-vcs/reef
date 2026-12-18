@@ -80,7 +80,7 @@ use jj_lib::workspace::LockedWorkspace;
 use super::ignore::IgnoreSources;
 use super::oplog::{OpKind, OpMeta};
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, ReadError, Repo};
-use super::revset::{self, ImmutableHead, RevisionError};
+use super::revset::{self, Destinations, ImmutableHead, RevisionError};
 use super::settings::{SettingsError, max_new_file_size};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 use crate::telemetry::elapsed_ms;
@@ -641,11 +641,13 @@ impl std::fmt::Debug for SnapshotCommit {
 /// The transaction half of a snapshot: records `plan` on `head` in one
 /// operation marked as a snapshot, with `meta`. Runs wherever the
 /// repository's head lives; `head` may be newer than the operation the scan
-/// started from.
+/// started from. A commit that landed since, on `trunk()` or on one of
+/// `destinations`, gets the scan as a new change on it.
 pub async fn commit_snapshot(
     head: &Arc<ReadonlyRepo>,
     plan: &SnapshotPlan,
     meta: &OpMeta,
+    destinations: &Destinations,
 ) -> Result<SnapshotCommit, SnapshotError> {
     let write_start = Instant::now();
     let store = head.store();
@@ -668,7 +670,7 @@ pub async fn commit_snapshot(
     // fetch fast-forwarded trunk onto it, a bookmark set by hand) is never
     // rewritten either (#248).
     if new_parents.is_none()
-        && revset::immutable_head(head, &plan.rewrite_of)
+        && revset::immutable_head(head, destinations, &plan.rewrite_of)
             .await
             .map_err(SnapshotError::Immutability)?
             .is_some()
@@ -869,8 +871,10 @@ impl Repo {
         let begun = Instant::now();
         let head = Arc::clone(&self.repo);
         let name = self.workspace_name().to_owned();
+        // A repository opened without the daemon has no landing records.
+        let destinations = Destinations::none();
         let pending = self
-            .begin_snapshot(None, None, &IgnoreSources::default(), None)
+            .begin_snapshot(None, None, &IgnoreSources::default(), None, &destinations)
             .await?;
         let scan = pending.scan_time();
         let untracked = pending.untracked().to_vec();
@@ -912,7 +916,7 @@ impl Repo {
         let mut pending = pending;
         let plan = pending.plan().clone();
         let meta = OpMeta::new(OpKind::Snapshot, description);
-        let committed = commit_snapshot(&head, &plan, &meta).await?;
+        let committed = commit_snapshot(&head, &plan, &meta, &destinations).await?;
         let finish_start = Instant::now();
         let finished = match plan.carried {
             // The commit has the mover's changes, which are not on disk.
@@ -990,6 +994,10 @@ impl Repo {
     /// UTF-8, or on macOS one whose spelling on disk cannot be read) scans
     /// everything. Pass prefixes only for a working copy loaded with the
     /// repository's own settings, without Watchman.
+    ///
+    /// A working-copy commit that has landed, on `trunk()` or on one of
+    /// `destinations` ([`revset::immutable_head`]), is never rewritten: the
+    /// scan is planned as a new change on it.
     #[allow(
         clippy::too_many_lines,
         reason = "one match over ADR 0018's arms; the carried arm (ADR 0039) tipped it over"
@@ -1000,6 +1008,7 @@ impl Repo {
         unfinished: Option<&Unfinished>,
         extra: &IgnoreSources<'_>,
         prefixes: Option<&[PathBuf]>,
+        destinations: &Destinations,
     ) -> Result<PendingSnapshot<'_>, SnapshotError> {
         let max_new_file_size = max_new_file_size(self.workspace.settings())?;
         let base_ignores = self.ignores(extra)?;
@@ -1125,7 +1134,7 @@ impl Repo {
         // on it rather than beside it.
         let mut started_on = None;
         if changed
-            && let Some(head) = revset::immutable_head(&repo, &rewrite_of)
+            && let Some(head) = revset::immutable_head(&repo, destinations, &rewrite_of)
                 .await
                 .map_err(SnapshotError::Immutability)?
         {

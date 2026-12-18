@@ -46,7 +46,7 @@ use reef_lib::jj::lifecycle::TransitionRecord;
 use reef_lib::jj::log::{ChangeInfo, Describer};
 use reef_lib::jj::rebase::{self, RebaseMode, RebasePlan, Rebased};
 use reef_lib::jj::revert;
-use reef_lib::jj::revset::{RevisionError, RevsetScope};
+use reef_lib::jj::revset::{Destinations, RevisionError, RevsetScope};
 use reef_lib::jj::rewrite::{self, RewriteError, WorkingCopy};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, ReadonlyRepo, oplog, undo};
 use reef_lib::telemetry::elapsed_ms;
@@ -365,6 +365,7 @@ impl Manager {
         } else {
             undo::Landings::default()
         };
+        let destinations = self.db().landing_destinations(repo)?;
         let named = workspace.map(|id| self.active_entry(id)).transpose()?;
         // The write's own operation falls back to the named workspace's
         // owner; each snapshot falls back to its own workspace's.
@@ -383,11 +384,17 @@ impl Manager {
         // 1.
         let planned = {
             let (write, op_agent) = (write.clone(), op_agent.clone());
-            let landings = landings.clone();
+            let (landings, destinations) = (landings.clone(), destinations.clone());
             handle
                 .call_async(move |head| {
                     async move {
-                        plan(head, &write, (workspace, op_agent.as_deref()), &landings).await
+                        plan(
+                            head,
+                            &write,
+                            (workspace, op_agent.as_deref()),
+                            (&landings, &destinations),
+                        )
+                        .await
                     }
                     .boxed_local()
                 })
@@ -448,6 +455,7 @@ impl Manager {
             rewritten: snapshotted.rewritten,
             undone: planned.undone.clone(),
             landings: matches!(write, Write::Undo { .. }).then(|| (Arc::clone(&self.db), repo)),
+            destinations,
         };
         let written = write_on(&handle, write.clone(), target).await?;
 
@@ -804,6 +812,9 @@ struct Target {
     /// history it never moves: read again on the repository thread, where
     /// a land operation is written after its landing's row (S-348).
     landings: Option<(Arc<Db>, RepoId)>,
+    /// The repository's landing destinations, whose history no write
+    /// rewrites (#479).
+    destinations: Destinations,
 }
 
 /// Step 0: what a write can be refused for before it reads anything.
@@ -915,7 +926,7 @@ async fn plan(
     head: &mut RepoHead,
     write: &Write,
     (workspace, agent): (Option<WorkspaceId>, Option<&str>),
-    landings: &undo::Landings,
+    (landings, destinations): (&undo::Landings, &Destinations),
 ) -> Result<Planned, ManagerError> {
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let jj_name = jj_name.as_deref();
@@ -930,9 +941,14 @@ async fn plan(
             let expected = rewrite::parse_expected(&head.repo.readonly(), expected)?;
             refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
             let repo = head.repo.readonly();
-            let target =
-                rewrite::writable(&repo, revision, expected.as_ref(), &scope(head, jj_name))
-                    .await?;
+            let target = rewrite::writable(
+                &repo,
+                revision,
+                expected.as_ref(),
+                &scope(head, jj_name),
+                destinations,
+            )
+            .await?;
             Ok(Planned {
                 workspaces: rewrite::descendants_first(&repo, &target.workspaces).await?,
                 undone: None,
@@ -948,6 +964,7 @@ async fn plan(
                     member.target.commit.as_str(),
                     None,
                     &scope(head, jj_name),
+                    destinations,
                 )
                 .await?;
                 for name in found.workspaces {
@@ -968,7 +985,7 @@ async fn plan(
                 undone: None,
             })
         }
-        Write::Rebase { .. } => plan_rebase(head, write, workspace, agent).await,
+        Write::Rebase { .. } => plan_rebase(head, write, workspace, agent, destinations).await,
         Write::Revert { .. } => {
             refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
             Ok(Planned {
@@ -1013,7 +1030,8 @@ async fn plan(
             let scope = scope(head, jj_name);
             let found = match target {
                 EditTarget::Rewrite(revision) => {
-                    rewrite::writable(&repo, revision, expected.as_ref(), &scope).await?
+                    rewrite::writable(&repo, revision, expected.as_ref(), &scope, destinations)
+                        .await?
                 }
                 EditTarget::NewOn(revision) => {
                     rewrite::buildable(&repo, revision, expected.as_ref(), &scope).await?
@@ -1063,6 +1081,7 @@ async fn plan_rebase(
     write: &Write,
     workspace: Option<WorkspaceId>,
     agent: Option<&str>,
+    destinations: &Destinations,
 ) -> Result<Planned, ManagerError> {
     let Write::Rebase {
         revision,
@@ -1086,7 +1105,13 @@ async fn plan_rebase(
     let repo = head.repo.readonly();
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let request = rebase_request(revision, onto, *mode, expected.as_ref(), remote.as_deref());
-    let planned = rebase::plan(&repo, &request, &scope(head, jj_name.as_deref())).await?;
+    let planned = rebase::plan(
+        &repo,
+        &request,
+        &scope(head, jj_name.as_deref()),
+        destinations,
+    )
+    .await?;
     let workspaces = match planned.action {
         rebase::Action::Move { workspaces, .. } => workspaces,
         rebase::Action::StartOn { workspace } => vec![workspace],
@@ -1122,7 +1147,9 @@ async fn resolve_target(
     let scope = scope(head, jj_name.as_deref());
     let expected = rewrite::parse_expected(repo, expected)?;
     let resolve = async |revision: &str, expected: Option<&CommitIdHex>| match check {
-        Check::Writable => rewrite::writable(repo, revision, expected, &scope).await,
+        Check::Writable => {
+            rewrite::writable(repo, revision, expected, &scope, &target.destinations).await
+        }
         Check::Buildable => rewrite::buildable(repo, revision, expected, &scope).await,
     };
     let found = resolve(revision, expected.as_ref()).await;
@@ -1330,7 +1357,7 @@ async fn commit(
             let request =
                 rebase_request(revision, onto, *mode, expected.as_ref(), remote.as_deref());
             let scope = scope(head, jj_name.as_deref());
-            let planned = match rebase::plan(&repo, &request, &scope).await {
+            let planned = match rebase::plan(&repo, &request, &scope, &target.destinations).await {
                 // A commit step 3's snapshot rewrote (the caller named a
                 // working-copy commit by id) is followed, as `resolve_target`
                 // follows one; with an expected id it is a mismatch.
@@ -1347,7 +1374,7 @@ async fn commit(
                     }
                     let request =
                         rebase_request(new.as_str(), onto, *mode, None, remote.as_deref());
-                    rebase::plan(&repo, &request, &scope).await?
+                    rebase::plan(&repo, &request, &scope, &target.destinations).await?
                 }
                 planned => planned?,
             };
@@ -1407,7 +1434,10 @@ async fn commit(
         } => {
             meta.description.clone_from(description);
             meta.transitions.clone_from(transitions);
-            let started = head.repo.start_on_landed(workspaces, &meta).await?;
+            let started = head
+                .repo
+                .start_on_landed(workspaces, &target.destinations, &meta)
+                .await?;
             written.op_id = started.op_id;
             written.started = started.started;
         }

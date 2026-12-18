@@ -534,6 +534,10 @@ fn rewrite_reason(error: &RewriteError) -> Option<(&'static str, BTreeMap<String
             ]),
         ),
         RewriteError::Immutable(id) => (reason::IMMUTABLE_REVISION, commit(id)),
+        RewriteError::Landed { commit_id, head } => (
+            reason::IMMUTABLE_REVISION,
+            meta(&[("commit_id", commit_id.to_string()), ("head", head.clone())]),
+        ),
         RewriteError::Hidden(id) => (reason::HIDDEN_REVISION, commit(id)),
         RewriteError::SignoffWithoutDescription => {
             (reason::SIGNOFF_WITHOUT_DESCRIPTION, BTreeMap::new())
@@ -930,7 +934,13 @@ fn rewrite_advice(error: &RewriteError) -> Option<Advice> {
             "The commit was rewritten since it was read (a snapshot, or another write); read the change again and retry with its current commit id.",
         )),
         RewriteError::Immutable(_) => Some(Advice::hint(
-            "Trunk, tags and untracked remote bookmarks are immutable; rewrite a change on top of them instead.",
+            "Trunk and tags are immutable; rewrite a change on top of them instead.",
+        )),
+        RewriteError::Landed { head, .. } => Some(Advice::run(
+            format!(
+                "That commit has landed on {head}, and landed history is not rewritten. Make a new change on top of {head} instead."
+            ),
+            ["reef", "ws", "create", "--new-on", head.as_str()],
         )),
         _ => None,
     }
