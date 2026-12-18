@@ -834,6 +834,45 @@ async fn a_tree_gc_pruned_is_written_again() {
     );
 }
 
+/// Issue #318: the same, with the prune run by a `git gc` outside the
+/// [`Repo`]. The second GC abandons the operations that named c1 and keeps
+/// its objects, which the first GC's pack made newer than the cutoff;
+/// `git gc --prune=now` then deletes them behind the loaded store's back.
+#[tokio::test]
+async fn a_tree_an_external_git_gc_pruned_is_written_again() {
+    let (_dir, mut repo) = init().await;
+    let root = repo.workspace_root().to_owned();
+    let (c1, _c2) = two_snapshots(&mut repo).await;
+    past_this_second().await;
+    let after_two = SystemTime::now();
+    past_this_second().await;
+    repo.gc(keep()).await.unwrap();
+    let tree = tree_of(&root, &c1);
+
+    write(&root, "a.txt", "third version\n");
+    repo.snapshot("three").await.unwrap();
+    repo.gc(after_two).await.unwrap();
+    assert!(
+        git(&root, &["cat-file", "-e", &tree]).is_some(),
+        "c1's tree is newer than the cutoff, so the GC keeps it"
+    );
+    // A write loads every pack index into the reopened store.
+    write(&root, "a.txt", "fourth version\n");
+    repo.snapshot("four").await.unwrap();
+
+    git(&root, &["gc", "--prune=now", "--quiet"]).expect("git gc");
+    assert!(git(&root, &["cat-file", "-e", &tree]).is_none(), "pruned");
+
+    write(&root, "a.txt", &"first version\n".repeat(1000));
+    let again = repo.snapshot("first again").await.unwrap().wc_commit;
+    assert_eq!(tree_of(&root, &again), tree, "the same tree as c1's");
+    assert!(
+        git(&root, &["cat-file", "-e", &tree]).is_some(),
+        "the snapshot's tree is on disk"
+    );
+    git(&root, &["fsck", "--connectivity-only"]).expect("git fsck");
+}
+
 /// `settings()` with `git` replaced by a script that runs it and then
 /// fails, so `git gc` collects and still reports an error.
 fn settings_with_failing_git(dir: &Path) -> UserSettings {
