@@ -143,6 +143,11 @@ fn run(mut head: RepoHead, rx: &mpsc::Receiver<Message>) {
                     // this job does not start from a stale operation.
                     reload(&mut head);
                 }
+                // A `git gc` outside the daemon may have deleted packs
+                // since the last job, and this one may write (#318).
+                if let Err(error) = pollster::block_on(head.repo.reread_packs()) {
+                    tracing::error!(error = %ErrorChain(&error), "cannot list the git packs again");
+                }
                 // `call` catches the job's own panic; this guards the loop
                 // against anything else.
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut head)));
