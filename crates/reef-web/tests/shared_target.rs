@@ -62,7 +62,6 @@ fn cargo(root: &Path, target: &Path, args: &[&str]) {
         .args(["--offline", "--quiet", "--target-dir"])
         .arg(target)
         .current_dir(root)
-        .env_remove("CARGO_TARGET_DIR")
         .output()
         .expect("run cargo");
     assert!(
