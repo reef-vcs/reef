@@ -197,6 +197,7 @@ fn reread_packs(head: &mut RepoHead) {
             tracing::error!(error = %ErrorChain(&error), "cannot list the git packs again");
         }
         Err(_) => {
+            tracing::error!("listing the git packs again panicked; reopening the repository");
             head.note_panicked();
             reload(head);
         }
