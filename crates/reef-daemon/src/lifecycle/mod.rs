@@ -1014,13 +1014,18 @@ async fn transition_inner(
     let shared = Arc::new(create_lock.read_owned().await);
     let lifecycle_lock = state.lifecycle.lock(repo);
     let _held = lifecycle_lock.lock().await;
-    let destinations = state.db.landing_destinations(repo)?;
+    // Only a proposal leads to a landing that would rewrite what landed on
+    // a destination. Read under the lifecycle lock, which every landing's
+    // queued row is written under.
+    let destinations = (request.to == LifecycleState::Proposed)
+        .then(|| state.db.landing_destinations(repo))
+        .transpose()?;
 
     let resolved = {
         let (request, destinations) = (request.clone(), destinations.clone());
         handle
             .call_async(move |head| {
-                async move { resolve(head, &request, &destinations).await }.boxed_local()
+                async move { resolve(head, &request, destinations.as_ref()).await }.boxed_local()
             })
             .await?
     };
@@ -1084,8 +1089,9 @@ async fn transition_inner(
                         head_repo,
                         &head,
                         bookmark,
-                        (&user_email, &root),
-                        &destinations,
+                        &user_email,
+                        &root,
+                        destinations.as_ref(),
                     )
                     .await
                 }
@@ -1444,8 +1450,9 @@ async fn stack_below(
     head_repo: &mut crate::repo::RepoHead,
     head: &reef_lib::jj::CommitIdHex,
     bookmark: Option<String>,
-    (user_email, root): (&str, &std::path::Path),
-    destinations: &Destinations,
+    user_email: &str,
+    root: &std::path::Path,
+    destinations: Option<&Destinations>,
 ) -> Result<Vec<Facts>, LifecycleError> {
     let repo = head_repo.repo.readonly();
     let bookmark = bookmark
@@ -1480,14 +1487,17 @@ async fn stack_below(
     Ok(below)
 }
 
-/// Refuses `commit` when it has landed on one of `destinations` (#479):
-/// landing it, or a stack above it, elsewhere would rewrite it and move
-/// the destination without its gate.
+/// Refuses `commit` when it has landed on one of `destinations` (#479),
+/// given for a proposal: landing it, or a stack above it, elsewhere would
+/// rewrite it and move the destination without its gate.
 async fn refuse_landed(
     repo: &ReadonlyRepo,
-    destinations: &Destinations,
+    destinations: Option<&Destinations>,
     commit: &reef_lib::jj::CommitIdHex,
 ) -> Result<(), LifecycleError> {
+    let Some(destinations) = destinations else {
+        return Ok(());
+    };
     match revset::destination_head(repo, destinations, commit).await? {
         Some(head) => Err(RewriteError::Landed {
             commit_id: commit.clone(),
@@ -1513,7 +1523,7 @@ fn stack_error(error: land::LandError) -> LifecycleError {
 async fn resolve(
     head: &mut crate::repo::RepoHead,
     request: &TransitionRequest,
-    destinations: &Destinations,
+    destinations: Option<&Destinations>,
 ) -> Result<Facts, LifecycleError> {
     let expected = rewrite::parse_expected(&head.repo.readonly(), &request.expected_commit)?;
     let workspace = request.workspace.as_ref().map(|record| record.id);

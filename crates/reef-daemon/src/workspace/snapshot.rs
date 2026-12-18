@@ -899,7 +899,7 @@ impl Manager {
 /// The blocking half of a snapshot, with the jj handle locked.
 struct Pipeline<'a> {
     entry: &'a Arc<WorkspaceEntry>,
-    db: &'a Db,
+    db: &'a Arc<Db>,
     id: WorkspaceId,
     kind: SnapshotKind,
     expected: Option<&'a CommitIdHex>,
@@ -917,8 +917,9 @@ struct Pipeline<'a> {
     /// Queues the follows of the workspaces a commit's rebase of
     /// descendants moves (#91, #202).
     manager: Option<Arc<Manager>>,
-    /// The repository's landing destinations: a commit landed on one gets
-    /// the scan as a new change, as on `trunk()` (#479).
+    /// The repository's landing destinations when the scan began: a
+    /// commit landed on one gets the scan as a new change, as on `trunk()`
+    /// (#479). The commit reads them again.
     destinations: &'a Destinations,
 }
 
@@ -935,7 +936,8 @@ impl Pipeline<'_> {
             repo: &'r mut Repo,
             (expected, unfinished): (Option<&CommitIdHex>, Option<&Unfinished>),
             sources: &IgnoreSources<'_>,
-            (prefixes, destinations): (Option<&[PathBuf]>, &Destinations),
+            prefixes: Option<&[PathBuf]>,
+            destinations: &Destinations,
         ) -> Result<reef_lib::jj::PendingSnapshot<'r>, SnapshotError> {
             pollster::block_on(repo.begin_snapshot(
                 expected,
@@ -945,13 +947,13 @@ impl Pipeline<'_> {
                 destinations,
             ))
         }
-        let (expected, prefixes) = (
-            (self.expected, self.unfinished.as_ref()),
-            (self.prefixes, self.destinations),
-        );
+        let (expected, prefixes) = ((self.expected, self.unfinished.as_ref()), self.prefixes);
+        let destinations = self.destinations;
         match permit.pool() {
-            Some(pool) => pool.install(move || scan(repo, expected, sources, prefixes)),
-            None => scan(repo, expected, sources, prefixes),
+            Some(pool) => {
+                pool.install(move || scan(repo, expected, sources, prefixes, destinations))
+            }
+            None => scan(repo, expected, sources, prefixes, destinations),
         }
     }
 
@@ -1166,10 +1168,14 @@ impl Pipeline<'_> {
     ) -> Result<Committed, ManagerError> {
         let manager = self.manager.clone();
         let name = self.id.jj_workspace_name();
-        let destinations = self.destinations.clone();
+        let (db, repo_id) = (Arc::clone(self.db), self.entry.record().repo_id);
         let committed = pollster::block_on(self.entry.repo.call_async(move |head| {
             async move {
                 let before = Arc::clone(head.repo.head());
+                // Read on the repository thread, where a land operation is
+                // written after its landing's row: a first landing since
+                // the scan began is seen.
+                let destinations = db.landing_destinations(repo_id)?;
                 let plan = match moved_to(&before, &plan, &name).await? {
                     Some(to) => reef_lib::jj::snapshot::onto_moved(&before, &plan, &to).await?,
                     None => plan,
@@ -1185,7 +1191,7 @@ impl Pipeline<'_> {
                     // loads this head clears the mark set here.
                     moved = manager.moved_by(&before, &committed, &name).await;
                 }
-                Ok::<_, SnapshotError>(Committed {
+                Ok::<_, ManagerError>(Committed {
                     commit: committed,
                     moved,
                     carried: plan.carried,
@@ -1194,8 +1200,7 @@ impl Pipeline<'_> {
             .boxed_local()
         }));
         match committed {
-            Ok(Ok(committed)) => Ok(committed),
-            Ok(Err(error)) => Err(error.into()),
+            Ok(committed) => committed,
             Err(error) => Err(error.into()),
         }
     }

@@ -468,12 +468,12 @@ impl Repo {
 
     /// Gives each of `workspaces` (jj names) whose working-copy commit is
     /// immutable (it has landed: on `trunk()`, on one of `destinations`, or
-    /// under a tag) a new empty
-    /// working-copy commit on it, as `jj new` does, in one operation
-    /// recorded with `meta`, which this [`Repo`] adopts (issue #248). Names
-    /// with no working-copy commit, or a mutable one, are skipped. Writes
-    /// nothing when none moved and `meta` records no transition; with
-    /// transitions the operation is written anyway, so they are recorded.
+    /// under a tag) a new empty working-copy commit on it, as `jj new` does,
+    /// in one operation recorded with `meta`, which this [`Repo`] adopts
+    /// (issue #248). Names with no working-copy commit, or a mutable one,
+    /// are skipped. Writes nothing when none moved and `meta` records no
+    /// transition; with transitions the operation is written anyway, so
+    /// they are recorded.
     #[tracing::instrument(skip_all, fields(repo = %self.workspace_root().display(), workspaces_count = workspaces.len()))]
     pub async fn start_on_landed(
         &mut self,

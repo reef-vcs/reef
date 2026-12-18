@@ -726,7 +726,6 @@ impl Fixture {
     }
 }
 
-// 6
 // #479: what landed on a destination other than trunk is landed for every
 // write: under the local bookmark, and under a remote's side ahead of it;
 // never what is only beside it. Trunk answers first, and trunk's remote
@@ -831,6 +830,7 @@ async fn a_conflicted_destination_trunk_skips_still_holds_what_landed() {
     }
 }
 
+// 6
 #[tokio::test]
 async fn revert_operation() {
     let mut fx = Fixture::new().await;

@@ -585,8 +585,8 @@ pub fn choose_remote(
 }
 
 /// Plans publishing `request.revision` in `repo`, which the caller has
-/// imported git refs into. Writes nothing. Neither the commit nor the
-/// branch may be a landing destination's (`destinations`).
+/// imported git refs into. Writes nothing. The commit must not have landed
+/// on one of `destinations`, and the branch must not be one.
 #[tracing::instrument(skip_all)]
 pub async fn plan_push(
     repo: &ReadonlyRepo,

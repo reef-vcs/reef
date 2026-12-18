@@ -42,6 +42,9 @@ pub const DEFAULT_LOG: &str = "trunk() | working_copies() | mutable()";
 /// [`trunk`] tries.
 pub const DEFAULT_REMOTE: &str = "origin";
 
+/// The remote whose bookmarks are git's own refs.
+pub(crate) const GIT_REMOTE: &str = "git";
+
 /// How many commit ids [`RevisionError::Ambiguous`] lists at most.
 pub const MAX_LISTED: usize = 10;
 
@@ -237,7 +240,7 @@ pub(crate) fn destination_heads(repo: &ReadonlyRepo, names: &[String]) -> Vec<(S
             heads.push((name.clone(), id.clone()));
         }
         for (remote, _) in view.remote_views() {
-            if remote.as_str() == "git" {
+            if remote.as_str() == GIT_REMOTE {
                 continue;
             }
             let target = &view
@@ -289,17 +292,20 @@ async fn holding(
 
 /// The side of a landing destination `commit` is, or is an ancestor of, in
 /// `repo`'s view (#479): `release`, or `release@origin` for a remote's.
-/// `trunk()`'s bookmarks are left to [`immutable_head`]'s own rule.
+/// The bookmark `trunk()` picks is left to [`immutable_head`]'s own rule;
+/// a conflicted candidate it skips is not.
 pub async fn destination_head(
     repo: &ReadonlyRepo,
     destinations: &Destinations,
     commit: &CommitIdHex,
 ) -> Result<Option<String>, RevisionError> {
-    let trunk = trunk_names(repo);
+    let trunk = present_candidates(repo)
+        .find(|(_, _, target)| target.as_normal().is_some())
+        .map(|(name, ..)| name);
     let names: Vec<String> = destinations
         .names()
         .iter()
-        .filter(|name| !trunk.contains(name))
+        .filter(|name| trunk.as_ref() != Some(*name))
         .cloned()
         .collect();
     holding(repo, &commit.to_id(), destination_heads(repo, &names)).await

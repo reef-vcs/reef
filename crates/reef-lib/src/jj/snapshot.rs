@@ -871,7 +871,6 @@ impl Repo {
         let begun = Instant::now();
         let head = Arc::clone(&self.repo);
         let name = self.workspace_name().to_owned();
-        // A repository opened without the daemon has no landing records.
         let destinations = Destinations::none();
         let pending = self
             .begin_snapshot(None, None, &IgnoreSources::default(), None, &destinations)

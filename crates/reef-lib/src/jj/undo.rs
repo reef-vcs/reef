@@ -323,7 +323,7 @@ pub async fn undoable(op: &Operation, with_transitions: bool) -> Result<(), Undo
             view.git_heads.clone(),
             view.remote_views
                 .iter()
-                .find(|(remote, _)| remote.as_str() == GIT_REMOTE)
+                .find(|(remote, _)| remote.as_str() == revset::GIT_REMOTE)
                 .map(|(_, remote)| remote.clone()),
         )
     };
@@ -332,9 +332,6 @@ pub async fn undoable(op: &Operation, with_transitions: bool) -> Result<(), Undo
     }
     Ok(())
 }
-
-/// The remote whose bookmarks are git's own refs.
-const GIT_REMOTE: &str = "git";
 
 /// Loads `op` by id and refuses it unless it is [`undoable`] and an
 /// ancestor of `head`'s operation.

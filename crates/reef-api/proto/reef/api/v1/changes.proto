@@ -142,10 +142,10 @@ service ChangeService {
   // The answer's change keeps at most 3 MiB of its description, as
   // `description_cut` says (#441); ReadChangeDescription has the whole.
   //
-  // PROPOSED refuses an immutable, hidden, empty or conflicted change, and
-  // one commit of a divergent change. Every transition refuses a commit
-  // landed on a landing destination, and a stack proposal a member of the
-  // stack below that is. A recorded change with no visible
+  // PROPOSED refuses an immutable, hidden, empty or conflicted change, one
+  // commit of a divergent change, and a commit landed on a landing
+  // destination; a stack proposal also refuses a member of the stack below
+  // that landed on one. A recorded change with no visible
   // commit can still be withdrawn, declined or superseded, named by its
   // change id. Through the remote listener (R2.08):
   // any write token proposes a DRAFT change; only the token that proposed
