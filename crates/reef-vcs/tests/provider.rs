@@ -1403,3 +1403,37 @@ async fn a_name_starts_again_on_its_kept_change() {
     .await;
     assert!(!Path::new(&text(&other["path"])).join("left.txt").exists());
 }
+
+// #386: `reef ws create` run by an agent, as a harness runs a command
+// (`sh -c` under a process that is not a shell), is renewed while the
+// harness runs, with no flag; once the harness exits, it is reclaimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_is_held_while_its_caller_runs() {
+    let (daemon, repo) = daemon().await;
+    let _followers = Followers::of(&daemon);
+    let root = repo.root.clone();
+    let mut agent = Hook::run(
+        &daemon,
+        &format!(
+            "reef --no-autostart -o json ws create --repo {} --lease {HELD_LEASE}",
+            repo.id
+        ),
+        "claude-code-user-prompt-submit.json",
+        &json!({}),
+        &root,
+        true,
+    );
+    let (code, stdout) = agent.done().await;
+    assert_eq!(code, 0, "{stdout}");
+    let created: Value = serde_json::from_str(&stdout).unwrap();
+    let id = text(&created["id"]);
+
+    // Past the first lease (15 s) and its grace (2 s): still active.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let held = inspect(&daemon, &id).await;
+    assert_eq!(held["state"], "active", "{held}");
+
+    let _ = agent.harness.kill();
+    let _ = agent.harness.wait();
+    until_state(&daemon, &id, "reclaimed", Duration::from_secs(40)).await;
+}
