@@ -190,7 +190,7 @@ fn login_shell(name: &str) -> String {
     name.strip_prefix('-').unwrap_or(name).to_owned()
 }
 
-/// Who releases a held workspace (#386).
+/// Who releases a held workspace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ReleasedBy {
@@ -203,9 +203,7 @@ pub(crate) enum ReleasedBy {
     Creator,
 }
 
-/// How long a follower for `ws create` renews: the daemon's default
-/// `lease.max`, so a holder that never exits, such as a terminal or a tmux
-/// server, does not keep a forgotten workspace for good.
+/// How long a follower for `ws create` renews.
 const CREATOR_HOLD: std::time::Duration = std::time::Duration::from_hours(24);
 
 impl ReleasedBy {
@@ -234,7 +232,7 @@ pub(crate) struct Record {
     pub(crate) holder: Option<Holder>,
     /// When the follower started, RFC 3339.
     pub(crate) since: String,
-    /// A record from before #386 is a provider's.
+    /// Who releases the workspace.
     #[serde(default)]
     pub(crate) released_by: ReleasedBy,
 }
@@ -605,8 +603,6 @@ mod tests {
         assert_eq!(live(tmp.path(), &ws("l1")), vec![]);
         assert_eq!(read(tmp.path(), "w1"), vec![]);
 
-        // Two followers' records sit side by side; one never removes the
-        // other's.
         let other = Holder {
             pid: me.pid + 1,
             started_at: me.started_at,
@@ -626,7 +622,6 @@ mod tests {
         assert_eq!(read(tmp.path(), "w1"), vec![older]);
     }
 
-    /// #386: a record written before `released_by` is a provider's.
     #[test]
     fn an_old_record_is_a_programs() {
         let old = r#"{"workspace_id":"w1","lease_id":"l1","follower":{"pid":7,"started_at":1},"holder":null,"since":"2026-11-01T00:00:00.000Z"}"#;
@@ -634,8 +629,6 @@ mod tests {
         assert_eq!(record.released_by, ReleasedBy::Program);
     }
 
-    /// #386: a creator's hold ends after a day; a program's lasts while
-    /// the program runs.
     #[test]
     fn only_a_creators_hold_has_a_ceiling() {
         assert_eq!(

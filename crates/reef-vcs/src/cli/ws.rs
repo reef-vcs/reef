@@ -106,8 +106,7 @@ enum WsCommand {
         /// With --follow, stop once this process exits.
         #[arg(long, value_name = "PID", requires = "follow")]
         while_pid: Option<i32>,
-        /// With --follow, who releases the workspace: `ws create`'s
-        /// follower stops after a day.
+        /// With --follow, who releases the workspace.
         #[arg(long, value_enum, default_value_t, requires = "follow", hide = true)]
         released_by: ReleasedBy,
     },
@@ -1022,9 +1021,7 @@ pub(crate) async fn create_declared(
     }
 }
 
-/// `reef ws create`. Its lease is renewed while the program that ran it
-/// runs (#386), by the follower `ws provider` starts; resolved first, so a
-/// holder that is named and not running creates nothing.
+/// `reef ws create`.
 async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliError> {
     let hold_while = args
         .hold_while
@@ -1116,7 +1113,6 @@ mod tests {
         assert_eq!(count, 1);
     }
 
-    /// #386: `--hold-while` takes what `ws provider` takes, and `none`.
     #[test]
     fn hold_while_takes_none_too() {
         assert!(matches!(CreateHold::parse("none"), Ok(CreateHold::Unheld)));

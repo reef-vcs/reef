@@ -143,8 +143,7 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<(), Cl
         Ok(response) => {
             let ws = response.workspace.ok_or_else(|| missing("workspace"))?;
             // A holder record is this machine's; a remote daemon's
-            // workspaces have none here. A `ws create` hold only keeps the
-            // lease alive: its creator still releases it.
+            // workspaces have none here.
             let held = !super::remote_mode()
                 && global.state_dir().is_ok_and(|dir| {
                     super::holder::live(&dir, &ws)

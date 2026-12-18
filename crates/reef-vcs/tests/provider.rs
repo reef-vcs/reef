@@ -1413,9 +1413,6 @@ async fn a_name_starts_again_on_its_kept_change() {
     assert!(!Path::new(&text(&other["path"])).join("left.txt").exists());
 }
 
-// #386: `reef ws create` run by an agent, as a harness runs a command
-// (`sh -c` under a process that is not a shell), is renewed while the
-// harness runs, with no flag; once the harness exits, it is reclaimed.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_is_held_while_its_caller_runs() {
     let (daemon, repo) = daemon().await;
@@ -1437,11 +1434,9 @@ async fn create_is_held_while_its_caller_runs() {
     let created: Value = serde_json::from_str(&stdout).unwrap();
     let id = text(&created["id"]);
 
-    // Past the first lease (15 s) and its grace (2 s): still active.
     tokio::time::sleep(Duration::from_secs(20)).await;
     let held = inspect(&daemon, &id).await;
     assert_eq!(held["state"], "active", "{held}");
-    // Held only for its lease: the agent still releases it.
     let mut here = reef(&daemon);
     here.current_dir(text(&created["path"]))
         .args(["-o", "json", "here"]);
@@ -1458,7 +1453,6 @@ async fn create_is_held_while_its_caller_runs() {
     until_state(&daemon, &id, "reclaimed", Duration::from_secs(40)).await;
 }
 
-// #386: `--hold-while <pid>` holds the workspace while that process runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_is_held_while_a_named_process_runs() {
     let (daemon, repo) = daemon().await;
@@ -1491,7 +1485,6 @@ async fn create_is_held_while_a_named_process_runs() {
     until_state(&daemon, &id, "reclaimed", Duration::from_secs(40)).await;
 }
 
-// #386: `--hold-while none` is the lease alone, as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_held_by_none_is_reclaimed() {
     let (daemon, repo) = daemon().await;
@@ -1507,11 +1500,9 @@ async fn create_held_by_none_is_reclaimed() {
         .join("logs")
         .join(format!("follower-{id}.log"));
     assert!(!log.exists(), "a follower started");
-    // Length, grace, a tick, and room for a slow machine.
     until_state(&daemon, &id, "reclaimed", Duration::from_secs(30)).await;
 }
 
-// #386: a named holder that is not running creates nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_held_by_a_dead_process_creates_nothing() {
     let (daemon, repo) = daemon().await;
@@ -1536,8 +1527,6 @@ async fn create_held_by_a_dead_process_creates_nothing() {
     assert_eq!(listed, json!([]), "{listed}");
 }
 
-// #386: a follower that cannot start leaves the workspace created, and
-// says how to renew it.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_without_a_follower_still_creates() {
     use std::os::unix::fs::PermissionsExt as _;
