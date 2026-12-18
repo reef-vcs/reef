@@ -665,7 +665,8 @@ fn keep_for_others(
     let others = records
         .iter()
         .filter(|record| {
-            holder::alive(&record.follower)
+            record.released_by == ReleasedBy::Program
+                && holder::alive(&record.follower)
                 && record
                     .holder
                     .is_some_and(|holder| holder != caller && holder::alive(&holder))
