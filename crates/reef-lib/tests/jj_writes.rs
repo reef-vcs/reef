@@ -830,6 +830,40 @@ async fn a_conflicted_destination_trunk_skips_still_holds_what_landed() {
     }
 }
 
+/// The same when the candidate `trunk()` falls back to is the conflicted
+/// bookmark's own remote side.
+#[tokio::test]
+async fn a_conflicted_destination_under_its_remote_trunk_holds_what_landed() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    let x = new_commit(&mut tx, &[&base], &[("x", "1")], "x").await;
+    let y = new_commit(&mut tx, &[&base], &[("y", "1")], "y").await;
+    tx.repo_mut().set_remote_bookmark(
+        RefName::new("main").to_remote_symbol(RemoteName::new("origin")),
+        RemoteRef {
+            target: RefTarget::normal(base.id().clone()),
+            state: RemoteRefState::Tracked,
+        },
+    );
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new("main"),
+        RefTarget::from_legacy_form([base.id().clone()], [x.id().clone(), y.id().clone()]),
+    );
+    fx.commit(tx, "main conflicted").await;
+    let head = fx.head();
+    assert_eq!(revset::trunk(&head).unwrap().bookmark, "main@origin");
+    let main = Destinations::new(["main".to_owned()]);
+    for commit in [&x, &y] {
+        assert_eq!(
+            revset::immutable_head(&head, &main, &hex(commit))
+                .await
+                .unwrap(),
+            Some(ImmutableHead::Destination("main".to_owned()))
+        );
+    }
+}
+
 // 6
 #[tokio::test]
 async fn revert_operation() {
