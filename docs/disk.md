@@ -103,6 +103,19 @@ exclude_from_backups = true    # macOS: Time Machine exclusion of ~/.reef, bases
 
 A floor larger than the free space refuses every create, which is a way to stop new work on a machine. Changes take effect at the next daemon start.
 
+## One target directory per workspace
+
+Give each workspace its own build directory, which is cargo's default (`target/` inside the workspace). Do not point several workspaces at one with `CARGO_TARGET_DIR` or `build.target-dir` ([#386](https://github.com/reef-vcs/reef/issues/386), [ADR 0073](adr/0073-laptop-resource-budget.md) decision 5).
+
+Cargo rebuilds a crate when one of its files is newer than its last build. A workspace's files keep the mtimes of the commit it starts on, so they are older than another workspace's build. In a shared directory, cargo then reuses crates built from the other workspace's sources: a test that exists only in the other workspace runs, and a fix made only there makes this workspace's tests pass.
+
+These do not make a shared directory safe:
+
+- **New mtimes for a new workspace.** A workspace that builds after this one was made still writes output newer than every file here.
+- **Nightly cargo's `-Zchecksum-freshness`.** It compares the contents of the files the compiler reads, but a build script's `rerun-if-changed` inputs, such as `.proto` files, still compare mtimes. A build script's output from another workspace is used here.
+
+[#273](https://github.com/reef-vcs/reef/issues/273) plans to share dependency build output safely: a copy-on-write clone of output the daemon built from a commit, with no workspace's edits.
+
 ## What a repository can do
 
 The largest savings measured ([fleet benchmark](fleet-benchmark.md#what-a-repository-can-do-today)) are a repository's own settings, which Reef recommends and never sets: `CARGO_INCREMENTAL=0` and `debug = "line-tables-only"` for Rust, `-trimpath` for Go.
