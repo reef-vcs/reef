@@ -549,9 +549,13 @@ jobs:
   # critical path (the macOS check job is). Browsers are downloaded, not cached, as Playwright
   # advises: their system packages are installed on every run anyway.
   web-e2e:
-    name: web e2e
+    name: web e2e (${{ matrix.project }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -572,15 +576,15 @@ jobs:
         run: npm ci
       - name: Browsers
         working-directory: web
-        run: npx playwright install --with-deps --only-shell chromium firefox webkit
+        run: npx playwright install --with-deps --only-shell ${{ matrix.project }}
       - name: Smoke test
-        run: just web-e2e
+        run: just web-e2e --project=${{ matrix.project }}
       # Traces hold the session token of a daemon that stopped before the upload, on a runner
       # that is gone after the job.
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
-          name: web-e2e
+          name: web-e2e-${{ matrix.project }}
           path: |
             web/test-results/
             web/playwright-report/
