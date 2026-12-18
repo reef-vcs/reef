@@ -106,6 +106,10 @@ enum WsCommand {
         /// With --follow, stop once this process exits.
         #[arg(long, value_name = "PID", requires = "follow")]
         while_pid: Option<i32>,
+        /// With --while-pid, the start time that process had when it was
+        /// named, so a reused pid is not followed.
+        #[arg(long, value_name = "TIME", requires = "while_pid", hide = true)]
+        while_started_at: Option<u64>,
         /// With --follow, who releases the workspace.
         #[arg(long, value_enum, default_value_t, requires = "follow", hide = true)]
         released_by: ReleasedBy,
@@ -326,6 +330,7 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
             lease_id,
             follow: true,
             while_pid,
+            while_started_at,
             released_by,
         } => {
             follow(
@@ -333,7 +338,7 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
                 global,
                 workspace.as_deref(),
                 lease_id.as_deref(),
-                while_pid,
+                while_pid.map(|pid| (pid, while_started_at)),
                 released_by,
             )
             .await
@@ -658,7 +663,7 @@ async fn follow(
     global: &Global,
     workspace: Option<&str>,
     lease_id: Option<&str>,
-    while_pid: Option<i32>,
+    while_pid: Option<(i32, Option<u64>)>,
     released_by: ReleasedBy,
 ) -> Result<(), CliError> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -667,13 +672,16 @@ async fn follow(
     let mut terminate = signal(SignalKind::terminate()).map_err(CliError::Signals)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(CliError::Signals)?;
     let holder = match while_pid {
-        Some(pid) => match holder::resolve(HoldWhile::Pid(pid)) {
-            Ok(holder) => Some(holder),
-            // Already gone: nothing to hold the lease for.
-            Err(_) => return Ok(()),
-        },
+        Some((pid, Some(started_at))) => {
+            Some(holder::Holder { pid, started_at }).filter(holder::alive)
+        }
+        Some((pid, None)) => holder::resolve(HoldWhile::Pid(pid)).ok(),
         None => None,
     };
+    // Already gone: nothing to hold the lease for.
+    if while_pid.is_some() && holder.is_none() {
+        return Ok(());
+    }
     let named = named_or_current(ctx, workspace).await?;
     // The first renewal is retried while the daemon is away (a restart,
     // a quiesce): the program that asked for the workspace was already

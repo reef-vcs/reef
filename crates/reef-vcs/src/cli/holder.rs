@@ -434,14 +434,13 @@ pub(crate) fn spawn_follower(
     if let Some(agent) = agent {
         command.arg("--agent").arg(agent);
     }
-    // A command told not to start a daemon starts none through its
-    // follower either.
-    if global.no_autostart {
-        command.arg("--no-autostart");
-    }
+    // A follower outlives the command that started it, so a daemon it
+    // started could outlive a `reef daemon stop` that came after.
     command
-        .args(["ws", "renew", "--follow", "--while-pid"])
+        .args(["--no-autostart", "ws", "renew", "--follow", "--while-pid"])
         .arg(holder.pid.to_string())
+        .arg("--while-started-at")
+        .arg(holder.started_at.to_string())
         .arg("--lease-id")
         .arg(lease_id)
         .args(["--released-by", released_by.name()])
