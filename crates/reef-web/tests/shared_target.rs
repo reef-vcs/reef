@@ -1,6 +1,4 @@
-//! Two checkouts of this crate sharing one target directory, as Reef
-//! workspaces do under one `CARGO_TARGET_DIR` (#386): a build in the second
-//! must read its own files, even after the first is gone.
+//! Builds two checkouts of this crate into one target directory (#386).
 
 #![allow(
     clippy::expect_used,
