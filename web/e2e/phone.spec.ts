@@ -5,6 +5,7 @@
 // code `reef remote pair` prints, at the remote listener's address, it shows
 // the inbox, a proposal and its diff, decides only once verified, and ends
 // when told.
+import { createServer } from "node:net";
 import type { Browser, Page } from "@playwright/test";
 import { FreezingProxy } from "./freeze";
 import { Authenticator, webAuthn } from "./passkey";
@@ -403,6 +404,43 @@ test("a paired phone reads, decides once verified, and ends when told", async ({
 });
 
 const NOT_FIREFOX = "a phone's Home Screen app is WebKit's or Chromium's";
+
+test("a remote origin answers once the daemon is started, though its port was taken at first", async ({
+  browser,
+  browserName,
+  reef,
+}) => {
+  test.skip(browserName !== "chromium", "the daemon's start is the same in every browser");
+  const listen = await freePort();
+  const squatter = createServer();
+  await new Promise<void>((listening) => squatter.listen(listen, "127.0.0.1", listening));
+  const leave = async () => {
+    await expect
+      .poll(
+        async () => {
+          try {
+            const status = (await reef.reef(["daemon", "status"], { quiet: true })) as {
+              remote?: { state: string };
+            };
+            return status.remote?.state;
+          } catch {
+            return "down";
+          }
+        },
+        { timeout: 30_000, intervals: [50] },
+      )
+      .toBe("failed");
+    await new Promise((closed) => squatter.close(closed));
+  };
+  const [origin] = await Promise.all([reef.serveRemote({ through: listen, listen }), leave()]);
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, baseURL: origin });
+  try {
+    const response = await (await context.newPage()).goto("/");
+    expect(response?.status()).toBe(200);
+  } finally {
+    await context.close();
+  }
+});
 
 /** A paired phone, live, whose connections can die, and whose time flows as it does and can be moved on. */
 async function withMortalConnection(
