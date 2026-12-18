@@ -138,7 +138,7 @@ impl AdviceCtx {
                 next: self.scoped(&["show", get("commit_id")]),
             },
             reason::IMMUTABLE_REVISION => Advice::hint(
-                "Trunk, tags and untracked remote bookmarks are immutable; describe or abandon a change on top of them.",
+                "Trunk and tags are immutable; describe or abandon a change on top of them.",
             ),
             reason::HIDDEN_REVISION => Advice::hint(
                 "That commit was rewritten since it was read (a snapshot, or another write); name the change, or its current commit from `reef log`.",
@@ -742,6 +742,31 @@ mod tests {
             Some(Advice::hint("the daemon's words")),
         ));
         assert_eq!(error.advice().unwrap().hint, "the daemon's words");
+    }
+
+    /// #479: a refusal of what landed on a destination keeps the daemon's
+    /// hint and its `next`, a command the CLI parses; trunk's refusal has
+    /// no command and keeps the table's hint.
+    #[test]
+    fn a_landed_refusal_keeps_the_daemons_next() {
+        use clap::Parser as _;
+        let ctx = ctx();
+        let landed = Advice::run(
+            "That commit has landed on release, and landed history is not rewritten. Make a new change on top of release instead.",
+            argv(&["reef", "ws", "create", "--new-on", "release"]),
+        );
+        let error = ctx.refine(daemon_error(
+            ErrorKind::Conflict,
+            reason::IMMUTABLE_REVISION,
+            &[("commit_id", COMMIT), ("head", "release")],
+            Some(landed.clone()),
+        ));
+        assert_eq!(error.advice(), Some(landed.clone()));
+        assert_eq!(error.metadata().get("head").unwrap(), "release");
+        crate::cli::Cli::try_parse_from(&landed.next).unwrap();
+        let trunk = refined(&ctx, reason::IMMUTABLE_REVISION, &[("commit_id", COMMIT)]);
+        assert!(trunk.hint.starts_with("Trunk and tags"), "{trunk:?}");
+        assert_eq!(trunk.next, Vec::<String>::new());
     }
 
     /// R2.27 test 18: a page error, or a missing operation the command was

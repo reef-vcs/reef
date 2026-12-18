@@ -16,6 +16,7 @@ use jj_lib::settings::UserSettings;
 use jj_lib::workspace::Workspace;
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::oplog::OpEntry;
+use reef_lib::jj::revset::Destinations;
 use reef_lib::jj::settings::{
     Fsmonitor, Identity, SettingsSpec, user_settings, user_settings_from_spec,
 };
@@ -535,7 +536,13 @@ async fn sibling_operation_is_reported() {
         .unwrap();
 
     let err = second
-        .begin_snapshot(None, None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            None,
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .err()
         .unwrap();
@@ -550,7 +557,13 @@ async fn sibling_operation_is_reported() {
 
     second.reload_at_head().await.unwrap();
     let pending = second
-        .begin_snapshot(None, None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            None,
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(!pending.changed());
@@ -570,19 +583,36 @@ async fn unsaved_state_after_commit_adopts() {
     write(dir.path(), "a.txt", "hello\n");
     let head = Arc::clone(repo.head());
     let pending = repo
-        .begin_snapshot(None, None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            None,
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.changed());
     let plan = pending.plan().clone();
-    let committed = commit_snapshot(&head, &plan, &OpMeta::new(OpKind::Snapshot, "test"))
-        .await
-        .unwrap();
+    let committed = commit_snapshot(
+        &head,
+        &plan,
+        &OpMeta::new(OpKind::Snapshot, "test"),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
     drop(pending); // the working-copy state is not saved
     repo.set_head(Arc::clone(&committed.repo));
 
     let pending = repo
-        .begin_snapshot(None, None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            None,
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.adopted(), "{pending:?}");

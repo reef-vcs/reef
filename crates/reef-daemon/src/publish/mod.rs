@@ -444,6 +444,9 @@ fn describe_push(error: &PushError, context: &Context) -> Option<Described> {
                 Unpublishable::CheckedOut => format!(
                     "{branch} is checked out in the repository's git working tree; publish to another branch with --branch."
                 ),
+                Unpublishable::Destination => format!(
+                    "{branch} is a landing destination, and only a landing moves it; publish to a review branch (omit --branch, or name another), and land with `reef land`."
+                ),
             }),
         ),
         PushError::Diverged { branch, foreign } => {
@@ -816,6 +819,7 @@ async fn plan_job(
     let request = input.request.clone();
     let user_email = input.user_email.clone();
     let root = input.root.clone();
+    let destinations = state.db.landing_destinations(input.repo)?;
     let planned = input
         .handle
         .call_async(move |head| {
@@ -837,7 +841,7 @@ async fn plan_job(
                     user_email: &user_email,
                     root: &root,
                 };
-                let plan = push::plan_push(&repo, &request, &scope).await?;
+                let plan = push::plan_push(&repo, &request, &scope, &destinations).await?;
                 let info = match Describer::new(&repo, &scope) {
                     Ok(describer) => describer.describe(&plan.commit).await.ok(),
                     Err(_) => None,

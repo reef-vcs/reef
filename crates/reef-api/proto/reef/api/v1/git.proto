@@ -31,14 +31,16 @@ service GitService {
   //
   // Errors: the revision reasons of ChangeService; FAILED_PRECONDITION with
   // reason EXPECTED_COMMIT_MISMATCH, SNAPSHOT_FAILED (metadata
-  // `workspace_id`), IMMUTABLE_REVISION or HIDDEN_REVISION (metadata
-  // `commit_id`), CHANGE_EMPTY, CHANGE_CONFLICTED, CHANGE_DIVERGENT,
+  // `workspace_id`), IMMUTABLE_REVISION (metadata `commit_id`, and `head`
+  // for a commit landed on a landing destination) or HIDDEN_REVISION
+  // (metadata `commit_id`), CHANGE_EMPTY, CHANGE_CONFLICTED, CHANGE_DIVERGENT,
   // CHANGE_UNDESCRIBED, COMMIT_IDENTITY_MISSING, COMMIT_AUTHOR_DEFAULT or
   // INCLUDES_WORKING_COPY (metadata `change_id`, `commit_id`, and
   // `workspace` for the last), RANGE_TOO_LARGE (metadata `count`),
   // NO_GIT_BACKEND, GIT_REMOTE_REQUIRED (metadata `remotes`),
   // BRANCH_NOT_PUBLISHABLE (metadata `branch`, `why`: `trunk`,
-  // `remote_head`, `immutable` or `checked_out`), BRANCH_DIVERGED (metadata
+  // `remote_head`, `immutable`, `checked_out` or `destination`, a landing
+  // destination's branch), BRANCH_DIVERGED (metadata
   // `remote_commit_id`, `remote_change_id`, `remote_author`,
   // `remote_summary`, `remote_hidden`), BRANCH_CONFLICTED, BRANCH_MOVED,
   // REMOTE_REJECTED (metadata `remote_reason`), GIT_TOO_OLD,
@@ -180,8 +182,8 @@ message PublishChangeRequest {
   bool signoff = 8;
   // Replace a branch holding another change's commit, or move a person's
   // local bookmark of the branch's name. Never past the lease, and never
-  // onto trunk's branch, the remote's HEAD branch, an immutable branch or
-  // git's checked-out branch.
+  // onto trunk's branch, a landing destination's, the remote's HEAD
+  // branch, an immutable branch or git's checked-out branch.
   bool force = 9;
   // Plan and check only: no snapshot, describe, push or operation.
   bool dry_run = 10;

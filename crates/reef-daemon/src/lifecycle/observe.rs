@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use reef_lib::error::ErrorChain;
 use reef_lib::jj::lifecycle::on_trunk;
-use reef_lib::jj::revset;
+use reef_lib::jj::revset::{self, Destinations};
 use reef_lib::jj::{ChangeIdHex, CommitIdHex, ReadonlyRepo};
 
 use crate::daemon::AppState;
@@ -114,6 +114,10 @@ async fn look_at(
         .manager
         .handle(repo)
         .map_err(|error| ErrorChain(&error).to_string())?;
+    let destinations = state
+        .db
+        .landing_destinations(repo)
+        .map_err(|error| ErrorChain(&error).to_string())?;
     let (found, mut on_landed) = {
         let tip = Arc::clone(&tip);
         state
@@ -122,7 +126,7 @@ async fn look_at(
                 let found = on_trunk(&tip, &ids)
                     .await
                     .map_err(|error| ErrorChain(&error).to_string())?;
-                let on_landed = landed_working_copies(&tip, &active).await?;
+                let on_landed = landed_working_copies(&tip, &active, &destinations).await?;
                 Ok::<_, String>((found, on_landed))
             })
             .await
@@ -156,17 +160,19 @@ async fn look_at(
 }
 
 /// Of `active`, the workspaces whose working-copy commit in `tip`'s view
-/// has landed (is immutable), with that commit.
+/// has landed (is immutable, or on one of `destinations`), with that
+/// commit.
 async fn landed_working_copies(
     tip: &ReadonlyRepo,
     active: &[WorkspaceId],
+    destinations: &Destinations,
 ) -> Result<Vec<(WorkspaceId, CommitIdHex)>, String> {
     let mut found = Vec::new();
     for id in active {
         let Some(commit) = reef_lib::jj::view_wc_commit(tip, &id.jj_workspace_name()) else {
             continue;
         };
-        if revset::immutable_head(tip, &commit)
+        if revset::immutable_head(tip, destinations, &commit)
             .await
             .map_err(|error| ErrorChain(&error).to_string())?
             .is_some()

@@ -53,7 +53,7 @@ use jj_lib::transaction::TransactionCommitError;
 use super::log::Describer;
 use super::oplog::OpMeta;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
-use super::revset::{RevisionError, RevsetScope};
+use super::revset::{Destinations, RevisionError, RevsetScope};
 use super::rewrite::{self, RewriteError};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -209,6 +209,8 @@ pub enum Unpublishable {
     Immutable,
     /// It is git's checked-out branch in a colocated repository.
     CheckedOut,
+    /// It is a landing destination's bookmark (#479).
+    Destination,
 }
 
 impl Unpublishable {
@@ -219,6 +221,7 @@ impl Unpublishable {
             Unpublishable::RemoteHead => "remote_head",
             Unpublishable::Immutable => "immutable",
             Unpublishable::CheckedOut => "checked_out",
+            Unpublishable::Destination => "destination",
         }
     }
 }
@@ -327,7 +330,8 @@ pub enum PushError {
     /// A branch name Reef does not push to.
     #[error("{0:?} is not a branch name Reef pushes to")]
     InvalidBranch(String),
-    /// The branch is trunk's, the remote's HEAD, immutable, or checked out.
+    /// The branch is trunk's, the remote's HEAD, immutable, checked out,
+    /// or a landing destination's.
     #[error("branch {branch:?} cannot be published to ({})", why.as_str())]
     NotPublishable {
         /// The branch.
@@ -581,17 +585,25 @@ pub fn choose_remote(
 }
 
 /// Plans publishing `request.revision` in `repo`, which the caller has
-/// imported git refs into. Writes nothing.
+/// imported git refs into. Writes nothing. The commit must not have landed
+/// on one of `destinations`, and the branch must not be one.
 #[tracing::instrument(skip_all)]
 pub async fn plan_push(
     repo: &ReadonlyRepo,
     request: &PushRequest,
     scope: &RevsetScope<'_>,
+    destinations: &Destinations,
 ) -> Result<PushPlan, PushError> {
     let names = remote_names(repo)?;
     let remote = choose_remote(&names, request.git_remote.trim(), &request.allowed_remotes)?;
-    let writable =
-        rewrite::writable(repo, &request.revision, request.expected.as_ref(), scope).await?;
+    let writable = rewrite::writable(
+        repo,
+        &request.revision,
+        request.expected.as_ref(),
+        scope,
+        destinations,
+    )
+    .await?;
     let commit_id = writable.commit_id.to_id();
     let commit = repo.store().get_commit_async(&commit_id).await?;
     let change = writable.change_id.clone();
@@ -637,7 +649,7 @@ pub async fn plan_push(
         .chain(std::iter::once(change.clone()))
         .collect();
 
-    check_publishable(repo, &remote, &branch).await?;
+    check_publishable(repo, &remote, &branch, destinations).await?;
     let branch_ref = BranchRef {
         remote: &remote,
         branch: &branch,
@@ -1049,12 +1061,14 @@ async fn check_range(
     Ok(())
 }
 
-/// Refuses trunk's branch, the remote's HEAD branch, a branch whose remote
-/// bookmark is immutable, and git's checked-out branch.
+/// Refuses trunk's branch, a landing destination's, the remote's HEAD
+/// branch, a branch whose remote bookmark is immutable, and git's
+/// checked-out branch.
 async fn check_publishable(
     repo: &ReadonlyRepo,
     remote: &str,
     branch: &str,
+    destinations: &Destinations,
 ) -> Result<(), PushError> {
     let refuse = |why| {
         Err(PushError::NotPublishable {
@@ -1067,6 +1081,9 @@ async fn check_publishable(
         if name == branch {
             return refuse(Unpublishable::Trunk);
         }
+    }
+    if destinations.names().iter().any(|name| name == branch) {
+        return refuse(Unpublishable::Destination);
     }
     if super::git::remote_head(repo.store(), remote).as_deref() == Some(branch) {
         return refuse(Unpublishable::RemoteHead);

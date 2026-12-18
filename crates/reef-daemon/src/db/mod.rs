@@ -129,7 +129,8 @@ pub use webhooks::{AttemptOutcome, EndpointSummary, WebhookDeliveryRow};
 /// `0047_intent_escalation` (R3.29), `0050_remote_passkeys` (R3.40's
 /// second pull request; `0048` and `0049` are the sibling tickets' slots),
 /// `0051_base_moves` (#424), `0052_web_touches` (#478), `0053_push`
-/// (R3.40's third pull request) and `0054_webhook_deliveries` (R3.46).
+/// (R3.40's third pull request), `0054_webhook_deliveries` (R3.46) and
+/// `0055_landing_destinations` (#479).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -287,6 +288,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0054_webhook_deliveries",
         include_str!("migrations/0054_webhook_deliveries.sql"),
+    ),
+    (
+        "0055_landing_destinations",
+        include_str!("migrations/0055_landing_destinations.sql"),
     ),
 ];
 
@@ -1096,7 +1101,8 @@ mod tests {
                 "0051_base_moves",
                 "0052_web_touches",
                 "0053_push",
-                "0054_webhook_deliveries"
+                "0054_webhook_deliveries",
+                "0055_landing_destinations"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1169,7 +1175,8 @@ mod tests {
                 "0051_base_moves",
                 "0052_web_touches",
                 "0053_push",
-                "0054_webhook_deliveries"
+                "0054_webhook_deliveries",
+                "0055_landing_destinations"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();

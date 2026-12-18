@@ -28,6 +28,7 @@ use reef_lib::jj::diff::conflicted_paths;
 use reef_lib::jj::files::{self, Edit, EditAction};
 use reef_lib::jj::land::LandTarget;
 use reef_lib::jj::rebase::{self, RebaseMode, RebaseRequest};
+use reef_lib::jj::revset::Destinations;
 use reef_lib::jj::revset::{RevisionError, RevsetScope};
 use reef_lib::jj::settings::user_settings_with_max_new_file_size;
 use reef_lib::jj::settings::{Identity, user_settings};
@@ -621,7 +622,13 @@ async fn stale_adopts_when_clean() {
 
     y.set_head(Arc::clone(x.head()));
     let pending = y
-        .begin_snapshot(Some(&shared), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&shared),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.adopted());
@@ -662,6 +669,7 @@ async fn stale_diverges_when_dirty() {
             None,
             &IgnoreSources::default(),
             None,
+            &Destinations::none(),
         )
         .await
         .unwrap();
@@ -674,6 +682,7 @@ async fn stale_diverges_when_dirty() {
         x.head(),
         &plan,
         &OpMeta::new(OpKind::Snapshot, "reef: snapshot workspace y"),
+        &Destinations::none(),
     )
     .await
     .unwrap();
@@ -780,7 +789,13 @@ async fn carry_snapshot(
 ) -> (reef_lib::jj::SnapshotCommit, u32) {
     y.set_head(Arc::clone(fx.main.head()));
     let mut pending = y
-        .begin_snapshot(Some(expected), unfinished, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(expected),
+            unfinished,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.changed());
@@ -789,7 +804,7 @@ async fn carry_snapshot(
     let plan = pending.plan().clone();
     assert_eq!(&plan.rewrite_of, to);
     assert!(!plan.divergent);
-    let committed = commit_snapshot(fx.main.head(), &plan, &y_snapshot())
+    let committed = commit_snapshot(fx.main.head(), &plan, &y_snapshot(), &Destinations::none())
         .await
         .unwrap();
     assert!(!committed.divergent);
@@ -857,6 +872,7 @@ async fn stale_carries_onto_the_rewrite() {
             None,
             &IgnoreSources::default(),
             None,
+            &Destinations::none(),
         )
         .await
         .unwrap();
@@ -939,7 +955,13 @@ async fn carry_merges_modes_and_deletions() {
 
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(&c), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1030,7 +1052,13 @@ async fn a_move_that_is_not_reefs_takes_arm_four() {
     write(&y_root, "late.txt", "late\n");
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(&c), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.changed());
@@ -1048,7 +1076,13 @@ async fn a_move_that_is_not_reefs_takes_arm_four() {
     y.set_head(Arc::clone(fx.main.head()));
     let other = fx.main.commit_parents(&c).await.unwrap().remove(0);
     let pending = y
-        .begin_snapshot(Some(&other), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&other),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(!pending.carried());
@@ -1070,17 +1104,29 @@ async fn a_move_that_is_not_reefs_takes_arm_four() {
     write(&y_root, "from-y.txt", "y\n");
     x.set_head(Arc::clone(fx.main.head()));
     let pending = x
-        .begin_snapshot(Some(&shared), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&shared),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     let meta = OpMeta::new(OpKind::Snapshot, "reef: snapshot workspace x").workspace(x_id);
-    let x_snapshot = commit_snapshot(fx.main.head(), pending.plan(), &meta)
+    let x_snapshot = commit_snapshot(fx.main.head(), pending.plan(), &meta, &Destinations::none())
         .await
         .unwrap();
     pending.finish(&x_snapshot.op_id).await.unwrap();
     y.set_head(Arc::clone(&x_snapshot.repo));
     let pending = y
-        .begin_snapshot(Some(&shared), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&shared),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(!pending.carried());
@@ -1108,11 +1154,17 @@ async fn a_snapshot_below_carries() {
     write(&y_root, "from-y.txt", "y\n");
     x.set_head(Arc::clone(fx.main.head()));
     let pending = x
-        .begin_snapshot(Some(&below), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&below),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     let meta = OpMeta::new(OpKind::Snapshot, "reef: snapshot workspace x").workspace(x_id);
-    let x_snapshot = commit_snapshot(fx.main.head(), pending.plan(), &meta)
+    let x_snapshot = commit_snapshot(fx.main.head(), pending.plan(), &meta, &Destinations::none())
         .await
         .unwrap();
     pending.finish(&x_snapshot.op_id).await.unwrap();
@@ -1216,7 +1268,13 @@ async fn merge_heads(fx: &mut Fixture) {
 async fn assert_diverges(fx: &Fixture, y: &mut Repo, expected: &CommitIdHex) {
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(expected), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(expected),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.changed());
@@ -1247,11 +1305,19 @@ async fn a_merge_beside_a_snapshot_below_carries() {
     let fork = Arc::clone(fx.main.head());
     x.set_head(Arc::clone(&fork));
     let pending = x
-        .begin_snapshot(Some(&below), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&below),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     let meta = OpMeta::new(OpKind::Snapshot, "reef: snapshot workspace x").workspace(x_id);
-    let x_snapshot = commit_snapshot(&fork, pending.plan(), &meta).await.unwrap();
+    let x_snapshot = commit_snapshot(&fork, pending.plan(), &meta, &Destinations::none())
+        .await
+        .unwrap();
     pending.finish(&x_snapshot.op_id).await.unwrap();
     concurrent_bookmark(&fork, "concurrent", &below).await;
     merge_heads(&mut fx).await;
@@ -1378,11 +1444,19 @@ async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs() {
     let fork = Arc::clone(fx.main.head());
     x.set_head(Arc::clone(&fork));
     let pending = x
-        .begin_snapshot(Some(&shared), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&shared),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     let meta = OpMeta::new(OpKind::Snapshot, "reef: snapshot workspace x").workspace(x_id);
-    let x_snapshot = commit_snapshot(&fork, pending.plan(), &meta).await.unwrap();
+    let x_snapshot = commit_snapshot(&fork, pending.plan(), &meta, &Destinations::none())
+        .await
+        .unwrap();
     pending.finish(&x_snapshot.op_id).await.unwrap();
     concurrent_bookmark(&fork, "concurrent", &base).await;
     merge_heads(&mut fx).await;
@@ -1527,7 +1601,9 @@ async fn a_merge_of_many_heads_keeps_arm_four() {
         user_email: "reef-test@example.com",
         root: fx.main.workspace_root(),
     };
-    let plan = rebase::plan(&fork, &request, &scope).await.unwrap();
+    let plan = rebase::plan(&fork, &request, &scope, &Destinations::none())
+        .await
+        .unwrap();
     let meta = OpMeta::new(OpKind::Rebase, "reef: rebase");
     fx.main.rebase(&plan, &meta).await.unwrap();
     let rebased = reef_lib::jj::view_wc_commit(fx.main.head(), &format!("reef-{Y}")).unwrap();
@@ -1546,15 +1622,26 @@ async fn a_merge_of_many_heads_keeps_arm_four() {
 async fn assert_keeps(fx: &Fixture, y: &mut Repo, y_root: &Path, expected: &CommitIdHex) {
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(expected), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(expected),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(!pending.adopted(), "the older commit is not checked out");
     assert_eq!(&pending.plan().rewrite_of, expected);
     assert!(pending.plan().divergent);
-    let committed = commit_snapshot(fx.main.head(), pending.plan(), &y_snapshot())
-        .await
-        .unwrap();
+    let committed = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
     assert!(committed.divergent);
     pending.finish(&committed.op_id).await.unwrap();
     assert!(y_root.join("two.txt").is_file(), "two.txt stays on disk");
@@ -1605,7 +1692,13 @@ async fn a_clean_workspace_follows_a_clients_rewrite_of_its_snapshot() {
 
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(&c), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.adopted());
@@ -1693,7 +1786,13 @@ async fn assert_follows_the_rebase(fx: &Fixture, y: &mut Repo, y_root: &Path, c2
 
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(c2), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(c2),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.adopted());
@@ -1801,7 +1900,13 @@ async fn a_busy_workspace_keeps_its_snapshot_over_a_jj_undo() {
 
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(&c2), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&c2),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(
@@ -1810,9 +1915,14 @@ async fn a_busy_workspace_keeps_its_snapshot_over_a_jj_undo() {
     );
     assert_eq!(pending.plan().rewrite_of, c2);
     assert!(pending.plan().divergent);
-    let committed = commit_snapshot(fx.main.head(), pending.plan(), &y_snapshot())
-        .await
-        .unwrap();
+    let committed = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
     pending.finish(&committed.op_id).await.unwrap();
     assert!(y_root.join("two.txt").is_file(), "two.txt stays on disk");
     assert!(y_root.join("three.txt").is_file(), "and so does the edit");
@@ -1902,7 +2012,13 @@ async fn assert_follows(fx: &Fixture, y: &mut Repo, last: &CommitIdHex) {
     assert_ne!(&now, last, "something moved y");
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(last), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(last),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.adopted(), "y checks out the view's commit");
@@ -2177,7 +2293,13 @@ async fn a_clean_workspace_follows_a_rewrite_past_the_carry_limit() {
 
     y.set_head(Arc::clone(fx.main.head()));
     let pending = y
-        .begin_snapshot(Some(&c), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.adopted());
@@ -2377,15 +2499,22 @@ async fn carry_is_idempotent() {
 
         y.set_head(Arc::clone(fx.main.head()));
         let pending = y
-            .begin_snapshot(Some(&c), None, &IgnoreSources::default(), None)
+            .begin_snapshot(
+                Some(&c),
+                None,
+                &IgnoreSources::default(),
+                None,
+                &Destinations::none(),
+            )
             .await
             .unwrap();
         assert!(pending.carried());
         let plan = pending.plan().clone();
         assert_eq!(plan.rewrite_of, c2);
-        let committed = commit_snapshot(fx.main.head(), &plan, &y_snapshot())
-            .await
-            .unwrap();
+        let committed =
+            commit_snapshot(fx.main.head(), &plan, &y_snapshot(), &Destinations::none())
+                .await
+                .unwrap();
         // The check-out fails: nothing is checked out or saved.
         drop(pending);
         let conflicts = conflicted_paths(&committed.repo, &committed.commit_id, 10).unwrap();
@@ -2395,7 +2524,13 @@ async fn carry_is_idempotent() {
         // Its own commit, unexplained (a crash between commit and row): arm
         // four, as before ADR 0084.
         let pending = y
-            .begin_snapshot(Some(&c), None, &IgnoreSources::default(), None)
+            .begin_snapshot(
+                Some(&c),
+                None,
+                &IgnoreSources::default(),
+                None,
+                &Destinations::none(),
+            )
             .await
             .unwrap();
         assert!(!pending.carried() && pending.plan().divergent);
@@ -2405,7 +2540,13 @@ async fn carry_is_idempotent() {
             disk: plan.carried.clone().unwrap(),
         };
         let pending = y
-            .begin_snapshot(Some(&c), Some(&again), &IgnoreSources::default(), None)
+            .begin_snapshot(
+                Some(&c),
+                Some(&again),
+                &IgnoreSources::default(),
+                None,
+                &Destinations::none(),
+            )
             .await
             .unwrap();
         assert!(pending.adopted(), "conflict: {conflict}");
@@ -2438,13 +2579,19 @@ async fn carry_does_not_overwrite_an_edit_after_the_scan() {
 
     y.set_head(Arc::clone(fx.main.head()));
     let mut pending = y
-        .begin_snapshot(Some(&c), None, &IgnoreSources::default(), None)
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
     assert!(pending.carried());
     let plan = pending.plan().clone();
     assert_eq!(plan.rewrite_of, c2);
-    let committed = commit_snapshot(fx.main.head(), &plan, &y_snapshot())
+    let committed = commit_snapshot(fx.main.head(), &plan, &y_snapshot(), &Destinations::none())
         .await
         .unwrap();
     // The agent edits the write's path between the scan and the check-out.
@@ -2511,6 +2658,7 @@ async fn forgotten_workspace_is_recovered() {
             None,
             &IgnoreSources::default(),
             None,
+            &Destinations::none(),
         )
         .await
         .unwrap();
@@ -2522,6 +2670,7 @@ async fn forgotten_workspace_is_recovered() {
         fx.main.head(),
         &plan,
         &OpMeta::new(OpKind::Snapshot, "reef: snapshot workspace x"),
+        &Destinations::none(),
     )
     .await
     .unwrap();

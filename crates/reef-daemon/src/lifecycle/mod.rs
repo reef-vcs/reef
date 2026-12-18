@@ -37,10 +37,10 @@ use reef_lib::jj::lifecycle::{
 };
 use reef_lib::jj::log::{ChangeInfo, Describer};
 use reef_lib::jj::oplog::{self, OpMeta};
-use reef_lib::jj::revset::{self, RevisionError, RevsetScope};
+use reef_lib::jj::revset::{self, Destinations, RevisionError, RevsetScope};
 use reef_lib::jj::rewrite::{self, RewriteError};
 use reef_lib::jj::undo::UndoError;
-use reef_lib::jj::{ChangeIdHex, OpKind, OperationIdHex};
+use reef_lib::jj::{ChangeIdHex, OpKind, OperationIdHex, ReadonlyRepo};
 
 use crate::daemon::AppState;
 use crate::db::{
@@ -1014,11 +1014,19 @@ async fn transition_inner(
     let shared = Arc::new(create_lock.read_owned().await);
     let lifecycle_lock = state.lifecycle.lock(repo);
     let _held = lifecycle_lock.lock().await;
+    // Only a proposal leads to a landing that would rewrite what landed on
+    // a destination. Read under the lifecycle lock, which every landing's
+    // queued row is written under.
+    let destinations = (request.to == LifecycleState::Proposed)
+        .then(|| state.db.landing_destinations(repo))
+        .transpose()?;
 
     let resolved = {
-        let request = request.clone();
+        let (request, destinations) = (request.clone(), destinations.clone());
         handle
-            .call_async(move |head| async move { resolve(head, &request).await }.boxed_local())
+            .call_async(move |head| {
+                async move { resolve(head, &request, destinations.as_ref()).await }.boxed_local()
+            })
             .await?
     };
     let facts = match resolved {
@@ -1076,8 +1084,18 @@ async fn transition_inner(
         let root = request.root.clone();
         let mut below = handle
             .call_async(move |head_repo| {
-                async move { stack_below(head_repo, &head, bookmark, &user_email, &root).await }
-                    .boxed_local()
+                async move {
+                    stack_below(
+                        head_repo,
+                        &head,
+                        bookmark,
+                        &user_email,
+                        &root,
+                        destinations.as_ref(),
+                    )
+                    .await
+                }
+                .boxed_local()
             })
             .await??;
         below.push(facts.clone());
@@ -1434,6 +1452,7 @@ async fn stack_below(
     bookmark: Option<String>,
     user_email: &str,
     root: &std::path::Path,
+    destinations: Option<&Destinations>,
 ) -> Result<Vec<Facts>, LifecycleError> {
     let repo = head_repo.repo.readonly();
     let bookmark = bookmark
@@ -1456,6 +1475,7 @@ async fn stack_below(
         if info.immutable {
             return Err(RewriteError::Immutable(info.commit_id).into());
         }
+        refuse_landed(&repo, destinations, &info.commit_id).await?;
         below.push(Facts {
             change: info.change_id.to_string(),
             commit: info.commit_id.to_string(),
@@ -1465,6 +1485,27 @@ async fn stack_below(
         });
     }
     Ok(below)
+}
+
+/// Refuses `commit` when it has landed on one of `destinations` (#479),
+/// given for a proposal: landing it, or a stack above it, elsewhere would
+/// rewrite it and move the destination without its gate.
+async fn refuse_landed(
+    repo: &ReadonlyRepo,
+    destinations: Option<&Destinations>,
+    commit: &reef_lib::jj::CommitIdHex,
+) -> Result<(), LifecycleError> {
+    let Some(destinations) = destinations else {
+        return Ok(());
+    };
+    match revset::destination_head(repo, destinations, commit).await? {
+        Some(head) => Err(RewriteError::Landed {
+            commit_id: commit.clone(),
+            head,
+        }
+        .into()),
+        None => Ok(()),
+    }
 }
 
 /// A stack read's failure as a lifecycle error.
@@ -1482,6 +1523,7 @@ fn stack_error(error: land::LandError) -> LifecycleError {
 async fn resolve(
     head: &mut crate::repo::RepoHead,
     request: &TransitionRequest,
+    destinations: Option<&Destinations>,
 ) -> Result<Facts, LifecycleError> {
     let expected = rewrite::parse_expected(&head.repo.readonly(), &request.expected_commit)?;
     let workspace = request.workspace.as_ref().map(|record| record.id);
@@ -1523,6 +1565,7 @@ async fn resolve(
     if info.immutable {
         return Err(RewriteError::Immutable(info.commit_id).into());
     }
+    refuse_landed(&repo, destinations, &info.commit_id).await?;
     let superseded_by = if request.to == LifecycleState::Superseded {
         let invalid = || LifecycleError::InvalidSupersededBy {
             superseded_by: request.superseded_by.clone(),
@@ -2043,6 +2086,7 @@ async fn supersede_moving(
 ) -> Result<(Option<Recorded>, Vec<MovedDependent>), LifecycleError> {
     let repo = request.repo;
     let handle = state.manager.handle(repo)?;
+    let destinations = state.db.landing_destinations(repo)?;
     let (from, to) = (superseded.clone(), successor.clone());
     let read = handle
         .call_async(move |head| {
@@ -2055,7 +2099,7 @@ async fn supersede_moving(
                     .await
                     .map_err(|error| LifecycleError::Read(ErrorChain(&error).to_string()))?
                     .map(|visible| visible.commit);
-                reef_lib::jj::rebase::children_of(&repo, &from, onto.as_ref())
+                reef_lib::jj::rebase::children_of(&repo, &from, onto.as_ref(), &destinations)
                     .await
                     .map_err(|error| LifecycleError::Read(ErrorChain(&error).to_string()))
             }

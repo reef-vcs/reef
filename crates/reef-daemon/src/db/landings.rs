@@ -16,10 +16,16 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension as _, Row, Transaction, params, params_from_iter};
 
 use reef_lib::jj::CommitIdHex;
+use reef_lib::jj::revset::Destinations;
 use reef_lib::jj::undo::Landings;
 
 use super::{Db, DbError};
 use crate::model::{RepoId, Timestamp};
+
+/// The rows that make a bookmark a landing destination (#479, S-348): a
+/// landing's row is queued before its land operation is written, and
+/// landed after.
+const DESTINATION_ROWS: &str = "outcome IN ('landed', 'queued')";
 
 /// One landing, as `landings` holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -673,28 +679,52 @@ impl Db {
     /// deleted. One read of the repository's landed and queued rows.
     pub fn undo_landings(&self, repo: RepoId) -> Result<Landings, DbError> {
         let rows: Vec<(String, Option<String>)> = self.with(|conn| {
-            let mut statement = conn.prepare(
+            let mut statement = conn.prepare(&format!(
                 "SELECT DISTINCT destination,
                         CASE outcome WHEN 'landed' THEN destination_after END
                  FROM landings
-                 WHERE repo_id = ?1 AND outcome IN ('landed', 'queued') ORDER BY 1, 2",
-            )?;
+                 WHERE repo_id = ?1 AND {DESTINATION_ROWS} ORDER BY 1, 2"
+            ))?;
             statement
                 .query_map([repo], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<_, _>>()
         })?;
-        let mut destinations = std::collections::BTreeSet::new();
+        let mut destinations = Vec::new();
         let mut landed = Vec::new();
         for (destination, after) in rows {
             if let Some(after) = after.and_then(|after| after.parse::<CommitIdHex>().ok()) {
                 landed.push((destination.clone(), after));
             }
-            destinations.insert(destination);
+            destinations.push(destination);
         }
         Ok(Landings {
-            destinations: destinations.into_iter().collect(),
+            destinations: Destinations::new(destinations),
             landed,
         })
+    }
+
+    /// `repo`'s landing destinations (#479): the bookmarks a landing landed
+    /// on, or is queued to land on, as [`Db::undo_landings`] reads them.
+    /// Every write refuses to rewrite their history.
+    pub fn landing_destinations(&self, repo: RepoId) -> Result<Destinations, DbError> {
+        // One seek of `landings_destinations` per name rather than a read of
+        // every landing: each write and snapshot asks.
+        let names: Vec<String> = self.with(|conn| {
+            let mut statement = conn.prepare_cached(&format!(
+                "WITH RECURSIVE names(name) AS (
+                     SELECT min(destination) FROM landings
+                     WHERE repo_id = ?1 AND {DESTINATION_ROWS}
+                     UNION ALL
+                     SELECT (SELECT min(destination) FROM landings
+                             WHERE repo_id = ?1 AND {DESTINATION_ROWS} AND destination > name)
+                     FROM names WHERE name IS NOT NULL)
+                 SELECT name FROM names WHERE name IS NOT NULL"
+            ))?;
+            statement
+                .query_map([repo], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })?;
+        Ok(Destinations::new(names))
     }
 
     /// How many landings of `repo` are queued.
@@ -950,9 +980,72 @@ mod tests {
         assert_eq!(
             db.undo_landings(repo).unwrap(),
             Landings {
-                destinations: vec!["main".to_owned(), "release".to_owned()],
+                destinations: Destinations::new(["main".to_owned(), "release".to_owned()]),
                 landed: vec![("main".to_owned(), hex(&a)), ("main".to_owned(), hex(&b))],
             }
+        );
+        // #479: the writes protect the bookmarks the undo does.
+        assert_eq!(
+            db.landing_destinations(repo).unwrap(),
+            db.undo_landings(repo).unwrap().destinations
+        );
+    }
+
+    /// #479's cost check: every write and snapshot reads the destinations,
+    /// here from 10,000 landed rows of one repository, in a database on
+    /// disk. `cargo nextest run -p reef-daemon --lib --run-ignored all
+    /// landing_destinations_of_10_000_landings --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not an assertion; see #479's cost"]
+    fn landing_destinations_of_10_000_landings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("reef.db")).unwrap();
+        let repo: RepoId = "00000000000000aa".parse().unwrap();
+        let other: RepoId = "00000000000000bb".parse().unwrap();
+        let hex = |n: usize, len: usize| format!("{n:0len$x}");
+        db.in_transaction(|tx| {
+            for (repo_id, count) in [(repo, 10_000), (other, 10_000)] {
+                for n in 0..count {
+                    let destination = if n % 100 == 0 { "release" } else { "main" };
+                    tx.execute(
+                        "INSERT INTO landings(repo_id, id, destination, destination_before,
+                             destination_after, outcome, message, policy_commit, policy_blob,
+                             policy_sha256, enqueue_operation_id, operation_id, agent,
+                             history, priority_rules, created_at, finished_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'landed', ?6, ?4, ?4, ?7, ?8, ?8,
+                                 'agent-1', ?9, '[]', ?10, ?10)",
+                        params![
+                            repo_id,
+                            format!("lnd_{n:016x}"),
+                            destination,
+                            hex(n, 40),
+                            hex(n + 1, 40),
+                            "landed after checks".repeat(5),
+                            hex(n, 64),
+                            hex(n, 128),
+                            "{\"summary\":\"x\"}".repeat(10),
+                            i64::try_from(n).unwrap(),
+                        ],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut took: Vec<std::time::Duration> = (0..1_000)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let destinations = db.landing_destinations(repo).unwrap();
+                let elapsed = started.elapsed();
+                assert_eq!(destinations.names(), ["main", "release"]);
+                elapsed
+            })
+            .collect();
+        took.sort();
+        println!(
+            "landing_destinations at 10,000 landed rows: p50 {:?}, p99 {:?}",
+            took[took.len() / 2],
+            took[took.len() * 99 / 100]
         );
     }
 }

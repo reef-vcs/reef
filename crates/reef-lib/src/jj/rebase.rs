@@ -28,7 +28,7 @@ use jj_lib::transaction::TransactionCommitError;
 
 use super::oplog::OpMeta;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
-use super::revset::{self, RevisionError, RevsetScope, Trunk};
+use super::revset::{self, Destinations, RevisionError, RevsetScope, Trunk};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
 /// The most commits one rebase moves: the set and its descendants.
@@ -354,6 +354,7 @@ pub async fn plan(
     repo: &ReadonlyRepo,
     request: &RebaseRequest<'_>,
     scope: &RevsetScope<'_>,
+    destinations: &Destinations,
 ) -> Result<RebasePlan, RebaseError> {
     let resolved = revset::resolve_revision(repo, request.revision, scope).await?;
     if let Some(expected) = request.expected
@@ -392,7 +393,7 @@ pub async fn plan(
                 .index()
                 .is_ancestor(commit.id(), &destination_id)
                 .await?)
-            || revset::immutable_head(repo, &resolved.commit_id)
+            || revset::immutable_head(repo, destinations, &resolved.commit_id)
                 .await?
                 .is_some())
     {
@@ -401,7 +402,7 @@ pub async fn plan(
         }));
     }
 
-    let roots = roots_of(repo, request.mode, &commit, &destination_id).await?;
+    let roots = roots_of(repo, request.mode, &commit, &destination_id, destinations).await?;
     if roots.is_empty() {
         // The revision is in the destination's ancestry.
         return Ok(plan(Action::UpToDate));
@@ -419,7 +420,9 @@ pub async fn plan(
         if root_commit.parent_ids() != std::slice::from_ref(&destination_id) {
             up_to_date = false;
         }
-        if let Some(head) = revset::immutable_head(repo, &CommitIdHex::of(root)).await? {
+        if let Some(head) =
+            revset::immutable_head(repo, destinations, &CommitIdHex::of(root)).await?
+        {
             return Err(RebaseError::Immutable {
                 commit_id: CommitIdHex::of(root),
                 change_id: ChangeIdHex::of(root_commit.change_id()),
@@ -454,6 +457,7 @@ async fn roots_of(
     mode: RebaseMode,
     commit: &Commit,
     destination_id: &CommitId,
+    destinations: &Destinations,
 ) -> Result<Vec<CommitId>, RebaseError> {
     Ok(match mode {
         RebaseMode::Branch => {
@@ -476,7 +480,7 @@ async fn roots_of(
             .await?
             {
                 if !repo.index().is_ancestor(&child, destination_id).await?
-                    && revset::immutable_head(repo, &CommitIdHex::of(&child))
+                    && revset::immutable_head(repo, destinations, &CommitIdHex::of(&child))
                         .await?
                         .is_none()
                 {
@@ -767,6 +771,7 @@ pub async fn children_of(
     repo: &ReadonlyRepo,
     change: &ChangeIdHex,
     destination: Option<&CommitIdHex>,
+    destinations: &Destinations,
 ) -> Result<(Vec<ChangeIdHex>, Vec<ChangeIdHex>), RebaseError> {
     let (mut moves, mut stays) = (Vec::new(), Vec::new());
     let commits: Vec<CommitId> = repo
@@ -783,7 +788,10 @@ pub async fn children_of(
     let children = collect(repo, &ResolvedRevsetExpression::commits(commits).children()).await?;
     for child in children {
         let id = CommitIdHex::of(&child);
-        if revset::immutable_head(repo, &id).await?.is_some() {
+        if revset::immutable_head(repo, destinations, &id)
+            .await?
+            .is_some()
+        {
             continue;
         }
         let change = ChangeIdHex::of(repo.store().get_commit_async(&child).await?.change_id());

@@ -35,7 +35,7 @@ R3.13's landing records cannot be the history. `ListLandings` orders by when a l
 - A touch carries no freshness or session binding of its own: it is the challenge that does. One made but not sent, sent again, sent by another session, or sent after two minutes is refused (`check` `challenge`), and a restart neither forgets nor revives a spent one (S-349, S-412, S-413).
 - The landed history explains the first page's commits without a landing again on each live read, because a landing's row is written after its operation. On a trunk whose newest 50 commits came from outside Reef, each landing, undo or outside write explains up to 50 commits again (S-352).
 - The bundle grows by 16,638 bytes of JavaScript, from 551,802 to 568,440, of the 614,400 the budget allows.
-- An agent's rewrite of a commit on a landed destination other than the trunk, which `immutable()` does not cover, cannot be undone: the rewrite's new commit is on the destination's history. Treating landing destinations as immutable to agents' rewrites would prevent the rewrite; it is a follow-up.
+- An agent's rewrite of a commit on a landed destination other than the trunk, which `immutable()` does not cover, could not be undone: the rewrite's new commit is on the destination's history. #479 prevents the rewrite instead (S-431): every write refuses a commit on any side of a bookmark with a landed or queued landing, read from the same rows as undo's, and a snapshot starts a new change on it, as on the trunk.
 - Landing a revert from the landed history is PR 2 of R3.47: [Reverting a landing](#reverting-a-landing-pr-2) below.
 
 ## Reverting a landing (PR 2)

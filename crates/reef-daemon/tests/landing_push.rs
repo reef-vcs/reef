@@ -20,7 +20,8 @@ use std::time::Duration;
 use reef_api::v1::{
     self, EditFilesRequest, FileEdit, GetChangeRequest, IfNotJj, LandChangeRequest,
     LandingOutcome as Outcome, ListOperationsRequest, OperationFilter, OperationKind,
-    PushLandedRequest, PushState, TransitionChangeRequest, edit_files_request, file_edit,
+    PublishChangeRequest, PushLandedRequest, PushState, TransitionChangeRequest,
+    edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
@@ -754,4 +755,80 @@ async fn no_loop() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(fx.operation_count().await, before);
     assert_eq!(fx.publish_operations().await, 1);
+}
+
+// #479: a landing destination is not a branch a change is published to,
+// with or without force, even with no branch of its name on the remote:
+// `release` stays where its landing left it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_is_not_published_to() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::with_policy(&POLICY.replace("push = \"origin\"\n", ""), with_identity).await;
+    git(&fx.store, &["branch", "release", &fx.base]);
+    let fix = fx.change(&fx.base, "r.txt").await;
+    fx.client()
+        .transition_change(TransitionChangeRequest {
+            repo: fx.repo.id.clone(),
+            revision: fix.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            destination: "release".to_owned(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let landing = fx
+        .client()
+        .land_change(LandChangeRequest {
+            repo: fx.repo.id.clone(),
+            revision: fix.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let release = async || {
+        fx.client()
+            .get_change(GetChangeRequest {
+                repo: fx.repo.id.clone(),
+                revision: "release".to_owned(),
+                skip_snapshot: true,
+                ..GetChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .change
+            .unwrap()
+            .commit_id
+    };
+    assert_eq!(release().await, fix.commit_id);
+    let draft = fx.change(&fix.commit_id, "ungated.txt").await;
+    for force in [true, false] {
+        let refused = fx
+            .client()
+            .publish_change(PublishChangeRequest {
+                repo: fx.repo.id.clone(),
+                revision: draft.commit_id.clone(),
+                branch: "release".to_owned(),
+                force,
+                ..PublishChangeRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&refused),
+            "BRANCH_NOT_PUBLISHABLE",
+            "force {force}: {refused:?}"
+        );
+        assert_eq!(
+            refused.metadata().get("why").map(String::as_str),
+            Some("destination"),
+            "force {force}: {refused:?}"
+        );
+        assert_eq!(release().await, fix.commit_id, "force {force}");
+    }
 }
