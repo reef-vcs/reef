@@ -143,11 +143,14 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<(), Cl
         Ok(response) => {
             let ws = response.workspace.ok_or_else(|| missing("workspace"))?;
             // A holder record is this machine's; a remote daemon's
-            // workspaces have none here.
+            // workspaces have none here. A `ws create` hold only keeps the
+            // lease alive: its creator still releases it.
             let held = !super::remote_mode()
-                && global
-                    .state_dir()
-                    .is_ok_and(|dir| super::holder::current(&dir, &ws).is_some());
+                && global.state_dir().is_ok_and(|dir| {
+                    super::holder::live(&dir, &ws)
+                        .iter()
+                        .any(|record| record.released_by == super::holder::ReleasedBy::Program)
+                });
             let disk = response.disk_status.as_deref().map(DiskStatus::from);
             // A push that needs a person is the repository's news, not the
             // workspace's: one read of the daemon's rows, no git. An older

@@ -847,7 +847,16 @@ async fn renew_follow() {
     let _followers = Followers::of(&daemon);
     let created = ok(
         &daemon,
-        &["ws", "create", "--repo", &repo.id, "--lease", "60s"],
+        &[
+            "ws",
+            "create",
+            "--repo",
+            &repo.id,
+            "--lease",
+            "60s",
+            "--hold-while",
+            "none",
+        ],
     )
     .await;
     let id = text(&created["id"]);
@@ -1432,8 +1441,134 @@ async fn create_is_held_while_its_caller_runs() {
     tokio::time::sleep(Duration::from_secs(20)).await;
     let held = inspect(&daemon, &id).await;
     assert_eq!(held["state"], "active", "{held}");
+    // Held only for its lease: the agent still releases it.
+    let mut here = reef(&daemon);
+    here.current_dir(text(&created["path"]))
+        .args(["-o", "json", "here"]);
+    let inside: Value = serde_json::from_slice(&finish(here).await.stdout).unwrap();
+    assert_eq!(inside["held"], false, "{inside}");
+    assert_eq!(
+        inside["next"],
+        json!(["reef", "ws", "release", id]),
+        "{inside}"
+    );
 
     let _ = agent.harness.kill();
     let _ = agent.harness.wait();
     until_state(&daemon, &id, "reclaimed", Duration::from_secs(40)).await;
+}
+
+// #386: `--hold-while <pid>` holds the workspace while that process runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_is_held_while_a_named_process_runs() {
+    let (daemon, repo) = daemon().await;
+    let _followers = Followers::of(&daemon);
+    let mut holders = Holders::default();
+    let holder = holders.spawn();
+    let created = ok(
+        &daemon,
+        &[
+            "ws",
+            "create",
+            "--repo",
+            &repo.id,
+            "--lease",
+            HELD_LEASE,
+            "--hold-while",
+            &holder.to_string(),
+        ],
+    )
+    .await;
+    let id = text(&created["id"]);
+    wait_record(&daemon, &id).await;
+    assert_eq!(record(&daemon, &id).unwrap()["holder"]["pid"], holder);
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let held = inspect(&daemon, &id).await;
+    assert_eq!(held["state"], "active", "{held}");
+
+    holders.kill(holder);
+    until_state(&daemon, &id, "reclaimed", Duration::from_secs(40)).await;
+}
+
+// #386: `--hold-while none` is the lease alone, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_held_by_none_is_reclaimed() {
+    let (daemon, repo) = daemon().await;
+    let _followers = Followers::of(&daemon);
+    let created = ok(
+        &daemon,
+        &["ws", "create", "--repo", &repo.id, "--hold-while", "none"],
+    )
+    .await;
+    let id = text(&created["id"]);
+    let log = daemon
+        .state_dir()
+        .join("logs")
+        .join(format!("follower-{id}.log"));
+    assert!(!log.exists(), "a follower started");
+    // Length, grace, a tick, and room for a slow machine.
+    until_state(&daemon, &id, "reclaimed", Duration::from_secs(30)).await;
+}
+
+// #386: a named holder that is not running creates nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_held_by_a_dead_process_creates_nothing() {
+    let (daemon, repo) = daemon().await;
+    let mut holders = Holders::default();
+    let holder = holders.spawn();
+    holders.kill(holder);
+    let error = fails(
+        &daemon,
+        &[
+            "ws",
+            "create",
+            "--repo",
+            &repo.id,
+            "--hold-while",
+            &holder.to_string(),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(error["reason"], "HOLDER_NOT_RUNNING", "{error}");
+    let listed = ok(&daemon, &["ws", "list", "--repo", &repo.id]).await;
+    assert_eq!(listed, json!([]), "{listed}");
+}
+
+// #386: a follower that cannot start leaves the workspace created, and
+// says how to renew it.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_without_a_follower_still_creates() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (daemon, repo) = daemon().await;
+    let _followers = Followers::of(&daemon);
+    let logs = daemon.state_dir().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut holders = Holders::default();
+    let holder = holders.spawn().to_string();
+    let output = run(
+        &daemon,
+        &[
+            "-o",
+            "json",
+            "ws",
+            "create",
+            "--repo",
+            &repo.id,
+            "--hold-while",
+            &holder,
+        ],
+    )
+    .await;
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let created: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = text(&created["id"]);
+    assert!(stderr.contains(&format!("reef ws renew {id}")), "{stderr}");
+    assert_eq!(inspect(&daemon, &id).await["state"], "active");
+    assert!(record(&daemon, &id).is_none());
 }

@@ -190,6 +190,41 @@ fn login_shell(name: &str) -> String {
     name.strip_prefix('-').unwrap_or(name).to_owned()
 }
 
+/// Who releases a held workspace (#386).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReleasedBy {
+    /// The program that asked for it through `ws provider`; it is held for
+    /// as long as that program runs.
+    #[default]
+    Program,
+    /// Whoever ran `ws create`: the hold only keeps the lease from running
+    /// out under them, for at most [`CREATOR_HOLD`].
+    Creator,
+}
+
+/// How long a follower for `ws create` renews: the daemon's default
+/// `lease.max`, so a holder that never exits, such as a terminal or a tmux
+/// server, does not keep a forgotten workspace for good.
+const CREATOR_HOLD: std::time::Duration = std::time::Duration::from_hours(24);
+
+impl ReleasedBy {
+    /// How long a follower renews for; `None` while its holder runs.
+    pub(crate) fn ceiling(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Program => None,
+            Self::Creator => Some(CREATOR_HOLD),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::Creator => "creator",
+        }
+    }
+}
+
 /// What a follower records while it holds a workspace's lease.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -199,6 +234,9 @@ pub(crate) struct Record {
     pub(crate) holder: Option<Holder>,
     /// When the follower started, RFC 3339.
     pub(crate) since: String,
+    /// A record from before #386 is a provider's.
+    #[serde(default)]
+    pub(crate) released_by: ReleasedBy,
 }
 
 /// `<state>/holders`.
@@ -270,9 +308,9 @@ pub(crate) fn remove(state_dir: &Path, workspace_id: &str, follower: &Holder) {
     }
 }
 
-/// The newest current record for `ws`: its follower is running and its
+/// The current records for `ws`: their followers are running and their
 /// lease is the workspace's. Stale ones are removed, quietly.
-pub(crate) fn current(state_dir: &Path, ws: &v1::Workspace) -> Option<Record> {
+pub(crate) fn live(state_dir: &Path, ws: &v1::Workspace) -> Vec<Record> {
     let lease = ws.lease.as_ref().map_or("", |lease| lease.id.as_str());
     let mut live = Vec::new();
     for record in read(state_dir, &ws.id) {
@@ -282,7 +320,7 @@ pub(crate) fn current(state_dir: &Path, ws: &v1::Workspace) -> Option<Record> {
             remove(state_dir, &ws.id, &record.follower);
         }
     }
-    live.into_iter().max_by(|a, b| a.since.cmp(&b.since))
+    live
 }
 
 /// Asks the follower in `record` to stop, and waits up to two seconds for
@@ -331,6 +369,7 @@ pub(crate) fn spawn_follower(
     workspace_id: &str,
     lease_id: &str,
     holder: &Holder,
+    released_by: ReleasedBy,
 ) -> Result<u32, CliError> {
     let state_dir = global.state_dir()?;
     let log = log_path(&state_dir, workspace_id);
@@ -365,6 +404,7 @@ pub(crate) fn spawn_follower(
         .arg(holder.pid.to_string())
         .arg("--lease-id")
         .arg(lease_id)
+        .args(["--released-by", released_by.name()])
         .arg(workspace_id)
         .current_dir("/")
         .stdin(Stdio::null())
@@ -528,6 +568,7 @@ mod tests {
             follower: me,
             holder: Some(me),
             since: "2026-11-01T00:00:00.000Z".to_owned(),
+            released_by: ReleasedBy::Program,
         };
         write(tmp.path(), &record).unwrap();
         assert_eq!(read(tmp.path(), "w1"), vec![record.clone()]);
@@ -547,9 +588,9 @@ mod tests {
             }),
             ..v1::Workspace::default()
         };
-        assert_eq!(current(tmp.path(), &ws("l1")), Some(record.clone()));
+        assert_eq!(live(tmp.path(), &ws("l1")), vec![record.clone()]);
         // Another lease: stale, and removed.
-        assert_eq!(current(tmp.path(), &ws("l2")), None);
+        assert_eq!(live(tmp.path(), &ws("l2")), vec![]);
         assert_eq!(read(tmp.path(), "w1"), vec![]);
 
         // A dead follower: stale.
@@ -561,11 +602,11 @@ mod tests {
             ..record.clone()
         };
         write(tmp.path(), &gone).unwrap();
-        assert_eq!(current(tmp.path(), &ws("l1")), None);
+        assert_eq!(live(tmp.path(), &ws("l1")), vec![]);
         assert_eq!(read(tmp.path(), "w1"), vec![]);
 
-        // Two followers' records sit side by side, and the current one is
-        // the newest live one; one never removes the other's.
+        // Two followers' records sit side by side; one never removes the
+        // other's.
         let other = Holder {
             pid: me.pid + 1,
             started_at: me.started_at,
@@ -583,5 +624,24 @@ mod tests {
         write(tmp.path(), &older).unwrap();
         remove(tmp.path(), "w1", &me);
         assert_eq!(read(tmp.path(), "w1"), vec![older]);
+    }
+
+    /// #386: a record written before `released_by` is a provider's.
+    #[test]
+    fn an_old_record_is_a_programs() {
+        let old = r#"{"workspace_id":"w1","lease_id":"l1","follower":{"pid":7,"started_at":1},"holder":null,"since":"2026-11-01T00:00:00.000Z"}"#;
+        let record: Record = serde_json::from_str(old).unwrap();
+        assert_eq!(record.released_by, ReleasedBy::Program);
+    }
+
+    /// #386: a creator's hold ends after a day; a program's lasts while
+    /// the program runs.
+    #[test]
+    fn only_a_creators_hold_has_a_ceiling() {
+        assert_eq!(
+            ReleasedBy::Creator.ceiling(),
+            Some(std::time::Duration::from_hours(24))
+        );
+        assert_eq!(ReleasedBy::Program.ceiling(), None);
     }
 }

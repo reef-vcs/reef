@@ -27,7 +27,7 @@ use reef_client::{default_owner, json::reverse_hex};
 use reef_error::{Advice, Classify as _};
 use serde::Serialize;
 
-use super::holder::{self, HoldWhile, Holder};
+use super::holder::{self, HoldWhile, Holder, ReleasedBy};
 use super::input::{Fields, Input, Rules};
 use super::out::TextRender;
 use super::repo::missing;
@@ -577,6 +577,7 @@ async fn provide(
             let following = holder::read(&state_dir, &ws.id).into_iter().find(|record| {
                 record.holder == Some(holder)
                     && record.lease_id == lease.id
+                    && record.released_by == ReleasedBy::Program
                     && holder::alive(&record.follower)
             });
             let follower_pid = match following {
@@ -587,6 +588,7 @@ async fn provide(
                     &ws.id,
                     &lease.id,
                     &holder,
+                    ReleasedBy::Program,
                 )?,
             };
             Some(ProvidedHolder {
