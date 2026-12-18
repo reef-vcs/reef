@@ -13,10 +13,10 @@ ADR 0053 rejected provider flags on `ws create`, because its help is what agents
 
 ## Decision
 
-1. **`ws create` starts 0053's follower by default.** Before the create it resolves `parent`, the nearest ancestor of `reef` that is not a shell; an agent's harness runs commands through a shell, so that is the agent's own process. After the create it spawns `reef ws renew --follow --while-pid <holder>`. Nothing is asked of the agent, and on success nothing new is printed.
+1. **`ws create` starts 0053's follower by default.** Before the create it resolves `parent`, the nearest ancestor of `reef` that is not a shell and whose start time it can read (macOS hides another user's, such as the root-owned `login` a terminal runs its shell under, so the walk passes over it); an agent's harness runs commands through a shell, so that is the agent's own process. After the create it spawns `reef ws renew --follow --while-pid <holder>`. Nothing is asked of the agent, and on success nothing new is printed.
 2. **One flag, for the cases the default gets wrong:** `--hold-while <PID|parent|none>`. A named holder that is not running fails before anything is created (`HOLDER_NOT_RUNNING`). With no flag, a missing holder or a follower that cannot start leaves the workspace created, unheld, with a stderr note naming `reef ws renew <id>`. Against a remote daemon there is no follower, since `ws renew --follow` is local only.
 3. **The holder record says who releases the workspace:** `released_by`, `program` for a provider's follower (and for a record written before this field) or `creator` for `ws create`'s. Only a `program` record makes `reef here` report `held: true`, or keeps a workspace on a provider's release for another holder. A creator still releases its own workspace.
-4. **A creator's follower stops renewing after 24 hours**, the default `lease.max`. `parent` can be a long-lived process (a terminal's `login`, a tmux server, an open agent session), and the ceiling bounds how long it keeps a workspace it forgot. A provider's follower has no ceiling: its program releases through a hook.
+4. **A creator's follower stops renewing after 24 hours**, the default `lease.max`. `parent` can be a long-lived process (a terminal app, a tmux server, an open agent session), and the ceiling bounds how long it keeps a workspace it forgot. A provider's follower has no ceiling: its program releases through a hook.
 
 ## Alternatives considered
 
