@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-18
-- Ticket: none ([#386](https://github.com/reef-vcs/reef/issues/386), its first item)
+- Ticket: #386 (its first item)
 - Amends: [0053](0053-workspace-provider-contract.md) (its first rejected alternative)
 
 ## Context
