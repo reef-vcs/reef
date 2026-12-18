@@ -18,7 +18,7 @@ use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::workspace::{Workspace, WorkspaceInitError, WorkspaceLoadError};
 
-use super::oplog::{OpKind, OpMeta};
+use super::oplog::{IMPORT_GIT_HEAD, OpKind, OpMeta};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
 macro_rules! hex_id {
@@ -391,7 +391,7 @@ impl Repo {
                 .map_err(InitError::from)
                 .inspect_err(|error| crate::log_failure!(error))?;
         let mut repo = Self { workspace, repo };
-        let mut meta = OpMeta::new(OpKind::Other, "import git head");
+        let mut meta = OpMeta::new(OpKind::Other, IMPORT_GIT_HEAD);
         meta.agent = agent.map(str::to_owned);
         if let Err(source) = repo.check_out_git_head(&meta).await {
             drop(repo);

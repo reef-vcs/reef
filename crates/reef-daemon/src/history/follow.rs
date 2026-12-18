@@ -246,6 +246,14 @@ fn named_commit(description: &str) -> Option<&str> {
     .and_then(|rest| rest.split(' ').next())
 }
 
+fn brings_in_commits(op: &v1::Operation) -> bool {
+    match op.kind() {
+        OperationKind::ImportRefs | OperationKind::Fetch => true,
+        OperationKind::Other => op.description == oplog::IMPORT_GIT_HEAD,
+        _ => false,
+    }
+}
+
 /// Writes `operations`' effects in one transaction, with `read` from the
 /// tip. `live`: read after the frontier, so a change landing now has a
 /// landing time; a backfill's changes found landed have none.
@@ -268,6 +276,11 @@ fn apply(
         let kind = op.kind();
         let external = matches!(kind, OperationKind::External | OperationKind::Other);
         let import = kind == OperationKind::ImportRefs;
+        let (agent, workspace) = if brings_in_commits(op) {
+            ("", "")
+        } else {
+            (op.agent.as_str(), op.workspace_id.as_str())
+        };
         let Some(effects) = &op.effects else {
             continue;
         };
@@ -335,7 +348,7 @@ fn apply(
                 store::set_commit(tx, row.id, &effect.commit_id, at)?;
             }
             if direct {
-                store::add_activity(tx, row.id, &op.agent, &op.workspace_id, written_at, &op.id)?;
+                store::add_activity(tx, row.id, agent, workspace, written_at, &op.id)?;
             }
         }
     }
