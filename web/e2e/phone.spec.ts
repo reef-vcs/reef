@@ -403,8 +403,6 @@ test("a paired phone reads, decides once verified, and ends when told", async ({
   }
 });
 
-const NOT_FIREFOX = "a phone's Home Screen app is WebKit's or Chromium's";
-
 test("a remote origin answers once the daemon is started, though its port was taken at first", async ({
   browser,
   browserName,
@@ -441,6 +439,8 @@ test("a remote origin answers once the daemon is started, though its port was ta
     await context.close();
   }
 });
+
+const NOT_FIREFOX = "a phone's Home Screen app is WebKit's or Chromium's";
 
 /** A paired phone, live, whose connections can die, and whose time flows as it does and can be moved on. */
 async function withMortalConnection(
