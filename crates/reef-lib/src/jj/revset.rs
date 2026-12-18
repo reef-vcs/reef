@@ -292,8 +292,9 @@ async fn holding(
 
 /// The side of a landing destination `commit` is, or is an ancestor of, in
 /// `repo`'s view (#479): `release`, or `release@origin` for a remote's.
-/// The bookmark `trunk()` picks is left to [`immutable_head`]'s own rule;
-/// a conflicted candidate it skips is not.
+/// A local bookmark `trunk()` picks is left to [`immutable_head`]'s own
+/// rule; a conflicted candidate it skips is not, nor a local bookmark
+/// whose remote side it fell back to.
 pub async fn destination_head(
     repo: &ReadonlyRepo,
     destinations: &Destinations,
@@ -301,7 +302,7 @@ pub async fn destination_head(
 ) -> Result<Option<String>, RevisionError> {
     let trunk = present_candidates(repo)
         .find(|(_, _, target)| target.as_normal().is_some())
-        .map(|(name, ..)| name);
+        .and_then(|(name, remote, _)| remote.is_none().then_some(name));
     let names: Vec<String> = destinations
         .names()
         .iter()
