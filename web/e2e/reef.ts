@@ -217,7 +217,16 @@ export class Reef {
 
   /** A new workspace on the repository's trunk (or `repo`'s), released at the end. */
   async workspace(purpose: string, repo = this.repo): Promise<Workspace> {
-    const ws = (await this.reef(["ws", "create", "--repo", repo, "--purpose", purpose])) as {
+    const ws = (await this.reef([
+      "ws",
+      "create",
+      "--repo",
+      repo,
+      "--purpose",
+      purpose,
+      "--hold-while",
+      "none",
+    ])) as {
       id: string;
       change_id_reverse_hex: string;
       path: string;
@@ -256,7 +265,8 @@ export class Reef {
    * `[ui] listen`, read by the next start. The watcher is notify's: Watchman,
    * if the machine runs one, is the user's daemon, not this test's. A 5 s
    * heartbeat lets a workspace's lease entry lapse within the test (R2.20):
-   * 10 s after its issue or renewal, since nothing renews a `ws create`.
+   * 10 s after its issue or renewal, since nothing renews a `ws create
+   * --hold-while none`.
    */
   async writeConfig(listen: string) {
     await writeFile(

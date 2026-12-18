@@ -188,7 +188,8 @@ test("smoke", async ({ reef, context, page }) => {
         .filter({ has: page.getByRole("link", { name: ws.id.slice(0, 8) }) });
     for (const ws of [wsA, wsB]) await expect(wsRow(ws)).toContainText(ws.change.slice(0, 8));
 
-    // A `ws create` lease is never renewed: not heartbeating, not stuck.
+    // A `ws create --hold-while none` lease is never renewed: not
+    // heartbeating, not stuck.
     // Renewed, it heartbeats; its entry then lapses 10 s later.
     const health = (ws: { id: string }) => wsRow(ws).getByRole("cell").nth(6);
     await expect(health(wsA)).toContainText("idle");

@@ -64,7 +64,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0050](0050-published-schemas.md) | Published schemas | accepted |
 | [0051](0051-task-first-help.md) | Task-first help | accepted |
 | [0052](0052-harness-packages.md) | Harness packages | accepted |
-| [0053](0053-workspace-provider-contract.md) | Workspace provider contract | accepted |
+| [0053](0053-workspace-provider-contract.md) | Workspace provider contract | accepted (amended by [0122](0122-ws-create-holds-its-lease.md)) |
 | [0054](0054-sdks.md) | SDKs | accepted |
 | [0055](0055-evidence-object-format.md) | Evidence object format | accepted |
 | [0056](0056-evidence-artifact-store-and-retention.md) | Evidence artifact store and retention | accepted |
@@ -133,3 +133,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0119](0119-web-push.md) | Web Push from the raise ledger: one sender over the board, RFC 8291 bodies, and the daemon's first outbound guard | accepted |
 | [0120](0120-instruction-webhooks.md) | Instruction webhooks: a runner the operator controls is told of a pending instruction and claims it by id | accepted |
 | [0121](0121-the-desktop-shell-on-linux.md) | The desktop shell on Linux | accepted |
+| [0122](0122-ws-create-holds-its-lease.md) | `ws create` holds its lease while the program that ran it runs | accepted |
