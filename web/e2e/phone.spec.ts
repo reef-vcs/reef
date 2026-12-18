@@ -414,19 +414,7 @@ test("a remote origin answers once the daemon is started, though its port was ta
   await new Promise<void>((listening) => squatter.listen(listen, "127.0.0.1", listening));
   const leave = async () => {
     await expect
-      .poll(
-        async () => {
-          try {
-            const status = (await reef.reef(["daemon", "status"], { quiet: true })) as {
-              remote?: { state: string };
-            };
-            return status.remote?.state;
-          } catch {
-            return "down";
-          }
-        },
-        { timeout: 30_000, intervals: [50] },
-      )
+      .poll(() => reef.remoteListener(), { timeout: 30_000, intervals: [50] })
       .toBe("failed");
     await new Promise((closed) => squatter.close(closed));
   };

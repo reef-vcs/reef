@@ -65,6 +65,9 @@ export interface Workspace {
   path: string;
 }
 
+/** `reef remote show`'s `state`. */
+export type RemoteListenerState = "off" | "starting" | "listening" | "failed";
+
 export interface Session {
   /** `http://<run>.reef.localhost:<port>/`. */
   url: string;
@@ -314,16 +317,8 @@ export class Reef {
         .poll(
           async () => {
             if (exit.gone) return "exited";
-            try {
-              const status = (await this.reef(["daemon", "status"], { quiet: true })) as {
-                remote?: { state: string };
-              };
-              // The remote listener binds after the daemon answers, and retries when it cannot.
-              const remote = status.remote?.state ?? "off";
-              return remote === "off" || remote === "listening" ? "ready" : "starting";
-            } catch {
-              return "starting";
-            }
+            const remote = await this.remoteListener();
+            return remote === "off" || remote === "listening" ? "ready" : "starting";
           },
           { timeout: 30_000, intervals: [100] },
         )
@@ -334,6 +329,18 @@ export class Reef {
       });
     }
     if (exit.gone) throw new Error(`reef-daemon exited during start:\n${await this.daemonLog()}`);
+  }
+
+  /** The remote listener's state, as `reef daemon status` reports it; `down` with no daemon. */
+  async remoteListener(): Promise<RemoteListenerState | "down"> {
+    try {
+      const status = (await this.reef(["daemon", "status"], { quiet: true })) as {
+        remote?: { state: RemoteListenerState };
+      };
+      return status.remote?.state ?? "off";
+    } catch {
+      return "down";
+    }
   }
 
   async stop() {

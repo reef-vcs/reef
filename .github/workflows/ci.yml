@@ -547,8 +547,7 @@ jobs:
   # The web UI in real browsers (#128): reef and reef-daemon built with the app, a scratch daemon,
   # and Playwright in Chromium, Firefox and WebKit. Its own job so `web` stays fast; off the
   # critical path (the macOS check job is). Browsers are downloaded, not cached, as Playwright
-  # advises: their system packages are installed on every run anyway. One leg per browser, so
-  # each runs its share of the suite inside Playwright's 10-minute `globalTimeout` (#550).
+  # advises: their system packages are installed on every run anyway.
   web-e2e:
     name: web e2e (${{ matrix.project }})
     runs-on: ubuntu-24.04
