@@ -220,6 +220,41 @@ async fn fetch_and_record() {
     assert!(matches!(refused, FetchError::Plan(_)), "{refused:?}");
 }
 
+fn pack_count(root: &Path) -> usize {
+    std::fs::read_dir(root.join(".git/objects/pack"))
+        .unwrap()
+        .filter(|entry| {
+            let path = entry.as_ref().unwrap().path();
+            path.extension().is_some_and(|extension| extension == "idx")
+        })
+        .count()
+}
+
+// Each fetch here keeps the pack it receives, and a second pack is over
+// the limit at which git, left to itself, collects when the fetch ends.
+#[tokio::test]
+async fn a_fetch_starts_no_git_gc() {
+    if !has_git() {
+        return;
+    }
+    let fixture = Fixture::new(true).await;
+    for setting in [
+        "fetch.unpackLimit=1",
+        "gc.autoPackLimit=1",
+        "gc.autoDetach=false",
+        "maintenance.autoDetach=false",
+    ] {
+        let (key, value) = setting.split_once('=').unwrap();
+        git(&fixture.root, &["config", key, value]);
+    }
+    let plan = fetch::plan_fetch(&fixture.head(), "", &[]).unwrap();
+    for file in ["one.txt", "two.txt"] {
+        fixture.advance(file);
+        fetch::fetch(&fixture.head(), &plan, &|_| None).unwrap();
+    }
+    assert_eq!(pack_count(&fixture.root), 2, "one pack from each fetch");
+}
+
 // 3. For the same fetched state, the record and jj-lib's own fetch import,
 // committed from the same operation, give the same remote and local
 // bookmarks, and the fetched commit is visible in both.

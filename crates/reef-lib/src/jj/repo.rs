@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use jj_lib::backend::BackendError;
+use jj_lib::backend::{Backend as _, BackendError, SymlinkId};
 use jj_lib::commit::Commit;
 use jj_lib::default_backend_factories::{
     default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
@@ -13,7 +13,9 @@ use jj_lib::default_backend_factories::{
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoaderError};
+use jj_lib::repo_path::RepoPath;
 use jj_lib::settings::UserSettings;
+use jj_lib::store::Store;
 use jj_lib::workspace::{Workspace, WorkspaceInitError, WorkspaceLoadError};
 
 use super::oplog::{OpKind, OpMeta};
@@ -228,6 +230,21 @@ pub enum ReadError {
     Backend(#[from] BackendError),
 }
 
+/// [`Repo::reread_packs`]. gix answers "exists" from the pack indexes it
+/// has loaded, and lists `objects/pack` again only when a lookup misses.
+/// This looks up an id no object has, through the handle the backend
+/// writes with.
+pub(crate) async fn reread_packs(store: &Store) -> Result<(), BackendError> {
+    let Ok(git) = jj_lib::git::get_git_backend(store) else {
+        return Ok(());
+    };
+    let no_object = SymlinkId::new(vec![0xff; git.commit_id_length()]);
+    match git.read_symlink(RepoPath::root(), &no_object).await {
+        Ok(_) | Err(BackendError::ObjectNotFound { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 impl Classify for OpenError {
     fn kind(&self) -> ErrorKind {
         match self {
@@ -433,6 +450,14 @@ impl Repo {
             (Ok(store), Ok(dot_git)) => store == dot_git,
             _ => false,
         }
+    }
+
+    /// Makes the store forget the packs another process's `git gc`
+    /// deleted, so that it writes an object they held, not skips it
+    /// (#318). Every [`Repo`] on this store is covered. Call it before
+    /// writing; [`Repo::begin_snapshot`] does.
+    pub async fn reread_packs(&self) -> Result<(), BackendError> {
+        reread_packs(self.repo.store()).await
     }
 
     pub(crate) async fn open_unlogged(
