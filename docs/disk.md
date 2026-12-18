@@ -112,7 +112,7 @@ Cargo rebuilds a crate when one of its files is newer than its last build. A wor
 These do not make a shared directory safe:
 
 - **New mtimes for a new workspace.** A workspace that builds after this one was made still writes output newer than every file here.
-- **Nightly cargo's `-Zchecksum-freshness`.** It compares the contents of the files the compiler reads, but a build script's `rerun-if-changed` inputs, such as `.proto` files, still compare mtimes. A build script's output from another workspace is used here.
+- **Nightly cargo's `-Zchecksum-freshness`.** It compares the contents of the files the compiler reads, but a build script's `rerun-if-changed` inputs, such as `.proto` files or reef-web's list of built assets, still compare mtimes (cargo 1.98 nightly). A build script's output from another workspace is used here.
 
 [#273](https://github.com/reef-vcs/reef/issues/273) plans to share dependency build output safely: a copy-on-write clone of output the daemon built from a commit, with no workspace's edits.
 
