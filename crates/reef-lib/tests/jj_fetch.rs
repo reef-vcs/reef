@@ -220,7 +220,6 @@ async fn fetch_and_record() {
     assert!(matches!(refused, FetchError::Plan(_)), "{refused:?}");
 }
 
-/// How many packs the checkout's git directory holds.
 fn pack_count(root: &Path) -> usize {
     std::fs::read_dir(root.join(".git/objects/pack"))
         .unwrap()
@@ -231,9 +230,8 @@ fn pack_count(root: &Path) -> usize {
         .count()
 }
 
-// Issue #318: a fetch starts no `git gc`. Each fetch here keeps the pack
-// it receives, and a second pack is over the limit at which git, left to
-// itself, collects when the fetch ends.
+// Each fetch here keeps the pack it receives, and a second pack is over
+// the limit at which git, left to itself, collects when the fetch ends.
 #[tokio::test]
 async fn a_fetch_starts_no_git_gc() {
     if !has_git() {

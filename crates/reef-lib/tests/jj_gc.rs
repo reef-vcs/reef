@@ -834,10 +834,6 @@ async fn a_tree_gc_pruned_is_written_again() {
     );
 }
 
-/// Issue #318: the same, with the prune run by a `git gc` outside the
-/// [`Repo`]. The second GC abandons the operations that named c1 and keeps
-/// its objects, which the first GC's pack made newer than the cutoff;
-/// `git gc --prune=now` then deletes them behind the loaded store's back.
 #[tokio::test]
 async fn a_tree_an_external_git_gc_pruned_is_written_again() {
     let (_dir, mut repo) = init().await;

@@ -1362,7 +1362,6 @@ async fn a_workspace_writes_again_a_tree_gc_pruned() {
     }
 }
 
-/// The git directory of the repository at `root`.
 fn git_dir(root: &Path) -> PathBuf {
     if root.join(".git").exists() {
         root.join(".git")
@@ -1371,16 +1370,22 @@ fn git_dir(root: &Path) -> PathBuf {
     }
 }
 
-/// Leaves `ws` one commit past a tree and a blob that no operation names
-/// and the daemon's GC kept, with the index of their pack loaded in the
-/// daemon's store. Returns the tree, the blob, and the workspace's
-/// commit. `git repack` puts them in a pack, dated here as newer than the
-/// GC's cutoff, as a pack the previous GC wrote inside the undo window is.
-async fn kept_by_gc(
-    daemon: &TestDaemon,
-    repo: &SyntheticRepo,
-    ws: &Workspace,
-) -> (String, String, String) {
+struct KeptByGc {
+    tree: String,
+    blob: String,
+    workspace_commit: String,
+}
+
+fn date_packs_after_the_gc_cutoff(root: &Path) {
+    for entry in std::fs::read_dir(git_dir(root).join("objects/pack")).unwrap() {
+        std::fs::File::open(entry.unwrap().path())
+            .unwrap()
+            .set_modified(SystemTime::now() + DAY)
+            .unwrap();
+    }
+}
+
+async fn kept_by_gc(daemon: &TestDaemon, repo: &SyntheticRepo, ws: &Workspace) -> KeptByGc {
     write(ws, "same.txt", PRUNED);
     let first = snapshot(daemon, repo, ws).await;
     let tree = git(&repo.root, &["rev-parse", &format!("{first}^{{tree}}")]).unwrap();
@@ -1391,27 +1396,25 @@ async fn kept_by_gc(
     snapshot(daemon, repo, ws).await;
 
     git(&repo.root, &["repack", "-a", "-d", "--quiet"]).expect("git repack");
-    for entry in std::fs::read_dir(git_dir(&repo.root).join("objects/pack")).unwrap() {
-        std::fs::File::open(entry.unwrap().path())
-            .unwrap()
-            .set_modified(SystemTime::now() + DAY)
-            .unwrap();
-    }
+    date_packs_after_the_gc_cutoff(&repo.root);
     let report = gc(daemon, repo, false).await;
     assert_eq!(report.jj_error, "", "{report:?}");
     for object in [&tree, &blob] {
         assert!(
             git(&repo.root, &["cat-file", "-e", object]).is_some(),
-            "GC keeps {object}, newer than its cutoff"
+            "no operation names {object}, and GC keeps it as newer than its cutoff"
         );
     }
     // A write loads every pack index into the store GC reopened.
     write(ws, "same.txt", "once more\n");
-    let commit = snapshot(daemon, repo, ws).await;
-    (tree, blob, commit)
+    let workspace_commit = snapshot(daemon, repo, ws).await;
+    KeptByGc {
+        tree,
+        blob,
+        workspace_commit,
+    }
 }
 
-/// Runs `git gc --prune=now` outside the daemon, which prunes `objects`.
 fn git_gc_prunes(root: &Path, objects: [&str; 2]) {
     git(root, &["gc", "--prune=now", "--quiet"]).expect("git gc");
     for object in objects {
@@ -1422,8 +1425,6 @@ fn git_gc_prunes(root: &Path, objects: [&str; 2]) {
     }
 }
 
-/// Asserts `commit` names `tree`, that `tree` and `blob` are on disk, and
-/// that nothing reachable is missing.
 fn assert_written_again(root: &Path, commit: &str, tree: &str, blob: &str) {
     let again = git(root, &["cat-file", "-p", commit]).unwrap();
     assert!(again.starts_with(&format!("tree {tree}\n")), "{again}");
@@ -1436,35 +1437,31 @@ fn assert_written_again(root: &Path, commit: &str, tree: &str, blob: &str) {
     git(root, &["fsck", "--connectivity-only"]).expect("git fsck");
 }
 
-// Issue #318: a workspace writes again a tree that a `git gc` outside the
-// daemon pruned, through the handle it held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
     let (daemon, repo) = fixture().await;
     let ws = create(&daemon, &repo, None).await;
-    let (tree, blob, _) = kept_by_gc(&daemon, &repo, &ws).await;
-    git_gc_prunes(&repo.root, [&tree, &blob]);
+    let kept = kept_by_gc(&daemon, &repo, &ws).await;
+    git_gc_prunes(&repo.root, [&kept.tree, &kept.blob]);
 
     write(&ws, "same.txt", PRUNED);
     let commit = snapshot(&daemon, &repo, &ws).await;
-    assert_written_again(&repo.root, &commit, &tree, &blob);
+    assert_written_again(&repo.root, &commit, &kept.tree, &kept.blob);
 }
 
-// Issue #318 with no workspace to snapshot first: an edit on the
-// repository thread writes the pruned tree again.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_edit_writes_again_a_tree_an_external_git_gc_pruned() {
+async fn an_edit_with_no_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
     let (daemon, repo) = fixture().await;
     let ws = create(&daemon, &repo, None).await;
-    let (tree, blob, on) = kept_by_gc(&daemon, &repo, &ws).await;
+    let kept = kept_by_gc(&daemon, &repo, &ws).await;
     release(&daemon, &repo, &ws).await;
-    git_gc_prunes(&repo.root, [&tree, &blob]);
+    git_gc_prunes(&repo.root, [&kept.tree, &kept.blob]);
 
     let change = daemon
         .client
         .edit_files(EditFilesRequest {
             repo: repo.id.clone(),
-            target: Some(edit_files_request::Target::NewOn(on)),
+            target: Some(edit_files_request::Target::NewOn(kept.workspace_commit)),
             edits: vec![FileEdit {
                 path: "same.txt".to_owned(),
                 action: Some(file_edit::Action::Content(PRUNED.as_bytes().to_vec())),
@@ -1476,5 +1473,5 @@ async fn an_edit_writes_again_a_tree_an_external_git_gc_pruned() {
         .unwrap()
         .change
         .unwrap();
-    assert_written_again(&repo.root, &change.commit_id, &tree, &blob);
+    assert_written_again(&repo.root, &change.commit_id, &kept.tree, &kept.blob);
 }

@@ -260,18 +260,19 @@ pub fn plan_fetch(
 /// the environment, after the entries the daemon's own environment (`env`)
 /// carries in `GIT_CONFIG_COUNT`. A fetch otherwise ends by starting
 /// `git maintenance run --auto`, detached, which repacks and prunes while
-/// the daemon writes (#318). A count git would refuse is left for git to
-/// refuse.
+/// the daemon writes (#318).
 fn without_auto_maintenance(
     env: &dyn Fn(&str) -> Option<OsString>,
     vars: &mut HashMap<OsString, OsString>,
 ) {
     let count = match env("GIT_CONFIG_COUNT") {
-        None => 0,
-        Some(count) => match count.to_str().map(str::parse::<usize>) {
-            Some(Ok(count)) => count,
-            _ => return,
-        },
+        Some(count) if !count.is_empty() => {
+            let Some(Ok(count)) = count.to_str().map(str::parse::<usize>) else {
+                return;
+            };
+            count
+        }
+        _ => 0,
     };
     vars.insert(
         format!("GIT_CONFIG_KEY_{count}").into(),
@@ -672,6 +673,7 @@ mod tests {
                 ("GIT_CONFIG_VALUE_3", "false"),
             ]
         );
-        assert_eq!(pairs(&vars_with(Some("many"))), []);
+        assert_eq!(pairs(&vars_with(Some(""))), pairs(&vars_with(None)));
+        assert_eq!(pairs(&vars_with(Some("many"))), [], "git refuses the count");
     }
 }

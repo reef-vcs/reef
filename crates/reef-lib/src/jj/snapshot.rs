@@ -1014,7 +1014,6 @@ impl Repo {
 
         let start = Instant::now();
         let mut locked = self.workspace.start_working_copy_mutation().await?;
-        // The walk writes files and trees.
         super::repo::reread_packs(repo.store()).await?;
         let mut load = start.elapsed();
         let view_wc = match repo.view().get_wc_commit_id(&name) {
