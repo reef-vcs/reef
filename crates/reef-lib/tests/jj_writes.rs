@@ -796,6 +796,41 @@ async fn a_destination_holds_what_landed_on_it() {
     writable(&fetched).await.unwrap();
 }
 
+// #479, review: `trunk()` skips a conflicted `main` and picks `master`;
+// what landed on `main` as a destination is still landed, every side.
+#[tokio::test]
+async fn a_conflicted_destination_trunk_skips_still_holds_what_landed() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    let x = new_commit(&mut tx, &[&base], &[("x", "1")], "x").await;
+    let y = new_commit(&mut tx, &[&base], &[("y", "1")], "y").await;
+    bookmark(&mut tx, "master", &base);
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new("main"),
+        RefTarget::from_legacy_form([base.id().clone()], [x.id().clone(), y.id().clone()]),
+    );
+    fx.commit(tx, "main conflicted").await;
+    let head = fx.head();
+    assert_eq!(revset::trunk(&head).unwrap().bookmark, "master");
+    let main = Destinations::new(["main".to_owned()]);
+    for commit in [&x, &y] {
+        assert_eq!(
+            revset::immutable_head(&head, &main, &hex(commit))
+                .await
+                .unwrap(),
+            Some(ImmutableHead::Destination("main".to_owned()))
+        );
+        let error = rewrite::writable(&head, &commit.id().hex(), None, &fx.scope(), &main)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, RewriteError::Landed { head, .. } if head == "main"),
+            "{error:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn revert_operation() {
     let mut fx = Fixture::new().await;

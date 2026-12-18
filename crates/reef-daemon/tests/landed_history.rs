@@ -1027,6 +1027,17 @@ async fn landed_on_release(
     client: &Client,
     repo: &SyntheticRepo,
 ) -> (v1::Change, v1::Change, v1::Change) {
+    let (main, own, fix) = proposed_for_release(client, repo).await;
+    land_on_release(client, &repo.id, &fix).await;
+    (main, own, fix)
+}
+
+/// [`landed_on_release`] before its landing: `release` is not a
+/// destination yet.
+async fn proposed_for_release(
+    client: &Client,
+    repo: &SyntheticRepo,
+) -> (v1::Change, v1::Change, v1::Change) {
     let main = setup(client, repo, &policy("0s", "")).await;
     let (own, _) = made_on(
         client,
@@ -1048,9 +1059,14 @@ async fn landed_on_release(
         })
         .await
         .unwrap();
+    (main, own, fix)
+}
+
+/// Lands `fix`, proposed for `release`, and asserts `release` holds it.
+async fn land_on_release(client: &Client, repo: &str, fix: &v1::Change) {
     let released = client
         .land_change(LandChangeRequest {
-            repo: repo.id.clone(),
+            repo: repo.to_owned(),
             revision: fix.commit_id.clone(),
             wait_ms: 60_000,
             ..LandChangeRequest::default()
@@ -1061,10 +1077,9 @@ async fn landed_on_release(
         .unwrap();
     assert_eq!(released.outcome(), Outcome::Landed, "{released:#?}");
     assert_eq!(
-        change_at(client, &repo.id, "release").await.commit_id,
+        change_at(client, repo, "release").await.commit_id,
         fix.commit_id
     );
-    (main, own, fix)
 }
 
 /// Asserts `error` refuses a write to `commit` because it landed on
@@ -1418,5 +1433,157 @@ async fn a_person_rewrites_a_destination_outside_reef() {
         .await
         .unwrap_err();
     refused_on_release(&refused, &rewritten.commit_id);
+    daemon.stop().await;
+}
+
+/// Waits until `done`, failing after 30 seconds with `what`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let begun = std::time::Instant::now();
+    while !done() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// #479, review: a write planned before a destination's first landing and
+// committed after it is refused at its commit, as one planned after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_across_a_first_landing_is_refused() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let (_, own, fix) = proposed_for_release(client, &repo).await;
+    // A workspace beside `fix`, on `own`: an edit of `own` snapshots it
+    // between its plan and its commit.
+    client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: OWNER.to_owned(),
+            start: Some(create_workspace_request::Start::NewOn(
+                own.commit_id.clone(),
+            )),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap();
+    let scans = scheduler.hold_scans().await;
+    let edit = {
+        let (client, repo, own) = (client.clone(), repo.id.clone(), own.commit_id.clone());
+        tokio::spawn(async move {
+            client
+                .edit_files(EditFilesRequest {
+                    repo,
+                    target: Some(edit_files_request::Target::Revision(own)),
+                    edits: vec![FileEdit {
+                        path: "own.txt".to_owned(),
+                        action: Some(file_edit::Action::Content(b"rewritten\n".to_vec())),
+                        executable: None,
+                    }],
+                    ..EditFilesRequest::default()
+                })
+                .await
+        })
+    };
+    until("the edit's snapshot waits before its scan", || {
+        scheduler.held_scans() == 1
+    })
+    .await;
+    land_on_release(client, &repo.id, &fix).await;
+    drop(scans);
+    let refused = edit.await.unwrap().unwrap_err();
+    refused_on_release(&refused, &own.commit_id);
+    release_holds(client, &repo.id, &fix.commit_id).await;
+    daemon.stop().await;
+}
+
+// #479, review: a snapshot scanned before a destination's first landing
+// and committed after it records its edits as a new change on what
+// landed, as one scanned after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_across_a_first_landing_starts_a_new_change() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let (_, own, fix) = proposed_for_release(client, &repo).await;
+    let ws = client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: OWNER.to_owned(),
+            start: Some(create_workspace_request::Start::Change(
+                own.commit_id.clone(),
+            )),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::write(Path::new(&ws.path).join("own.txt"), "edited\n").unwrap();
+    let hold = scheduler.hold_commits(ws.id.parse().unwrap()).await;
+    let snapshot = {
+        let (client, repo, id) = (client.clone(), repo.id.clone(), ws.id.clone());
+        tokio::spawn(async move { client.snapshot_workspace(&repo, &id, "").await })
+    };
+    until("the snapshot waits at its commit", || {
+        scheduler.held_commits() == 1
+    })
+    .await;
+    land_on_release(client, &repo.id, &fix).await;
+    drop(hold);
+    assert!(snapshot.await.unwrap().unwrap().changed);
+    release_holds(client, &repo.id, &fix.commit_id).await;
+    assert!(!change_at(client, &repo.id, &own.commit_id).await.hidden);
+    let edited = client
+        .get_change(GetChangeRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            revision: "@".to_owned(),
+            skip_snapshot: true,
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(
+        edited.parent_commit_ids,
+        std::slice::from_ref(&own.commit_id)
+    );
+    daemon.stop().await;
+}
+
+// #479, review: a proposed change a person puts on a destination by hand
+// is still withdrawn; proposing it again is refused, since landing it
+// would rewrite it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_put_on_a_destination_by_hand_is_withdrawn() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (_, _, landed) = landed_on_release(client, &repo).await;
+    let (next, _) = made_on(client, &repo.id, &landed.commit_id, "n.txt", "next").await;
+    let to = |state: v1::LifecycleState| TransitionChangeRequest {
+        repo: repo.id.clone(),
+        revision: next.commit_id.clone(),
+        to: state.into(),
+        destination: "release".to_owned(),
+        ..TransitionChangeRequest::default()
+    };
+    client
+        .transition_change(to(v1::LifecycleState::Proposed))
+        .await
+        .unwrap();
+    bookmark(&repo, "release", &next.commit_id).await;
+    client
+        .transition_change(TransitionChangeRequest {
+            destination: String::new(),
+            ..to(v1::LifecycleState::Withdrawn)
+        })
+        .await
+        .unwrap();
+    let refused = client
+        .transition_change(to(v1::LifecycleState::Proposed))
+        .await
+        .unwrap_err();
+    refused_on_release(&refused, &next.commit_id);
     daemon.stop().await;
 }
