@@ -1561,3 +1561,56 @@ async fn create_without_a_follower_still_creates() {
     assert_eq!(inspect(&daemon, &id).await["state"], "active");
     assert!(record(&daemon, &id).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creators_hold_does_not_keep_a_provider_release() {
+    let (daemon, repo) = daemon().await;
+    let _followers = Followers::of(&daemon);
+    let mut holders = Holders::default();
+    let creator = holders.spawn().to_string();
+    let session = holders.spawn().to_string();
+    let created = ok(
+        &daemon,
+        &[
+            "ws",
+            "create",
+            "--repo",
+            &repo.id,
+            "--lease",
+            HELD_LEASE,
+            "--hold-while",
+            &creator,
+        ],
+    )
+    .await;
+    let id = text(&created["id"]);
+    wait_record(&daemon, &id).await;
+    ok(
+        &daemon,
+        &[
+            "ws",
+            "provider",
+            "attach",
+            "--workspace",
+            &id,
+            "--hold-while",
+            &session,
+        ],
+    )
+    .await;
+    let released = ok(
+        &daemon,
+        &[
+            "ws",
+            "provider",
+            "release",
+            "--workspace",
+            &id,
+            "--hold-while",
+            &session,
+        ],
+    )
+    .await;
+    assert_eq!(released["released"], true, "{released}");
+    assert_eq!(inspect(&daemon, &id).await["state"], "released");
+}
