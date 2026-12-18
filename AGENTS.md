@@ -53,3 +53,6 @@ Reef daemon's snapshots, and the databases agents keep their sessions in.
 - Keep one target directory per checkout. Do not point Reef workspaces at one
   `CARGO_TARGET_DIR`: cargo reuses crates built from another workspace's
   sources ([docs/disk.md](docs/disk.md#one-target-directory-per-workspace)).
+  The Linux container's `reef-target` volume is one such directory: every
+  checkout is mounted at `/src`, so remove the volume before you build another
+  checkout in the container.

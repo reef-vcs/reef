@@ -107,7 +107,7 @@ A floor larger than the free space refuses every create, which is a way to stop 
 
 Give each workspace its own build directory, which is cargo's default (`target/` inside the workspace). Do not point several workspaces at one with `CARGO_TARGET_DIR` or `build.target-dir` ([#386](https://github.com/reef-vcs/reef/issues/386), [ADR 0073](adr/0073-laptop-resource-budget.md) decision 5).
 
-Cargo rebuilds a crate when one of its files is newer than its last build. A workspace's files keep the mtimes of the commit it starts on, so they are older than another workspace's build. In a shared directory, cargo then reuses crates built from the other workspace's sources: a test that exists only in the other workspace runs, and a fix made only there makes this workspace's tests pass.
+Cargo rebuilds a crate when one of its files is newer than its last build. A workspace's files keep the mtimes of the base it was cloned from, so they are older than another workspace's build. In a shared directory, cargo then reuses crates built from the other workspace's sources: a test that exists only in the other workspace runs, and a fix made only there makes this workspace's tests pass.
 
 These do not make a shared directory safe:
 

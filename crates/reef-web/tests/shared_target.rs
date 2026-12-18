@@ -20,6 +20,11 @@ fn checkout(root: &Path) {
     for file in ["Cargo.toml", "README.md", "build.rs"] {
         fs::copy(source.join(file), crate_dir.join(file)).expect("copy");
     }
+    fs::copy(
+        source.join("../../rust-toolchain.toml"),
+        root.join("rust-toolchain.toml"),
+    )
+    .expect("copy the toolchain file");
     fs::write(
         root.join("Cargo.toml"),
         r#"[workspace]
