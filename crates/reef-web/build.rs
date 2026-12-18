@@ -3,6 +3,11 @@
 //! `assets.rs` into `OUT_DIR`: [`BUILT`] and one `Asset` per file, sorted by
 //! path, with its content type from the extension and whether it is
 //! immutable (under `assets/assets/`, where Vite puts hashed names).
+//!
+//! Each file is named from `CARGO_MANIFEST_DIR` when the crate compiles, not
+//! by this script's absolute path: checkouts sharing a target directory
+//! share this script's output, and a path into another checkout would
+//! embed its files, or fail once it is gone (#386).
 
 use std::env;
 use std::error::Error;
@@ -40,7 +45,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("cargo:rerun-if-changed=placeholder");
     let is_built = built.join("index.html").is_file();
-    let root = if is_built { built } else { placeholder };
+    let (root, dir) = if is_built {
+        (built, "assets")
+    } else {
+        (placeholder, "placeholder")
+    };
     if !is_built {
         println!(
             "cargo:warning=the web UI is the placeholder; run `just web-build` before building for the real one"
@@ -51,7 +60,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     files.sort();
     let index = files
         .iter()
-        .position(|(path, _)| path == "index.html")
+        .position(|path| path == "index.html")
         .ok_or_else(|| {
             format!(
                 "{} has no index.html; run `just web-build`, or `just web-clean` for the placeholder",
@@ -67,7 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     writeln!(out, "pub const BUILT: bool = {is_built};")?;
     writeln!(out, "const INDEX: usize = {index};")?;
     writeln!(out, "static ASSETS: &[Asset] = &[")?;
-    for (path, file) in &files {
+    for path in &files {
         let extension = Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
@@ -82,7 +91,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let immutable = path.starts_with("assets/");
         writeln!(
             out,
-            "    Asset {{ path: {path:?}, bytes: include_bytes!({file:?}), content_type: {content_type:?}, immutable: {immutable} }},"
+            "    Asset {{ path: {path:?}, bytes: include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?})), content_type: {content_type:?}, immutable: {immutable} }},",
+            format!("/{dir}/{path}")
         )?;
     }
     writeln!(out, "];")?;
@@ -91,9 +101,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Every file under `dir`, as (`/`-separated path relative to `root`,
-/// absolute path), skipping dot files.
-fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, String)>) -> Result<(), Box<dyn Error>> {
+/// Every file under `dir`, as a `/`-separated path relative to `root`,
+/// skipping dot files.
+fn walk(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), Box<dyn Error>> {
     for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -106,14 +116,14 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, String)>) -> Result<()
             let relative = path
                 .strip_prefix(root)?
                 .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
+                .map(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .ok_or_else(|| format!("{} is not UTF-8", path.display()))
+                })
+                .collect::<Result<Vec<_>, _>>()?
                 .join("/");
-            let absolute = path
-                .to_str()
-                .ok_or_else(|| format!("{} is not UTF-8", path.display()))?
-                .to_owned();
-            files.push((relative, absolute));
+            files.push(relative);
         }
     }
     Ok(())
