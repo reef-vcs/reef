@@ -1614,3 +1614,48 @@ async fn a_creators_hold_does_not_keep_a_provider_release() {
     assert_eq!(released["released"], true, "{released}");
     assert_eq!(inspect(&daemon, &id).await["state"], "released");
 }
+
+/// A follower told a holder's start time does not follow another process
+/// that has since taken the holder's pid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_does_not_follow_a_reused_pid() {
+    let (daemon, repo) = daemon().await;
+    let _followers = Followers::of(&daemon);
+    let created = ok(
+        &daemon,
+        &[
+            "ws",
+            "create",
+            "--repo",
+            &repo.id,
+            "--lease",
+            HELD_LEASE,
+            "--hold-while",
+            "none",
+        ],
+    )
+    .await;
+    let id = text(&created["id"]);
+    let mut holders = Holders::default();
+    let other = holders.spawn().to_string();
+    let output = run(
+        &daemon,
+        &[
+            "ws",
+            "renew",
+            "--follow",
+            "--while-pid",
+            &other,
+            "--while-started-at",
+            "1",
+            &id,
+        ],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(record(&daemon, &id).is_none());
+}
