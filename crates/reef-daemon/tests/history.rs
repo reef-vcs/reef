@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use reef_api::v1::{
     self, AbandonChangeRequest, ChangeDimension, ChangeOutcome, CreateWorkspaceRequest,
-    DescribeChangeRequest, EditFilesRequest, FileEdit, HistoryChange, IfNotJj, QueryChangesRequest,
-    QueryChangesResponse, SymbolChangeKind, TouchState, UndoOperationRequest, edit_files_request,
-    file_edit,
+    DescribeChangeRequest, EditFilesRequest, FetchGitRemoteRequest, FileEdit, HistoryChange,
+    IfNotJj, QueryChangesRequest, QueryChangesResponse, SymbolChangeKind, TouchState,
+    UndoOperationRequest, edit_files_request, file_edit,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::testing::{TestDaemon, no_automatic_snapshots};
@@ -150,6 +150,42 @@ impl Fixture {
     }
 }
 
+/// Runs git in `dir` with an identity: CI runners have none.
+fn git_in(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Pat Example")
+        .env("GIT_AUTHOR_EMAIL", "pat@example.com")
+        .env("GIT_COMMITTER_NAME", "Pat Example")
+        .env("GIT_COMMITTER_EMAIL", "pat@example.com")
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn push_upstream(fx: &Fixture, file: &str) {
+    let tmp = fx.daemon.tmp.path();
+    let remote = tmp.join("remote.git");
+    let other = tmp.join("other");
+    git_in(
+        tmp,
+        &["init", "--bare", "--quiet", "-b", "main", "remote.git"],
+    );
+    git_in(
+        &fx.root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git_in(&fx.root, &["push", "--quiet", "origin", "main"]);
+    git_in(&fx.root, &["fetch", "--quiet", "origin"]);
+    git_in(tmp, &["clone", "--quiet", "remote.git", "other"]);
+    std::fs::write(other.join(file), "upstream\n").unwrap();
+    git_in(&other, &["add", "-A"]);
+    git_in(&other, &["commit", "--quiet", "-m", "upstream"]);
+    git_in(&other, &["push", "--quiet", "origin", "main"]);
+}
+
 fn reason(error: &ClientError) -> Option<String> {
     Some(error.reason().to_owned()).filter(|r| !r.is_empty())
 }
@@ -262,6 +298,90 @@ async fn follows_operations() {
         child_row.activity.iter().all(|a| a.agent != "bot-3"),
         "a rebase adds no activity: {child_row:#?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imports_credit_no_agent() {
+    let daemon = TestDaemon::start_with(no_automatic_snapshots).await;
+    daemon
+        .handle
+        .state()
+        .history
+        .set_throttle(Duration::ZERO, Duration::ZERO);
+    let root = daemon.tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root, &[("README.md", "# fixture\n")]);
+    let registered = daemon
+        .client
+        .clone()
+        .with_agent("bot-register")
+        .unwrap()
+        .register_repository(&root, IfNotJj::InitAlongsideGit)
+        .await
+        .unwrap();
+    let fx = Fixture {
+        repo: registered.repository.unwrap().id,
+        root: root.canonicalize().unwrap(),
+        daemon,
+    };
+    let by_path = |path: &str| QueryChangesRequest {
+        paths: vec![path.to_owned()],
+        ..QueryChangesRequest::default()
+    };
+    let written_by_nobody = |answer: &QueryChangesResponse| {
+        assert_eq!(answer.changes.len(), 1, "{answer:#?}");
+        let activity = &answer.changes[0].activity;
+        assert!(
+            !activity.is_empty()
+                && activity
+                    .iter()
+                    .all(|a| a.agent.is_empty() && a.workspace_id.is_empty()),
+            "{answer:#?}"
+        );
+    };
+
+    let readme = fx
+        .wait_for(by_path("README.md"), |a| !a.changes.is_empty())
+        .await;
+    written_by_nobody(&readme);
+
+    std::fs::write(fx.root.join("landed.txt"), "landed\n").unwrap();
+    git_in(&fx.root, &["add", "-A"]);
+    git_in(
+        &fx.root,
+        &["commit", "--quiet", "-m", "landed outside Reef"],
+    );
+    let ws = fx.workspace("bot-create").await;
+    let own = fx
+        .change_when(&ws.change_id, |c| !c.activity.is_empty())
+        .await;
+    assert_eq!(own.activity[0].agent, "bot-create", "{own:#?}");
+    assert_eq!(own.activity[0].workspace_id, ws.id, "{own:#?}");
+    let imported = fx
+        .wait_for(by_path("landed.txt"), |a| !a.changes.is_empty())
+        .await;
+    written_by_nobody(&imported);
+    let by_creator = fx
+        .query(QueryChangesRequest {
+            agents: vec!["bot-create".to_owned()],
+            ..by_path("landed.txt")
+        })
+        .await
+        .unwrap();
+    assert!(by_creator.changes.is_empty(), "{by_creator:#?}");
+
+    push_upstream(&fx, "fetched.txt");
+    fx.as_agent("bot-fetch")
+        .fetch_git_remote(FetchGitRemoteRequest {
+            repo: fx.repo.clone(),
+            ..FetchGitRemoteRequest::default()
+        })
+        .await
+        .unwrap();
+    let fetched = fx
+        .wait_for(by_path("fetched.txt"), |a| !a.changes.is_empty())
+        .await;
+    written_by_nobody(&fetched);
 }
 
 #[tokio::test(flavor = "multi_thread")]
