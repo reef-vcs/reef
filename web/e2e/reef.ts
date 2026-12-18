@@ -315,8 +315,12 @@ export class Reef {
           async () => {
             if (exit.gone) return "exited";
             try {
-              await this.reef(["daemon", "status"], { quiet: true });
-              return "ready";
+              const status = (await this.reef(["daemon", "status"], { quiet: true })) as {
+                remote?: { state: string };
+              };
+              // The remote listener binds after the daemon answers, and retries when it cannot.
+              const remote = status.remote?.state ?? "off";
+              return remote === "off" || remote === "listening" ? "ready" : "starting";
             } catch {
               return "starting";
             }
@@ -325,7 +329,7 @@ export class Reef {
         )
         .toMatch(/^(ready|exited)$/);
     } catch (error) {
-      throw new Error(`reef-daemon did not answer in 30 s:\n${await this.daemonLog()}`, {
+      throw new Error(`reef-daemon was not ready in 30 s:\n${await this.daemonLog()}`, {
         cause: error,
       });
     }
