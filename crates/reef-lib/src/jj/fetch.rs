@@ -256,6 +256,32 @@ pub fn plan_fetch(
     })
 }
 
+/// Adds `maintenance.auto=false` to the git configuration `vars` passes in
+/// the environment, after the entries the daemon's own environment (`env`)
+/// carries in `GIT_CONFIG_COUNT`. A fetch otherwise ends by starting
+/// `git maintenance run --auto`, detached, which repacks and prunes while
+/// the daemon writes (#318).
+fn without_auto_maintenance(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    vars: &mut HashMap<OsString, OsString>,
+) {
+    let count = match env("GIT_CONFIG_COUNT") {
+        Some(count) if !count.is_empty() => {
+            let Some(Ok(count)) = count.to_str().map(str::parse::<usize>) else {
+                return;
+            };
+            count
+        }
+        _ => 0,
+    };
+    vars.insert(
+        format!("GIT_CONFIG_KEY_{count}").into(),
+        "maintenance.auto".into(),
+    );
+    vars.insert(format!("GIT_CONFIG_VALUE_{count}").into(), "false".into());
+    vars.insert("GIT_CONFIG_COUNT".into(), (count + 1).to_string().into());
+}
+
 /// Fetches `plan` on a transaction started from `repo` and dropped: git's
 /// objects and jj's fetched refs change, the view does not. Runs the git
 /// the repository's settings name with #258's environment over the
@@ -269,6 +295,7 @@ pub fn fetch(
     let mut options =
         jj_lib::git::GitSettings::from_settings(repo.settings())?.to_subprocess_options();
     options.environment = push::push_environment(env, push::core_ssh_command(repo).as_deref());
+    without_auto_maintenance(env, &mut options.environment);
     let executable = options.executable_path.display().to_string();
     let import_options = GitImportOptions {
         abandon_unreachable_commits: false,
@@ -601,4 +628,52 @@ pub fn fetch_description(fetched: &FetchedRefs) -> String {
         branches.join(", "),
         fetched.remote
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars_with(count: Option<&str>) -> HashMap<OsString, OsString> {
+        let mut vars = HashMap::new();
+        without_auto_maintenance(
+            &|name| {
+                assert_eq!(name, "GIT_CONFIG_COUNT");
+                count.map(OsString::from)
+            },
+            &mut vars,
+        );
+        vars
+    }
+
+    fn pairs(vars: &HashMap<OsString, OsString>) -> Vec<(&str, &str)> {
+        let mut pairs: Vec<_> = vars
+            .iter()
+            .map(|(key, value)| (key.to_str().unwrap(), value.to_str().unwrap()))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn auto_maintenance_is_turned_off_after_the_inherited_configuration() {
+        assert_eq!(
+            pairs(&vars_with(None)),
+            [
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "maintenance.auto"),
+                ("GIT_CONFIG_VALUE_0", "false"),
+            ]
+        );
+        assert_eq!(
+            pairs(&vars_with(Some("3"))),
+            [
+                ("GIT_CONFIG_COUNT", "4"),
+                ("GIT_CONFIG_KEY_3", "maintenance.auto"),
+                ("GIT_CONFIG_VALUE_3", "false"),
+            ]
+        );
+        assert_eq!(pairs(&vars_with(Some(""))), pairs(&vars_with(None)));
+        assert_eq!(pairs(&vars_with(Some("many"))), [], "git refuses the count");
+    }
 }

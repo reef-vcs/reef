@@ -372,6 +372,45 @@ async fn a_panicked_job_reopens_the_repository() {
     );
 }
 
+// A panic off the repository thread that poisons the store's lock (here
+// a signer that panics while the git backend holds it) does not stop the
+// thread: the next job runs on a reopened repository (#63, #318).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_poisoned_off_the_thread_is_reopened() {
+    use futures::FutureExt as _;
+    use jj_lib::backend::Backend as _;
+    use jj_lib::repo::Repo as _;
+    use reef_daemon::model::RepoId;
+    use reef_lib::jj::CommitIdHex;
+
+    let f = fixture().await;
+    let id: RepoId = f.repo.parse().unwrap();
+    let handle = f.daemon.handle.state().repos.get(id).unwrap();
+    let readonly = handle.call(|head| head.readonly()).await.unwrap();
+    let main = jj_lib::backend::CommitId::try_from_hex(&f.main).unwrap();
+    let poisoned = tokio::task::spawn_blocking(move || {
+        let commit = readonly.store().get_commit(&main).unwrap();
+        let git = jj_lib::git::get_git_backend(readonly.store()).unwrap();
+        pollster::block_on(git.write_commit(
+            commit.store_commit().as_ref().clone(),
+            Some(&mut |_: &[u8]| panic!("injected")),
+        ))
+    })
+    .await;
+    assert!(poisoned.unwrap_err().is_panic());
+
+    let main: CommitIdHex = f.main.parse().unwrap();
+    handle
+        .call_async(move |head| {
+            async move { head.repo.spec_at(&main).await.map(drop) }.boxed_local()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.generation(), 1, "the poisoned store is replaced");
+    f.create_on("main", Backend::Unspecified).await.unwrap();
+}
+
 // 12d: rename detection without the guard (R2.02). A diff restricted to
 // `README` never reads `d`, but jj's copy records come from git's rename
 // detection over the whole trees, which pairs `big.txt` with `d`'s entry
