@@ -143,9 +143,7 @@ fn run(mut head: RepoHead, rx: &mpsc::Receiver<Message>) {
                     // this job does not start from a stale operation.
                     reload(&mut head);
                 }
-                if let Err(error) = pollster::block_on(head.repo.reread_packs()) {
-                    tracing::error!(error = %ErrorChain(&error), "cannot list the git packs again");
-                }
+                reread_packs(&mut head);
                 // `call` catches the job's own panic; this guards the loop
                 // against anything else.
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut head)));
@@ -184,6 +182,25 @@ fn run(mut head: RepoHead, rx: &mpsc::Receiver<Message>) {
         }
     }
     tracing::debug!("repository thread stopped");
+}
+
+/// [`Repo::reread_packs`] before a job. It takes the store's lock, so a
+/// lock that a panic off this thread poisoned panics here: the repository
+/// is reopened, as after a job's own panic.
+fn reread_packs(head: &mut RepoHead) {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pollster::block_on(head.repo.reread_packs())
+    }));
+    match read {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::error!(error = %ErrorChain(&error), "cannot list the git packs again");
+        }
+        Err(_) => {
+            head.note_panicked();
+            reload(head);
+        }
+    }
 }
 
 fn reload(head: &mut RepoHead) {
