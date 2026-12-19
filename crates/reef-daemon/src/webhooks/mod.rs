@@ -110,6 +110,8 @@ pub(crate) struct Webhooks {
     shared: Arc<Mutex<Weak<Shared>>>,
     #[cfg(any(test, feature = "testing"))]
     passes: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "testing"))]
+    in_flight: tokio::sync::RwLock<()>,
 }
 
 struct Shared {
@@ -155,6 +157,8 @@ impl Webhooks {
             shared: Arc::new(Mutex::new(Weak::new())),
             #[cfg(any(test, feature = "testing"))]
             passes: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "testing"))]
+            in_flight: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -450,6 +454,12 @@ impl Webhooks {
         self.passes.load(Ordering::Relaxed)
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) async fn between_attempts<T>(&self, write: impl FnOnce() -> T) -> T {
+        let _idle = self.in_flight.write().await;
+        write()
+    }
+
     /// Replaces the transport, for a test: `crate::testing::webhooks` builds
     /// one a test server can answer.
     #[cfg(feature = "testing")]
@@ -650,6 +660,8 @@ async fn attempt(state: &AppState, webhooks: &Webhooks, row: WebhookDeliveryRow)
     } else {
         now
     };
+    #[cfg(any(test, feature = "testing"))]
+    let _in_flight = webhooks.in_flight.read().await;
     let attempt = match state.db.start_webhook_attempt(&row.id, now, retry_at) {
         Ok(Some(attempt)) => attempt,
         Ok(None) => return,

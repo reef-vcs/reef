@@ -807,7 +807,7 @@ async fn a_session_that_claims_first_wins() {
         row.state == "skipped"
     })
     .await;
-    webhooks::make_due(daemon.handle.state());
+    webhooks::make_due(daemon.handle.state()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(runner.count(), 0, "the runner saw no request");
 }
@@ -838,7 +838,7 @@ async fn the_webhook_id_survives_a_restart() {
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     runner.set_status(200);
     let daemon = stopped.start().await;
-    webhooks::make_due(daemon.handle.state());
+    webhooks::make_due(daemon.handle.state()).await;
     wait_delivery(&daemon, &comment.id, "second attempt sent", |row| {
         row.state == "sent" && row.attempts == 2
     })
@@ -867,14 +867,9 @@ async fn seven_attempts_then_pull() {
     let row = wait_delivery(&daemon, &comment.id, "attempt 1", |row| row.attempts == 1).await;
     let webhook_id = row.id.clone();
     for attempt in 2..=7_u32 {
-        // Keep marking the row due until the attempt starts: a wake while the
-        // prior attempt is still in flight is overwritten by its finish.
-        until("the next attempt", || {
-            if delivery(&daemon, &comment.id).is_some_and(|row| row.attempts == attempt) {
-                return true;
-            }
-            webhooks::make_due(daemon.handle.state());
-            false
+        webhooks::make_due(daemon.handle.state()).await;
+        wait_delivery(&daemon, &comment.id, "the next attempt", |row| {
+            row.attempts == attempt
         })
         .await;
     }
@@ -891,7 +886,7 @@ async fn seven_attempts_then_pull() {
             .iter()
             .all(|seen| { seen.header("webhook-id") == Some(webhook_id.as_str()) })
     );
-    webhooks::make_due(daemon.handle.state());
+    webhooks::make_due(daemon.handle.state()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(runner.count(), 7, "an eighth attempt sends nothing");
     // Pull still takes it.
@@ -966,7 +961,7 @@ async fn statuses_mean_one_thing_for_runners() {
         row.state == "waiting" && row.last_status == Some(404)
     })
     .await;
-    webhooks::make_due(daemon.handle.state());
+    webhooks::make_due(daemon.handle.state()).await;
     wait_delivery(&daemon, &comment.id, "404 retried", |row| row.attempts == 2).await;
 
     // 301 with a Location is a failure and is not followed.
@@ -1023,7 +1018,7 @@ async fn a_cancelled_instruction_is_not_sent() {
             .is_some_and(|why| why.contains("cancelled")),
         "{row:?}"
     );
-    webhooks::make_due(daemon.handle.state());
+    webhooks::make_due(daemon.handle.state()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(runner.count(), 0);
 }
@@ -1267,7 +1262,7 @@ async fn a_rotated_secret_signs_twice_without_a_restart() {
     until("first request", || runner.count() == 1).await;
     write_secret_at(&secrets.path, &[&NEW_SECRET, &OLD_SECRET]);
     runner.set_status(200);
-    webhooks::make_due(daemon.handle.state());
+    webhooks::make_due(daemon.handle.state()).await;
     wait_delivery(&daemon, &comment.id, "second attempt", |row| {
         row.state == "sent" && row.attempts == 2
     })

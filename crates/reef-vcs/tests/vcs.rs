@@ -18,7 +18,7 @@ mod common;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicU16, AtomicUsize};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6864,20 +6864,23 @@ struct WebhookRunner {
     status: Arc<AtomicU16>,
     requests: Arc<AtomicUsize>,
     body: Arc<Mutex<String>>,
+    delay_ms: Arc<AtomicU64>,
 }
 
 impl WebhookRunner {
     async fn start(status: u16) -> WebhookRunner {
-        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let status = Arc::new(AtomicU16::new(status));
         let requests = Arc::new(AtomicUsize::new(0));
         let body = Arc::new(Mutex::new(String::new()));
-        let (answer, count, body_in_server) = (
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let (answer, count, body_in_server, delay_in_server) = (
             Arc::clone(&status),
             Arc::clone(&requests),
             Arc::clone(&body),
+            Arc::clone(&delay_ms),
         );
         tokio::spawn(async move {
             loop {
@@ -6887,6 +6890,7 @@ impl WebhookRunner {
                 count.fetch_add(1, Ordering::Relaxed);
                 let answer = Arc::clone(&answer);
                 let body = Arc::clone(&body_in_server);
+                let delay = Duration::from_millis(delay_in_server.load(Ordering::Relaxed));
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                     let mut raw = Vec::new();
@@ -6918,6 +6922,7 @@ impl WebhookRunner {
                             Ok(n) => raw.extend_from_slice(&buffer[..n]),
                         }
                     }
+                    tokio::time::sleep(delay).await;
                     let code = answer.load(Ordering::Relaxed);
                     let reply_body = body.lock().unwrap().clone();
                     let reply = format!(
@@ -6934,7 +6939,14 @@ impl WebhookRunner {
             status,
             requests,
             body,
+            delay_ms,
         }
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        use std::sync::atomic::Ordering;
+        self.delay_ms
+            .store(u64::try_from(delay.as_millis()).unwrap(), Ordering::Relaxed);
     }
 
     fn set_body(&self, body: &str) {
@@ -7018,12 +7030,13 @@ async fn wait_delivery(
 ) -> reef_daemon::db::WebhookDeliveryRow {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        if let Some(row) = delivery_row(daemon, id)
-            && ready(&row)
+        let row = delivery_row(daemon, id);
+        if let Some(row) = &row
+            && ready(row)
         {
-            return row;
+            return row.clone();
         }
-        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        assert!(tokio::time::Instant::now() < deadline, "{what}: {row:?}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -7092,7 +7105,9 @@ async fn comment_next_by_id_over_webhook() {
 /// its JSON and brief JSON carry the delivery.
 #[tokio::test(flavor = "multi_thread")]
 async fn comment_show_prints_the_webhook() {
+    const ATTEMPT_IN_FLIGHT_AT_MAKE_DUE: Duration = Duration::from_millis(200);
     let runner = WebhookRunner::start(503).await;
+    runner.set_delay(ATTEMPT_IN_FLIGHT_AT_MAKE_DUE);
     let (_secrets, secret) = webhook_secret();
     let (daemon, repo) = webhook_daemon(&runner.url(), &secret, Duration::from_hours(1)).await;
     let workspace = create(&daemon, &repo).await;
@@ -7108,7 +7123,7 @@ async fn comment_show_prints_the_webhook() {
     );
 
     // Waiting after an attempt answered 503.
-    reef_daemon::testing::webhooks::make_due(state);
+    reef_daemon::testing::webhooks::make_due(state).await;
     wait_delivery(&daemon, &waiting, "attempt 503", |row| {
         row.attempts == 1 && row.last_status == Some(503)
     })
@@ -7123,7 +7138,7 @@ async fn comment_show_prints_the_webhook() {
     // Sent.
     runner.set_status(200);
     let sent = add_and_confirm(&daemon, &dir, "sent").await;
-    reef_daemon::testing::webhooks::make_due(state);
+    reef_daemon::testing::webhooks::make_due(state).await;
     wait_delivery(&daemon, &sent, "sent", |row| row.state == "sent").await;
     let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &sent]).await);
     assert!(
@@ -7148,14 +7163,14 @@ async fn comment_show_prints_the_webhook() {
     // Gave up after seven attempts.
     runner.set_status(500);
     let gave_up = add_and_confirm(&daemon, &dir, "gave up").await;
-    reef_daemon::testing::webhooks::make_due(state);
+    reef_daemon::testing::webhooks::make_due(state).await;
     for attempt in 1..=7_u32 {
         wait_delivery(&daemon, &gave_up, "seven attempts", |row| {
             row.attempts == attempt
         })
         .await;
         if attempt < 7 {
-            reef_daemon::testing::webhooks::make_due(state);
+            reef_daemon::testing::webhooks::make_due(state).await;
         }
     }
     wait_delivery(&daemon, &gave_up, "gave up", |row| row.state == "gave_up").await;
