@@ -783,6 +783,7 @@ async fn errors_are_documents() {
 #[tokio::test(flavor = "multi_thread")]
 async fn here_respects_the_holder() {
     let (daemon, repo) = daemon().await;
+    daemon.handle.state().manager.scheduler().refuse_watches();
     let _followers = Followers::of(&daemon);
     let mut holders = Holders::default();
     let holder = holders.spawn();
