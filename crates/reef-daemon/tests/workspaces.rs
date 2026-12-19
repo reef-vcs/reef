@@ -1841,10 +1841,11 @@ async fn wait_for_ended(
     assert!(ended.is_ok(), "no ended progress entry within {within:?}");
 }
 
-/// #188 test 7: a create whose client gave up during its base step ends
-/// its progress entry and leaves no workspace, and the base checkout it
-/// started goes on: the retry finds the base cached. That is what the
-/// CLI's `CreateTimeout` hint says a retry waits for.
+/// #188 test 7: a create whose client gave up during its base step
+/// finishes the base checkout it started, then stops (#198): it ends its
+/// progress entry, leaves no workspace, and the retry finds the base
+/// cached. That is what the CLI's `CreateTimeout` hint says a retry waits
+/// for.
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_create_leaves_its_base() {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Medium, |config| {
@@ -1853,10 +1854,10 @@ async fn abandoned_create_leaves_its_base() {
     .await;
     let client = &daemon.client;
 
-    // Dropped once its entry says it is building the base: the checkout
-    // runs on a blocking thread, which the drop does not stop.
+    // Dropped once its entry says it is building the base, which goes on;
+    // the entry ends when the create stops after it.
     let (id, mut stream) = drop_create_at(&daemon, &repo, request(&repo, None), "base").await;
-    wait_for_ended(&mut stream, Duration::from_secs(10)).await;
+    wait_for_ended(&mut stream, Duration::from_secs(60)).await;
 
     // The retry waits for the running checkout, or finds it done.
     let retry = client.create_workspace(request(&repo, None)).await.unwrap();
@@ -1882,6 +1883,9 @@ async fn create_dropped_while_copying_leaves_nothing() {
         drop_create_at(&daemon, &repo, request(&repo, None), "materialize").await;
     wait_for_ended(&mut stream, Duration::from_secs(30)).await;
     assert_create_leaves_nothing(&daemon, &repo, &id).await;
+    // Undone before its row: none was written.
+    let all = all_workspaces(&daemon).await;
+    assert!(all.is_empty(), "{all:?}");
 }
 
 /// #198: a create whose client gave up after its row and lease were
@@ -1910,4 +1914,8 @@ async fn create_dropped_after_its_row_leaves_no_active_workspace() {
     drop(abandoned);
     assert_create_leaves_nothing(&daemon, &repo, &id).await;
     drop(hold);
+    // Released, since its row was written.
+    let all = all_workspaces(&daemon).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].state(), v1::WorkspaceState::Released, "{all:?}");
 }

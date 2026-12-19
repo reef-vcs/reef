@@ -45,6 +45,7 @@ use reef_lib::jj::{
     ImportRefsError, MovePointerError, OpKind, OpMeta, OpenError, Repo, ResolveError,
 };
 use reef_lib::spec::SpecError;
+use tokio_util::sync::CancellationToken;
 
 pub use base_moves::MovedWorkspace;
 pub use create::ROOT_CHECKOUT;
@@ -293,6 +294,10 @@ pub struct CreateSpec {
     /// The remote token asking (R2.08): recorded on the row, and the
     /// operations' `reef.remote-token`.
     pub remote: Option<reef_lib::jj::oplog::RemoteToken>,
+    /// Cancelled when the caller stops waiting (#198): the create then
+    /// stops before its next long step, or before its row, and undoes
+    /// what it made ([`ManagerError::Abandoned`]).
+    pub abandoned: CancellationToken,
 }
 
 /// What [`Manager::create`] made.
@@ -444,6 +449,10 @@ pub enum ManagerError {
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),
+    /// The create's caller stopped waiting before its row was written
+    /// ([`CreateSpec::abandoned`]); nothing is left of it.
+    #[error("the create was abandoned: its caller stopped waiting")]
+    Abandoned,
     /// A backend failed.
     #[error(transparent)]
     Backend(#[from] BackendError),
@@ -765,7 +774,8 @@ impl Classify for ManagerError {
             | Self::PurposeTooLong { .. }
             | Self::RepoRequired
             | Self::WorkspaceRequired => ErrorKind::InvalidArgument,
-            Self::RepoNotOpen(_)
+            Self::Abandoned
+            | Self::RepoNotOpen(_)
             | Self::RepoGone { .. }
             | Self::NotLoaded(_)
             | Self::FinalSnapshotRepositoryGone { .. } => ErrorKind::Unavailable,

@@ -18,7 +18,10 @@ use reef_api::v1::{
 use reef_lib::jj::diff::{self, DiffBase, DiffFormat, DiffOptions};
 use reef_lib::jj::files;
 use reef_lib::jj::revset::{self, RevisionError, RevsetScope};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
+use tracing::Instrument as _;
 
 use super::at_operation::{self, ReplayError};
 use super::convert::{
@@ -30,7 +33,8 @@ use super::written_operation;
 use crate::daemon::AppState;
 use crate::error::status;
 use crate::model::{
-    LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceRecord, WorkspaceState,
+    LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceId, WorkspaceRecord,
+    WorkspaceState,
 };
 use crate::snapshot::{SnapshotKind, index};
 use crate::workspace::{CreateSpec, MissingStores, ReleaseSpec, Start};
@@ -398,13 +402,18 @@ async fn attach_provenance(state: &AppState, workspaces: &mut [Workspace]) -> Re
     Ok(())
 }
 
-#[tonic::async_trait]
-impl WorkspaceService for WorkspacesService {
-    #[tracing::instrument(skip_all, fields(repo, workspace_id))]
-    async fn create_workspace(
+impl WorkspacesService {
+    /// `CreateWorkspace`, on the task [`WorkspaceService::create_workspace`]
+    /// spawns; `abandoned` is cancelled when the client stops waiting.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the handler's body, moved unchanged onto its task (#198); async_trait hid its length"
+    )]
+    async fn create(
         &self,
         request: Request<CreateWorkspaceRequest>,
-    ) -> Result<Response<CreateWorkspaceResponse>, Status> {
+        abandoned: CancellationToken,
+    ) -> Result<(WorkspaceId, CreateWorkspaceResponse), Status> {
         let arrived = std::time::Instant::now();
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
@@ -458,6 +467,7 @@ impl WorkspaceService for WorkspacesService {
                     id: caller.token_id,
                     name: caller.token_name,
                 }),
+                abandoned,
             })
             .await
             .map_err(status)?;
@@ -521,7 +531,7 @@ impl WorkspaceService for WorkspacesService {
             loaded: true,
         });
         workspace.provenance = session.map(Box::new);
-        Ok(Response::new(CreateWorkspaceResponse {
+        let response = CreateWorkspaceResponse {
             workspace: Some(workspace),
             operation,
             shared_change: created.shared_change,
@@ -533,7 +543,71 @@ impl WorkspaceService for WorkspacesService {
                 .iter()
                 .map(v1::MissingStore::from)
                 .collect(),
-        }))
+        };
+        Ok((created.record.id, response))
+    }
+
+    /// Releases workspace `id`, which a create made for a client that
+    /// stopped waiting before its response (#198): nobody holds it or was
+    /// told its path. A failure is logged, and the lease ends it then.
+    async fn release_undelivered(&self, id: WorkspaceId) {
+        let released = self
+            .state
+            .manager
+            .leases()
+            .reclaim(
+                id,
+                ReclaimReason::Released,
+                ReleaseSpec {
+                    detail: Some("client gone"),
+                    ..ReleaseSpec::default()
+                },
+            )
+            .await;
+        match released {
+            Ok(_) => tracing::info!(
+                workspace_id = %id,
+                "released a workspace whose client stopped waiting for its create"
+            ),
+            Err(error) => tracing::warn!(
+                workspace_id = %id,
+                error = %reef_lib::error::ErrorChain(&error),
+                "cannot release a workspace whose client stopped waiting for its create; its lease will end it"
+            ),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl WorkspaceService for WorkspacesService {
+    /// Runs the create on a task of its own (#198). hyper drops this future
+    /// when the client resets the stream, which would stop the create at
+    /// its next await and leave a directory, a jj workspace or a leased
+    /// workspace nobody holds. Dropping it cancels `abandoned` instead: the
+    /// create stops at its next checkpoint and undoes what it made, and one
+    /// that finished is released, since the client never learns its id.
+    #[tracing::instrument(skip_all, fields(repo, workspace_id))]
+    async fn create_workspace(
+        &self,
+        request: Request<CreateWorkspaceRequest>,
+    ) -> Result<Response<CreateWorkspaceResponse>, Status> {
+        let abandoned = CancellationToken::new();
+        let _cancel_when_dropped = abandoned.clone().drop_guard();
+        let (reply, created) = oneshot::channel();
+        let service = WorkspacesService::new(Arc::clone(&self.state));
+        tokio::spawn(
+            async move {
+                let created = service.create(request, abandoned).await;
+                if let Err(Ok((id, _))) = reply.send(created) {
+                    service.release_undelivered(id).await;
+                }
+            }
+            .in_current_span(),
+        );
+        let (_, response) = created
+            .await
+            .map_err(|_| Status::internal("the create's task stopped"))??;
+        Ok(Response::new(response))
     }
 
     #[tracing::instrument(skip_all, fields(repo))]
@@ -706,7 +780,7 @@ impl WorkspaceService for WorkspacesService {
             other_workspaces_on_change: inspected
                 .other_workspaces_on_change
                 .iter()
-                .map(crate::model::WorkspaceId::as_hex)
+                .map(WorkspaceId::as_hex)
                 .collect(),
             snapshot,
             snapshot_count: inspected.snapshot_count,

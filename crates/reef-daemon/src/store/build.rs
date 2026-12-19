@@ -403,6 +403,7 @@ async fn build_in_scratch(
             skip_store: Some(store.name.clone()),
             agent: request.agent.clone(),
             remote: None,
+            abandoned: CancellationToken::new(),
         })
         .await?;
     let ws = created.record.id;
