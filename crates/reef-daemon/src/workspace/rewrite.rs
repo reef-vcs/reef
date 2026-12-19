@@ -52,7 +52,8 @@ use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, ReadonlyRepo, op
 use reef_lib::telemetry::elapsed_ms;
 use tracing::Instrument as _;
 
-use super::create::{import_meta, refresh_for_resolve, refresh_for_write};
+use super::create::{import_meta, refresh_for_resolve};
+use super::last_snapshots::LastSnapshots;
 use super::{Manager, ManagerError, MovedWorkspace, WorkspaceEntry, base_moves};
 use crate::db::Db;
 use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
@@ -345,7 +346,7 @@ impl Manager {
 
     #[expect(clippy::too_many_lines, reason = "the write's steps, in order")]
     async fn rewrite_detached(
-        &self,
+        self: &Arc<Self>,
         request: WriteRequest,
         held: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     ) -> Result<Rewritten, ManagerError> {
@@ -456,6 +457,7 @@ impl Manager {
             rewritten: snapshotted.rewritten,
             undone: planned.undone.clone(),
             records: (Arc::clone(&self.db), repo),
+            manager: Arc::clone(self),
         };
         let written = write_on(&handle, write.clone(), target).await?;
 
@@ -814,6 +816,8 @@ struct Target {
     /// thread, where a land operation is written after its landing's row,
     /// so a landing step 1 did not see is seen.
     records: (Arc<Db>, RepoId),
+    /// Where step 4 reads the workspaces' last snapshots.
+    manager: Arc<Manager>,
 }
 
 /// Step 0: what a write can be refused for before it reads anything.
@@ -939,12 +943,7 @@ async fn plan(
                 return Err(RevisionError::Required.into());
             }
             let expected = rewrite::parse_expected(&head.repo.readonly(), expected)?;
-            if matches!(write, Write::Describe { .. }) {
-                // A describe takes no snapshot after this import (step 3).
-                refresh_for_write(head, workspace, agent).await?;
-            } else {
-                refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
-            }
+            refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
             let repo = head.repo.readonly();
             let target = rewrite::writable(
                 &repo,
@@ -1140,10 +1139,12 @@ enum Check {
 /// Resolves a write's revision again at step 4. A commit step 3's snapshot
 /// rewrote (the caller named a working-copy commit by id and its workspace
 /// had edits) is followed to its new commit; with an expected id, that is a
-/// mismatch naming the new commit.
+/// mismatch naming the new commit. A commit that a workspace was moved to
+/// since its last snapshot, by a move that snapshot will not follow, is
+/// refused ([`LastSnapshots::refuse_moved`]).
 async fn resolve_target(
     head: &RepoHead,
-    repo: &ReadonlyRepo,
+    (repo, last): (&ReadonlyRepo, &LastSnapshots),
     (revision, check): (&str, Check),
     expected: &str,
     target: &Target,
@@ -1152,9 +1153,15 @@ async fn resolve_target(
     let jj_name = target.workspace.map(|id| id.jj_workspace_name());
     let scope = scope(head, jj_name.as_deref());
     let expected = rewrite::parse_expected(repo, expected)?;
-    let resolve = async |revision: &str, expected: Option<&CommitIdHex>| match check {
-        Check::Writable => rewrite::writable(repo, revision, expected, &scope, destinations).await,
-        Check::Buildable => rewrite::buildable(repo, revision, expected, &scope).await,
+    let resolve = async |revision: &str, expected: Option<&CommitIdHex>| {
+        let found = match check {
+            Check::Writable => {
+                rewrite::writable(repo, revision, expected, &scope, destinations).await
+            }
+            Check::Buildable => rewrite::buildable(repo, revision, expected, &scope).await,
+        }?;
+        last.refuse_moved(repo, &found.commit_id).await?;
+        Ok(found)
     };
     let found = resolve(revision, expected.as_ref()).await;
     let Err(RewriteError::Hidden(old)) = &found else {
@@ -1178,7 +1185,7 @@ async fn resolve_target(
 /// and the commit the change is at afterwards.
 async fn commit_edit(
     head: &mut RepoHead,
-    repo: &ReadonlyRepo,
+    repos: (&ReadonlyRepo, &LastSnapshots),
     edit_target: &EditTarget,
     expected: &str,
     (edits, description): (&[files::Edit], Option<&str>),
@@ -1191,7 +1198,7 @@ async fn commit_edit(
     };
     let found = resolve_target(
         head,
-        repo,
+        repos,
         (edit_target.revision(), check),
         expected,
         target,
@@ -1231,6 +1238,7 @@ async fn commit(
     let mut meta = OpMeta::new(write.kind(), String::new());
     meta.workspace = target.workspace.map(|id| id.as_hex());
     meta.agent.clone_from(&target.agent);
+    let last = target.manager.last_snapshots(head.id);
     let repo = head.refresh().await?;
     let (db, repo_id) = &target.records;
     let destinations = db.landing_destinations(*repo_id)?;
@@ -1260,7 +1268,7 @@ async fn commit(
         } => {
             let found = resolve_target(
                 head,
-                &repo,
+                (&repo, &last),
                 (revision, Check::Writable),
                 expected,
                 &target,
@@ -1292,7 +1300,7 @@ async fn commit(
         Write::Abandon { revision, expected } => {
             let found = resolve_target(
                 head,
-                &repo,
+                (&repo, &last),
                 (revision, Check::Writable),
                 expected,
                 &target,
@@ -1468,7 +1476,7 @@ async fn commit(
         } => {
             let (op_id, commit) = commit_edit(
                 head,
-                &repo,
+                (&repo, &last),
                 edit_target,
                 expected,
                 (edits, description.as_deref()),

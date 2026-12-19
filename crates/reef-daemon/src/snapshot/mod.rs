@@ -328,6 +328,13 @@ struct Inner {
     /// Test hook: writes waiting at the follow hold now.
     #[cfg(any(test, feature = "testing"))]
     held_follows: AtomicUsize,
+    /// Test hook: while [`Scheduler::hold_reads`]' guard holds it for
+    /// writing, every request waits after the snapshot it takes first.
+    #[cfg(any(test, feature = "testing"))]
+    read_hold: Arc<tokio::sync::RwLock<()>>,
+    /// Test hook: requests waiting at the read hold now.
+    #[cfg(any(test, feature = "testing"))]
+    held_reads: AtomicUsize,
     /// Test hook: while [`Scheduler::hold_commits`]' guard holds the lock
     /// for writing, the workspace's snapshots wait after their scan.
     #[cfg(any(test, feature = "testing"))]
@@ -474,6 +481,10 @@ impl Scheduler {
                 follow_hold: Arc::new(tokio::sync::RwLock::new(())),
                 #[cfg(any(test, feature = "testing"))]
                 held_follows: AtomicUsize::new(0),
+                #[cfg(any(test, feature = "testing"))]
+                read_hold: Arc::new(tokio::sync::RwLock::new(())),
+                #[cfg(any(test, feature = "testing"))]
+                held_reads: AtomicUsize::new(0),
                 #[cfg(any(test, feature = "testing"))]
                 commit_hold: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
@@ -784,6 +795,33 @@ impl Scheduler {
         }
     }
 
+    /// Test hook: until the guard drops, every request waits after the
+    /// snapshot it takes first (`Manager::snapshot_for_read`), with no lock
+    /// held: another client can move the workspace before the request's
+    /// own job reaches the repository thread (#569).
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn hold_reads(&self) -> ReadHold {
+        ReadHold(Arc::clone(&self.inner.read_hold).write_owned().await)
+    }
+
+    /// Test hook: how many requests wait at [`Scheduler::hold_reads`]' hold
+    /// now.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn held_reads(&self) -> usize {
+        self.inner.held_reads.load(Ordering::SeqCst)
+    }
+
+    /// Where a request waits while `Scheduler::hold_reads` (a test hook)
+    /// holds it.
+    pub(crate) async fn read_hold_point(&self) {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.inner.held_reads.fetch_add(1, Ordering::SeqCst);
+            drop(self.inner.read_hold.read().await);
+            self.inner.held_reads.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     /// Test hook: until the guard drops, every snapshot of `id` waits after
     /// its scan and before it records anything, with its locks held: an
     /// ancestor's snapshot can commit in between (#91).
@@ -1082,6 +1120,15 @@ pub struct ScanHold(
 #[must_use = "dropping the guard lets the held snapshots commit at once"]
 #[derive(Debug)]
 pub struct CommitHold(
+    #[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedRwLockWriteGuard<()>,
+);
+
+/// Holds every request after its read snapshot
+/// (`Manager::snapshot_for_read`); see [`Scheduler::hold_reads`].
+#[cfg(any(test, feature = "testing"))]
+#[must_use = "dropping the guard lets the held requests go on at once"]
+#[derive(Debug)]
+pub struct ReadHold(
     #[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedRwLockWriteGuard<()>,
 );
 

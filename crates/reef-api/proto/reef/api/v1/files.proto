@@ -71,10 +71,11 @@ service FileService {
   // revision reason; NOT_FOUND with reason PATH_NOT_FOUND (metadata `path`,
   // `edit_index`); FAILED_PRECONDITION with reason EXPECTED_COMMIT_MISMATCH,
   // IMMUTABLE_REVISION (`revision` only; metadata `head` for a commit
-  // landed on a landing destination), HIDDEN_REVISION, NOT_A_FILE,
-  // NOT_A_DIRECTORY, TEXT_NOT_FOUND, TEXT_NOT_UNIQUE (metadata
-  // `occurrences`), FILE_TOO_LARGE (metadata `size`) or STORE_MOUNT_PATH
-  // (metadata `mount`), each about one edit with metadata `edit_index` and
+  // landed on a landing destination), HIDDEN_REVISION, WORKING_COPY_MOVED
+  // (as ChangeService describes it), or NOT_A_FILE, NOT_A_DIRECTORY,
+  // TEXT_NOT_FOUND, TEXT_NOT_UNIQUE (metadata `occurrences`),
+  // FILE_TOO_LARGE (metadata `size`) or STORE_MOUNT_PATH (metadata
+  // `mount`), each of these about one edit with metadata `edit_index` and
   // `path`.
   //
   // Errors (backpressure, R3.30): FAILED_PRECONDITION with reason

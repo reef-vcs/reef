@@ -820,13 +820,13 @@ async fn plan_job(
     let user_email = input.user_email.clone();
     let root = input.root.clone();
     let destinations = state.db.landing_destinations(input.repo)?;
+    let manager = Arc::clone(&state.manager);
     let planned = input
         .handle
         .call_async(move |head| {
             async move {
-                crate::workspace::refresh_for_write(head, workspace, agent.as_deref())
-                    .await
-                    .map_err(PublishError::from)?;
+                let import = crate::workspace::import_meta(workspace, agent.as_deref());
+                let last = crate::workspace::refresh_for_write(head, &manager, &import).await?;
                 // Read the git configuration as it is now: a remote added
                 // since the daemon loaded the repository counts.
                 let repo =
@@ -838,6 +838,17 @@ async fn plan_job(
                     user_email: &user_email,
                     root: &root,
                 };
+                // Before the plan: its refusals (an empty or undescribed
+                // change) would be about a commit without the workspace's
+                // files. A revision that does not resolve is the plan's to
+                // refuse.
+                if let Ok(resolved) =
+                    reef_lib::jj::revset::resolve_revision(&repo, &request.revision, &scope).await
+                {
+                    last.refuse_moved(&repo, &resolved.commit_id)
+                        .await
+                        .map_err(ManagerError::from)?;
+                }
                 let plan = push::plan_push(&repo, &request, &scope, &destinations).await?;
                 let info = match Describer::new(&repo, &scope) {
                     Ok(describer) => describer.describe(&plan.commit).await.ok(),

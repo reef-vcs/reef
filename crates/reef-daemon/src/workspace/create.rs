@@ -55,10 +55,9 @@ use std::time::{Duration, Instant};
 use futures::FutureExt as _;
 use reef_lib::error::ErrorChain;
 use reef_lib::jj::revset::{self, RevsetScope};
-use reef_lib::jj::rewrite::RewriteError;
 use reef_lib::jj::{
-    ChangeSummary, CommitIdHex, CreateWorkspaceError, MaterializeError, MovedWorkingCopy, OpKind,
-    OpMeta, Repo, StartPoint,
+    ChangeSummary, CommitIdHex, CreateWorkspaceError, MaterializeError, OpKind, OpMeta, Repo,
+    StartPoint,
 };
 use reef_lib::spec::SPEC_FILE;
 use reef_lib::telemetry::elapsed_ms;
@@ -739,55 +738,17 @@ pub(crate) async fn refresh_for_resolve(
     head: &mut crate::repo::RepoHead,
     import: &OpMeta,
 ) -> Result<(), ManagerError> {
-    refresh(head, import).await.map(drop)
-}
-
-/// [`refresh_for_resolve`], returning the Reef workspaces the import moved
-/// by a rewrite their next snapshot does not follow
-/// ([`reef_lib::jj::ImportRefsOutcome::moved_unmade`]).
-async fn refresh(
-    head: &mut crate::repo::RepoHead,
-    import: &OpMeta,
-) -> Result<Vec<MovedWorkingCopy>, ManagerError> {
     head.reload().await?;
-    if !head.colocated {
-        return Ok(Vec::new());
+    if head.colocated {
+        let begun = Instant::now();
+        let imported = head.repo.import_git_refs(import).await?;
+        tracing::info!(
+            op_id = ?imported.op_id.as_ref().map(ToString::to_string),
+            elapsed_ms = elapsed_ms(begun),
+            "git refs imported before resolving"
+        );
     }
-    let begun = Instant::now();
-    let imported = head.repo.import_git_refs(import).await?;
-    tracing::info!(
-        op_id = ?imported.op_id.as_ref().map(ToString::to_string),
-        elapsed_ms = elapsed_ms(begun),
-        "git refs imported before resolving"
-    );
-    Ok(imported.moved_unmade)
-}
-
-/// [`refresh_for_resolve`] for a write sent from `workspace` that resolves
-/// `@` with no snapshot after this import. Refuses with
-/// [`RewriteError::WorkingCopyMoved`] when the import moved that workspace
-/// by a rewrite its next snapshot does not follow, as when a git branch on
-/// its change was moved back to an earlier snapshot (#382): `@` would name
-/// a commit without the workspace's later files.
-pub(crate) async fn refresh_for_write(
-    head: &mut crate::repo::RepoHead,
-    workspace: Option<WorkspaceId>,
-    agent: Option<&str>,
-) -> Result<(), ManagerError> {
-    let moved = refresh(head, &import_meta(workspace, agent)).await?;
-    let Some(workspace) = workspace else {
-        return Ok(());
-    };
-    let name = workspace.jj_workspace_name();
-    match moved.into_iter().find(|moved| moved.workspace == name) {
-        Some(moved) => Err(RewriteError::WorkingCopyMoved {
-            workspace: workspace.as_hex(),
-            from: moved.from,
-            to: moved.to,
-        }
-        .into()),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// What a create's default start (R1.31) reports as `CreateResponse.start` when
