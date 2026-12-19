@@ -1077,6 +1077,10 @@ impl Repo {
         };
         let mut adopted = false;
         let mut updated_files = 0;
+        let disk_is_wc = match &view_wc {
+            Some(wc) if stale => is_checked_out(&new_tree, wc).await?,
+            _ => false,
+        };
         let (rewrite_of, changed, mut divergent, mut recover) = match &view_wc {
             None => {
                 let last = own_last().await?;
@@ -1087,10 +1091,10 @@ impl Repo {
                 let changed = new_tree.tree_ids_and_labels() != wc.tree().tree_ids_and_labels();
                 (CommitIdHex::of(wc.id()), changed, false, None)
             }
-            Some(wc) if new_tree.tree_ids_and_labels() == wc.tree().tree_ids_and_labels() => {
+            Some(wc) if disk_is_wc => {
                 // A working copy whose state was not saved after its own
-                // snapshot was committed (a failed finish, a crash): the
-                // files already are the commit's.
+                // snapshot was committed, or after a check-out (a failed
+                // finish, a crash): the files already are the commit's.
                 updated_files = check_out(&mut locked, wc).await?;
                 adopted = true;
                 (CommitIdHex::of(wc.id()), false, false, None)
@@ -2245,6 +2249,59 @@ async fn overwritten(
         }
     }
     Ok(stamps)
+}
+
+/// Whether the scanned `disk` tree is `commit`'s as a check-out leaves it
+/// on disk: the same tree, or one that differs only where `commit` has a
+/// file conflict, with a file there that jj's scan parses back to that
+/// conflict. A scan parses markers only where the saved state records a
+/// conflict, so after a check-out whose state was not saved they read as
+/// text (issue #92).
+async fn is_checked_out(disk: &MergedTree, commit: &Commit) -> Result<bool, BackendError> {
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::TreeValue;
+    use jj_lib::conflicts::{self, MaterializedTreeValue};
+    let tree = commit.tree();
+    if disk.tree_ids_and_labels() == tree.tree_ids_and_labels() {
+        return Ok(true);
+    }
+    if tree.tree_ids().is_resolved() {
+        return Ok(false);
+    }
+    let store = tree.store();
+    let mut diff = disk.diff(&tree, &EverythingMatcher);
+    while let Some(entry) = diff.next().await {
+        let values = entry.values?;
+        let Some(Some(TreeValue::File { id, .. })) = values.before.as_resolved() else {
+            return Ok(false);
+        };
+        let materialized =
+            conflicts::materialize_tree_value(store, &entry.path, values.after, tree.labels())
+                .await?;
+        let MaterializedTreeValue::FileConflict(file) = materialized else {
+            return Ok(false);
+        };
+        let mut content = Vec::new();
+        store
+            .read_file(&entry.path, id)
+            .await?
+            .read_to_end(&mut content)
+            .await
+            .map_err(|error| BackendError::ReadFile {
+                path: entry.path.clone(),
+                id: id.clone(),
+                source: error.into(),
+            })?;
+        // The marker length jj's check-out writes and its scan parses with.
+        let marker_len = conflicts::choose_materialized_conflict_marker_len(&file.contents);
+        let ids = &file.unsimplified_ids;
+        let parsed =
+            conflicts::update_from_content(ids, store, &entry.path, &content, marker_len).await?;
+        if parsed != *ids {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `disk` holds `value`, `path`'s value in the scanned tree: a
