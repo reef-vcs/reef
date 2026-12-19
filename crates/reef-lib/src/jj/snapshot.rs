@@ -54,9 +54,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt as _, TryStreamExt as _};
-use jj_lib::backend::{
-    BackendError, ChangeId, CommitId, MergedTreeValue, MergedTreeValueExt as _, TreeId,
-};
+use jj_lib::backend::{BackendError, ChangeId, CommitId, MergedTreeValue, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::fsmonitor::FsmonitorSettings;
@@ -2304,39 +2302,39 @@ async fn overwritten(
 }
 
 /// What [`reread`] found: the scanned tree as jj's scan would have read
-/// it, and, for each path whose markers it parsed, the view commit's value
-/// there, which its check-out wrote.
+/// it, and, for each path a check-out of the view commit wrote, the view
+/// commit's value there.
 struct Reread {
     tree: MergedTree,
     checked_out: BTreeMap<RepoPathBuf, MergedTreeValue>,
 }
 
 /// The scanned `disk` tree as jj's scan would have read it had the saved
-/// working-copy state recorded `commit`'s conflicts: each file where
-/// `commit` has a file conflict is parsed for conflict markers against it.
-/// A scan parses markers only where the saved state records a conflict, so
-/// after a check-out of `commit` whose state was not saved they read as
-/// text (issue #92). `None` when no file parses to a conflict, or a
+/// working-copy state recorded `commit`'s conflicts, at the files a
+/// check-out of `commit` wrote: each file where `commit` has a file
+/// conflict whose markers parse back to that conflict unchanged. A scan
+/// parses markers only where the saved state records a conflict, so after
+/// a check-out of `commit` whose state was not saved they read as text
+/// (issue #92). Markers that parse to anything else, an edit or another
+/// commit's conflict, stay text. `None` when no file is read back, or a
 /// conflict `disk` already has cannot take `commit`'s arity.
 async fn reread(disk: &MergedTree, commit: &Commit) -> Result<Option<Reread>, BackendError> {
     let tree = commit.tree();
     if tree.tree_ids().is_resolved() {
         return Ok(None);
     }
-    let mut parsed = BTreeMap::new();
     let mut checked_out = BTreeMap::new();
     let mut diff = disk.diff(&tree, &EverythingMatcher);
     while let Some(entry) = diff.next().await {
         let values = entry.values?;
-        if let Some(conflict) = parse_markers(&tree, &entry.path, &values).await? {
-            parsed.insert(entry.path.clone(), conflict);
+        if is_checked_out(&tree, &entry.path, &values).await? {
             checked_out.insert(entry.path, values.after);
         }
     }
-    if parsed.is_empty() {
+    if checked_out.is_empty() {
         return Ok(None);
     }
-    Ok(overlay(disk, &tree, parsed)
+    Ok(overlay(disk, &tree, checked_out.clone())
         .await?
         .map(|tree| Reread { tree, checked_out }))
 }
@@ -2381,29 +2379,36 @@ async fn overlay(
     Ok(Some(builder.write_tree().await?))
 }
 
-/// The conflict jj's scan reads from the file `values.before`, where
-/// `tree` has the file conflict `values.after`: `None` when it is no file,
-/// there is no such conflict, or the file has no markers of its arity.
-async fn parse_markers(
+/// Whether the file `values.before` is the file conflict `values.after`
+/// of `tree` as a check-out writes it: its markers parse back to that
+/// conflict unchanged. Only a conflict written with jj's shortest markers
+/// counts: [`PendingSnapshot::finish`]'s reset records no marker length,
+/// and the next scan parses with the shortest.
+async fn is_checked_out(
     tree: &MergedTree,
     path: &RepoPath,
     values: &Diff<MergedTreeValue>,
-) -> Result<Option<MergedTreeValue>, BackendError> {
+) -> Result<bool, BackendError> {
     use futures::AsyncReadExt as _;
     use jj_lib::backend::TreeValue;
-    use jj_lib::conflicts::{self, MaterializedTreeValue};
+    use jj_lib::conflicts::{self, MIN_CONFLICT_MARKER_LEN, MaterializedTreeValue};
     let Some(Some(TreeValue::File { id, .. })) = values.before.as_resolved() else {
-        return Ok(None);
+        return Ok(false);
     };
     if values.after.is_resolved() {
-        return Ok(None);
+        return Ok(false);
     }
     let store = tree.store();
     let materialized =
         conflicts::materialize_tree_value(store, path, values.after.clone(), tree.labels()).await?;
     let MaterializedTreeValue::FileConflict(file) = materialized else {
-        return Ok(None);
+        return Ok(false);
     };
+    // The marker length jj's check-out writes and its scan parses with.
+    let marker_len = conflicts::choose_materialized_conflict_marker_len(&file.contents);
+    if marker_len != MIN_CONFLICT_MARKER_LEN {
+        return Ok(false);
+    }
     let mut content = Vec::new();
     store
         .read_file(path, id)
@@ -2415,15 +2420,10 @@ async fn parse_markers(
             id: id.clone(),
             source: error.into(),
         })?;
-    // The marker length jj's check-out writes and its scan parses with.
-    let marker_len = conflicts::choose_materialized_conflict_marker_len(&file.contents);
     let parsed =
         conflicts::update_from_content(&file.unsimplified_ids, store, path, &content, marker_len)
             .await?;
-    if parsed.is_resolved() {
-        return Ok(None);
-    }
-    Ok(Some(values.after.with_new_file_ids(&parsed)))
+    Ok(parsed == file.unsimplified_ids)
 }
 
 /// Whether `disk` holds `value`, `path`'s value in the scanned tree: a
