@@ -783,6 +783,8 @@ async fn errors_are_documents() {
 #[tokio::test(flavor = "multi_thread")]
 async fn here_respects_the_holder() {
     let (daemon, repo) = daemon().await;
+    // A loaded host can fail to watch a workspace (#575).
+    daemon.handle.state().manager.scheduler().refuse_watches();
     let _followers = Followers::of(&daemon);
     let mut holders = Holders::default();
     let holder = holders.spawn();
@@ -810,9 +812,10 @@ async fn here_respects_the_holder() {
     };
     let inside: Value = serde_json::from_slice(&here(text(&held["path"])).await.stdout).unwrap();
     assert_eq!(inside["held"], true, "{inside}");
-    assert_eq!(inside["next"], json!([]));
-    assert!(
-        text(&inside["hint"]).contains("program that created"),
+    assert_eq!(inside["attention"], "watch-failed", "{inside}");
+    assert_eq!(
+        inside["next"],
+        json!(["reef", "ws", "inspect", id]),
         "{inside}"
     );
 
@@ -827,7 +830,6 @@ async fn here_respects_the_holder() {
     let stale: Value = serde_json::from_slice(&here(text(&held["path"])).await.stdout).unwrap();
     assert_eq!(stale["held"], false, "{stale}");
 
-    // Unheld: back to releasing it when done.
     let free = ok(
         &daemon,
         &[
@@ -837,7 +839,12 @@ async fn here_respects_the_holder() {
     .await;
     let outside: Value = serde_json::from_slice(&here(text(&free["path"])).await.stdout).unwrap();
     assert_eq!(outside["held"], false, "{outside}");
-    assert_eq!(outside["next"][2], "release", "{outside}");
+    assert_eq!(outside["attention"], "watch-failed", "{outside}");
+    assert_eq!(
+        outside["next"],
+        json!(["reef", "ws", "inspect", text(&free["workspace_id"])]),
+        "{outside}"
+    );
 }
 
 // 12
