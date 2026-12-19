@@ -917,6 +917,289 @@ async fn carry_leaves_overlap_as_a_conflict() {
     );
 }
 
+/// A carry whose merge is a conflict at `a.txt`, committed and checked out
+/// on disk, and then a crash: neither the row nor the working-copy state
+/// is saved. Returns `y` at the commit's head, its root, the commit it
+/// last saved, and the carried commit.
+async fn unsaved_conflicted_carry(
+    fx: &mut Fixture,
+) -> (Repo, PathBuf, CommitIdHex, reef_lib::jj::SnapshotCommit) {
+    let (mut y, y_root, c) = busy_workspace(fx, &[("a.txt", "one\n")]).await;
+    write_on(fx, &c, &[content("a.txt", "two\n")]).await;
+    write(&y_root, "a.txt", "three\n");
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.carried());
+    let committed = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    pending
+        .check_out_carried(&committed.repo, &committed.commit_id)
+        .await
+        .unwrap();
+    drop(pending);
+    assert!(
+        std::fs::read_to_string(y_root.join("a.txt"))
+            .unwrap()
+            .contains("<<<<<<<")
+    );
+    fx.main.set_head(Arc::clone(&committed.repo));
+    y.set_head(Arc::clone(&committed.repo));
+    (y, y_root, c, committed)
+}
+
+// Issue #92: conflict markers a check-out left on disk, its working-copy
+// state unsaved, are the commit's: the next snapshot adopts it, and the
+// conflict stays.
+#[tokio::test]
+async fn an_unsaved_conflicted_check_out_is_adopted() {
+    let mut fx = Fixture::new().await;
+    let (mut y, _, c, committed) = unsaved_conflicted_carry(&mut fx).await;
+
+    let pending = y
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.adopted());
+    assert!(!pending.changed());
+    assert_eq!(pending.wc_commit(), Some(&committed.commit_id));
+    pending.finish(&committed.op_id).await.unwrap();
+
+    // The saved state now knows the conflict: the markers parse back.
+    let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+    assert!(!again.changed);
+    assert_eq!(again.wc_commit, committed.commit_id);
+    assert_eq!(
+        conflicted_paths(y.head(), &committed.commit_id, 10).unwrap(),
+        (vec!["a.txt".to_owned()], 1)
+    );
+}
+
+// Issue #92: an edit of the markers after the unsaved check-out is the
+// workspace's own, not the commit's: it is not adopted over.
+#[tokio::test]
+async fn an_edit_after_an_unsaved_conflicted_check_out_is_kept() {
+    let mut fx = Fixture::new().await;
+    let (mut y, y_root, c, _) = unsaved_conflicted_carry(&mut fx).await;
+    write(&y_root, "a.txt", "resolved\n");
+
+    let pending = y
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(!pending.adopted());
+    assert!(pending.changed());
+    drop(pending);
+    assert_eq!(
+        std::fs::read_to_string(y_root.join("a.txt")).unwrap(),
+        "resolved\n"
+    );
+}
+
+// Issue #92: beside another edit, the markers of an unsaved conflicted
+// check-out still read as the commit's conflict. A crash after the row
+// rewrites the carried commit; one before it takes arm four, as a crash
+// between commit and row always has, and the change diverges, its new
+// commit keeping the conflict. The working-copy state then knows the
+// conflict: the next snapshot records nothing.
+#[tokio::test]
+async fn an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict() {
+    for row_moved in [false, true] {
+        let mut fx = Fixture::new().await;
+        let (mut y, y_root, c, carried) = unsaved_conflicted_carry(&mut fx).await;
+        write(&y_root, "b.txt", "b\n");
+        let expected = if row_moved { &carried.commit_id } else { &c };
+
+        let recorded = record(&fx, &mut y, expected).await;
+        assert_eq!(recorded.divergent, !row_moved);
+        assert_eq!(recorded.change_id, carried.change_id);
+        assert_eq!(
+            conflicted_paths(&recorded.repo, &recorded.commit_id, 10).unwrap(),
+            (vec!["a.txt".to_owned()], 1),
+            "row moved: {row_moved}"
+        );
+        assert_eq!(
+            file_in(&recorded.repo, &recorded.commit_id, "b.txt")
+                .await
+                .as_deref(),
+            Some("b\n")
+        );
+        fx.main.set_head(Arc::clone(&recorded.repo));
+        let mut visible = BTreeSet::from([recorded.commit_id.clone()]);
+        if !row_moved {
+            visible.insert(carried.commit_id.clone());
+        }
+        assert_eq!(visible_commits(&fx, &carried.change_id).await, visible);
+
+        let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+        assert!(!again.changed, "row moved: {row_moved}");
+        assert_eq!(again.wc_commit, recorded.commit_id);
+    }
+}
+
+// Issue #92 (review): beside a conflict the workspace already holds, saved
+// and written with long markers, an unsaved conflicted check-out is not
+// read back, as before #92: the saved conflict is kept, and the unsaved
+// one's markers are text.
+#[tokio::test]
+async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_the_saved_one() {
+    let mut fx = Fixture::new().await;
+    let (mut y, y_root, c) =
+        busy_workspace(&mut fx, &[("a.txt", "one\n"), ("x.txt", "x1\n")]).await;
+    // Sides with marker-like lines: jj writes the conflict with long markers.
+    let c2 = write_on(
+        &mut fx,
+        &c,
+        &[content("x.txt", "x2\n-------\n+++++++\nx2b\n")],
+    )
+    .await;
+    write(&y_root, "x.txt", "x3\n-------\n+++++++\nx3b\n");
+    let (saved, _) = carry_snapshot(&fx, &mut y, (&c, &c2), None).await;
+    fx.main.set_head(Arc::clone(&saved.repo));
+
+    write_on(&mut fx, &saved.commit_id, &[content("a.txt", "two\n")]).await;
+    write(&y_root, "a.txt", "three\n");
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(&saved.commit_id),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.carried());
+    let unsaved = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    pending
+        .check_out_carried(&unsaved.repo, &unsaved.commit_id)
+        .await
+        .unwrap();
+    drop(pending);
+    fx.main.set_head(Arc::clone(&unsaved.repo));
+    write(&y_root, "b.txt", "b\n");
+
+    let recorded = record(&fx, &mut y, &unsaved.commit_id).await;
+    assert_eq!(
+        conflicted_paths(&recorded.repo, &recorded.commit_id, 10).unwrap(),
+        (vec!["x.txt".to_owned()], 1)
+    );
+    fx.main.set_head(Arc::clone(&recorded.repo));
+    let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+    assert!(!again.changed);
+    assert_eq!(
+        conflicted_paths(y.head(), &again.wc_commit, 10).unwrap(),
+        (vec!["x.txt".to_owned()], 1)
+    );
+}
+
+// Issue #92 (review): markers an unsaved adopt of one rebase left on disk
+// are not the view commit's once a second rebase moved it: they are not
+// read back against it, so the second rebase's side is kept.
+#[tokio::test]
+async fn markers_of_an_older_rebase_are_not_read_back() {
+    let (mut fx, _) = Fixture::with_files().await;
+    let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "two\n")]).await;
+    let base = fx.main.wc_change().unwrap().commit_id;
+    write_on(&mut fx, &base, &[content("a.txt", "three\n")]).await;
+    y.set_head(Arc::clone(fx.main.head()));
+    let pending = y
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.adopted(), "the first rebase is adopted");
+    drop(pending);
+    let disk = std::fs::read_to_string(y_root.join("a.txt")).unwrap();
+    assert!(disk.contains("three"), "{disk}");
+
+    let base = fx.main.wc_change().unwrap().commit_id;
+    write_on(&mut fx, &base, &[content("a.txt", "four\n")]).await;
+    let recorded = record(&fx, &mut y, &c).await;
+    let a = file_in(&recorded.repo, &recorded.commit_id, "a.txt").await;
+    assert!(
+        a.as_deref().is_some_and(|a| a.contains("four")),
+        "the second rebase's side: {a:?}"
+    );
+}
+
+/// Snapshots `y` against `main`'s head, expecting `expected`, as the
+/// daemon does: commits, checks a carried commit out, and saves.
+async fn record(
+    fx: &Fixture,
+    y: &mut Repo,
+    expected: &CommitIdHex,
+) -> reef_lib::jj::SnapshotCommit {
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(expected),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.changed());
+    let committed = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    if pending.carried() {
+        pending
+            .check_out_carried(&committed.repo, &committed.commit_id)
+            .await
+            .unwrap();
+    }
+    pending.finish(&committed.op_id).await.unwrap();
+    y.set_head(Arc::clone(&committed.repo));
+    committed
+}
+
 // Issue #80: jj's tree merge decides modes and deletions; a new file over
 // the size limit stays untracked and on disk.
 #[tokio::test]

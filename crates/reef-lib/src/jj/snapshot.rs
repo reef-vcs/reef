@@ -47,33 +47,34 @@
 //! keeps the tree it was locked with: `Repo::recorded_tree` reads the
 //! recorded one from disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt as _, TryStreamExt as _};
-use jj_lib::backend::{BackendError, ChangeId, CommitId, TreeId};
+use jj_lib::backend::{BackendError, ChangeId, CommitId, MergedTreeValue, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::fsmonitor::FsmonitorSettings;
 use jj_lib::gitignore::GitIgnoreError;
 use jj_lib::local_working_copy::{LocalWorkingCopy, TreeState, TreeStateError, TreeStateSettings};
 use jj_lib::matchers::{EverythingMatcher, NothingMatcher};
-use jj_lib::merge::Merge;
+use jj_lib::merge::{Diff, Merge};
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OpStoreError, OperationId};
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RewriteRootCommit};
-use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError};
 use jj_lib::transaction::TransactionCommitError;
 use jj_lib::working_copy::{
-    CheckoutError, SnapshotOptions, SnapshotStats, UntrackedReason, WorkingCopyFreshness,
-    WorkingCopyStateError,
+    CheckoutError, ResetError, SnapshotOptions, SnapshotStats, UntrackedReason,
+    WorkingCopyFreshness, WorkingCopyStateError,
 };
 use jj_lib::workspace::LockedWorkspace;
 
@@ -184,6 +185,9 @@ pub enum SnapshotError {
     /// failed.
     #[error("failed to update the working copy to its rewritten commit")]
     Checkout(#[from] CheckoutError),
+    /// Recording a commit's conflicts in the working-copy state failed.
+    #[error("failed to record the snapshot's conflicts in the working-copy state")]
+    Reset(#[from] ResetError),
     /// The working-copy commit could not be read.
     #[error(transparent)]
     Read(#[from] ReadError),
@@ -226,6 +230,7 @@ impl Classify for SnapshotError {
             Self::OpStore(error) => classify_by_source(error),
             Self::Snapshot(error) => classify_by_source(error),
             Self::Checkout(error) => classify_by_source(error),
+            Self::Reset(error) => classify_by_source(error),
             Self::Backend(error) => classify_by_source(error),
             Self::Commit(error) => classify_by_source(error),
             Self::Immutability(error) => error.kind(),
@@ -327,6 +332,16 @@ pub struct PendingSnapshot<'a> {
     scanned: MergedTree,
     /// The workspace's root.
     root: PathBuf,
+    /// The plan records conflicts the scan read as text ([`reread`]):
+    /// [`PendingSnapshot::finish`] resets the working-copy state to the
+    /// committed tree, so the next scan parses them.
+    reset: Option<Reset>,
+}
+
+/// What [`PendingSnapshot::finish`] needs to find the committed commit.
+struct Reset {
+    repo: Arc<ReadonlyRepo>,
+    name: WorkspaceNameBuf,
 }
 
 /// Why a scan walked every tracked file rather than the paths given to
@@ -586,7 +601,14 @@ impl PendingSnapshot<'_> {
         {
             narrowed.tree_state.save()?;
         }
-        self.locked.finish(id).await?;
+        let mut locked = self.locked;
+        if let Some(Reset { repo, name }) = &self.reset {
+            // Only the paths re-read differ from the scanned tree, and a
+            // reset writes no file.
+            let commit = last_own_commit(repo, &id, name).await?;
+            locked.locked_wc().reset(&commit).await?;
+        }
+        locked.finish(id).await?;
         Ok(())
     }
 }
@@ -1066,6 +1088,24 @@ impl Repo {
             .as_ref()
             .map_or(Duration::ZERO, |narrowed| narrowed.load);
         let untracked = untracked(stats.untracked_paths);
+        // What the locked working copy holds, and what its check-outs
+        // diff from.
+        let scanned = new_tree;
+        // Not beside a conflict the working copy already has: the reset in
+        // `finish` would clear its marker length (#571).
+        let reread = match &view_wc {
+            Some(wc)
+                if stale
+                    && scanned.tree_ids().is_resolved()
+                    && old_tree.tree_ids().is_resolved() =>
+            {
+                reread(&scanned, wc).await?
+            }
+            _ => None,
+        };
+        let new_tree = reread
+            .as_ref()
+            .map_or_else(|| scanned.clone(), |reread| reread.tree.clone());
         let (tree_ids, labels) = new_tree.tree_ids_and_labels();
         let (mut tree_ids, mut labels) = (tree_ids.clone(), labels.clone());
         let mut carried = None;
@@ -1077,6 +1117,7 @@ impl Repo {
         };
         let mut adopted = false;
         let mut updated_files = 0;
+        let mut reset = false;
         let (rewrite_of, changed, mut divergent, mut recover) = match &view_wc {
             None => {
                 let last = own_last().await?;
@@ -1089,8 +1130,8 @@ impl Repo {
             }
             Some(wc) if new_tree.tree_ids_and_labels() == wc.tree().tree_ids_and_labels() => {
                 // A working copy whose state was not saved after its own
-                // snapshot was committed (a failed finish, a crash): the
-                // files already are the commit's.
+                // snapshot was committed, or after a check-out (a failed
+                // finish, a crash): the files already are the commit's.
                 updated_files = check_out(&mut locked, wc).await?;
                 adopted = true;
                 (CommitIdHex::of(wc.id()), false, false, None)
@@ -1104,7 +1145,15 @@ impl Repo {
                     // take that snapshot's files off disk (#344): diverge.
                     came_from(&repo, &name, last.id()).await?.then(|| wc.tree())
                 } else {
-                    carried_tree(&repo, &name, (wc, &last), unfinished, &new_tree).await?
+                    let checked_out = reread.as_ref().map(|reread| &reread.checked_out);
+                    carried_tree(
+                        &repo,
+                        &name,
+                        (wc, &last),
+                        unfinished,
+                        (&new_tree, checked_out),
+                    )
+                    .await?
                 };
                 match merged {
                     Some(merged) if merged.tree_ids() == wc.tree_ids() => {
@@ -1114,13 +1163,14 @@ impl Repo {
                         (CommitIdHex::of(wc.id()), false, false, None)
                     }
                     Some(merged) => {
-                        stamps = overwritten(&root, &new_tree, &merged).await?;
+                        stamps = overwritten(&root, &scanned, &merged).await?;
                         carried = Some(ScannedTree { tree_ids, labels });
                         let (merged_ids, merged_labels) = merged.tree_ids_and_labels();
                         (tree_ids, labels) = (merged_ids.clone(), merged_labels.clone());
                         (CommitIdHex::of(wc.id()), true, false, None)
                     }
                     None => {
+                        reset = reread.is_some();
                         let divergent = last.id() != wc.id();
                         (CommitIdHex::of(last.id()), true, divergent, None)
                     }
@@ -1173,8 +1223,12 @@ impl Repo {
             full_reason,
             checked_out: false,
             stamps,
-            scanned: new_tree,
+            scanned,
             root,
+            reset: reset.then(|| Reset {
+                repo: Arc::clone(&repo),
+                name,
+            }),
         })
     }
 
@@ -1317,13 +1371,15 @@ async fn check_out(
 /// the commit it was checked out from, to `wc`, the view's commit
 /// ([`followed`]): the merge of `wc`'s tree and the scanned `disk` over
 /// `last`'s tree, or over `unfinished`'s when the move includes its commit
-/// (ADR 0039). `None` otherwise, and when `wc` is `last`.
+/// (ADR 0039). At each path a check-out of `wc` wrote ([`reread`]), the
+/// edits are measured from `wc`'s value instead. `None` otherwise, and when
+/// `wc` is `last`.
 async fn carried_tree(
     repo: &ReadonlyRepo,
     name: &WorkspaceName,
     (wc, last): (&Commit, &Commit),
     unfinished: Option<&Unfinished>,
-    disk: &MergedTree,
+    (disk, checked_out): (&MergedTree, Option<&BTreeMap<RepoPathBuf, MergedTreeValue>>),
 ) -> Result<Option<MergedTree>, SnapshotError> {
     if wc.id() == last.id() {
         return Ok(None);
@@ -1334,6 +1390,12 @@ async fn carried_tree(
     let base = match followed.base {
         Some(base) => MergedTree::new(Arc::clone(repo.store()), base.tree_ids, base.labels),
         None => last.tree(),
+    };
+    let base = match checked_out {
+        Some(checked_out) => overlay(&base, &wc.tree(), checked_out.clone())
+            .await?
+            .unwrap_or(base),
+        None => base,
     };
     let merged = MergedTree::merge(Merge::from_vec(vec![
         (wc.tree(), format!("{} (rewritten)", wc.conflict_label())),
@@ -2247,14 +2309,138 @@ async fn overwritten(
     Ok(stamps)
 }
 
+/// What [`reread`] found: the scanned tree as jj's scan would have read
+/// it, and, for each path a check-out of the view commit wrote, the view
+/// commit's value there.
+struct Reread {
+    tree: MergedTree,
+    checked_out: BTreeMap<RepoPathBuf, MergedTreeValue>,
+}
+
+/// The scanned `disk` tree as jj's scan would have read it had the saved
+/// working-copy state recorded `commit`'s conflicts, at the files a
+/// check-out of `commit` wrote: each file where `commit` has a file
+/// conflict whose markers parse back to that conflict unchanged. A scan
+/// parses markers only where the saved state records a conflict, so after
+/// a check-out of `commit` whose state was not saved they read as text
+/// (issue #92). Markers that parse to anything else, an edit or another
+/// commit's conflict, stay text. `None` when no file is read back.
+async fn reread(disk: &MergedTree, commit: &Commit) -> Result<Option<Reread>, BackendError> {
+    let tree = commit.tree();
+    if tree.tree_ids().is_resolved() {
+        return Ok(None);
+    }
+    let mut checked_out = BTreeMap::new();
+    let mut diff = disk.diff(&tree, &EverythingMatcher);
+    while let Some(entry) = diff.next().await {
+        let values = entry.values?;
+        if is_checked_out(&tree, &entry.path, &values).await? {
+            checked_out.insert(entry.path, values.after);
+        }
+    }
+    if checked_out.is_empty() {
+        return Ok(None);
+    }
+    Ok(overlay(disk, &tree, checked_out.clone())
+        .await?
+        .map(|tree| Reread { tree, checked_out }))
+}
+
+/// `onto` with each path where `tree` differs from it set to `tree`'s
+/// value, and each of `kept` to its own: `tree` with `onto`'s arity, so it
+/// can hold `onto`'s conflicts. `None` when a conflict at one of those paths
+/// has another arity.
+async fn overlay(
+    tree: &MergedTree,
+    onto: &MergedTree,
+    mut kept: BTreeMap<RepoPathBuf, MergedTreeValue>,
+) -> Result<Option<MergedTree>, BackendError> {
+    let mut values = Vec::new();
+    let mut diff = tree.diff(onto, &EverythingMatcher);
+    while let Some(entry) = diff.next().await {
+        let Diff { before, after } = entry.values?;
+        if let Some(value) = kept.remove(&entry.path) {
+            values.push((entry.path, value));
+            continue;
+        }
+        // Trees of different arities spell one value with different terms:
+        // a path that is not conflicted has one term per side, and a
+        // conflict takes `onto`'s shape where it has as many sides.
+        let (before, simplified) = (before.simplify(), after.simplify());
+        if before == simplified {
+            continue;
+        }
+        let value = if !before.is_resolved() && before.num_sides() == simplified.num_sides() {
+            after.update_from_simplified(before)
+        } else {
+            before
+        };
+        values.push((entry.path, value));
+    }
+    let mut builder = MergedTreeBuilder::new(onto.clone());
+    for (path, value) in values.into_iter().chain(kept) {
+        if builder.set_or_remove_merge(path, value).is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(builder.write_tree().await?))
+}
+
+/// Whether the file `values.before` is the file conflict `values.after`
+/// of `tree` as a check-out writes it: its markers parse back to that
+/// conflict unchanged. Only a conflict written with jj's shortest markers
+/// counts: [`PendingSnapshot::finish`]'s reset records no marker length,
+/// and the next scan parses with the shortest.
+async fn is_checked_out(
+    tree: &MergedTree,
+    path: &RepoPath,
+    values: &Diff<MergedTreeValue>,
+) -> Result<bool, BackendError> {
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::TreeValue;
+    use jj_lib::conflicts::{self, MIN_CONFLICT_MARKER_LEN, MaterializedTreeValue};
+    let Some(Some(TreeValue::File { id, .. })) = values.before.as_resolved() else {
+        return Ok(false);
+    };
+    if values.after.is_resolved() {
+        return Ok(false);
+    }
+    let store = tree.store();
+    let materialized =
+        conflicts::materialize_tree_value(store, path, values.after.clone(), tree.labels()).await?;
+    let MaterializedTreeValue::FileConflict(file) = materialized else {
+        return Ok(false);
+    };
+    // The marker length jj's check-out writes and its scan parses with.
+    let marker_len = conflicts::choose_materialized_conflict_marker_len(&file.contents);
+    if marker_len != MIN_CONFLICT_MARKER_LEN {
+        return Ok(false);
+    }
+    let mut content = Vec::new();
+    store
+        .read_file(path, id)
+        .await?
+        .read_to_end(&mut content)
+        .await
+        .map_err(|error| BackendError::ReadFile {
+            path: path.to_owned(),
+            id: id.clone(),
+            source: error.into(),
+        })?;
+    let parsed =
+        conflicts::update_from_content(&file.unsimplified_ids, store, path, &content, marker_len)
+            .await?;
+    Ok(parsed == file.unsimplified_ids)
+}
+
 /// Whether `disk` holds `value`, `path`'s value in the scanned tree: a
 /// file with the same bytes, or a symlink to the same target. Anything else
 /// (a conflict, a directory, a submodule) reads as changed, which only
 /// costs a merge at the next snapshot.
 async fn holds(
     store: &Arc<jj_lib::store::Store>,
-    path: &jj_lib::repo_path::RepoPath,
-    value: &jj_lib::backend::MergedTreeValue,
+    path: &RepoPath,
+    value: &MergedTreeValue,
     disk: &Path,
 ) -> Result<bool, BackendError> {
     use futures::AsyncReadExt as _;

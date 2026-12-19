@@ -341,6 +341,9 @@ struct Inner {
     /// Test hook: every carried snapshot's check-out fails.
     #[cfg(any(test, feature = "testing"))]
     fail_check_outs: AtomicBool,
+    /// Test hook: every snapshot fails to save its working-copy state.
+    #[cfg(any(test, feature = "testing"))]
+    fail_finishes: AtomicBool,
 }
 
 /// One tracked workspace. Its changed paths and whether they can be
@@ -479,6 +482,8 @@ impl Scheduler {
                 fail_scans: AtomicBool::new(false),
                 #[cfg(any(test, feature = "testing"))]
                 fail_check_outs: AtomicBool::new(false),
+                #[cfg(any(test, feature = "testing"))]
+                fail_finishes: AtomicBool::new(false),
             }),
         };
         if config.backend != WatcherBackend::Watchman {
@@ -852,6 +857,22 @@ impl Scheduler {
     pub(crate) fn check_outs_fail(&self) -> bool {
         #[cfg(any(test, feature = "testing"))]
         if self.inner.fail_check_outs.load(Ordering::SeqCst) {
+            return true;
+        }
+        false
+    }
+
+    /// Test hook: while set, every snapshot fails to save its working-copy
+    /// state, as on a full disk (issue #92).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_finishes(&self, fail: bool) {
+        self.inner.fail_finishes.store(fail, Ordering::SeqCst);
+    }
+
+    /// Whether `Scheduler::fail_finishes` (a test hook) is set.
+    pub(crate) fn finishes_fail(&self) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        if self.inner.fail_finishes.load(Ordering::SeqCst) {
             return true;
         }
         false

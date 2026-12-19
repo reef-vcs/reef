@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-10-27
 - Ticket: issue #80
-- Amended by: [0084](0084-dependent-change-lifecycle.md) (a snapshot reads its carry from the operation log; the slot is gone, and a move that keeps the tree carries too)
+- Amended by: [0084](0084-dependent-change-lifecycle.md) (a snapshot reads its carry from the operation log; the slot is gone, and a move that keeps the tree carries too), [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md) (a conflicted carry checked out but not saved keeps its conflict)
 
 ## Context
 

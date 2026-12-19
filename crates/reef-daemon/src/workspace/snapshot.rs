@@ -557,6 +557,7 @@ impl Manager {
         self.scheduler.scan_hold_point().await;
         let scan_failure = self.scheduler.scan_failure();
         let fail_check_out = self.scheduler.check_outs_fail();
+        let fail_finish = self.scheduler.finishes_fail();
         self.scheduler.take_reported(id, &mut trigger);
         taken.store(true, Ordering::Relaxed);
         let full = trigger.prefixes().is_none();
@@ -587,6 +588,7 @@ impl Manager {
                     prefixes: prefixes.as_deref(),
                     unfinished,
                     fail_check_out,
+                    fail_finish,
                     provenance: provenance.as_deref(),
                     manager,
                     destinations: &destinations,
@@ -912,6 +914,8 @@ struct Pipeline<'a> {
     unfinished: Option<Unfinished>,
     /// `Scheduler::fail_check_outs` (a test hook).
     fail_check_out: bool,
+    /// `Scheduler::fail_finishes` (a test hook).
+    fail_finish: bool,
     /// Records each committed snapshot's provenance (R3.04).
     provenance: Option<&'a crate::provenance::Provenance>,
     /// Queues the follows of the workspaces a commit's rebase of
@@ -1062,28 +1066,26 @@ impl Pipeline<'_> {
                     reef_lib::jj::repo::ReadError::NoWorkingCopyCommit(self.id.jj_workspace_name());
                 return (Err(error.into()), None);
             };
-            let ran = pollster::block_on(pending.finish(&head_op))
-                .map(|()| Ran {
-                    recorded: Recorded::Unchanged {
-                        head_op,
-                        wc_commit,
-                        wc_change,
-                    },
-                    adopted,
-                    recovered: false,
-                    started_on: None,
-                    updated_files,
-                    untracked,
-                    scan_ms,
-                    load_ms,
-                    walk_ms,
-                    narrowed,
-                    full_reason,
-                    carried: false,
-                    conflict: false,
-                    moved: Vec::new(),
-                })
-                .map_err(ManagerError::from);
+            let ran = self.finish(pending, &head_op).map(|()| Ran {
+                recorded: Recorded::Unchanged {
+                    head_op,
+                    wc_commit,
+                    wc_change,
+                },
+                adopted,
+                recovered: false,
+                started_on: None,
+                updated_files,
+                untracked,
+                scan_ms,
+                load_ms,
+                walk_ms,
+                narrowed,
+                full_reason,
+                carried: false,
+                conflict: false,
+                moved: Vec::new(),
+            });
             return (ran, None);
         }
 
@@ -1121,8 +1123,8 @@ impl Pipeline<'_> {
         let row = record_commit(self.db, self.entry, self.kind, &committed, recovered);
         // The commit exists whether or not its row was written.
         self.record_provenance(&committed);
-        let finished = pollster::block_on(pending.finish(&committed.op_id));
-        let ran = row.and(finished.map_err(ManagerError::from)).map(|()| Ran {
+        let finished = self.finish(pending, &committed.op_id);
+        let ran = row.and(finished).map(|()| Ran {
             recorded: Recorded::Committed(committed),
             adopted: false,
             recovered,
@@ -1225,6 +1227,24 @@ impl Pipeline<'_> {
             kind: self.kind.as_str(),
             recorded_at: Timestamp::from(committed.end_time),
         });
+    }
+
+    /// Saves the working-copy state at `op_id`, unless
+    /// `Scheduler::fail_finishes` (a test hook) drops it unsaved.
+    fn finish(
+        &self,
+        pending: reef_lib::jj::PendingSnapshot<'_>,
+        op_id: &OperationIdHex,
+    ) -> Result<(), ManagerError> {
+        if self.fail_finish {
+            return Err(BackendError::Io {
+                op: "save the working-copy state",
+                path: self.entry.paths.root.clone(),
+                source: std::io::Error::other("finishes fail (test hook)"),
+            }
+            .into());
+        }
+        pollster::block_on(pending.finish(op_id)).map_err(ManagerError::from)
     }
 
     /// A carried snapshot's check-out of `committed`, between its commit and
