@@ -1600,6 +1600,7 @@ pub(crate) fn transition_row(
 /// against `expected_commit`, and described.
 async fn resolve(
     head: &mut crate::repo::RepoHead,
+    manager: &crate::workspace::Manager,
     request: &LandRequest,
 ) -> Result<ChangeInfo, LandingError> {
     let expected = rewrite::parse_expected(&head.repo.readonly(), &request.expected_commit)?;
@@ -1610,7 +1611,8 @@ async fn resolve(
             .as_ref()
             .map(|record| record.owner.clone())
     });
-    crate::workspace::refresh_for_write(head, workspace, agent.as_deref()).await?;
+    let import = crate::workspace::import_meta(workspace, agent.as_deref());
+    let last = crate::workspace::refresh_for_write(head, manager, &import).await?;
     let repo = head.repo.readonly();
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let scope = RevsetScope {
@@ -1619,6 +1621,7 @@ async fn resolve(
         root: &request.root,
     };
     let resolved = revset::resolve_revision(&repo, &request.revision, &scope).await?;
+    last.refuse_moved(&repo, &resolved.commit_id).await?;
     if let Some(expected) = expected
         && expected != resolved.commit_id
     {
@@ -1662,10 +1665,13 @@ pub async fn land_change(
     let wait = request.wait;
     let info = {
         let request = request.clone();
+        let manager = Arc::clone(&state.manager);
         state
             .manager
             .handle(request.repo)?
-            .call_async(move |head| async move { resolve(head, &request).await }.boxed_local())
+            .call_async(move |head| {
+                async move { resolve(head, &manager, &request).await }.boxed_local()
+            })
             .await??
     };
     if let Some(status) = automatic::wait_for_evidence(
@@ -1841,8 +1847,11 @@ pub(crate) async fn decide(
     let handle = state.manager.handle(repo)?;
     let info = {
         let request = request.clone();
+        let manager = Arc::clone(&state.manager);
         handle
-            .call_async(move |head| async move { resolve(head, &request).await }.boxed_local())
+            .call_async(move |head| {
+                async move { resolve(head, &manager, &request).await }.boxed_local()
+            })
             .await??
     };
     let change = info.change_id.as_str().to_owned();
@@ -2465,10 +2474,13 @@ pub(crate) async fn judge_stack(
     let repo = request.repo;
     let info = {
         let request = request.clone();
+        let manager = Arc::clone(&state.manager);
         state
             .manager
             .handle(repo)?
-            .call_async(move |head| async move { resolve(head, &request).await }.boxed_local())
+            .call_async(move |head| {
+                async move { resolve(head, &manager, &request).await }.boxed_local()
+            })
             .await??
     };
     let members = read_stack(state, repo, &info, destination).await?;

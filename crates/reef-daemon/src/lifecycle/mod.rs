@@ -1023,9 +1023,11 @@ async fn transition_inner(
 
     let resolved = {
         let (request, destinations) = (request.clone(), destinations.clone());
+        let manager = Arc::clone(&state.manager);
         handle
             .call_async(move |head| {
-                async move { resolve(head, &request, destinations.as_ref()).await }.boxed_local()
+                async move { resolve(head, &manager, &request, destinations.as_ref()).await }
+                    .boxed_local()
             })
             .await?
     };
@@ -1522,6 +1524,7 @@ fn stack_error(error: land::LandError) -> LifecycleError {
 /// A transition's checks on the repository thread.
 async fn resolve(
     head: &mut crate::repo::RepoHead,
+    manager: &crate::workspace::Manager,
     request: &TransitionRequest,
     destinations: Option<&Destinations>,
 ) -> Result<Facts, LifecycleError> {
@@ -1533,7 +1536,8 @@ async fn resolve(
             .as_ref()
             .map(|record| record.owner.clone())
     });
-    crate::workspace::refresh_for_write(head, workspace, agent.as_deref()).await?;
+    let import = crate::workspace::import_meta(workspace, agent.as_deref());
+    let last = crate::workspace::refresh_for_write(head, manager, &import).await?;
     let repo = head.repo.readonly();
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let scope = RevsetScope {
@@ -1542,6 +1546,7 @@ async fn resolve(
         root: &request.root,
     };
     let resolved = revset::resolve_revision(&repo, &request.revision, &scope).await?;
+    last.refuse_moved(&repo, &resolved.commit_id).await?;
     if let Some(expected) = expected
         && expected != resolved.commit_id
     {
