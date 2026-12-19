@@ -1489,6 +1489,130 @@ async fn edit_late_overlap_is_a_conflict() {
     daemon.stop().await;
 }
 
+// Issue #92: a conflicted carried follow whose working-copy state is not
+// saved, its row already moved, keeps its conflict at the next snapshot:
+// the markers on disk are the commit's, not an edit that resolves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsaved_conflicted_carry_keeps_its_conflict() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let w = create(client, &repo, "w@test", None).await;
+    write(&w, "a.txt", "one\n");
+    snapshot(client, &repo, &w).await;
+
+    let request = rewrite(&repo, Some(&w), "@", vec![content("a.txt", "two\n")]);
+    let rpc = {
+        let client = client.clone();
+        async move { client.edit_files(request).await.unwrap() }
+    };
+    at_follow_hold(&daemon, rpc, || {
+        write(&w, "a.txt", "three\n");
+        scheduler.fail_finishes(true);
+    })
+    .await;
+    scheduler.fail_finishes(false);
+    let carried = get(client, &repo, &w).await;
+    assert_conflicted(client, &repo, &w, &carried.commit_id).await;
+
+    snapshot(client, &repo, &w).await;
+    let row = get(client, &repo, &w).await;
+    assert_conflicted(client, &repo, &w, &row.commit_id).await;
+    assert_eq!(row.commit_id, carried.commit_id, "nothing new was recorded");
+    assert!(!row.divergent, "{row:?}");
+    daemon.stop().await;
+}
+
+// Issue #92: a clean workspace that adopts a conflicted rebase of its
+// commit, and fails to save its working-copy state, adopts it again at the
+// next snapshot rather than reading the markers as an edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsaved_conflicted_adopt_keeps_its_conflict() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let x = create(client, &repo, "x@test", None).await;
+    write(&x, "a.txt", "one\n");
+    snapshot(client, &repo, &x).await;
+    let x_row = get(client, &repo, &x).await;
+    let w = create(
+        client,
+        &repo,
+        "w@test",
+        Some(create_workspace_request::Start::NewOn(x_row.commit_id)),
+    )
+    .await;
+    write(&w, "a.txt", "two\n");
+    snapshot(client, &repo, &w).await;
+    let before = get(client, &repo, &w).await;
+
+    // The edit below W's change rebases W's commit onto a conflict.
+    let request = rewrite(&repo, Some(&x), "@", vec![content("a.txt", "three\n")]);
+    let rpc = {
+        let client = client.clone();
+        async move { client.edit_files(request).await.unwrap() }
+    };
+    at_follow_hold(&daemon, rpc, || scheduler.fail_finishes(true)).await;
+    scheduler.fail_finishes(false);
+    assert_eq!(
+        get(client, &repo, &w).await.commit_id,
+        before.commit_id,
+        "the follow failed before the row"
+    );
+    let rebased = change_commits(client, &repo, &before.change_id).await;
+    let [rebased] = rebased.as_slice() else {
+        panic!("{rebased:?}");
+    };
+    assert_ne!(*rebased, before.commit_id);
+    assert_conflicted(client, &repo, &w, rebased).await;
+
+    snapshot(client, &repo, &w).await;
+    let row = get(client, &repo, &w).await;
+    assert_conflicted(client, &repo, &w, &row.commit_id).await;
+    assert_eq!(row.commit_id, *rebased, "the rebase was adopted");
+    assert!(!row.divergent, "{row:?}");
+    daemon.stop().await;
+}
+
+/// Asserts that `commit` is `ws`'s working-copy commit, the only visible
+/// commit of its change, with a conflict at `a.txt` alone, materialized.
+async fn assert_conflicted(
+    client: &Client,
+    repo: &SyntheticRepo,
+    ws: &v1::Workspace,
+    commit: &str,
+) {
+    let change = client
+        .get_change(GetChangeRequest {
+            repo: repo.id.clone(),
+            revision: commit.to_owned(),
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert!(change.conflict, "{change:?}");
+    assert_eq!(
+        change_commits(client, repo, &change.change_id).await,
+        [commit]
+    );
+    let on_disk = read(ws, "a.txt").unwrap();
+    assert!(on_disk.contains("<<<<<<<"), "{on_disk}");
+    let status = client
+        .get_status(v1::GetStatusRequest {
+            workspace: ws.id.clone(),
+            skip_snapshot: true,
+            ..v1::GetStatusRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace_status
+        .unwrap();
+    assert_eq!(status.working_copy.unwrap().commit_id, commit);
+    assert_eq!(status.conflicted_paths, ["a.txt"]);
+}
+
 // Issue #80, 9: after a follow-up that fails, the workspace's next
 // snapshot carries.
 #[tokio::test(flavor = "multi_thread")]
