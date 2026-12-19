@@ -1354,19 +1354,117 @@ async fn a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan() {
     }
 }
 
-// Issue #571: a carried snapshot that read a conflict back and whose
-// check-out failed leaves the tree it scanned as the base of the next
-// merge, not the one it read back: a write that then resolves the
-// conflict is taken, the markers on disk being no edit of the workspace's.
+// Issue #571 (review): an edit inside the markers that lands after the
+// scan of a snapshot that reads them back, with no other conflict, stays
+// an edit of the conflict: recording the read-back writes no file.
 #[tokio::test]
-async fn an_unfinished_carry_after_a_read_back_takes_a_later_resolution() {
+async fn an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict() {
+    for other_edit in [false, true] {
+        let case = format!("beside another edit: {other_edit}");
+        let mut fx = Fixture::new().await;
+        let (mut y, y_root, _, unsaved) = unsaved_conflicted_carry(&mut fx).await;
+        if other_edit {
+            write(&y_root, "b.txt", "b\n");
+        }
+        let pending = y
+            .begin_snapshot(
+                Some(&unsaved.commit_id),
+                None,
+                &IgnoreSources::default(),
+                None,
+                &Destinations::none(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending.adopted(), !other_edit, "{case}");
+        let op_id = if other_edit {
+            let committed = commit_snapshot(
+                fx.main.head(),
+                pending.plan(),
+                &y_snapshot(),
+                &Destinations::none(),
+            )
+            .await
+            .unwrap();
+            fx.main.set_head(Arc::clone(&committed.repo));
+            committed.op_id
+        } else {
+            pending.head_op().clone()
+        };
+        let markers = std::fs::read_to_string(y_root.join("a.txt")).unwrap();
+        let edited = markers.replace("three\n", "edited\n");
+        assert_ne!(edited, markers);
+        write(&y_root, "a.txt", &edited);
+
+        pending.finish(&op_id).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(y_root.join("a.txt")).unwrap(),
+            edited,
+            "{case}"
+        );
+        y.set_head(Arc::clone(fx.main.head()));
+        let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+        assert!(again.changed, "{case}");
+        assert_eq!(
+            conflicted_paths(y.head(), &again.wc_commit, 10).unwrap(),
+            (vec!["a.txt".to_owned()], 1),
+            "{case}"
+        );
+        let a = file_in(y.head(), &again.wc_commit, "a.txt").await.unwrap();
+        assert!(a.lines().any(|line| line == "edited"), "{case}: {a}");
+    }
+}
+
+// Issue #571: after an unsaved conflicted check-out, a workspace with no
+// edit of its own follows a later write: the adopted commit's conflict is
+// read back, and the write's file reaches the disk.
+#[tokio::test]
+async fn an_unsaved_conflicted_check_out_follows_a_later_write() {
+    let mut fx = Fixture::new().await;
+    let (mut y, y_root, _, unsaved) = unsaved_conflicted_carry(&mut fx).await;
+    let written = write_on(&mut fx, &unsaved.commit_id, &[content("c.txt", "c\n")]).await;
+    y.set_head(Arc::clone(fx.main.head()));
+
+    let pending = y
+        .begin_snapshot(
+            Some(&unsaved.commit_id),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.adopted());
+    assert_eq!(pending.wc_commit(), Some(&written));
+    let op_id = pending.head_op().clone();
+    pending.finish(&op_id).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(y_root.join("c.txt")).unwrap(),
+        "c\n"
+    );
+
+    let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+    assert!(!again.changed);
+    assert_eq!(again.wc_commit, written);
+    assert_eq!(
+        conflicted_paths(y.head(), &written, 10).unwrap(),
+        (vec!["a.txt".to_owned()], 1)
+    );
+}
+
+// Issue #571 (review): a carried snapshot that read a conflict back, and
+// whose check-out failed because the workspace resolved the conflict on
+// disk meanwhile, merges again over the tree it read back: the resolution
+// is an edit of the conflict, not of its marker text.
+#[tokio::test]
+async fn an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk() {
     let mut fx = Fixture::new().await;
     let (mut y, y_root, _, first) = unsaved_conflicted_carry(&mut fx).await;
-    let markers = std::fs::read_to_string(y_root.join("a.txt")).unwrap();
     write_on(&mut fx, &first.commit_id, &[content("c.txt", "c\n")]).await;
     write(&y_root, "b.txt", "b\n");
     y.set_head(Arc::clone(fx.main.head()));
-    let pending = y
+    let mut pending = y
         .begin_snapshot(
             Some(&first.commit_id),
             None,
@@ -1381,7 +1479,15 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_later_resolution() {
     let second = commit_snapshot(fx.main.head(), &plan, &y_snapshot(), &Destinations::none())
         .await
         .unwrap();
-    // Its check-out fails.
+    write(&y_root, "a.txt", "resolved\n");
+    let error = pending
+        .check_out_carried(&second.repo, &second.commit_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, reef_lib::jj::SnapshotError::ChangedAfterScan(_)),
+        "{error:?}"
+    );
     drop(pending);
     let unfinished = Unfinished {
         commit: second.commit_id.clone(),
@@ -1389,12 +1495,6 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_later_resolution() {
     };
     fx.main.set_head(Arc::clone(&second.repo));
 
-    write_on(
-        &mut fx,
-        &second.commit_id,
-        &[content("a.txt", "resolved\n")],
-    )
-    .await;
     y.set_head(Arc::clone(fx.main.head()));
     let mut pending = y
         .begin_snapshot(
@@ -1406,42 +1506,33 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_later_resolution() {
         )
         .await
         .unwrap();
-    let third = if pending.changed() {
-        let committed = commit_snapshot(
-            fx.main.head(),
-            pending.plan(),
-            &y_snapshot(),
-            &Destinations::none(),
-        )
+    assert!(pending.carried());
+    let third = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    pending
+        .check_out_carried(&third.repo, &third.commit_id)
         .await
         .unwrap();
-        pending
-            .check_out_carried(&committed.repo, &committed.commit_id)
-            .await
-            .unwrap();
-        pending.finish(&committed.op_id).await.unwrap();
-        (committed.repo, committed.commit_id)
-    } else {
-        let wc = pending.wc_commit().cloned().unwrap();
-        let op_id = pending.head_op().clone();
-        pending.finish(&op_id).await.unwrap();
-        (Arc::clone(fx.main.head()), wc)
-    };
+    pending.finish(&third.op_id).await.unwrap();
     assert_eq!(
-        conflicted_paths(&third.0, &third.1, 10).unwrap(),
+        conflicted_paths(&third.repo, &third.commit_id, 10).unwrap(),
         (vec![], 0)
     );
     assert_eq!(
-        file_in(&third.0, &third.1, "a.txt").await.as_deref(),
+        file_in(&third.repo, &third.commit_id, "a.txt")
+            .await
+            .as_deref(),
         Some("resolved\n")
     );
     assert_eq!(
-        file_in(&third.0, &third.1, "b.txt").await.as_deref(),
-        Some("b\n")
-    );
-    assert_ne!(
         std::fs::read_to_string(y_root.join("a.txt")).unwrap(),
-        markers
+        "resolved\n"
     );
 }
 

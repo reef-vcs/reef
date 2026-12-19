@@ -334,17 +334,32 @@ pub struct PendingSnapshot<'a> {
     /// The workspace's root.
     root: PathBuf,
     /// The scan read conflicts back that it had read as text ([`reread`]),
-    /// and the snapshot is not carried: [`PendingSnapshot::finish`] checks
-    /// its commit out, so the working-copy state records them.
+    /// and the snapshot is not carried: [`PendingSnapshot::finish`] records
+    /// them in the working-copy state, so the next scan parses them.
     read_back: Option<ReadBack>,
 }
 
-/// What [`PendingSnapshot::finish`] needs to check a read-back out.
+/// What [`PendingSnapshot::finish`] needs to record a read-back.
 struct ReadBack {
     repo: Arc<ReadonlyRepo>,
     name: WorkspaceNameBuf,
-    /// The files read back.
-    paths: Vec<RepoPathBuf>,
+    record: Record,
+}
+
+/// How the working-copy state comes to record the conflicts of the
+/// workspace's commit that a scan read back.
+enum Record {
+    /// By a reset to the commit, which writes no file. A reset records no
+    /// marker length, so the next scan parses with jj's shortest, and it
+    /// replaces the file state wherever the commit's tree differs from the
+    /// scanned one, which for trees of different arity is at every
+    /// conflict. So only where that is right: each conflict read back is
+    /// written with the shortest markers, the working copy holds no
+    /// conflict of its own, and the commit's tree is the one read back.
+    Reset,
+    /// By a check-out of the commit, which records each conflict's marker
+    /// length, and writes the files read back, at these paths, again.
+    CheckOut(Vec<RepoPathBuf>),
 }
 
 /// Why a scan walked every tracked file rather than the paths given to
@@ -428,9 +443,8 @@ impl PendingSnapshot<'_> {
     /// Whether the working copy was stale with no edits of its own and was
     /// updated on disk to the view's working-copy commit. No operation is
     /// needed; [`PendingSnapshot::finish`] at [`PendingSnapshot::head_op`],
-    /// which is what checks the commit out when the scan read a conflict
-    /// of it back ([`SnapshotError::ChangedAfterScan`] when one of those
-    /// files changed since).
+    /// which is what updates the working copy when the scan read a
+    /// conflict of the commit back.
     pub fn adopted(&self) -> bool {
         self.adopted
     }
@@ -484,14 +498,13 @@ impl PendingSnapshot<'_> {
         }
     }
 
-    /// Checks `commit` out, whose tree is the scanned one with the files
-    /// at `paths` read back as conflicts ([`reread`]), so the working-copy
-    /// state records each conflict with its marker length; a reset records
-    /// none, and clears that of every conflict the scan read when the
-    /// commit's tree has another arity (#571). jj's check-out writes the
-    /// files at `paths` again, and those of the other conflicts when the
-    /// arity or the labels differ. One that changed on disk since the scan
-    /// is [`SnapshotError::ChangedAfterScan`], with nothing checked out.
+    /// Checks `commit` out, whose tree has the files at `paths` read back
+    /// as conflicts ([`reread`]), so the working-copy state records each
+    /// conflict with its marker length (#571). jj's check-out writes the
+    /// files at `paths` again, and those of the conflicts the scan read
+    /// when the arity or the labels differ. One that changed on disk since
+    /// the scan is [`SnapshotError::ChangedAfterScan`], with nothing
+    /// checked out.
     async fn check_out_read_back(
         &mut self,
         paths: &[RepoPathBuf],
@@ -620,7 +633,7 @@ impl PendingSnapshot<'_> {
 
     /// Files the adopt branch, or [`PendingSnapshot::check_out_carried`],
     /// updated, added, or removed on disk; zero otherwise, and for an adopt
-    /// that [`PendingSnapshot::finish`] checks out.
+    /// after a read-back.
     pub fn updated_files(&self) -> u32 {
         self.updated_files
     }
@@ -628,10 +641,10 @@ impl PendingSnapshot<'_> {
     /// Saves the working-copy state at `op_id`: the new operation after
     /// [`commit_snapshot`], or [`PendingSnapshot::head_op`] when
     /// [`PendingSnapshot::changed`] is false. Releases the lock. After a
-    /// scan that read a conflict back, checks the workspace's commit at
-    /// `op_id` out first; a file that check-out writes again and that
-    /// changed on disk since the scan is
-    /// [`SnapshotError::ChangedAfterScan`], with nothing saved.
+    /// scan that read a conflict back, records it first, by a reset to the
+    /// workspace's commit at `op_id` or a check-out of it (ADR 0124); a
+    /// file the check-out writes again that changed on disk since the scan
+    /// is [`SnapshotError::ChangedAfterScan`], with nothing saved.
     pub async fn finish(mut self, op_id: &OperationIdHex) -> Result<(), SnapshotError> {
         let id = OperationId::try_from_hex(op_id.as_str())
             .ok_or_else(|| SnapshotError::InvalidOperationId(op_id.clone()))?;
@@ -643,7 +656,10 @@ impl PendingSnapshot<'_> {
             && !self.checked_out
         {
             let commit = last_own_commit(&read_back.repo, &id, &read_back.name).await?;
-            self.check_out_read_back(&read_back.paths, &commit).await?;
+            match read_back.record {
+                Record::Reset => self.locked.locked_wc().reset(&commit).await?,
+                Record::CheckOut(paths) => self.check_out_read_back(&paths, &commit).await?,
+            }
         }
         // The tree state before the operation, as jj's own `finish` orders
         // them: a crash between the two leaves a working copy whose files
@@ -1168,7 +1184,7 @@ impl Repo {
                 // A working copy whose state was not saved after its own
                 // snapshot was committed, or after a check-out (a failed
                 // finish, a crash): the files already are the commit's.
-                // `finish` checks a read-back out.
+                // `finish` records a read-back.
                 if reread.is_none() {
                     updated_files = check_out(&mut locked, wc).await?;
                 }
@@ -1205,11 +1221,7 @@ impl Repo {
                     }
                     Some(merged) => {
                         stamps = overwritten(&root, &scanned, &merged).await?;
-                        let (scanned_ids, scanned_labels) = scanned.tree_ids_and_labels();
-                        carried = Some(ScannedTree {
-                            tree_ids: scanned_ids.clone(),
-                            labels: scanned_labels.clone(),
-                        });
+                        carried = Some(ScannedTree { tree_ids, labels });
                         let (merged_ids, merged_labels) = merged.tree_ids_and_labels();
                         (tree_ids, labels) = (merged_ids.clone(), merged_labels.clone());
                         (CommitIdHex::of(wc.id()), true, false, None)
@@ -1222,13 +1234,26 @@ impl Repo {
             }
         };
         // A carried snapshot checks its commit out itself.
-        let read_back = match reread {
-            Some(reread) if carried.is_none() => {
-                stamps = conflicted(&root, &scanned).await?;
+        let read_back = match (reread, &view_wc) {
+            (Some(reread), Some(wc)) if carried.is_none() => {
+                // An adopt's commit is the view's, whose tree a merge can
+                // equal where the tree read back does not.
+                let commits_reread =
+                    changed || new_tree.tree_ids_and_labels() == wc.tree().tree_ids_and_labels();
+                let record = if commits_reread
+                    && reread.shortest_markers
+                    && scanned.tree_ids().is_resolved()
+                    && old_tree.tree_ids().is_resolved()
+                {
+                    Record::Reset
+                } else {
+                    stamps = conflicted(&root, &scanned).await?;
+                    Record::CheckOut(reread.checked_out.into_keys().collect())
+                };
                 Some(ReadBack {
                     repo: Arc::clone(&repo),
                     name: name.clone(),
-                    paths: reread.checked_out.into_keys().collect(),
+                    record,
                 })
             }
             _ => None,
@@ -2387,6 +2412,8 @@ async fn conflicted(
 struct Reread {
     tree: MergedTree,
     checked_out: BTreeMap<RepoPathBuf, MergedTreeValue>,
+    /// Each of those conflicts is written with jj's shortest markers.
+    shortest_markers: bool,
 }
 
 /// The scanned `disk` tree as jj's scan would have read it had the saved
@@ -2398,15 +2425,18 @@ struct Reread {
 /// (issue #92). Markers that parse to anything else, an edit or another
 /// commit's conflict, stay text. `None` when no file is read back.
 async fn reread(disk: &MergedTree, commit: &Commit) -> Result<Option<Reread>, BackendError> {
+    use jj_lib::conflicts::MIN_CONFLICT_MARKER_LEN;
     let tree = commit.tree();
     if tree.tree_ids().is_resolved() {
         return Ok(None);
     }
     let mut checked_out = BTreeMap::new();
+    let mut shortest_markers = true;
     let mut diff = disk.diff(&tree, &EverythingMatcher);
     while let Some(entry) = diff.next().await {
         let values = entry.values?;
-        if is_checked_out(&tree, &entry.path, &values).await? {
+        if let Some(marker_len) = checked_out_marker_len(&tree, &entry.path, &values).await? {
+            shortest_markers &= marker_len == MIN_CONFLICT_MARKER_LEN;
             checked_out.insert(entry.path, values.after);
         }
     }
@@ -2415,7 +2445,11 @@ async fn reread(disk: &MergedTree, commit: &Commit) -> Result<Option<Reread>, Ba
     }
     Ok(overlay(disk, &tree, checked_out.clone())
         .await?
-        .map(|tree| Reread { tree, checked_out }))
+        .map(|tree| Reread {
+            tree,
+            checked_out,
+            shortest_markers,
+        }))
 }
 
 /// `onto` with each path where `tree` differs from it set to `tree`'s
@@ -2458,28 +2492,28 @@ async fn overlay(
     Ok(Some(builder.write_tree().await?))
 }
 
-/// Whether the file `values.before` is the file conflict `values.after`
-/// of `tree` as a check-out writes it: its markers parse back to that
-/// conflict unchanged.
-async fn is_checked_out(
+/// The length of the markers in the file `values.before`, when it is the
+/// file conflict `values.after` of `tree` as a check-out writes it: its
+/// markers parse back to that conflict unchanged. `None` otherwise.
+async fn checked_out_marker_len(
     tree: &MergedTree,
     path: &RepoPath,
     values: &Diff<MergedTreeValue>,
-) -> Result<bool, BackendError> {
+) -> Result<Option<usize>, BackendError> {
     use futures::AsyncReadExt as _;
     use jj_lib::backend::TreeValue;
     use jj_lib::conflicts::{self, MaterializedTreeValue};
     let Some(Some(TreeValue::File { id, .. })) = values.before.as_resolved() else {
-        return Ok(false);
+        return Ok(None);
     };
     if values.after.is_resolved() {
-        return Ok(false);
+        return Ok(None);
     }
     let store = tree.store();
     let materialized =
         conflicts::materialize_tree_value(store, path, values.after.clone(), tree.labels()).await?;
     let MaterializedTreeValue::FileConflict(file) = materialized else {
-        return Ok(false);
+        return Ok(None);
     };
     // The marker length jj's check-out writes and its scan parses with.
     let marker_len = conflicts::choose_materialized_conflict_marker_len(&file.contents);
@@ -2497,7 +2531,7 @@ async fn is_checked_out(
     let parsed =
         conflicts::update_from_content(&file.unsimplified_ids, store, path, &content, marker_len)
             .await?;
-    Ok(parsed == file.unsimplified_ids)
+    Ok((parsed == file.unsimplified_ids).then_some(marker_len))
 }
 
 /// Whether `disk` holds `value`, `path`'s value in the scanned tree: a
