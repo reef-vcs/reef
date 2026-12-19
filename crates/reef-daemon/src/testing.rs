@@ -71,6 +71,21 @@ pub fn no_automatic_snapshots(config: &mut Config) {
     watcher.notify_attach_background = false;
 }
 
+/// What [`hold_creates_after_row`] holds.
+static AFTER_ROW: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Holds every create after its row and lease are written while the guard
+/// lives, so a test can drop the client there (#198). Nextest runs each
+/// test in its own process.
+pub async fn hold_creates_after_row() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    AFTER_ROW.write().await
+}
+
+/// Where a create waits while a test holds [`hold_creates_after_row`].
+pub(crate) async fn after_row() {
+    drop(AFTER_ROW.read().await);
+}
+
 /// A running daemon with its own state directory and a connected client.
 #[derive(Debug)]
 pub struct TestDaemon {

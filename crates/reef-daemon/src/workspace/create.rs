@@ -260,6 +260,8 @@ impl Manager {
             return Err(error.into());
         }
         timings.insert_ms = lap.next();
+        #[cfg(feature = "testing")]
+        crate::testing::after_row().await;
         progress.phase("watch", 7);
         self.load_created(
             &record,
