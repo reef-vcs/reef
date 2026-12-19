@@ -783,11 +783,7 @@ async fn errors_are_documents() {
 #[tokio::test(flavor = "multi_thread")]
 async fn here_respects_the_holder() {
     let (daemon, repo) = daemon().await;
-    // A loaded host can fail to watch a workspace (#575), and `reef here`
-    // then says to inspect it before anything else, held or not (#579).
-    // Refuse every watch so each run gets that answer. here.rs's unit
-    // tests check that a hold takes `release` out of a healthy workspace's
-    // `next`.
+    // A loaded host can fail to watch a workspace (#575).
     daemon.handle.state().manager.scheduler().refuse_watches();
     let _followers = Followers::of(&daemon);
     let mut holders = Holders::default();
@@ -816,6 +812,7 @@ async fn here_respects_the_holder() {
     };
     let inside: Value = serde_json::from_slice(&here(text(&held["path"])).await.stdout).unwrap();
     assert_eq!(inside["held"], true, "{inside}");
+    assert_eq!(inside["attention"], "watch-failed", "{inside}");
     assert_eq!(
         inside["next"],
         json!(["reef", "ws", "inspect", id]),
@@ -842,6 +839,7 @@ async fn here_respects_the_holder() {
     .await;
     let outside: Value = serde_json::from_slice(&here(text(&free["path"])).await.stdout).unwrap();
     assert_eq!(outside["held"], false, "{outside}");
+    assert_eq!(outside["attention"], "watch-failed", "{outside}");
     assert_eq!(
         outside["next"],
         json!(["reef", "ws", "inspect", text(&free["workspace_id"])]),

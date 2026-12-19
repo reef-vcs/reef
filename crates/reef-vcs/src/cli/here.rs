@@ -1699,6 +1699,38 @@ mod tests {
         assert!(json.get("disk").is_some(), "{json}");
     }
 
+    /// `reef here` hands the hold it read to the advice (R2.26 test 11).
+    /// provider.rs checks the hold end to end on a workspace whose watch
+    /// failed, where `next` is `ws inspect` either way (#575).
+    #[test]
+    fn inside_passes_the_hold_to_next() {
+        let ws = v1::Workspace {
+            id: "0123456789abcdef".into(),
+            state: v1::WorkspaceState::Active.into(),
+            lease: Some(v1::Lease {
+                state: v1::LeaseState::Active.into(),
+                ..v1::Lease::default()
+            }),
+            ..v1::Workspace::default()
+        };
+        let held = serde_json::to_value(inside(&ws, false, true, None)).unwrap();
+        assert_eq!(held["held"], true, "{held}");
+        assert_eq!(held["next"], serde_json::json!([]), "{held}");
+        assert!(
+            held["hint"]
+                .as_str()
+                .unwrap()
+                .contains("program that created"),
+            "{held}"
+        );
+        let free = serde_json::to_value(inside(&ws, false, false, None)).unwrap();
+        assert_eq!(
+            free["next"],
+            serde_json::json!(["reef", "ws", "release", "0123456789abcdef"]),
+            "{free}"
+        );
+    }
+
     /// #432: a `warn` disk with an idle workspace to release told a change
     /// that needs a description only to release someone's workspace. The
     /// release is now a sentence in the hint, and the step keeps `next`.
