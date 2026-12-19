@@ -134,4 +134,5 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0120](0120-instruction-webhooks.md) | Instruction webhooks: a runner the operator controls is told of a pending instruction and claims it by id | accepted |
 | [0121](0121-the-desktop-shell-on-linux.md) | The desktop shell on Linux | accepted |
 | [0122](0122-ws-create-holds-its-lease.md) | `ws create` holds its lease while the program that ran it runs | accepted |
-| [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md) | Reading back a conflicted check-out whose state was not saved | accepted |
+| [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md) | Reading back a conflicted check-out whose state was not saved | accepted (amended by [0124](0124-checking-out-a-conflict-read-back.md)) |
+| [0124](0124-checking-out-a-conflict-read-back.md) | Checking out a conflict read back | accepted |
