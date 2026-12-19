@@ -1121,6 +1121,41 @@ async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both() {
     assert!(!again.changed);
 }
 
+// Issue #92 (review): markers an unsaved adopt of one rebase left on disk
+// are not the view commit's once a second rebase moved it: they are not
+// read back against it, so the second rebase's side is kept.
+#[tokio::test]
+async fn markers_of_an_older_rebase_are_not_read_back() {
+    let (mut fx, _) = Fixture::with_files().await;
+    let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "two\n")]).await;
+    let base = fx.main.wc_change().unwrap().commit_id;
+    write_on(&mut fx, &base, &[content("a.txt", "three\n")]).await;
+    y.set_head(Arc::clone(fx.main.head()));
+    let pending = y
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.adopted(), "the first rebase is adopted");
+    drop(pending);
+    let disk = std::fs::read_to_string(y_root.join("a.txt")).unwrap();
+    assert!(disk.contains("three"), "{disk}");
+
+    let base = fx.main.wc_change().unwrap().commit_id;
+    write_on(&mut fx, &base, &[content("a.txt", "four\n")]).await;
+    let recorded = record(&fx, &mut y, &c).await;
+    let a = file_in(&recorded.repo, &recorded.commit_id, "a.txt").await;
+    assert!(
+        a.as_deref().is_some_and(|a| a.contains("four")),
+        "the second rebase's side: {a:?}"
+    );
+}
+
 /// Snapshots `y` against `main`'s head, expecting `expected`, as the
 /// daemon does: commits, checks a carried commit out, and saves.
 async fn record(
