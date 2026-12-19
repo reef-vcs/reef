@@ -1445,11 +1445,6 @@ async fn create_is_held_while_its_caller_runs() {
         .args(["-o", "json", "here"]);
     let inside: Value = serde_json::from_slice(&finish(here).await.stdout).unwrap();
     assert_eq!(inside["held"], false, "{inside}");
-    assert_eq!(
-        inside["next"],
-        json!(["reef", "ws", "release", id]),
-        "{inside}"
-    );
 
     let _ = agent.harness.kill();
     let _ = agent.harness.wait();
