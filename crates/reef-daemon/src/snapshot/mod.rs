@@ -328,11 +328,8 @@ struct Inner {
     /// Test hook: writes waiting at the follow hold now.
     #[cfg(any(test, feature = "testing"))]
     held_follows: AtomicUsize,
-    /// Test hook: while [`Scheduler::hold_writes`]' guard holds it for
-    /// writing, every write waits between its snapshots and its write.
     #[cfg(any(test, feature = "testing"))]
     write_hold: Arc<tokio::sync::RwLock<()>>,
-    /// Test hook: writes waiting at the write hold now.
     #[cfg(any(test, feature = "testing"))]
     held_writes: AtomicUsize,
     /// Test hook: while [`Scheduler::hold_reads`]' guard holds it for
@@ -809,7 +806,7 @@ impl Scheduler {
     /// Test hook: until the guard drops, every write through
     /// `Manager::rewrite` waits after its snapshots (step 3) and before its
     /// write (step 4), with its workspaces locked and no repository thread
-    /// job: another client can move a workspace in between (#577).
+    /// job: another client can move a workspace in between.
     #[cfg(any(test, feature = "testing"))]
     pub async fn hold_writes(&self) -> WriteHold {
         WriteHold(Arc::clone(&self.inner.write_hold).write_owned().await)
@@ -822,8 +819,6 @@ impl Scheduler {
         self.inner.held_writes.load(Ordering::SeqCst)
     }
 
-    /// Where a write waits while `Scheduler::hold_writes` (a test hook)
-    /// holds it.
     pub(crate) async fn write_hold_point(&self) {
         #[cfg(any(test, feature = "testing"))]
         {

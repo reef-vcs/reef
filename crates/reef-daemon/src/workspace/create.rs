@@ -648,10 +648,8 @@ async fn materialize(
 /// Step 2, on the repository thread; also a move's target (R1.06). The
 /// revision is a revset naming one commit (R2.02); `@` is `workspace`'s
 /// working-copy commit (the jj name of a moving workspace), and invalid
-/// without one. `import` is what a ref import first records. A start
-/// commit a workspace was moved to without its files is refused
-/// ([`LastSnapshots::refuse_moved`]); `last` is the rows the caller read
-/// before this job reloads.
+/// without one. `import` is what a ref import first records. `last` must
+/// be read before this job reloads ([`Manager::last_snapshots`]).
 pub(super) async fn resolve_start(
     handle: &RepoHandle,
     start: Start,

@@ -1671,10 +1671,6 @@ async fn a_describe_by_change_id_of_a_workspace_moved_back_to_the_same_files_des
     assert!(!row.divergent, "the change has not diverged");
 }
 
-// Issue #577: after the refusal, `reef status` keeps the files in a new
-// commit of the change, which is then divergent. A proposal, a publish and
-// a rebase refuse with CHANGE_DIVERGENT, and each refusal's `next` is a
-// `reef log` that lists the change's commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_of_a_change_left_divergent_names_a_command_listing_its_commits() {
     let (daemon, repo, ws, _hold, _) = before_a_branch_moved_back().await;
@@ -1753,9 +1749,6 @@ async fn a_refusal_of_a_change_left_divergent_names_a_command_listing_its_commit
     }
 }
 
-// Issue #577: a rebase resolves at its write, after its snapshots. A move
-// that lands in between leaves `@` on a commit without the workspace's
-// files, and the rebase refuses rather than moving that commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebase_whose_workspace_moves_back_after_its_snapshots_rebases_nothing() {
     let (daemon, repo, ws, _hold, snapshots) = on_a_reviewed_branch().await;
@@ -1792,8 +1785,6 @@ async fn a_rebase_whose_workspace_moves_back_after_its_snapshots_rebases_nothing
     assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
 }
 
-// Issue #577: a workspace created on the change, or on top of it, would
-// start on a commit without the moved workspace's files.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_create_on_the_change_of_a_workspace_moved_back_creates_nothing() {
     let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
@@ -1828,9 +1819,6 @@ async fn a_create_on_the_change_of_a_workspace_moved_back_creates_nothing() {
     assert_eq!(count(), before, "no workspace was created");
 }
 
-// Issue #577: a comment on `@` without a snapshot, after another
-// request's import moved the workspace back, would be on the commit
-// without its files.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_comment_on_a_workspace_moved_back_comments_nothing() {
     let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
