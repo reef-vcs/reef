@@ -1496,24 +1496,7 @@ async fn edit_late_overlap_is_a_conflict() {
 async fn unsaved_conflicted_carry_keeps_its_conflict() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
-    let scheduler = daemon.handle.state().manager.scheduler();
-    let w = create(client, &repo, "w@test", None).await;
-    write(&w, "a.txt", "one\n");
-    snapshot(client, &repo, &w).await;
-
-    let request = rewrite(&repo, Some(&w), "@", vec![content("a.txt", "two\n")]);
-    let rpc = {
-        let client = client.clone();
-        async move { client.edit_files(request).await.unwrap() }
-    };
-    at_follow_hold(&daemon, rpc, || {
-        write(&w, "a.txt", "three\n");
-        scheduler.fail_finishes(true);
-    })
-    .await;
-    scheduler.fail_finishes(false);
-    let carried = get(client, &repo, &w).await;
-    assert_conflicted(client, &repo, &w, &carried.commit_id).await;
+    let (w, carried) = unsaved_conflicted_carry(&daemon, &repo).await;
 
     snapshot(client, &repo, &w).await;
     let row = get(client, &repo, &w).await;
@@ -1523,6 +1506,61 @@ async fn unsaved_conflicted_carry_keeps_its_conflict() {
     daemon.stop().await;
 }
 
+// Issue #92: the same beside another edit: the snapshot records the edit
+// and keeps the conflict, and the one after it records nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsaved_conflicted_carry_beside_an_edit_keeps_its_conflict() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (w, carried) = unsaved_conflicted_carry(&daemon, &repo).await;
+    write(&w, "b.txt", "b\n");
+
+    snapshot(client, &repo, &w).await;
+    let row = get(client, &repo, &w).await;
+    assert_ne!(row.commit_id, carried.commit_id);
+    assert_conflicted(client, &repo, &w, &row.commit_id).await;
+    assert_eq!(
+        file(client, &repo, &row.commit_id, "a.txt").await,
+        file(client, &repo, &carried.commit_id, "a.txt").await,
+        "the carried conflict, not one with the markers as a side"
+    );
+    assert!(file(client, &repo, &row.commit_id, "b.txt").await.is_some());
+    assert!(!row.divergent, "{row:?}");
+
+    snapshot(client, &repo, &w).await;
+    assert_eq!(get(client, &repo, &w).await.commit_id, row.commit_id);
+    daemon.stop().await;
+}
+
+/// A workspace whose carried follow is a conflict at `a.txt` that is
+/// checked out and committed, with its row moved, but whose working-copy
+/// state was not saved; returns it and its row.
+async fn unsaved_conflicted_carry(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+) -> (v1::Workspace, v1::Workspace) {
+    let client = &daemon.client;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let w = create(client, repo, "w@test", None).await;
+    write(&w, "a.txt", "one\n");
+    snapshot(client, repo, &w).await;
+
+    let request = rewrite(repo, Some(&w), "@", vec![content("a.txt", "two\n")]);
+    let rpc = {
+        let client = client.clone();
+        async move { client.edit_files(request).await.unwrap() }
+    };
+    at_follow_hold(daemon, rpc, || {
+        write(&w, "a.txt", "three\n");
+        scheduler.fail_finishes(true);
+    })
+    .await;
+    scheduler.fail_finishes(false);
+    let carried = get(client, repo, &w).await;
+    assert_conflicted(client, repo, &w, &carried.commit_id).await;
+    (w, carried)
+}
+
 // Issue #92: a clean workspace that adopts a conflicted rebase of its
 // commit, and fails to save its working-copy state, adopts it again at the
 // next snapshot rather than reading the markers as an edit.
@@ -1530,48 +1568,85 @@ async fn unsaved_conflicted_carry_keeps_its_conflict() {
 async fn unsaved_conflicted_adopt_keeps_its_conflict() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
+    let (w, rebased) = unsaved_conflicted_adopt(&daemon, &repo).await;
+
+    snapshot(client, &repo, &w).await;
+    let row = get(client, &repo, &w).await;
+    assert_conflicted(client, &repo, &w, &row.commit_id).await;
+    assert_eq!(row.commit_id, rebased, "the rebase was adopted");
+    assert!(!row.divergent, "{row:?}");
+    daemon.stop().await;
+}
+
+// Issue #92: the same beside another edit: the edit is carried onto the
+// rebase, which keeps its conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsaved_conflicted_adopt_beside_an_edit_keeps_its_conflict() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (w, rebased) = unsaved_conflicted_adopt(&daemon, &repo).await;
+    write(&w, "b.txt", "b\n");
+
+    snapshot(client, &repo, &w).await;
+    let row = get(client, &repo, &w).await;
+    assert_ne!(row.commit_id, rebased);
+    assert_conflicted(client, &repo, &w, &row.commit_id).await;
+    assert_eq!(
+        file(client, &repo, &row.commit_id, "a.txt").await,
+        file(client, &repo, &rebased, "a.txt").await,
+        "the rebase's conflict, not one with the markers as a side"
+    );
+    assert!(file(client, &repo, &row.commit_id, "b.txt").await.is_some());
+    assert!(!row.divergent, "{row:?}");
+
+    snapshot(client, &repo, &w).await;
+    assert_eq!(get(client, &repo, &w).await.commit_id, row.commit_id);
+    daemon.stop().await;
+}
+
+/// A clean workspace on a change whose commit an edit below rebased onto a
+/// conflict at `a.txt`, checked out by its follow, whose working-copy state
+/// was not saved; returns it and the rebased commit.
+async fn unsaved_conflicted_adopt(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+) -> (v1::Workspace, String) {
+    let client = &daemon.client;
     let scheduler = daemon.handle.state().manager.scheduler();
-    let x = create(client, &repo, "x@test", None).await;
+    let x = create(client, repo, "x@test", None).await;
     write(&x, "a.txt", "one\n");
-    snapshot(client, &repo, &x).await;
-    let x_row = get(client, &repo, &x).await;
+    snapshot(client, repo, &x).await;
+    let x_row = get(client, repo, &x).await;
     let w = create(
         client,
-        &repo,
+        repo,
         "w@test",
         Some(create_workspace_request::Start::NewOn(x_row.commit_id)),
     )
     .await;
     write(&w, "a.txt", "two\n");
-    snapshot(client, &repo, &w).await;
-    let before = get(client, &repo, &w).await;
+    snapshot(client, repo, &w).await;
+    let before = get(client, repo, &w).await;
 
-    // The edit below W's change rebases W's commit onto a conflict.
-    let request = rewrite(&repo, Some(&x), "@", vec![content("a.txt", "three\n")]);
+    let request = rewrite(repo, Some(&x), "@", vec![content("a.txt", "three\n")]);
     let rpc = {
         let client = client.clone();
         async move { client.edit_files(request).await.unwrap() }
     };
-    at_follow_hold(&daemon, rpc, || scheduler.fail_finishes(true)).await;
+    at_follow_hold(daemon, rpc, || scheduler.fail_finishes(true)).await;
     scheduler.fail_finishes(false);
     assert_eq!(
-        get(client, &repo, &w).await.commit_id,
+        get(client, repo, &w).await.commit_id,
         before.commit_id,
         "the follow failed before the row"
     );
-    let rebased = change_commits(client, &repo, &before.change_id).await;
+    let rebased = change_commits(client, repo, &before.change_id).await;
     let [rebased] = rebased.as_slice() else {
         panic!("{rebased:?}");
     };
     assert_ne!(*rebased, before.commit_id);
-    assert_conflicted(client, &repo, &w, rebased).await;
-
-    snapshot(client, &repo, &w).await;
-    let row = get(client, &repo, &w).await;
-    assert_conflicted(client, &repo, &w, &row.commit_id).await;
-    assert_eq!(row.commit_id, *rebased, "the rebase was adopted");
-    assert!(!row.divergent, "{row:?}");
-    daemon.stop().await;
+    assert_conflicted(client, repo, &w, rebased).await;
+    (w, rebased.clone())
 }
 
 /// Asserts that `commit` is `ws`'s working-copy commit, the only visible

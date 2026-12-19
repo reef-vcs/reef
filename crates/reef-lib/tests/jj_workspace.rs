@@ -957,6 +957,7 @@ async fn unsaved_conflicted_carry(
             .unwrap()
             .contains("<<<<<<<")
     );
+    fx.main.set_head(Arc::clone(&committed.repo));
     y.set_head(Arc::clone(&committed.repo));
     (y, y_root, c, committed)
 }
@@ -1019,6 +1020,85 @@ async fn an_edit_after_an_unsaved_conflicted_check_out_is_kept() {
         std::fs::read_to_string(y_root.join("a.txt")).unwrap(),
         "resolved\n"
     );
+}
+
+// Issue #92: beside another edit, the markers of an unsaved conflicted
+// check-out still read as the commit's conflict. A crash after the row
+// rewrites the carried commit; one before it takes arm four, as a crash
+// between commit and row always has, and the change diverges, its new
+// commit keeping the conflict. The working-copy state then knows the
+// conflict: the next snapshot records nothing.
+#[tokio::test]
+async fn an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict() {
+    for row_moved in [false, true] {
+        let mut fx = Fixture::new().await;
+        let (mut y, y_root, c, carried) = unsaved_conflicted_carry(&mut fx).await;
+        write(&y_root, "b.txt", "b\n");
+        let expected = if row_moved { &carried.commit_id } else { &c };
+
+        let recorded = record(&fx, &mut y, expected).await;
+        assert_eq!(recorded.divergent, !row_moved);
+        assert_eq!(recorded.change_id, carried.change_id);
+        assert_eq!(
+            conflicted_paths(&recorded.repo, &recorded.commit_id, 10).unwrap(),
+            (vec!["a.txt".to_owned()], 1),
+            "row moved: {row_moved}"
+        );
+        assert_eq!(
+            file_in(&recorded.repo, &recorded.commit_id, "b.txt")
+                .await
+                .as_deref(),
+            Some("b\n")
+        );
+        fx.main.set_head(Arc::clone(&recorded.repo));
+        let mut visible = BTreeSet::from([recorded.commit_id.clone()]);
+        if !row_moved {
+            visible.insert(carried.commit_id.clone());
+        }
+        assert_eq!(visible_commits(&fx, &carried.change_id).await, visible);
+
+        let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+        assert!(!again.changed, "row moved: {row_moved}");
+        assert_eq!(again.wc_commit, recorded.commit_id);
+    }
+}
+
+/// Snapshots `y` against `main`'s head, expecting `expected`, as the
+/// daemon does: commits, checks a carried commit out, and saves.
+async fn record(
+    fx: &Fixture,
+    y: &mut Repo,
+    expected: &CommitIdHex,
+) -> reef_lib::jj::SnapshotCommit {
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(expected),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.changed());
+    let committed = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    if pending.carried() {
+        pending
+            .check_out_carried(&committed.repo, &committed.commit_id)
+            .await
+            .unwrap();
+    }
+    pending.finish(&committed.op_id).await.unwrap();
+    y.set_head(Arc::clone(&committed.repo));
+    committed
 }
 
 // Issue #80: jj's tree merge decides modes and deletions; a new file over

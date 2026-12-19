@@ -50,7 +50,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0036](0036-operation-log-subscriptions.md) | Operation log subscriptions | accepted |
 | [0037](0037-presence-channel.md) | Presence channel | accepted |
 | [0038](0038-subscription-broker.md) | Subscription broker | accepted |
-| [0039](0039-carrying-edits-through-a-write.md) | Carrying edits through a write | accepted (amended by [0123](0123-adopting-a-conflicted-check-out-whose-state-was-not-saved.md)) |
+| [0039](0039-carrying-edits-through-a-write.md) | Carrying edits through a write | accepted (amended by [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md)) |
 | [0040](0040-gc-and-the-users-jj-workspaces.md) | GC and the user's jj workspaces | accepted |
 | [0041](0041-gc-on-a-timer.md) | GC on a timer | accepted |
 | [0042](0042-symbol-index.md) | Symbol index | accepted |
@@ -98,7 +98,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0084](0084-dependent-change-lifecycle.md) | Dependent change lifecycle | accepted |
 | [0085](0085-verified-human-presence.md) | Verified human presence: passkeys, pinned by policy, one touch per sign-off | accepted (amended by [0094](0094-the-pinned-web-origin.md)) |
 | [0086](0086-reviewing-from-the-web-ui.md) | Reviewing from the web UI: the proposal view's writes and their record | accepted |
-| [0087](0087-adopting-only-what-came-from-the-last-snapshot.md) | Adopting only what came from the last snapshot | accepted (amended by [0089](0089-another-clients-undo-keeps-a-workspaces-files.md), [0092](0092-a-stacked-workspace-keeps-the-change-below.md), [0123](0123-adopting-a-conflicted-check-out-whose-state-was-not-saved.md)) |
+| [0087](0087-adopting-only-what-came-from-the-last-snapshot.md) | Adopting only what came from the last snapshot | accepted (amended by [0089](0089-another-clients-undo-keeps-a-workspaces-files.md), [0092](0092-a-stacked-workspace-keeps-the-change-below.md), [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md)) |
 | [0088](0088-triage-inbox.md) | The triage inbox: one definition in the daemon, a person's mark, and presence for state that moves silently | accepted (amended by [0091](0091-watching-the-inbox.md) and [0116](0116-overlaps-in-the-inbox.md)) |
 | [0089](0089-another-clients-undo-keeps-a-workspaces-files.md) | Another client's undo keeps a workspace's files | accepted (amended by [0090](0090-reefs-import-keeps-the-commits-workspaces-use.md), [0092](0092-a-stacked-workspace-keeps-the-change-below.md)) |
 | [0090](0090-reefs-import-keeps-the-commits-workspaces-use.md) | Reef's import of git refs keeps the commits workspaces use | accepted (amended by [0092](0092-a-stacked-workspace-keeps-the-change-below.md)) |
@@ -134,4 +134,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0120](0120-instruction-webhooks.md) | Instruction webhooks: a runner the operator controls is told of a pending instruction and claims it by id | accepted |
 | [0121](0121-the-desktop-shell-on-linux.md) | The desktop shell on Linux | accepted |
 | [0122](0122-ws-create-holds-its-lease.md) | `ws create` holds its lease while the program that ran it runs | accepted |
-| [0123](0123-adopting-a-conflicted-check-out-whose-state-was-not-saved.md) | Adopting a conflicted check-out whose state was not saved | accepted |
+| [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md) | Reading back a conflicted check-out whose state was not saved | accepted |

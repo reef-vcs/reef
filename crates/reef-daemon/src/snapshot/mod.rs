@@ -863,7 +863,7 @@ impl Scheduler {
     }
 
     /// Test hook: while set, every snapshot fails to save its working-copy
-    /// state after its check-out and its row, as on a full disk (issue #92).
+    /// state, as on a full disk (issue #92).
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_finishes(&self, fail: bool) {
         self.inner.fail_finishes.store(fail, Ordering::SeqCst);
