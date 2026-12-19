@@ -417,8 +417,14 @@ impl Advise for LifecycleError {
                 "Resolve the conflicts first; landing refuses a conflicted change. Its sides, where each came from and who wrote it:",
                 ["reef", "conflict", "show", "-r", change.as_str()],
             )),
-            Self::Divergent { .. } => Some(Advice::hint(
+            Self::Divergent { change } => Some(Advice::run(
                 "Resolve the divergence first: abandon the commit you do not want with `reef abandon <commit>`.",
+                [
+                    "reef".to_owned(),
+                    "log".to_owned(),
+                    "-r".to_owned(),
+                    format!("change_id({})", reef_client::json::reverse_hex(change)),
+                ],
             )),
             Self::InReview { change, .. } => Some(Advice::run(
                 "Withdraw the proposal first, then abandon it.",

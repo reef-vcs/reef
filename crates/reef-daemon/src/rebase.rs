@@ -157,7 +157,7 @@ impl Advise for RebaseError {
                     "reef".to_owned(),
                     "log".to_owned(),
                     "-r".to_owned(),
-                    format!("change_id({change_id})"),
+                    format!("change_id({})", change_id.reverse_hex()),
                 ],
             )),
             Self::IncludesWorkingCopy { workspace, .. } => Some(Advice::run(

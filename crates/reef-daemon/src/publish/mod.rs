@@ -298,7 +298,7 @@ fn describe_push(error: &PushError, context: &Context) -> Option<Described> {
                     "reef".to_owned(),
                     "log".to_owned(),
                     "-r".to_owned(),
-                    format!("change_id({})", offending.change),
+                    format!("change_id({})", offending.change.reverse_hex()),
                 ],
             ),
         ),
