@@ -23,19 +23,19 @@ A snapshot that read a conflict back and is not carried records it in `PendingSn
 **A check-out of the commit** in every other case: long markers, a working copy with a conflict of its own, and an adopt whose merge is the view commit's tree with other files to write. jj's check-out records each conflict's marker length (`materialized_conflict_data`), which lifts both limits. It writes files that already hold the same content: each file read back, and each file of a conflict the scan read when the commit's tree has another arity or other labels. So it runs only when none of them changed on disk since the scan:
 
 - A file read back must hold, byte for byte, what the scan read.
-- A file the scan read as a conflict is compared by its stamp, taken just after the scan, as [0039](0039-carrying-edits-through-a-write.md)'s carried check-out does. A conflict cannot be compared with a file's bytes.
+- A file the scan read as a conflict is compared by its stamp, taken in `begin_snapshot` once the scan's arm is decided, as [0039](0039-carrying-edits-through-a-write.md)'s carried check-out does. A conflict cannot be compared with a file's bytes.
 
 A file that changed fails `finish` with `ChangedAfterScan`. Nothing is checked out and the state is not saved.
 
 ## Consequences
 
 - A conflicted check-out whose state was not saved keeps its conflict beside another conflict, and so does the other conflict, whichever is written with long markers. A conflict written with long markers and no other beside it is read back too.
-- Where 0123 already read back, a rewrite and a divergence behave as before. An adopt there no longer writes a file.
+- Where 0123 already read back, a rewrite and a divergence behave as before, and an adopt of a commit whose tree is the one read back no longer writes a file. An adopt whose merge is the view commit's tree, after a later write, has that write's files to put on disk: it checked out in `begin_snapshot` and now checks out in `finish`, with the comparison above. An edit of a read-back file that landed between its scan and that check-out was overwritten. It is now kept, and fails the snapshot as the next item says.
 - In the other cases the snapshot that recovers writes the conflicted files again. The content is the same unless the commit's labels differ from the ones on disk, or the workspace edited a conflict it already held: jj then writes that conflict in its own form, with the edit. jj's write of a file is not atomic, so a crash during it can leave a conflicted file short. Its content is the commit's.
 - In those cases a snapshot can fail with `ChangedAfterScan` after its commit and its row are written. The working copy stays stale, as after any failed save, and the next snapshot scans again. An edit of a file the scan read as a conflict is then parsed into that conflict. An edit of a file read back is the workspace's own and stays text, as 0123 says of any edit of the markers: when it leaves markers in the file, the change loses that conflict and keeps the text. A reset would keep the conflict but cannot record its marker length.
 - `PendingSnapshot::updated_files` is zero for an adopt after a read-back, because `finish` updates the working copy.
 - An edit of a conflicted file between the scan and its stamp is still missed by the check-out, as in [0039](0039-carrying-edits-through-a-write.md). So is any edit between the comparison and jj's write of that file.
-- An adopt whose merge is the view commit's tree still writes the files the rewrite changed with no check, as that arm always has.
+- An adopt whose merge is the view commit's tree still writes the files the rewrite changed with no check, as that arm always has. That includes a file where the rewrite brings a new conflict.
 - A carried snapshot that read a conflict back stores the tree it read back as the base of its next merge when its check-out fails (`SnapshotPlan::carried`), as before. A resolution the workspace then makes on disk is taken. A resolution a later write makes meets the markers on disk as an edit, and the path becomes a nested conflict. Storing the scanned tree fixes the second and breaks the first. The base needs both trees ([#574](https://github.com/reef-vcs/reef/issues/574)).
 
 ## Alternatives considered
