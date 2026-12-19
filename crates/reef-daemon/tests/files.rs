@@ -1532,6 +1532,69 @@ async fn unsaved_conflicted_carry_beside_an_edit_keeps_its_conflict() {
     daemon.stop().await;
 }
 
+// Issue #571: the same beside a conflict the workspace already holds, its
+// state saved, written with long markers: the snapshot keeps both
+// conflicts, and so does the one after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsaved_conflicted_carry_beside_a_saved_conflict_keeps_both() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let w = create(client, &repo, "w@test", None).await;
+    write(&w, "a.txt", "one\n");
+    write(&w, "x.txt", "1\n");
+    snapshot(client, &repo, &w).await;
+    let edit = |path: &str, contents: &str| {
+        let request = rewrite(&repo, Some(&w), "@", vec![content(path, contents)]);
+        let client = client.clone();
+        async move { client.edit_files(request).await.unwrap() }
+    };
+    // Sides with lines that look like markers: jj writes longer ones.
+    at_follow_hold(&daemon, edit("x.txt", "2\n-------\n+++++++\n2b\n"), || {
+        write(&w, "x.txt", "3\n-------\n+++++++\n3b\n");
+    })
+    .await;
+    at_follow_hold(&daemon, edit("a.txt", "two\n"), || {
+        write(&w, "a.txt", "three\n");
+        scheduler.fail_finishes(true);
+    })
+    .await;
+    scheduler.fail_finishes(false);
+    let carried = get(client, &repo, &w).await;
+    write(&w, "b.txt", "b\n");
+
+    snapshot(client, &repo, &w).await;
+    let row = get(client, &repo, &w).await;
+    assert_ne!(row.commit_id, carried.commit_id);
+    assert!(!row.divergent, "{row:?}");
+    let conflicted_paths = async || {
+        client
+            .get_status(v1::GetStatusRequest {
+                workspace: w.id.clone(),
+                skip_snapshot: true,
+                ..v1::GetStatusRequest::default()
+            })
+            .await
+            .unwrap()
+            .workspace_status
+            .unwrap()
+            .conflicted_paths
+    };
+    assert_eq!(conflicted_paths().await, ["a.txt", "x.txt"]);
+    for path in ["a.txt", "x.txt"] {
+        assert_eq!(
+            file(client, &repo, &row.commit_id, path).await,
+            file(client, &repo, &carried.commit_id, path).await,
+            "{path}"
+        );
+    }
+
+    snapshot(client, &repo, &w).await;
+    assert_eq!(get(client, &repo, &w).await.commit_id, row.commit_id);
+    assert_eq!(conflicted_paths().await, ["a.txt", "x.txt"]);
+    daemon.stop().await;
+}
+
 /// A workspace whose carried follow is a conflict at `a.txt` that is
 /// checked out and committed, with its row moved, but whose working-copy
 /// state was not saved; returns it and its row.

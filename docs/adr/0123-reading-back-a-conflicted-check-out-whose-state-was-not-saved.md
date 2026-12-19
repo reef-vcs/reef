@@ -4,6 +4,7 @@
 - Date: 2026-12-18
 - Ticket: [#92](https://github.com/reef-vcs/reef/issues/92)
 - Amends: [0039](0039-carrying-edits-through-a-write.md) (a crash after the carried check-out), [0087](0087-adopting-only-what-came-from-the-last-snapshot.md) (decision 5)
+- Amended by: [0124](0124-checking-out-a-conflict-read-back.md) (long markers and a working copy with a conflict of its own are read back too, by a check-out where the reset is not right; the adopt arm records in `finish`)
 
 ## Context
 
