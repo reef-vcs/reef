@@ -19,14 +19,15 @@
 // (#382, #569). A workspace's files are those of the commit it last
 // snapshotted. Another commit can be its working-copy commit before its
 // next snapshot: an import of git refs, a `jj` command at the root or
-// another request moved it. When that snapshot will not follow the move, as
-// when someone moved a git branch on the workspace's change, or on the
-// change below, back to an earlier commit, the commit the workspace is on
-// does not hold its files. DescribeChange, AbandonChange, TransitionChange,
+// another request moved it. When that commit has other files and the
+// snapshot will not follow the move, as when someone moved a git branch on
+// the workspace's change, or on the change below, back to an earlier
+// commit, the commit the workspace is on does not hold its files. DescribeChange, AbandonChange, TransitionChange,
 // FileService.EditFiles, GitService.PublishChange, LandingService.LandChange
 // and PolicyService.EvaluatePolicy (with `stack`) refuse to act on that
 // commit, whichever workspace or revision the request names, and record
-// nothing beyond their import of git refs: FAILED_PRECONDITION with reason
+// nothing beyond the snapshots they take first and their import of git
+// refs: FAILED_PRECONDITION with reason
 // WORKING_COPY_MOVED (metadata `workspace_id`, the workspace that was
 // moved; `previous_commit_id`, its last snapshot; `commit_id`, the commit
 // it is on). A snapshot (`reef status`) then keeps the workspace's files in

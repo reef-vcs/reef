@@ -2248,22 +2248,27 @@ pub async fn moved_by_reef(
     Ok(followed.is_some())
 }
 
-/// Whether the commit `repo`'s view has for workspace `workspace` came
-/// from `from`, the commit the workspace last snapshotted: the operations
-/// since moved it there by decisions about `from` (Reef's own writes,
-/// another jj client's or an import's rewrite of it, ADR 0092), not by an
-/// abandon, an undo, or a git branch deleted or moved back. It is the rule
-/// by which the next snapshot of a workspace with no edits checks the
-/// view's commit out, and otherwise diverges. A write asks it before it
-/// acts on the view's commit, which otherwise does not hold the workspace's
-/// files (#569).
-pub async fn came_from_snapshot(
+/// Whether the commit `repo`'s view has for workspace `workspace` holds
+/// the files of `from`, the commit the workspace last snapshotted: it has
+/// `from`'s tree, or the operations since moved the workspace to it by
+/// decisions about `from` (ADR 0092). The next snapshot of the workspace,
+/// with no edits since, then checks the view's commit out; otherwise it
+/// diverges and keeps the files in a new commit. A write asks before it
+/// acts on the view's commit (#569).
+pub async fn holds_snapshot(
     repo: &ReadonlyRepo,
     workspace: &str,
     from: &CommitIdHex,
 ) -> Result<bool, SnapshotError> {
-    let from = commit_id(repo, from)?;
-    came_from(repo, WorkspaceName::new(workspace), &from).await
+    let name = WorkspaceName::new(workspace);
+    let from = commit_by_hex(repo, from).await?;
+    if let Some(now) = repo.view().get_wc_commit_id(name) {
+        let now = repo.store().get_commit_async(now).await?;
+        if now.tree_ids() == from.tree_ids() {
+            return Ok(true);
+        }
+    }
+    came_from(repo, name, from.id()).await
 }
 
 /// Whether workspace `mover`'s working-copy commit after `op` is in the

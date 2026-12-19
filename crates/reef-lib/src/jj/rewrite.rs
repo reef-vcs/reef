@@ -100,10 +100,8 @@ pub enum RewriteError {
     #[error("commit {0} is hidden; rewriting it would make it visible again")]
     Hidden(CommitIdHex),
     /// The commit a write would act on is the working-copy commit of a
-    /// Reef workspace that was moved there from its last snapshot by a
-    /// move its next snapshot does not follow (#382, #569,
-    /// [`super::snapshot::came_from_snapshot`]), so the commit does not
-    /// hold the workspace's files.
+    /// Reef workspace, and does not hold the files of the workspace's last
+    /// snapshot (#382, #569, [`super::snapshot::holds_snapshot`]).
     #[error("workspace {workspace} was moved from its last snapshot {from} to {to}")]
     WorkingCopyMoved {
         /// The Reef workspace's id.

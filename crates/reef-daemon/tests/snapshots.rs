@@ -1613,6 +1613,64 @@ async fn a_describe_by_change_id_after_a_git_amend_describes_the_amended_commit(
     assert_eq!(only.commit_id, described.commit_id);
 }
 
+// Issue #569: a branch moved back to a commit with the workspace's files,
+// here the snapshot before a describe, moves the workspace to a commit
+// that holds them. A write on it is not refused, and the next snapshot
+// stays on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_by_change_id_of_a_workspace_moved_back_to_the_same_files_describes_it() {
+    let (daemon, repo) = colocated_fixture().await;
+    let ws = create(&daemon, &repo, None).await;
+    let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
+    write(&ws, "w/one.txt", "one\n");
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let snapshot = inspect(&daemon, &repo, &ws).await.commit_id;
+    let described = daemon
+        .client
+        .describe_change(describe_at(&ws))
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    git(&repo.root, &[], &["branch", "review", &described.commit_id]);
+    reefs_import(&daemon, &repo).await;
+    git(&repo.root, &[], &["branch", "-f", "review", &snapshot]);
+    reefs_import(&daemon, &repo).await;
+    let now =
+        reef_lib::jj::view_wc_commit(open(&repo.root).await.head(), &format!("reef-{}", ws.id));
+    assert_eq!(
+        now.as_ref().map(CommitIdHex::as_str),
+        Some(snapshot.as_str()),
+        "the import moved the workspace back to its snapshot"
+    );
+
+    let again = daemon
+        .client
+        .describe_change(reef_api::v1::DescribeChangeRequest {
+            revision: ws.change_id.clone(),
+            description: "described again".to_owned(),
+            ..describe_at(&ws)
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(again.description.trim_end(), "described again");
+    assert!(tree_has(&repo.root, &again.commit_id, "w/one.txt").await);
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let row = inspect(&daemon, &repo, &ws).await;
+    assert_eq!(row.commit_id, again.commit_id);
+    assert!(!row.divergent, "the change has not diverged");
+}
+
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,
 /// are on disk and in its commit, which is marked divergent.
 async fn assert_keeps(daemon: &TestDaemon, repo: &SyntheticRepo, ws: &Workspace, more: &[&str]) {

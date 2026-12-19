@@ -1123,8 +1123,8 @@ pub struct CommitHold(
     #[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedRwLockWriteGuard<()>,
 );
 
-/// Holds every request after the snapshot it takes first; see
-/// [`Scheduler::hold_reads`].
+/// Holds every request after its read snapshot
+/// (`Manager::snapshot_for_read`); see [`Scheduler::hold_reads`].
 #[cfg(any(test, feature = "testing"))]
 #[must_use = "dropping the guard lets the held requests go on at once"]
 #[derive(Debug)]

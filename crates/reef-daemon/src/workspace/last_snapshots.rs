@@ -5,11 +5,12 @@
 //! files are that commit's. The view can put the workspace on another
 //! commit before its next snapshot: Reef's import of git refs, a `jj`
 //! command at the root, or another request's write moved it. The next
-//! snapshot checks that commit out when the move was a decision about the
-//! row's commit, and otherwise diverges and keeps the files in a new commit
-//! ([`reef_lib::jj::snapshot::came_from_snapshot`]). Until it runs, a write
-//! on the view's commit after a move of the second kind would act on a
-//! commit without the workspace's files.
+//! snapshot checks that commit out when it has the row's commit's tree or
+//! the move was a decision about the row's commit, and otherwise diverges
+//! and keeps the files in a new commit
+//! ([`reef_lib::jj::snapshot::holds_snapshot`]). Until it runs, a write on
+//! the view's commit after a move of the second kind would act on a commit
+//! without the workspace's files.
 
 use reef_lib::error::ErrorChain;
 use reef_lib::jj::rewrite::RewriteError;
@@ -60,8 +61,8 @@ pub(crate) async fn refresh_for_write(
 impl LastSnapshots {
     /// Refuses a write on `commit` with [`RewriteError::WorkingCopyMoved`]
     /// when `repo`'s view has a workspace on it whose row names another
-    /// commit, and the workspace's next snapshot would not follow the move
-    /// between the two. A check that cannot read the move refuses too.
+    /// commit, and `commit` does not hold that commit's files. A check that
+    /// cannot read refuses too.
     pub(crate) async fn refuse_moved(
         &self,
         repo: &ReadonlyRepo,
@@ -73,7 +74,7 @@ impl LastSnapshots {
             {
                 continue;
             }
-            let followed = reef_lib::jj::snapshot::came_from_snapshot(repo, &name, last)
+            let holds = reef_lib::jj::snapshot::holds_snapshot(repo, &name, last)
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(
@@ -83,7 +84,7 @@ impl LastSnapshots {
                     );
                 })
                 .unwrap_or(false);
-            if !followed {
+            if !holds {
                 return Err(RewriteError::WorkingCopyMoved {
                     workspace: id.as_hex(),
                     from: last.clone(),

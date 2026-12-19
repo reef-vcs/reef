@@ -954,7 +954,7 @@ fn rewrite_advice(error: &RewriteError) -> Option<Advice> {
             to,
         } => Some(Advice::run(
             format!(
-                "Nothing was written beyond an import of git refs. Workspace {workspace} was moved from {from}, its last snapshot, to {to}, a commit that was not made from it and can lack its files: someone moved a git branch on its change, or on the change below, back to an earlier commit, or changed it with `jj`. The files are still on disk. Run `reef status --workspace {workspace}` to snapshot them into a new commit of the change. If the change then has two commits, a describe of `@` works on the workspace's, and a publish, proposal or landing refuses until one is abandoned: `reef abandon {to}` drops the commit without the files."
+                "Nothing was written beyond this request's own snapshot and import of git refs. Workspace {workspace} was moved from {from}, its last snapshot, to {to}, a commit without that snapshot's files: someone moved a git branch on its change, or on the change below, back to an earlier commit, or changed it with `jj`. The files are still on disk. Run `reef status --workspace {workspace}` to snapshot them into a new commit of the change. If the change then has two commits, a describe of `@` works on the workspace's, and a publish, proposal or landing refuses until one is abandoned: `reef abandon {to}` drops the commit without the files."
             ),
             ["reef", "status", "--workspace", workspace.as_str()],
         )),
