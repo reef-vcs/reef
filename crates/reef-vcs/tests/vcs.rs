@@ -7123,7 +7123,7 @@ async fn comment_show_prints_the_webhook() {
     );
 
     // Waiting after an attempt answered 503.
-    reef_daemon::testing::webhooks::make_due(state);
+    reef_daemon::testing::webhooks::make_due(state).await;
     wait_delivery(&daemon, &waiting, "attempt 503", |row| {
         row.attempts == 1 && row.last_status == Some(503)
     })
@@ -7138,7 +7138,7 @@ async fn comment_show_prints_the_webhook() {
     // Sent.
     runner.set_status(200);
     let sent = add_and_confirm(&daemon, &dir, "sent").await;
-    reef_daemon::testing::webhooks::make_due(state);
+    reef_daemon::testing::webhooks::make_due(state).await;
     wait_delivery(&daemon, &sent, "sent", |row| row.state == "sent").await;
     let shown = stdout(&run_in(&daemon, &dir, &["-o", "text", "comment", "show", &sent]).await);
     assert!(
@@ -7163,14 +7163,14 @@ async fn comment_show_prints_the_webhook() {
     // Gave up after seven attempts.
     runner.set_status(500);
     let gave_up = add_and_confirm(&daemon, &dir, "gave up").await;
-    reef_daemon::testing::webhooks::make_due(state);
+    reef_daemon::testing::webhooks::make_due(state).await;
     for attempt in 1..=7_u32 {
         wait_delivery(&daemon, &gave_up, "seven attempts", |row| {
             row.attempts == attempt
         })
         .await;
         if attempt < 7 {
-            reef_daemon::testing::webhooks::make_due(state);
+            reef_daemon::testing::webhooks::make_due(state).await;
         }
     }
     wait_delivery(&daemon, &gave_up, "gave up", |row| row.state == "gave_up").await;

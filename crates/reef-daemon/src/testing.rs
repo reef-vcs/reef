@@ -402,10 +402,14 @@ pub mod webhooks {
         state.webhooks.wake();
     }
 
-    /// Makes every waiting row due now and wakes the sender: retries are
-    /// driven by this, never by sleeping out the schedule.
-    pub fn make_due(state: &Arc<AppState>) {
-        if let Err(error) = state.db.make_webhook_deliveries_due() {
+    /// Makes every waiting row due now and wakes the sender, once any
+    /// attempt in flight has finished.
+    pub async fn make_due(state: &Arc<AppState>) {
+        let made = state
+            .webhooks
+            .between_attempts(|| state.db.make_webhook_deliveries_due())
+            .await;
+        if let Err(error) = made {
             tracing::warn!(error = %reef_lib::error::ErrorChain(&error), "cannot make webhook deliveries due");
         }
         state.webhooks.wake();
