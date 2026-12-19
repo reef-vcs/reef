@@ -74,9 +74,10 @@ service LandingService {
   //
   // A change waiting for evidence the automatic service asked executors for
   // (R3.45, AUTOMATIC_STATE_WAITING) is judged once that evidence is in:
-  // the call waits for it first, within `wait_ms`, and when the wait ends
-  // with the jobs still open it returns `waiting` and no `landing`, having
-  // recorded nothing.
+  // the call waits for it first, within `wait_ms`. When the wait ends with
+  // the jobs still open, the gate judges it anyway, so evidence added since
+  // the jobs were asked for counts (#467); if the gate refuses it, the call
+  // returns `waiting` and no `landing`, having recorded nothing.
   //
   // Errors: the revision reasons of ChangeService for `revision`;
   // EXPECTED_COMMIT_MISMATCH; WORKING_COPY_MOVED (as ChangeService
@@ -670,8 +671,8 @@ message LandChangeResponse {
   // The landings of the other changes of its stack, bottom first (R3.10).
   repeated Landing stack = 6;
   // Set, with no `landing`, when the change still waits for the evidence
-  // the automatic service asked executors for as the wait ends (R3.45): it
-  // was not judged, and nothing was recorded.
+  // the automatic service asked executors for as the wait ends (R3.45): the
+  // gate refused it, and nothing was recorded.
   AutomaticStatus waiting = 7;
 }
 

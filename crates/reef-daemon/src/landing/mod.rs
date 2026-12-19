@@ -1641,7 +1641,7 @@ pub enum Landed {
     /// The gate judged it: the landing, as the wait left it.
     Judged(Box<LandOutcome>),
     /// It still waits for evidence the automatic service asked for (R3.45):
-    /// nothing was judged or recorded.
+    /// the gate refused it, and nothing was recorded.
     Waiting {
         /// Its automatic status.
         status: Box<AutomaticStatus>,
