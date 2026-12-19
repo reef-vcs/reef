@@ -1406,6 +1406,7 @@ async fn commit(
                 }
                 planned => planned?,
             };
+            last.refuse_moved(&repo, &planned.commit_id).await?;
             meta.description = format!(
                 "{}{} onto {}",
                 oplog::REBASE_PREFIX,
