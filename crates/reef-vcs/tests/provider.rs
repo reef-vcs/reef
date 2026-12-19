@@ -1416,6 +1416,9 @@ async fn a_name_starts_again_on_its_kept_change() {
 #[tokio::test(flavor = "multi_thread")]
 async fn create_is_held_while_its_caller_runs() {
     let (daemon, repo) = daemon().await;
+    // A loaded host can fail to watch the workspace (#570); the hold must
+    // not depend on the watcher.
+    daemon.handle.state().manager.scheduler().refuse_watches();
     let _followers = Followers::of(&daemon);
     let root = repo.root.clone();
     let mut agent = Hook::run(
