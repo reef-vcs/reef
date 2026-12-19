@@ -66,9 +66,6 @@ pub enum ImportRefsError {
     /// The operation could not be committed.
     #[error("failed to commit the import operation")]
     Commit(#[from] TransactionCommitError),
-    /// How the import moved a Reef workspace could not be read.
-    #[error("failed to read how the import moved a workspace")]
-    Moved(#[source] Box<super::snapshot::SnapshotError>),
 }
 
 impl Classify for ImportRefsError {
@@ -80,7 +77,6 @@ impl Classify for ImportRefsError {
             Self::Import(error) => classify_by_source(error),
             Self::Backend(error) => classify_by_source(error),
             Self::Commit(error) => classify_by_source(error),
-            Self::Moved(error) => classify_by_source(error),
         }
     }
 }
@@ -157,9 +153,18 @@ impl Repo {
             if !name.as_str().starts_with(REEF_WORKSPACE_PREFIX) {
                 continue;
             }
+            // The import is committed: a check that cannot read lists the
+            // workspace rather than fail the import.
             let followed = super::snapshot::rewrote(&self.repo, &[import], from, to)
                 .await
-                .map_err(|error| ImportRefsError::Moved(Box::new(error)))?;
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        workspace_id = name.as_str().trim_start_matches(REEF_WORKSPACE_PREFIX),
+                        error = %crate::error::ErrorChain(error),
+                        "cannot read whether the import's move of a workspace is followed; counting it as not"
+                    );
+                })
+                .unwrap_or(false);
             if !followed {
                 moved_unmade.push(MovedWorkingCopy {
                     workspace: name.as_str().to_owned(),

@@ -25,9 +25,9 @@
 // records nothing beyond the import (#382): FAILED_PRECONDITION with
 // reason WORKING_COPY_MOVED (metadata `workspace_id`, `previous_commit_id`,
 // `commit_id`). A snapshot (`reef status`) then keeps the workspace's files
-// in a new commit of the change. While the branch keeps the earlier commit
-// visible, the change is divergent: DescribeChange acts on the commit `@`
-// names, and the others refuse with CHANGE_DIVERGENT.
+// in a new commit of the change, which is divergent until one of its
+// commits is abandoned: DescribeChange acts on the commit `@` names, and
+// the others refuse with CHANGE_DIVERGENT.
 // `at_operation` is an operation id or unique prefix of lowercase hex: the
 // read answers from that operation's view; empty means the current head.
 // A commit created after that operation, named by commit id, resolves as
