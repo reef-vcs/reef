@@ -1533,11 +1533,7 @@ async fn resolve(
             .as_ref()
             .map(|record| record.owner.clone())
     });
-    crate::workspace::refresh_for_resolve(
-        head,
-        &crate::workspace::import_meta(workspace, agent.as_deref()),
-    )
-    .await?;
+    crate::workspace::refresh_for_write(head, workspace, agent.as_deref()).await?;
     let repo = head.repo.readonly();
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let scope = RevsetScope {

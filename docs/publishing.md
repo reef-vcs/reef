@@ -55,7 +55,7 @@ The change's commit and every ancestor no branch of the remote has: what jj's CL
 | `RANGE_TOO_LARGE` | more than 1,000 commits | the remote has almost none of the history: push trunk to it once with git |
 | `IMMUTABLE_REVISION`, `HIDDEN_REVISION` | the change is trunk's, or gone | |
 
-Your own workspace's working copy is snapshotted first and may be published. Not checked: jj CLI's `git.private-commits` and `git.sign-on-push`, which Reef's settings do not have.
+Your own workspace's working copy is snapshotted first and may be published. If the import of git refs that follows that snapshot moves your workspace, as when someone moved a git branch on your change back to an earlier snapshot of it, the publish refuses with `WORKING_COPY_MOVED` and describes and pushes nothing (#382). Publish again: the snapshot then runs after the import and keeps your files in a new commit of the change. While the moved branch keeps the earlier snapshot visible, the change has two commits, and the publish refuses with `CHANGE_DIVERGENT` until one is abandoned. Not checked: jj CLI's `git.private-commits` and `git.sign-on-push`, which Reef's settings do not have.
 
 ## Updates, the lease and `--force`
 

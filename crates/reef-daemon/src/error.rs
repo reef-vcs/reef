@@ -539,6 +539,18 @@ fn rewrite_reason(error: &RewriteError) -> Option<(&'static str, BTreeMap<String
             meta(&[("commit_id", commit_id.to_string()), ("head", head.clone())]),
         ),
         RewriteError::Hidden(id) => (reason::HIDDEN_REVISION, commit(id)),
+        RewriteError::WorkingCopyMoved {
+            workspace,
+            from,
+            to,
+        } => (
+            reason::WORKING_COPY_MOVED,
+            meta(&[
+                ("workspace_id", workspace.clone()),
+                ("previous_commit_id", from.to_string()),
+                ("commit_id", to.to_string()),
+            ]),
+        ),
         RewriteError::SignoffWithoutDescription => {
             (reason::SIGNOFF_WITHOUT_DESCRIPTION, BTreeMap::new())
         }
@@ -935,6 +947,16 @@ fn rewrite_advice(error: &RewriteError) -> Option<Advice> {
         )),
         RewriteError::Immutable(_) => Some(Advice::hint(
             "Trunk and tags are immutable; rewrite a change on top of them instead.",
+        )),
+        RewriteError::WorkingCopyMoved {
+            workspace,
+            from,
+            to,
+        } => Some(Advice::run(
+            format!(
+                "Nothing was written. Importing git refs moved the workspace from {from} to {to}: a git branch on its change was moved or rewritten, and if it went back to an earlier snapshot, that commit lacks your later files. They are still on disk. Run the command again: it snapshots the workspace first and acts on the commit that holds them. `reef status` shows that commit, and whether the change now has two."
+            ),
+            ["reef", "status", "--workspace", workspace.as_str()],
         )),
         RewriteError::Landed { head, .. } => Some(Advice::run(
             format!(

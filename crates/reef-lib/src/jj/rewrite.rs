@@ -99,6 +99,19 @@ pub enum RewriteError {
     /// The commit is not visible at head; rewriting it would bring it back.
     #[error("commit {0} is hidden; rewriting it would make it visible again")]
     Hidden(CommitIdHex),
+    /// The write's own import of git refs moved the working-copy commit
+    /// of the workspace it was sent from, after the workspace was
+    /// snapshotted for it (#382): `@` would name a commit that may not
+    /// hold the workspace's files.
+    #[error("importing git refs moved workspace {workspace} from {from} to {to}")]
+    WorkingCopyMoved {
+        /// The Reef workspace's id.
+        workspace: String,
+        /// Its working-copy commit before the import.
+        from: CommitIdHex,
+        /// Its working-copy commit after it.
+        to: CommitIdHex,
+    },
     /// A description with a NUL.
     #[error("a description cannot contain a NUL")]
     InvalidDescription,
@@ -129,6 +142,7 @@ impl Classify for RewriteError {
             | Self::Immutable(_)
             | Self::Landed { .. }
             | Self::Hidden(_)
+            | Self::WorkingCopyMoved { .. }
             | Self::SignoffWithoutDescription => ErrorKind::Conflict,
             Self::Backend(error) => classify_by_source(error),
             Self::Index(error) => classify_by_source(error),

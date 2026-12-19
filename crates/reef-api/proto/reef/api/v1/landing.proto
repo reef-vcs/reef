@@ -79,7 +79,8 @@ service LandingService {
   // recorded nothing.
   //
   // Errors: the revision reasons of ChangeService for `revision`;
-  // EXPECTED_COMMIT_MISMATCH; FAILED_PRECONDITION with reason NOT_PROPOSED
+  // EXPECTED_COMMIT_MISMATCH; WORKING_COPY_MOVED (as ChangeService
+  // describes it); FAILED_PRECONDITION with reason NOT_PROPOSED
   // (metadata `change_id`, `state`; the revision or a member of its stack),
   // DEPENDENCY_LEFT_REVIEW (metadata `change_id`, `state`, `transition_id`;
   // a member below the revision declined or withdrawn at its current

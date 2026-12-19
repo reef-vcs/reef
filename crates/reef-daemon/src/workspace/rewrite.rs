@@ -52,7 +52,7 @@ use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, ReadonlyRepo, op
 use reef_lib::telemetry::elapsed_ms;
 use tracing::Instrument as _;
 
-use super::create::{import_meta, refresh_for_resolve};
+use super::create::{import_meta, refresh_for_resolve, refresh_for_write};
 use super::{Manager, ManagerError, MovedWorkspace, WorkspaceEntry, base_moves};
 use crate::db::Db;
 use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
@@ -939,7 +939,7 @@ async fn plan(
                 return Err(RevisionError::Required.into());
             }
             let expected = rewrite::parse_expected(&head.repo.readonly(), expected)?;
-            refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
+            refresh_for_write(head, workspace, agent).await?;
             let repo = head.repo.readonly();
             let target = rewrite::writable(
                 &repo,
@@ -955,7 +955,7 @@ async fn plan(
             })
         }
         Write::Land { plan, .. } => {
-            refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
+            refresh_for_write(head, workspace, agent).await?;
             let repo = head.repo.readonly();
             let mut workspaces = Vec::new();
             for member in &plan.members {
@@ -1025,7 +1025,7 @@ async fn plan(
                 return Err(RevisionError::Required.into());
             }
             let expected = rewrite::parse_expected(&head.repo.readonly(), expected)?;
-            refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
+            refresh_for_write(head, workspace, agent).await?;
             let repo = head.repo.readonly();
             let scope = scope(head, jj_name);
             let found = match target {
@@ -1101,7 +1101,7 @@ async fn plan_rebase(
         return Err(RevisionError::Required.into());
     }
     let expected = rewrite::parse_expected(&head.repo.readonly(), expected)?;
-    refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
+    refresh_for_write(head, workspace, agent).await?;
     let repo = head.repo.readonly();
     let jj_name = workspace.map(|id| id.jj_workspace_name());
     let request = rebase_request(revision, onto, *mode, expected.as_ref(), remote.as_deref());

@@ -47,7 +47,7 @@ use reef_lib::spec::SpecError;
 
 pub use base_moves::MovedWorkspace;
 pub use create::ROOT_CHECKOUT;
-pub(crate) use create::{import_meta, refresh_for_resolve};
+pub(crate) use create::{import_meta, refresh_for_resolve, refresh_for_write};
 pub use gc::JjStep;
 pub(crate) use gc::measure;
 pub use manager::Manager;

@@ -33,7 +33,8 @@ service GitService {
   // reason EXPECTED_COMMIT_MISMATCH, SNAPSHOT_FAILED (metadata
   // `workspace_id`), IMMUTABLE_REVISION (metadata `commit_id`, and `head`
   // for a commit landed on a landing destination) or HIDDEN_REVISION
-  // (metadata `commit_id`), CHANGE_EMPTY, CHANGE_CONFLICTED, CHANGE_DIVERGENT,
+  // (metadata `commit_id`), WORKING_COPY_MOVED (as ChangeService describes
+  // it), CHANGE_EMPTY, CHANGE_CONFLICTED, CHANGE_DIVERGENT,
   // CHANGE_UNDESCRIBED, COMMIT_IDENTITY_MISSING, COMMIT_AUTHOR_DEFAULT or
   // INCLUDES_WORKING_COPY (metadata `change_id`, `commit_id`, and
   // `workspace` for the last), RANGE_TOO_LARGE (metadata `count`),

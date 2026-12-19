@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt as _;
 use reef_lib::error::ErrorChain;
 use reef_lib::jj::revset::{self, RevsetScope};
+use reef_lib::jj::rewrite::RewriteError;
 use reef_lib::jj::{
     ChangeSummary, CommitIdHex, CreateWorkspaceError, MaterializeError, OpKind, OpMeta, Repo,
     StartPoint,
@@ -739,6 +740,15 @@ pub(crate) async fn refresh_for_resolve(
     import: &OpMeta,
 ) -> Result<(), ManagerError> {
     head.reload().await?;
+    import_refs(head, import).await
+}
+
+/// In a colocated repository, imports git refs into `head` as it is,
+/// recorded with `import`.
+async fn import_refs(
+    head: &mut crate::repo::RepoHead,
+    import: &OpMeta,
+) -> Result<(), ManagerError> {
     if head.colocated {
         let begun = Instant::now();
         let imported = head.repo.import_git_refs(import).await?;
@@ -749,6 +759,41 @@ pub(crate) async fn refresh_for_resolve(
         );
     }
     Ok(())
+}
+
+/// [`refresh_for_resolve`] for a write sent from `workspace`, before it
+/// resolves revisions in that workspace's scope. The write's service
+/// snapshotted the workspace already, so `@` names the commit holding its
+/// files, unless this import moves the workspace: someone moved or
+/// rewrote, with git, a branch on its change. Moved back to an earlier
+/// snapshot, `@` would name a commit without the later files (#382). The
+/// write then refuses with [`RewriteError::WorkingCopyMoved`], and sent
+/// again, its snapshot runs after the import and settles where the
+/// workspace's files are.
+pub(crate) async fn refresh_for_write(
+    head: &mut crate::repo::RepoHead,
+    workspace: Option<WorkspaceId>,
+    agent: Option<&str>,
+) -> Result<(), ManagerError> {
+    let name = workspace.map(|id| id.jj_workspace_name());
+    let wc_commit = |head: &crate::repo::RepoHead| {
+        let name = name.as_deref()?;
+        reef_lib::jj::view_wc_commit(head.repo.head(), name)
+    };
+    head.reload().await?;
+    let before = wc_commit(head);
+    import_refs(head, &import_meta(workspace, agent)).await?;
+    match (workspace, before, wc_commit(head)) {
+        (Some(workspace), Some(from), Some(to)) if from != to => {
+            Err(RewriteError::WorkingCopyMoved {
+                workspace: workspace.as_hex(),
+                from,
+                to,
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What a create's default start (R1.31) reports as `CreateResponse.start` when

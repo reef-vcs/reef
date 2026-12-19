@@ -15,6 +15,17 @@
 // Writes also refuse what landed on a landing destination (a bookmark a
 // landing landed on, or is queued to land on), as on `trunk()`, though
 // `immutable()` leaves it out: IMMUTABLE_REVISION with metadata `head`.
+// A write sent from a workspace, in a repository colocated with git,
+// imports git refs after it snapshots the workspace and before it
+// resolves its revisions. When that import moves the workspace's
+// working-copy commit, as when someone moved a git branch on its change
+// back to an earlier snapshot, the write refuses and writes nothing
+// (#382): FAILED_PRECONDITION with reason WORKING_COPY_MOVED (metadata
+// `workspace_id`, `previous_commit_id`, `commit_id`). Sent again, it
+// snapshots the workspace after that import and acts on the commit that
+// holds its files. DescribeChange, AbandonChange, TransitionChange,
+// RebaseChange, FileService.EditFiles, GitService.PublishChange and
+// LandingService.LandChange refuse so.
 // `at_operation` is an operation id or unique prefix of lowercase hex: the
 // read answers from that operation's view; empty means the current head.
 // A commit created after that operation, named by commit id, resolves as
