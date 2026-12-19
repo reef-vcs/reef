@@ -99,16 +99,18 @@ pub enum RewriteError {
     /// The commit is not visible at head; rewriting it would bring it back.
     #[error("commit {0} is hidden; rewriting it would make it visible again")]
     Hidden(CommitIdHex),
-    /// Importing git refs for a write moved the workspace it was sent
-    /// from by a rewrite its next snapshot does not follow (#382), so `@`
-    /// would name a commit without the workspace's later files.
-    #[error("importing git refs moved workspace {workspace} from {from} to {to}")]
+    /// The commit a write would act on is the working-copy commit of a
+    /// Reef workspace that was moved there from its last snapshot by a
+    /// move its next snapshot does not follow (#382, #569,
+    /// [`super::snapshot::came_from_snapshot`]), so the commit does not
+    /// hold the workspace's files.
+    #[error("workspace {workspace} was moved from its last snapshot {from} to {to}")]
     WorkingCopyMoved {
         /// The Reef workspace's id.
         workspace: String,
-        /// Its working-copy commit before the import.
+        /// The commit it last snapshotted.
         from: CommitIdHex,
-        /// Its working-copy commit after it.
+        /// Its working-copy commit now.
         to: CommitIdHex,
     },
     /// A description with a NUL.

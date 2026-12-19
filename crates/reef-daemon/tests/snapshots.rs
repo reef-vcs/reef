@@ -1222,9 +1222,8 @@ async fn on_a_reviewed_branch() -> (
     (daemon, repo, ws, hold, [first, last])
 }
 
-/// Asserts that `error` refused a write from `ws` because the write's
-/// import of git refs moved the workspace from `last` to `first`, and
-/// that nothing described `first`.
+/// Asserts that `error` refused a write because `ws` was moved from `last`,
+/// its last snapshot, to `first`, and that nothing described `first`.
 async fn assert_refused_as_moved(
     daemon: &TestDaemon,
     repo: &SyntheticRepo,
@@ -1233,12 +1232,16 @@ async fn assert_refused_as_moved(
     [first, last]: &[String; 2],
 ) {
     let reef_daemon::client::ClientError::Rpc {
-        reason, metadata, ..
+        reason,
+        metadata,
+        message,
+        ..
     } = error
     else {
         panic!("{error:?}");
     };
     assert_eq!(reason, "WORKING_COPY_MOVED", "{error:?}");
+    assert!(!message.contains("reach the repository"), "{message}");
     assert_eq!(metadata.get("workspace_id"), Some(&ws.id));
     assert_eq!(metadata.get("previous_commit_id"), Some(last));
     assert_eq!(metadata.get("commit_id"), Some(first));
@@ -1470,11 +1473,11 @@ async fn a_describe_after_the_jj_clis_import_moved_its_workspace_back_describes_
 // before its write, while the write waits for the workspace's scan lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_describe_whose_workspace_moves_back_while_it_waits_to_write_describes_nothing() {
-    let (daemon, repo, ws, hold, snapshots) = on_a_reviewed_branch().await;
-    drop(hold);
+    let (daemon, repo, ws, paused, snapshots) = on_a_reviewed_branch().await;
+    drop(paused);
     let manager = std::sync::Arc::clone(&daemon.handle.state().manager);
     let entry = manager.entry(id_of(&ws)).unwrap();
-    let held = manager.scheduler().hold_reads().await;
+    let reads = manager.scheduler().hold_reads().await;
     let describe = tokio::spawn({
         let (client, request) = (daemon.client.clone(), describe_at(&ws));
         async move { client.describe_change(request).await }
@@ -1486,7 +1489,7 @@ async fn a_describe_whose_workspace_moves_back_while_it_waits_to_write_describes
     )
     .await;
     let scan = entry.scan_lock.lock().await;
-    drop(held);
+    drop(reads);
     wait_for(Duration::from_secs(30), "the describe's plan", || async {
         manager.scheduler().is_paused(id_of(&ws))
     })

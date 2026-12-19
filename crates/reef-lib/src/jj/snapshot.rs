@@ -1995,7 +1995,7 @@ struct Left {
 /// <was>`: the parent is hidden and rewritten into a child of `now`. The
 /// two write the same commits and predecessor records, so the second, which takes the parent out
 /// from under `was`, cannot be refused without the first (ADR 0092).
-pub(crate) async fn rewrote(
+async fn rewrote(
     repo: &ReadonlyRepo,
     recorders: &[&Operation],
     was: &CommitId,
@@ -2246,6 +2246,24 @@ pub async fn moved_by_reef(
     let from = commit_id(repo, from)?;
     let followed = followed(repo, WorkspaceName::new(workspace), &from, None).await?;
     Ok(followed.is_some())
+}
+
+/// Whether the commit `repo`'s view has for workspace `workspace` came
+/// from `from`, the commit the workspace last snapshotted: the operations
+/// since moved it there by decisions about `from` (Reef's own writes,
+/// another jj client's or an import's rewrite of it, ADR 0092), not by an
+/// abandon, an undo, or a git branch deleted or moved back. It is the rule
+/// by which the next snapshot of a workspace with no edits checks the
+/// view's commit out, and otherwise diverges. A write asks it before it
+/// acts on the view's commit, which otherwise does not hold the workspace's
+/// files (#569).
+pub async fn came_from_snapshot(
+    repo: &ReadonlyRepo,
+    workspace: &str,
+    from: &CommitIdHex,
+) -> Result<bool, SnapshotError> {
+    let from = commit_id(repo, from)?;
+    came_from(repo, WorkspaceName::new(workspace), &from).await
 }
 
 /// Whether workspace `mover`'s working-copy commit after `op` is in the
