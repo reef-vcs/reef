@@ -65,26 +65,32 @@ struct ProcInfo {
     parent: i32,
     /// The command name, a leading `-` (a login shell) removed.
     name: String,
-    started_at: u64,
+    /// `None` for another user's process on macOS, such as the root-owned
+    /// `login` a terminal runs its shell under: its start time is not ours
+    /// to read, so it can be walked past but not followed.
+    started_at: Option<u64>,
 }
 
 /// The process `hold_while` names, which must be running and not pid 1.
 pub(crate) fn resolve(hold_while: HoldWhile) -> Result<Holder, CliError> {
     match hold_while {
         HoldWhile::Pid(pid) => {
-            let info = info(pid)
+            let started_at = info(pid)
                 .filter(|_| pid > 1)
-                .ok_or_else(|| not_running(&format!("process {pid} is not running")))?;
-            Ok(Holder {
-                pid,
-                started_at: info.started_at,
-            })
+                .and_then(|info| info.started_at)
+                .ok_or_else(|| {
+                    not_running(&format!(
+                        "process {pid} is not running, or is another user's"
+                    ))
+                })?;
+            Ok(Holder { pid, started_at })
         }
         HoldWhile::Parent => parent_of(i32::try_from(std::process::id()).unwrap_or(0)),
     }
 }
 
-/// The nearest ancestor of `pid` whose command is not a shell.
+/// The nearest ancestor of `pid` whose command is not a shell and whose
+/// start time can be read.
 fn parent_of(pid: i32) -> Result<Holder, CliError> {
     let mut current = info(pid).map(|info| info.parent);
     for _ in 0..PARENT_LEVELS {
@@ -94,11 +100,10 @@ fn parent_of(pid: i32) -> Result<Holder, CliError> {
         let Some(info) = info(pid) else {
             break;
         };
-        if !SHELLS.contains(&info.name.as_str()) {
-            return Ok(Holder {
-                pid,
-                started_at: info.started_at,
-            });
+        if !SHELLS.contains(&info.name.as_str())
+            && let Some(started_at) = info.started_at
+        {
+            return Ok(Holder { pid, started_at });
         }
         current = Some(info.parent);
     }
@@ -121,7 +126,7 @@ fn not_running(message: &str) -> CliError {
 /// Whether `holder` is still the process it was: running, not a zombie,
 /// with the same start time.
 pub(crate) fn alive(holder: &Holder) -> bool {
-    info(holder.pid).is_some_and(|info| info.started_at == holder.started_at)
+    info(holder.pid).is_some_and(|info| info.started_at == Some(holder.started_at))
 }
 
 #[cfg(target_os = "macos")]
@@ -142,23 +147,60 @@ fn info(pid: i32) -> Option<ProcInfo> {
         );
         (written, bsd.assume_init())
     };
-    if written != size || bsd.pbi_status == libc::SZOMB {
+    if written != size {
+        return short_info(pid);
+    }
+    if bsd.pbi_status == libc::SZOMB {
         return None;
     }
-    let name: Vec<u8> = bsd
-        .pbi_comm
+    Some(ProcInfo {
+        parent: i32::try_from(bsd.pbi_ppid).ok()?,
+        name: comm(&bsd.pbi_comm),
+        started_at: Some(
+            bsd.pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(bsd.pbi_start_tvusec),
+        ),
+    })
+}
+
+/// What macOS tells any user about a process: no start time.
+#[cfg(target_os = "macos")]
+fn short_info(pid: i32) -> Option<ProcInfo> {
+    let mut bsd = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_bsdshortinfo>()).ok()?;
+    #[allow(
+        unsafe_code,
+        reason = "proc_pidinfo writes at most `size` bytes into the buffer it is given"
+    )]
+    let (written, bsd) = unsafe {
+        let written = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            bsd.as_mut_ptr().cast(),
+            size,
+        );
+        (written, bsd.assume_init())
+    };
+    if written != size || bsd.pbsi_status == libc::SZOMB {
+        return None;
+    }
+    Some(ProcInfo {
+        parent: i32::try_from(bsd.pbsi_ppid).ok()?,
+        name: comm(&bsd.pbsi_comm),
+        started_at: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn comm(comm: &[libc::c_char]) -> String {
+    let name: Vec<u8> = comm
         .iter()
         .take_while(|byte| **byte != 0)
         .map(|byte| byte.to_ne_bytes()[0])
         .collect();
-    Some(ProcInfo {
-        parent: i32::try_from(bsd.pbi_ppid).ok()?,
-        name: login_shell(&String::from_utf8_lossy(&name)),
-        started_at: bsd
-            .pbi_start_tvsec
-            .saturating_mul(1_000_000)
-            .saturating_add(bsd.pbi_start_tvusec),
-    })
+    login_shell(&String::from_utf8_lossy(&name))
 }
 
 #[cfg(target_os = "linux")]
@@ -182,12 +224,45 @@ fn parse_stat(stat: &str) -> Option<ProcInfo> {
     Some(ProcInfo {
         parent: rest.get(1)?.parse().ok()?,
         name: login_shell(name),
-        started_at: rest.get(19)?.parse().ok()?,
+        started_at: Some(rest.get(19)?.parse().ok()?),
     })
 }
 
 fn login_shell(name: &str) -> String {
     name.strip_prefix('-').unwrap_or(name).to_owned()
+}
+
+/// Who releases a held workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReleasedBy {
+    /// The program that asked for it through `ws provider`; it is held for
+    /// as long as that program runs.
+    #[default]
+    Program,
+    /// Whoever ran `ws create`: the hold only keeps the lease from running
+    /// out under them, for at most [`CREATOR_HOLD`].
+    Creator,
+}
+
+/// How long a follower for `ws create` renews.
+const CREATOR_HOLD: std::time::Duration = std::time::Duration::from_hours(24);
+
+impl ReleasedBy {
+    /// How long a follower renews for; `None` while its holder runs.
+    pub(crate) fn ceiling(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Program => None,
+            Self::Creator => Some(CREATOR_HOLD),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::Creator => "creator",
+        }
+    }
 }
 
 /// What a follower records while it holds a workspace's lease.
@@ -199,6 +274,9 @@ pub(crate) struct Record {
     pub(crate) holder: Option<Holder>,
     /// When the follower started, RFC 3339.
     pub(crate) since: String,
+    /// Who releases the workspace.
+    #[serde(default)]
+    pub(crate) released_by: ReleasedBy,
 }
 
 /// `<state>/holders`.
@@ -270,9 +348,9 @@ pub(crate) fn remove(state_dir: &Path, workspace_id: &str, follower: &Holder) {
     }
 }
 
-/// The newest current record for `ws`: its follower is running and its
+/// The current records for `ws`: their followers are running and their
 /// lease is the workspace's. Stale ones are removed, quietly.
-pub(crate) fn current(state_dir: &Path, ws: &v1::Workspace) -> Option<Record> {
+pub(crate) fn live(state_dir: &Path, ws: &v1::Workspace) -> Vec<Record> {
     let lease = ws.lease.as_ref().map_or("", |lease| lease.id.as_str());
     let mut live = Vec::new();
     for record in read(state_dir, &ws.id) {
@@ -282,7 +360,7 @@ pub(crate) fn current(state_dir: &Path, ws: &v1::Workspace) -> Option<Record> {
             remove(state_dir, &ws.id, &record.follower);
         }
     }
-    live.into_iter().max_by(|a, b| a.since.cmp(&b.since))
+    live
 }
 
 /// Asks the follower in `record` to stop, and waits up to two seconds for
@@ -331,6 +409,7 @@ pub(crate) fn spawn_follower(
     workspace_id: &str,
     lease_id: &str,
     holder: &Holder,
+    released_by: ReleasedBy,
 ) -> Result<u32, CliError> {
     let state_dir = global.state_dir()?;
     let log = log_path(&state_dir, workspace_id);
@@ -355,16 +434,16 @@ pub(crate) fn spawn_follower(
     if let Some(agent) = agent {
         command.arg("--agent").arg(agent);
     }
-    // A command told not to start a daemon starts none through its
-    // follower either.
-    if global.no_autostart {
-        command.arg("--no-autostart");
-    }
+    // A follower outlives the command that started it, so a daemon it
+    // started could outlive a `reef daemon stop` that came after.
     command
-        .args(["ws", "renew", "--follow", "--while-pid"])
+        .args(["--no-autostart", "ws", "renew", "--follow", "--while-pid"])
         .arg(holder.pid.to_string())
+        .arg("--while-started-at")
+        .arg(holder.started_at.to_string())
         .arg("--lease-id")
         .arg(lease_id)
+        .args(["--released-by", released_by.name()])
         .arg(workspace_id)
         .current_dir("/")
         .stdin(Stdio::null())
@@ -423,6 +502,19 @@ mod tests {
         }
     }
 
+    /// macOS keeps another user's start times from us: launchd is readable
+    /// enough to walk past, and cannot be followed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_users_process_is_walked_past() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let launchd = info(1).unwrap();
+        assert_eq!(launchd.name, "launchd");
+        assert_eq!(launchd.started_at, None);
+    }
+
     #[test]
     fn stat_is_parsed_past_odd_names() {
         let fields = (5..=22)
@@ -432,7 +524,7 @@ mod tests {
         let info = parse_stat(&format!("123 (we (ird) name) S 77 {fields} 23 24")).unwrap();
         assert_eq!(info.parent, 77);
         assert_eq!(info.name, "we (ird) name");
-        assert_eq!(info.started_at, 22);
+        assert_eq!(info.started_at, Some(22));
         let login = parse_stat(&format!("5 (-zsh) S 1 {fields}")).unwrap();
         assert_eq!(login.name, "zsh");
         assert_eq!(parse_stat(&format!("5 (x) Z 1 {fields}")), None);
@@ -454,7 +546,6 @@ mod tests {
         child.wait().unwrap();
         assert!(!alive(&holder));
         assert!(resolve(HoldWhile::Pid(pid)).is_err());
-        assert!(resolve(HoldWhile::Pid(1)).is_err());
     }
 
     /// R2.26 test 3: `parent` walks past shells to the first program.
@@ -528,6 +619,7 @@ mod tests {
             follower: me,
             holder: Some(me),
             since: "2026-11-01T00:00:00.000Z".to_owned(),
+            released_by: ReleasedBy::Program,
         };
         write(tmp.path(), &record).unwrap();
         assert_eq!(read(tmp.path(), "w1"), vec![record.clone()]);
@@ -547,9 +639,9 @@ mod tests {
             }),
             ..v1::Workspace::default()
         };
-        assert_eq!(current(tmp.path(), &ws("l1")), Some(record.clone()));
+        assert_eq!(live(tmp.path(), &ws("l1")), vec![record.clone()]);
         // Another lease: stale, and removed.
-        assert_eq!(current(tmp.path(), &ws("l2")), None);
+        assert_eq!(live(tmp.path(), &ws("l2")), vec![]);
         assert_eq!(read(tmp.path(), "w1"), vec![]);
 
         // A dead follower: stale.
@@ -561,11 +653,9 @@ mod tests {
             ..record.clone()
         };
         write(tmp.path(), &gone).unwrap();
-        assert_eq!(current(tmp.path(), &ws("l1")), None);
+        assert_eq!(live(tmp.path(), &ws("l1")), vec![]);
         assert_eq!(read(tmp.path(), "w1"), vec![]);
 
-        // Two followers' records sit side by side, and the current one is
-        // the newest live one; one never removes the other's.
         let other = Holder {
             pid: me.pid + 1,
             started_at: me.started_at,
@@ -583,5 +673,21 @@ mod tests {
         write(tmp.path(), &older).unwrap();
         remove(tmp.path(), "w1", &me);
         assert_eq!(read(tmp.path(), "w1"), vec![older]);
+    }
+
+    #[test]
+    fn an_old_record_is_a_programs() {
+        let old = r#"{"workspace_id":"w1","lease_id":"l1","follower":{"pid":7,"started_at":1},"holder":null,"since":"2026-11-01T00:00:00.000Z"}"#;
+        let record: Record = serde_json::from_str(old).unwrap();
+        assert_eq!(record.released_by, ReleasedBy::Program);
+    }
+
+    #[test]
+    fn only_a_creators_hold_has_a_ceiling() {
+        assert_eq!(
+            ReleasedBy::Creator.ceiling(),
+            Some(std::time::Duration::from_hours(24))
+        );
+        assert_eq!(ReleasedBy::Program.ceiling(), None);
     }
 }

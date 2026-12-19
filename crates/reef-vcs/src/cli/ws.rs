@@ -23,7 +23,7 @@ use serde::Serialize;
 use super::advice::AdviceCtx;
 use super::changes::{note_divergence, short, workspace_after};
 use super::heartbeat::{Heartbeater, heartbeats};
-use super::holder::{self, HoldWhile};
+use super::holder::{self, HoldWhile, ReleasedBy};
 use super::out::TextRender;
 use super::render::{GcReports, lease_text, now_ms, span};
 use super::repo::missing;
@@ -106,6 +106,13 @@ enum WsCommand {
         /// With --follow, stop once this process exits.
         #[arg(long, value_name = "PID", requires = "follow")]
         while_pid: Option<i32>,
+        /// With --while-pid, the start time that process had when it was
+        /// named, so a reused pid is not followed.
+        #[arg(long, value_name = "TIME", requires = "while_pid", hide = true)]
+        while_started_at: Option<u64>,
+        /// With --follow, who releases the workspace.
+        #[arg(long, value_enum, default_value_t, requires = "follow", hide = true)]
+        released_by: ReleasedBy,
     },
     /// Snapshot a workspace, then remove its directory and end its lease.
     #[command(visible_alias = "rm")]
@@ -233,8 +240,33 @@ pub(crate) struct CreateArgs {
     /// The lease length [default: the daemon's lease.default].
     #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
     lease: Option<Duration>,
+    /// Renew the lease while this process runs, for up to a day: a pid,
+    /// `parent` (the nearest program above this command that is not a
+    /// shell), or `none` [default: parent, where there is one].
+    #[arg(long, value_name = "PID|parent|none")]
+    hold_while: Option<String>,
     #[command(flatten)]
     provenance: super::provenance::SessionFlags,
+}
+
+/// What `ws create --hold-while` names.
+#[derive(Clone, Copy, Debug)]
+enum CreateHold {
+    Holder(HoldWhile),
+    Unheld,
+}
+
+impl CreateHold {
+    fn parse(text: &str) -> Result<Self, CliError> {
+        if text == "none" {
+            return Ok(Self::Unheld);
+        }
+        HoldWhile::parse(text).map(Self::Holder).ok_or_else(|| {
+            CliError::Usage(format!(
+                "--hold-while {text:?} is not a pid, `parent` or `none`"
+            ))
+        })
+    }
 }
 
 impl Args {
@@ -298,13 +330,16 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
             lease_id,
             follow: true,
             while_pid,
+            while_started_at,
+            released_by,
         } => {
             follow(
                 ctx,
                 global,
                 workspace.as_deref(),
                 lease_id.as_deref(),
-                while_pid,
+                while_pid.map(|pid| (pid, while_started_at)),
+                released_by,
             )
             .await
         }
@@ -619,15 +654,17 @@ async fn release(ctx: &Ctx, workspace: &str, no_snapshot: bool) -> Result<(), Cl
 const HOLDER_CHECK: Duration = Duration::from_secs(2);
 
 /// `reef ws renew --follow` (R2.26): renews the lease on the daemon's
-/// cadence until it is gone, the `--while-pid` process exits, or a SIGTERM
-/// or SIGINT, recording itself under `<state>/holders/` meanwhile, after
-/// its first renewal. Prints nothing on stdout; its notes go to stderr.
+/// cadence until it is gone, the `--while-pid` process exits, a SIGTERM
+/// or SIGINT, or `released_by`'s ceiling, recording itself under
+/// `<state>/holders/` meanwhile, after its first renewal. Prints nothing
+/// on stdout; its notes go to stderr.
 async fn follow(
     ctx: &Ctx,
     global: &Global,
     workspace: Option<&str>,
     lease_id: Option<&str>,
-    while_pid: Option<i32>,
+    while_pid: Option<(i32, Option<u64>)>,
+    released_by: ReleasedBy,
 ) -> Result<(), CliError> {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -635,13 +672,16 @@ async fn follow(
     let mut terminate = signal(SignalKind::terminate()).map_err(CliError::Signals)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(CliError::Signals)?;
     let holder = match while_pid {
-        Some(pid) => match holder::resolve(HoldWhile::Pid(pid)) {
-            Ok(holder) => Some(holder),
-            // Already gone: nothing to hold the lease for.
-            Err(_) => return Ok(()),
-        },
+        Some((pid, Some(started_at))) => {
+            Some(holder::Holder { pid, started_at }).filter(holder::alive)
+        }
+        Some((pid, None)) => holder::resolve(HoldWhile::Pid(pid)).ok(),
         None => None,
     };
+    // Already gone: nothing to hold the lease for.
+    if while_pid.is_some() && holder.is_none() {
+        return Ok(());
+    }
     let named = named_or_current(ctx, workspace).await?;
     // The first renewal is retried while the daemon is away (a restart,
     // a quiesce): the program that asked for the workspace was already
@@ -685,6 +725,7 @@ async fn follow(
         follower: me,
         holder,
         since: humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string(),
+        released_by,
     };
     holder::write(&state_dir, &record).map_err(|source| CliError::Io {
         op: "write",
@@ -706,9 +747,17 @@ async fn follow(
     let mut check = tokio::time::interval(HOLDER_CHECK);
     let beats = heartbeats(heartbeater);
     tokio::pin!(beats);
+    let ceiling = async {
+        match released_by.ceiling() {
+            Some(after) => tokio::time::sleep(after).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(ceiling);
     loop {
         tokio::select! {
             () = &mut beats => break,
+            () = &mut ceiling => break,
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             _ = check.tick() => {
@@ -980,7 +1029,23 @@ pub(crate) async fn create_declared(
     }
 }
 
+/// `reef ws create`.
 async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliError> {
+    let hold_while = args
+        .hold_while
+        .as_deref()
+        .map(CreateHold::parse)
+        .transpose()?;
+    let holder = match (hold_while, super::remote_mode()) {
+        (Some(CreateHold::Unheld), _) | (None, true) => None,
+        (Some(CreateHold::Holder(_)), true) => {
+            return Err(CliError::Usage(
+                "--hold-while follows a process on this machine, which a remote daemon (--remote) cannot: omit it, and renew the lease with `reef ws renew <id>`".to_owned(),
+            ));
+        }
+        (Some(CreateHold::Holder(hold_while)), false) => Some(Ok(holder::resolve(hold_while)?)),
+        (None, false) => Some(holder::resolve(HoldWhile::Parent)),
+    };
     let request = CreateWorkspaceRequest {
         owner: args.owner.unwrap_or_else(default_owner),
         purpose: args.purpose.unwrap_or_default(),
@@ -993,6 +1058,30 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
     let response = create_declared(ctx, &args.target.repo()?, request, &args.provenance).await?;
     let created = Created::from_response(&response).ok_or_else(|| missing("workspace"))?;
     note_default_start(ctx, &response.start);
+    if let Some(holder) = holder {
+        let id = &created.workspace.id;
+        let lease = response
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.lease.as_ref())
+            .ok_or_else(|| missing("lease"))?;
+        let held = holder.and_then(|holder| {
+            holder::spawn_follower(
+                global,
+                ctx.agent.as_deref(),
+                id,
+                &lease.id,
+                &holder,
+                ReleasedBy::Creator,
+            )
+        });
+        if let Err(error) = held {
+            ctx.out.note(&format!(
+                "reef: {id}'s lease is not renewed while you work ({}); run `reef ws renew {id}` before it runs out",
+                reef_error::ErrorChain(&error)
+            ));
+        }
+    }
     ctx.out.object(&created)
 }
 
@@ -1030,6 +1119,25 @@ mod tests {
         .await;
         assert_eq!(value, 7);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn hold_while_takes_none_too() {
+        assert!(matches!(CreateHold::parse("none"), Ok(CreateHold::Unheld)));
+        assert!(matches!(
+            CreateHold::parse("parent"),
+            Ok(CreateHold::Holder(HoldWhile::Parent))
+        ));
+        assert!(matches!(
+            CreateHold::parse("42"),
+            Ok(CreateHold::Holder(HoldWhile::Pid(42)))
+        ));
+        for bad in ["None", "", "12x"] {
+            assert!(
+                matches!(CreateHold::parse(bad), Err(CliError::Usage(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     /// #188 test 5: a call that finishes first is not noted.
