@@ -328,6 +328,13 @@ struct Inner {
     /// Test hook: writes waiting at the follow hold now.
     #[cfg(any(test, feature = "testing"))]
     held_follows: AtomicUsize,
+    /// Test hook: while [`Scheduler::hold_writes`]' guard holds it for
+    /// writing, every write waits between its snapshots and its write.
+    #[cfg(any(test, feature = "testing"))]
+    write_hold: Arc<tokio::sync::RwLock<()>>,
+    /// Test hook: writes waiting at the write hold now.
+    #[cfg(any(test, feature = "testing"))]
+    held_writes: AtomicUsize,
     /// Test hook: while [`Scheduler::hold_reads`]' guard holds it for
     /// writing, every request waits after the snapshot it takes first.
     #[cfg(any(test, feature = "testing"))]
@@ -481,6 +488,10 @@ impl Scheduler {
                 follow_hold: Arc::new(tokio::sync::RwLock::new(())),
                 #[cfg(any(test, feature = "testing"))]
                 held_follows: AtomicUsize::new(0),
+                #[cfg(any(test, feature = "testing"))]
+                write_hold: Arc::new(tokio::sync::RwLock::new(())),
+                #[cfg(any(test, feature = "testing"))]
+                held_writes: AtomicUsize::new(0),
                 #[cfg(any(test, feature = "testing"))]
                 read_hold: Arc::new(tokio::sync::RwLock::new(())),
                 #[cfg(any(test, feature = "testing"))]
@@ -792,6 +803,33 @@ impl Scheduler {
             self.inner.held_follows.fetch_add(1, Ordering::SeqCst);
             drop(self.inner.follow_hold.read().await);
             self.inner.held_follows.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Test hook: until the guard drops, every write through
+    /// `Manager::rewrite` waits after its snapshots (step 3) and before its
+    /// write (step 4), with its workspaces locked and no repository thread
+    /// job: another client can move a workspace in between (#577).
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn hold_writes(&self) -> WriteHold {
+        WriteHold(Arc::clone(&self.inner.write_hold).write_owned().await)
+    }
+
+    /// Test hook: how many writes wait at [`Scheduler::hold_writes`]' hold
+    /// now.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn held_writes(&self) -> usize {
+        self.inner.held_writes.load(Ordering::SeqCst)
+    }
+
+    /// Where a write waits while `Scheduler::hold_writes` (a test hook)
+    /// holds it.
+    pub(crate) async fn write_hold_point(&self) {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.inner.held_writes.fetch_add(1, Ordering::SeqCst);
+            drop(self.inner.write_hold.read().await);
+            self.inner.held_writes.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -1129,6 +1167,15 @@ pub struct CommitHold(
 #[must_use = "dropping the guard lets the held requests go on at once"]
 #[derive(Debug)]
 pub struct ReadHold(
+    #[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedRwLockWriteGuard<()>,
+);
+
+/// Holds every write between its snapshots and its write; see
+/// [`Scheduler::hold_writes`].
+#[cfg(any(test, feature = "testing"))]
+#[must_use = "dropping the guard lets the held writes write at once"]
+#[derive(Debug)]
+pub struct WriteHold(
     #[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedRwLockWriteGuard<()>,
 );
 

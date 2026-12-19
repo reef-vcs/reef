@@ -451,6 +451,7 @@ impl Manager {
         };
 
         // 4.
+        self.scheduler.write_hold_point().await;
         let target = Target {
             workspace,
             agent: op_agent,

@@ -1671,6 +1671,143 @@ async fn a_describe_by_change_id_of_a_workspace_moved_back_to_the_same_files_des
     assert!(!row.divergent, "the change has not diverged");
 }
 
+// Issue #577: after the refusal, `reef status` keeps the files in a new
+// commit of the change, which is then divergent. A proposal refuses, and
+// its `next` lists the change's commits, as a publish's refusal does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_of_a_change_left_divergent_names_a_command_listing_its_commits() {
+    let (daemon, repo, ws, _hold, _) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    assert!(inspect(&daemon, &repo, &ws).await.divergent);
+
+    let error = daemon
+        .client
+        .transition_change(reef_api::v1::TransitionChangeRequest {
+            workspace: ws.id.clone(),
+            revision: "@".to_owned(),
+            to: reef_api::v1::LifecycleState::Proposed.into(),
+            ..reef_api::v1::TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap_err();
+    let reef_daemon::client::ClientError::Rpc { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(reason, "CHANGE_DIVERGENT", "{error:?}");
+    let next = error.advice().map(|advice| advice.next).unwrap_or_default();
+    assert_eq!(
+        next,
+        ["reef", "log", "-r", &format!("change_id({})", ws.change_id)],
+        "{error:?}"
+    );
+}
+
+// Issue #577: a rebase resolves at its write, after its snapshots. A move
+// that lands in between leaves `@` on a commit without the workspace's
+// files, and the rebase refuses rather than moving that commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_whose_workspace_moves_back_after_its_snapshots_rebases_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = on_a_reviewed_branch().await;
+    let ahead = git(
+        &repo.root,
+        &[],
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "ahead"],
+    );
+    git(&repo.root, &[], &["branch", "ahead", ahead.trim()]);
+    let manager = std::sync::Arc::clone(&daemon.handle.state().manager);
+    let held = manager.scheduler().hold_writes().await;
+    let rebase = tokio::spawn({
+        let client = daemon.client.clone();
+        let request = reef_api::v1::RebaseChangeRequest {
+            workspace: ws.id.clone(),
+            revision: "@".to_owned(),
+            onto: "ahead".to_owned(),
+            skip_fetch: true,
+            ..reef_api::v1::RebaseChangeRequest::default()
+        };
+        async move { client.rebase_change(request).await }
+    });
+    wait_for(
+        Duration::from_secs(30),
+        "the rebase's snapshots",
+        || async { manager.scheduler().held_writes() == 1 },
+    )
+    .await;
+    move_branch_back(&repo.root, &snapshots);
+    jj_cli_import(&repo).await;
+    drop(held);
+
+    let error = rebase.await.unwrap().unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+}
+
+// Issue #577: a workspace created on the change, or on top of it, would
+// start on a commit without the moved workspace's files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_on_the_change_of_a_workspace_moved_back_creates_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+    let count = || {
+        daemon
+            .handle
+            .state()
+            .manager
+            .list(None, &[], None)
+            .unwrap()
+            .len()
+    };
+    let before = count();
+
+    for start in [
+        create_workspace_request::Start::Change(ws.change_id.clone()),
+        create_workspace_request::Start::NewOn(ws.change_id.clone()),
+    ] {
+        let error = daemon
+            .client
+            .create_workspace(CreateWorkspaceRequest {
+                repo: repo.id.clone(),
+                start: Some(start),
+                owner: OWNER.to_owned(),
+                ..CreateWorkspaceRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+    }
+    assert_eq!(count(), before, "no workspace was created");
+}
+
+// Issue #577: a comment on `@` without a snapshot, after another
+// request's import moved the workspace back, would be on the commit
+// without its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_on_a_workspace_moved_back_comments_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+
+    for (workspace, revision) in [(ws.id.clone(), "@"), (String::new(), ws.change_id.as_str())] {
+        let error = daemon
+            .client
+            .create_comment(reef_api::v1::CreateCommentRequest {
+                repo: repo.id.clone(),
+                workspace,
+                revision: revision.to_owned(),
+                kind: reef_api::v1::CommentKind::Note.into(),
+                text: "looks fine".to_owned(),
+                skip_snapshot: true,
+                ..reef_api::v1::CreateCommentRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+    }
+}
+
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,
 /// are on disk and in its commit, which is marked divergent.
 async fn assert_keeps(daemon: &TestDaemon, repo: &SyntheticRepo, ws: &Workspace, more: &[&str]) {
