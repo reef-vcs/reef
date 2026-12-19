@@ -37,7 +37,8 @@ service PolicyService {
   // when both `policy` and `policy_revision` are set, and POLICY_TOO_LARGE
   // (metadata `bytes`, `max`) when `policy` is over 256 KiB; a failed
   // snapshot's own error, with reason SNAPSHOT_FAILED (metadata
-  // `workspace_id`).
+  // `workspace_id`); with `stack`, WORKING_COPY_MOVED (as ChangeService
+  // describes it).
   rpc EvaluatePolicy(EvaluatePolicyRequest) returns (EvaluatePolicyResponse) {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = NO_SIDE_EFFECTS;

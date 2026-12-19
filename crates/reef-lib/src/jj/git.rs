@@ -15,7 +15,7 @@ use jj_lib::repo::{MutableRepo, Repo as _};
 use jj_lib::transaction::TransactionCommitError;
 
 use super::oplog::OpMeta;
-use super::repo::{OperationIdHex, Repo};
+use super::repo::{CommitIdHex, OperationIdHex, Repo};
 use super::workspace::REEF_WORKSPACE_PREFIX;
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -30,6 +30,23 @@ pub struct ImportRefsOutcome {
     pub abandoned_commits: usize,
     /// Git refs that could not be imported, by full name.
     pub failed_refs: Vec<String>,
+    /// The Reef workspaces the import moved to a commit it did not make
+    /// from the one they were on (#382). A git branch on a workspace's
+    /// commit moved back to an earlier commit of its change does that; a
+    /// git amend of the commit, or of the commit below it, does not.
+    pub moved_unmade: Vec<MovedWorkingCopy>,
+}
+
+/// A working copy an import of git refs moved
+/// ([`ImportRefsOutcome::moved_unmade`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedWorkingCopy {
+    /// The jj workspace's name (`reef-<id>`).
+    pub workspace: String,
+    /// Its working-copy commit before the import.
+    pub from: CommitIdHex,
+    /// Its working-copy commit after it.
+    pub to: CommitIdHex,
 }
 
 /// Failure to import git refs.
@@ -120,14 +137,33 @@ impl Repo {
                 op_id: None,
                 abandoned_commits: 0,
                 failed_refs,
+                moved_unmade: Vec::new(),
             });
         }
         tx.repo_mut().rebase_descendants().await?;
+        let before = self.repo.view().wc_commit_ids().clone();
         self.repo = meta.commit(tx).await?;
+        let import = self.repo.operation();
+        let moved_unmade = self
+            .repo
+            .view()
+            .wc_commit_ids()
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with(REEF_WORKSPACE_PREFIX))
+            .filter_map(|(name, to)| {
+                let from = before.get(name).filter(|from| *from != to)?;
+                (!super::snapshot::made_from(&[import], to, from)).then(|| MovedWorkingCopy {
+                    workspace: name.as_str().to_owned(),
+                    from: CommitIdHex::of(from),
+                    to: CommitIdHex::of(to),
+                })
+            })
+            .collect();
         Ok(ImportRefsOutcome {
             op_id: Some(OperationIdHex::of(self.repo.op_id())),
             abandoned_commits: stats.abandoned_commits.len(),
             failed_refs,
+            moved_unmade,
         })
     }
 }

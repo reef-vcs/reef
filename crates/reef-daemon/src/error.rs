@@ -954,7 +954,7 @@ fn rewrite_advice(error: &RewriteError) -> Option<Advice> {
             to,
         } => Some(Advice::run(
             format!(
-                "Nothing was written. Importing git refs moved the workspace from {from} to {to}: a git branch on its change was moved or rewritten, and if it went back to an earlier snapshot, that commit lacks your later files. They are still on disk. Run the command again: it snapshots the workspace first and acts on the commit that holds them. `reef status` shows that commit, and whether the change now has two."
+                "Nothing was written. Importing git refs moved the workspace from {from} to {to}, a commit not made from it: someone moved a git branch on its change, as back to an earlier snapshot, which lacks your later files. They are still on disk. Run `reef status` to snapshot them into a commit of the change, then run the command again."
             ),
             ["reef", "status", "--workspace", workspace.as_str()],
         )),

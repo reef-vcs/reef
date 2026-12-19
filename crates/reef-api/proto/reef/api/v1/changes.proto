@@ -15,17 +15,17 @@
 // Writes also refuse what landed on a landing destination (a bookmark a
 // landing landed on, or is queued to land on), as on `trunk()`, though
 // `immutable()` leaves it out: IMMUTABLE_REVISION with metadata `head`.
-// A write sent from a workspace, in a repository colocated with git,
-// imports git refs after it snapshots the workspace and before it
-// resolves its revisions. When that import moves the workspace's
-// working-copy commit, as when someone moved a git branch on its change
-// back to an earlier snapshot, the write refuses and writes nothing
-// (#382): FAILED_PRECONDITION with reason WORKING_COPY_MOVED (metadata
-// `workspace_id`, `previous_commit_id`, `commit_id`). Sent again, it
-// snapshots the workspace after that import and acts on the commit that
-// holds its files. DescribeChange, AbandonChange, TransitionChange,
-// RebaseChange, FileService.EditFiles, GitService.PublishChange and
-// LandingService.LandChange refuse so.
+// DescribeChange, TransitionChange, GitService.PublishChange,
+// LandingService.LandChange and PolicyService.EvaluatePolicy (with
+// `stack`), sent from a workspace in a repository colocated with git,
+// import git refs before they resolve `@` and take no snapshot after it.
+// When that import moves the workspace to a commit it did not make from
+// the workspace's own, as when someone moved a git branch on its change
+// back to an earlier snapshot, the request refuses and records nothing
+// beyond the import (#382): FAILED_PRECONDITION with reason
+// WORKING_COPY_MOVED (metadata `workspace_id`, `previous_commit_id`,
+// `commit_id`). `reef status` then snapshots the workspace's files into a
+// commit of the change, and the request can be sent again.
 // `at_operation` is an operation id or unique prefix of lowercase hex: the
 // read answers from that operation's view; empty means the current head.
 // A commit created after that operation, named by commit id, resolves as
@@ -108,7 +108,8 @@ service ChangeService {
   // reason EXPECTED_COMMIT_MISMATCH (metadata `expected_commit_id`,
   // `commit_id`), IMMUTABLE_REVISION (metadata `commit_id`, and `head`
   // for a commit landed on a destination) or HIDDEN_REVISION (metadata
-  // `commit_id`), IDENTITY_UNSET or SIGNOFF_WITHOUT_DESCRIPTION (`signoff`
+  // `commit_id`), WORKING_COPY_MOVED (see above), IDENTITY_UNSET or
+  // SIGNOFF_WITHOUT_DESCRIPTION (`signoff`
   // and `reset_author`, #258), SNAPSHOT_FAILED (metadata `workspace_id`),
   // or for a `workspace` that is not active.
   rpc DescribeChange(DescribeChangeRequest) returns (DescribeChangeResponse) {
@@ -193,7 +194,7 @@ service ChangeService {
   // with reason EXPECTED_COMMIT_MISMATCH (metadata `expected_commit_id`,
   // `commit_id`), IMMUTABLE_REVISION (metadata `commit_id`, and `head`
   // for a commit landed on a destination) or HIDDEN_REVISION (metadata
-  // `commit_id`), TRANSITION_NOT_ALLOWED (metadata `change_id`, `state`,
+  // `commit_id`), WORKING_COPY_MOVED (see above), TRANSITION_NOT_ALLOWED (metadata `change_id`, `state`,
   // `to`), EXPECTED_STATE_MISMATCH (metadata `expected_state`, `state`),
   // CHANGE_EMPTY, CHANGE_CONFLICTED or CHANGE_DIVERGENT (metadata
   // `change_id`), INVALID_SUPERSEDED_BY (metadata `superseded_by`; the

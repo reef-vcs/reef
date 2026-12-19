@@ -1169,11 +1169,11 @@ async fn the_first_describe_after_a_deleted_branch_describes_the_agents_change()
     assert_unchanged(&daemon, &repo, &ws, &found.commit_id, &[]).await;
 }
 
-/// A workspace snapshotted twice in a repository whose `origin` is a bare
-/// git repository, `main` on the commit below, `git branch review <last>`, Reef's import, then `git
-/// branch -f review <first>`: the next Reef import moves the workspace
-/// back to its first snapshot, which does not hold `w/two.txt`. The daemon
-/// has an identity, so that it may publish.
+/// A workspace snapshotted twice, `origin` an empty bare repository,
+/// `main` on the commit below, and a git branch on its last snapshot moved
+/// back to its first, so the next Reef import moves the workspace to a
+/// commit without `w/two.txt`. The daemon has an identity so that it may
+/// publish.
 async fn before_a_branch_moved_back() -> (
     TestDaemon,
     SyntheticRepo,
@@ -1249,10 +1249,8 @@ fn describe_at(ws: &Workspace) -> reef_api::v1::DescribeChangeRequest {
 }
 
 // Issue #382: the describe's own import moves the workspace back to its
-// first snapshot after the describe synced it. The describe refuses
-// rather than describe a commit without the agent's later files, and the
-// next describe, synced after that import, describes the commit holding
-// them.
+// first snapshot. It refuses, and the next describe describes the commit
+// with `w/two.txt`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_describe_whose_import_moves_its_workspace_back_describes_nothing() {
     let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
@@ -1324,6 +1322,67 @@ async fn a_proposal_whose_import_moves_its_workspace_back_proposes_nothing() {
             "{commits:?}"
         );
     }
+}
+
+// Issue #382: an edit snapshots the workspace after its import, so it
+// needs no refusal: it edits the commit that holds the later files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_whose_import_moves_its_workspace_back_edits_the_agents_latest_snapshot() {
+    let (daemon, repo, ws, _hold, [first, _]) = before_a_branch_moved_back().await;
+
+    let edited = daemon
+        .client
+        .edit_files(reef_api::v1::EditFilesRequest {
+            workspace: ws.id.clone(),
+            target: Some(reef_api::v1::edit_files_request::Target::Revision(
+                "@".to_owned(),
+            )),
+            edits: vec![reef_api::v1::FileEdit {
+                path: "w/three.txt".to_owned(),
+                action: Some(reef_api::v1::file_edit::Action::Content(
+                    b"three\n".to_vec(),
+                )),
+                executable: None,
+            }],
+            ..reef_api::v1::EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_ne!(edited.commit_id, first);
+    for path in ["w/two.txt", "w/three.txt"] {
+        assert!(
+            tree_has(&repo.root, &edited.commit_id, path).await,
+            "{path}"
+        );
+    }
+}
+
+// Issue #382: a git amend of the workspace's snapshot is a rewrite of it,
+// which the workspace follows (#368), so a describe whose import brings it
+// in describes the amended commit without a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_whose_import_brings_in_a_git_amend_describes_the_amended_commit() {
+    let (daemon, repo) = colocated_fixture().await;
+    let (ws, _hold, [_, last]) = snapshotted_twice(&daemon, &repo).await;
+    git(&repo.root, &[], &["branch", "review", &last]);
+    reefs_import(&daemon, &repo).await;
+    git_amend(&repo.root, "review", "w/two.txt", "amended\n");
+
+    let described = daemon
+        .client
+        .describe_change(describe_at(&ws))
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(described.description.trim_end(), "described by the agent");
+    let commits = visible_commits(&daemon, &repo, &ws.change_id).await;
+    let [only] = commits.as_slice() else {
+        panic!("one visible commit: {commits:?}");
+    };
+    assert_eq!(only.commit_id, described.commit_id);
 }
 
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,

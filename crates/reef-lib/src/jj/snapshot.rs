@@ -1881,7 +1881,7 @@ fn recorders<'a>(ops: &'a [Operation], step: &'a Move) -> Vec<&'a Operation> {
 /// Whether following predecessors back from `now` reaches `old`, taking
 /// each commit's predecessors from the first of `recorders` that recorded
 /// any for it.
-fn made_from(recorders: &[&Operation], now: &CommitId, old: &CommitId) -> bool {
+pub(crate) fn made_from(recorders: &[&Operation], now: &CommitId, old: &CommitId) -> bool {
     let predecessors = |commit: &CommitId| {
         let recorded = recorders
             .iter()
