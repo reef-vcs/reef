@@ -150,7 +150,9 @@ impl Manager {
 
         // 2 and 3.
         let import = import_meta(Some(id), Some(&agent));
-        let resolved = resolve_start(&handle, start, Some(id.jj_workspace_name()), import).await?;
+        let last = self.last_snapshots(repo_id);
+        let resolved =
+            resolve_start(&handle, start, Some(id.jj_workspace_name()), import, last).await?;
         let (base, _) = self
             .ensure_base(&handle, &resolved, &*entry.backend)
             .await?;

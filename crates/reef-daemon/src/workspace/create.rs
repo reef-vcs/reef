@@ -62,6 +62,7 @@ use reef_lib::jj::{
 use reef_lib::spec::SPEC_FILE;
 use reef_lib::telemetry::elapsed_ms;
 
+use super::last_snapshots::LastSnapshots;
 use super::manager::{forget_jj_workspace, remove_state_dir};
 use super::stores::{StorePlan, StoreTarget, TreeAt, store_targets};
 use super::{
@@ -179,7 +180,8 @@ impl Manager {
 
         // 2.
         let import = import_meta(Some(id), Some(&agent));
-        let resolved = resolve_start(&handle, spec.start.clone(), None, import).await?;
+        let last = self.last_snapshots(repo.id);
+        let resolved = resolve_start(&handle, spec.start.clone(), None, import, last).await?;
         let length = self
             .leases
             .length_with_spec(spec.lease, resolved.spec.lease)?;
@@ -646,12 +648,16 @@ async fn materialize(
 /// Step 2, on the repository thread; also a move's target (R1.06). The
 /// revision is a revset naming one commit (R2.02); `@` is `workspace`'s
 /// working-copy commit (the jj name of a moving workspace), and invalid
-/// without one. `import` is what a ref import first records.
+/// without one. `import` is what a ref import first records. A start
+/// commit a workspace was moved to without its files is refused
+/// ([`LastSnapshots::refuse_moved`]); `last` is the rows the caller read
+/// before this job reloads.
 pub(super) async fn resolve_start(
     handle: &RepoHandle,
     start: Start,
     workspace: Option<String>,
     import: OpMeta,
+    last: LastSnapshots,
 ) -> Result<ResolvedStart, ManagerError> {
     handle
         .call_async(move |head| {
@@ -692,6 +698,7 @@ pub(super) async fn resolve_start(
                         (StartPoint::NewOn(default.commit.clone()), default.commit)
                     }
                 };
+                last.refuse_moved(head.repo.head(), &commit).await?;
                 // Before anything reads its tree (RX.01).
                 head.repo
                     .check_tree_names(&commit, &mut head.checked_trees)
