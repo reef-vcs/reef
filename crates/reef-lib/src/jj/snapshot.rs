@@ -1881,7 +1881,7 @@ fn recorders<'a>(ops: &'a [Operation], step: &'a Move) -> Vec<&'a Operation> {
 /// Whether following predecessors back from `now` reaches `old`, taking
 /// each commit's predecessors from the first of `recorders` that recorded
 /// any for it.
-pub(crate) fn made_from(recorders: &[&Operation], now: &CommitId, old: &CommitId) -> bool {
+fn made_from(recorders: &[&Operation], now: &CommitId, old: &CommitId) -> bool {
     let predecessors = |commit: &CommitId| {
         let recorded = recorders
             .iter()
@@ -1933,7 +1933,7 @@ struct Left {
 /// <was>`: the parent is hidden and rewritten into a child of `now`. The
 /// two write the same commits and predecessor records, so the second, which takes the parent out
 /// from under `was`, cannot be refused without the first (ADR 0092).
-async fn rewrote(
+pub(crate) async fn rewrote(
     repo: &ReadonlyRepo,
     recorders: &[&Operation],
     was: &CommitId,

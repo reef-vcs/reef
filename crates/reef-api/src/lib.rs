@@ -424,8 +424,9 @@ pub mod error {
     /// back. Metadata: `commit_id`.
     pub const HIDDEN_REVISION: &str = "HIDDEN_REVISION";
     /// A request from a workspace whose own import of git refs moved the
-    /// workspace to a commit not made from its own, as when a git branch
-    /// on its change was moved back to an earlier snapshot (#382); nothing
+    /// workspace by a rewrite its next snapshot does not follow, as when a
+    /// git branch on its change was moved back to an earlier snapshot
+    /// (#382); nothing
     /// beyond the import was recorded. Metadata: `workspace_id`,
     /// `previous_commit_id`, `commit_id` (where the import moved it).
     pub const WORKING_COPY_MOVED: &str = "WORKING_COPY_MOVED";

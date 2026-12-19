@@ -743,7 +743,7 @@ pub(crate) async fn refresh_for_resolve(
 }
 
 /// [`refresh_for_resolve`], returning the Reef workspaces the import moved
-/// to a commit it did not make from theirs
+/// by a rewrite their next snapshot does not follow
 /// ([`reef_lib::jj::ImportRefsOutcome::moved_unmade`]).
 async fn refresh(
     head: &mut crate::repo::RepoHead,
@@ -766,9 +766,9 @@ async fn refresh(
 /// [`refresh_for_resolve`] for a write sent from `workspace` that resolves
 /// `@` with no snapshot after this import. Refuses with
 /// [`RewriteError::WorkingCopyMoved`] when the import moved that workspace
-/// to a commit not made from its own, as when a git branch on its change
-/// was moved back to an earlier snapshot (#382): `@` would name a commit
-/// without the workspace's later files.
+/// by a rewrite its next snapshot does not follow, as when a git branch on
+/// its change was moved back to an earlier snapshot (#382): `@` would name
+/// a commit without the workspace's later files.
 pub(crate) async fn refresh_for_write(
     head: &mut crate::repo::RepoHead,
     workspace: Option<WorkspaceId>,

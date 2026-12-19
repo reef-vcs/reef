@@ -30,10 +30,11 @@ pub struct ImportRefsOutcome {
     pub abandoned_commits: usize,
     /// Git refs that could not be imported, by full name.
     pub failed_refs: Vec<String>,
-    /// The Reef workspaces the import moved to a commit it did not make
-    /// from the one they were on (#382). A git branch on a workspace's
-    /// commit moved back to an earlier commit of its change does that; a
-    /// git amend of the commit, or of the commit below it, does not.
+    /// The Reef workspaces the import moved by a rewrite that decided
+    /// nothing about the commit they were on, which their next snapshot
+    /// does not follow (#382, `snapshot::rewrote`): a git branch on their
+    /// change, or on the change below, moved back to an earlier commit of
+    /// it. A git amend of either is followed and not listed.
     pub moved_unmade: Vec<MovedWorkingCopy>,
 }
 
@@ -65,6 +66,9 @@ pub enum ImportRefsError {
     /// The operation could not be committed.
     #[error("failed to commit the import operation")]
     Commit(#[from] TransactionCommitError),
+    /// How the import moved a Reef workspace could not be read.
+    #[error("failed to read how the import moved a workspace")]
+    Moved(#[source] Box<super::snapshot::SnapshotError>),
 }
 
 impl Classify for ImportRefsError {
@@ -76,6 +80,7 @@ impl Classify for ImportRefsError {
             Self::Import(error) => classify_by_source(error),
             Self::Backend(error) => classify_by_source(error),
             Self::Commit(error) => classify_by_source(error),
+            Self::Moved(error) => classify_by_source(error),
         }
     }
 }
@@ -144,21 +149,25 @@ impl Repo {
         let before = self.repo.view().wc_commit_ids().clone();
         self.repo = meta.commit(tx).await?;
         let import = self.repo.operation();
-        let moved_unmade = self
-            .repo
-            .view()
-            .wc_commit_ids()
-            .iter()
-            .filter(|(name, _)| name.as_str().starts_with(REEF_WORKSPACE_PREFIX))
-            .filter_map(|(name, to)| {
-                let from = before.get(name).filter(|from| *from != to)?;
-                (!super::snapshot::made_from(&[import], to, from)).then(|| MovedWorkingCopy {
+        let mut moved_unmade = Vec::new();
+        for (name, to) in self.repo.view().wc_commit_ids() {
+            let Some(from) = before.get(name).filter(|from| *from != to) else {
+                continue;
+            };
+            if !name.as_str().starts_with(REEF_WORKSPACE_PREFIX) {
+                continue;
+            }
+            let followed = super::snapshot::rewrote(&self.repo, &[import], from, to)
+                .await
+                .map_err(|error| ImportRefsError::Moved(Box::new(error)))?;
+            if !followed {
+                moved_unmade.push(MovedWorkingCopy {
                     workspace: name.as_str().to_owned(),
                     from: CommitIdHex::of(from),
                     to: CommitIdHex::of(to),
-                })
-            })
-            .collect();
+                });
+            }
+        }
         Ok(ImportRefsOutcome {
             op_id: Some(OperationIdHex::of(self.repo.op_id())),
             abandoned_commits: stats.abandoned_commits.len(),

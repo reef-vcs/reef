@@ -1324,6 +1324,37 @@ async fn a_proposal_whose_import_moves_its_workspace_back_proposes_nothing() {
     }
 }
 
+// Issue #382: the same for a workspace stacked above the change whose
+// branch moved back. The import rebases it onto the earlier snapshot, a
+// move its next snapshot does not follow (#380), so its describe refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_whose_import_moves_the_change_below_back_describes_nothing() {
+    let (daemon, repo) = colocated_fixture().await;
+    let stack = stacked(&daemon, &repo).await;
+    git(&repo.root, &[], &["branch", "review", &stack.snapshots[1]]);
+    reefs_import(&daemon, &repo).await;
+    git(
+        &repo.root,
+        &[],
+        &["branch", "-f", "review", &stack.snapshots[0]],
+    );
+
+    let error = daemon
+        .client
+        .describe_change(describe_at(&stack.upper))
+        .await
+        .unwrap_err();
+    let reef_daemon::client::ClientError::Rpc {
+        reason, metadata, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(reason, "WORKING_COPY_MOVED", "{error:?}");
+    assert_eq!(metadata.get("workspace_id"), Some(&stack.upper.id));
+    assert_eq!(metadata.get("previous_commit_id"), Some(&stack.above));
+}
+
 // Issue #382: an edit snapshots the workspace after its import, so it
 // needs no refusal: it edits the commit that holds the later files.
 #[tokio::test(flavor = "multi_thread")]

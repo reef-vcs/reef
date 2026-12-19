@@ -100,8 +100,8 @@ pub enum RewriteError {
     #[error("commit {0} is hidden; rewriting it would make it visible again")]
     Hidden(CommitIdHex),
     /// Importing git refs for a write moved the workspace it was sent
-    /// from to a commit not made from its own (#382), so `@` would name a
-    /// commit without the workspace's later files.
+    /// from by a rewrite its next snapshot does not follow (#382), so `@`
+    /// would name a commit without the workspace's later files.
     #[error("importing git refs moved workspace {workspace} from {from} to {to}")]
     WorkingCopyMoved {
         /// The Reef workspace's id.
