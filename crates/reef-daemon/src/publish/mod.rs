@@ -824,12 +824,9 @@ async fn plan_job(
         .handle
         .call_async(move |head| {
             async move {
-                crate::workspace::refresh_for_resolve(
-                    head,
-                    &crate::workspace::import_meta(workspace, agent.as_deref()),
-                )
-                .await
-                .map_err(PublishError::from)?;
+                crate::workspace::refresh_for_write(head, workspace, agent.as_deref())
+                    .await
+                    .map_err(PublishError::from)?;
                 // Read the git configuration as it is now: a remote added
                 // since the daemon loaded the repository counts.
                 let repo =

@@ -15,7 +15,7 @@ use jj_lib::repo::{MutableRepo, Repo as _};
 use jj_lib::transaction::TransactionCommitError;
 
 use super::oplog::OpMeta;
-use super::repo::{OperationIdHex, Repo};
+use super::repo::{CommitIdHex, OperationIdHex, Repo};
 use super::workspace::REEF_WORKSPACE_PREFIX;
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -30,6 +30,24 @@ pub struct ImportRefsOutcome {
     pub abandoned_commits: usize,
     /// Git refs that could not be imported, by full name.
     pub failed_refs: Vec<String>,
+    /// The Reef workspaces the import moved by a rewrite that decided
+    /// nothing about the commit they were on, which their next snapshot
+    /// does not follow (#382, `snapshot::rewrote`): a git branch on their
+    /// change, or on the change below, moved back to an earlier commit of
+    /// it. A git amend of either is followed and not listed.
+    pub moved_unmade: Vec<MovedWorkingCopy>,
+}
+
+/// A working copy an import of git refs moved
+/// ([`ImportRefsOutcome::moved_unmade`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedWorkingCopy {
+    /// The jj workspace's name (`reef-<id>`).
+    pub workspace: String,
+    /// Its working-copy commit before the import.
+    pub from: CommitIdHex,
+    /// Its working-copy commit after it.
+    pub to: CommitIdHex,
 }
 
 /// Failure to import git refs.
@@ -120,14 +138,46 @@ impl Repo {
                 op_id: None,
                 abandoned_commits: 0,
                 failed_refs,
+                moved_unmade: Vec::new(),
             });
         }
         tx.repo_mut().rebase_descendants().await?;
+        let before = self.repo.view().wc_commit_ids().clone();
         self.repo = meta.commit(tx).await?;
+        let import = self.repo.operation();
+        let mut moved_unmade = Vec::new();
+        for (name, to) in self.repo.view().wc_commit_ids() {
+            let Some(from) = before.get(name).filter(|from| *from != to) else {
+                continue;
+            };
+            if !name.as_str().starts_with(REEF_WORKSPACE_PREFIX) {
+                continue;
+            }
+            // The import is committed: a check that cannot read lists the
+            // workspace rather than fail the import.
+            let followed = super::snapshot::rewrote(&self.repo, &[import], from, to)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        workspace_id = name.as_str().trim_start_matches(REEF_WORKSPACE_PREFIX),
+                        error = %crate::error::ErrorChain(error),
+                        "cannot read whether the import's move of a workspace is followed; counting it as not"
+                    );
+                })
+                .unwrap_or(false);
+            if !followed {
+                moved_unmade.push(MovedWorkingCopy {
+                    workspace: name.as_str().to_owned(),
+                    from: CommitIdHex::of(from),
+                    to: CommitIdHex::of(to),
+                });
+            }
+        }
         Ok(ImportRefsOutcome {
             op_id: Some(OperationIdHex::of(self.repo.op_id())),
             abandoned_commits: stats.abandoned_commits.len(),
             failed_refs,
+            moved_unmade,
         })
     }
 }

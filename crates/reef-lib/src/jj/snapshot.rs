@@ -1933,7 +1933,7 @@ struct Left {
 /// <was>`: the parent is hidden and rewritten into a child of `now`. The
 /// two write the same commits and predecessor records, so the second, which takes the parent out
 /// from under `was`, cannot be refused without the first (ADR 0092).
-async fn rewrote(
+pub(crate) async fn rewrote(
     repo: &ReadonlyRepo,
     recorders: &[&Operation],
     was: &CommitId,

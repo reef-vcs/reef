@@ -423,6 +423,13 @@ pub mod error {
     /// A write to a commit that is not visible at head; it would bring it
     /// back. Metadata: `commit_id`.
     pub const HIDDEN_REVISION: &str = "HIDDEN_REVISION";
+    /// A request from a workspace whose own import of git refs moved the
+    /// workspace by a rewrite its next snapshot does not follow, as when a
+    /// git branch on its change was moved back to an earlier snapshot
+    /// (#382); nothing
+    /// beyond the import was recorded. Metadata: `workspace_id`,
+    /// `previous_commit_id`, `commit_id` (where the import moved it).
+    pub const WORKING_COPY_MOVED: &str = "WORKING_COPY_MOVED";
     /// An operation `UndoOperation` never undoes: the root, a merge, one
     /// that adds or forgets a workspace, a workspace move, one that changed
     /// git refs, or one that takes a landing back (R3.47): it made a commit

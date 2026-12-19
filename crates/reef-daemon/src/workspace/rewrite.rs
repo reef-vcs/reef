@@ -52,7 +52,7 @@ use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, ReadonlyRepo, op
 use reef_lib::telemetry::elapsed_ms;
 use tracing::Instrument as _;
 
-use super::create::{import_meta, refresh_for_resolve};
+use super::create::{import_meta, refresh_for_resolve, refresh_for_write};
 use super::{Manager, ManagerError, MovedWorkspace, WorkspaceEntry, base_moves};
 use crate::db::Db;
 use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
@@ -939,7 +939,12 @@ async fn plan(
                 return Err(RevisionError::Required.into());
             }
             let expected = rewrite::parse_expected(&head.repo.readonly(), expected)?;
-            refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
+            if matches!(write, Write::Describe { .. }) {
+                // A describe takes no snapshot after this import (step 3).
+                refresh_for_write(head, workspace, agent).await?;
+            } else {
+                refresh_for_resolve(head, &import_meta(workspace, agent)).await?;
+            }
             let repo = head.repo.readonly();
             let target = rewrite::writable(
                 &repo,
