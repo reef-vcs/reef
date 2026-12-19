@@ -1091,8 +1091,16 @@ impl Repo {
         // What the locked working copy holds, and what its check-outs
         // diff from.
         let scanned = new_tree;
+        // Not beside a conflict the working copy already has: the reset in
+        // `finish` would clear its marker length (#571).
         let reread = match &view_wc {
-            Some(wc) if stale => reread(&scanned, wc).await?,
+            Some(wc)
+                if stale
+                    && scanned.tree_ids().is_resolved()
+                    && old_tree.tree_ids().is_resolved() =>
+            {
+                reread(&scanned, wc).await?
+            }
             _ => None,
         };
         let new_tree = reread
@@ -2316,8 +2324,7 @@ struct Reread {
 /// parses markers only where the saved state records a conflict, so after
 /// a check-out of `commit` whose state was not saved they read as text
 /// (issue #92). Markers that parse to anything else, an edit or another
-/// commit's conflict, stay text. `None` when no file is read back, or a
-/// conflict `disk` already has cannot take `commit`'s arity.
+/// commit's conflict, stay text. `None` when no file is read back.
 async fn reread(disk: &MergedTree, commit: &Commit) -> Result<Option<Reread>, BackendError> {
     let tree = commit.tree();
     if tree.tree_ids().is_resolved() {

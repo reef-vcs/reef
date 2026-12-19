@@ -1063,16 +1063,23 @@ async fn an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict() {
     }
 }
 
-// Issue #92 (review): a workspace that already holds a saved conflict,
-// edited inside its markers, still reads back the markers of a second,
-// unsaved one, and keeps the edit.
+// Issue #92 (review): beside a conflict the workspace already holds, saved
+// and written with long markers, an unsaved conflicted check-out is not
+// read back, as before #92: the saved conflict is kept, and the unsaved
+// one's markers are text.
 #[tokio::test]
-async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both() {
+async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_the_saved_one() {
     let mut fx = Fixture::new().await;
     let (mut y, y_root, c) =
         busy_workspace(&mut fx, &[("a.txt", "one\n"), ("x.txt", "x1\n")]).await;
-    let c2 = write_on(&mut fx, &c, &[content("x.txt", "x2\n")]).await;
-    write(&y_root, "x.txt", "x3\n");
+    // Sides with marker-like lines: jj writes the conflict with long markers.
+    let c2 = write_on(
+        &mut fx,
+        &c,
+        &[content("x.txt", "x2\n-------\n+++++++\nx2b\n")],
+    )
+    .await;
+    write(&y_root, "x.txt", "x3\n-------\n+++++++\nx3b\n");
     let (saved, _) = carry_snapshot(&fx, &mut y, (&c, &c2), None).await;
     fx.main.set_head(Arc::clone(&saved.repo));
 
@@ -1105,20 +1112,19 @@ async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both() {
     drop(pending);
     fx.main.set_head(Arc::clone(&unsaved.repo));
     write(&y_root, "b.txt", "b\n");
-    // An edit inside the saved conflict's markers.
-    let x = std::fs::read_to_string(y_root.join("x.txt")).unwrap();
-    assert!(x.contains("x3"), "{x}");
-    write(&y_root, "x.txt", &x.replace("x3", "x4"));
 
     let recorded = record(&fx, &mut y, &unsaved.commit_id).await;
     assert_eq!(
         conflicted_paths(&recorded.repo, &recorded.commit_id, 10).unwrap(),
-        (vec!["a.txt".to_owned(), "x.txt".to_owned()], 2)
+        (vec!["x.txt".to_owned()], 1)
     );
-    let x = file_in(&recorded.repo, &recorded.commit_id, "x.txt").await;
-    assert!(x.as_deref().is_some_and(|x| x.contains("x4")), "{x:?}");
+    fx.main.set_head(Arc::clone(&recorded.repo));
     let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
     assert!(!again.changed);
+    assert_eq!(
+        conflicted_paths(y.head(), &again.wc_commit, 10).unwrap(),
+        (vec!["x.txt".to_owned()], 1)
+    );
 }
 
 // Issue #92 (review): markers an unsaved adopt of one rebase left on disk
