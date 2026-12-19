@@ -810,6 +810,9 @@ const WRITES: [(&str, OpKind); 32] = [
     (FETCH_PREFIX, OpKind::Fetch),
     (REVERT_COMMITS_PREFIX, OpKind::Revert),
 ];
+/// The description of the check-out of git's `HEAD` that registering a
+/// git repository writes, of kind [`OpKind::Other`].
+pub const IMPORT_GIT_HEAD: &str = "import git head";
 /// The description of a rebase (#259), before the change id:
 /// `reef: rebase change <id> onto <destination>`.
 pub const REBASE_PREFIX: &str = "reef: rebase change ";
