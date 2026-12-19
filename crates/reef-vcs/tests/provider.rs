@@ -249,7 +249,6 @@ fn zombie(pid: i32) -> bool {
     })
 }
 
-/// `id`'s follower log, `<state>/logs/follower-<id>.log`.
 fn log(daemon: &TestDaemon, id: &str) -> PathBuf {
     daemon
         .state_dir()
@@ -1491,7 +1490,6 @@ async fn create_is_held_while_a_named_process_runs() {
     assert!(log(&daemon, &id).exists());
 
     holders.kill(holder);
-    // #565: a follower that ends cleanly takes its log with it.
     until(RECORD_WITHIN, "the follower removes its log", || {
         !log(&daemon, &id).exists()
     })
@@ -1499,9 +1497,6 @@ async fn create_is_held_while_a_named_process_runs() {
     until_state(&daemon, &id, "reclaimed", Duration::from_secs(40)).await;
 }
 
-/// #565: GC removes the log of a follower that was killed, once its
-/// workspace has ended, and keeps a held workspace's; a dry run removes
-/// nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_removes_the_logs_of_ended_workspaces() {
     let (daemon, repo) = daemon().await;

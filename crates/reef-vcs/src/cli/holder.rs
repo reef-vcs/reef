@@ -379,9 +379,41 @@ pub(crate) fn stop(record: &Record) {
 
 /// `<state>/logs/follower-<id>.log`, the follower's stderr.
 pub(crate) fn log_path(state_dir: &Path, workspace_id: &str) -> PathBuf {
-    state_dir
-        .join("logs")
-        .join(format!("follower-{workspace_id}.log"))
+    reef_client::paths::follower_log(&state_dir.join("logs"), workspace_id)
+}
+
+/// Removes `workspace_id`'s follower log if it is this process's stderr.
+pub(crate) fn remove_own_log(state_dir: &Path, workspace_id: &str) {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let path = log_path(state_dir, workspace_id);
+    let ours = io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|stderr| fs::File::from(stderr).metadata());
+    if let (Ok(ours), Ok(named)) = (ours, fs::metadata(&path))
+        && (ours.dev(), ours.ino()) == (named.dev(), named.ino())
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Opens `log` as a new file, never an earlier follower's: a follower
+/// removes its log only while the path names the file it writes.
+fn open_fresh_log(log: &Path) -> Result<fs::File, CliError> {
+    if let Err(error) = fs::remove_file(log)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(spawn_failed("remove", log, &error));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(log)
+        .map_err(|error| spawn_failed("open", log, &error))
 }
 
 /// A follower that could not be started: kind `io`, exit 8.
@@ -420,13 +452,7 @@ pub(crate) fn spawn_follower(
             .create(logs)
             .map_err(|error| spawn_failed("create", logs, &error))?;
     }
-    let stderr = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&log)
-        .map_err(|error| spawn_failed("open", &log, &error))?;
+    let stderr = open_fresh_log(&log)?;
     let exe =
         std::env::current_exe().map_err(|error| spawn_failed("find", Path::new("reef"), &error))?;
     let mut command = Command::new(&exe);

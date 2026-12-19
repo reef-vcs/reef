@@ -215,6 +215,17 @@ pub fn platform_defaults() -> Result<PlatformDefaults, PathsError> {
     })
 }
 
+/// A lease follower's stderr, `<logs>/follower-<workspace id>.log`.
+pub fn follower_log(logs: &Path, workspace_id: &str) -> PathBuf {
+    logs.join(format!("follower-{workspace_id}.log"))
+}
+
+/// The workspace id in a [`follower_log`]'s file name; `None` for any other
+/// file.
+pub fn follower_log_workspace(file_name: &str) -> Option<&str> {
+    file_name.strip_prefix("follower-")?.strip_suffix(".log")
+}
+
 /// `path` made absolute against the current directory, without touching the
 /// filesystem.
 pub fn absolute(path: &Path) -> Result<PathBuf, PathsError> {
@@ -608,5 +619,20 @@ mod tests {
         )
         .unwrap();
         assert!(config.auto_register);
+    }
+
+    #[test]
+    fn a_follower_log_names_its_workspace() {
+        let log = follower_log(Path::new("/s/logs"), "0fdf348d6199336c");
+        assert_eq!(log, Path::new("/s/logs/follower-0fdf348d6199336c.log"));
+        let name = log.file_name().unwrap().to_str().unwrap();
+        assert_eq!(follower_log_workspace(name), Some("0fdf348d6199336c"));
+        for other in [
+            "daemon.log.2026-12-19",
+            "follower-x.log.tmp",
+            "x-follower-y.log",
+        ] {
+            assert_eq!(follower_log_workspace(other), None, "{other}");
+        }
     }
 }

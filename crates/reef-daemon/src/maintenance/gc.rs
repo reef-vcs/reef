@@ -70,6 +70,10 @@
 //!     sign-off whose change is visible and not landed (R3.28). Open ones
 //!     are never touched. Not in a dry run; a failure is logged.
 //!
+//! The first report of a run also removes the lease followers' logs,
+//! `<state>/logs/follower-<workspace id>.log`, whose workspace is neither
+//! active nor releasing. A failure is logged.
+//!
 //! `keep_newer` is `now - max(gc.undo_window, backup.retention while the
 //! last backup is within it)` ([`keep_newer`]); every age cutoff uses it, so
 //! nothing younger than the undo window, or than the last backup's
@@ -98,7 +102,7 @@ use crate::backend::BaseCacheError;
 use crate::backend::base_cache::Evicted;
 use crate::config::{BackupSection, GcSection};
 use crate::daemon::AppState;
-use crate::db::{DbError, META_LAST_BACKUP_AT, META_LAST_GC_AT};
+use crate::db::{Db, DbError, META_LAST_BACKUP_AT, META_LAST_GC_AT};
 use crate::error::{Advice, Advise};
 use crate::model::{RepoId, RepositoryRecord, Timestamp, WorkspaceState};
 use crate::snapshot::index;
@@ -641,6 +645,28 @@ async fn run_repo(
         0
     };
 
+    let follower_logs_removed = if store_leftovers {
+        let db = Arc::clone(&state.db);
+        let logs = config.paths.logs.clone();
+        match tokio::task::spawn_blocking(move || {
+            remove_ended_logs(&db, follower_logs(&logs)?, dry_run)
+        })
+        .await
+        {
+            Ok(Ok(removed)) => removed,
+            Ok(Err(error)) => {
+                tracing::warn!(error = %ErrorChain(&error), "the follower log sweep of GC failed");
+                0
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "the follower log sweep of GC panicked");
+                0
+            }
+        }
+    } else {
+        0
+    };
+
     // Whatever steps 2 to 5 came to: the jj step has rewritten the
     // operation ids the index names.
     if !dry_run && let Some(handle) = &handle {
@@ -692,6 +718,7 @@ async fn run_repo(
         provenance_compacted_count = report.provenance.compacted,
         provenance_removed_count = report.provenance.removed,
         jobs_removed_count = report.jobs_removed,
+        follower_logs_removed_count = follower_logs_removed,
         elapsed_ms = report.elapsed_ms,
         "garbage collection finished"
     );
@@ -767,6 +794,59 @@ async fn remove_ended_rows(
         removed += 1;
     }
     Ok((removed, bytes))
+}
+
+/// The lease followers' logs in `logs`, by workspace id.
+fn follower_logs(logs: &Path) -> io::Result<Vec<(String, std::path::PathBuf)>> {
+    let entries = match std::fs::read_dir(logs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(reef_client::paths::follower_log_workspace)
+        {
+            found.push((id.to_owned(), entry.path()));
+        }
+    }
+    Ok(found)
+}
+
+/// Removes the logs in `found` whose workspace is neither active nor
+/// releasing, or would in a dry run, and returns how many. `found` is
+/// listed before the workspaces are read, since a log is written only
+/// after its workspace exists.
+fn remove_ended_logs(
+    db: &Db,
+    found: Vec<(String, std::path::PathBuf)>,
+    dry_run: bool,
+) -> io::Result<u32> {
+    let live: HashSet<String> = db
+        .workspaces(None, &[WorkspaceState::Active, WorkspaceState::Releasing])
+        .map_err(io::Error::other)?
+        .iter()
+        .map(|ws| ws.id.as_hex())
+        .collect();
+    let mut removed = 0;
+    for (id, path) in found {
+        if live.contains(&id) {
+            continue;
+        }
+        if !dry_run {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// Step 4: removes the stores `id` built first that nothing keeps, and with
