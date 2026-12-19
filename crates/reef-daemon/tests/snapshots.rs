@@ -1169,12 +1169,25 @@ async fn the_first_describe_after_a_deleted_branch_describes_the_agents_change()
     assert_unchanged(&daemon, &repo, &ws, &found.commit_id, &[]).await;
 }
 
-/// A workspace snapshotted twice, `origin` an empty bare repository,
-/// `main` on the commit below, and a git branch on its last snapshot moved
-/// back to its first, so the next Reef import moves the workspace to a
-/// commit without `w/two.txt`. The daemon has an identity so that it may
-/// publish.
+/// [`on_a_reviewed_branch`], with the branch moved back to the first
+/// snapshot, so the next import moves the workspace to a commit without
+/// `w/two.txt`.
 async fn before_a_branch_moved_back() -> (
+    TestDaemon,
+    SyntheticRepo,
+    Workspace,
+    PauseGuard,
+    [String; 2],
+) {
+    let (daemon, repo, ws, hold, snapshots) = on_a_reviewed_branch().await;
+    move_branch_back(&repo.root, &snapshots);
+    (daemon, repo, ws, hold, snapshots)
+}
+
+/// A workspace snapshotted twice, `origin` an empty bare repository,
+/// `main` on the commit below, and the git branch `review` on its last
+/// snapshot, imported. The daemon has an identity so that it may publish.
+async fn on_a_reviewed_branch() -> (
     TestDaemon,
     SyntheticRepo,
     Workspace,
@@ -1206,13 +1219,11 @@ async fn before_a_branch_moved_back() -> (
     git(&repo.root, &[], &["branch", "main", &format!("{first}^")]);
     git(&repo.root, &[], &["branch", "review", &last]);
     reefs_import(&daemon, &repo).await;
-    git(&repo.root, &[], &["branch", "-f", "review", &first]);
     (daemon, repo, ws, hold, [first, last])
 }
 
-/// Asserts that `error` refused a write from `ws` because the write's
-/// import of git refs moved the workspace from `last` to `first`, and
-/// that nothing described `first`.
+/// Asserts that `error` refused a write because `ws` was moved from `last`,
+/// its last snapshot, to `first`, and that nothing described `first`.
 async fn assert_refused_as_moved(
     daemon: &TestDaemon,
     repo: &SyntheticRepo,
@@ -1221,12 +1232,16 @@ async fn assert_refused_as_moved(
     [first, last]: &[String; 2],
 ) {
     let reef_daemon::client::ClientError::Rpc {
-        reason, metadata, ..
+        reason,
+        metadata,
+        message,
+        ..
     } = error
     else {
         panic!("{error:?}");
     };
     assert_eq!(reason, "WORKING_COPY_MOVED", "{error:?}");
+    assert!(!message.contains("reach the repository"), "{message}");
     assert_eq!(metadata.get("workspace_id"), Some(&ws.id));
     assert_eq!(metadata.get("previous_commit_id"), Some(last));
     assert_eq!(metadata.get("commit_id"), Some(first));
@@ -1414,6 +1429,246 @@ async fn a_describe_whose_import_brings_in_a_git_amend_describes_the_amended_com
         panic!("one visible commit: {commits:?}");
     };
     assert_eq!(only.commit_id, described.commit_id);
+}
+
+/// A describe of `@` that has snapshotted `ws` and not yet reached the
+/// repository thread: `importer` then imports the branch moved back.
+async fn describe_after_the_move(importer: Importer) {
+    let (daemon, repo, ws, _hold, snapshots) = on_a_reviewed_branch().await;
+    let manager = std::sync::Arc::clone(&daemon.handle.state().manager);
+    let held = manager.scheduler().hold_reads().await;
+    let describe = tokio::spawn({
+        let (client, request) = (daemon.client.clone(), describe_at(&ws));
+        async move { client.describe_change(request).await }
+    });
+    wait_for(
+        Duration::from_secs(30),
+        "the describe's snapshot",
+        || async { manager.scheduler().held_reads() == 1 },
+    )
+    .await;
+    move_branch_back(&repo.root, &snapshots);
+    importer.import(&daemon, &repo).await;
+    drop(held);
+
+    let error = describe.await.unwrap().unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+}
+
+// Issue #569, case 1: another request's import moves the workspace back
+// between the describe's snapshot and its own import, which then changes
+// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_after_another_requests_import_moved_its_workspace_back_describes_nothing() {
+    describe_after_the_move(Importer::Reef).await;
+}
+
+// Issue #569: the same when a `jj` command at the root imports in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_after_the_jj_clis_import_moved_its_workspace_back_describes_nothing() {
+    describe_after_the_move(Importer::JjCli).await;
+}
+
+// Issue #569: the same when the move lands after the describe's plan and
+// before its write, while the write waits for the workspace's scan lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_whose_workspace_moves_back_while_it_waits_to_write_describes_nothing() {
+    let (daemon, repo, ws, paused, snapshots) = on_a_reviewed_branch().await;
+    drop(paused);
+    let manager = std::sync::Arc::clone(&daemon.handle.state().manager);
+    let entry = manager.entry(id_of(&ws)).unwrap();
+    let reads = manager.scheduler().hold_reads().await;
+    let describe = tokio::spawn({
+        let (client, request) = (daemon.client.clone(), describe_at(&ws));
+        async move { client.describe_change(request).await }
+    });
+    wait_for(
+        Duration::from_secs(30),
+        "the describe's snapshot",
+        || async { manager.scheduler().held_reads() == 1 },
+    )
+    .await;
+    let scan = entry.scan_lock.lock().await;
+    drop(reads);
+    wait_for(Duration::from_secs(30), "the describe's plan", || async {
+        manager.scheduler().is_paused(id_of(&ws))
+    })
+    .await;
+    move_branch_back(&repo.root, &snapshots);
+    jj_cli_import(&repo).await;
+    drop(scan);
+
+    let error = describe.await.unwrap().unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+}
+
+// Issue #569, case 2: a describe by change id takes no snapshot, so after
+// another request's import moved the workspace back the change id names
+// the earlier snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_by_change_id_of_a_workspace_moved_back_describes_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+
+    let error = daemon
+        .client
+        .describe_change(reef_api::v1::DescribeChangeRequest {
+            revision: ws.change_id.clone(),
+            ..describe_at(&ws)
+        })
+        .await
+        .unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+}
+
+// Issue #569, case 2: the same sent from the repository, naming no
+// workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_from_the_repository_of_a_workspace_moved_back_describes_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+
+    let error = daemon
+        .client
+        .describe_change(reef_api::v1::DescribeChangeRequest {
+            repo: repo.id.clone(),
+            workspace: String::new(),
+            revision: ws.change_id.clone(),
+            ..describe_at(&ws)
+        })
+        .await
+        .unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+}
+
+// Issue #569, case 2: a proposal of `@` with `skip_snapshot` takes no
+// snapshot either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_without_a_snapshot_of_a_workspace_moved_back_proposes_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+
+    let error = daemon
+        .client
+        .transition_change(reef_api::v1::TransitionChangeRequest {
+            workspace: ws.id.clone(),
+            revision: "@".to_owned(),
+            to: reef_api::v1::LifecycleState::Proposed.into(),
+            skip_snapshot: true,
+            ..reef_api::v1::TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+}
+
+// Issue #569: a write for another change, sent from a workspace that an
+// import moved back, acts on a commit that workspace is not on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_of_another_change_from_a_workspace_moved_back_describes_it() {
+    let (daemon, repo, ws, _hold, snapshots) = on_a_reviewed_branch().await;
+    let other = create(&daemon, &repo, None).await;
+    move_branch_back(&repo.root, &snapshots);
+
+    let described = daemon
+        .client
+        .describe_change(reef_api::v1::DescribeChangeRequest {
+            revision: other.change_id.clone(),
+            ..describe_at(&ws)
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(described.change_id, other.change_id);
+    assert_eq!(described.description.trim_end(), "described by the agent");
+}
+
+// Issue #569: a write by change id follows a git amend of the workspace's
+// snapshot, as the workspace's next snapshot does (#368).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_by_change_id_after_a_git_amend_describes_the_amended_commit() {
+    let (daemon, repo) = colocated_fixture().await;
+    let (ws, _hold, [_, last]) = snapshotted_twice(&daemon, &repo).await;
+    git(&repo.root, &[], &["branch", "review", &last]);
+    reefs_import(&daemon, &repo).await;
+    git_amend(&repo.root, "review", "w/two.txt", "amended\n");
+    reefs_import(&daemon, &repo).await;
+
+    let described = daemon
+        .client
+        .describe_change(reef_api::v1::DescribeChangeRequest {
+            revision: ws.change_id.clone(),
+            ..describe_at(&ws)
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(described.description.trim_end(), "described by the agent");
+    let commits = visible_commits(&daemon, &repo, &ws.change_id).await;
+    let [only] = commits.as_slice() else {
+        panic!("one visible commit: {commits:?}");
+    };
+    assert_eq!(only.commit_id, described.commit_id);
+}
+
+// Issue #569: a branch moved back to a commit with the workspace's files,
+// here the snapshot before a describe, moves the workspace to a commit
+// that holds them. A write on it is not refused, and the next snapshot
+// stays on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_describe_by_change_id_of_a_workspace_moved_back_to_the_same_files_describes_it() {
+    let (daemon, repo) = colocated_fixture().await;
+    let ws = create(&daemon, &repo, None).await;
+    let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
+    write(&ws, "w/one.txt", "one\n");
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let snapshot = inspect(&daemon, &repo, &ws).await.commit_id;
+    let described = daemon
+        .client
+        .describe_change(describe_at(&ws))
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    git(&repo.root, &[], &["branch", "review", &described.commit_id]);
+    reefs_import(&daemon, &repo).await;
+    git(&repo.root, &[], &["branch", "-f", "review", &snapshot]);
+    reefs_import(&daemon, &repo).await;
+    let now =
+        reef_lib::jj::view_wc_commit(open(&repo.root).await.head(), &format!("reef-{}", ws.id));
+    assert_eq!(
+        now.as_ref().map(CommitIdHex::as_str),
+        Some(snapshot.as_str()),
+        "the import moved the workspace back to its snapshot"
+    );
+
+    let again = daemon
+        .client
+        .describe_change(reef_api::v1::DescribeChangeRequest {
+            revision: ws.change_id.clone(),
+            description: "described again".to_owned(),
+            ..describe_at(&ws)
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(again.description.trim_end(), "described again");
+    assert!(tree_has(&repo.root, &again.commit_id, "w/one.txt").await);
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let row = inspect(&daemon, &repo, &ws).await;
+    assert_eq!(row.commit_id, again.commit_id);
+    assert!(!row.divergent, "the change has not diverged");
 }
 
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,

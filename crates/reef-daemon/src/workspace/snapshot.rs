@@ -285,7 +285,9 @@ impl Manager {
             .manager()
             .ok_or(ManagerError::NotLoaded(id))?;
         let task = async move { manager.read_snapshot(id, arrived, agent).await };
-        tokio::spawn(task.instrument(tracing::Span::current())).await?
+        let answer = tokio::spawn(task.instrument(tracing::Span::current())).await?;
+        self.scheduler.read_hold_point().await;
+        answer
     }
 
     async fn read_snapshot(

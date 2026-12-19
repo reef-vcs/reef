@@ -51,7 +51,7 @@ pub use gc::{
     AbandonBlocked, CHECKOUT_LOCK_WAIT, CheckoutMove, CheckoutOutcome, GcError, GcOutcome,
     WorkingCopyCheckError,
 };
-pub use git::{ImportRefsError, ImportRefsOutcome, MovedWorkingCopy};
+pub use git::{ImportRefsError, ImportRefsOutcome};
 pub use ignore::IgnoreSources;
 pub use materialize::{MaterializeError, MaterializeStats, TreeStateEntry, TreeStateReadError};
 pub use oplog::{OpKind, OpMeta};
