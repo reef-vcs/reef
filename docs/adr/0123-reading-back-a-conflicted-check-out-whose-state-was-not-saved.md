@@ -29,6 +29,7 @@ The order of the steps is unchanged. Saving the tree state right after the check
 ## Consequences
 
 - A crash or a failed save after either check-out keeps the commit's conflict, with or without other edits since. When the row had moved, or no edit was made, the change keeps one commit. A crash before the row with other edits takes the fourth arm, as any crash between a commit and its row does, and the new commit keeps the conflict.
+- A conflict the workspace already had, with its state saved, is read as before and kept, with any edit inside its markers. The re-read tree takes the view commit's arity, so such a conflict is mapped onto the view commit's terms where it has as many sides. When it cannot be mapped, the reading back gives up and the other arms run as before.
 - An edit that resolves the markers is the workspace's own: the file has no markers, so it is recorded as text, as before.
 - A file the workspace writes at a path conflicted in the view commit, with markers of that conflict's arity, reads as a conflict while the working copy is stale, as it would with a saved state.
 - After a reset the state has no record of the marker length, so the next scan parses with jj's default of 7. A conflict whose sides contain lines that look like markers is written with longer markers, and jj's default length takes those lines for markers too, so such a conflict may not read back as the same conflict one snapshot later.

@@ -2316,11 +2316,11 @@ struct Reread {
 /// `commit` has a file conflict is parsed for conflict markers against it.
 /// A scan parses markers only where the saved state records a conflict, so
 /// after a check-out of `commit` whose state was not saved they read as
-/// text (issue #92). `None` when no file parses to a conflict, or `disk`
-/// has conflicts of its own.
+/// text (issue #92). `None` when no file parses to a conflict, or a
+/// conflict `disk` already has cannot take `commit`'s arity.
 async fn reread(disk: &MergedTree, commit: &Commit) -> Result<Option<Reread>, BackendError> {
     let tree = commit.tree();
-    if tree.tree_ids().is_resolved() || !disk.tree_ids().is_resolved() {
+    if tree.tree_ids().is_resolved() {
         return Ok(None);
     }
     let mut parsed = BTreeMap::new();
@@ -2341,23 +2341,35 @@ async fn reread(disk: &MergedTree, commit: &Commit) -> Result<Option<Reread>, Ba
         .map(|tree| Reread { tree, checked_out }))
 }
 
-/// `onto` with each path where the resolved `tree` differs from it set to
-/// `tree`'s value, and each of `kept` to its own: `tree` with `onto`'s
-/// arity, so it can hold `onto`'s conflicts. `None` when `tree` has
-/// conflicts or a kept value another arity.
+/// `onto` with each path where `tree` differs from it set to `tree`'s
+/// value, and each of `kept` to its own: `tree` with `onto`'s arity, so it
+/// can hold `onto`'s conflicts. `None` when a conflict at one of those paths
+/// has another arity.
 async fn overlay(
     tree: &MergedTree,
     onto: &MergedTree,
     mut kept: BTreeMap<RepoPathBuf, MergedTreeValue>,
 ) -> Result<Option<MergedTree>, BackendError> {
-    if !tree.tree_ids().is_resolved() {
-        return Ok(None);
-    }
     let mut values = Vec::new();
     let mut diff = tree.diff(onto, &EverythingMatcher);
     while let Some(entry) = diff.next().await {
-        let before = entry.values?.before;
-        let value = kept.remove(&entry.path).unwrap_or(before);
+        let Diff { before, after } = entry.values?;
+        if let Some(value) = kept.remove(&entry.path) {
+            values.push((entry.path, value));
+            continue;
+        }
+        // Trees of different arities spell one value with different terms:
+        // a path that is not conflicted has one term per side, and a
+        // conflict takes `onto`'s shape where it has as many sides.
+        let (before, simplified) = (before.simplify(), after.simplify());
+        if before == simplified {
+            continue;
+        }
+        let value = if !before.is_resolved() && before.num_sides() == simplified.num_sides() {
+            after.update_from_simplified(before)
+        } else {
+            before
+        };
         values.push((entry.path, value));
     }
     let mut builder = MergedTreeBuilder::new(onto.clone());
@@ -2383,6 +2395,9 @@ async fn parse_markers(
     let Some(Some(TreeValue::File { id, .. })) = values.before.as_resolved() else {
         return Ok(None);
     };
+    if values.after.is_resolved() {
+        return Ok(None);
+    }
     let store = tree.store();
     let materialized =
         conflicts::materialize_tree_value(store, path, values.after.clone(), tree.labels()).await?;

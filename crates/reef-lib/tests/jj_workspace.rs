@@ -1063,6 +1063,64 @@ async fn an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict() {
     }
 }
 
+// Issue #92 (review): a workspace that already holds a saved conflict,
+// edited inside its markers, still reads back the markers of a second,
+// unsaved one, and keeps the edit.
+#[tokio::test]
+async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both() {
+    let mut fx = Fixture::new().await;
+    let (mut y, y_root, c) =
+        busy_workspace(&mut fx, &[("a.txt", "one\n"), ("x.txt", "x1\n")]).await;
+    let c2 = write_on(&mut fx, &c, &[content("x.txt", "x2\n")]).await;
+    write(&y_root, "x.txt", "x3\n");
+    let (saved, _) = carry_snapshot(&fx, &mut y, (&c, &c2), None).await;
+    fx.main.set_head(Arc::clone(&saved.repo));
+
+    write_on(&mut fx, &saved.commit_id, &[content("a.txt", "two\n")]).await;
+    write(&y_root, "a.txt", "three\n");
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(&saved.commit_id),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.carried());
+    let unsaved = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    pending
+        .check_out_carried(&unsaved.repo, &unsaved.commit_id)
+        .await
+        .unwrap();
+    drop(pending);
+    fx.main.set_head(Arc::clone(&unsaved.repo));
+    write(&y_root, "b.txt", "b\n");
+    // An edit inside the saved conflict's markers.
+    let x = std::fs::read_to_string(y_root.join("x.txt")).unwrap();
+    assert!(x.contains("x3"), "{x}");
+    write(&y_root, "x.txt", &x.replace("x3", "x4"));
+
+    let recorded = record(&fx, &mut y, &unsaved.commit_id).await;
+    assert_eq!(
+        conflicted_paths(&recorded.repo, &recorded.commit_id, 10).unwrap(),
+        (vec!["a.txt".to_owned(), "x.txt".to_owned()], 2)
+    );
+    let x = file_in(&recorded.repo, &recorded.commit_id, "x.txt").await;
+    assert!(x.as_deref().is_some_and(|x| x.contains("x4")), "{x:?}");
+    let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+    assert!(!again.changed);
+}
+
 /// Snapshots `y` against `main`'s head, expecting `expected`, as the
 /// daemon does: commits, checks a carried commit out, and saves.
 async fn record(
