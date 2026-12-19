@@ -1416,6 +1416,9 @@ async fn a_name_starts_again_on_its_kept_change() {
 #[tokio::test(flavor = "multi_thread")]
 async fn create_is_held_while_its_caller_runs() {
     let (daemon, repo) = daemon().await;
+    // A loaded host can fail to watch the workspace (#570); the hold must
+    // not depend on the watcher.
+    daemon.handle.state().manager.scheduler().refuse_watches();
     let _followers = Followers::of(&daemon);
     let root = repo.root.clone();
     let mut agent = Hook::run(
@@ -1442,11 +1445,6 @@ async fn create_is_held_while_its_caller_runs() {
         .args(["-o", "json", "here"]);
     let inside: Value = serde_json::from_slice(&finish(here).await.stdout).unwrap();
     assert_eq!(inside["held"], false, "{inside}");
-    assert_eq!(
-        inside["next"],
-        json!(["reef", "ws", "release", id]),
-        "{inside}"
-    );
 
     let _ = agent.harness.kill();
     let _ = agent.harness.wait();

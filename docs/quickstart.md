@@ -203,7 +203,7 @@ With Claude Code, `reef init` also writes `.mcp.json`, which starts `reef mcp`: 
 A workspace whose agent stops heartbeating is reclaimed: a final snapshot, then the directory goes. `reef ws create` renews a lease while the program that ran it runs, here your terminal, so pass `--hold-while none` to keep only the lease. Make one with a one-minute lease, write a file, and walk away:
 
 ```sh
-cd "$(reef ws create --lease 1m --hold-while none --purpose 'reclaim demo')"
+cd "$(reef ws create -o text --lease 1m --hold-while none --purpose 'reclaim demo')"
 echo "notes from an agent that went away" > NOTES.md
 cd ~/src/path-to-regexp
 ```

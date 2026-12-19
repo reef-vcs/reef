@@ -226,7 +226,7 @@ impl TextRow for Store {
     }
 }
 
-/// Only the path, so `cd "$(reef ws create)"` works.
+/// Only the path, so `cd "$(reef ws create -o text)"` works.
 impl TextRender for Created {
     fn render(&self, w: &mut dyn Write) -> io::Result<()> {
         writeln!(w, "{}", self.workspace.path)
