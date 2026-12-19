@@ -1672,10 +1672,11 @@ async fn a_describe_by_change_id_of_a_workspace_moved_back_to_the_same_files_des
 }
 
 // Issue #577: after the refusal, `reef status` keeps the files in a new
-// commit of the change, which is then divergent. A proposal refuses, and
-// its `next` lists the change's commits, as a publish's refusal does.
+// commit of the change, which is then divergent. A proposal, a publish and
+// a rebase refuse with CHANGE_DIVERGENT, and each refusal's `next` is a
+// `reef log` that lists the change's commits.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_proposal_of_a_change_left_divergent_names_a_command_listing_its_commits() {
+async fn a_refusal_of_a_change_left_divergent_names_a_command_listing_its_commits() {
     let (daemon, repo, ws, _hold, _) = before_a_branch_moved_back().await;
     reefs_import(&daemon, &repo).await;
     daemon
@@ -1684,27 +1685,72 @@ async fn a_proposal_of_a_change_left_divergent_names_a_command_listing_its_commi
         .await
         .unwrap();
     assert!(inspect(&daemon, &repo, &ws).await.divergent);
-
-    let error = daemon
-        .client
-        .transition_change(reef_api::v1::TransitionChangeRequest {
-            workspace: ws.id.clone(),
-            revision: "@".to_owned(),
-            to: reef_api::v1::LifecycleState::Proposed.into(),
-            ..reef_api::v1::TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap_err();
-    let reef_daemon::client::ClientError::Rpc { reason, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(reason, "CHANGE_DIVERGENT", "{error:?}");
-    let next = error.advice().map(|advice| advice.next).unwrap_or_default();
-    assert_eq!(
-        next,
-        ["reef", "log", "-r", &format!("change_id({})", ws.change_id)],
-        "{error:?}"
+    let ahead = git(
+        &repo.root,
+        &[],
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "ahead"],
     );
+    git(&repo.root, &[], &["branch", "ahead", ahead.trim()]);
+
+    let client = &daemon.client;
+    let refusals = [
+        client
+            .transition_change(reef_api::v1::TransitionChangeRequest {
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                to: reef_api::v1::LifecycleState::Proposed.into(),
+                ..reef_api::v1::TransitionChangeRequest::default()
+            })
+            .await
+            .map(drop),
+        client
+            .publish_change(reef_api::v1::PublishChangeRequest {
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                description: "published".to_owned(),
+                ..reef_api::v1::PublishChangeRequest::default()
+            })
+            .await
+            .map(drop),
+        client
+            .rebase_change(reef_api::v1::RebaseChangeRequest {
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                onto: "ahead".to_owned(),
+                skip_fetch: true,
+                ..reef_api::v1::RebaseChangeRequest::default()
+            })
+            .await
+            .map(drop),
+    ];
+    for (write, refusal) in ["propose", "publish", "rebase"].iter().zip(refusals) {
+        let error = refusal.expect_err(write);
+        let reef_daemon::client::ClientError::Rpc { reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(reason, "CHANGE_DIVERGENT", "{error:?}");
+        let next = error.advice().map(|advice| advice.next).unwrap_or_default();
+        let ["reef", "log", "-r", revset] = next.iter().map(String::as_str).collect::<Vec<_>>()[..]
+        else {
+            panic!("a `reef log -r`: {error:?}");
+        };
+        let listed = client
+            .list_changes(reef_api::v1::ListChangesRequest {
+                workspace: ws.id.clone(),
+                revset: revset.to_owned(),
+                skip_snapshot: true,
+                ..reef_api::v1::ListChangesRequest::default()
+            })
+            .await
+            .unwrap_or_else(|error| panic!("`reef log -r {revset}` runs: {error:?}"));
+        let commits: BTreeSet<_> = listed
+            .iter()
+            .filter_map(|entry| entry.change.as_ref())
+            .filter(|change| change.change_id == ws.change_id)
+            .map(|change| change.commit_id.clone())
+            .collect();
+        assert_eq!(commits.len(), 2, "both commits of the change: {listed:?}");
+    }
 }
 
 // Issue #577: a rebase resolves at its write, after its snapshots. A move
