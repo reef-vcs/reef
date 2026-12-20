@@ -1786,7 +1786,7 @@ async fn a_rebase_whose_workspace_moves_back_after_its_snapshots_rebases_nothing
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_create_on_the_change_of_a_workspace_moved_back_creates_nothing() {
+async fn a_create_or_move_onto_the_change_of_a_workspace_moved_back_does_nothing() {
     let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
     reefs_import(&daemon, &repo).await;
     let count = || {
@@ -1817,6 +1817,24 @@ async fn a_create_on_the_change_of_a_workspace_moved_back_creates_nothing() {
         assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
     }
     assert_eq!(count(), before, "no workspace was created");
+
+    let other = create(&daemon, &repo, None).await;
+    let error = daemon
+        .client
+        .move_workspace(reef_api::v1::MoveWorkspaceRequest {
+            workspace: other.id.clone(),
+            target: Some(reef_api::v1::move_workspace_request::Target::NewOn(
+                ws.change_id.clone(),
+            )),
+            ..reef_api::v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+    assert_eq!(
+        inspect(&daemon, &repo, &other).await.commit_id,
+        other.commit_id
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
