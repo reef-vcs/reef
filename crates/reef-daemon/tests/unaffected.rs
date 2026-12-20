@@ -1385,3 +1385,109 @@ async fn a_merge_offers_both_parents() {
         assert!(parents.contains(&commit.as_str()), "{evaluation:#?}");
     }
 }
+
+/// Indexes `revision`, waiting for the pass.
+async fn index(client: &Client, repo: &str, revision: &str) {
+    client
+        .index_symbols(IndexSymbolsRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            wait: Some(prost_types::Duration {
+                seconds: 120,
+                nanos: 0,
+            }),
+            ..IndexSymbolsRequest::default()
+        })
+        .await
+        .unwrap();
+}
+
+// #511: a name's references in file versions the judged tree does not hold
+// neither cap the lookup nor add a caller, and the tree's own versions
+// decide, whichever version of a path the index stored last.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_judged_trees_references_count() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (main, _key, _passes) = setup(&daemon, &repo).await;
+    // A fourth crate whose one file calls `helper_b`.
+    let base = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[
+            ("crates/d/Cargo.toml", "[package]\nname = \"d\"\n"),
+            (
+                "crates/d/src/lib.rs",
+                "pub fn d() -> u8 { b::helper_b() }\n",
+            ),
+        ],
+    )
+    .await;
+    index(client, &repo.id, &base.commit_id).await;
+    // Indexed after `base`, so each of these versions is stored later than
+    // `base`'s: `crates/c` no longer calls `helper_b`, `crates/a` now does,
+    // `crates/d` calls it twice, and four more files in `crates/a` call it
+    // 10,004 times in all, more than a lookup reads.
+    let calls = format!(
+        "pub fn m() {{\n{}}}\n",
+        "    b::helper_b();\n".repeat(2_501)
+    );
+    let other = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[
+            ("crates/c/src/lib.rs", "pub fn c() -> u8 { 7 }\n"),
+            (
+                "crates/a/src/lib.rs",
+                "pub fn parse(text: &str) -> u8 { text.len() as u8 }\n\
+                 pub fn other() -> u8 { b::helper_b() }\n",
+            ),
+            (
+                "crates/d/src/lib.rs",
+                "pub fn d() -> u8 { b::helper_b() + b::helper_b() }\n",
+            ),
+            ("crates/a/src/m1.rs", &calls),
+            ("crates/a/src/m2.rs", &calls),
+            ("crates/a/src/m3.rs", &calls),
+            ("crates/a/src/m4.rs", &calls),
+        ],
+    )
+    .await;
+    index(client, &repo.id, &other.commit_id).await;
+
+    // The judged tree holds `base`'s versions: `crates/c`'s calls
+    // `helper_b` and its newer one does not, `crates/a`'s does not and its
+    // newer one does, and `crates/d`'s calls it, as its newer one does.
+    let change = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("crates/b/src/lib.rs", "pub fn helper_b() -> u8 { 14 }\n")],
+    )
+    .await;
+    let evaluation = evaluated(client, &repo.id, &change.commit_id).await;
+    let parent = selection(&evaluation, "parent", "test");
+    assert_eq!(parent.full, "", "{parent:#?}");
+    let affected: Vec<(&str, &str, &str)> = parent
+        .affected
+        .iter()
+        .map(|target| {
+            (
+                target.target.as_str(),
+                target.why.as_str(),
+                target.via.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        affected,
+        vec![
+            ("crates/b", "path", "crates/b/src/lib.rs"),
+            ("crates/c", "calls", "helper_b"),
+            ("crates/d", "calls", "helper_b"),
+        ],
+        "{parent:#?}"
+    );
+}
