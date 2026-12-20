@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_client::json::{
@@ -12,7 +13,7 @@ use reef_client::json::{
 
 use serde::Serialize;
 
-use super::out::{TextRender, TextRow, block};
+use super::out::{TextRender, TextRow, block, shell_line};
 
 /// An id in these lines: the first 12 characters, as the other text forms
 /// show ids.
@@ -356,6 +357,113 @@ fn mover_text(moved: &BaseMove) -> String {
         (None, true) => "A write outside a workspace".to_owned(),
         (None, false) => format!("A write outside a workspace ({owner})"),
     }
+}
+
+/// Where a store note's reader removes a symlinked store's link.
+#[derive(Clone, Copy)]
+pub(crate) enum StoreRemoval {
+    /// At the workspace's path: `ws create` and `reef here`, whose
+    /// workspace outlives the command.
+    AtPath,
+    /// Inside the next `ws run`: a plain `ws run` releases its workspace
+    /// when the command exits, so a path it printed is gone by then.
+    InRun,
+}
+
+/// #278: a sentence for each store still mounted in `ws`: read-only, and
+/// how to install into the workspace anyway. A symlink the agent removed is
+/// no longer the store; a remote daemon's paths cannot be checked here.
+pub(crate) fn read_only_stores_text(ws: &Workspace, removal: StoreRemoval) -> Option<String> {
+    let sentences: Vec<String> = ws
+        .stores
+        .iter()
+        .filter_map(|store| {
+            let path = Path::new(&ws.path).join(&store.mount);
+            let installed = if store.verified {
+                ", installed from its lockfile"
+            } else {
+                ""
+            };
+            let named = format!(
+                "{} is the read-only store {}{installed}: an install that empties it, such as `npm ci`,",
+                store.mount, store.name
+            );
+            if store.mode == "bind" {
+                return Some(format!(
+                    "{named} fails, and a bind mount cannot be removed from inside the workspace."
+                ));
+            }
+            let linked = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
+            if !linked && !super::remote_mode() {
+                return None;
+            }
+            let way_out = match removal {
+                StoreRemoval::AtPath => {
+                    let rm = shell_line(&["rm".to_owned(), path.display().to_string()]);
+                    format!("`{rm}` first")
+                }
+                StoreRemoval::InRun => {
+                    let rm = shell_line(&["rm".to_owned(), store.mount.clone()]);
+                    let spec = std::fs::read_to_string(Path::new(&ws.path).join("reef.toml"));
+                    match spec.ok().and_then(|spec| store_install(&spec, &store.name)) {
+                        Some(build) => {
+                            let run = shell_line(&[
+                                "reef".to_owned(),
+                                "ws".to_owned(),
+                                "run".to_owned(),
+                                "--".to_owned(),
+                                "sh".to_owned(),
+                                "-c".to_owned(),
+                                format!("{rm} && {}", shell_line(&build)),
+                            ]);
+                            format!("remove the link in the same run, as in `{run}`")
+                        }
+                        None => format!(
+                            "remove the link with `{rm}` and run the store's install in the same `reef ws run`"
+                        ),
+                    }
+                }
+            };
+            Some(format!(
+                "{named} fails with EACCES. To install your own copy, {way_out}."
+            ))
+        })
+        .collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
+/// The `build` argv of the `[[store]]` named `name` in the text of a
+/// `reef.toml`, when an agent can run it as is from the workspace root,
+/// where `ws run` starts and the daemon runs a build. `None` when the store
+/// is not there, when its build needs `[store.env]` or `REEF_STORE_*`,
+/// which only the daemon sets, or when a word holds a control character
+/// that would reach the terminal. `reef` does not link the daemon's spec
+/// parser (R2.05), so this reads the two keys it needs.
+fn store_install(spec: &str, name: &str) -> Option<Vec<String>> {
+    let doc: toml_edit::DocumentMut = spec.parse().ok()?;
+    let store = doc
+        .get("store")?
+        .as_array_of_tables()?
+        .iter()
+        .find(|store| store.get("name").and_then(toml_edit::Item::as_str) == Some(name))?;
+    if store
+        .get("env")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|env| !env.is_empty())
+    {
+        return None;
+    }
+    let build = store
+        .get("build")?
+        .as_array()?
+        .iter()
+        .map(|word| word.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let runnable = !build.is_empty()
+        && build
+            .iter()
+            .all(|word| !word.contains("REEF_STORE_") && !word.chars().any(char::is_control));
+    runnable.then_some(build)
 }
 
 /// The notice a moved workspace shows (#424), in one sentence: who moved
@@ -857,6 +965,39 @@ impl TextRender for GcReports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_install_is_its_build_when_an_agent_can_run_it() {
+        let spec = r#"
+[[store]]
+name = "web"
+lockfile = "web/package-lock.json"
+mount = "web/node_modules"
+build = ["npm", "ci", "--prefix", "web", "--ignore-scripts"]
+
+[[store]]
+name = "env"
+lockfile = "a.lock"
+mount = "a"
+build = ["pnpm", "install"]
+[store.env]
+CI = "1"
+
+[[store]]
+name = "dir"
+lockfile = "b.lock"
+mount = "b"
+build = ["sh", "-c", "cp -R x \"$REEF_STORE_DIR\""]
+"#;
+        assert_eq!(
+            store_install(spec, "web").unwrap(),
+            ["npm", "ci", "--prefix", "web", "--ignore-scripts"]
+        );
+        assert_eq!(store_install(spec, "env"), None);
+        assert_eq!(store_install(spec, "dir"), None);
+        assert_eq!(store_install(spec, "absent"), None);
+        assert_eq!(store_install("not toml [", "web"), None);
+    }
 
     #[test]
     fn the_web_ui_line_says_whose_the_address_is() {

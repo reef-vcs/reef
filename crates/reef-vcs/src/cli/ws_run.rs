@@ -43,8 +43,9 @@ use tokio::time::Instant;
 use super::env::reef_env;
 use super::error::kind_text;
 use super::heartbeat::{Heartbeater, heartbeats};
+use super::render::StoreRemoval;
 use super::repo::missing;
-use super::ws::{CreateTarget, lease_length, note_default_start};
+use super::ws::{CreateTarget, lease_length, note_default_start, note_read_only_stores};
 use super::{CliError, Ctx, Global, Out};
 
 /// A second SIGINT or SIGTERM within this long of the first kills the
@@ -325,6 +326,7 @@ async fn create(
     note_default_start(ctx, &response.start);
     let start = (!response.start.is_empty()).then_some(response.start);
     let ws = response.workspace.ok_or_else(|| missing("workspace"))?;
+    note_read_only_stores(ctx, &json::Workspace::from(&ws), StoreRemoval::InRun);
     Ok((ws, start))
 }
 
