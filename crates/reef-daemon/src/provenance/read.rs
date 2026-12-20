@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use reef_api::v1;
-use reef_evidence::provenance::{Checked, check, context_digest};
+use reef_evidence::provenance::{Checked, Record, check, context_digest};
 use reef_evidence::session::Custody;
 
 use super::session::context_message;
@@ -42,23 +42,56 @@ const CACHE_CAPACITY: usize = 20_000;
 /// BLAKE3 collision.
 type VerdictKey = ([u8; 32], [u8; 32]);
 
+/// What a read uses from a verified record: its parsed record, id, key id
+/// and whether the envelope was canonical when checked. The canonical
+/// envelope and decoded payload are dropped: the cache key already covers
+/// the envelope bytes, and no read uses the payload after checking.
+struct Verified {
+    record: Record,
+    id: String,
+    key_id: String,
+    canonical: bool,
+}
+
+impl Verified {
+    /// What reads keep from `checked`, checked against `envelope`, the
+    /// bytes whose cache key it was verified under.
+    fn new(envelope: &[u8], checked: Checked) -> Verified {
+        let canonical = checked.canonical == envelope;
+        let key_id = checked.key_id().to_string();
+        let id = checked.id;
+        let record = checked.record;
+        Verified {
+            record,
+            id,
+            key_id,
+            canonical,
+        }
+    }
+
+    /// The signer's key id.
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+}
+
 /// Verified records by the bytes they verified over.
 #[derive(Default)]
 struct VerifiedCache {
-    entries: HashMap<VerdictKey, Arc<Checked>>,
+    entries: HashMap<VerdictKey, Arc<Verified>>,
     order: VecDeque<VerdictKey>,
 }
 
 impl VerifiedCache {
     /// The cached result for `key`.
-    fn get(&self, key: &VerdictKey) -> Option<Arc<Checked>> {
+    fn get(&self, key: &VerdictKey) -> Option<Arc<Verified>> {
         self.entries.get(key).cloned()
     }
 
     /// Keeps `checked` for `key`, evicting the oldest entry when full. A
     /// concurrent reader may have stored `key` meanwhile; its result is the
     /// same, so keep the first.
-    fn insert(&mut self, key: VerdictKey, checked: Arc<Checked>) {
+    fn insert(&mut self, key: VerdictKey, checked: Arc<Verified>) {
         if self.entries.contains_key(&key) {
             return;
         }
@@ -83,7 +116,7 @@ fn fingerprint(bytes: &[u8]) -> [u8; 32] {
 /// `envelope`'s signature checked with `public_key`, verifying it the first
 /// time this pair of bytes is seen and returning the cached result after.
 /// `None` when the signature does not verify, which is not cached.
-fn verified(envelope: &[u8], public_key: &[u8]) -> Option<Arc<Checked>> {
+fn verified(envelope: &[u8], public_key: &[u8]) -> Option<Arc<Verified>> {
     let key = (fingerprint(envelope), fingerprint(public_key));
     if let Some(checked) = VERIFIED
         .lock()
@@ -94,7 +127,7 @@ fn verified(envelope: &[u8], public_key: &[u8]) -> Option<Arc<Checked>> {
     }
     #[cfg(any(test, feature = "testing"))]
     record_signature_check(envelope);
-    let checked = Arc::new(check(envelope, public_key).ok()?);
+    let checked = Arc::new(Verified::new(envelope, check(envelope, public_key).ok()?));
     VERIFIED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -104,11 +137,11 @@ fn verified(envelope: &[u8], public_key: &[u8]) -> Option<Arc<Checked>> {
 
 /// Whether `checked` is `stored`'s record: its canonical form, its id, and
 /// every index column.
-fn matches(stored: &StoredProvenance, checked: &Checked) -> bool {
+fn matches(stored: &StoredProvenance, checked: &Verified) -> bool {
     let row = &stored.row;
     let record = &checked.record;
     let context = &record.context;
-    checked.canonical == row.envelope
+    checked.canonical
         && checked.id == row.id
         && row.format == 1
         && row.commit_id == record.commit_id
@@ -118,7 +151,7 @@ fn matches(stored: &StoredProvenance, checked: &Checked) -> bool {
         && row.session_id == record.session
         && u64::try_from(row.sequence).ok() == Some(record.sequence)
         && row.kind == record.kind
-        && row.key_id == checked.key_id().as_str()
+        && row.key_id == checked.key_id()
         && row.agent == record.agent
         && row.declared
             == DeclaredColumns {
@@ -168,7 +201,7 @@ pub fn read_records(
     rows: Vec<StoredProvenance>,
     with_envelope: bool,
 ) -> Result<Vec<v1::ProvenanceRecord>, DbError> {
-    let checked: Vec<(StoredProvenance, Option<Arc<Checked>>)> = rows
+    let checked: Vec<(StoredProvenance, Option<Arc<Verified>>)> = rows
         .into_iter()
         .map(|stored| {
             let checked = stored
@@ -180,7 +213,7 @@ pub fn read_records(
         .collect();
     let key_ids: BTreeSet<&str> = checked
         .iter()
-        .filter_map(|(_, checked)| checked.as_ref().map(|c| c.key_id().as_str()))
+        .filter_map(|(_, checked)| checked.as_ref().map(|c| c.key_id()))
         .collect();
     let keys: HashMap<String, ReadKey> = if key_ids.is_empty() {
         HashMap::new()
@@ -200,7 +233,7 @@ pub fn read_records(
 
 fn record_message(
     stored: &StoredProvenance,
-    checked: Option<&Checked>,
+    checked: Option<&Verified>,
     keys: &HashMap<String, ReadKey>,
     with_envelope: bool,
 ) -> v1::ProvenanceRecord {
@@ -255,7 +288,7 @@ fn record_message(
         },
         context.declared_on_ms.map(Timestamp),
     ));
-    message.key_id = checked.key_id().to_string();
+    message.key_id.clone_from(&checked.key_id);
     if !valid {
         tracing::warn!(
             provenance_id = %row.id,
@@ -264,7 +297,7 @@ fn record_message(
         message.identity = Some(unverified_identity(recorded_at));
         return message;
     }
-    let read = keys.get(checked.key_id().as_str());
+    let read = keys.get(checked.key_id());
     let mut identity = key_identity(read, recorded_at);
     let foreign = read
         .and_then(|read| read.certified.as_ref())
