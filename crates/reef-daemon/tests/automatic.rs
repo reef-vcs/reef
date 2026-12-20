@@ -816,6 +816,50 @@ async fn land_waits_for_requested_evidence() {
     executor.stop().await;
 }
 
+// #467: passing evidence added after the service asked for it is judged at
+// once, with no wait, and the land is not held for the job.
+#[tokio::test(flavor = "multi_thread")]
+async fn land_judges_evidence_added_after_the_request() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy("")).await;
+    let change = commit_on(client, &repo.id, &main.commit_id, &[("x.txt", "x\n")]).await;
+    propose(client, &repo.id, &change).await;
+    let waiting = status_until(client, &repo.id, &change, AutomaticState::Waiting).await;
+    evidence(
+        client,
+        &repo.id,
+        &change,
+        Verdict::Pass,
+        &trusted_key(client).await,
+    )
+    .await;
+    let response = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 0,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(response.waiting.is_none(), "{response:#?}");
+    assert!(response.landing.is_some(), "{response:#?}");
+    assert_eq!(
+        finished(client, &repo.id, &change.change_id)
+            .await
+            .outcome(),
+        Outcome::Landed
+    );
+    // No executor runs here, so the change landed without the job.
+    let job = jobs(client, &repo.id)
+        .await
+        .into_iter()
+        .find(|job| job.job_id == waiting.job_ids[0])
+        .unwrap();
+    assert_ne!(job.state(), v1::JobState::Completed, "{job:#?}");
+}
+
 // 3. Two proposals on one tree share one job.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_job_per_tree() {

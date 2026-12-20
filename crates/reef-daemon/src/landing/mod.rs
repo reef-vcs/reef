@@ -1641,7 +1641,7 @@ pub enum Landed {
     /// The gate judged it: the landing, as the wait left it.
     Judged(Box<LandOutcome>),
     /// It still waits for evidence the automatic service asked for (R3.45):
-    /// nothing was judged or recorded.
+    /// the gate refused it, and nothing was recorded.
     Waiting {
         /// Its automatic status.
         status: Box<AutomaticStatus>,
@@ -1652,7 +1652,8 @@ pub enum Landed {
 
 /// Asks for a landing; see the module docs. A change waiting for evidence
 /// the automatic service asked executors for is judged once that evidence
-/// is in, within the wait (R3.45). Runs as its own task, so a caller that
+/// is in, within the wait (R3.45); when the wait ends, the gate judges it,
+/// and it still waits only if refused. Runs as its own task, so a caller that
 /// stops waiting cannot cut it between its enqueue's operation and its row.
 pub async fn land_change(
     state: &Arc<AppState>,
@@ -1674,7 +1675,7 @@ pub async fn land_change(
             })
             .await??
     };
-    if let Some(status) = automatic::wait_for_evidence(
+    let waiting = automatic::wait_for_evidence(
         state,
         request.repo,
         info.change_id.as_str(),
@@ -1683,21 +1684,24 @@ pub async fn land_change(
         person_request(&request),
     )
     .await
-        // A revert's stack is never landed unasked once its checks are in
-        // (R3.47): the gate answers now, with what it lacks.
-        && !status.held
-    {
-        return Ok(Landed::Waiting {
-            status: Box::new(status),
-            change: Box::new(info),
-        });
-    }
+    // A revert's stack is never landed unasked once its checks are in
+    // (R3.47): the gate answers now, with what it lacks.
+    .filter(|status| !status.held);
     let task_state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    let mut outcome = tokio::spawn(
+    let judged = tokio::spawn(
         async move {
-            let outcome = gate(&task_state, request).await?;
+            let outcome = match decide(&task_state, &request).await? {
+                Gate::Queued(outcome) => *outcome,
+                Gate::Judged(judgment) => match waiting {
+                    // The status may predate evidence that meets what it
+                    // waits for (#467), so the gate judges now; a refusal
+                    // still waits for the jobs and records nothing.
+                    Some(status) if judgment.refuses() => return Ok(Err(Box::new(status))),
+                    _ => write(&task_state, request, *judgment).await?,
+                },
+            };
             // Woken here, so a caller that goes away cannot leave a queued
             // change with no worker.
             if std::iter::once(&outcome.landing)
@@ -1706,12 +1710,21 @@ pub async fn land_change(
             {
                 worker::wake(&task_state, outcome.landing.row.repo_id);
             }
-            Ok::<_, LandingError>(outcome)
+            Ok::<_, LandingError>(Ok(outcome))
         }
         .instrument_with(span),
     )
     .await
     .map_err(|_| LandingError::Thread(RepoThreadError::Panicked { id: repo }))??;
+    let mut outcome = match judged {
+        Ok(outcome) => outcome,
+        Err(status) => {
+            return Ok(Landed::Waiting {
+                status,
+                change: Box::new(info),
+            });
+        }
+    };
     let deadline = started + wait;
     for member in &mut outcome.stack {
         if member.row.outcome == Outcome::Queued.as_str() {
@@ -1825,6 +1838,15 @@ pub(crate) struct Judgment {
     /// Whether the policy that judged them pushes (R3.17).
     pub(crate) pushing: bool,
     who: Requester,
+}
+
+impl Judgment {
+    /// Whether the gate refuses any change of the stack.
+    fn refuses(&self) -> bool {
+        self.decided
+            .iter()
+            .any(|decision| matches!(decision, Decided::Block { .. }))
+    }
 }
 
 /// What [`decide`] found.
@@ -2116,16 +2138,6 @@ pub(crate) async fn judge_slots(
         }
     }
     Ok((decided, pushing))
-}
-
-/// The gate: [`decide`], then its writes: a refusal of a change landed alone
-/// is a blocked row, and a stack's passing prefix is queued in one operation
-/// with the rest blocked.
-async fn gate(state: &Arc<AppState>, request: LandRequest) -> Result<LandOutcome, LandingError> {
-    match decide(state, &request).await? {
-        Gate::Queued(outcome) => Ok(*outcome),
-        Gate::Judged(judgment) => write(state, request, *judgment).await,
-    }
 }
 
 /// The gate's writes for `judgment` (R3.45: also the automatic service's).

@@ -653,7 +653,7 @@ pub(crate) async fn land(ctx: &Ctx, args: LandArgs) -> Result<(), CliError> {
         .await
         .map_err(|error| advice.refine(error))?;
     // Still waiting for evidence the daemon asked executors for (R3.45):
-    // nothing was judged or recorded.
+    // the gate refused it, and nothing was recorded.
     if let Some(waiting) = &response.waiting {
         return Err(still_waiting(&args.revision, wait, waiting));
     }
