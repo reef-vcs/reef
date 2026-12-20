@@ -137,5 +137,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md) | Reading back a conflicted check-out whose state was not saved | accepted (amended by [0124](0124-checking-out-a-conflict-read-back.md)) |
 | [0124](0124-checking-out-a-conflict-read-back.md) | Checking out a conflict read back | accepted |
 | [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md) | The selection's reference lookup reads only the judged tree's file versions | accepted |
-| [0125](0125-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
 | [0126](0126-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
