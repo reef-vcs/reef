@@ -350,6 +350,47 @@ async fn setup(daemon: &TestDaemon, repo: &SyntheticRepo) -> Setup {
     Setup { main, change }
 }
 
+/// A second evaluation of the same change verifies no provenance signature
+/// again: each record's signature is checked once and cached.
+#[tokio::test(flavor = "multi_thread")]
+async fn provenance_signatures_are_verified_once() {
+    use reef_daemon::provenance::read::signature_checks;
+
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo).await;
+    let ws = workspace(client, &repo.id, &change.commit_id).await;
+    let records = 4usize;
+    for i in 0..records {
+        std::fs::write(
+            Path::new(&ws.path).join("crates/a/src/note.rs"),
+            format!("// {i}\n"),
+        )
+        .unwrap();
+        client.snapshot_workspace("", &ws.id, "").await.unwrap();
+    }
+    let own = change_at(client, &repo.id, &format!("{}@", ws_name(&ws))).await;
+
+    let before_first = signature_checks();
+    let first = evaluated(client, on(&repo.id, &own.commit_id)).await;
+    let first_checks = signature_checks() - before_first;
+    assert_eq!(input(&first).provenance.len(), records);
+    let expected = u64::try_from(records).unwrap();
+    assert!(
+        first_checks >= expected,
+        "the first evaluation checked {first_checks} signatures for {records} records"
+    );
+
+    let before_second = signature_checks();
+    let second = evaluated(client, on(&repo.id, &own.commit_id)).await;
+    let second_checks = signature_checks() - before_second;
+    assert_eq!(second.decision(), first.decision());
+    assert_eq!(
+        second_checks, 0,
+        "a second evaluation of the same change checked {second_checks} signatures again"
+    );
+}
+
 // 11.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(

@@ -58,6 +58,18 @@ fn matches(stored: &StoredProvenance, checked: &Checked) -> bool {
         && row.recorded_at.0 == record.recorded_on_ms
 }
 
+/// Test hook: how many provenance signatures the process has checked.
+#[cfg(any(test, feature = "testing"))]
+static SIGNATURE_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test hook: how many provenance signatures the process has checked since
+/// it started.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn signature_checks() -> u64 {
+    SIGNATURE_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `rows` read as the API's records; with `with_envelope`, each carries its
 /// canonical envelope. Blocking: the checks are CPU work.
 pub fn read_records(
@@ -68,10 +80,11 @@ pub fn read_records(
     let checked: Vec<(StoredProvenance, Option<Checked>)> = rows
         .into_iter()
         .map(|stored| {
-            let checked = stored
-                .public_key
-                .as_deref()
-                .and_then(|key| check(&stored.row.envelope, key).ok());
+            let checked = stored.public_key.as_deref().and_then(|key| {
+                #[cfg(any(test, feature = "testing"))]
+                SIGNATURE_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                check(&stored.row.envelope, key).ok()
+            });
             (stored, checked)
         })
         .collect();
