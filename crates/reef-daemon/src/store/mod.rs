@@ -110,6 +110,16 @@ pub struct MountedStore {
     pub verified: bool,
 }
 
+/// The request a workspace's stores are mounted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreRequest {
+    /// `ws create`, which skips a missing store by default from API
+    /// revision 77 and fails with `--require-stores`.
+    Create,
+    /// `ws move`, which fails unless `--skip-missing-stores`.
+    Move,
+}
+
 /// Failure of a store operation.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -126,6 +136,8 @@ pub enum StoreError {
         repo: RepoId,
         /// The commit the workspace was to start from.
         commit: String,
+        /// Which request wanted the store, for its flags in the advice.
+        request: StoreRequest,
     },
     /// The tree already has something at the mount path.
     #[error(
@@ -262,9 +274,20 @@ impl Advise for StoreError {
     fn advice(&self) -> Option<Advice> {
         match self {
             Self::Missing {
-                name, repo, commit, ..
+                name,
+                repo,
+                commit,
+                request,
+                ..
             } => Some(Advice::run(
-                "Build the store for this lockfile first (a store built by an older Reef, or for a mount path with another name, is rebuilt the same way), or go on without it with --skip-missing-stores, which a create does by default from API revision 77 (drop --require-stores).",
+                match request {
+                    StoreRequest::Create => {
+                        "Build the store for this lockfile first (a store built by an older Reef, or for a mount path with another name, is rebuilt the same way), or go on without it with --skip-missing-stores, which a create does by default from API revision 77 (drop --require-stores)."
+                    }
+                    StoreRequest::Move => {
+                        "Build the store for this lockfile first (a store built by an older Reef, or for a mount path with another name, is rebuilt the same way), or move without it with --skip-missing-stores."
+                    }
+                },
                 [
                     "reef",
                     "store",

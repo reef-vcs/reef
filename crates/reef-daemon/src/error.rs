@@ -1207,6 +1207,7 @@ mod tests {
     use crate::backend::{BackendError, BackendKind};
     use crate::model::{RepoId, WorkspaceId, WorkspaceState};
     use crate::repo::RepoThreadError;
+    use crate::store::StoreRequest;
 
     /// A request this daemon cannot serve as asked.
     #[derive(Debug, thiserror::Error)]
@@ -1488,6 +1489,7 @@ mod tests {
             hash: "ff".into(),
             repo,
             commit: "c0ffee".into(),
+            request: StoreRequest::Create,
         };
         // Wrapped, as `Create` returns it: the transparent variant delegates.
         let status = status(ManagerError::Store(missing));

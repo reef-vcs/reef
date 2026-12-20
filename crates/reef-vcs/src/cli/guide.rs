@@ -156,7 +156,7 @@ mod tests {
         use reef_daemon::error::status;
         use reef_daemon::lease::LeaseError;
         use reef_daemon::model::{RepoId, Timestamp, WorkspaceId, WorkspaceState};
-        use reef_daemon::store::StoreError;
+        use reef_daemon::store::{StoreError, StoreRequest};
         use reef_daemon::workspace::ManagerError;
 
         let ws: WorkspaceId = "bbbb000000000001".parse().unwrap();
@@ -171,6 +171,7 @@ mod tests {
                 hash: "ff".into(),
                 repo,
                 commit: "c0ffee".into(),
+                request: StoreRequest::Create,
             })),
             status(ManagerError::NotRegistered(std::env::temp_dir())),
             status(ManagerError::NotRegistered("/nonexistent/repo".into())),

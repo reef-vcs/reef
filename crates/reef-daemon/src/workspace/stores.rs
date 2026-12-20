@@ -18,7 +18,7 @@ use crate::backend::BackendKind;
 use crate::model::{Attention, RepoId, WorkspaceRecord};
 use crate::repo::RepoHandle;
 use crate::snapshot::SnapshotOutcome;
-use crate::store::{MountedStore, StoreError, StoreKey, StoreManager, hash_lockfile};
+use crate::store::{MountedStore, StoreError, StoreKey, StoreManager, StoreRequest, hash_lockfile};
 
 /// One `[[store]]` of a spec, resolved against a tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +91,8 @@ pub(super) struct StorePlan {
 pub(super) struct StoreRules<'a> {
     /// The repository, for the error's advice.
     pub repo: RepoId,
+    /// Which request this is, for the error's advice.
+    pub request: StoreRequest,
     /// Fail, or leave the store out.
     pub missing: MissingStores,
     /// A store left out without counting as missing.
@@ -102,6 +104,7 @@ impl CreateSpec {
     pub(super) fn store_rules(&self) -> StoreRules<'_> {
         StoreRules {
             repo: self.repo,
+            request: StoreRequest::Create,
             missing: self.missing_stores,
             skip: self.skip_store.as_deref(),
         }
@@ -157,6 +160,7 @@ impl Manager {
                         hash: target.key.lockfile_hash.clone(),
                         repo: rules.repo,
                         commit: commit.to_string(),
+                        request: rules.request,
                     }
                     .into());
                 }
