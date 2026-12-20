@@ -216,6 +216,6 @@ EOF
 if (cd "$tmp/links" && "$root/scripts/doc-links.sh") >"$tmp/out" 2>"$tmp/err"; then
     fail "doc-links accepted a fragment's parent-relative link"
 fi
-grep -q "999-root-link.md" "$tmp/err" || fail "parent-relative link error missing: $(cat "$tmp/err")"
+grep -q "999-root-link.md" "$tmp/out" || fail "parent-relative link error missing: $(cat "$tmp/out")"
 
 echo "ok: changelog-fold"

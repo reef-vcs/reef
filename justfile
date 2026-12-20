@@ -297,21 +297,26 @@ formal *ARGS:
 changelog:
     scripts/changelog-fold.sh
 
+# Checks changelog fragments and their fold without changing the checkout (#603).
+changelog-check:
+    scripts/test-changelog-fold.sh
+    d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cp -R CHANGELOG.md changelog.d "$d"; scripts/changelog-fold.sh "$d"
+
 # Every relative link in the repository's Markdown resolves (R1.24).
 doc-links:
     scripts/doc-links.sh
 
 # Everything CI runs, in CI order.
-ci: fmt-check api doc-links lint build agent-files installer test doc deny
+ci: fmt-check api doc-links changelog-check lint build agent-files installer test doc deny
 
-# Before pushing: rustfmt, the doc links, cargo deny and clippy, which are CI's quick gates and
-# cancel the rest of a pull request's run when they fail, then the agent files and the installer
-# lint. A minute or two warm, against the files in this directory. jj, and so a Reef workspace,
+# Before pushing: rustfmt, the doc links, the changelog check, cargo deny and clippy, which are
+# CI's quick gates and cancel the rest of a pull request's run when they fail, then the agent
+# files and the installer lint. A minute or two warm, against the files in this directory. jj, and so a Reef workspace,
 # runs no git hooks, so the pre-commit hook does not catch these there. Not covered: code compiled
 # only on another platform (clippy on macOS skips the Linux code) and the API schema's breaking
 # check (`just api-breaking`). The API schema and the installer lint need buf and shellcheck, and
 # are skipped with a warning without them; CI still runs both.
-preflight: fmt-check doc-links
+preflight: fmt-check doc-links changelog-check
     if command -v shellcheck >/dev/null; then {{just_executable()}} installer-lint; else echo "preflight: shellcheck is not installed, so the installer was not linted" >&2; fi
     if command -v buf >/dev/null; then {{just_executable()}} api; else echo "preflight: buf is not installed, so the API schema was not checked (brew install bufbuild/buf/buf)" >&2; fi
     {{just_executable()}} deny lint doc agent-files

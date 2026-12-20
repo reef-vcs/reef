@@ -115,13 +115,17 @@ jobs:
           # notes; a dry run checks them too.
           scripts/release-notes.sh "$version" >/dev/null
           # An unfolded fragment must never ship missing from the release
-          # notes. Dry runs on pull requests may still carry their own.
-          if [[ "$publish" == true && -d changelog.d ]]; then
-            fragments=$(find changelog.d -maxdepth 1 -type f ! -name README.md | LC_ALL=C sort)
-            if [[ -n "$fragments" ]]; then
-              echo "::error::changelog.d/ still holds unfolded fragments; run just changelog:"
-              echo "$fragments"
-              exit 1
+          # notes. Dry runs on pull requests may still carry their own, but a
+          # release pull request that already renamed Unreleased must have
+          # folded first, since just changelog no longer has a heading to use.
+          if [[ "$publish" == true ]] || ! grep -qxF '## [Unreleased]' CHANGELOG.md; then
+            if [[ -d changelog.d ]]; then
+              fragments=$(find changelog.d -maxdepth 1 -type f ! -name '.*' ! -name README.md | LC_ALL=C sort)
+              if [[ -n "$fragments" ]]; then
+                echo "::error::changelog.d/ still holds unfolded fragments; run just changelog:"
+                echo "$fragments"
+                exit 1
+              fi
             fi
           fi
           # The packages name this version and pin its tag (R2.25): a release

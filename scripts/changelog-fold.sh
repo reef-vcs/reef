@@ -32,6 +32,7 @@ for file in "$dir"/*; do
 
     header=""
     IFS= read -r header <"$file" || true
+    header=${header%$'\r'}
     if [[ "$header" != section:* ]]; then
         echo "error: $file is malformed: first line must be 'section: <Section>'" >&2
         exit 1
@@ -51,6 +52,7 @@ for file in "$dir"/*; do
     bullets=0
     line_no=1
     while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line%$'\r'}
         line_no=$((line_no + 1))
         if [[ -z "${line//[[:space:]]/}" ]]; then
             continue
@@ -119,6 +121,14 @@ awk '
             h[k] = 0
             for (i = start + 1; i < end; i++) {
                 if (L[i] == "### " S[k]) { h[k] = i; break }
+            }
+        }
+        for (i = start + 1; i < end; i++) {
+            for (k = 1; k <= 5; k++) {
+                if (L[i] ~ ("^### " S[k] "([[:space:]]|$)") && L[i] != "### " S[k]) {
+                    print "error: CHANGELOG.md has an ambiguous heading under Unreleased: " L[i] > "/dev/stderr"
+                    exit 1
+                }
             }
         }
         for (k = 1; k <= 5; k++) {
