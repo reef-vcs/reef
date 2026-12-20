@@ -182,7 +182,9 @@ fn inside(ws: &v1::Workspace, in_run: bool, held: bool, disk: Option<&DiskStatus
         hint.push(' ');
         hint.push_str(&overlap);
     }
-    if let Some(stores) = super::render::read_only_stores_text(&workspace) {
+    if let Some(stores) =
+        super::render::read_only_stores_text(&workspace, super::render::StoreRemoval::AtPath)
+    {
         hint.push(' ');
         hint.push_str(&stores);
     }

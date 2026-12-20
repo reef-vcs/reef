@@ -359,10 +359,21 @@ fn mover_text(moved: &BaseMove) -> String {
     }
 }
 
+/// Where a store note's reader removes a symlinked store's link.
+#[derive(Clone, Copy)]
+pub(crate) enum StoreRemoval {
+    /// At the workspace's path: `ws create` and `reef here`, whose
+    /// workspace outlives the command.
+    AtPath,
+    /// Inside the next `ws run`: a plain `ws run` releases its workspace
+    /// when the command exits, so a path it printed is gone by then.
+    InRun,
+}
+
 /// #278: a sentence for each store still mounted in `ws`: read-only, and
 /// how to install into the workspace anyway. A symlink the agent removed is
 /// no longer the store; a remote daemon's paths cannot be checked here.
-pub(crate) fn read_only_stores_text(ws: &Workspace) -> Option<String> {
+pub(crate) fn read_only_stores_text(ws: &Workspace, removal: StoreRemoval) -> Option<String> {
     let sentences: Vec<String> = ws
         .stores
         .iter()
@@ -386,9 +397,27 @@ pub(crate) fn read_only_stores_text(ws: &Workspace) -> Option<String> {
             if !linked && !super::remote_mode() {
                 return None;
             }
-            let rm = shell_line(&["rm".to_owned(), path.display().to_string()]);
+            let way_out = match removal {
+                StoreRemoval::AtPath => {
+                    let rm = shell_line(&["rm".to_owned(), path.display().to_string()]);
+                    format!("`{rm}` first")
+                }
+                StoreRemoval::InRun => {
+                    let rm = shell_line(&["rm".to_owned(), store.mount.clone()]);
+                    let run = shell_line(&[
+                        "reef".to_owned(),
+                        "ws".to_owned(),
+                        "run".to_owned(),
+                        "--".to_owned(),
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        format!("{rm} && npm ci"),
+                    ]);
+                    format!("remove the link in the same run, as in `{run}`")
+                }
+            };
             Some(format!(
-                "{named} fails with EACCES. To install your own copy, `{rm}` first."
+                "{named} fails with EACCES. To install your own copy, {way_out}."
             ))
         })
         .collect();

@@ -25,7 +25,7 @@ use super::changes::{note_divergence, short, workspace_after};
 use super::heartbeat::{Heartbeater, heartbeats};
 use super::holder::{self, HoldWhile, ReleasedBy};
 use super::out::TextRender;
-use super::render::{GcReports, lease_text, now_ms, span};
+use super::render::{GcReports, StoreRemoval, lease_text, now_ms, span};
 use super::repo::missing;
 use super::{CliError, Ctx, Global, RepoArg, absolute, provider, scope, ws_move, ws_run};
 
@@ -1075,7 +1075,7 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
     let response = create_declared(ctx, &args.target.repo()?, request, &args.provenance).await?;
     let created = Created::from_response(&response).ok_or_else(|| missing("workspace"))?;
     note_default_start(ctx, &response.start);
-    note_read_only_stores(ctx, &created.workspace);
+    note_read_only_stores(ctx, &created.workspace, StoreRemoval::AtPath);
     if let Some(holder) = holder {
         let id = &created.workspace.id;
         let lease = response.workspace.as_ref().and_then(|ws| ws.lease.as_ref());
@@ -1114,8 +1114,8 @@ pub(crate) fn note_default_start(ctx: &Ctx, start: &str) {
 
 /// #278: a created workspace's [`super::render::read_only_stores_text`],
 /// on stderr.
-pub(crate) fn note_read_only_stores(ctx: &Ctx, ws: &Workspace) {
-    if let Some(text) = super::render::read_only_stores_text(ws) {
+pub(crate) fn note_read_only_stores(ctx: &Ctx, ws: &Workspace, removal: StoreRemoval) {
+    if let Some(text) = super::render::read_only_stores_text(ws, removal) {
         ctx.out.note(&format!("reef: {text}"));
     }
 }
