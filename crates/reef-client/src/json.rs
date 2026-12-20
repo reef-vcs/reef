@@ -186,9 +186,8 @@ pub enum AttentionEffect {
         /// What the mark costs and what helps, in one sentence.
         hint: &'static str,
     },
-    /// The workspace still works, and its own fields say what helps:
-    /// `store-missing`'s `missing_stores`, which `reef here` names while
-    /// nothing is at a store's mount (#602).
+    /// The workspace still works, and fields beside the mark say what
+    /// helps, as `missing_stores` does for `store-missing` (#602).
     Detailed,
 }
 
@@ -1150,8 +1149,7 @@ impl From<&v1::MissingStore> for MissingStore {
 
 /// The hint naming each of `stores`, which workspace `workspace_id` of
 /// repository `repo_id` lacks for want of a build, and the `reef store
-/// build` argv for the first; `None` when `stores` is empty. `ws create`
-/// and `reef here` both say this (#602).
+/// build` argv for the first; `None` when `stores` is empty.
 pub fn missing_stores_advice(
     stores: &[MissingStore],
     workspace_id: &str,

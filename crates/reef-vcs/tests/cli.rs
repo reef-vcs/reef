@@ -1526,13 +1526,8 @@ async fn here_names_a_missing_store_and_its_build() {
         .iter()
         .map(|word| word.as_str().unwrap())
         .collect();
-    assert_eq!(
-        next[..7],
-        [
-            "reef", "store", "build", "deps", "--repo", &repo.id, "--rev"
-        ],
-        "{here}"
-    );
+    assert_eq!(here["next"], ws["next"], "the build ws create named");
+    assert_eq!(next[..4], ["reef", "store", "build", "deps"], "{here}");
 
     let inspect = run(reef(&daemon), &["-o", "text", "ws", "inspect", id]).await;
     assert!(

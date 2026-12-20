@@ -307,15 +307,16 @@ struct Dependencies {
     next: Vec<String>,
 }
 
-/// #602: the stores a `store-missing` workspace lacks with nothing at
-/// their mount, since a copy of its own there is the agent's install: the
-/// build of those with none, else the move that mounts the built ones.
+/// #602: the build of the stores a `store-missing` workspace lacks, else
+/// the move that mounts the built ones; nothing once the agent installed
+/// its own copy at any of their mounts.
 fn missing_store(ws: &Workspace) -> Option<Dependencies> {
-    let root = Path::new(&ws.path);
+    if ws.missing_stores.iter().any(|store| own_install(ws, store)) {
+        return None;
+    }
     let (built, unbuilt): (Vec<MissingStore>, Vec<MissingStore>) = ws
         .missing_stores
         .iter()
-        .filter(|store| root.join(&store.mount).symlink_metadata().is_err())
         .cloned()
         .partition(|store| store.built);
     if let Some((hint, next)) = missing_stores_advice(&unbuilt, &ws.id, &ws.repo_id) {
@@ -437,6 +438,15 @@ fn disk_advice(ws: &Workspace, disk: &DiskStatus, low: bool) -> (String, Vec<Str
 
 /// A `target` directory larger than this gets the Rust hint.
 const RUST_HINT_BYTES: u64 = 2 << 30;
+
+/// Something is at `store`'s mount in `ws`: the agent's own install,
+/// which `reef ws move` does not mount the store over.
+fn own_install(ws: &Workspace, store: &MissingStore) -> bool {
+    Path::new(&ws.path)
+        .join(&store.mount)
+        .symlink_metadata()
+        .is_ok()
+}
 
 /// #195: the first directory whose declared dependencies are not
 /// installed in this workspace, and the command that installs them.
@@ -1897,9 +1907,10 @@ mod tests {
         assert!(!hint.contains("largest idle"), "{hint}");
     }
 
-    /// #602: a store-missing workspace is told the store's build while
-    /// its change is worked on, beside the step where it may still be
-    /// built, and not at all once something is at the mount.
+    /// #602: a store-missing workspace is told the store's build at
+    /// `work` and beside the steps that may still build, nothing at the
+    /// rest; once built, the move that mounts it; nothing once something
+    /// is at any missing store's mount.
     #[test]
     fn a_missing_store_names_its_build_then_its_mount() {
         use v1::{ChangeStep as Step, LifecycleState as State};
@@ -1964,6 +1975,11 @@ mod tests {
             hint.contains("Store deps now has a build for this lockfile"),
             "{hint}"
         );
+        // A move mounts no store over the agent's own copy of another.
+        let mut tools = store(true);
+        tools.name = "tools".into();
+        tools.mount = "tools".into();
+        ws.missing_stores.push(tools);
         std::fs::create_dir_all(temp.path().join("vendor/deps")).unwrap();
         assert_eq!(advise_with_disk(&ws, false, false, None), alone);
     }

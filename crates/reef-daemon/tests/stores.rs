@@ -340,13 +340,23 @@ async fn create_unspecified_skips_a_missing_store() {
     );
 }
 
-/// #602: a store-missing workspace's read names the store it lacks, from
-/// its working-copy commit, and whether it has a build yet; a move that
-/// mounts it leaves none.
+/// #602: a store-missing workspace's read names the store it lacks, built
+/// from the commit `ws create` named while the lockfile is unchanged and
+/// from its working-copy commit once it changed, and whether it has a
+/// build yet; a move that mounts it leaves none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_missing_workspace_names_the_store() {
     let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, MissingStores::Skip).await.unwrap();
+    let created = daemon
+        .client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: OWNER.to_owned(),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap();
+    let ws = created.workspace.unwrap();
     let read = |ws: &Workspace| {
         let (client, repo, id) = (&daemon.client, repo.id.clone(), ws.id.clone());
         async move {
@@ -366,8 +376,22 @@ async fn a_store_missing_workspace_names_the_store() {
     assert_eq!(missing.name, "deps");
     assert_eq!(missing.mount, "vendor/deps");
     assert_eq!(missing.lockfile_hash, key_hash());
-    assert_eq!(missing.commit_id, row.commit_id);
+    assert_eq!(missing.commit_id, created.missing_stores[0].commit_id);
     assert!(!missing.built);
+
+    let other = create(&daemon, &repo, MissingStores::Skip).await.unwrap();
+    std::fs::write(Path::new(&other.path).join("deps.lock"), "v2\n").unwrap();
+    let snapshot = daemon
+        .client
+        .snapshot_workspace(&repo.id, &other.id, "")
+        .await
+        .unwrap();
+    let changed = read(&other).await;
+    assert_eq!(changed.missing_stores[0].commit_id, snapshot.commit_id);
+    assert_eq!(
+        changed.missing_stores[0].lockfile_hash,
+        hash_lockfile(b"v2\n")
+    );
 
     let mut stream = daemon
         .client

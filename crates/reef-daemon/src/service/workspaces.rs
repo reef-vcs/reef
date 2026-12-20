@@ -781,7 +781,7 @@ impl WorkspaceService for WorkspacesService {
                 crate::base_moves::above(&self.state, &inspected.record, None).await;
             workspace.workspaces_above = above;
             workspace.workspaces_above_count = count;
-            // #602: which stores, for `reef here`'s build and move.
+            // #602: the stores it has not mounted.
             if inspected.record.state == WorkspaceState::Active
                 && inspected.record.attention == Some(Attention::StoreMissing)
                 && let Some(entry) = manager.entry(inspected.record.id)
