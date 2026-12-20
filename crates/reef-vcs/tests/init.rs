@@ -876,3 +876,172 @@ fn init_writes_the_new_agents() {
         "the shared skill is written once per place: {written:?}"
     );
 }
+
+/// Runs the `git` CLI in `repo`'s root: `reef_testing::git::commit` writes
+/// no index, and `git status` reads one.
+fn git(repo: &Fixture, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .env("HOME", repo.home())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo.root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
+    stdout(&output)
+}
+
+/// A repository whose team committed its own agent files (#192).
+fn team_repo() -> Fixture {
+    let repo = Fixture::new();
+    repo.write("AGENTS.md", "# Team\n\nOur rules.\n");
+    repo.write(
+        ".mcp.json",
+        "{\n  \"mcpServers\": {\n    \"team\": {\n      \"command\": \"team-mcp\"\n    }\n  }\n}\n",
+    );
+    repo.write(".codex/config.toml", "model = \"team\"\n");
+    repo.write("CLAUDE.md", "@AGENTS.md\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "team files"]);
+    repo
+}
+
+const TEAM_FILES: [&str; 4] = ["AGENTS.md", ".mcp.json", ".codex/config.toml", "CLAUDE.md"];
+
+/// The file `name` in `value`'s report.
+fn reported<'a>(value: &'a Value, root: &Path, name: &str) -> &'a Value {
+    value["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| Path::new(file["path"].as_str().unwrap()) == root.join(name))
+        .unwrap_or_else(|| panic!("{name} in {value}"))
+}
+
+/// #192: `--local` on a team's repository writes only what git does not
+/// show, and keeps it current.
+#[test]
+fn local_writes_only_files_git_does_not_show() {
+    let repo = team_repo();
+    let before: Vec<String> = TEAM_FILES.iter().map(|name| repo.read(name)).collect();
+    let value = json(&repo.init(&["--local"]));
+    let codex = repo.home().join(".codex/config.toml");
+    assert_eq!(
+        actions(&value, &repo.root),
+        pairs(&[
+            ("AGENTS.md", "skipped"),
+            ("CLAUDE.local.md", "wrote"),
+            (".claude/skills/reef/SKILL.md", "wrote"),
+            (".mcp.json", "skipped"),
+            (".agents/skills/reef/SKILL.md", "wrote"),
+            (&codex.display().to_string(), "wrote"),
+            // `git init`'s template has one already.
+            (".git/info/exclude", "updated"),
+        ])
+    );
+    for name in ["AGENTS.md", ".mcp.json"] {
+        let file = reported(&value, &repo.root, name);
+        assert!(
+            file["reason"].as_str().is_some_and(|why| !why.is_empty()),
+            "{file}"
+        );
+        assert_eq!(file["tracked"], true, "{file}");
+    }
+    let mcp = reported(&value, &repo.root, ".mcp.json")["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        mcp.contains("claude mcp add --scope local reef -- reef mcp"),
+        "{mcp}"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    let after: Vec<String> = TEAM_FILES.iter().map(|name| repo.read(name)).collect();
+    assert_eq!(before, after, "a tracked file changed");
+    assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
+    assert!(repo.root.join(".claude/skills/reef/SKILL.md").is_file());
+    assert!(repo.root.join(".agents/skills/reef/SKILL.md").is_file());
+    assert!(
+        fs::read_to_string(&codex)
+            .unwrap()
+            .contains("[mcp_servers.reef]")
+    );
+    let exclude = repo.read(".git/info/exclude");
+    assert!(
+        exclude.ends_with(
+            "\n/CLAUDE.local.md\n/.claude/skills/reef/SKILL.md\n/.agents/skills/reef/SKILL.md\n"
+        ),
+        "{exclude}"
+    );
+    assert!(
+        !value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"].as_str().unwrap().ends_with("opencode.json")),
+        "{value}"
+    );
+    assert!(
+        value.get("hint").is_none() && value.get("next").is_none(),
+        "{value}"
+    );
+
+    // Again: nothing to do, and `--check --local` agrees.
+    let again = json(&repo.init(&["--local"]));
+    assert!(
+        actions(&again, &repo.root)
+            .iter()
+            .all(|(_, action)| action == "unchanged" || action == "skipped"),
+        "{again}"
+    );
+    repo.init(&["--check", "--local"]).assert().success();
+
+    // A lost exclude line is stale, and `--local` puts it back.
+    repo.write(
+        ".git/info/exclude",
+        "# mine\n/CLAUDE.local.md\n/.agents/skills/reef/SKILL.md",
+    );
+    let stale = repo.init(&["--check", "--local"]);
+    stale.clone().assert().code(3);
+    let error: Value = serde_json::from_str(&stdout(&stale)).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(".git/info/exclude (stale)"),
+        "{error}"
+    );
+    assert_eq!(
+        error["error"]["next"],
+        serde_json::json!(["reef", "init", "--no-register", "--local"])
+    );
+    let repaired = json(&repo.init(&["--local"]));
+    assert_eq!(
+        reported(&repaired, &repo.root, ".git/info/exclude")["action"],
+        "updated"
+    );
+    assert_eq!(
+        repo.read(".git/info/exclude"),
+        "# mine\n/CLAUDE.local.md\n/.agents/skills/reef/SKILL.md\n/.claude/skills/reef/SKILL.md\n"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: `--local` needs git's ignore list.
+#[test]
+fn local_outside_a_git_working_tree_is_a_usage_error() {
+    let repo = Fixture::new();
+    let plain = repo.tmp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let output = repo.init(&["--local", plain.to_str().unwrap()]);
+    output.clone().assert().code(2);
+    let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("info/exclude"),
+        "{error}"
+    );
+    assert_eq!(files(&plain), Vec::<String>::new());
+}

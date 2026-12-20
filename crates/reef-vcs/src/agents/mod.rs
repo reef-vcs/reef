@@ -15,7 +15,13 @@
 //! [`GENERATED_BY`]; in `.mcp.json`, Reef owns only `mcpServers.reef`, and
 //! likewise `mcp.reef` in `opencode.json` and `[mcp_servers.reef]` in
 //! Codex's `config.toml`.
+//!
+//! `reef init --local` (#192) writes for one user only: each harness's
+//! untracked or user-level counterpart ([`Harness::local`]), never a file
+//! git tracks, and every file it writes in the repository listed in git's
+//! `info/exclude` ([`Git`]).
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -26,8 +32,11 @@ use serde::{Deserialize, Serialize};
 
 // Rendered and checked by its tests, and written by `just packages`; the
 // binary never writes them.
+mod git;
 #[cfg(test)]
 mod packages;
+
+pub(crate) use git::Git;
 
 /// A plugin format a harness installs, and the tree Reef ships in it
 /// (R2.25, rendered by the `packages` tests).
@@ -76,6 +85,9 @@ pub(crate) enum Harness {
     AgentsMd,
     /// A section in `CLAUDE.md`, unless it imports `AGENTS.md`.
     ClaudeMd,
+    /// A section in `CLAUDE.local.md`, the project instructions Claude Code
+    /// reads for one user, untracked: `--local`'s `CLAUDE.md`.
+    ClaudeLocalMd,
     /// The Claude Code skill: `.claude/skills/reef/SKILL.md` in the
     /// repository, or in the home directory when `user`.
     ClaudeSkill {
@@ -117,6 +129,7 @@ impl Harness {
         Some(match self {
             Harness::AgentsMd => root.join("AGENTS.md"),
             Harness::ClaudeMd => root.join("CLAUDE.md"),
+            Harness::ClaudeLocalMd => root.join("CLAUDE.local.md"),
             Harness::ClaudeSkill { user: false } => root.join(claude_skill),
             Harness::ClaudeSkill { user: true } => home?.claude.join("skills/reef/SKILL.md"),
             Harness::CursorRule => root.join(".cursor/rules/reef.mdc"),
@@ -128,6 +141,34 @@ impl Harness {
             Harness::OpencodeJson { user: false } => root.join("opencode.json"),
             Harness::OpencodeJson { user: true } => home?.config.join("opencode/opencode.json"),
         })
+    }
+
+    /// What `--local` writes instead of this file, for one user and
+    /// untracked. Every harness is named, so a new one must say.
+    pub(crate) fn local(self) -> Local {
+        match self {
+            Harness::AgentsMd => {
+                Local::None("no untracked variant; the skills and CLAUDE.local.md carry the guide")
+            }
+            Harness::ClaudeMd => Local::Instead(Harness::ClaudeLocalMd),
+            Harness::McpJson => Local::None(
+                "Claude Code reads a project's servers only from .mcp.json; \
+                 run `claude mcp add --scope local reef -- reef mcp`",
+            ),
+            // Codex and opencode read no untracked project configuration.
+            Harness::CodexConfig { user: false } => {
+                Local::Instead(Harness::CodexConfig { user: true })
+            }
+            Harness::OpencodeJson { user: false } => {
+                Local::Instead(Harness::OpencodeJson { user: true })
+            }
+            Harness::ClaudeLocalMd
+            | Harness::ClaudeSkill { .. }
+            | Harness::AgentSkill { .. }
+            | Harness::CursorRule
+            | Harness::CodexConfig { user: true }
+            | Harness::OpencodeJson { user: true } => Local::Same,
+        }
     }
 
     /// The path to report when there is no home directory to put it in.
@@ -157,6 +198,39 @@ impl Harness {
             self,
             Harness::ClaudeSkill { .. } | Harness::CursorRule | Harness::AgentSkill { .. }
         )
+    }
+}
+
+/// What `--local` writes for a [`Harness`] ([`Harness::local`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Local {
+    /// The same file: Reef's own whole file in the repository, which
+    /// `info/exclude` hides, or a file outside it.
+    Same,
+    /// Another file the harness reads, for this user only.
+    Instead(Harness),
+    /// Nothing, and why: the harness reads no file that is one user's.
+    None(&'static str),
+}
+
+/// Whom `reef init` writes for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Scope<'a> {
+    /// Everyone who works in the repository (plain `reef init`). The git
+    /// view, when there is one, only marks tracked files for the notice.
+    Shared(Option<&'a Git>),
+    /// Only this user (`--local`): never a tracked file, and every file
+    /// it writes in the repository listed in git's info/exclude.
+    Local(&'a Git),
+}
+
+impl<'a> Scope<'a> {
+    /// The git working tree, if any.
+    fn git(self) -> Option<&'a Git> {
+        match self {
+            Scope::Shared(git) => git,
+            Scope::Local(git) => Some(git),
+        }
     }
 }
 
@@ -676,7 +750,7 @@ pub(crate) fn render(harness: Harness, guide: &Guide<'_>, version: &str) -> Stri
 /// [`render`] with another first line, such as a plugin's.
 pub(crate) fn render_with(harness: Harness, guide: &Guide<'_>, preface: &str) -> String {
     let frontmatter = match harness {
-        Harness::AgentsMd | Harness::ClaudeMd => {
+        Harness::AgentsMd | Harness::ClaudeMd | Harness::ClaudeLocalMd => {
             return format!(
                 "{BEGIN}{SECTION_VERSION} -->\n{preface}\n\n{}\n{END}",
                 guide.short.trim_end()
@@ -833,6 +907,8 @@ pub(crate) struct FileAction {
     pub(crate) action: Action,
     /// The new contents, for [`Action::Write`] and [`Action::Update`].
     pub(crate) contents: Option<String>,
+    /// Whether git tracks `target`; false without a git working tree.
+    pub(crate) tracked: bool,
 }
 
 /// A file operation that failed.
@@ -846,32 +922,55 @@ pub(crate) struct FileError {
     pub(crate) source: io::Error,
 }
 
-/// What writing `harnesses` under `root` (canonical) does to each file,
-/// in the order given. Reads files and writes nothing. `home` is where the
-/// user-level files go; a harness that needs it is skipped without one.
+/// What writing `harnesses` under `root` (canonical) for `scope` does to
+/// each file, in the order given. Reads files, asks git (once) which it
+/// tracks, and writes nothing. `home` is where the user-level files go; a
+/// harness that needs it is skipped without one. In [`Scope::Local`] each
+/// harness is its [`Harness::local`], a tracked file is never written, and
+/// the last file is git's `info/exclude`, listing the rest.
 pub(crate) fn plan(
     root: &Path,
     home: Option<&Home>,
     harnesses: &[Harness],
     guide: &Guide<'_>,
     version: &str,
+    scope: Scope<'_>,
 ) -> Result<Vec<FileAction>, FileError> {
+    let skip = |path: PathBuf, why: String| FileAction {
+        target: path.clone(),
+        path,
+        action: Action::Skip(why),
+        contents: None,
+        tracked: false,
+    };
     let mut plan: Vec<FileAction> = Vec::new();
-    for &harness in harnesses {
+    // A local harness may be one `--user` named too.
+    let mut planned: Vec<Harness> = Vec::new();
+    for &asked in harnesses {
+        let harness = match (scope, asked.local()) {
+            (Scope::Shared(_), _) | (Scope::Local(_), Local::Same) => asked,
+            (Scope::Local(_), Local::Instead(local)) => local,
+            (Scope::Local(_), Local::None(why)) => {
+                let path = asked
+                    .path(root, home)
+                    .unwrap_or_else(|| PathBuf::from(asked.home_path()));
+                plan.push(skip(path, why.to_owned()));
+                continue;
+            }
+        };
+        if planned.contains(&harness) {
+            continue;
+        }
+        planned.push(harness);
         let Some(path) = harness.path(root, home) else {
             plan.push(FileAction {
                 path: PathBuf::from(harness.home_path()),
                 target: PathBuf::new(),
                 action: Action::Skip("HOME is not set".to_owned()),
                 contents: None,
+                tracked: false,
             });
             continue;
-        };
-        let skip = |path: PathBuf, why: String| FileAction {
-            target: path.clone(),
-            path,
-            action: Action::Skip(why),
-            contents: None,
         };
         let target = match resolve(&path)? {
             // A link (the file's or a directory's) may point anywhere; a
@@ -923,36 +1022,163 @@ pub(crate) fn plan(
                 });
             }
         };
-        let rendered = render(harness, guide, version);
-        let (action, contents) = if harness == Harness::McpJson {
-            merge_mcp_json(existing.as_deref())
-        } else if let Harness::OpencodeJson { .. } = harness {
-            JsonTarget::OPENCODE.merge(existing.as_deref())
-        } else if let Harness::CodexConfig { .. } = harness {
-            merge_codex_toml(existing.as_deref())
-        } else if harness.is_whole_file() {
-            whole_file(existing.as_deref(), &rendered)
-        } else {
-            match splice(existing.as_deref(), &rendered) {
-                Splice::Create(text) => (Action::Write, Some(text)),
-                Splice::Append(text) | Splice::Replace(text) => (Action::Update, Some(text)),
-                Splice::Unchanged => (Action::Unchanged, None),
-                Splice::SkipImports => (Action::Skip("imports AGENTS.md".to_owned()), None),
-                Splice::Damaged => (Action::Skip("markers damaged".to_owned()), None),
-                Splice::Newer(v) => (
-                    Action::Skip(format!("section v{v} is from a newer reef")),
-                    None,
-                ),
-            }
-        };
+        let (action, contents) = action(harness, existing.as_deref(), guide, version);
         plan.push(FileAction {
             path,
             target,
             action,
             contents,
+            tracked: false,
         });
     }
+    if let Some(git) = scope.git() {
+        track(git, &mut plan)?;
+    }
+    if let Scope::Local(git) = scope {
+        hide(git, &mut plan)?;
+    }
     Ok(plan)
+}
+
+/// `--local`'s two rules: skips each file git tracks that `plan` would
+/// write, and lists the rest of its repository files in git's
+/// `info/exclude`, the plan's last file.
+fn hide(git: &Git, plan: &mut Vec<FileAction>) -> Result<(), FileError> {
+    for file in plan.iter_mut() {
+        if file.tracked && matches!(file.action, Action::Write | Action::Update) {
+            file.action = Action::Skip("tracked by git".to_owned());
+            file.contents = None;
+        }
+    }
+    let exclude = exclude(git, plan)?;
+    plan.extend(exclude);
+    Ok(())
+}
+
+/// What writing `harness` does to a file whose text is `existing` (None
+/// when there is no file).
+fn action(
+    harness: Harness,
+    existing: Option<&str>,
+    guide: &Guide<'_>,
+    version: &str,
+) -> (Action, Option<String>) {
+    match harness {
+        Harness::McpJson => return merge_mcp_json(existing),
+        Harness::OpencodeJson { .. } => return JsonTarget::OPENCODE.merge(existing),
+        Harness::CodexConfig { .. } => return merge_codex_toml(existing),
+        _ => {}
+    }
+    let rendered = render(harness, guide, version);
+    if harness.is_whole_file() {
+        return whole_file(existing, &rendered);
+    }
+    match splice(existing, &rendered) {
+        Splice::Create(text) => (Action::Write, Some(text)),
+        Splice::Append(text) | Splice::Replace(text) => (Action::Update, Some(text)),
+        Splice::Unchanged => (Action::Unchanged, None),
+        Splice::SkipImports => (Action::Skip("imports AGENTS.md".to_owned()), None),
+        Splice::Damaged => (Action::Skip("markers damaged".to_owned()), None),
+        Splice::Newer(v) => (
+            Action::Skip(format!("section v{v} is from a newer reef")),
+            None,
+        ),
+    }
+}
+
+/// Marks each file in `plan` that git tracks, asking git once.
+fn track(git: &Git, plan: &mut [FileAction]) -> Result<(), FileError> {
+    let targets: Vec<&Path> = plan
+        .iter()
+        .filter(|file| !file.target.as_os_str().is_empty())
+        .map(|file| file.target.as_path())
+        .collect();
+    let tracked = git.tracked(&targets)?;
+    for file in plan {
+        file.tracked = tracked.contains(&file.target);
+    }
+    Ok(())
+}
+
+/// Git's `info/exclude` with a line for each file in the repository that
+/// `plan` writes or keeps and git does not track, so that git shows none of
+/// them; lines already there are kept. None when there is no such file.
+fn exclude(git: &Git, plan: &[FileAction]) -> Result<Option<FileAction>, FileError> {
+    let lines: Vec<String> = plan
+        .iter()
+        .filter(|file| !file.tracked && !matches!(file.action, Action::Skip(_)))
+        .filter_map(|file| file.target.strip_prefix(git.top()).ok())
+        .map(ignore_line)
+        .collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let path = git.exclude().to_owned();
+    let existing = match fs::read(&path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                return Ok(Some(FileAction {
+                    target: path.clone(),
+                    path,
+                    action: Action::Skip("not UTF-8".to_owned()),
+                    contents: None,
+                    tracked: false,
+                }));
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(FileError {
+                op: "read",
+                path,
+                source,
+            });
+        }
+    };
+    let (action, contents) = match existing {
+        None => (Action::Write, Some(format!("{}\n", lines.join("\n")))),
+        Some(text) => {
+            let have: HashSet<&str> = text.lines().collect();
+            let missing: Vec<&String> = lines
+                .iter()
+                .filter(|line| !have.contains(line.as_str()))
+                .collect();
+            if missing.is_empty() {
+                (Action::Unchanged, None)
+            } else {
+                let mut text = text.clone();
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                for line in missing {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+                (Action::Update, Some(text))
+            }
+        }
+    };
+    Ok(Some(FileAction {
+        target: path.clone(),
+        path,
+        action,
+        contents,
+        tracked: false,
+    }))
+}
+
+/// The gitignore line that matches exactly `relative`, from the top: its
+/// glob characters and spaces escaped.
+fn ignore_line(relative: &Path) -> String {
+    let mut line = String::from("/");
+    for c in relative.to_string_lossy().chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ' ') {
+            line.push('\\');
+        }
+        line.push(c);
+    }
+    line
 }
 
 /// The action for a whole file Reef owns: written if missing, replaced if
@@ -2554,6 +2780,7 @@ mod tests {
             &[Harness::OpencodeJson { user: false }],
             &GUIDE,
             "1",
+            Scope::Shared(None),
         )
         .unwrap();
         let Action::Skip(why) = &plan[0].action else {
@@ -2731,6 +2958,7 @@ mod tests {
             &[Harness::ClaudeMd, Harness::AgentsMd],
             &GUIDE,
             "1",
+            Scope::Shared(None),
         )
         .unwrap();
         assert_eq!(plan[0].path, root.join("CLAUDE.md"));
@@ -2758,7 +2986,15 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(base.join("shared.md"), "shared\n").unwrap();
         std::os::unix::fs::symlink("../shared.md", root.join("AGENTS.md")).unwrap();
-        let plan = plan(&root, None, &[Harness::AgentsMd], &GUIDE, "1").unwrap();
+        let plan = plan(
+            &root,
+            None,
+            &[Harness::AgentsMd],
+            &GUIDE,
+            "1",
+            Scope::Shared(None),
+        )
+        .unwrap();
         assert_eq!(
             plan[0].action,
             Action::Skip("symbolic link out of the repository".to_owned())
@@ -2771,7 +3007,15 @@ mod tests {
         // A linked directory is a way out too.
         fs::create_dir(base.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink("../elsewhere", root.join(".cursor")).unwrap();
-        let linked = super::plan(&root, None, &[Harness::CursorRule], &GUIDE, "1").unwrap();
+        let linked = super::plan(
+            &root,
+            None,
+            &[Harness::CursorRule],
+            &GUIDE,
+            "1",
+            Scope::Shared(None),
+        )
+        .unwrap();
         assert_eq!(
             linked[0].action,
             Action::Skip("symbolic link out of the repository".to_owned())
@@ -2794,6 +3038,7 @@ mod tests {
             &[Harness::ClaudeSkill { user: true }],
             &GUIDE,
             "1",
+            Scope::Shared(None),
         )
         .unwrap();
         assert_eq!(plan[0].action, Action::Skip("HOME is not set".to_owned()));
@@ -2829,12 +3074,14 @@ mod tests {
                 target: path.clone(),
                 action: Action::Update,
                 contents: Some("new\n".to_owned()),
+                tracked: false,
             },
             FileAction {
                 path: nested.clone(),
                 target: nested.clone(),
                 action: Action::Write,
                 contents: Some("skill\n".to_owned()),
+                tracked: false,
             },
         ])
         .unwrap();
@@ -2847,5 +3094,68 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    /// Every harness, by a match that stops compiling when one is added.
+    fn every_harness() -> Vec<Harness> {
+        let mut every = vec![
+            Harness::AgentsMd,
+            Harness::ClaudeMd,
+            Harness::ClaudeLocalMd,
+            Harness::CursorRule,
+            Harness::McpJson,
+        ];
+        for user in [false, true] {
+            every.extend([
+                Harness::ClaudeSkill { user },
+                Harness::AgentSkill { user },
+                Harness::CodexConfig { user },
+                Harness::OpencodeJson { user },
+            ]);
+        }
+        for &harness in &every {
+            match harness {
+                Harness::AgentsMd
+                | Harness::ClaudeMd
+                | Harness::ClaudeLocalMd
+                | Harness::ClaudeSkill { .. }
+                | Harness::CursorRule
+                | Harness::McpJson
+                | Harness::AgentSkill { .. }
+                | Harness::CodexConfig { .. }
+                | Harness::OpencodeJson { .. } => {}
+            }
+        }
+        every
+    }
+
+    /// `--local` writes no file the repository shares: each harness's local
+    /// counterpart is never one, and is its own.
+    #[test]
+    fn local_never_lands_on_a_shared_file() {
+        let shared = |harness| {
+            matches!(
+                harness,
+                Harness::AgentsMd
+                    | Harness::ClaudeMd
+                    | Harness::McpJson
+                    | Harness::CodexConfig { user: false }
+                    | Harness::OpencodeJson { user: false }
+            )
+        };
+        for harness in every_harness() {
+            let local = match harness.local() {
+                Local::Same => harness,
+                Local::Instead(local) => {
+                    assert_eq!(local.local(), Local::Same, "{harness:?}");
+                    local
+                }
+                Local::None(why) => {
+                    assert!(!why.is_empty(), "{harness:?}");
+                    continue;
+                }
+            };
+            assert!(!shared(local), "{harness:?} -> {local:?}");
+        }
     }
 }

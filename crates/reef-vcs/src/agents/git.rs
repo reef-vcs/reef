@@ -1,0 +1,176 @@
+//! What `reef init` asks git about the repository it writes in: which of
+//! its files git tracks, and where git's own ignore list (`info/exclude`)
+//! is (#192). The CLI links no git library, so it runs the `git` binary.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use super::FileError;
+
+/// A git working tree whose top is the repository's root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Git {
+    /// The working tree's top, canonical.
+    top: PathBuf,
+    /// `info/exclude`, absolute: the ignore list that is this clone's
+    /// alone, never committed.
+    exclude: PathBuf,
+}
+
+impl Git {
+    /// The git working tree at `root` (canonical). None when `git` is not
+    /// installed, `root` is in no git working tree, or the tree's top is
+    /// another directory: a jj repository inside someone's dotfiles
+    /// repository must not borrow that repository's index.
+    pub(crate) fn open(root: &Path) -> Result<Option<Git>, FileError> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--show-toplevel", "--git-path", "info/exclude"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let output = match output {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(failed(source)),
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let mut lines = output
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&output.stdout)
+            .split(|&byte| byte == b'\n');
+        let (Some(top), Some(exclude), None) = (lines.next(), lines.next(), lines.next()) else {
+            return Ok(None);
+        };
+        let Ok(top) = Path::new(OsStr::from_bytes(top)).canonicalize() else {
+            return Ok(None);
+        };
+        if top != root {
+            return Ok(None);
+        }
+        Ok(Some(Git {
+            exclude: root.join(OsStr::from_bytes(exclude)),
+            top,
+        }))
+    }
+
+    /// The working tree's top.
+    pub(crate) fn top(&self) -> &Path {
+        &self.top
+    }
+
+    /// `info/exclude`'s absolute path.
+    pub(crate) fn exclude(&self) -> &Path {
+        &self.exclude
+    }
+
+    /// Which of `files` (absolute, under [`Git::top`] or not) git tracks,
+    /// in one `git ls-files` run for them all. A name that differs only in
+    /// case counts as tracked: on a case-insensitive file system it is the
+    /// same file.
+    pub(crate) fn tracked(&self, files: &[&Path]) -> Result<HashSet<PathBuf>, FileError> {
+        let under: Vec<(&Path, &Path)> = files
+            .iter()
+            .filter_map(|&file| Some((file, file.strip_prefix(&self.top).ok()?)))
+            .collect();
+        if under.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&self.top)
+            .args(["ls-files", "-z", "--"]);
+        for (_, relative) in &under {
+            let mut spec = b":(literal,icase)".to_vec();
+            spec.extend_from_slice(relative.as_os_str().as_bytes());
+            command.arg(OsStr::from_bytes(&spec));
+        }
+        let output = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(failed)?;
+        let Output { status, stdout, .. } = &output;
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(failed(io::Error::other(format!(
+                "git ls-files: {}",
+                stderr.trim()
+            ))));
+        }
+        let listed: Vec<&[u8]> = stdout
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+            .collect();
+        Ok(under
+            .into_iter()
+            .filter(|(_, relative)| {
+                let relative = relative.as_os_str().as_bytes();
+                listed
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(relative))
+            })
+            .map(|(file, _)| file.to_owned())
+            .collect())
+    }
+}
+
+fn failed(source: io::Error) -> FileError {
+    FileError {
+        op: "run",
+        path: PathBuf::from("git"),
+        source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn open_needs_the_top_and_tracked_asks_once_for_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(Git::open(&root).unwrap(), None);
+        git(&root, &["init", "-q"]);
+        std::fs::create_dir(root.join("sub")).unwrap();
+        assert_eq!(Git::open(&root.join("sub")).unwrap(), None, "not the top");
+        let repo = Git::open(&root).unwrap().unwrap();
+        assert_eq!(repo.top(), root);
+        assert_eq!(repo.exclude(), root.join(".git/info/exclude"));
+        for name in ["a.md", "sub/[x]*.md"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        git(&root, &["add", "a.md", "sub"]);
+        let a = root.join("a.md");
+        let glob = root.join("sub/[x]*.md");
+        let upper = root.join("A.md");
+        let untracked = root.join("sub/x.md");
+        let outside = PathBuf::from("/elsewhere/a.md");
+        let files = [&*a, &*glob, &*upper, &*untracked, &*outside];
+        let tracked = repo.tracked(&files).unwrap();
+        assert_eq!(tracked, HashSet::from([a.clone(), glob, upper]));
+        assert!(repo.tracked(&[&*outside]).unwrap().is_empty());
+    }
+}

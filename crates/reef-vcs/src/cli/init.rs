@@ -3,6 +3,9 @@
 //! ([`crate::agents`]) for the harnesses it finds or is told. It never
 //! commits, snapshots, or stages what it writes, and never prompts.
 //!
+//! `--local` writes for this user alone (#192): nothing git tracks, and
+//! Reef's files in the repository listed in git's `info/exclude`.
+//!
 //! `--check` and `--print` write nothing, and so register nothing either;
 //! neither needs the daemon. Without registration the repository's root is
 //! the nearest directory from PATH up that has `.jj` or `.git`, else PATH
@@ -19,9 +22,10 @@ use serde::Serialize;
 
 use super::out::TextRender;
 use super::{CliError, Global, Out, Output, REGISTER_TIMEOUT, absolute, connect, guide, repo};
-use crate::agents::{self, Action, Agent, FileAction, FileError, Guide, Harness};
+use crate::agents::{self, Action, Agent, FileAction, FileError, Git, Guide, Harness, Scope};
 
 /// `reef init`.
+#[expect(clippy::struct_excessive_bools, reason = "clap flags")]
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// A path inside the repository.
@@ -42,6 +46,11 @@ pub(crate) struct Args {
     /// MCP entry) in the home directory.
     #[arg(long)]
     user: bool,
+    /// Write only files git does not show, for you alone: each agent's
+    /// untracked or user-level files, never a file git tracks, and Reef's
+    /// own files in the repository listed in git's `info/exclude`.
+    #[arg(long, conflicts_with = "print")]
+    local: bool,
     /// Write nothing; exit 3 if a file is missing or stale.
     #[arg(long, conflicts_with = "print")]
     check: bool,
@@ -86,6 +95,8 @@ pub(crate) struct FileJson {
     path: String,
     action: &'static str,
     reason: Option<String>,
+    /// Whether git tracks the file written.
+    tracked: bool,
     /// For text output: relative to the root.
     #[serde(skip)]
     shown: String,
@@ -153,7 +164,24 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     };
     let user = home.as_ref().filter(|_| args.user);
     let harnesses = harnesses.unwrap_or_else(|| agents::detect(&root, user, &running));
-    let plan = agents::plan(&root, home.as_ref(), &harnesses, &guide, version)?;
+    // Plain `--check`, like its harnesses, goes by the files alone.
+    let git = if args.local || !args.check {
+        Git::open(&root)?
+    } else {
+        None
+    };
+    let scope = match (&git, args.local) {
+        (Some(git), true) => Scope::Local(git),
+        (None, true) => {
+            return Err(CliError::Usage(format!(
+                "--local lists Reef's files in git's info/exclude, and {} is not the top of a \
+                 git working tree",
+                root.display()
+            )));
+        }
+        (git, false) => Scope::Shared(git.as_ref()),
+    };
+    let plan = agents::plan(&root, home.as_ref(), &harnesses, &guide, version, scope)?;
     if args.check {
         check(&plan, &root, &args, global)?;
     } else {
@@ -164,7 +192,11 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
         files: plan.iter().map(|file| file_json(file, &root)).collect(),
     })?;
     if !args.check && plan.iter().any(|file| file.contents.is_some()) {
-        out.note("reef: files written, not committed");
+        out.note(if args.local {
+            "reef: files written; git shows none of them"
+        } else {
+            "reef: files written, not committed"
+        });
     }
     if !args.check
         && let Some(home) = &home
@@ -291,6 +323,22 @@ fn check(plan: &[FileAction], root: &Path, args: &Args, global: &Global) -> Resu
     if stale.is_empty() {
         return Ok(());
     }
+    let next = rerun(args, global);
+    let advice = if args.local {
+        "Run reef init --local to write them."
+    } else {
+        "Run reef init to write them, then commit them."
+    };
+    Err(CliError::Refused {
+        kind: ErrorKind::NotFound,
+        message: format!("agent files are not current: {}", stale.join(", ")),
+        advice: Some(Advice::run(advice, next)),
+    })
+}
+
+/// The `reef init` that writes what this one was asked for: the same
+/// root, agents, and scope, without `--check`.
+fn rerun(args: &Args, global: &Global) -> Vec<String> {
     let mut next = vec!["reef".to_owned(), "init".to_owned()];
     if global.no_register {
         next.push("--no-register".to_owned());
@@ -310,14 +358,10 @@ fn check(plan: &[FileAction], root: &Path, args: &Args, global: &Global) -> Resu
     if args.user {
         next.push("--user".to_owned());
     }
-    Err(CliError::Refused {
-        kind: ErrorKind::NotFound,
-        message: format!("agent files are not current: {}", stale.join(", ")),
-        advice: Some(Advice::run(
-            "Run reef init to write them, then commit them.",
-            next,
-        )),
-    })
+    if args.local {
+        next.push("--local".to_owned());
+    }
+    next
 }
 
 fn file_json(file: &FileAction, root: &Path) -> FileJson {
@@ -325,6 +369,7 @@ fn file_json(file: &FileAction, root: &Path) -> FileJson {
         path: file.path.display().to_string(),
         action: file.action.done(),
         reason: file.action.reason().map(str::to_owned),
+        tracked: file.tracked,
         shown: agents::display(&file.path, root),
     }
 }
