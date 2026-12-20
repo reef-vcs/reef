@@ -295,6 +295,19 @@ async fn create_with_skip_marks_attention() {
     assert!(std::fs::symlink_metadata(mount_of(&ws)).is_err());
 }
 
+// 2b (#279): a create that does not say leaves the store out, so one
+// lockfile change does not stop every new workspace until a build.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_unspecified_skips_a_missing_store() {
+    let (daemon, repo) = fixture().await;
+    let ws = create(&daemon, &repo, MissingStores::Unspecified)
+        .await
+        .unwrap();
+    assert_eq!(ws.attention(), Attention::StoreMissing);
+    assert!(ws.stores.is_empty(), "nothing mounted: {:?}", ws.stores);
+    assert!(std::fs::symlink_metadata(mount_of(&ws)).is_err());
+}
+
 // 3
 #[tokio::test(flavor = "multi_thread")]
 async fn build_seals_and_lists() {
