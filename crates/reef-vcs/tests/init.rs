@@ -205,6 +205,37 @@ async fn fresh_git_repo_gets_agents_md_only() {
     assert_eq!(stderr(&output), "");
 }
 
+/// #192: `--local` checks for its git working tree before it registers the
+/// repository, so a repository git refuses is neither registered nor given
+/// a `.jj`.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_checks_git_before_registering() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    let mut command = repo.reef(daemon.state_dir());
+    command
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "--local"]);
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    output.clone().assert().code(2);
+    assert!(
+        stdout(&output).contains("dubious ownership"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(!repo.root.join(".jj").exists());
+
+    let mut command = repo.reef(daemon.state_dir());
+    command.args(["repo", "list"]);
+    let listed = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(json(&listed), serde_json::json!([]));
+}
+
 #[test]
 fn detects_claude_and_cursor() {
     let repo = Fixture::new();
@@ -875,4 +906,540 @@ fn init_writes_the_new_agents() {
         2,
         "the shared skill is written once per place: {written:?}"
     );
+}
+
+/// Runs the `git` CLI in `repo`'s root and returns its stdout.
+fn git(repo: &Fixture, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .env("HOME", repo.home())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo.root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
+    stdout(&output)
+}
+
+/// A repository whose team committed its own agent files (#192).
+fn team_repo() -> Fixture {
+    let repo = Fixture::new();
+    repo.write("AGENTS.md", "# Team\n\nOur rules.\n");
+    repo.write(
+        ".mcp.json",
+        "{\n  \"mcpServers\": {\n    \"team\": {\n      \"command\": \"team-mcp\"\n    }\n  }\n}\n",
+    );
+    repo.write(".codex/config.toml", "model = \"team\"\n");
+    repo.write("CLAUDE.md", "@AGENTS.md\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "team files"]);
+    repo
+}
+
+const TEAM_FILES: [&str; 4] = ["AGENTS.md", ".mcp.json", ".codex/config.toml", "CLAUDE.md"];
+
+/// The file `name` in `value`'s report.
+fn reported<'a>(value: &'a Value, root: &Path, name: &str) -> &'a Value {
+    value["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| Path::new(file["path"].as_str().unwrap()) == root.join(name))
+        .unwrap_or_else(|| panic!("{name} in {value}"))
+}
+
+/// #192: `--local` on a team's repository writes only what git does not
+/// show, and keeps it current.
+#[test]
+fn local_writes_only_files_git_does_not_show() {
+    let repo = team_repo();
+    let before: Vec<String> = TEAM_FILES.iter().map(|name| repo.read(name)).collect();
+    let value = json(&repo.init(&["--local"]));
+    let codex = repo.home().join(".codex/config.toml");
+    assert_eq!(
+        actions(&value, &repo.root),
+        pairs(&[
+            ("AGENTS.md", "skipped"),
+            ("CLAUDE.local.md", "wrote"),
+            (".claude/skills/reef/SKILL.md", "wrote"),
+            (".mcp.json", "skipped"),
+            (".agents/skills/reef/SKILL.md", "wrote"),
+            (&codex.display().to_string(), "skipped"),
+            // `gix::init`'s template has one already.
+            (".git/info/exclude", "updated"),
+        ])
+    );
+    for name in ["AGENTS.md", ".mcp.json"] {
+        let file = reported(&value, &repo.root, name);
+        assert!(
+            file["reason"].as_str().is_some_and(|why| !why.is_empty()),
+            "{file}"
+        );
+        assert_eq!(file["tracked"], true, "{file}");
+    }
+    let mcp = reported(&value, &repo.root, ".mcp.json")["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        mcp.contains("claude mcp add --scope local reef -- reef mcp"),
+        "{mcp}"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    let after: Vec<String> = TEAM_FILES.iter().map(|name| repo.read(name)).collect();
+    assert_eq!(before, after, "a tracked file changed");
+    assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
+    assert!(repo.root.join(".claude/skills/reef/SKILL.md").is_file());
+    assert!(repo.root.join(".agents/skills/reef/SKILL.md").is_file());
+    assert!(!repo.home().join(".codex").exists());
+    let exclude = repo.read(".git/info/exclude");
+    assert!(
+        exclude.ends_with(
+            "\n/CLAUDE.local.md\n/.claude/skills/reef/SKILL.md\n/.agents/skills/reef/SKILL.md\n"
+        ),
+        "{exclude}"
+    );
+    assert!(
+        !value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"].as_str().unwrap().ends_with("opencode.json")),
+        "{value}"
+    );
+    assert!(
+        value.get("hint").is_none() && value.get("next").is_none(),
+        "{value}"
+    );
+
+    let again = json(&repo.init(&["--local"]));
+    assert!(
+        actions(&again, &repo.root)
+            .iter()
+            .all(|(_, action)| action == "unchanged" || action == "skipped"),
+        "{again}"
+    );
+    repo.init(&["--check", "--local"]).assert().success();
+
+    repo.write(
+        ".git/info/exclude",
+        "# mine\n/CLAUDE.local.md\n/.agents/skills/reef/SKILL.md",
+    );
+    let stale = repo.init(&["--check", "--local"]);
+    stale.clone().assert().code(3);
+    let error: Value = serde_json::from_str(&stdout(&stale)).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(".git/info/exclude (stale)"),
+        "{error}"
+    );
+    assert_eq!(
+        error["error"]["next"],
+        serde_json::json!(["reef", "init", "--no-register", "--local"])
+    );
+    let repaired = json(&repo.init(&["--local"]));
+    assert_eq!(
+        reported(&repaired, &repo.root, ".git/info/exclude")["action"],
+        "updated"
+    );
+    assert_eq!(
+        repo.read(".git/info/exclude"),
+        "# mine\n/CLAUDE.local.md\n/.agents/skills/reef/SKILL.md\n/.claude/skills/reef/SKILL.md\n"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: under `auto`, `--local` writes no user-level file for an agent
+/// whose home directory is missing, though the repository has its files,
+/// and names the `--agents` value that writes it.
+#[test]
+fn local_writes_no_user_file_for_an_agent_this_user_lacks() {
+    let repo = team_repo();
+    repo.write("opencode.json", "{}\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "opencode"]);
+    fs::create_dir(repo.home().join(".claude")).unwrap();
+    let codex_home = repo.home().join(".codex");
+    let opencode_home = repo.home().join(".config/opencode");
+    let value = json(&repo.init(&["--local"]));
+    for (dir, file, agent) in [
+        (&codex_home, "config.toml", "codex"),
+        (&opencode_home, "opencode.json", "opencode"),
+    ] {
+        let path = dir.join(file);
+        let file = reported(&value, &repo.root, path.to_str().unwrap());
+        assert_eq!(file["action"], "skipped", "{value}");
+        let reason = file["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!("{} not found", dir.display()))
+                && reason.contains(&format!("reef init --local --agents {agent}")),
+            "{reason}"
+        );
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+    assert!(!repo.home().join(".config").exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+
+    let value = json(&repo.init(&["--local", "--agents", "codex"]));
+    let codex = codex_home.join("config.toml");
+    assert_eq!(
+        reported(&value, &repo.root, codex.to_str().unwrap())["action"],
+        "wrote"
+    );
+    assert!(
+        fs::read_to_string(&codex)
+            .unwrap()
+            .contains("[mcp_servers.reef]")
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: on a repository whose only agent file is a committed AGENTS.md,
+/// `--local` writes for the agents whose home directories exist, and none
+/// of the user-level skills `--user` would add.
+#[test]
+fn local_finds_the_agents_this_user_runs() {
+    let repo = Fixture::new();
+    repo.write("AGENTS.md", "# Team\n\nOur rules.\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "team files"]);
+    fs::create_dir(repo.home().join(".claude")).unwrap();
+    fs::create_dir(repo.home().join(".codex")).unwrap();
+    let output = repo.init(&["--local"]);
+    let value = json(&output);
+    let codex = repo.home().join(".codex/config.toml");
+    assert_eq!(
+        actions(&value, &repo.root),
+        pairs(&[
+            ("AGENTS.md", "skipped"),
+            ("CLAUDE.local.md", "wrote"),
+            (".claude/skills/reef/SKILL.md", "wrote"),
+            (".mcp.json", "skipped"),
+            (".agents/skills/reef/SKILL.md", "wrote"),
+            (&codex.display().to_string(), "wrote"),
+            (".git/info/exclude", "updated"),
+        ])
+    );
+    assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
+    assert!(repo.root.join(".claude/skills/reef/SKILL.md").is_file());
+    assert!(repo.root.join(".agents/skills/reef/SKILL.md").is_file());
+    assert!(
+        fs::read_to_string(&codex)
+            .unwrap()
+            .contains("[mcp_servers.reef]")
+    );
+    assert!(repo.read(".git/info/exclude").ends_with(
+        "\n/CLAUDE.local.md\n/.claude/skills/reef/SKILL.md\n/.agents/skills/reef/SKILL.md\n"
+    ));
+    assert!(!repo.home().join(".claude/skills").exists());
+    assert!(!repo.home().join(".agents").exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert!(
+        stderr(&output).contains("reef: files written, and git shows none of them"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// #192: plain `reef init` says which files it changed that git tracks,
+/// and how to set Reef up for this user alone.
+#[test]
+fn plain_init_names_tracked_files_and_local() {
+    let repo = team_repo();
+    let value = json(&repo.init(&[]));
+    for (name, tracked) in [
+        ("AGENTS.md", true),
+        (".mcp.json", true),
+        (".codex/config.toml", true),
+        (".claude/skills/reef/SKILL.md", false),
+    ] {
+        assert_eq!(
+            reported(&value, &repo.root, name)["tracked"],
+            tracked,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        value["hint"],
+        "git tracks AGENTS.md, .mcp.json, .codex/config.toml, so committing these edits sets \
+         Reef up for everyone who works in this repository. To set it up for yourself only, \
+         undo this run's edits to them. Then run reef init --local."
+    );
+    assert_eq!(
+        value["next"],
+        serde_json::json!(["reef", "init", "--no-register", "--local"])
+    );
+
+    git(&repo, &["checkout", "--", "."]);
+    let output = repo.init(&["-o", "text"]);
+    output.clone().assert().success();
+    let text = stdout(&output);
+    assert!(text.contains("\nhint: git tracks AGENTS.md"), "{text}");
+    assert!(
+        text.ends_with("\nnext: reef init --no-register --local\n"),
+        "{text}"
+    );
+
+    let fresh = Fixture::new();
+    fs::create_dir(fresh.root.join(".claude")).unwrap();
+    fresh.write("AGENTS.md", "# Mine\n");
+    let value = json(&fresh.init(&[]));
+    assert_eq!(
+        reported(&value, &fresh.root, "AGENTS.md")["action"],
+        "updated"
+    );
+    assert!(
+        value.get("hint").is_none() && value.get("next").is_none(),
+        "{value}"
+    );
+}
+
+/// #192: `--local` needs git's ignore list.
+#[test]
+fn local_outside_a_git_working_tree_is_a_usage_error() {
+    let repo = Fixture::new();
+    let plain = repo.tmp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let output = repo.init(&["--local", plain.to_str().unwrap()]);
+    output.clone().assert().code(2);
+    let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    let prefix = format!(
+        "--local lists Reef's files in git's info/exclude, and git found no working tree whose \
+         top is {}: ",
+        plain.canonicalize().unwrap().display()
+    );
+    assert!(
+        message.starts_with(&prefix) && message.contains("not a git repository"),
+        "{message}"
+    );
+    assert_eq!(files(&plain), Vec::<String>::new());
+}
+
+/// #192: when git refuses the repository, as it does one owned by another
+/// user, `--local` and plain init say what git said.
+#[test]
+fn init_says_why_git_refused_the_repository() {
+    let repo = team_repo();
+    let init = |args: &[&str]| {
+        repo.reef(&repo.tmp.path().join("no-daemon"))
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["--no-register", "init"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let local = init(&["--local"]);
+    local.clone().assert().code(2);
+    let error: Value = serde_json::from_str(&stdout(&local)).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("dubious ownership"), "{message}");
+    assert!(!repo.root.join("CLAUDE.local.md").exists());
+
+    let plain = init(&[]);
+    json(&plain);
+    let text = stderr(&plain);
+    assert!(
+        text.contains("reef: could not ask git which files it tracks: ")
+            && text.contains("dubious ownership"),
+        "{text}"
+    );
+}
+
+/// #192: the hint names every file plain init left in the repository, so
+/// that following it leaves git showing nothing after `--local`.
+#[test]
+fn plain_init_hint_names_the_files_it_created() {
+    let repo = Fixture::new();
+    repo.write("CLAUDE.md", "# Team\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "team files"]);
+    let value = json(&repo.init(&[]));
+    assert_eq!(
+        value["hint"],
+        "git tracks CLAUDE.md, so committing these edits sets Reef up for everyone who works \
+         in this repository. To set it up for yourself only, undo this run's edits to them. \
+         Delete AGENTS.md, .mcp.json. Then run reef init --local."
+    );
+    git(&repo, &["checkout", "--", "CLAUDE.md"]);
+    for name in ["AGENTS.md", ".mcp.json"] {
+        fs::remove_file(repo.root.join(name)).unwrap();
+    }
+    json(&repo.init(&["--local"]));
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert_eq!(repo.read("CLAUDE.md"), "# Team\n");
+}
+
+/// #192: `--local` writes nothing inside a nested repository or submodule,
+/// whose changes the top repository's info/exclude cannot hide.
+#[test]
+fn local_skips_files_inside_a_nested_repository() {
+    let repo = Fixture::new();
+    repo.write(".claude/README", "ours\n");
+    git(&repo, &["-C", ".claude", "init", "-q"]);
+    git(&repo, &["-C", ".claude", "add", "-A"]);
+    git(&repo, &["-C", ".claude", "commit", "-q", "-m", "nested"]);
+    git(&repo, &["-c", "advice.addEmbeddedRepo=false", "add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "nested repository"]);
+    let value = json(&repo.init(&["--local"]));
+    let skill = reported(&value, &repo.root, ".claude/skills/reef/SKILL.md");
+    assert_eq!(skill["action"], "skipped", "{value}");
+    assert_eq!(skill["reason"], "inside another git repository", "{value}");
+    assert!(!repo.root.join(".claude/skills").exists());
+    assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
+    assert!(!repo.read(".git/info/exclude").contains(".claude"));
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: a submodule that is not initialized has no `.git` yet, and
+/// `--local` still writes nothing in its directory.
+#[test]
+fn local_skips_files_inside_an_uninitialized_submodule() {
+    let repo = Fixture::new();
+    repo.write(
+        ".gitmodules",
+        "[submodule \"claude\"]\n\tpath = .claude\n\turl = ../claude\n",
+    );
+    fs::create_dir(repo.root.join(".claude")).unwrap();
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let gitlink = format!("160000,{},.claude", head.trim());
+    git(&repo, &["update-index", "--add", "--cacheinfo", &gitlink]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "submodule"]);
+    let value = json(&repo.init(&["--local"]));
+    let skill = reported(&value, &repo.root, ".claude/skills/reef/SKILL.md");
+    assert_eq!(skill["action"], "skipped", "{value}");
+    assert_eq!(skill["reason"], "inside another git repository", "{value}");
+    assert_eq!(files(&repo.root.join(".claude")), Vec::<String>::new());
+    assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: Reef names the repository by its root alone; `GIT_DIR` pointing
+/// at another repository, or a pathspec variable, changes nothing.
+#[test]
+fn local_ignores_the_git_environment() {
+    let repo = team_repo();
+    let other = repo.tmp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    reef_testing::git::init_repo(&other, &[("README", "other\n")]);
+    let other_exclude = other.join(".git/info/exclude");
+    let other_before = fs::read(&other_exclude).ok();
+    let before: Vec<String> = TEAM_FILES.iter().map(|name| repo.read(name)).collect();
+    let output = repo
+        .reef(&repo.tmp.path().join("no-daemon"))
+        .env("GIT_DIR", other.join(".git"))
+        // Would stop git reading the `:(literal,icase)` pathspecs.
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["--no-register", "init", "--local"])
+        .output()
+        .unwrap();
+    let value = json(&output);
+    for name in ["AGENTS.md", ".mcp.json"] {
+        assert_eq!(
+            reported(&value, &repo.root, name)["tracked"],
+            true,
+            "{value}"
+        );
+    }
+    let after: Vec<String> = TEAM_FILES.iter().map(|name| repo.read(name)).collect();
+    assert_eq!(before, after, "a tracked file changed");
+    assert_eq!(fs::read(&other_exclude).ok(), other_before);
+    assert!(repo.read(".git/info/exclude").contains("/CLAUDE.local.md"));
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: plain init asks git only for the hint, so a git that cannot list
+/// its files does not fail it, and it says so; `--local`, which needs the
+/// answer, fails.
+#[test]
+fn a_damaged_index_fails_only_local() {
+    let repo = team_repo();
+    fs::write(repo.root.join(".git/index"), "not an index").unwrap();
+    let local = repo.init(&["--local"]);
+    assert!(!local.status.success(), "{}", stdout(&local));
+    assert!(!repo.root.join("CLAUDE.local.md").exists());
+    let plain = repo.init(&[]);
+    let value = json(&plain);
+    assert_eq!(
+        reported(&value, &repo.root, "AGENTS.md")["action"],
+        "updated"
+    );
+    assert_eq!(reported(&value, &repo.root, "AGENTS.md")["tracked"], false);
+    assert!(value.get("hint").is_none(), "{value}");
+    let text = stderr(&plain);
+    assert!(
+        text.contains("reef: could not ask git which files it tracks: git ls-files: "),
+        "{text}"
+    );
+}
+
+/// #192: a committed .gitignore rule that un-ignores a file outranks
+/// info/exclude, so `--local` names the file git still shows, and the rule.
+#[test]
+fn local_names_a_file_a_gitignore_rule_still_shows() {
+    let repo = team_repo();
+    repo.write(".gitignore", "!*.local.md\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "gitignore"]);
+    let output = repo.init(&["--local"]);
+    let value = json(&output);
+    let hint = value["hint"].as_str().unwrap_or_else(|| panic!("{value}"));
+    assert!(
+        hint.contains("CLAUDE.local.md") && hint.contains(".gitignore:1: !*.local.md"),
+        "{hint}"
+    );
+    assert!(!hint.contains(".claude/skills"), "{hint}");
+    assert_eq!(
+        git(&repo, &["status", "--porcelain"]),
+        "?? CLAUDE.local.md\n"
+    );
+    let text = stderr(&output);
+    assert!(!text.contains("git shows none"), "{text}");
+    assert!(
+        text.contains("reef: files written, not committed"),
+        "{text}"
+    );
+}
+
+/// #192: an info/exclude Reef cannot read as text fails `--local` before it
+/// writes anything.
+#[test]
+fn local_fails_on_an_exclude_that_is_not_utf8() {
+    let repo = team_repo();
+    fs::write(repo.root.join(".git/info/exclude"), b"\xff\xfe\n").unwrap();
+    let output = repo.init(&["--local"]);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("info/exclude"), "{error}");
+    assert!(!repo.root.join("CLAUDE.local.md").exists());
+    assert!(!repo.root.join(".claude/skills").exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: `--local` writes through a symbolic link at info/exclude.
+#[test]
+fn local_writes_through_a_linked_exclude() {
+    let repo = team_repo();
+    let exclude = repo.root.join(".git/info/exclude");
+    let real = repo.tmp.path().join("exclude");
+    fs::write(&real, "# mine\n").unwrap();
+    fs::remove_file(&exclude).unwrap();
+    std::os::unix::fs::symlink(&real, &exclude).unwrap();
+    let value = json(&repo.init(&["--local"]));
+    assert_eq!(
+        reported(&value, &repo.root, ".git/info/exclude")["action"],
+        "updated"
+    );
+    assert!(fs::symlink_metadata(&exclude).unwrap().is_symlink());
+    assert!(
+        fs::read_to_string(&real)
+            .unwrap()
+            .starts_with("# mine\n/CLAUDE.local.md\n")
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 }

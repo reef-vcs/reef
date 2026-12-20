@@ -180,7 +180,7 @@ wrote .claude/skills/reef/SKILL.md
 wrote /Users/you/.claude/skills/reef/SKILL.md
 ```
 
-`reef init` writes `AGENTS.md`, which most agents read, and each agent's own files when the repository shows that agent is used or the agent runs `reef init`: `CLAUDE.md`, a skill and `.mcp.json` for Claude Code, a rule for Cursor, and a skill in `.agents/skills` with an MCP entry (`.codex/config.toml`, `opencode.json`) for Codex and opencode. `--user` also writes each of those agents' user-level files, for every repository on this machine, when the agent has been used here (its directory, such as `~/.codex`, exists), and turns on its files in this repository. `--agents` names agents instead of detecting them. `reef init --check` exits 3 when a file is stale, for CI. `reef guide` prints the same text to paste into any other agent's instructions. Aider and Gemini CLI read `AGENTS.md` only when their configuration names it.
+`reef init` writes `AGENTS.md`, which most agents read, and each agent's own files when the repository shows that agent is used or the agent runs `reef init`: `CLAUDE.md`, a skill and `.mcp.json` for Claude Code, a rule for Cursor, and a skill in `.agents/skills` with an MCP entry (`.codex/config.toml`, `opencode.json`) for Codex and opencode. `--user` also writes each of those agents' user-level files, for every repository on this machine, when the agent has been used here (its directory, such as `~/.codex`, exists), and turns on its files in this repository. `--agents` names agents instead of detecting them. `--local` writes only files git does not show, for trying Reef in a team's repository ([below](#try-reef-in-a-shared-repository)). `reef init --check` exits 3 when a file is stale, for CI. `reef guide` prints the same text to paste into any other agent's instructions. Aider and Gemini CLI read `AGENTS.md` only when their configuration names it.
 
 To set an agent up once for every repository instead, use its install line. Each assumes `reef` is installed and on `PATH`; none downloads anything else. A plugin installs the release that matches the tag it names, and a new Reef release brings a new one.
 
@@ -197,6 +197,36 @@ A Claude Code session that has the plugin and a repository's `.mcp.json` from `r
 With Claude Code, a second plugin makes its worktrees (`claude --worktree`, subagents with `isolation: worktree`) Reef workspaces instead of git worktrees: `claude plugin install reef-workspaces --marketplace reef-vcs/reef`. A workspace has no `.git` and its work is a jj change, not a branch; read [the workspace provider contract](workspace-provider.md) first.
 
 With Claude Code, `reef init` also writes `.mcp.json`, which starts `reef mcp`: Reef's API as MCP tools ([ADR 0035](adr/0035-mcp-server.md)). Claude Code asks before it starts a project's server. The tools default to the workspace or repository Claude Code was started in. An agent without a shell reads and edits files through them (`read_file`, `edit_files`), and `wait_for_operations` waits for another agent's describe or edit. For another harness, add `reef mcp` as a stdio server in its MCP configuration.
+
+### Try Reef in a shared repository
+
+In a team's repository, `AGENTS.md`, `.mcp.json` and the other agent files belong to the team. Committing Reef's edits to them sets Reef up for everyone, with an MCP entry that fails for anyone without Reef installed. When plain `reef init` edits a file git tracks, its output names that file and any shared file it created, and ends with `next: reef init --local`.
+
+To set Reef up for yourself only, undo those edits, delete the files the hint names, and run `reef init --local`:
+
+```text
+$ reef init --local
+skipped AGENTS.md (no untracked variant; Reef's skills carry the guide)
+wrote CLAUDE.local.md
+wrote .claude/skills/reef/SKILL.md
+skipped .mcp.json (Claude Code has no untracked project MCP file; run `claude mcp add --scope local reef -- reef mcp` instead)
+wrote .agents/skills/reef/SKILL.md
+wrote /Users/you/.codex/config.toml
+updated .git/info/exclude
+```
+
+`--local` never edits a file git tracks. It also skips a file inside a submodule or another nested git repository, initialized or not, which this repository's ignore list cannot hide. Each file it writes in the repository gets a line in `.git/info/exclude`, which git never commits, and Reef's snapshots skip those files too. A committed `.gitignore` rule that re-includes a file, such as `!*.local.md`, outranks `.git/info/exclude`: git then still shows the file, and the output's `hint` names it and the rule. It writes for the agents the repository shows, the agent that runs it, and each agent whose directory is in your home directory (such as `~/.claude` or `~/.codex`):
+
+| Agent | Instructions | MCP server |
+| --- | --- | --- |
+| Claude Code | `CLAUDE.local.md` and `.claude/skills/reef/SKILL.md` | none: run `claude mcp add --scope local reef -- reef mcp`, or install the plugin |
+| Codex | `.agents/skills/reef/SKILL.md` | `$CODEX_HOME/config.toml` (`~/.codex/config.toml`) |
+| opencode | `.agents/skills/reef/SKILL.md` | `~/.config/opencode/opencode.json` |
+| Cursor | `.cursor/rules/reef.mdc` | none |
+
+`AGENTS.md` has no untracked variant, so `--local` leaves it alone. Claude Code keeps a project's MCP servers for one user in `~/.claude.json`, which Reef does not edit. Codex and opencode have no project configuration file for one user, so their MCP entries go in your user configuration and apply in every repository on this machine. `--local` writes that file only when the agent's directory (`~/.codex`, `~/.config/opencode`) exists or `--agents` names the agent, so a repository that shows Codex does not set up Codex for someone who does not use it. Otherwise the file is skipped, and the reason names the command that writes it, such as `reef init --local --agents codex`. `--user` adds each agent's user-level skill as well. `reef init --check --local` checks the same files.
+
+The files `--local` writes in the repository are not in Reef's snapshots, so a Reef workspace has none of them. An agent started inside a workspace, such as with `reef ws run -- claude`, does not read `CLAUDE.local.md` or the project skills. For an agent you start in a workspace, install Reef's plugin, or add the user-level skill with `reef init --local --user`. Codex and opencode still get their MCP entry, which is in your user configuration.
 
 ## Watch it reclaim
 
