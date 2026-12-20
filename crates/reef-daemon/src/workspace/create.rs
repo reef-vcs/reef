@@ -66,8 +66,8 @@ use super::last_snapshots::LastSnapshots;
 use super::manager::{forget_jj_workspace, remove_state_dir};
 use super::stores::{StorePlan, StoreTarget, TreeAt, store_targets};
 use super::{
-    CreateSpec, CreateTimings, Created, MAX_OWNER_BYTES, MAX_PURPOSE_BYTES, Manager, ManagerError,
-    SnapshotSpec, Start, WorkspaceEntry, op_meta,
+    CreateSpec, CreateTimings, Created, LastCheck, MAX_OWNER_BYTES, MAX_PURPOSE_BYTES, Manager,
+    ManagerError, SnapshotSpec, Start, WorkspaceEntry, op_meta,
 };
 use crate::backend::{Backend, BackendChoice, BackendError, BaseEntry, WorkspacePaths, select};
 use crate::model::{Attention, RepoId, Timestamp, WorkspaceId, WorkspaceRecord, WorkspaceState};
@@ -348,6 +348,7 @@ impl Manager {
             stores: Mutex::new(stores),
             unfinished: Mutex::new(None),
             follow_pending: std::sync::atomic::AtomicBool::new(false),
+            last_check: LastCheck::default(),
         };
         self.insert_entry(record.id, Arc::new(entry));
         self.scheduler.track(record.id, TrackReason::Created).await;

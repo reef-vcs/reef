@@ -61,7 +61,7 @@ pub use repo::{
 };
 pub use restore::RecreateWorkingCopyError;
 pub use snapshot::{
-    Behind, FullScanReason, PendingSnapshot, ScannedTree, SnapshotCommit, SnapshotError,
+    Behind, CameFrom, FullScanReason, PendingSnapshot, ScannedTree, SnapshotCommit, SnapshotError,
     SnapshotPlan, StartedOn, Unfinished, commit_snapshot,
 };
 pub use tree_names::{CheckedTrees, TreeNameError, check_git_head_tree_names};

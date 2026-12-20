@@ -51,6 +51,7 @@ pub use create::ROOT_CHECKOUT;
 pub(crate) use create::{import_meta, refresh_for_resolve};
 pub use gc::JjStep;
 pub(crate) use gc::measure;
+pub use last_snapshots::LastCheck;
 pub(crate) use last_snapshots::refresh_for_write;
 pub use manager::Manager;
 pub(crate) use manager::{base_reef_spec, ensure_repo_dir};
@@ -118,6 +119,8 @@ pub struct WorkspaceEntry {
     /// snapshot of it has loaded a head since (#91, #202): set and cleared
     /// on the repository thread.
     pub follow_pending: std::sync::atomic::AtomicBool,
+    /// Its last check by a write ([`LastCheck`]).
+    pub last_check: LastCheck,
 }
 
 /// A workspace's last scans that succeeded ([`WorkspaceEntry::last_scan`]).
