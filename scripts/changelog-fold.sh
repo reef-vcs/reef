@@ -28,13 +28,14 @@ shopt -s nullglob
 for file in "$dir"/*; do
     [[ -f "$file" ]] || continue
     name=$(basename "$file")
+    rel=${file#"$root"/}
     [[ "$name" == "README.md" ]] && continue
 
     header=""
     IFS= read -r header <"$file" || true
     header=${header%$'\r'}
     if [[ "$header" != section:* ]]; then
-        echo "error: $file is malformed: first line must be 'section: <Section>'" >&2
+        echo "error: $rel is malformed: first line must be 'section: <Section>'" >&2
         exit 1
     fi
     section=${header#section:}
@@ -45,7 +46,7 @@ for file in "$dir"/*; do
         [[ "$s" == "$section" ]] && known=1
     done
     if [[ -z "$section" || "$known" -eq 0 ]]; then
-        echo "error: $file has unknown section '$section' (expected one of: ${sections[*]})" >&2
+        echo "error: $rel has unknown section '$section' (expected one of: ${sections[*]})" >&2
         exit 1
     fi
 
@@ -58,14 +59,14 @@ for file in "$dir"/*; do
             continue
         fi
         if [[ "$line" != "- "* ]]; then
-            echo "error: $file:$line_no is malformed: every line after 'section:' must be a bullet starting with '- '" >&2
+            echo "error: $rel:$line_no is malformed: every line after 'section:' must be a bullet starting with '- '" >&2
             exit 1
         fi
         printf '%s\n' "$line" >>"$tmp/$section"
         bullets=$((bullets + 1))
     done < <(tail -n +2 "$file")
     if [[ "$bullets" -eq 0 ]]; then
-        echo "error: $file is malformed: no bullet lines" >&2
+        echo "error: $rel is malformed: no bullet lines" >&2
         exit 1
     fi
     folded+=("$file")
@@ -110,8 +111,21 @@ awk '
             if (L[i] == "## [Unreleased]") { start = i; break }
         }
         if (!start) {
-            print "error: CHANGELOG.md has no ## [Unreleased] section" > "/dev/stderr"
-            exit 1
+            # After a release renames Unreleased, put the heading back after
+            # the intro and before the first release heading.
+            first = n + 1
+            for (i = 1; i <= n; i++) {
+                if (L[i] ~ /^## /) { first = i; break }
+            }
+            lead = (first > 1 && L[first - 1] != "") ? 1 : 0
+            added = lead + 2
+            for (i = n; i >= first; i--) L[i + added] = L[i]
+            j = first
+            if (lead) { L[j] = ""; j++ }
+            L[j] = "## [Unreleased]"
+            L[j + 1] = ""
+            n += added
+            start = first + lead
         }
         end = n + 1
         for (i = start + 1; i <= n; i++) {

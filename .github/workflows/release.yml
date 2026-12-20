@@ -115,10 +115,11 @@ jobs:
           # notes; a dry run checks them too.
           scripts/release-notes.sh "$version" >/dev/null
           # An unfolded fragment must never ship missing from the release
-          # notes. Dry runs on pull requests may still carry their own, but a
-          # release pull request that already renamed Unreleased must have
-          # folded first, since just changelog no longer has a heading to use.
-          if [[ "$publish" == true ]] || ! grep -qxF '## [Unreleased]' CHANGELOG.md; then
+          # notes. On a dry run, fire while the version's tag does not exist
+          # yet: an ordinary PR sits on a released version and may carry its
+          # own fragment, while a release PR has bumped the version and must
+          # fold first.
+          if [[ "$publish" == true ]] || ! git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
             if [[ -d changelog.d ]]; then
               fragments=$(find changelog.d -maxdepth 1 -type f ! -name '.*' ! -name README.md | LC_ALL=C sort)
               if [[ -n "$fragments" ]]; then
