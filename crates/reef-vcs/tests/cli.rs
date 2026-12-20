@@ -1458,11 +1458,18 @@ async fn a_mounted_store_is_named_read_only() {
     )
     .await;
     output.clone().assert().success();
-    assert!(
-        stderr(&output).contains(&format!("reef: {named}")),
-        "{}",
-        stderr(&output)
-    );
+    let note = stderr(&output);
+    assert!(note.contains(&format!("reef: {named}")), "{note}");
+    // A plain `ws run` releases its workspace on exit, so its way out runs
+    // inside the next run, relative to the workspace root, not at a path
+    // that is gone.
+    if symlink {
+        assert!(
+            note.contains("`reef ws run -- sh -c 'rm vendor/deps && npm ci'`"),
+            "{note}"
+        );
+        assert!(!note.contains("`rm /"), "{note}");
+    }
 
     let path = PathBuf::from(ws["path"].as_str().unwrap());
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
