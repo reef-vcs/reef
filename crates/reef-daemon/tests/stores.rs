@@ -1018,6 +1018,86 @@ async fn move_to_own_change_remounts_rebuilt_store() {
     assert_eq!(in_use(&daemon).await, 0, "the old store is free");
 }
 
+// An agent that replaced a store's link with a directory of its own (npm
+// 11's `npm install`, or `rm` and then `npm ci`) keeps that directory
+// through a move, and the move mounts the workspace's other stores (#600).
+#[tokio::test(flavor = "multi_thread")]
+async fn move_keeps_the_workspace_s_own_directory_and_mounts_the_rest() {
+    let (daemon, repo) = fixture().await;
+    let two = format!(
+        "{SPEC}\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"vendor/tools\"\nbuild = [\"sh\", \"-c\", \"cp tools.lock \\\"$REEF_STORE_DIR/manifest\\\"\"]\n"
+    );
+    commit_at_root(&repo.root, &[("reef.toml", &two), ("tools.lock", "t1\n")]).await;
+    build(&daemon, &repo).await;
+    let mut stream = daemon
+        .client
+        .build_store(&repo.id, "tools", "", Duration::from_mins(5), false)
+        .await
+        .unwrap();
+    while stream.message().await.unwrap().is_some() {}
+    let ws = create_ok(&daemon, &repo).await;
+    assert_eq!(ws.stores.len(), 2, "{:?}", ws.stores);
+    if expects_bind(&daemon, &ws) {
+        // A bind mount cannot be replaced from inside the workspace.
+        return;
+    }
+    let own = Path::new(&ws.path).join("vendor/tools");
+    std::fs::remove_file(&own).unwrap();
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("installed"), "own\n").unwrap();
+    let to_own_change = || v1::MoveWorkspaceRequest {
+        repo: repo.id.clone(),
+        workspace: ws.id.clone(),
+        target: Some(v1::move_workspace_request::Target::Change(
+            ws.change_id.clone(),
+        )),
+        ..v1::MoveWorkspaceRequest::default()
+    };
+
+    let moved = daemon
+        .client
+        .move_workspace(to_own_change())
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    if moved.backend() == Backend::FuseOverlayfs {
+        // The move starts on a new upper layer, which drops the directory.
+        assert_eq!(moved.stores.len(), 2, "{:?}", moved.stores);
+        assert!(std::fs::symlink_metadata(&own).unwrap().is_symlink());
+        return;
+    }
+    assert_mounted(&daemon, &moved);
+    assert_eq!(
+        moved.attention(),
+        Attention::Unspecified,
+        "a store the workspace replaced is not missing"
+    );
+    assert_eq!(
+        std::fs::read_to_string(own.join("installed")).unwrap(),
+        "own\n",
+        "the workspace's own directory is kept"
+    );
+
+    // Without its own directory, the workspace gets the store back.
+    std::fs::remove_dir_all(&own).unwrap();
+    let moved = daemon
+        .client
+        .move_workspace(to_own_change())
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    let mut names: Vec<&str> = moved
+        .stores
+        .iter()
+        .map(|store| store.name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["deps", "tools"]);
+    assert!(std::fs::symlink_metadata(&own).unwrap().is_symlink());
+}
+
 // A package manager that deletes its output directory first (`npm ci`
 // removes `node_modules`) replaces the build's link into the store with a
 // directory of its own; that directory is what gets sealed.
