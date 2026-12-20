@@ -529,12 +529,16 @@ fn usable(ws: &Workspace) -> bool {
 }
 
 /// Whether `ws` has an attention mark the agent must act on before going
-/// on (#579), or a mounted store whose lockfile changed: `store-missing`
-/// stays the mark then, and does not say so.
+/// on (#579): one that blocks, or a `Detailed` one with no details, as
+/// from a daemon older than API revision 78. Or a mounted store whose
+/// lockfile changed: `store-missing` stays the mark then, and does not
+/// say so.
 fn blocked(ws: &Workspace) -> bool {
-    ws.attention
-        .is_some_and(|mark| mark.effect == AttentionEffect::Blocks)
-        || ws.stores.iter().any(|store| !store.verified)
+    ws.attention.is_some_and(|mark| match mark.effect {
+        AttentionEffect::Blocks => true,
+        AttentionEffect::Detailed => ws.missing_stores.is_empty(),
+        AttentionEffect::Informs { .. } => false,
+    }) || ws.stores.iter().any(|store| !store.verified)
 }
 
 /// What to do in `ws`, by its state: release a healthy one when done (or
