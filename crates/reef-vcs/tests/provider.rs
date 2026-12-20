@@ -1620,6 +1620,25 @@ async fn gc_keeps_a_running_followers_log_of_another_daemon() {
         1,
         "a running follower's log is removed"
     );
+
+    let follower = record(&here, &id).unwrap()["follower"]["pid"]
+        .as_i64()
+        .unwrap();
+    kill(
+        Pid::from_raw(i32::try_from(follower).unwrap()),
+        Signal::SIGKILL,
+    )
+    .unwrap();
+    until(RECORD_WITHIN, "the killed follower is gone", || {
+        !running(follower)
+    })
+    .await;
+    ok(&here, &["ws", "gc", "--repo", &repo.id]).await;
+    assert_eq!(
+        logs(&here, &id),
+        Vec::<PathBuf>::new(),
+        "an exited follower's log is kept"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

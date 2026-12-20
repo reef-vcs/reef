@@ -861,7 +861,7 @@ fn remove_ended_logs(
 /// Whether a running follower holds `log`: its log is locked from before
 /// it starts until it exits.
 fn held(log: &Path) -> io::Result<bool> {
-    match std::fs::File::open(log)?.try_lock() {
+    match std::fs::File::open(log)?.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
