@@ -341,14 +341,14 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
                 while_pid.map(|pid| (pid, while_started_at)),
                 released_by,
             )
-            .await;
-            if followed.is_ok()
+            .await?;
+            if followed == Followed::Done
                 && let Some(workspace) = workspace.as_deref()
                 && let Ok(state_dir) = global.state_dir()
             {
                 holder::remove_own_log(&state_dir, workspace);
             }
-            followed
+            Ok(())
         }
         WsCommand::Renew {
             workspace,
@@ -672,7 +672,7 @@ async fn follow(
     lease_id: Option<&str>,
     while_pid: Option<(i32, Option<u64>)>,
     released_by: ReleasedBy,
-) -> Result<(), CliError> {
+) -> Result<Followed, CliError> {
     use tokio::signal::unix::{SignalKind, signal};
 
     // First, so a signal at any point below ends the follower cleanly.
@@ -687,7 +687,7 @@ async fn follow(
     };
     // Already gone: nothing to hold the lease for.
     if while_pid.is_some() && holder.is_none() {
-        return Ok(());
+        return Ok(Followed::Done);
     }
     let named = named_or_current(ctx, workspace).await?;
     // The first renewal is retried while the daemon is away (a restart,
@@ -703,7 +703,7 @@ async fn follow(
                 let holder_gone = holder.as_ref().is_some_and(|holder| !holder::alive(holder));
                 let unheld_too_long = holder.is_none() && started.elapsed() > FIRST_RENEWAL_UNHELD;
                 if holder_gone {
-                    return Ok(());
+                    return Ok(Followed::Done);
                 }
                 if unheld_too_long {
                     return Err(error);
@@ -715,8 +715,8 @@ async fn follow(
                 ));
                 tokio::select! {
                     () = tokio::time::sleep(backoff) => {}
-                    _ = terminate.recv() => return Ok(()),
-                    _ = interrupt.recv() => return Ok(()),
+                    _ = terminate.recv() => return Ok(Followed::Done),
+                    _ = interrupt.recv() => return Ok(Followed::Done),
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
@@ -763,7 +763,7 @@ async fn follow(
     tokio::pin!(ceiling);
     loop {
         tokio::select! {
-            () = &mut beats => break,
+            () = &mut beats => return Ok(Followed::LeaseLost),
             () = &mut ceiling => break,
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
@@ -774,7 +774,17 @@ async fn follow(
             }
         }
     }
-    Ok(())
+    Ok(Followed::Done)
+}
+
+/// How `ws renew --follow` ended without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Followed {
+    /// Its holder exited, a signal came, or the ceiling passed: its log
+    /// goes.
+    Done,
+    /// A renewal failed: its log, which says why, stays for GC.
+    LeaseLost,
 }
 
 /// How long a follower with no holder retries its first renewal.
