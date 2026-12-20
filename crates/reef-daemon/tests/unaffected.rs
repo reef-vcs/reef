@@ -16,16 +16,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use prost::Message as _;
 use reef_api::v1::{
     self, AddEvidenceRequest, AutomaticState, ClaimJobRequest, CompleteJobRequest,
     CreateIdentityRequest, EditFilesRequest, ExecutorInfo, FileEdit, GetJobRequest,
-    IdentityKind as Kind, IndexSymbolsRequest, JobOutcome, ListJobsRequest, SignedEvidence,
-    TransitionChangeRequest, edit_files_request, file_edit,
+    IdentityKind as Kind, IndexSymbolsRequest, JobOutcome, ListJobsRequest, ScipDocument, ScipTool,
+    SignedEvidence, TransitionChangeRequest, UploadScipDocumentsRequest, edit_files_request,
+    file_edit,
 };
 use reef_daemon::client::Client;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
 use reef_evidence::session::Actor;
 use reef_evidence::{Claim, Outcome as Verdict, SigningKey, TreeDigest};
+use reef_symbols::scip::proto as scip;
 use reef_testing::synth::Preset;
 use serde_json::Map;
 
@@ -1490,4 +1493,131 @@ async fn only_the_judged_trees_references_count() {
         ],
         "{parent:#?}"
     );
+}
+
+// #598.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_during_the_lookup_drops_no_caller() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let (main, _key, _passes) = setup(&daemon, &repo).await;
+    let change = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("crates/b/src/lib.rs", "pub fn helper_b() -> u8 { 15 }\n")],
+    )
+    .await;
+    index(client, &repo.id, &change.commit_id).await;
+    let callers = |evaluation: &v1::PolicyEvaluation| {
+        let parent = selection(evaluation, "parent", "test");
+        assert_eq!(parent.full, "", "{parent:#?}");
+        parent
+            .affected
+            .iter()
+            .map(|target| {
+                (
+                    target.target.clone(),
+                    target.why.clone(),
+                    target.via.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        (
+            "crates/b".to_owned(),
+            "path".to_owned(),
+            "crates/b/src/lib.rs".to_owned(),
+        ),
+        (
+            "crates/c".to_owned(),
+            "calls".to_owned(),
+            "helper_b".to_owned(),
+        ),
+    ];
+
+    let (held, release) = daemon
+        .handle
+        .state()
+        .symbols
+        .hold_next_selection_lookup(repo.id.parse().unwrap())
+        .unwrap();
+    let upload = async {
+        tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(120)))
+            .await
+            .unwrap()
+            .expect("the selection lookup reached the hold");
+        upload_caller(client, &repo.id, &change.commit_id).await;
+        release.send(()).unwrap();
+    };
+    let ((), raced) = tokio::join!(upload, evaluated(client, &repo.id, &change.commit_id));
+    assert_eq!(callers(&raced), expected, "the judgment the upload raced");
+
+    let recomputed = evaluated(client, &repo.id, &change.commit_id).await;
+    assert_eq!(
+        callers(&recomputed),
+        expected,
+        "the judgment after the upload"
+    );
+}
+
+/// Uploads a SCIP document for `crates/c/src/lib.rs` at `revision`: `c`'s
+/// definition and its call of `helper_b`.
+async fn upload_caller(client: &Client, repo: &str, revision: &str) {
+    let text = FILES
+        .iter()
+        .find(|(path, _)| *path == "crates/c/src/lib.rs")
+        .unwrap()
+        .1;
+    let occurrence =
+        |symbol: &str, roles: scip::SymbolRole, start: i32, end: i32| scip::Occurrence {
+            symbol: symbol.to_owned(),
+            symbol_roles: roles as i32,
+            typed_range: Some(scip::occurrence::TypedRange::SingleLineRange(
+                scip::SingleLineRange {
+                    line: 0,
+                    start_character: start,
+                    end_character: end,
+                },
+            )),
+            ..scip::Occurrence::default()
+        };
+    let document = scip::Document {
+        relative_path: "crates/c/src/lib.rs".to_owned(),
+        position_encoding: scip::PositionEncoding::Utf8CodeUnitOffsetFromLineStart as i32,
+        occurrences: vec![
+            occurrence(
+                "rust-analyzer cargo c 0.1.0 c().",
+                scip::SymbolRole::Definition,
+                7,
+                8,
+            ),
+            occurrence(
+                "rust-analyzer cargo b 0.1.0 helper_b().",
+                scip::SymbolRole::UnspecifiedSymbolRole,
+                22,
+                30,
+            ),
+        ],
+        ..scip::Document::default()
+    };
+    let uploaded = client
+        .upload_scip_documents(UploadScipDocumentsRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            tool: Some(ScipTool {
+                name: "rust-analyzer".to_owned(),
+                version: "0.0.1".to_owned(),
+            }),
+            documents: vec![ScipDocument {
+                path: "crates/c/src/lib.rs".to_owned(),
+                content_digest: reef_symbols::content_digest(text.as_bytes()),
+                document: document.encode_to_vec(),
+            }],
+            ..UploadScipDocumentsRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(uploaded.accepted, 1, "{uploaded:#?}");
 }

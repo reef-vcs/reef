@@ -232,6 +232,12 @@ pub(crate) struct Store {
     instance: u64,
     /// How many writes have committed; [`Store::generation`] reads it.
     writes: AtomicU64,
+    /// Set by [`SymbolIndex::hold_next_selection_lookup`]: who hears that
+    /// the next [`Store::find_kept`] waits, and what lets it go on.
+    ///
+    /// [`SymbolIndex::hold_next_selection_lookup`]: crate::symbols::SymbolIndex::hold_next_selection_lookup
+    #[cfg(any(test, feature = "testing"))]
+    hold: Mutex<Option<testing::Hold>>,
 }
 
 fn opened(path: &Path) -> rusqlite::Result<Connection> {
@@ -312,6 +318,8 @@ impl Store {
             max_readers,
             instance: rand::random(),
             writes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            hold: Mutex::new(None),
         })
     }
 
@@ -585,6 +593,8 @@ impl Store {
                     .prepare_cached(list)?
                     .query_map([text], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
+                #[cfg(any(test, feature = "testing"))]
+                self.wait_if_held();
                 let mut found = Vec::new();
                 for file in files {
                     if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(file) {
@@ -1393,6 +1403,54 @@ fn occurrence_at(row: &rusqlite::Row<'_>, base: usize) -> rusqlite::Result<Occur
             .get::<_, Option<i64>>(at(14))?
             .map(|v| u64::from_le_bytes(v.to_le_bytes())),
     })
+}
+
+/// Test hooks.
+#[cfg(any(test, feature = "testing"))]
+mod testing {
+    use std::sync::PoisonError;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+    use super::Store;
+    use crate::model::RepoId;
+    use crate::symbols::{SymbolError, SymbolIndex};
+
+    /// Who hears that a lookup waits, and what lets it go on.
+    pub(super) type Hold = (SyncSender<()>, Receiver<()>);
+
+    impl Store {
+        /// Waits for the release when a hold is set, once.
+        pub(super) fn wait_if_held(&self) {
+            let held = self
+                .hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((reached, release)) = held {
+                let _ = reached.send(());
+                let _ = release.recv();
+            }
+        }
+    }
+
+    impl SymbolIndex {
+        /// The next selection lookup in `repo`'s store waits after its first
+        /// read, inside its transaction: the receiver hears when it waits,
+        /// and a send on (or a drop of) the sender lets it go on.
+        pub fn hold_next_selection_lookup(
+            &self,
+            repo: RepoId,
+        ) -> Result<(Receiver<()>, SyncSender<()>), SymbolError> {
+            let (reached, held) = sync_channel(1);
+            let (release, released) = sync_channel(1);
+            *self
+                .store(repo)?
+                .hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((reached, released));
+            Ok((held, release))
+        }
+    }
 }
 
 #[cfg(test)]
