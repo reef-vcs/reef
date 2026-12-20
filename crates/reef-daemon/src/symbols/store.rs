@@ -558,6 +558,74 @@ impl Store {
         })
     }
 
+    /// The occurrences of each of `keys` in `role` in the entries `keep`
+    /// accepts, at most `limit` per key (R3.18, #511). Each key's entries
+    /// come from its covering index, and rows are read only from the
+    /// entries `keep` accepts, so `limit` counts the rows of those entries,
+    /// never another file version's. In one transaction, so an entry `keep`
+    /// accepted is the one whose rows are read.
+    pub(crate) fn find_kept<E: From<StoreError>>(
+        &self,
+        keys: &[RefKey<'_>],
+        role: Role,
+        limit: usize,
+        mut keep: impl FnMut(&EntryRow, &[u8]) -> Result<bool, E>,
+    ) -> Result<Vec<Vec<Found>>, E> {
+        let mut failed = None;
+        let out = self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut entries: HashMap<i64, Option<(EntryRow, Vec<u8>)>> = HashMap::new();
+            let mut out = Vec::with_capacity(keys.len());
+            'keys: for key in keys {
+                let (list, rows, text) = match key {
+                    RefKey::Name(name) => (ENTRIES_BY_NAME, KEPT_BY_NAME, *name),
+                    RefKey::Symbol(symbol) => (ENTRIES_BY_SYMBOL, KEPT_BY_SYMBOL, *symbol),
+                };
+                let files: Vec<i64> = tx
+                    .prepare_cached(list)?
+                    .query_map([text], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut found = Vec::new();
+                for file in files {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(file) {
+                        slot.insert(entry_by_id(&tx, file)?);
+                    }
+                    let Some((entry, file_id)) = &entries[&file] else {
+                        continue;
+                    };
+                    match keep(entry, file_id) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(error) => {
+                            failed = Some(error);
+                            break 'keys;
+                        }
+                    }
+                    let mut statement = tx.prepare_cached(rows)?;
+                    let mut read = statement.query(params![text, file, role as i64])?;
+                    while let Some(row) = read.next()? {
+                        let (_, seq, occurrence, enclosing_symbol) = found_row(row)?;
+                        found.push(Found {
+                            entry: entry.clone(),
+                            file_id: file_id.clone(),
+                            seq,
+                            occurrence,
+                            enclosing_symbol,
+                        });
+                        if found.len() == limit {
+                            out.push(found);
+                            continue 'keys;
+                        }
+                    }
+                }
+                out.push(found);
+            }
+            tx.finish()?;
+            Ok(out)
+        })?;
+        failed.map_or(Ok(out), Err)
+    }
+
     /// The occurrences of `key` that `scope` keeps, in jj's path order and
     /// then by `seq`, each passed to `each` as it is read until `each`
     /// returns `Ok(false)` or fails. One statement does the filtering: the
@@ -941,13 +1009,20 @@ pub(crate) struct Ordered<'a> {
     pub after: Option<(&'a str, u32)>,
 }
 
-/// The columns [`found_row`] reads are the same in both lookups: each
-/// row's entry, sequence number, symbol and name, its own columns, and its
-/// enclosing definition's symbol by `(file, enclosing)`.
-const FIND_BY_NAME: &str = concat!(
-    "SELECT o.file, o.seq, s.symbol, n.name, o.role, o.kind, o.flags,
+/// The columns [`found_row`] reads, the same in every lookup: each row's
+/// entry, sequence number, symbol and name, its own columns, and its
+/// enclosing definition's symbol by `(file, enclosing)`, which the lookup
+/// joins as `e` and `es`.
+macro_rules! found_columns {
+    () => {
+        "SELECT o.file, o.seq, s.symbol, n.name, o.role, o.kind, o.flags,
         o.line, o.col, o.end_line, o.end_col, o.def_line, o.def_col, o.def_end_line,
-        o.def_end_col, o.enclosing, o.digest, es.symbol",
+        o.def_end_col, o.enclosing, o.digest, es.symbol"
+    };
+}
+
+const FIND_BY_NAME: &str = concat!(
+    found_columns!(),
     " FROM names n JOIN occurrences o ON o.name = n.id
       LEFT JOIN symbols s ON o.symbol = s.id
       LEFT JOIN occurrences e ON e.file = o.file AND e.seq = o.enclosing
@@ -956,14 +1031,41 @@ const FIND_BY_NAME: &str = concat!(
 );
 
 const FIND_BY_SYMBOL: &str = concat!(
-    "SELECT o.file, o.seq, s.symbol, n.name, o.role, o.kind, o.flags,
-        o.line, o.col, o.end_line, o.end_col, o.def_line, o.def_col, o.def_end_line,
-        o.def_end_col, o.enclosing, o.digest, es.symbol",
+    found_columns!(),
     " FROM symbols s JOIN occurrences o ON o.symbol = s.id
       JOIN names n ON o.name = n.id
       LEFT JOIN occurrences e ON e.file = o.file AND e.seq = o.enclosing
       LEFT JOIN symbols es ON e.symbol = es.id
       WHERE s.symbol = ?1 AND (?2 IS NULL OR o.role = ?2) ORDER BY o.file DESC LIMIT ?3"
+);
+
+/// [`Store::find_kept`]'s first read: every entry with an occurrence of the
+/// key, from the key's covering index alone.
+const ENTRIES_BY_NAME: &str = "SELECT DISTINCT o.file FROM names n
+     JOIN occurrences o ON o.name = n.id WHERE n.name = ?1";
+
+const ENTRIES_BY_SYMBOL: &str = "SELECT DISTINCT o.file FROM symbols s
+     JOIN occurrences o ON o.symbol = s.id WHERE s.symbol = ?1";
+
+/// [`Store::find_kept`]'s second read: the key's occurrences in `role` in
+/// one entry, sought by key and entry in the key's index rather than read
+/// from the whole entry.
+const KEPT_BY_NAME: &str = concat!(
+    found_columns!(),
+    " FROM names n JOIN occurrences o INDEXED BY occurrences_by_name ON o.name = n.id
+      LEFT JOIN symbols s ON o.symbol = s.id
+      LEFT JOIN occurrences e ON e.file = o.file AND e.seq = o.enclosing
+      LEFT JOIN symbols es ON e.symbol = es.id
+      WHERE n.name = ?1 AND o.file = ?2 AND o.role = ?3"
+);
+
+const KEPT_BY_SYMBOL: &str = concat!(
+    found_columns!(),
+    " FROM symbols s JOIN occurrences o INDEXED BY occurrences_by_symbol ON o.symbol = s.id
+      JOIN names n ON o.name = n.id
+      LEFT JOIN occurrences e ON e.file = o.file AND e.seq = o.enclosing
+      LEFT JOIN symbols es ON e.symbol = es.id
+      WHERE s.symbol = ?1 AND o.file = ?2 AND o.role = ?3"
 );
 
 /// What follows `FROM` in both ordered lookups, after their key's own
@@ -1297,27 +1399,52 @@ fn occurrence_at(row: &rusqlite::Row<'_>, base: usize) -> rusqlite::Result<Occur
 mod tests {
     use super::*;
 
+    fn plan(store: &Store, sql: &str, params: impl rusqlite::Params) -> String {
+        let plan: Vec<String> = store
+            .read(|conn| {
+                conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map(params, |row| row.get::<_, String>(3))?
+                    .collect()
+            })
+            .unwrap();
+        plan.join("\n")
+    }
+
     /// `find_rows` reads the name and symbol indexes newest first, without
-    /// sorting in a temporary table (R2.15).
+    /// sorting in a temporary table (R2.15). `find_kept` lists a key's
+    /// entries from the index alone and seeks one entry's rows by key and
+    /// entry, never reading the entry whole (#511).
     #[test]
     fn lookups_use_their_indexes() {
         let (dir, store) = temp_store("plan", "tags/1/python/0.25.0");
         for sql in [FIND_BY_NAME, FIND_BY_SYMBOL] {
-            let plan: Vec<String> = store
-                .read(|conn| {
-                    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-                        .query_map(params!["x", Option::<i64>::None, 10], |row| {
-                            row.get::<_, String>(3)
-                        })?
-                        .collect()
-                })
-                .unwrap();
-            let plan = plan.join("\n");
+            let plan = plan(&store, sql, params!["x", Option::<i64>::None, 10]);
             assert!(
                 plan.contains("occurrences_by_name") || plan.contains("occurrences_by_symbol"),
                 "{plan}"
             );
             assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        for (sql, index) in [
+            (ENTRIES_BY_NAME, "COVERING INDEX occurrences_by_name"),
+            (ENTRIES_BY_SYMBOL, "COVERING INDEX occurrences_by_symbol"),
+        ] {
+            let plan = plan(&store, sql, params!["x"]);
+            assert!(plan.contains(index), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        for (sql, index) in [
+            (
+                KEPT_BY_NAME,
+                "INDEX occurrences_by_name (name=? AND file=?)",
+            ),
+            (
+                KEPT_BY_SYMBOL,
+                "INDEX occurrences_by_symbol (symbol=? AND file=?)",
+            ),
+        ] {
+            let plan = plan(&store, sql, params!["x", 1, 2]);
+            assert!(plan.contains(index), "{plan}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

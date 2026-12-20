@@ -1147,7 +1147,10 @@ fn look_up(
         let found = rows.by_symbol.get(symbol.as_str()).unwrap_or(&empty);
         capped |= found.len() > MAX_CANDIDATES;
         for hit in found.iter().take(MAX_CANDIDATES) {
-            if hit.entry.source == Source::Scip && !excluded(hit) && current.keeps(hit, None)? {
+            if hit.entry.source == Source::Scip
+                && !excluded(hit)
+                && current.keeps(&hit.entry, &hit.file_id, None)?
+            {
                 sites.push(site(hit));
             }
         }
@@ -1169,7 +1172,7 @@ fn look_up(
         capped |= found.len() > MAX_CANDIDATES;
         let mut used = lookup.symbol.is_none();
         for hit in found.iter().take(MAX_CANDIDATES) {
-            if reference(hit) && !excluded(hit) && current.keeps(hit, None)? {
+            if reference(hit) && !excluded(hit) && current.keeps(&hit.entry, &hit.file_id, None)? {
                 used = true;
                 sites.push(site(hit));
             }
@@ -1179,7 +1182,7 @@ fn look_up(
             // included.
             let mut count = 0;
             for hit in rows.definitions.get(name.as_str()).unwrap_or(&empty) {
-                if in_family(hit, defs) && current.keeps(hit, None)? {
+                if in_family(hit, defs) && current.keeps(&hit.entry, &hit.file_id, None)? {
                     count += 1;
                 }
             }

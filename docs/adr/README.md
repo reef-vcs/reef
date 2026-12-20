@@ -122,7 +122,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0108](0108-test-changes.md) | Test changes: a report over the whole diff, by path and line pattern, computed by the daemon | accepted |
 | [0109](0109-file-browser-and-symbol-search.md) | File browser with time axis and symbol search: a Files page over the existing reads at the scrubber's operation, and a prefix search of definitions as a new READ RPC | accepted |
 | [0110](0110-agent-scoped-undo.md) | Agent-scoped undo: whose operation it is, a person's undo as approval, and dependents rebased with an undone_operation conflict | accepted |
-| [0111](0111-minimal-check-set.md) | Minimal check set: a passing check on a related tree stands for each target the diff cannot reach by path, declared dependency or recorded call; the symbol index only adds, and gates reuse | accepted |
+| [0111](0111-minimal-check-set.md) | Minimal check set: a passing check on a related tree stands for each target the diff cannot reach by path, declared dependency or recorded call; the symbol index only adds, and gates reuse | accepted (amended by [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md)) |
 | [0112](0112-signoff-binds-reviewed-diff.md) | A person's sign-off binds to the diff it was given on | accepted |
 | [0113](0113-workspace-map.md) | The workspace map: ADR 0079's overlap read for every active workspace, and the last hour's landings | accepted (amended for #515; see [0116](0116-overlaps-in-the-inbox.md)) |
 | [0114](0114-intent-conflict-escalation.md) | Intent conflict escalation: the resolver decides and escalates, which blocks whatever the tier; a person's answer is the go-ahead; Reef's signals advise | accepted |
@@ -136,3 +136,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0122](0122-ws-create-holds-its-lease.md) | `ws create` holds its lease while the program that ran it runs | accepted |
 | [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md) | Reading back a conflicted check-out whose state was not saved | accepted (amended by [0124](0124-checking-out-a-conflict-read-back.md)) |
 | [0124](0124-checking-out-a-conflict-read-back.md) | Checking out a conflict read back | accepted |
+| [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md) | The selection's reference lookup reads only the judged tree's file versions | accepted |

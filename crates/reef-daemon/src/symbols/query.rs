@@ -18,7 +18,7 @@ use reef_lib::jj::files::{self, Tree, TreeFile};
 use reef_symbols::{Kind, Language, Occurrence, Role};
 
 use super::index::extract_missing;
-use super::store::{EntryRow, Found, Ordered, RefKey, Source, Store};
+use super::store::{EntryRow, Ordered, RefKey, Source, Store};
 use super::{IndexStatus, State, SymbolError, SymbolIndex};
 
 /// Files a path query extracts inline at most.
@@ -270,7 +270,7 @@ pub(crate) fn by_lookup(
     store.find_ordered(key, &scope, |hit| {
         // The store kept only rows of the file's own source and current
         // extractor; the tree decides the rest.
-        if !current.holds(&hit)? {
+        if !current.holds(&hit.entry.path, &hit.file_id)? {
             return Ok::<_, SymbolError>(true);
         }
         if page.items.len() == limit {
@@ -343,7 +343,7 @@ pub(crate) fn search(
             |hit| {
                 // The store kept the file's own source and current
                 // extractor; the tree decides the rest.
-                if !current.holds(&hit)? {
+                if !current.holds(&hit.entry.path, &hit.file_id)? {
                     return Ok(true);
                 }
                 if found.items.len() == limit {
@@ -388,25 +388,27 @@ impl<'a> Current<'a> {
         }
     }
 
-    /// Whether the tree holds `hit`'s file id at its path, and the file
-    /// answers from `hit`'s source: `source` when set, else SCIP when an
-    /// upload covers the file and tags otherwise, by the current extractor.
+    /// Whether the tree holds `entry`'s file version (`file_id` at its
+    /// path), and the file answers from `entry`'s source: `source` when
+    /// set, else SCIP when an upload covers the file and tags otherwise, by
+    /// the current extractor.
     pub(crate) fn keeps(
         &mut self,
-        hit: &Found,
+        entry: &EntryRow,
+        file_id: &[u8],
         source: Option<Source>,
     ) -> Result<bool, SymbolError> {
-        if !self.holds(hit)? {
+        if !self.holds(&entry.path, file_id)? {
             return Ok(false);
         }
-        let path = &hit.entry.path;
-        match (source, hit.entry.source) {
+        let path = &entry.path;
+        match (source, entry.source) {
             (Some(want), got) if want != got => return Ok(false),
             (None, Source::Tags) => {
                 if !self.covered.contains_key(path) {
                     let scip = self
                         .store
-                        .entry(path, &hit.file_id, Source::Scip, None)?
+                        .entry(path, file_id, Source::Scip, None)?
                         .is_some();
                     self.covered.insert(path.clone(), scip);
                 }
@@ -416,23 +418,22 @@ impl<'a> Current<'a> {
             }
             _ => {}
         }
-        Ok(hit.entry.source != Source::Tags
-            || SymbolIndex::extractor_for(path).as_deref() == Some(hit.entry.extractor.as_str()))
+        Ok(entry.source != Source::Tags
+            || SymbolIndex::extractor_for(path).as_deref() == Some(entry.extractor.as_str()))
     }
 
-    /// Whether the tree holds `hit`'s file id at its path.
-    fn holds(&mut self, hit: &Found) -> Result<bool, SymbolError> {
-        let path = &hit.entry.path;
+    /// Whether the tree holds `file_id` at `path`.
+    fn holds(&mut self, path: &str, file_id: &[u8]) -> Result<bool, SymbolError> {
         if !self.present.contains_key(path) {
             #[cfg(any(test, feature = "testing"))]
             testing::TREE_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let file = pollster::block_on(files::tree_file(self.tree, path))?;
             self.present.insert(
-                path.clone(),
+                path.to_owned(),
                 file.filter(TreeFile::is_file).map(|f| f.file_id),
             );
         }
-        Ok(self.present[path].as_deref() == Some(hit.file_id.as_slice()))
+        Ok(self.present[path].as_deref() == Some(file_id))
     }
 }
 
@@ -497,7 +498,7 @@ mod testing {
             }) {
                 continue;
             }
-            if !current.keeps(&hit, filters.source)? {
+            if !current.keeps(&hit.entry, &hit.file_id, filters.source)? {
                 continue;
             }
             items.push(Listed {
