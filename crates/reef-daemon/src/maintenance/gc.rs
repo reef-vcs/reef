@@ -1035,6 +1035,32 @@ mod tests {
         assert_eq!(keep_newer(&gc, &backup, hour_ago, now), now - 7 * DAY);
     }
 
+    /// A follower writes only regular files, so GC opens nothing else: a
+    /// FIFO would block the open, and a dangling symlink would fail it.
+    /// Neither is held, so its workspace alone decides.
+    #[test]
+    fn held_opens_only_regular_files() {
+        let logs = tempfile::tempdir().unwrap();
+        let fifo = logs.path().join("follower-ab-1.log");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dangling = logs.path().join("follower-ab-2.log");
+        std::os::unix::fs::symlink(logs.path().join("gone"), &dangling).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send((held(&fifo).ok(), held(&dangling).ok())).unwrap();
+        });
+        let found = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("held blocked on a FIFO");
+        assert_eq!(found, (Some(false), Some(false)));
+    }
+
     #[test]
     fn zero_window_is_now_and_huge_windows_saturate() {
         let now = UNIX_EPOCH + DAY;
