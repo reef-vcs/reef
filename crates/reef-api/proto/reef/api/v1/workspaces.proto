@@ -504,6 +504,12 @@ message Workspace {
   repeated WorkspaceAbove workspaces_above = 36;
   // Such workspaces, in all.
   uint32 workspaces_above_count = 37;
+  // With ATTENTION_STORE_MISSING: the stores its working-copy commit's
+  // `reef.toml` declares that are not mounted in it (#602), each with the
+  // commit's lockfile hash and the commit as `commit_id`. Set by
+  // GetWorkspace for an active workspace; empty elsewhere and at an
+  // operation.
+  repeated MissingStore missing_stores = 38;
 }
 
 // Another write moved a workspace's change onto a new parent (#424): the
@@ -723,7 +729,8 @@ message MountedStore {
 }
 
 // A shared store `reef.toml` declares with no sealed build for its
-// lockfile, so a new workspace was created without it (#279).
+// lockfile, so a new workspace was created without it (#279), or one a
+// store-missing workspace does not have mounted (#602).
 message MissingStore {
   // The `[[store]] name`.
   string name = 1;
@@ -734,6 +741,11 @@ message MissingStore {
   // The commit its lockfile was read from, full hex: the `--rev` of the
   // `reef store build` that builds it.
   string commit_id = 4;
+  // A sealed build of it exists now, so `reef ws move <workspace> --change
+  // @` mounts it where nothing is at `mount` (#602). Set in
+  // `Workspace.missing_stores`; always false in CreateWorkspaceResponse,
+  // which leaves a store out only when it has no build.
+  bool built = 5;
 }
 
 // How much disk a workspace uses beyond its base. An estimate.

@@ -189,26 +189,30 @@ fn watcher_text(ws: &Workspace) -> String {
 }
 
 /// `deps at vendor/deps (symlink), tools at .tools (bind, lockfile
-/// changed)`, or `-`.
+/// changed)`, then a store-missing workspace's unmounted ones (`web at
+/// web/node_modules (not mounted, no build)`, #602), or `-`.
 fn stores_text(ws: &Workspace) -> String {
-    if ws.stores.is_empty() {
-        return "-".to_owned();
+    let mounted = ws.stores.iter().map(|store| {
+        let changed = if store.verified {
+            ""
+        } else {
+            ", lockfile changed"
+        };
+        format!(
+            "{} at {} ({}{changed})",
+            store.name, store.mount, store.mode
+        )
+    });
+    let missing = ws.missing_stores.iter().map(|store| {
+        let build = if store.built { "built" } else { "no build" };
+        format!("{} at {} (not mounted, {build})", store.name, store.mount)
+    });
+    let text = mounted.chain(missing).collect::<Vec<_>>().join(", ");
+    if text.is_empty() {
+        "-".to_owned()
+    } else {
+        text
     }
-    ws.stores
-        .iter()
-        .map(|store| {
-            let changed = if store.verified {
-                ""
-            } else {
-                ", lockfile changed"
-            };
-            format!(
-                "{} at {} ({}{changed})",
-                store.name, store.mount, store.mode
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 impl TextRow for Store {

@@ -340,6 +340,93 @@ async fn create_unspecified_skips_a_missing_store() {
     );
 }
 
+/// #602: a store-missing workspace's read names the store it lacks, built
+/// from the commit `ws create` named while the lockfile is unchanged and
+/// from its working-copy commit once it changed, and whether it has a
+/// build yet; a move that mounts it leaves none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_missing_workspace_names_the_store() {
+    let (daemon, repo) = fixture().await;
+    let created = daemon
+        .client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: OWNER.to_owned(),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap();
+    let ws = created.workspace.unwrap();
+    let read = |ws: &Workspace| {
+        let (client, repo, id) = (&daemon.client, repo.id.clone(), ws.id.clone());
+        async move {
+            client
+                .inspect_workspace(&repo, &id, false)
+                .await
+                .unwrap()
+                .workspace
+                .unwrap()
+        }
+    };
+    let row = read(&ws).await;
+    assert_eq!(row.attention(), Attention::StoreMissing);
+    let [missing] = &row.missing_stores[..] else {
+        panic!("one store missing: {:?}", row.missing_stores);
+    };
+    assert_eq!(missing.name, "deps");
+    assert_eq!(missing.mount, "vendor/deps");
+    assert_eq!(missing.lockfile_hash, key_hash());
+    assert_eq!(missing.commit_id, created.missing_stores[0].commit_id);
+    assert!(!missing.built);
+
+    let other = create(&daemon, &repo, MissingStores::Skip).await.unwrap();
+    std::fs::write(Path::new(&other.path).join("deps.lock"), "v2\n").unwrap();
+    let snapshot = daemon
+        .client
+        .snapshot_workspace(&repo.id, &other.id, "")
+        .await
+        .unwrap();
+    let changed = read(&other).await;
+    assert_eq!(changed.missing_stores[0].commit_id, snapshot.commit_id);
+    assert_eq!(
+        changed.missing_stores[0].lockfile_hash,
+        hash_lockfile(b"v2\n")
+    );
+
+    let mut stream = daemon
+        .client
+        .build_store(
+            &repo.id,
+            "deps",
+            &missing.commit_id,
+            Duration::from_mins(5),
+            false,
+        )
+        .await
+        .unwrap();
+    while stream.message().await.unwrap().is_some() {}
+    let row = read(&ws).await;
+    assert!(row.missing_stores[0].built, "{:?}", row.missing_stores);
+
+    let moved = daemon
+        .client
+        .move_workspace(v1::MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            target: Some(v1::move_workspace_request::Target::Change(
+                ws.change_id.clone(),
+            )),
+            ..v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(moved.attention(), Attention::Unspecified);
+    let row = read(&ws).await;
+    assert!(row.missing_stores.is_empty(), "{:?}", row.missing_stores);
+}
+
 // 3
 #[tokio::test(flavor = "multi_thread")]
 async fn build_seals_and_lists() {

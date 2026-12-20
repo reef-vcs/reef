@@ -174,11 +174,81 @@ impl Manager {
                         key: target.key.clone(),
                         mount: target.mount.clone(),
                         commit: commit.clone(),
+                        built: false,
                     });
                 }
             }
         }
         Ok(plan)
+    }
+
+    /// The stores `entry`'s working-copy commit declares that it does not
+    /// have mounted, each with whether it has a sealed build now (#602).
+    /// Each names the commit's parent while that has the same lockfile, as
+    /// `ws create` did, so the agent's unfinished tree builds no shared
+    /// store. A failure to read the commit's stores is logged and means
+    /// none; a failed build lookup reads as no build.
+    pub async fn unmounted_stores(&self, entry: &Arc<WorkspaceEntry>) -> Vec<MissingStore> {
+        let id = entry.paths.id;
+        let Ok(at) = entry.record().commit_id.parse::<CommitIdHex>() else {
+            return Vec::new();
+        };
+        let read = entry
+            .repo
+            .call_async(move |head| {
+                async move {
+                    let Some(spec) = head.repo.spec_at(&at).await? else {
+                        return Ok(Vec::new());
+                    };
+                    let targets =
+                        store_targets(&head.repo, &spec.stores, TreeAt::Commit(&at)).await?;
+                    let parent = match head.repo.commit_parents(&at).await?.as_slice() {
+                        [parent] => store_targets(&head.repo, &spec.stores, TreeAt::Commit(parent))
+                            .await
+                            .ok()
+                            .map(|same| (parent.clone(), same)),
+                        _ => None,
+                    };
+                    Ok::<_, ManagerError>(
+                        targets
+                            .into_iter()
+                            .map(|target| {
+                                let commit = match &parent {
+                                    Some((parent, there)) if there.contains(&target) => {
+                                        parent.clone()
+                                    }
+                                    _ => at.clone(),
+                                };
+                                (target, commit)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                .boxed_local()
+            })
+            .await;
+        let targets = match read {
+            Ok(Ok(targets)) => targets,
+            Ok(Err(error)) => {
+                tracing::warn!(workspace_id = %id, error = %ErrorChain(&error), "cannot read the workspace's stores");
+                return Vec::new();
+            }
+            Err(error) => {
+                tracing::warn!(workspace_id = %id, error = %ErrorChain(&error), "cannot read the workspace's stores");
+                return Vec::new();
+            }
+        };
+        let mounted = entry.stores();
+        targets
+            .into_iter()
+            .filter(|(target, _)| !mounted.iter().any(|store| store.mount == target.mount))
+            .map(|(target, commit)| MissingStore {
+                built: matches!(self.stores.sealed(&target.key, &target.mount), Ok(Some(_))),
+                key: target.key,
+                mount: target.mount,
+                commit,
+            })
+            .collect()
     }
 
     /// Mounts the planned stores into the materialized workspace at

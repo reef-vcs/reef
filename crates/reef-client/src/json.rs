@@ -186,19 +186,22 @@ pub enum AttentionEffect {
         /// What the mark costs and what helps, in one sentence.
         hint: &'static str,
     },
+    /// The workspace still works, and fields beside the mark say what
+    /// helps, as `missing_stores` does for `store-missing` (#602).
+    Detailed,
 }
 
 impl AttentionMark {
     /// `attention`'s mark; `None` when the workspace needs none.
     pub fn of(attention: i32) -> Option<Self> {
-        use AttentionEffect::{Blocks, Informs};
+        use AttentionEffect::{Blocks, Detailed, Informs};
         let (name, effect) = match v1::Attention::try_from(attention) {
             Ok(v1::Attention::Unspecified) => return None,
             Ok(v1::Attention::Divergent) => ("divergent", Blocks),
             Ok(v1::Attention::StaleRecovered) => ("stale-recovered", Blocks),
             Ok(v1::Attention::FinalSnapshotFailed) => ("final-snapshot-failed", Blocks),
             Ok(v1::Attention::StoreHashMismatch) => ("store-hash-mismatch", Blocks),
-            Ok(v1::Attention::StoreMissing) => ("store-missing", Blocks),
+            Ok(v1::Attention::StoreMissing) => ("store-missing", Detailed),
             Ok(v1::Attention::WatchFailed) => (
                 "watch-failed",
                 Informs {
@@ -582,6 +585,11 @@ pub struct Workspace {
     /// Such workspaces, in all; absent when none.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub workspaces_above_count: u32,
+    /// With attention `store-missing`: the stores its commit's `reef.toml`
+    /// declares that are not mounted in it, set by `ws inspect` and `here`
+    /// (#602). Absent when there are none, and elsewhere.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_stores: Vec<MissingStore>,
 }
 
 /// Another write moved a workspace's change onto a new parent (#424): the
@@ -1029,6 +1037,7 @@ impl From<&v1::Workspace> for Workspace {
                 .map(WorkspaceAbove::from)
                 .collect(),
             workspaces_above_count: ws.workspaces_above_count,
+            missing_stores: ws.missing_stores.iter().map(MissingStore::from).collect(),
         }
     }
 }
@@ -1109,7 +1118,8 @@ pub struct Created {
     pub next: Vec<String>,
 }
 
-/// A declared shared store a workspace was created without.
+/// A declared shared store a workspace was created without, or does not
+/// have mounted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct MissingStore {
     /// The `[[store]] name`.
@@ -1120,36 +1130,44 @@ pub struct MissingStore {
     pub mount: String,
     /// The commit its lockfile was read from, full hex.
     pub commit_id: String,
+    /// It has a build now, so `reef ws move <id> --change @` mounts it
+    /// where nothing is at `mount`; always false in `ws create`.
+    pub built: bool,
 }
 
-/// The hint naming every store a create left out, and the `reef store
-/// build` argv for the first; `None` when it left none out or the response
-/// has no workspace.
+impl From<&v1::MissingStore> for MissingStore {
+    fn from(store: &v1::MissingStore) -> Self {
+        Self {
+            name: store.name.clone(),
+            lockfile_hash: store.lockfile_hash.clone(),
+            mount: store.mount.clone(),
+            commit_id: store.commit_id.clone(),
+            built: store.built,
+        }
+    }
+}
+
+/// The hint naming each of `stores`, which workspace `workspace_id` of
+/// repository `repo_id` lacks for want of a build, and the `reef store
+/// build` argv for the first; `None` when `stores` is empty.
 pub fn missing_stores_advice(
-    response: &v1::CreateWorkspaceResponse,
+    stores: &[MissingStore],
+    workspace_id: &str,
+    repo_id: &str,
 ) -> Option<(String, Vec<String>)> {
-    let first = response.missing_stores.first()?;
-    let ws = response.workspace.as_ref()?;
-    let names: Vec<&str> = response
-        .missing_stores
-        .iter()
-        .map(|store| store.name.as_str())
-        .collect();
-    let mounts: Vec<&str> = response
-        .missing_stores
-        .iter()
-        .map(|store| store.mount.as_str())
-        .collect();
-    let (stores, are, them, paths) = if names.len() == 1 {
+    let first = stores.first()?;
+    let names: Vec<&str> = stores.iter().map(|store| store.name.as_str()).collect();
+    let mounts: Vec<&str> = stores.iter().map(|store| store.mount.as_str()).collect();
+    let (noun, are, them, paths) = if names.len() == 1 {
         ("store", "is", "it", "that path")
     } else {
         ("stores", "are", "them", "those paths")
     };
     let hint = format!(
-        "No build of {stores} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {stores} and, with nothing at {paths}, mount {them} with `reef ws move {} --change @`.",
+        "No build of {noun} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {noun} and, with nothing at {paths}, mount {them} with `reef ws move {} --change @`.",
         names.join(", "),
         mounts.join(", "),
-        ws.id,
+        workspace_id,
     );
     let next = [
         "reef",
@@ -1157,7 +1175,7 @@ pub fn missing_stores_advice(
         "build",
         &first.name,
         "--repo",
-        &ws.repo_id,
+        repo_id,
         "--rev",
         &first.commit_id,
     ]
@@ -1170,25 +1188,22 @@ impl Created {
     /// From the response; `None` if it carries no workspace.
     pub fn from_response(response: &v1::CreateWorkspaceResponse) -> Option<Self> {
         let timings = response.timings.unwrap_or_default();
-        let (hint, next) = missing_stores_advice(response).unzip();
+        let ws = response.workspace.as_ref()?;
+        let missing_stores: Vec<MissingStore> = response
+            .missing_stores
+            .iter()
+            .map(MissingStore::from)
+            .collect();
+        let (hint, next) = missing_stores_advice(&missing_stores, &ws.id, &ws.repo_id).unzip();
         Some(Self {
-            workspace: Workspace::from(response.workspace.as_ref()?),
+            workspace: Workspace::from(ws),
             op_id: operation_id(response.operation.as_ref()),
             shared_change: response.shared_change,
             materialize_ms: timings.base_ms.saturating_add(timings.materialize_ms),
             base_was_cached: response.base_was_cached,
             timings: CreateTimings::from(&timings),
             start: text(&response.start),
-            missing_stores: response
-                .missing_stores
-                .iter()
-                .map(|store| MissingStore {
-                    name: store.name.clone(),
-                    lockfile_hash: store.lockfile_hash.clone(),
-                    mount: store.mount.clone(),
-                    commit_id: store.commit_id.clone(),
-                })
-                .collect(),
+            missing_stores,
             hint,
             next: next.unwrap_or_default(),
         })

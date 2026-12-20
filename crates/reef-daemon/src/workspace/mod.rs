@@ -232,7 +232,8 @@ pub enum MissingStores {
     Skip,
 }
 
-/// A declared store a create left out, having no sealed build.
+/// A declared store a create left out, having no sealed build, or one a
+/// store-missing workspace does not have mounted (#602).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingStore {
     /// The store and its lockfile's hash.
@@ -242,6 +243,9 @@ pub struct MissingStore {
     /// The commit its lockfile was read from: what `reef store build
     /// --rev` builds it from.
     pub commit: CommitIdHex,
+    /// It has a sealed build now; never at a create, which leaves a store
+    /// out only when it has none.
+    pub built: bool,
 }
 
 /// Where a new workspace's working-copy commit starts.

@@ -880,6 +880,7 @@ mod tests {
             base_move: None,
             workspaces_above: Vec::new(),
             workspaces_above_count: 0,
+            missing_stores: Vec::new(),
             step: None,
             lifecycle: None,
             conflicted_path_count: 0,

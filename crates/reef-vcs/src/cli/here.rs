@@ -14,7 +14,8 @@ use std::path::Path;
 
 use reef_api::v1::{self, GetWorkspaceRequest};
 use reef_client::json::{
-    AttentionEffect, DiskStatus, Repository, Workspace, human_bytes, millis_of,
+    AttentionEffect, DiskStatus, MissingStore, Repository, Workspace, human_bytes, millis_of,
+    missing_stores_advice,
 };
 use serde::Serialize;
 
@@ -252,10 +253,10 @@ fn overlap_hint(ws: &Workspace) -> Option<String> {
 /// after divergence, a mark that blocks the work and an expiring lease;
 /// then a conflict to resolve or a person to wait for (steps `resolve`,
 /// `ask`, `await_help`), or being behind trunk; then missing dependencies
-/// (#195) while the step is `work`, where the agent is about to build;
-/// then a `warn` disk. At the
-/// steps that may still build, the install is a sentence after the hint; at
-/// the rest it is left out (#333).
+/// while the step is `work`, where the agent is about to build: a missing
+/// store's build or mount (#602), else an install (#195); then a `warn`
+/// disk. At the steps that may still build, the dependencies are a
+/// sentence after the hint; at the rest they are left out (#333).
 fn advise_with_disk(
     ws: &Workspace,
     in_run: bool,
@@ -284,28 +285,81 @@ fn advise_with_disk(
         return advise(ws, in_run, held);
     }
     let advice = || advise_with_warn_disk(ws, in_run, held, disk);
-    let Some((missing, install)) = missing_install(ws) else {
+    let Some(missing) = missing_store(ws).or_else(|| missing_install(ws)) else {
         return advice();
     };
-    match ws.step.as_deref() {
-        None | Some("work" | "unknown") => (
-            format!(
-                "{missing}: each workspace installs its own. Install them, or declare a shared store in reef.toml (`reef store --help`)."
-            ),
-            install,
-        ),
-        Some("describe" | "propose" | "revise") => {
+    match (ws.step.as_deref(), missing.lead) {
+        (None | Some("work" | "unknown"), Some(lead)) => lead,
+        (None | Some("work" | "unknown" | "describe" | "propose" | "revise"), _) => {
             let (hint, next) = advice();
-            (
-                format!(
-                    "{hint} {missing}; to build here, run `{}`.",
-                    shell_line(&install)
-                ),
-                next,
-            )
+            (format!("{hint} {}", missing.sentence), next)
         }
-        Some(_) => advice(),
+        (Some(_), _) => advice(),
     }
+}
+
+/// What a workspace without its dependencies is told. While its change
+/// is being worked on: `lead`, a hint and the `next` that acts on it, or
+/// `sentence` after the step's hint when that command should not run
+/// unread. Where the change may still be built: `sentence` after the
+/// step's hint.
+struct Dependencies {
+    lead: Option<(String, Vec<String>)>,
+    sentence: String,
+}
+
+/// #602: the build of the stores a `store-missing` workspace lacks, else
+/// the move that mounts the built ones; nothing once the agent installed
+/// its own copy at any of their mounts.
+fn missing_store(ws: &Workspace) -> Option<Dependencies> {
+    if ws.missing_stores.iter().any(|store| own_install(ws, store)) {
+        return None;
+    }
+    let (built, unbuilt): (Vec<MissingStore>, Vec<MissingStore>) = ws
+        .missing_stores
+        .iter()
+        .cloned()
+        .partition(|store| store.built);
+    if let Some((hint, next)) = missing_stores_advice(&unbuilt, &ws.id, &ws.repo_id) {
+        let sentence = format!("{hint} `{}` builds {}.", shell_line(&next), unbuilt[0].name);
+        return Some(Dependencies {
+            lead: Some((hint, next)),
+            sentence,
+        });
+    }
+    if built.is_empty() {
+        return None;
+    }
+    let next: Vec<String> = ["reef", "ws", "move", &ws.id, "--change", "@"]
+        .map(str::to_owned)
+        .to_vec();
+    let names: Vec<&str> = built.iter().map(|store| store.name.as_str()).collect();
+    let mounts: Vec<&str> = built.iter().map(|store| store.mount.as_str()).collect();
+    let (noun, has, it) = if built.len() == 1 {
+        ("Store", "has", "it")
+    } else {
+        ("Stores", "have", "them")
+    };
+    let hint = format!(
+        "{noun} {} now {has} a build for this lockfile; `{}` mounts {it} at {}.",
+        names.join(", "),
+        shell_line(&next),
+        mounts.join(", ")
+    );
+    // The overlay backends' `swap_base` empties the upper layer.
+    if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
+        return Some(Dependencies {
+            lead: None,
+            sentence: format!(
+                "{hint} On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+                ws.backend
+            ),
+        });
+    }
+    Some(Dependencies {
+        lead: Some((hint.clone(), next)),
+        sentence: hint,
+    })
 }
 
 /// [`advise`], with a `warn` disk first in the hint. The step keeps
@@ -394,9 +448,18 @@ fn disk_advice(ws: &Workspace, disk: &DiskStatus, low: bool) -> (String, Vec<Str
 /// A `target` directory larger than this gets the Rust hint.
 const RUST_HINT_BYTES: u64 = 2 << 30;
 
+/// Something is at `store`'s mount in `ws`: the agent's own install,
+/// which `reef ws move` does not mount the store over.
+fn own_install(ws: &Workspace, store: &MissingStore) -> bool {
+    Path::new(&ws.path)
+        .join(&store.mount)
+        .symlink_metadata()
+        .is_ok()
+}
+
 /// #195: the first directory whose declared dependencies are not
 /// installed in this workspace, and the command that installs them.
-fn missing_install(ws: &Workspace) -> Option<(String, Vec<String>)> {
+fn missing_install(ws: &Workspace) -> Option<Dependencies> {
     let dir = ws.disk.as_ref()?.missing_dependencies.first()?;
     let root = Path::new(&ws.path).join(dir);
     let has = |name: &str| root.join(name).exists();
@@ -454,7 +517,16 @@ fn missing_install(ws: &Workspace) -> Option<(String, Vec<String>)> {
     } else {
         missing.clone()
     };
-    Some((format!("{place} has {lockfile} but no {installed}"), next))
+    let missing = format!("{place} has {lockfile} but no {installed}");
+    Some(Dependencies {
+        sentence: format!("{missing}; to build here, run `{}`.", shell_line(&next)),
+        lead: Some((
+            format!(
+                "{missing}: each workspace installs its own. Install them, or declare a shared store in reef.toml (`reef store --help`)."
+            ),
+            next,
+        )),
+    })
 }
 
 /// Whether `ws` can be worked in: active, with a lease that has not run
@@ -468,10 +540,16 @@ fn usable(ws: &Workspace) -> bool {
 }
 
 /// Whether `ws` has an attention mark the agent must act on before going
-/// on (#579).
+/// on (#579): one that blocks, or a `Detailed` one with no details, as
+/// from a daemon older than API revision 78. Or a mounted store whose
+/// lockfile changed: `store-missing` stays the mark then, and does not
+/// say so.
 fn blocked(ws: &Workspace) -> bool {
-    ws.attention
-        .is_some_and(|mark| mark.effect == AttentionEffect::Blocks)
+    ws.attention.is_some_and(|mark| match mark.effect {
+        AttentionEffect::Blocks => true,
+        AttentionEffect::Detailed => ws.missing_stores.is_empty(),
+        AttentionEffect::Informs { .. } => false,
+    }) || ws.stores.iter().any(|store| !store.verified)
 }
 
 /// What to do in `ws`, by its state: release a healthy one when done (or
@@ -1142,7 +1220,7 @@ mod tests {
         assert!(hint.contains("reef abandon"), "{hint}");
         let mut flagged = workspace("active", Some("active"));
         flagged.attention =
-            reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            reef_client::json::AttentionMark::of(v1::Attention::FinalSnapshotFailed.into());
         let (_, next) = advise(&flagged, true, false);
         assert_eq!(next, ["reef", "ws", "inspect", "0123456789abcdef"]);
     }
@@ -1787,7 +1865,7 @@ mod tests {
             "{}",
             lagging.hint
         );
-        let blocked = inside(&marked(v1::Attention::StoreMissing), false, false, None);
+        let blocked = inside(&marked(v1::Attention::UpperMissing), false, false, None);
         assert_eq!(blocked.next, ["reef", "ws", "inspect", "0123456789abcdef"]);
         assert!(!blocked.hint.contains("fallback"), "{}", blocked.hint);
         // One that cannot be worked in is not told to snapshot.
@@ -1844,6 +1922,167 @@ mod tests {
             .clone_from(&ws.id);
         let (hint, _) = advise_with_disk(&ws, false, false, Some(&own));
         assert!(!hint.contains("largest idle"), "{hint}");
+    }
+
+    /// #602: a store-missing workspace is told the store's build at
+    /// `work` and beside the steps that may still build, nothing at the
+    /// rest; once built, the move that mounts it; nothing once something
+    /// is at any missing store's mount.
+    #[test]
+    fn a_missing_store_names_its_build_then_its_mount() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        let store = |built: bool| MissingStore {
+            name: "deps".into(),
+            lockfile_hash: "ab".into(),
+            mount: "vendor/deps".into(),
+            commit_id: "c0ffee".into(),
+            built,
+        };
+        let build = [
+            "reef",
+            "store",
+            "build",
+            "deps",
+            "--repo",
+            "fedcba9876543210",
+            "--rev",
+            "c0ffee",
+        ];
+        let mount = ["reef", "ws", "move", "0123456789abcdef", "--change", "@"];
+        for (step, state, beside) in [
+            (Step::Work, State::Draft, None),
+            (Step::Describe, State::Draft, Some(true)),
+            (Step::Revise, State::Declined, Some(true)),
+            (Step::Land, State::Proposed, Some(false)),
+            (Step::Done, State::Landed, Some(false)),
+        ] {
+            let mut ws = stepped(step, state, false);
+            let alone = advise_with_disk(&ws, false, false, None);
+            ws.path = temp.path().display().to_string();
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            ws.missing_stores = vec![store(false)];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            match beside {
+                None => {
+                    assert_eq!(next, build, "{hint}");
+                    assert!(
+                        hint.starts_with("No build of store deps for this lockfile, so vendor/deps is not mounted"),
+                        "{hint}"
+                    );
+                }
+                Some(beside) => {
+                    assert_eq!(next, alone.1, "{step:?}: {hint}");
+                    assert_eq!(
+                        hint.contains("`reef store build deps --repo fedcba9876543210 --rev c0ffee` builds deps."),
+                        beside,
+                        "{step:?}: {hint}"
+                    );
+                }
+            }
+        }
+        let mut ws = stepped(Step::Work, State::Draft, false);
+        let alone = advise_with_disk(&ws, false, false, None);
+        ws.path = temp.path().display().to_string();
+        ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+        ws.missing_stores = vec![store(true)];
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(next, mount, "{hint}");
+        assert!(
+            hint.contains("Store deps now has a build for this lockfile"),
+            "{hint}"
+        );
+        // A move mounts no store over the agent's own copy of another.
+        let mut tools = store(true);
+        tools.name = "tools".into();
+        tools.mount = "tools".into();
+        ws.missing_stores.push(tools);
+        std::fs::create_dir_all(temp.path().join("vendor/deps")).unwrap();
+        assert_eq!(advise_with_disk(&ws, false, false, None), alone);
+    }
+
+    /// #608 review: a store-missing workspace whose mounted store's
+    /// lockfile changed is sent to `ws inspect`, as a
+    /// `store-hash-mismatch` one is.
+    #[test]
+    fn a_changed_lockfile_beside_a_missing_store_blocks() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.path = temp.path().display().to_string();
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            ws.missing_stores = vec![MissingStore {
+                name: "tools".into(),
+                lockfile_hash: "ab".into(),
+                mount: "tools".into(),
+                commit_id: "c0ffee".into(),
+                built: false,
+            }];
+            ws.stores = vec![reef_client::json::MountedStore {
+                name: "deps".into(),
+                lockfile_hash: "cd".into(),
+                mount: "vendor/deps".into(),
+                mode: "symlink".into(),
+                verified: false,
+            }];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "inspect", "0123456789abcdef"],
+                "{step:?}: {hint}"
+            );
+        }
+    }
+
+    /// #608 review: a daemon older than API revision 78 names no missing
+    /// store, so a store-missing workspace is sent to `ws inspect`, as
+    /// before #602.
+    #[test]
+    fn a_store_missing_mark_naming_no_store_blocks() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "inspect", "0123456789abcdef"],
+                "{step:?}: {hint}"
+            );
+        }
+    }
+
+    /// #608 review: on an overlay backend a move empties the workspace's
+    /// upper layer, ignored files with it, so the move that mounts a
+    /// built store is a sentence that says so, never `next`.
+    #[test]
+    fn on_overlay_the_mount_is_not_next() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        for backend in ["overlayfs", "fuse-overlayfs"] {
+            let mut ws = stepped(Step::Work, State::Draft, false);
+            ws.path = temp.path().display().to_string();
+            ws.backend = backend.into();
+            let alone = advise_with_disk(&ws, false, false, None);
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            ws.missing_stores = vec![MissingStore {
+                name: "deps".into(),
+                lockfile_hash: "ab".into(),
+                mount: "vendor/deps".into(),
+                commit_id: "c0ffee".into(),
+                built: true,
+            }];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(next, alone.1, "{backend}: {hint}");
+            assert!(
+                hint.contains(
+                    "`reef ws move 0123456789abcdef --change @` mounts it at vendor/deps"
+                ),
+                "{backend}: {hint}"
+            );
+            assert!(hint.contains("ignored files"), "{backend}: {hint}");
+        }
     }
 
     #[test]
