@@ -1152,16 +1152,18 @@ async fn resolve(
         root: &request.root,
     };
     let resolved = revset::resolve_revision(&repo, &request.revision, &scope).await?;
-    if let Some(expected) = expected
-        && expected != resolved.commit_id
-    {
-        return Err(RewriteError::Mismatch {
-            expected,
-            actual: resolved.commit_id,
+    match expected {
+        Some(expected) if expected != resolved.commit_id => {
+            return Err(RewriteError::Mismatch {
+                expected,
+                actual: resolved.commit_id,
+            }
+            .into());
         }
-        .into());
+        // It names its commit: anchored there, wherever a workspace moved.
+        Some(_) => {}
+        None => last.refuse_moved(&repo, &resolved.commit_id).await?,
     }
-    last.refuse_moved(&repo, &resolved.commit_id).await?;
     let describer = Describer::new(&repo, &scope)?;
     let info = describer.describe(&resolved.commit_id).await?;
     if info.hidden {

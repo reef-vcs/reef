@@ -1860,6 +1860,44 @@ async fn a_comment_on_a_workspace_moved_back_comments_nothing() {
     }
 }
 
+// #577 review: a comment that names its expected commit is about that
+// commit, so the move does not refuse it. One that names the snapshot the
+// move left behind is a mismatch, as before the move check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_naming_its_commit_on_a_workspace_moved_back_is_anchored_there() {
+    let (daemon, repo, ws, _hold, [first, last]) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+    let comment = |expected: &str| reef_api::v1::CreateCommentRequest {
+        repo: repo.id.clone(),
+        workspace: ws.id.clone(),
+        revision: "@".to_owned(),
+        expected_commit_id: expected.to_owned(),
+        kind: reef_api::v1::CommentKind::Note.into(),
+        text: "looks fine".to_owned(),
+        skip_snapshot: true,
+        ..reef_api::v1::CreateCommentRequest::default()
+    };
+
+    let error = daemon
+        .client
+        .create_comment(comment(&last))
+        .await
+        .unwrap_err();
+    let reef_daemon::client::ClientError::Rpc { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(reason, "EXPECTED_COMMIT_MISMATCH", "{error:?}");
+
+    let written = daemon
+        .client
+        .create_comment(comment(&first))
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    assert_eq!(written.commit_id, first);
+}
+
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,
 /// are on disk and in its commit, which is marked divergent.
 async fn assert_keeps(daemon: &TestDaemon, repo: &SyntheticRepo, ws: &Workspace, more: &[&str]) {
