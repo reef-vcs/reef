@@ -1737,6 +1737,37 @@ mod tests {
         );
     }
 
+    /// #579: a failed watch leaves the workspace working on the fallback
+    /// timer, so it is a sentence in the hint and the step keeps `next`. A
+    /// mark the agent must act on keeps `ws inspect` first.
+    #[test]
+    fn only_a_blocking_mark_comes_before_the_step() {
+        let marked = |attention: v1::Attention| v1::Workspace {
+            id: "0123456789abcdef".into(),
+            state: v1::WorkspaceState::Active.into(),
+            lease: Some(v1::Lease {
+                state: v1::LeaseState::Active.into(),
+                ..v1::Lease::default()
+            }),
+            changed_file_count: Some(3),
+            step: v1::ChangeStep::Describe.into(),
+            attention: attention.into(),
+            ..v1::Workspace::default()
+        };
+        let lagging = inside(&marked(v1::Attention::WatchFailed), false, false, None);
+        assert_eq!(lagging.next, ["reef", "describe", "-m"]);
+        assert!(
+            lagging.hint.starts_with("3 files changed")
+                && lagging.hint.contains("`watcher.fallback_interval`")
+                && lagging.hint.contains("`reef ws snapshot` records it now"),
+            "{}",
+            lagging.hint
+        );
+        let blocked = inside(&marked(v1::Attention::StoreMissing), false, false, None);
+        assert_eq!(blocked.next, ["reef", "ws", "inspect", "0123456789abcdef"]);
+        assert!(!blocked.hint.contains("fallback"), "{}", blocked.hint);
+    }
+
     /// #432: a `warn` disk with an idle workspace to release told a change
     /// that needs a description only to release someone's workspace. The
     /// release is now a sentence in the hint, and the step keeps `next`.

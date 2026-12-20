@@ -836,9 +836,12 @@ async fn here_respects_the_holder() {
     let inside: Value = serde_json::from_slice(&here(text(&held["path"])).await.stdout).unwrap();
     assert_eq!(inside["held"], true, "{inside}");
     assert_eq!(inside["attention"], "watch-failed", "{inside}");
-    assert_eq!(
-        inside["next"],
-        json!(["reef", "ws", "inspect", id]),
+    // A failed watch is a sentence in the hint, not the step (#579).
+    assert_eq!(inside["next"], json!([]), "{inside}");
+    let hint = text(&inside["hint"]);
+    assert!(hint.contains("program that created"), "{inside}");
+    assert!(
+        hint.contains("`reef ws snapshot` records it now"),
         "{inside}"
     );
 
@@ -865,7 +868,7 @@ async fn here_respects_the_holder() {
     assert_eq!(outside["attention"], "watch-failed", "{outside}");
     assert_eq!(
         outside["next"],
-        json!(["reef", "ws", "inspect", text(&free["workspace_id"])]),
+        json!(["reef", "ws", "release", text(&free["workspace_id"])]),
         "{outside}"
     );
 }
