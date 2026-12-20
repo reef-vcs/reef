@@ -377,17 +377,18 @@ pub(crate) fn stop(record: &Record) {
     }
 }
 
-/// `<state>/logs/follower-<id>.log`, the follower's stderr.
-pub(crate) fn log_path(state_dir: &Path, workspace_id: &str) -> PathBuf {
-    reef_client::paths::follower_log(&state_dir.join("logs"), workspace_id)
+/// `<state>/logs/follower-<id>-<follower pid>.log`, the follower's stderr.
+fn log_path(state_dir: &Path, workspace_id: &str, follower_pid: u32) -> PathBuf {
+    reef_client::paths::follower_log(&state_dir.join("logs"), workspace_id, follower_pid)
 }
 
-/// Removes `workspace_id`'s follower log if it is this process's stderr.
+/// Removes this follower's log for `workspace_id` if it is this process's
+/// stderr.
 pub(crate) fn remove_own_log(state_dir: &Path, workspace_id: &str) {
     use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    let path = log_path(state_dir, workspace_id);
+    let path = log_path(state_dir, workspace_id, std::process::id());
     let ours = io::stderr()
         .as_fd()
         .try_clone_to_owned()
@@ -399,21 +400,21 @@ pub(crate) fn remove_own_log(state_dir: &Path, workspace_id: &str) {
     }
 }
 
-/// Opens `log` as a new file, never an earlier follower's: a follower
-/// removes its log only while the path names the file it writes.
-fn open_fresh_log(log: &Path) -> Result<fs::File, CliError> {
-    if let Err(error) = fs::remove_file(log)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(spawn_failed("remove", log, &error));
+/// A new log for a follower of `workspace_id` in `logs`, under a name of
+/// its own and locked: the follower inherits the lock, so GC leaves the log
+/// while it runs.
+fn open_log(logs: &Path, workspace_id: &str) -> Result<(fs::File, PathBuf), CliError> {
+    let (file, path) = tempfile::Builder::new()
+        .prefix(&format!("follower-{workspace_id}-"))
+        .suffix(".log")
+        .tempfile_in(logs)
+        .and_then(|log| log.keep().map_err(|error| error.error))
+        .map_err(|error| spawn_failed("open", logs, &error))?;
+    if let Err(error) = file.lock() {
+        let _ = fs::remove_file(&path);
+        return Err(spawn_failed("lock", &path, &error));
     }
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(log)
-        .map_err(|error| spawn_failed("open", log, &error))
+    Ok((file, path))
 }
 
 /// A follower that could not be started: kind `io`, exit 8.
@@ -444,15 +445,6 @@ pub(crate) fn spawn_follower(
     released_by: ReleasedBy,
 ) -> Result<u32, CliError> {
     let state_dir = global.state_dir()?;
-    let log = log_path(&state_dir, workspace_id);
-    if let Some(logs) = log.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(logs)
-            .map_err(|error| spawn_failed("create", logs, &error))?;
-    }
-    let stderr = open_fresh_log(&log)?;
     let exe =
         std::env::current_exe().map_err(|error| spawn_failed("find", Path::new("reef"), &error))?;
     let mut command = Command::new(&exe);
@@ -473,8 +465,7 @@ pub(crate) fn spawn_follower(
         .arg(workspace_id)
         .current_dir("/")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr);
+        .stdout(Stdio::null());
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     #[allow(
         unsafe_code,
@@ -486,9 +477,21 @@ pub(crate) fn spawn_follower(
             Ok(())
         });
     }
-    let child = command
-        .spawn()
-        .map_err(|error| spawn_failed("start", &exe, &error))?;
+    let logs = state_dir.join("logs");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&logs)
+        .map_err(|error| spawn_failed("create", &logs, &error))?;
+    let (stderr, log) = open_log(&logs, workspace_id)?;
+    let child = match command.stderr(stderr).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = fs::remove_file(&log);
+            return Err(spawn_failed("start", &exe, &error));
+        }
+    };
+    let _ = fs::rename(&log, log_path(&state_dir, workspace_id, child.id()));
     Ok(child.id())
 }
 

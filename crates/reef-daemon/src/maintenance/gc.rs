@@ -71,8 +71,11 @@
 //!     are never touched. Not in a dry run; a failure is logged.
 //!
 //! The first report of a run also removes the lease followers' logs,
-//! `<state>/logs/follower-<workspace id>.log`, whose workspace is neither
-//! active nor releasing. A failure is logged.
+//! `<state>/logs/follower-<workspace id>-<follower pid>.log`, whose
+//! workspace is neither active nor releasing and whose follower has exited:
+//! a running follower holds a lock on its log, which keeps the log of a
+//! workspace this daemon does not know, such as one a follower started
+//! through another daemon's socket renews. A failure is logged.
 //!
 //! `keep_newer` is `now - max(gc.undo_window, backup.retention while the
 //! last backup is within it)` ([`keep_newer`]); every age cutoff uses it, so
@@ -818,9 +821,9 @@ fn follower_logs(logs: &Path) -> io::Result<Vec<(String, std::path::PathBuf)>> {
 }
 
 /// Removes the logs in `found` whose workspace is neither active nor
-/// releasing, or would in a dry run, and returns how many. `found` is
-/// listed before the workspaces are read, since a log is written only
-/// after its workspace exists.
+/// releasing and that no running follower holds, or would in a dry run,
+/// and returns how many. `found` is listed before the workspaces are read,
+/// since a log is written only after its workspace exists.
 fn remove_ended_logs(
     db: &Db,
     found: Vec<(String, std::path::PathBuf)>,
@@ -837,6 +840,12 @@ fn remove_ended_logs(
         if live.contains(&id) {
             continue;
         }
+        match held(&path) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
         if !dry_run {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -847,6 +856,16 @@ fn remove_ended_logs(
         removed += 1;
     }
     Ok(removed)
+}
+
+/// Whether a running follower holds `log`: its log is locked from before
+/// it starts until it exits.
+fn held(log: &Path) -> io::Result<bool> {
+    match std::fs::File::open(log)?.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// Step 4: removes the stores `id` built first that nothing keeps, and with
