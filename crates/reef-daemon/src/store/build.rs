@@ -403,6 +403,7 @@ async fn build_in_scratch(
             skip_store: Some(store.name.clone()),
             agent: request.agent.clone(),
             remote: None,
+            abandoned: CancellationToken::new(),
         })
         .await?;
     let ws = created.record.id;
@@ -464,6 +465,7 @@ async fn build_in_scratch(
         final_snapshot: false,
         detail: Some(BUILD_DETAIL),
         agent: request.agent.clone(),
+        ..ReleaseSpec::default()
     };
     let op_id = match manager
         .leases()

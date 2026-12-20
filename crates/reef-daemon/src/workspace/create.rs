@@ -40,10 +40,11 @@
 //!
 //! A failure after step 4 unmounts the stores and tears the directory down;
 //! after step 5 also forgets the jj workspace and removes its state
-//! directory. Partial state never leaves a row behind. From mounting the
-//! stores to the row, the create holds the store manager's mount lock
-//! shared, so GC cannot remove a store it mounts before its entry counts it
-//! as in use.
+//! directory. Partial state never leaves a row behind. A create whose
+//! caller stopped waiting ([`CreateSpec::abandoned`]) stops before step 3,
+//! after it, after step 4 or after step 6 the same way. From mounting the stores to the row, the create
+//! holds the store manager's mount lock shared, so GC cannot remove a store
+//! it mounts before its entry counts it as in use.
 
 use std::cell::Cell;
 use std::io;
@@ -188,11 +189,22 @@ impl Manager {
         // Fails a create that would fail anyway before anything is made.
         self.plan_stores(&resolved.stores, &spec.store_rules(), &resolved.commit)?;
         timings.resolve_ms = lap.next();
+        #[cfg(feature = "testing")]
+        crate::testing::create_at(crate::testing::CreateHold::BeforeBase, &spec.abandoned).await;
+        // Before the base checkout, which may take minutes; nothing made yet.
+        if spec.abandoned.is_cancelled() {
+            return Err(ManagerError::Abandoned);
+        }
         progress.phase("base", 1);
 
         // 3.
         let (base, base_was_cached) = self.ensure_base(&handle, &resolved, &*backend).await?;
         timings.base_ms = lap.next();
+        // After the base, which a retry uses; before step 4, which on the
+        // copy backend copies the whole tree.
+        if spec.abandoned.is_cancelled() {
+            return Err(ManagerError::Abandoned);
+        }
         progress.phase("materialize", 2);
 
         // 4.
@@ -204,6 +216,10 @@ impl Manager {
             .mount_planned(&resolved, &spec, &paths.root, &mut undo)
             .await?;
         timings.mount_ms = lap.next();
+        if spec.abandoned.is_cancelled() {
+            undo.run().await;
+            return Err(ManagerError::Abandoned);
+        }
         progress.phase("jj", 4);
 
         // 5.
@@ -228,6 +244,11 @@ impl Manager {
             .or_undo(seed(ws, &base, &paths, &wc.commit_id).await)
             .await?;
         timings.seed_ms = lap.next();
+        if spec.abandoned.is_cancelled() {
+            drop(ws);
+            undo.run().await;
+            return Err(ManagerError::Abandoned);
+        }
         progress.phase("insert", 6);
 
         // 7.
@@ -260,6 +281,8 @@ impl Manager {
             return Err(error.into());
         }
         timings.insert_ms = lap.next();
+        #[cfg(feature = "testing")]
+        crate::testing::create_at(crate::testing::CreateHold::AfterRow, &spec.abandoned).await;
         progress.phase("watch", 7);
         self.load_created(
             &record,
@@ -969,6 +992,9 @@ impl Undo {
             .await
         {
             tracing::error!(workspace_id = %id, error = %ErrorChain(&error), "cannot undo the jj workspace");
+            // Kept, so the next start's sweep finds the id and forgets the
+            // jj workspace (a forget fails once shutdown stops the thread).
+            self.state_dir = None;
         }
         if let Some(state_dir) = self.state_dir.take() {
             remove_state_dir(&state_dir).await;

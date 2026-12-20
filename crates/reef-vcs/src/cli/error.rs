@@ -228,7 +228,7 @@ impl CliError {
                 "Install reef-daemon beside reef: the release tarball, install.sh and Homebrew ship both; from source, `cargo install --git https://github.com/reef-vcs/reef reef-vcs reef-daemon`.",
             )),
             Self::Timeout { .. } => Some(Advice::hint(
-                "Retry with a longer --timeout; the request may have finished anyway, so check (reef ws list) before repeating a create.",
+                "Retry with a longer --timeout; the request may have finished anyway. A create that timed out keeps no workspace: the daemon undoes it, or releases it if it finished, so run it again.",
             )),
             Self::CreateTimeout { .. } => Some(Advice::hint(
                 "A create that builds the base cache (the first in a repository, and on overlay or copy each new tree) checks the whole tree out, which can take minutes on a large one and goes on after the CLI quits: run the command again, which waits for that checkout instead of starting another, or pass a longer --timeout.",
@@ -346,9 +346,10 @@ mod tests {
         assert!(advice.next.is_empty(), "{:?}", advice.next);
     }
 
-    /// #188 test 2: every other deadline error is as it was.
+    /// #188 test 2: every other deadline error keeps its message; its hint
+    /// says a create that timed out keeps no workspace (#198).
     #[test]
-    fn timeout_advice_is_unchanged() {
+    fn timeout_advice_says_a_create_keeps_nothing() {
         let error = CliError::Timeout {
             after: Duration::from_secs(30),
         };
@@ -359,7 +360,7 @@ mod tests {
         let advice = error.advice().expect("advice");
         assert_eq!(
             advice.hint,
-            "Retry with a longer --timeout; the request may have finished anyway, so check (reef ws list) before repeating a create."
+            "Retry with a longer --timeout; the request may have finished anyway. A create that timed out keeps no workspace: the daemon undoes it, or releases it if it finished, so run it again."
         );
         assert!(advice.next.is_empty(), "{:?}", advice.next);
     }
