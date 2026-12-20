@@ -302,26 +302,36 @@ impl Manager {
         .await??)
     }
 
-    /// Unmounts every store mounted in `entry`, before its tear-down.
-    /// Failures are logged and added to `details`; the tear-down still
-    /// runs (it cannot remove a read-only bind mount's contents, so the
-    /// store survives either way).
+    /// Unmounts every store mounted in `entry`, before its tear-down, and
+    /// returns the mount paths it could not take out. Failures are logged
+    /// and added to `details`; the tear-down still runs (it cannot remove a
+    /// read-only bind mount's contents, so the store survives either way).
     pub(super) async fn unmount_stores(
         &self,
         entry: &Arc<WorkspaceEntry>,
         details: &mut Vec<String>,
-    ) {
+    ) -> Vec<String> {
         let mounted =
             std::mem::take(&mut *entry.stores.lock().unwrap_or_else(PoisonError::into_inner));
         if mounted.is_empty() {
-            return;
+            return Vec::new();
         }
+        let all: Vec<String> = mounted.iter().map(|store| store.mount.clone()).collect();
         let stores = Arc::clone(&self.stores);
         let root = entry.paths.root.clone();
-        let failures = tokio::task::spawn_blocking(move || unmount_all(&stores, &root, &mounted))
-            .await
-            .unwrap_or_else(|error| vec![format!("unmount task failed: {error}")]);
-        details.extend(failures);
+        match tokio::task::spawn_blocking(move || unmount_all(&stores, &root, &mounted)).await {
+            Ok(failures) => failures
+                .into_iter()
+                .map(|(mount, detail)| {
+                    details.push(detail);
+                    mount
+                })
+                .collect(),
+            Err(error) => {
+                details.push(format!("unmount task failed: {error}"));
+                all
+            }
+        }
     }
 
     /// At daemon start: the stores `record`'s workspace has mounted, from
@@ -598,8 +608,12 @@ impl Manager {
 }
 
 /// Unmounts `mounted` from the workspace at `root`, logging failures;
-/// returns them as `reclaims` detail lines.
-fn unmount_all(stores: &StoreManager, root: &Path, mounted: &[MountedStore]) -> Vec<String> {
+/// returns each failed mount path with its `reclaims` detail line.
+fn unmount_all(
+    stores: &StoreManager,
+    root: &Path,
+    mounted: &[MountedStore],
+) -> Vec<(String, String)> {
     let mut failures = Vec::new();
     for store in mounted {
         if let Err(error) = stores.unmount(root, &store.mount, store.mode) {
@@ -611,9 +625,9 @@ fn unmount_all(stores: &StoreManager, root: &Path, mounted: &[MountedStore]) -> 
                 error = %message,
                 "cannot unmount the store"
             );
-            failures.push(format!(
-                "unmount store {} failed: {message}",
-                store.key.name
+            failures.push((
+                store.mount.clone(),
+                format!("unmount store {} failed: {message}", store.key.name),
             ));
         }
     }

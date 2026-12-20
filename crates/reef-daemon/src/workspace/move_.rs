@@ -181,9 +181,11 @@ impl Manager {
         };
         let old_stores = entry.stores();
         let mut details = Vec::new();
-        self.unmount_stores(&entry, &mut details).await;
+        // A link the unmount left is the daemon's, not the workspace's.
+        let stuck = self.unmount_stores(&entry, &mut details).await;
         let mounts = (plan.mount.iter().map(|target| target.mount.clone()))
             .chain(old_stores.iter().map(|store| store.mount.clone()))
+            .filter(|mount| !stuck.contains(mount))
             .collect();
         let own = own_files(&entry.paths.root, mounts).await;
         let swapped = match swap(self, &entry, &from, &base, &pointer).await {
