@@ -402,7 +402,8 @@ pub(crate) fn remove_own_log(state_dir: &Path, workspace_id: &str) {
 
 /// A new log for a follower of `workspace_id` in `logs`, under a name of
 /// its own and locked with `lock`: the follower inherits the lock, so GC
-/// leaves the log while it runs.
+/// leaves the log while it runs. Where the filesystem has no locks, the log
+/// stays unlocked and says so, and GC goes by its workspace alone.
 fn open_log(
     logs: &Path,
     workspace_id: &str,
@@ -415,8 +416,10 @@ fn open_log(
         .and_then(|log| log.keep().map_err(|error| error.error))
         .map_err(|error| spawn_failed("open", logs, &error))?;
     if let Err(error) = lock(&file) {
-        let _ = fs::remove_file(&path);
-        return Err(spawn_failed("lock", &path, &error));
+        let _ = writeln!(
+            &file,
+            "reef: warning: could not lock this log ({error}); GC removes it once its workspace ends"
+        );
     }
     Ok((file, path))
 }
