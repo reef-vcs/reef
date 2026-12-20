@@ -183,29 +183,36 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     };
     let used = home.as_ref().filter(|_| args.user || args.local);
     let harnesses = harnesses.unwrap_or_else(|| agents::detect(&root, used, args.user, &running));
-    let git = if args.local || !args.check {
-        Git::open(&root)?
+    let local = if args.local {
+        Some(local_git(&root)?)
     } else {
         None
     };
-    let scope = match (&git, args.local) {
-        (Some(git), true) => Scope::Local { git, named },
-        (None, true) => {
-            return Err(CliError::Usage(format!(
-                "--local lists Reef's files in git's info/exclude, and git found no working tree \
-                 whose top is {} (or git is not installed)",
-                root.display()
-            )));
-        }
-        (git, false) => Scope::Shared(git.as_ref()),
+    let scope = match &local {
+        Some(git) => Scope::Local { git, named },
+        None => Scope::Shared,
     };
-    let plan = agents::plan(&root, home.as_ref(), &harnesses, &guide, version, scope)?;
+    let mut plan = agents::plan(&root, home.as_ref(), &harnesses, &guide, version, scope)?;
+    if !args.local && !args.check {
+        // Plain init asks git only for the hint, so a git that cannot
+        // answer does not fail it. A root with no `.git` has no git to ask.
+        let tracked = match Git::open(&root)? {
+            Ok(git) => agents::track(&git, &mut plan).map_err(|error| error.source.to_string()),
+            Err(why) if root.join(".git").exists() => Err(why),
+            Err(_) => Ok(()),
+        };
+        if let Err(why) = tracked {
+            out.note(&format!(
+                "reef: could not ask git which files it tracks: {why}"
+            ));
+        }
+    }
     let mut shown = Vec::new();
     if args.check {
         check(&plan, &root, &args, global)?;
     } else {
         agents::apply(&plan)?;
-        if let Scope::Local { git, .. } = scope {
+        if let Some(git) = &local {
             shown = agents::shown(git, &plan)?;
         }
     }
@@ -273,6 +280,18 @@ fn tracked_notice(
     let mut next = rerun(args, global);
     next.push("--local".to_owned());
     Some((hint, next))
+}
+
+/// The git working tree whose top is `root` (canonical), whose
+/// `info/exclude` `--local` lists Reef's files in.
+fn local_git(root: &Path) -> Result<Git, CliError> {
+    Git::open(root)?.map_err(|why| {
+        CliError::Usage(format!(
+            "--local lists Reef's files in git's info/exclude, and git found no working tree \
+             whose top is {}: {why}",
+            root.display()
+        ))
+    })
 }
 
 /// `--local`'s hint when git still shows files it wrote, which `shown`

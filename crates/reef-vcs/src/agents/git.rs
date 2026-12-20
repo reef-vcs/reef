@@ -22,22 +22,27 @@ pub(crate) struct Git {
 }
 
 impl Git {
-    /// The git working tree at `root` (canonical). None when `git` is not
-    /// installed, `root` is in no git working tree, or the tree's top is
-    /// another directory.
-    pub(crate) fn open(root: &Path) -> Result<Option<Git>, FileError> {
+    /// The git working tree at `root` (canonical), or why there is none,
+    /// in words: `git` is not installed, git's own error (`root` is in no
+    /// working tree, or git refuses it), or the tree's top is another
+    /// directory.
+    pub(crate) fn open(root: &Path) -> Result<Result<Git, String>, FileError> {
         let output = git(root)
             .args(["rev-parse", "--show-toplevel", "--git-path", "info/exclude"])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .output();
         let output = match output {
             Ok(output) => output,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Err("git is not installed".to_owned()));
+            }
             Err(source) => return Err(failed(source)),
         };
         if !output.status.success() {
-            return Ok(None);
+            return Ok(Err(String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .to_owned()));
         }
         let mut lines = output
             .stdout
@@ -45,15 +50,17 @@ impl Git {
             .unwrap_or(&output.stdout)
             .split(|&byte| byte == b'\n');
         let (Some(top), Some(exclude), None) = (lines.next(), lines.next(), lines.next()) else {
-            return Ok(None);
+            return Ok(Err("a path git printed has a line break in it".to_owned()));
         };
-        let Ok(top) = Path::new(OsStr::from_bytes(top)).canonicalize() else {
-            return Ok(None);
+        let top = Path::new(OsStr::from_bytes(top));
+        let top = match top.canonicalize() {
+            Ok(top) => top,
+            Err(error) => return Ok(Err(format!("{}: {error}", top.display()))),
         };
         if top != root {
-            return Ok(None);
+            return Ok(Err(format!("the working tree's top is {}", top.display())));
         }
-        Ok(Some(Git {
+        Ok(Ok(Git {
             exclude: root.join(OsStr::from_bytes(exclude)),
             top,
         }))
@@ -226,10 +233,13 @@ mod tests {
     fn open_needs_the_top_and_tracked_asks_once_for_all() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        assert_eq!(Git::open(&root).unwrap(), None);
+        assert!(Git::open(&root).unwrap().is_err());
         git(&root, &["init", "-q"]);
         std::fs::create_dir(root.join("sub")).unwrap();
-        assert_eq!(Git::open(&root.join("sub")).unwrap(), None, "not the top");
+        assert_eq!(
+            Git::open(&root.join("sub")).unwrap(),
+            Err(format!("the working tree's top is {}", root.display())),
+        );
         let repo = Git::open(&root).unwrap().unwrap();
         assert_eq!(repo.top(), root);
         assert_eq!(repo.exclude(), root.join(".git/info/exclude"));

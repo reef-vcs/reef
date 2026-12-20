@@ -213,9 +213,8 @@ pub(crate) enum Local {
 /// Whom `reef init` writes for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Scope<'a> {
-    /// Everyone who works in the repository (plain `reef init`). The git
-    /// view, when there is one, only marks tracked files for the notice.
-    Shared(Option<&'a Git>),
+    /// Everyone who works in the repository (plain `reef init`).
+    Shared,
     /// Only this user (`--local`): never a tracked file, and every file
     /// it writes in the repository listed in git's info/exclude.
     Local {
@@ -243,7 +242,7 @@ impl Scope<'_> {
             ))
         };
         match (self, asked.local()) {
-            (Scope::Shared(_), _) | (Scope::Local { .. }, Local::Same) => Ok(asked),
+            (Scope::Shared, _) | (Scope::Local { .. }, Local::Same) => Ok(asked),
             (Scope::Local { named, .. }, Local::Instead(local)) => {
                 match home.filter(|_| !named).and_then(|home| unused(home, local)) {
                     Some(why) => skip(local, why),
@@ -962,10 +961,10 @@ pub(crate) struct FileError {
 }
 
 /// What writing `harnesses` under `root` (canonical) for `scope` does to
-/// each file, in the order given. Reads files, asks git (once) which it
-/// tracks, and writes nothing. `home` is where the user-level files go; a
+/// each file, in the order given. Reads files and writes nothing. `home` is where the user-level files go; a
 /// harness that needs it is skipped without one. In [`Scope::Local`] each
-/// harness is its [`Harness::local`], a tracked file is never written, and
+/// harness is its [`Harness::local`], git is asked (once) which files it
+/// tracks, a tracked file is never written, and
 /// git's `info/exclude`, listing the rest, comes last when there is any;
 /// unless the agents were named, a user-level file that replaces a
 /// repository one is skipped when its agent's home directory is missing.
@@ -1067,15 +1066,9 @@ pub(crate) fn plan(
             tracked: false,
         });
     }
-    match scope {
-        Scope::Shared(None) => {}
-        // Plain init asks git only for the notice: when git cannot answer
-        // (a damaged index), nothing is marked tracked.
-        Scope::Shared(Some(git)) => track(git, &mut plan).unwrap_or(()),
-        Scope::Local { git, .. } => {
-            track(git, &mut plan)?;
-            hide(git, &mut plan)?;
-        }
+    if let Scope::Local { git, .. } = scope {
+        track(git, &mut plan)?;
+        hide(git, &mut plan)?;
     }
     Ok(plan)
 }
@@ -1166,7 +1159,7 @@ fn action(
 }
 
 /// Marks each file in `plan` that git tracks, asking git once.
-fn track(git: &Git, plan: &mut [FileAction]) -> Result<(), FileError> {
+pub(crate) fn track(git: &Git, plan: &mut [FileAction]) -> Result<(), FileError> {
     let targets: Vec<&Path> = plan
         .iter()
         .filter(|file| !file.target.as_os_str().is_empty())
@@ -2878,7 +2871,7 @@ mod tests {
             &[Harness::OpencodeJson { user: false }],
             &GUIDE,
             "1",
-            Scope::Shared(None),
+            Scope::Shared,
         )
         .unwrap();
         let Action::Skip(why) = &plan[0].action else {
@@ -3059,7 +3052,7 @@ mod tests {
             &[Harness::ClaudeMd, Harness::AgentsMd],
             &GUIDE,
             "1",
-            Scope::Shared(None),
+            Scope::Shared,
         )
         .unwrap();
         assert_eq!(plan[0].path, root.join("CLAUDE.md"));
@@ -3093,7 +3086,7 @@ mod tests {
             &[Harness::AgentsMd],
             &GUIDE,
             "1",
-            Scope::Shared(None),
+            Scope::Shared,
         )
         .unwrap();
         assert_eq!(
@@ -3114,7 +3107,7 @@ mod tests {
             &[Harness::CursorRule],
             &GUIDE,
             "1",
-            Scope::Shared(None),
+            Scope::Shared,
         )
         .unwrap();
         assert_eq!(
@@ -3139,7 +3132,7 @@ mod tests {
             &[Harness::ClaudeSkill { user: true }],
             &GUIDE,
             "1",
-            Scope::Shared(None),
+            Scope::Shared,
         )
         .unwrap();
         assert_eq!(plan[0].action, Action::Skip("HOME is not set".to_owned()));
