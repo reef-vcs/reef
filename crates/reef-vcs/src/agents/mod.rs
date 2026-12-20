@@ -1116,14 +1116,21 @@ fn unused(home: &Home, harness: Harness) -> Option<String> {
 }
 
 /// Whether a directory strictly between `top` and `file` (under it) has a
-/// `.git`, file or directory: a nested repository or submodule, whose files
-/// `top`'s git neither lists nor ignores.
+/// `.git`, file or directory, or is a submodule's path in `top`'s
+/// `.gitmodules`: a nested repository or submodule, initialized or not,
+/// whose files `top`'s git neither lists nor ignores.
 fn in_nested_repository(top: &Path, file: &Path) -> bool {
+    let submodules = git::submodules(top);
     file.parent().is_some_and(|parent| {
         parent
             .ancestors()
             .take_while(|dir| *dir != top && dir.starts_with(top))
-            .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+            .any(|dir| {
+                fs::symlink_metadata(dir.join(".git")).is_ok()
+                    || dir
+                        .strip_prefix(top)
+                        .is_ok_and(|dir| submodules.iter().any(|path| path == dir))
+            })
     })
 }
 

@@ -183,6 +183,30 @@ impl Git {
     }
 }
 
+/// The submodule paths `top`'s `.gitmodules` lists, relative to `top`;
+/// none when it has no `.gitmodules` or git cannot read it.
+pub(crate) fn submodules(top: &Path) -> Vec<PathBuf> {
+    if !top.join(".gitmodules").is_file() {
+        return Vec::new();
+    }
+    let Ok(output) = git(top)
+        .args(["config", "--file", ".gitmodules", "-z", "--get-regexp"])
+        .arg(r"^submodule\..*\.path$")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    // Each entry is the key, a newline, then the value.
+    output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter_map(|entry| Some(&entry[entry.iter().position(|&byte| byte == b'\n')? + 1..]))
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .collect()
+}
+
 /// `git -C dir`, blind to the variables that name another repository:
 /// Reef names the repository by its directory alone.
 fn git(dir: &Path) -> Command {

@@ -1307,7 +1307,7 @@ fn local_skips_files_inside_an_uninitialized_submodule() {
     let head = git(&repo, &["rev-parse", "HEAD"]);
     let gitlink = format!("160000,{},.claude", head.trim());
     git(&repo, &["update-index", "--add", "--cacheinfo", &gitlink]);
-    git(&repo, &["add", ".gitmodules"]);
+    git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "submodule"]);
     let value = json(&repo.init(&["--local"]));
     let skill = reported(&value, &repo.root, ".claude/skills/reef/SKILL.md");
