@@ -577,11 +577,15 @@ impl Store {
         keys: &[RefKey<'_>],
         role: Role,
         limit: usize,
-        mut keep: impl FnMut(&EntryRow, &[u8]) -> Result<bool, E>,
+        mut keep: impl FnMut(&Snapshot<'_>, &EntryRow, &[u8]) -> Result<bool, E>,
     ) -> Result<Vec<Vec<Found>>, E> {
         let mut failed = None;
         let out = self.read(|conn| {
             let tx = conn.unchecked_transaction()?;
+            let snapshot = Snapshot {
+                store: self,
+                conn: &tx,
+            };
             let mut entries: HashMap<i64, Option<(EntryRow, Vec<u8>)>> = HashMap::new();
             let mut out = Vec::with_capacity(keys.len());
             'keys: for key in keys {
@@ -603,7 +607,7 @@ impl Store {
                     let Some((entry, file_id)) = &entries[&file] else {
                         continue;
                     };
-                    match keep(entry, file_id) {
+                    match keep(&snapshot, entry, file_id) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
@@ -992,6 +996,34 @@ impl Store {
             conn.query_row("SELECT count(*) FROM files", [], |row| row.get::<_, i64>(0))
                 .map(|n| u64::try_from(n).unwrap_or(0))
         })
+    }
+}
+
+/// Whether an uploaded SCIP document covers a file version.
+pub(crate) trait Coverage {
+    /// Whether a SCIP entry is stored for `file_id` at `path`.
+    fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError>;
+}
+
+/// Reads on a reader of its own: what the store holds now.
+impl Coverage for Store {
+    fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError> {
+        Ok(self.entry(path, file_id, Source::Scip, None)?.is_some())
+    }
+}
+
+/// A read transaction of [`Store::find_kept`]: what the store held when the
+/// lookup read its first row, whatever commits since.
+pub(crate) struct Snapshot<'a> {
+    store: &'a Store,
+    conn: &'a Connection,
+}
+
+impl Coverage for Snapshot<'_> {
+    fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError> {
+        entry_in(self.conn, path, file_id, Source::Scip, None)
+            .map(|found| found.is_some())
+            .map_err(|e| self.store.sqlite(e))
     }
 }
 

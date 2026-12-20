@@ -18,7 +18,7 @@ use reef_lib::jj::files::{self, Tree, TreeFile};
 use reef_symbols::{Kind, Language, Occurrence, Role};
 
 use super::index::extract_missing;
-use super::store::{EntryRow, Ordered, RefKey, Source, Store};
+use super::store::{Coverage, EntryRow, Ordered, RefKey, Source, Store};
 use super::{IndexStatus, State, SymbolError, SymbolIndex};
 
 /// Files a path query extracts inline at most.
@@ -265,7 +265,7 @@ pub(crate) fn by_lookup(
         source: filters.source,
         after,
     };
-    let mut current = Current::new(store, tree);
+    let mut current = Current::new(tree);
     let mut page = Page::default();
     store.find_ordered(key, &scope, |hit| {
         // The store kept only rows of the file's own source and current
@@ -328,7 +328,7 @@ pub(crate) fn search(
         names: names.len().min(MAX_SEARCH_NAMES),
         items: Vec::new(),
     };
-    let mut current = Current::new(store, tree);
+    let mut current = Current::new(tree);
     for name in names.iter().take(MAX_SEARCH_NAMES) {
         let mut full = false;
         store.find_ordered::<SymbolError>(
@@ -372,16 +372,14 @@ pub(crate) fn search(
 /// Which stored occurrences belong to a tree: the file id at each path,
 /// and whether an upload covers it, read once per path per request.
 pub(crate) struct Current<'a> {
-    store: &'a Store,
     tree: &'a Tree,
     present: HashMap<String, Option<Vec<u8>>>,
     covered: HashMap<String, bool>,
 }
 
 impl<'a> Current<'a> {
-    pub(crate) fn new(store: &'a Store, tree: &'a Tree) -> Self {
+    pub(crate) fn new(tree: &'a Tree) -> Self {
         Current {
-            store,
             tree,
             present: HashMap::new(),
             covered: HashMap::new(),
@@ -390,10 +388,11 @@ impl<'a> Current<'a> {
 
     /// Whether the tree holds `entry`'s file version (`file_id` at its
     /// path), and the file answers from `entry`'s source: `source` when
-    /// set, else SCIP when an upload covers the file and tags otherwise, by
-    /// the current extractor.
+    /// set, else SCIP when `coverage` says an upload covers the file and
+    /// tags otherwise, by the current extractor.
     pub(crate) fn keeps(
         &mut self,
+        coverage: &impl Coverage,
         entry: &EntryRow,
         file_id: &[u8],
         source: Option<Source>,
@@ -406,10 +405,7 @@ impl<'a> Current<'a> {
             (Some(want), got) if want != got => return Ok(false),
             (None, Source::Tags) => {
                 if !self.covered.contains_key(path) {
-                    let scip = self
-                        .store
-                        .entry(path, file_id, Source::Scip, None)?
-                        .is_some();
+                    let scip = coverage.covered(path, file_id)?;
                     self.covered.insert(path.clone(), scip);
                 }
                 if self.covered[path] {
@@ -484,7 +480,7 @@ mod testing {
             .find_rows(&[key], None, None)?
             .pop()
             .unwrap_or_default();
-        let mut current = Current::new(store, tree);
+        let mut current = Current::new(tree);
         let mut items = Vec::new();
         for hit in found {
             let path = hit.entry.path.clone();
@@ -498,7 +494,7 @@ mod testing {
             }) {
                 continue;
             }
-            if !current.keeps(&hit.entry, &hit.file_id, filters.source)? {
+            if !current.keeps(store, &hit.entry, &hit.file_id, filters.source)? {
                 continue;
             }
             items.push(Listed {
