@@ -197,6 +197,56 @@ if grep -q $'\r' "$tmp/repo/CHANGELOG.md"; then
 fi
 [[ ! -f "$tmp/repo/changelog.d/107-crlf.md" ]] || fail "CRLF fragment was not deleted"
 
+# Without an Unreleased heading (right after a release), the fold adds one
+# after the intro and before the first release heading, then folds normally.
+fresh
+cat >"$tmp/repo/CHANGELOG.md" <<'EOF'
+# Changelog
+
+All notable changes to Reef.
+
+## [0.2.0] - 2026-01-02
+
+### Fixed
+
+- Old fixed.
+EOF
+cat >"$tmp/repo/changelog.d/108-post-release.md" <<'EOF'
+section: Fixed
+
+- Next fixed (#108).
+EOF
+"$fold" "$tmp/repo" || fail "fold after a release failed"
+cat >"$tmp/expected" <<'EOF'
+# Changelog
+
+All notable changes to Reef.
+
+## [Unreleased]
+
+### Fixed
+
+- Next fixed (#108).
+
+## [0.2.0] - 2026-01-02
+
+### Fixed
+
+- Old fixed.
+EOF
+if ! diff -u "$tmp/expected" "$tmp/repo/CHANGELOG.md" >&2; then
+    fail "post-release fold did not insert Unreleased in the right place"
+fi
+remaining=$(cd "$tmp/repo/changelog.d" && ls -A)
+[[ -z "$remaining" ]] || fail "post-release fold left fragments: $remaining"
+
+# A second post-release run changes nothing.
+cp "$tmp/repo/CHANGELOG.md" "$tmp/before"
+"$fold" "$tmp/repo" || fail "second post-release fold failed"
+if ! diff -u "$tmp/before" "$tmp/repo/CHANGELOG.md" >&2; then
+    fail "second post-release run changed CHANGELOG.md"
+fi
+
 # A fragment's links resolve from the repository root, as they do once folded.
 rm -rf "$tmp/links"
 mkdir -p "$tmp/links/docs/adr" "$tmp/links/changelog.d"
