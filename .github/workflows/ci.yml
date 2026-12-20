@@ -91,6 +91,7 @@ jobs:
           just-version: "1"
       - run: just fmt-check
       - run: just doc-links
+      - run: just changelog-check
 
   # The API schema (R2.01, ADR 0029): lint, formatting, and, on a pull request, no breaking change
   # against the base. The breaking check needs v1 on the base, which R2.01's own PR does not have.

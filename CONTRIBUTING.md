@@ -94,7 +94,7 @@ The schema in `crates/reef-api/proto/reef/api/v1` is the API of record ([ADR 002
 1. Edit the protos: add, never remove, renumber, rename, or move. A field that should go is marked `[deprecated = true]`.
 2. `buf format -w`, then `just api` (lint and format) and `just api-breaking` (against `main`; from a Reef workspace, pass the registered root's `.git`).
 3. Bump `API_REVISION` in `crates/reef-api/src/lib.rs` by one, and append the digest `cargo nextest run -p reef-api` prints to `API_DIGESTS`.
-4. Review the change against ADR 0029's API review checklist, and list the addition in the CHANGELOG.
+4. Review the change against ADR 0029's API review checklist, and list the addition in a changelog fragment under [`changelog.d/`](changelog.d/README.md).
 
 ## Working on the web UI
 
@@ -189,4 +189,4 @@ For agent-authored commits, the human who submits them signs off and thereby mak
 
 Not yet defined; see R4.17 in [docs/dev-phases.md](docs/dev-phases.md).
 
-One rule already holds: a release pull request runs `just packages` after the version bump (the release workflow's version check fails without it), and the `v<version>` tag follows its merge at once, because the plugin marketplaces in this repository pin that tag ([ADR 0052](docs/adr/0052-harness-packages.md)). The Python and TypeScript SDKs' versions follow the workspace version, so nothing is bumped for them; after the tag's run, check the `PyPI` and `npm` jobs for a warning, as for the tap's and the MCP registry's.
+One rule already holds: a release pull request runs `just changelog` before renaming `## [Unreleased]` in `CHANGELOG.md` (the release workflow refuses a bumped version with fragments in `changelog.d/` or entries under `## [Unreleased]`), and runs `just packages` after the version bump (the release workflow's version check fails without it). The `v<version>` tag follows its merge at once, because the plugin marketplaces in this repository pin that tag ([ADR 0052](docs/adr/0052-harness-packages.md)). The Python and TypeScript SDKs' versions follow the workspace version, so nothing is bumped for them; after the tag's run, check the `PyPI` and `npm` jobs for a warning, as for the tap's and the MCP registry's.

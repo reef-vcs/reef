@@ -47,7 +47,7 @@ Every pull request that touches `crates/reef-api/proto` is reviewed against this
 8. References use `repo`, `workspace`, `revision` and `at_operation` as defined, and ids are full hex.
 9. Errors' kinds and reasons are documented on the RPC.
 10. The RPC is implemented or answers `NOT_IMPLEMENTED`.
-11. CHANGELOG lists the addition.
+11. CHANGELOG.md lists the addition, through a fragment in [`changelog.d/`](../../changelog.d/README.md).
 12. `just python-check` and `just typescript-check` pass: the SDKs generate the new RPC's methods ([0054](0054-sdks.md)). A new paged RPC whose response has more than one repeated field names its items in `sdk/fixtures/page-items.json`, which both generators read.
 
 ## Consequences

@@ -2,8 +2,11 @@
 # Checks that every relative link in the repository's Markdown resolves to a
 # file or directory (R1.24). Links in fenced code blocks and inline code are
 # examples, not links, and are skipped; so are external links (with a
-# scheme) and anchors (`#...`, and the anchor part of `file.md#...`). Prints
-# each broken link as `file:line: target` and exits 1 if there are any.
+# scheme) and anchors (`#...`, and the anchor part of `file.md#...`). Every
+# `*.md` file counts, changelog.d/ fragments included; a fragment's links
+# resolve from the repository root, as they will once folded into
+# CHANGELOG.md. Prints each broken link as `file:line: target` and exits 1 if
+# there are any.
 #
 #   scripts/doc-links.sh   # from the repository root; `just doc-links`
 
@@ -22,6 +25,7 @@ files() {
 broken=0
 while IFS= read -r file; do
     dir=$(dirname "$file")
+    case $file in changelog.d/*) dir=. ;; esac
     while IFS=$'\t' read -r line target; do
         if [ ! -e "$dir/$target" ]; then
             echo "$file:$line: $target"
