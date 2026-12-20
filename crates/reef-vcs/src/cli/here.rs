@@ -180,9 +180,11 @@ fn inside(ws: &v1::Workspace, in_run: bool, held: bool, disk: Option<&DiskStatus
     let mut workspace = Workspace::from(ws);
     let disk = disk.filter(|disk| disk.level != "ok").cloned();
     let (mut hint, next) = advise_with_disk(&workspace, in_run, held, disk.as_ref());
-    // #579: a mark that leaves the workspace working is a sentence, and the
-    // step keeps `next`.
-    if let Some(AttentionEffect::Informs(sentence)) = workspace.attention.map(|mark| mark.effect) {
+    if let Some(AttentionEffect::Informs { hint: sentence }) = workspace
+        .attention
+        .map(|mark| mark.effect)
+        .filter(|_| usable(&workspace))
+    {
         hint.push(' ');
         hint.push_str(sentence);
     }
@@ -260,18 +262,13 @@ fn advise_with_disk(
     held: bool,
     disk: Option<&DiskStatus>,
 ) -> (String, Vec<String>) {
-    let usable = matches!(ws.state.as_str(), "active")
-        && ws
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.state == "active" || lease.state == "in_grace");
     let urgent = ws.divergent
         || blocked(ws)
         || ws
             .lease
             .as_ref()
             .is_some_and(|lease| lease.state == "in_grace" && !in_run);
-    if !usable || urgent {
+    if !usable(ws) || urgent {
         return advise(ws, in_run, held);
     }
     if let Some(disk) = disk.filter(|disk| disk.level == "low") {
@@ -458,6 +455,16 @@ fn missing_install(ws: &Workspace) -> Option<(String, Vec<String>)> {
         missing.clone()
     };
     Some((format!("{place} has {lockfile} but no {installed}"), next))
+}
+
+/// Whether `ws` can be worked in: active, with a lease that has not run
+/// out past its grace.
+fn usable(ws: &Workspace) -> bool {
+    ws.state == "active"
+        && ws
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.state == "active" || lease.state == "in_grace")
 }
 
 /// Whether `ws` has an attention mark the agent must act on before going
@@ -1783,6 +1790,15 @@ mod tests {
         let blocked = inside(&marked(v1::Attention::StoreMissing), false, false, None);
         assert_eq!(blocked.next, ["reef", "ws", "inspect", "0123456789abcdef"]);
         assert!(!blocked.hint.contains("fallback"), "{}", blocked.hint);
+        // One that cannot be worked in is not told to snapshot.
+        let mut expired = marked(v1::Attention::WatchFailed);
+        expired.lease = None;
+        let mut releasing = marked(v1::Attention::WatchFailed);
+        releasing.state = v1::WorkspaceState::Releasing.into();
+        for ws in [expired, releasing] {
+            let gone = inside(&ws, false, false, None);
+            assert!(!gone.hint.contains("fallback"), "{}", gone.hint);
+        }
     }
 
     /// #432: a `warn` disk with an idle workspace to release told a change

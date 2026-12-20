@@ -172,19 +172,20 @@ pub fn state_name(state: i32) -> &'static str {
 pub struct AttentionMark {
     /// Such as `final-snapshot-failed`.
     pub name: &'static str,
-    /// Whether it stops the work.
+    /// What it asks of the agent.
     pub effect: AttentionEffect,
 }
 
 /// What an attention mark asks of an agent in the workspace (#579).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionEffect {
-    /// The agent must act on it before going on: `reef here` names
-    /// `ws inspect` as the next step.
+    /// The agent must act on it before going on.
     Blocks,
-    /// The workspace still works. The sentence says what the mark costs
-    /// and what helps; `reef here` adds it to its hint and keeps the step.
-    Informs(&'static str),
+    /// The workspace still works.
+    Informs {
+        /// What the mark costs and what helps, in one sentence.
+        hint: &'static str,
+    },
 }
 
 impl AttentionMark {
@@ -200,9 +201,9 @@ impl AttentionMark {
             Ok(v1::Attention::StoreMissing) => ("store-missing", Blocks),
             Ok(v1::Attention::WatchFailed) => (
                 "watch-failed",
-                Informs(
-                    "Its file watch could not be attached, so it is snapshotted on the fallback timer: a write can take up to `watcher.fallback_interval` (60 s by default) to be recorded, and `reef ws snapshot` records it now.",
-                ),
+                Informs {
+                    hint: "This workspace's file watch could not be attached, so it is snapshotted on the fallback timer: a write can take up to `watcher.fallback_interval` (60 s by default) to be recorded, and `reef ws snapshot` records it now.",
+                },
             ),
             Ok(v1::Attention::UpperMissing) => ("upper-missing", Blocks),
             Ok(v1::Attention::MountFailed) => ("mount-failed", Blocks),
