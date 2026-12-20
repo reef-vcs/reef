@@ -1,4 +1,4 @@
-# 0125. `reef init --local` sets Reef up for one user
+# 0126. `reef init --local` sets Reef up for one user
 
 - Status: accepted
 - Date: 2026-12-19

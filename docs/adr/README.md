@@ -63,7 +63,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0049](0049-remote-listener.md) | Remote listener | accepted (amended by [0095](0095-paired-devices.md)) |
 | [0050](0050-published-schemas.md) | Published schemas | accepted |
 | [0051](0051-task-first-help.md) | Task-first help | accepted |
-| [0052](0052-harness-packages.md) | Harness packages | accepted (amended by [0125](0125-init-local.md)) |
+| [0052](0052-harness-packages.md) | Harness packages | accepted (amended by [0126](0126-init-local.md)) |
 | [0053](0053-workspace-provider-contract.md) | Workspace provider contract | accepted (amended by [0122](0122-ws-create-holds-its-lease.md)) |
 | [0054](0054-sdks.md) | SDKs | accepted |
 | [0055](0055-evidence-object-format.md) | Evidence object format | accepted |
@@ -138,3 +138,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0124](0124-checking-out-a-conflict-read-back.md) | Checking out a conflict read back | accepted |
 | [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md) | The selection's reference lookup reads only the judged tree's file versions | accepted |
 | [0125](0125-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
+| [0126](0126-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
