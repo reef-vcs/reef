@@ -184,12 +184,12 @@ pub(crate) struct CreateTarget {
     #[arg(long, value_name = "DIR")]
     pub(crate) path: Option<PathBuf>,
     /// Create the workspace even if a shared store it declares is not
-    /// built: without that store, marked `store-missing`, naming the `reef
-    /// store build` to run. The default since #279; accepted for scripts.
-    #[arg(long)]
+    /// built: the default, so this changes nothing. Hidden; accepted so
+    /// scripts that pass it keep working.
+    #[arg(long, hide = true)]
     pub(crate) skip_missing_stores: bool,
-    /// Fail instead if a shared store it declares is not built, naming the
-    /// `reef store build` to run.
+    /// Fail if a shared store it declares is not built [default: create the
+    /// workspace without it, marked `store-missing`].
     #[arg(long, conflicts_with = "skip_missing_stores")]
     pub(crate) require_stores: bool,
 }
@@ -1117,8 +1117,7 @@ pub(crate) fn note_default_start(ctx: &Ctx, start: &str) {
     }
 }
 
-/// The stderr line when a create left out a store with no build (#279);
-/// shared with `ws run`.
+/// The stderr line when a create left out a store with no build.
 pub(crate) fn note_missing_stores(ctx: &Ctx, response: &CreateWorkspaceResponse) {
     if let Some((hint, next)) = json::missing_stores_advice(response) {
         ctx.out

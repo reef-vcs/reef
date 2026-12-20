@@ -1406,8 +1406,6 @@ async fn store_build_and_list() {
     let value: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(value["sealed"], false);
     assert_eq!(value["exit_code"], 7);
-    // Without the store, a create goes on without it (#279), naming the
-    // build; `--require-stores` fails instead.
     let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
     assert_eq!(ws["attention"], "store-missing");
     assert_eq!(ws["stores"], serde_json::json!([]));
@@ -2368,7 +2366,6 @@ async fn missing_store_error_carries_next() {
         text.contains(&format!("\nnext: {}\n", next.join(" "))),
         "{text}"
     );
-    // Without the flag the create goes on, naming the same build (#279).
     let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
     assert_eq!(ws["attention"], "store-missing");
     assert_eq!(ws["next"], serde_json::json!(next));

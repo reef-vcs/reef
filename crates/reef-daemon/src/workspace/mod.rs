@@ -228,7 +228,7 @@ pub enum MissingStores {
     Skip,
 }
 
-/// A declared store a create left out, having no sealed build (#279).
+/// A declared store a create left out, having no sealed build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingStore {
     /// The store and its lockfile's hash.
@@ -313,7 +313,7 @@ pub struct Created {
     pub base_was_cached: bool,
     /// The shared stores mounted in it (R1.20).
     pub stores: Vec<MountedStore>,
-    /// The declared stores it was created without (#279).
+    /// The declared stores it was created without.
     pub missing_stores: Vec<MissingStore>,
 }
 

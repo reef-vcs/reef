@@ -1059,16 +1059,16 @@ pub struct Created {
     /// when the request named a start (R1.31).
     pub start: Option<String>,
     /// The declared shared stores it was created without, having no build
-    /// for their lockfile; `attention` is then `store-missing` (#279).
+    /// for their lockfile; `attention` is then `store-missing`.
     pub missing_stores: Vec<MissingStore>,
     /// What to do about them; `None` when none is missing.
     pub hint: Option<String>,
-    /// The `reef store build` of the first, an argv; empty when none is
-    /// missing.
+    /// The `reef store build` argv for the first of `missing_stores`; empty
+    /// when none is missing.
     pub next: Vec<String>,
 }
 
-/// A declared shared store a workspace was created without (#279).
+/// A declared shared store a workspace was created without.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct MissingStore {
     /// The `[[store]] name`.
@@ -1081,8 +1081,9 @@ pub struct MissingStore {
     pub commit_id: String,
 }
 
-/// The hint and the `reef store build` (an argv) for the stores a create
-/// left out, `None` when it left none out (#279).
+/// The hint naming every store a create left out, and the `reef store
+/// build` argv for the first; `None` when it left none out or the response
+/// has no workspace.
 pub fn missing_stores_advice(
     response: &v1::CreateWorkspaceResponse,
 ) -> Option<(String, Vec<String>)> {

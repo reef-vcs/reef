@@ -722,8 +722,8 @@ message MountedStore {
   bool verified = 5;
 }
 
-// A shared store `reef.toml` declares that a new workspace was created
-// without, having no sealed build for its lockfile (#279).
+// A shared store `reef.toml` declares with no sealed build for its
+// lockfile, so a new workspace was created without it (#279).
 message MissingStore {
   // The `[[store]] name`.
   string name = 1;

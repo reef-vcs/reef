@@ -155,8 +155,7 @@ pub(super) fn backend_choice(backend: v1::Backend) -> Option<BackendChoice> {
     Some(BackendChoice::Named(kind))
 }
 
-/// A request's missing-stores policy, `unspecified` when it names none: a
-/// create skips (#279), a move fails.
+/// A request's missing-stores policy, `unspecified` when it names none.
 pub(super) fn missing_stores(
     value: v1::MissingStores,
     unspecified: MissingStores,
