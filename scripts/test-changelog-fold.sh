@@ -240,11 +240,45 @@ fi
 remaining=$(cd "$tmp/repo/changelog.d" && ls -A)
 [[ -z "$remaining" ]] || fail "post-release fold left fragments: $remaining"
 
-# A second post-release run changes nothing.
-cp "$tmp/repo/CHANGELOG.md" "$tmp/before"
+# A second post-release run reuses the inserted heading for its entry.
+cat >"$tmp/repo/changelog.d/109-reused.md" <<'EOF'
+section: Added
+
+- Reused heading (#109).
+EOF
 "$fold" "$tmp/repo" || fail "second post-release fold failed"
+cat >"$tmp/expected" <<'EOF'
+# Changelog
+
+All notable changes to Reef.
+
+## [Unreleased]
+
+### Added
+
+- Reused heading (#109).
+
+### Fixed
+
+- Next fixed (#108).
+
+## [0.2.0] - 2026-01-02
+
+### Fixed
+
+- Old fixed.
+EOF
+if ! diff -u "$tmp/expected" "$tmp/repo/CHANGELOG.md" >&2; then
+    fail "second post-release fold did not reuse the Unreleased heading"
+fi
+remaining=$(cd "$tmp/repo/changelog.d" && ls -A)
+[[ -z "$remaining" ]] || fail "second post-release fold left fragments: $remaining"
+
+# A third post-release run changes nothing.
+cp "$tmp/repo/CHANGELOG.md" "$tmp/before"
+"$fold" "$tmp/repo" || fail "third post-release fold failed"
 if ! diff -u "$tmp/before" "$tmp/repo/CHANGELOG.md" >&2; then
-    fail "second post-release run changed CHANGELOG.md"
+    fail "third post-release run changed CHANGELOG.md"
 fi
 
 # A fragment's links resolve from the repository root, as they do once folded.
