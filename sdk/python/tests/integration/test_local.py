@@ -165,6 +165,56 @@ def test_workspace_block_keep_and_raise(client: reef.Client, repo: str) -> None:
     assert state == WorkspaceState.WORKSPACE_STATE_RELEASED
 
 
+def test_workspace_read_file(client: reef.Client, repo: str) -> None:
+    big = bytes(range(256)) * (3 << 12) + b"tail"
+    with client.workspace(repo, purpose="read files", report_presence=False) as ws:
+        (ws.path / "small.txt").write_text("small\n")
+        assert ws.read_file("small.txt").content == b"small\n"
+        # Through the API: jj does not snapshot a new file over 1 MiB in the directory.
+        ws.edit_files(edits=[FileEdit(path="big.bin", content=big)])
+        one = client.read_file(workspace=ws.id, revision="@", path="big.bin")
+        assert len(one.content) < one.size == len(big)
+        assert ws.read_file("big.bin").content == big
+        assert ws.read_file("big.bin", limit=10).content == big, "limit is ignored"
+
+
+def test_read_file_to_end_reads_one_commit(
+    client: reef.Client, repo: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = bytes(range(256)) * (3 << 12)
+    with client.workspace(repo, purpose="read to end", report_presence=False) as ws:
+        ws.edit_files(edits=[FileEdit(path="big.bin", content=first)])
+        read_file = client.read_file
+        commits: list[str] = []
+
+        def rewritten_after_the_first_read(request):  # type: ignore[no-untyped-def]
+            page = read_file(request)
+            if not commits:
+                (ws.path / "big.bin").write_bytes(b"\xff" * len(first))
+                client.snapshot_workspace(workspace=ws.id)
+            commits.append(page.commit_id)
+            return page
+
+        monkeypatch.setattr(client, "read_file", rewritten_after_the_first_read)
+        whole = client.read_file_to_end(workspace=ws.id, revision="@", path="big.bin")
+        monkeypatch.undo()
+        assert len(commits) == 3
+        assert set(commits) == {whole.commit_id}
+        assert whole.content == first
+        now = client.read_file(workspace=ws.id, revision="@", path="big.bin")
+        assert now.commit_id != whole.commit_id
+        assert now.content[:4] == b"\xff" * 4
+
+        tail = client.read_file_to_end(
+            workspace=ws.id,
+            revision=whole.commit_id,
+            path="big.bin",
+            offset=(1 << 20) + 5,
+            limit=10,
+        )
+        assert tail.content == first[(1 << 20) + 5 :]
+
+
 def test_attach(client: reef.Client, repo: str) -> None:
     from datetime import timedelta
 
@@ -329,6 +379,10 @@ async def test_async_client(daemon: Daemon, repo: str) -> None:
 
         async with client.workspace(repo, purpose="async block") as ws:
             (ws.path / "async.txt").write_text("async\n")
+            assert (await ws.read_file("async.txt")).content == b"async\n"
+            big = bytes(range(256)) * (9 << 10) + b"tail"
+            await ws.edit_files(edits=[FileEdit(path="big.bin", content=big)])
+            assert (await ws.read_file("big.bin")).content == big
             async with client.subscribe_presence(workspaces=[ws.id]) as stream:
                 async for frame in stream:
                     if any(e.presence.activity == "async block" for e in frame.events):
