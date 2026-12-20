@@ -200,12 +200,11 @@ With Claude Code, `reef init` also writes `.mcp.json`, which starts `reef mcp`: 
 
 ### Try Reef in a shared repository
 
-In a team's repository, `AGENTS.md`, `.mcp.json` and the other agent files belong to the team. Committing Reef's edits to them sets Reef up for everyone, with an MCP entry that fails for anyone without Reef installed. When plain `reef init` edits a file git tracks, its output names the file and ends with `next: reef init --local`.
+In a team's repository, `AGENTS.md`, `.mcp.json` and the other agent files belong to the team. Committing Reef's edits to them sets Reef up for everyone, with an MCP entry that fails for anyone without Reef installed. When plain `reef init` edits a file git tracks, its output names that file and any shared file it created, and ends with `next: reef init --local`.
 
-To set Reef up for yourself only, restore those files and run `reef init --local`:
+To set Reef up for yourself only, undo those edits, delete the files the hint names, and run `reef init --local`:
 
 ```text
-$ git restore AGENTS.md .mcp.json .codex/config.toml
 $ reef init --local
 skipped AGENTS.md (no untracked variant; Reef's skills carry the guide)
 wrote CLAUDE.local.md
@@ -216,7 +215,7 @@ wrote /Users/you/.codex/config.toml
 updated .git/info/exclude
 ```
 
-`--local` never edits a file git tracks, and `git status` shows nothing afterwards. Each file it writes in the repository gets a line in `.git/info/exclude`, which git never commits, and Reef's snapshots skip those files too. It writes for the agents the repository shows, the agent that runs it, and each agent whose directory is in your home directory (such as `~/.claude` or `~/.codex`):
+`--local` never edits a file git tracks, and git shows none of the files it writes. It also skips a file inside a submodule or another nested git repository, which this repository's ignore list cannot hide. Each file it writes in the repository gets a line in `.git/info/exclude`, which git never commits, and Reef's snapshots skip those files too. It writes for the agents the repository shows, the agent that runs it, and each agent whose directory is in your home directory (such as `~/.claude` or `~/.codex`):
 
 | Agent | Instructions | MCP server |
 | --- | --- | --- |
