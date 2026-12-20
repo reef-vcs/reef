@@ -934,7 +934,7 @@ fn local_writes_only_files_git_does_not_show() {
             (".claude/skills/reef/SKILL.md", "wrote"),
             (".mcp.json", "skipped"),
             (".agents/skills/reef/SKILL.md", "wrote"),
-            (&codex.display().to_string(), "wrote"),
+            (&codex.display().to_string(), "skipped"),
             // `gix::init`'s template has one already.
             (".git/info/exclude", "updated"),
         ])
@@ -960,11 +960,7 @@ fn local_writes_only_files_git_does_not_show() {
     assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
     assert!(repo.root.join(".claude/skills/reef/SKILL.md").is_file());
     assert!(repo.root.join(".agents/skills/reef/SKILL.md").is_file());
-    assert!(
-        fs::read_to_string(&codex)
-            .unwrap()
-            .contains("[mcp_servers.reef]")
-    );
+    assert!(!repo.home().join(".codex").exists());
     let exclude = repo.read(".git/info/exclude");
     assert!(
         exclude.ends_with(
@@ -1020,6 +1016,51 @@ fn local_writes_only_files_git_does_not_show() {
     assert_eq!(
         repo.read(".git/info/exclude"),
         "# mine\n/CLAUDE.local.md\n/.agents/skills/reef/SKILL.md\n/.claude/skills/reef/SKILL.md\n"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+/// #192: under `auto`, `--local` writes no user-level file for an agent
+/// whose home directory is missing, though the repository has its files,
+/// and names the `--agents` value that writes it.
+#[test]
+fn local_writes_no_user_file_for_an_agent_this_user_lacks() {
+    let repo = team_repo();
+    repo.write("opencode.json", "{}\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "opencode"]);
+    fs::create_dir(repo.home().join(".claude")).unwrap();
+    let codex_home = repo.home().join(".codex");
+    let opencode_home = repo.home().join(".config/opencode");
+    let value = json(&repo.init(&["--local"]));
+    for (dir, file, agent) in [
+        (&codex_home, "config.toml", "codex"),
+        (&opencode_home, "opencode.json", "opencode"),
+    ] {
+        let path = dir.join(file);
+        let file = reported(&value, &repo.root, path.to_str().unwrap());
+        assert_eq!(file["action"], "skipped", "{value}");
+        let reason = file["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!("{} not found", dir.display()))
+                && reason.contains(&format!("reef init --local --agents {agent}")),
+            "{reason}"
+        );
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+    assert!(!repo.home().join(".config").exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+
+    let value = json(&repo.init(&["--local", "--agents", "codex"]));
+    let codex = codex_home.join("config.toml");
+    assert_eq!(
+        reported(&value, &repo.root, codex.to_str().unwrap())["action"],
+        "wrote"
+    );
+    assert!(
+        fs::read_to_string(&codex)
+            .unwrap()
+            .contains("[mcp_servers.reef]")
     );
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 }
