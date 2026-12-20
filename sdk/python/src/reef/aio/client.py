@@ -296,6 +296,7 @@ class AsyncClient(Methods):
         at_operation: str | None = None,
         skip_snapshot: bool | None = None,
         offset: int | None = None,
+        limit: int | None = None,
     ) -> ReadFileResponse:
         """A whole file, from ``offset`` to the end: the first read at the request's revision,
         then the rest from the commit it returned, so every chunk comes from one commit.
@@ -316,6 +317,7 @@ class AsyncClient(Methods):
                     "at_operation": at_operation,
                     "skip_snapshot": skip_snapshot,
                     "offset": offset,
+                    "limit": limit,
                 },
             )
         )

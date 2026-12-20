@@ -175,6 +175,7 @@ def test_workspace_read_file(client: reef.Client, repo: str) -> None:
         one = client.read_file(workspace=ws.id, revision="@", path="big.bin")
         assert len(one.content) < one.size == len(big)
         assert ws.read_file("big.bin").content == big
+        assert ws.read_file("big.bin", limit=10).content == big, "limit is ignored"
 
 
 def test_read_file_to_end_reads_one_commit(
@@ -205,7 +206,11 @@ def test_read_file_to_end_reads_one_commit(
         assert now.content[:4] == b"\xff" * 4
 
         tail = client.read_file_to_end(
-            workspace=ws.id, revision=whole.commit_id, path="big.bin", offset=(1 << 20) + 5
+            workspace=ws.id,
+            revision=whole.commit_id,
+            path="big.bin",
+            offset=(1 << 20) + 5,
+            limit=10,
         )
         assert tail.content == first[(1 << 20) + 5 :]
 
