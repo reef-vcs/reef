@@ -1283,6 +1283,34 @@ fn a_damaged_index_fails_only_local() {
     assert!(value.get("hint").is_none(), "{value}");
 }
 
+/// #192: a committed .gitignore rule that un-ignores a file outranks
+/// info/exclude, so `--local` names the file git still shows, and the rule.
+#[test]
+fn local_names_a_file_a_gitignore_rule_still_shows() {
+    let repo = team_repo();
+    repo.write(".gitignore", "!*.local.md\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "gitignore"]);
+    let output = repo.init(&["--local"]);
+    let value = json(&output);
+    let hint = value["hint"].as_str().unwrap_or_else(|| panic!("{value}"));
+    assert!(
+        hint.contains("CLAUDE.local.md") && hint.contains(".gitignore:1: !*.local.md"),
+        "{hint}"
+    );
+    assert!(!hint.contains(".claude/skills"), "{hint}");
+    assert_eq!(
+        git(&repo, &["status", "--porcelain"]),
+        "?? CLAUDE.local.md\n"
+    );
+    let text = stderr(&output);
+    assert!(!text.contains("git shows none"), "{text}");
+    assert!(
+        text.contains("reef: files written, not committed"),
+        "{text}"
+    );
+}
+
 /// #192: an info/exclude Reef cannot read as text fails `--local` before it
 /// writes anything.
 #[test]
