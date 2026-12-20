@@ -1984,6 +1984,40 @@ mod tests {
         assert_eq!(advise_with_disk(&ws, false, false, None), alone);
     }
 
+    /// #608 review: a store-missing workspace whose mounted store's
+    /// lockfile changed is sent to `ws inspect`, as a
+    /// `store-hash-mismatch` one is.
+    #[test]
+    fn a_changed_lockfile_beside_a_missing_store_blocks() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.path = temp.path().display().to_string();
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            ws.missing_stores = vec![MissingStore {
+                name: "tools".into(),
+                lockfile_hash: "ab".into(),
+                mount: "tools".into(),
+                commit_id: "c0ffee".into(),
+                built: false,
+            }];
+            ws.stores = vec![reef_client::json::MountedStore {
+                name: "deps".into(),
+                lockfile_hash: "cd".into(),
+                mount: "vendor/deps".into(),
+                mode: "symlink".into(),
+                verified: false,
+            }];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "inspect", "0123456789abcdef"],
+                "{step:?}: {hint}"
+            );
+        }
+    }
+
     #[test]
     fn missing_dependencies_name_the_install() {
         let temp = tempfile::tempdir().unwrap();
