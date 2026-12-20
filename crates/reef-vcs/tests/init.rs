@@ -1174,16 +1174,48 @@ fn local_outside_a_git_working_tree_is_a_usage_error() {
     let output = repo.init(&["--local", plain.to_str().unwrap()]);
     output.clone().assert().code(2);
     let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
-    assert_eq!(
-        error["error"]["message"],
-        format!(
-            "--local lists Reef's files in git's info/exclude, and git found no working tree \
-             whose top is {} (or git is not installed)",
-            plain.canonicalize().unwrap().display()
-        ),
-        "{error}"
+    let message = error["error"]["message"].as_str().unwrap();
+    let prefix = format!(
+        "--local lists Reef's files in git's info/exclude, and git found no working tree whose \
+         top is {}: ",
+        plain.canonicalize().unwrap().display()
+    );
+    assert!(
+        message.starts_with(&prefix) && message.contains("not a git repository"),
+        "{message}"
     );
     assert_eq!(files(&plain), Vec::<String>::new());
+}
+
+/// #192: when git refuses the repository, as it does one owned by another
+/// user, `--local` and plain init say what git said.
+#[test]
+fn init_says_why_git_refused_the_repository() {
+    let repo = team_repo();
+    let init = |args: &[&str]| {
+        repo.reef(&repo.tmp.path().join("no-daemon"))
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["--no-register", "init"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let local = init(&["--local"]);
+    local.clone().assert().code(2);
+    let error: Value = serde_json::from_str(&stdout(&local)).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("dubious ownership"), "{message}");
+    assert!(!repo.root.join("CLAUDE.local.md").exists());
+
+    let plain = init(&[]);
+    json(&plain);
+    let text = stderr(&plain);
+    assert!(
+        text.contains("reef: could not ask git which files it tracks: ")
+            && text.contains("dubious ownership"),
+        "{text}"
+    );
 }
 
 /// #192: the hint names every file plain init left in the repository, so
@@ -1266,7 +1298,8 @@ fn local_ignores_the_git_environment() {
 }
 
 /// #192: plain init asks git only for the hint, so a git that cannot list
-/// its files does not fail it; `--local`, which needs the answer, fails.
+/// its files does not fail it, and it says so; `--local`, which needs the
+/// answer, fails.
 #[test]
 fn a_damaged_index_fails_only_local() {
     let repo = team_repo();
@@ -1274,13 +1307,19 @@ fn a_damaged_index_fails_only_local() {
     let local = repo.init(&["--local"]);
     assert!(!local.status.success(), "{}", stdout(&local));
     assert!(!repo.root.join("CLAUDE.local.md").exists());
-    let value = json(&repo.init(&[]));
+    let plain = repo.init(&[]);
+    let value = json(&plain);
     assert_eq!(
         reported(&value, &repo.root, "AGENTS.md")["action"],
         "updated"
     );
     assert_eq!(reported(&value, &repo.root, "AGENTS.md")["tracked"], false);
     assert!(value.get("hint").is_none(), "{value}");
+    let text = stderr(&plain);
+    assert!(
+        text.contains("reef: could not ask git which files it tracks: git ls-files: "),
+        "{text}"
+    );
 }
 
 /// #192: a committed .gitignore rule that un-ignores a file outranks
