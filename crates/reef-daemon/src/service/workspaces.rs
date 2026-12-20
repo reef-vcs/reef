@@ -33,7 +33,7 @@ use crate::model::{
     LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceRecord, WorkspaceState,
 };
 use crate::snapshot::{SnapshotKind, index};
-use crate::workspace::{CreateSpec, ReleaseSpec, Start};
+use crate::workspace::{CreateSpec, MissingStores, ReleaseSpec, Start};
 
 /// Serves `WorkspaceService`.
 #[derive(Debug)]
@@ -420,8 +420,10 @@ impl WorkspaceService for WorkspacesService {
             .map_err(status)?;
         let manager = &self.state.manager;
         let repo = manager.resolve_repo(&request.repo).map_err(status)?;
-        let missing_stores =
-            missing_stores(known("missing_stores", request.missing_stores).map_err(status)?);
+        let missing_stores = missing_stores(
+            known("missing_stores", request.missing_stores).map_err(status)?,
+            MissingStores::Skip,
+        );
         let backend = backend_choice(known("backend", request.backend).map_err(status)?);
         let start = match request.start {
             Some(create_workspace_request::Start::Change(text)) => Start::Change(text),
@@ -526,6 +528,11 @@ impl WorkspaceService for WorkspacesService {
             base_was_cached: created.base_was_cached,
             timings: Some(v1::CreateTimings::from(&created.timings)),
             start: created.default_start.unwrap_or_default(),
+            missing_stores: created
+                .missing_stores
+                .iter()
+                .map(v1::MissingStore::from)
+                .collect(),
         }))
     }
 
@@ -887,8 +894,10 @@ impl WorkspaceService for WorkspacesService {
         record_ids(record.repo_id, record.id);
         crate::remote::rules::check_owned(remote.as_ref(), &record)?;
         let workspace_id = record.id.as_hex();
-        let missing_stores =
-            missing_stores(known("missing_stores", request.missing_stores).map_err(status)?);
+        let missing_stores = missing_stores(
+            known("missing_stores", request.missing_stores).map_err(status)?,
+            MissingStores::Fail,
+        );
         let start = match request.target {
             Some(move_workspace_request::Target::Change(text)) => Start::Change(text),
             Some(move_workspace_request::Target::NewOn(text)) => Start::NewOn(text),

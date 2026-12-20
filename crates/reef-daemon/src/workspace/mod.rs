@@ -41,7 +41,7 @@ use reef_lib::jj::repo::ReadError;
 use reef_lib::jj::snapshot::{SnapshotError, Unfinished};
 use reef_lib::jj::workspace::{CommitLookupError, ResetError};
 use reef_lib::jj::{
-    CheckoutSummary, CheckoutTreeError, CreateWorkspaceError, ForgetWorkspaceError,
+    CheckoutSummary, CheckoutTreeError, CommitIdHex, CreateWorkspaceError, ForgetWorkspaceError,
     ImportRefsError, MovePointerError, OpKind, OpMeta, OpenError, Repo, ResolveError,
 };
 use reef_lib::spec::SpecError;
@@ -67,7 +67,7 @@ use crate::lease::LeaseError;
 use crate::model::{LeaseRecord, RepoId, WorkspaceId, WorkspaceRecord, WorkspaceState};
 use crate::repo::{RegisterError, RepoHandle, RepoThreadError};
 use crate::snapshot::index::SnapshotEntry;
-use crate::store::{MountedStore, StoreError};
+use crate::store::{MountedStore, StoreError, StoreKey};
 
 /// What an operation Reef records for workspace `id` carries (R2.03): its
 /// kind and description, the workspace, and `agent`, who caused it.
@@ -228,6 +228,18 @@ pub enum MissingStores {
     Skip,
 }
 
+/// A declared store a create left out, having no sealed build (#279).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingStore {
+    /// The store and its lockfile's hash.
+    pub key: StoreKey,
+    /// Where it would be mounted, repository-root relative.
+    pub mount: String,
+    /// The commit its lockfile was read from: what `reef store build
+    /// --rev` builds it from.
+    pub commit: CommitIdHex,
+}
+
 /// Where a new workspace's working-copy commit starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Start {
@@ -301,6 +313,8 @@ pub struct Created {
     pub base_was_cached: bool,
     /// The shared stores mounted in it (R1.20).
     pub stores: Vec<MountedStore>,
+    /// The declared stores it was created without (#279).
+    pub missing_stores: Vec<MissingStore>,
 }
 
 /// How long each step of [`Manager::create`] took, in milliseconds (R1.29).

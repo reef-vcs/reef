@@ -334,7 +334,8 @@ enum LeaseEndReason {
 // What to do about a shared store `reef.toml` declares that has no sealed
 // build for the lockfile's hash (R1.20).
 enum MissingStores {
-  // MISSING_STORES_FAIL.
+  // MISSING_STORES_SKIP for CreateWorkspace (#279), MISSING_STORES_FAIL for
+  // MoveWorkspace.
   MISSING_STORES_UNSPECIFIED = 0;
   // Fail with UNAVAILABLE, naming the `reef store build` to run.
   MISSING_STORES_FAIL = 1;
@@ -721,6 +722,20 @@ message MountedStore {
   bool verified = 5;
 }
 
+// A shared store `reef.toml` declares that a new workspace was created
+// without, having no sealed build for its lockfile (#279).
+message MissingStore {
+  // The `[[store]] name`.
+  string name = 1;
+  // blake3 of its lockfile, 64 hex characters.
+  string lockfile_hash = 2;
+  // Where it would be mounted, repository-root relative.
+  string mount = 3;
+  // The commit its lockfile was read from, full hex: the `--rev` of the
+  // `reef store build` that builds it.
+  string commit_id = 4;
+}
+
 // How much disk a workspace uses beyond its base. An estimate.
 message DiskUsage {
   // Allocated bytes of the files that differ from the base.
@@ -803,7 +818,8 @@ message CreateWorkspaceRequest {
   // The lease length; unset for the daemon's `lease.default`. Grace is
   // never per request.
   google.protobuf.Duration lease_length = 8;
-  // What to do about a declared shared store with no sealed build.
+  // What to do about a declared shared store with no sealed build;
+  // unspecified creates the workspace without it.
   MissingStores missing_stores = 9;
   // The provenance session's initial context, identity and actor (R3.04);
   // unset for the issuance rules' identity, actor `agent`, and nothing
@@ -828,6 +844,10 @@ message CreateWorkspaceResponse {
   // bookmark (`main`, `master@origin`), or `root checkout` when none
   // exists. Empty when the request named a start.
   string start = 6;
+  // The declared shared stores it was created without, having no sealed
+  // build (the workspace's ATTENTION_STORE_MISSING); empty when every one
+  // is mounted.
+  repeated MissingStore missing_stores = 7;
 }
 
 // A page of workspaces.
@@ -1082,9 +1102,9 @@ message MoveWorkspaceRequest {
     // A new empty change on top of this revision.
     string new_on = 4;
   }
-  // As for a create: a store the target declares with no sealed build fails
-  // the move before anything changes, or is left out with
-  // ATTENTION_STORE_MISSING.
+  // A store the target declares with no sealed build fails the move before
+  // anything changes (unspecified, MISSING_STORES_FAIL), or is left out with
+  // ATTENTION_STORE_MISSING (MISSING_STORES_SKIP).
   MissingStores missing_stores = 5;
 }
 

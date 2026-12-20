@@ -281,6 +281,7 @@ impl Manager {
             timings,
             base_was_cached,
             stores: mounted,
+            missing_stores: plan.missing.clone(),
         };
         log_created(&created, &resolved, &plan);
         Ok(created)

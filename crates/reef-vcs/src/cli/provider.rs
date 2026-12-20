@@ -19,8 +19,8 @@ use std::io;
 use std::time::Duration;
 
 use reef_api::v1::{
-    self, CreateWorkspaceRequest, GetWorkspaceRequest, ListWorkspacesRequest, MissingStores,
-    WorkspaceState, create_workspace_request,
+    self, CreateWorkspaceRequest, GetWorkspaceRequest, ListWorkspacesRequest, WorkspaceState,
+    create_workspace_request,
 };
 use reef_client::json::{self, Lease};
 use reef_client::{default_owner, json::reverse_hex};
@@ -392,7 +392,6 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
         owner: request.owner.clone(),
         purpose: request.purpose.clone().unwrap_or_default(),
         lease_length: lease_length(request.lease)?,
-        missing_stores: MissingStores::Fail.into(),
         provenance: (declared != v1::ProvenanceDeclaration::default()).then_some(declared),
         ..CreateWorkspaceRequest::default()
     };

@@ -45,7 +45,9 @@ use super::error::kind_text;
 use super::heartbeat::{Heartbeater, heartbeats};
 use super::render::StoreRemoval;
 use super::repo::missing;
-use super::ws::{CreateTarget, lease_length, note_default_start, note_read_only_stores};
+use super::ws::{
+    CreateTarget, lease_length, note_default_start, note_missing_stores, note_read_only_stores,
+};
 use super::{CliError, Ctx, Global, Out};
 
 /// A second SIGINT or SIGTERM within this long of the first kills the
@@ -324,6 +326,7 @@ async fn create(
     let response =
         super::ws::create_declared(ctx, &args.target.repo()?, request, &args.provenance).await?;
     note_default_start(ctx, &response.start);
+    note_missing_stores(ctx, &response);
     let start = (!response.start.is_empty()).then_some(response.start);
     let ws = response.workspace.ok_or_else(|| missing("workspace"))?;
     note_read_only_stores(ctx, &json::Workspace::from(&ws), StoreRemoval::InRun);

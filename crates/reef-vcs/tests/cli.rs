@@ -2323,7 +2323,15 @@ async fn missing_store_error_carries_next() {
 
     let output = run(
         reef(&daemon),
-        &["ws", "create", "-o", "json", "--repo", &repo.id],
+        &[
+            "ws",
+            "create",
+            "-o",
+            "json",
+            "--require-stores",
+            "--repo",
+            &repo.id,
+        ],
     )
     .await;
     failed(&output, 6, "unavailable");
@@ -2343,7 +2351,15 @@ async fn missing_store_error_carries_next() {
 
     let output = run(
         reef(&daemon),
-        &["-o", "text", "ws", "create", "--repo", &repo.id],
+        &[
+            "-o",
+            "text",
+            "ws",
+            "create",
+            "--require-stores",
+            "--repo",
+            &repo.id,
+        ],
     )
     .await;
     output.clone().assert().code(6);
@@ -2352,6 +2368,10 @@ async fn missing_store_error_carries_next() {
         text.contains(&format!("\nnext: {}\n", next.join(" "))),
         "{text}"
     );
+    // Without the flag the create goes on, naming the same build (#279).
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    assert_eq!(ws["next"], serde_json::json!(next));
 
     // Run verbatim, it fixes what it was given for.
     json(&run(reef(&daemon), &words(&next[1..])).await);

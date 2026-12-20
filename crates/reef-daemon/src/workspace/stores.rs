@@ -13,7 +13,7 @@ use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::spec::StoreSpec;
 
-use super::{CreateSpec, Manager, ManagerError, MissingStores, WorkspaceEntry};
+use super::{CreateSpec, Manager, ManagerError, MissingStore, MissingStores, WorkspaceEntry};
 use crate::backend::BackendKind;
 use crate::model::{Attention, RepoId, WorkspaceRecord};
 use crate::repo::RepoHandle;
@@ -83,7 +83,7 @@ pub(crate) async fn store_targets(
 #[derive(Debug, Default)]
 pub(super) struct StorePlan {
     pub mount: Vec<StoreTarget>,
-    pub missing: Vec<StoreKey>,
+    pub missing: Vec<MissingStore>,
 }
 
 /// How [`Manager::plan_stores`] treats a store with no sealed build.
@@ -166,7 +166,11 @@ impl Manager {
                         lockfile_hash = %target.key.lockfile_hash,
                         "store has no build; creating the workspace without it"
                     );
-                    plan.missing.push(target.key.clone());
+                    plan.missing.push(MissingStore {
+                        key: target.key.clone(),
+                        mount: target.mount.clone(),
+                        commit: commit.clone(),
+                    });
                 }
             }
         }
