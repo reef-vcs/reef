@@ -82,12 +82,12 @@ web-gen:
 web-build: _web-ci
     cd web && npm run build
 
-# `npm ci` in web, unless web/node_modules is a read-only Reef store (#278): npm ci would fail
-# emptying it, and the store already holds the lockfile's packages.
+# `npm ci` in web, unless web/node_modules is a Reef store (#278), which npm ci fails to empty.
+# A store's link counts even when writable: root may write a mode-0555 store, and must not.
 [private]
 _web-ci:
     if [ -L web/node_modules ] || { [ -d web/node_modules ] && [ ! -w web/node_modules ]; }; then \
-        echo "web/node_modules is a read-only Reef store; skipping npm ci" >&2; \
+        echo "web/node_modules is a read-only Reef store; skipping npm ci (after a lockfile edit, rebuild it: reef here)" >&2; \
     else \
         cd web && npm ci; \
     fi

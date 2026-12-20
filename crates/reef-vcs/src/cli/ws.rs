@@ -1112,8 +1112,8 @@ pub(crate) fn note_default_start(ctx: &Ctx, start: &str) {
     }
 }
 
-/// #278: a created workspace's read-only stores, and the way out, on
-/// stderr: an agent's first `npm ci` there fails with EACCES.
+/// #278: a created workspace's [`super::render::read_only_stores_text`],
+/// on stderr.
 pub(crate) fn note_read_only_stores(ctx: &Ctx, ws: &Workspace) {
     if let Some(text) = super::render::read_only_stores_text(ws) {
         ctx.out.note(&format!("reef: {text}"));

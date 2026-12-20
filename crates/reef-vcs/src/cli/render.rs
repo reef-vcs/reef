@@ -359,10 +359,9 @@ fn mover_text(moved: &BaseMove) -> String {
     }
 }
 
-/// #278: a sentence for each store mounted in `ws`, naming it read-only
-/// and the way to install into the workspace anyway. A symlink is removable,
-/// and the workspace's own directory in its place is no longer the store; a
-/// bind mount is neither. `ws create`, `ws run` and `reef here` print it.
+/// #278: a sentence for each store still mounted in `ws`: read-only, and
+/// how to install into the workspace anyway. A symlink the agent removed is
+/// no longer the store; a remote daemon's paths cannot be checked here.
 pub(crate) fn read_only_stores_text(ws: &Workspace) -> Option<String> {
     let sentences: Vec<String> = ws
         .stores
@@ -383,7 +382,8 @@ pub(crate) fn read_only_stores_text(ws: &Workspace) -> Option<String> {
                     "{named} fails, and a bind mount cannot be removed from inside the workspace."
                 ));
             }
-            if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+            let linked = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
+            if !linked && !super::remote_mode() {
                 return None;
             }
             let rm = shell_line(&["rm".to_owned(), path.display().to_string()]);

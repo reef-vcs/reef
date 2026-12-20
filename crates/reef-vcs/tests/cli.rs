@@ -1423,10 +1423,9 @@ async fn store_build_and_list() {
     assert_eq!(ws["attention"], "store-missing");
 }
 
-/// #278: a mounted store is read-only, so an install that empties it
-/// (`npm ci`) fails there. `ws create`, `ws run` and `reef here` name it and
-/// the way out; once the link is replaced by a directory of the workspace's
-/// own, `reef here` stops naming it.
+/// #278: `ws create`, `ws run` and `reef here` name a mounted store as
+/// read-only, with the way out; once a symlinked store's link is removed,
+/// or replaced by the workspace's own directory, `reef here` stops naming it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mounted_store_is_named_read_only() {
     let (daemon, repo) = with_repo().await;
@@ -1473,6 +1472,9 @@ async fn a_mounted_store_is_named_read_only() {
     if symlink {
         let mount = path.join("vendor/deps");
         std::fs::remove_file(&mount).unwrap();
+        let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+        let hint = here["hint"].as_str().unwrap();
+        assert!(!hint.contains("read-only store"), "{hint}");
         std::fs::create_dir(&mount).unwrap();
         let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
         let hint = here["hint"].as_str().unwrap();
