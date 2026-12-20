@@ -451,6 +451,7 @@ impl Manager {
         };
 
         // 4.
+        self.scheduler.write_hold_point().await;
         let target = Target {
             workspace,
             agent: op_agent,
@@ -1405,6 +1406,7 @@ async fn commit(
                 }
                 planned => planned?,
             };
+            last.refuse_moved(&repo, &planned.commit_id).await?;
             meta.description = format!(
                 "{}{} onto {}",
                 oplog::REBASE_PREFIX,

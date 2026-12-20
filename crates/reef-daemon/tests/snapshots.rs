@@ -28,6 +28,9 @@ use reef_api::v1::{Backend, WatchState};
 use reef_daemon::model::WorkspaceId;
 use reef_daemon::snapshot::PauseGuard;
 use reef_daemon::workspace::SnapshotSpec;
+
+const NAME: &str = "Pat Example";
+const EMAIL: &str = "pat@example.com";
 use reef_lib::jj::oplog::OpEntry;
 use reef_lib::jj::revset::RevisionError;
 use reef_lib::jj::{CommitIdHex, Repo};
@@ -718,11 +721,15 @@ async fn a_clean_workspace_keeps_its_file_over_a_jj_undo() {
     );
 }
 
-/// Runs git at `root` with `env` set, failing the test on an error; its
-/// standard output.
+/// Runs git at `root` with `env` set and an identity (CI runners have none),
+/// failing the test on an error; its standard output.
 fn git(root: &Path, env: &[(&str, &Path)], args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args(args)
+        .env("GIT_AUTHOR_NAME", NAME)
+        .env("GIT_AUTHOR_EMAIL", EMAIL)
+        .env("GIT_COMMITTER_NAME", NAME)
+        .env("GIT_COMMITTER_EMAIL", EMAIL)
         .envs(env.iter().copied())
         .current_dir(root)
         .output()
@@ -1669,6 +1676,233 @@ async fn a_describe_by_change_id_of_a_workspace_moved_back_to_the_same_files_des
     let row = inspect(&daemon, &repo, &ws).await;
     assert_eq!(row.commit_id, again.commit_id);
     assert!(!row.divergent, "the change has not diverged");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_a_change_left_divergent_names_a_command_listing_its_commits() {
+    let (daemon, repo, ws, _hold, _) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    assert!(inspect(&daemon, &repo, &ws).await.divergent);
+    let ahead = git(
+        &repo.root,
+        &[],
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "ahead"],
+    );
+    git(&repo.root, &[], &["branch", "ahead", ahead.trim()]);
+
+    let client = &daemon.client;
+    let refusals = [
+        client
+            .transition_change(reef_api::v1::TransitionChangeRequest {
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                to: reef_api::v1::LifecycleState::Proposed.into(),
+                ..reef_api::v1::TransitionChangeRequest::default()
+            })
+            .await
+            .map(drop),
+        client
+            .publish_change(reef_api::v1::PublishChangeRequest {
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                description: "published".to_owned(),
+                ..reef_api::v1::PublishChangeRequest::default()
+            })
+            .await
+            .map(drop),
+        client
+            .rebase_change(reef_api::v1::RebaseChangeRequest {
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                onto: "ahead".to_owned(),
+                skip_fetch: true,
+                ..reef_api::v1::RebaseChangeRequest::default()
+            })
+            .await
+            .map(drop),
+    ];
+    for (write, refusal) in ["propose", "publish", "rebase"].iter().zip(refusals) {
+        let error = refusal.expect_err(write);
+        let reef_daemon::client::ClientError::Rpc { reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(reason, "CHANGE_DIVERGENT", "{error:?}");
+        let next = error.advice().map(|advice| advice.next).unwrap_or_default();
+        let ["reef", "log", "-r", revset] = next.iter().map(String::as_str).collect::<Vec<_>>()[..]
+        else {
+            panic!("a `reef log -r`: {error:?}");
+        };
+        let listed = client
+            .list_changes(reef_api::v1::ListChangesRequest {
+                workspace: ws.id.clone(),
+                revset: revset.to_owned(),
+                skip_snapshot: true,
+                ..reef_api::v1::ListChangesRequest::default()
+            })
+            .await
+            .unwrap_or_else(|error| panic!("`reef log -r {revset}` runs: {error:?}"));
+        let commits: BTreeSet<_> = listed
+            .iter()
+            .filter_map(|entry| entry.change.as_ref())
+            .filter(|change| change.change_id == ws.change_id)
+            .map(|change| change.commit_id.clone())
+            .collect();
+        assert_eq!(commits.len(), 2, "both commits of the change: {listed:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_whose_workspace_moves_back_after_its_snapshots_rebases_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = on_a_reviewed_branch().await;
+    let ahead = git(
+        &repo.root,
+        &[],
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "ahead"],
+    );
+    git(&repo.root, &[], &["branch", "ahead", ahead.trim()]);
+    let manager = std::sync::Arc::clone(&daemon.handle.state().manager);
+    let held = manager.scheduler().hold_writes().await;
+    let rebase = tokio::spawn({
+        let client = daemon.client.clone();
+        let request = reef_api::v1::RebaseChangeRequest {
+            workspace: ws.id.clone(),
+            revision: "@".to_owned(),
+            onto: "ahead".to_owned(),
+            skip_fetch: true,
+            ..reef_api::v1::RebaseChangeRequest::default()
+        };
+        async move { client.rebase_change(request).await }
+    });
+    wait_for(
+        Duration::from_secs(30),
+        "the rebase's snapshots",
+        || async { manager.scheduler().held_writes() == 1 },
+    )
+    .await;
+    move_branch_back(&repo.root, &snapshots);
+    jj_cli_import(&repo).await;
+    drop(held);
+
+    let error = rebase.await.unwrap().unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_or_move_onto_the_change_of_a_workspace_moved_back_does_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+    let count = || {
+        daemon
+            .handle
+            .state()
+            .manager
+            .list(None, &[], None)
+            .unwrap()
+            .len()
+    };
+    let before = count();
+
+    for start in [
+        create_workspace_request::Start::Change(ws.change_id.clone()),
+        create_workspace_request::Start::NewOn(ws.change_id.clone()),
+    ] {
+        let error = daemon
+            .client
+            .create_workspace(CreateWorkspaceRequest {
+                repo: repo.id.clone(),
+                start: Some(start),
+                owner: OWNER.to_owned(),
+                ..CreateWorkspaceRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+    }
+    assert_eq!(count(), before, "no workspace was created");
+
+    let other = create(&daemon, &repo, None).await;
+    let error = daemon
+        .client
+        .move_workspace(reef_api::v1::MoveWorkspaceRequest {
+            workspace: other.id.clone(),
+            target: Some(reef_api::v1::move_workspace_request::Target::NewOn(
+                ws.change_id.clone(),
+            )),
+            ..reef_api::v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+    assert_eq!(
+        inspect(&daemon, &repo, &other).await.commit_id,
+        other.commit_id
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_on_a_workspace_moved_back_comments_nothing() {
+    let (daemon, repo, ws, _hold, snapshots) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+
+    for (workspace, revision) in [(ws.id.clone(), "@"), (String::new(), ws.change_id.as_str())] {
+        let error = daemon
+            .client
+            .create_comment(reef_api::v1::CreateCommentRequest {
+                repo: repo.id.clone(),
+                workspace,
+                revision: revision.to_owned(),
+                kind: reef_api::v1::CommentKind::Note.into(),
+                text: "looks fine".to_owned(),
+                skip_snapshot: true,
+                ..reef_api::v1::CreateCommentRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert_refused_as_moved(&daemon, &repo, &ws, &error, &snapshots).await;
+    }
+}
+
+// #577 review: a comment that names its expected commit is about that
+// commit, so the move does not refuse it. One that names the snapshot the
+// move left behind is a mismatch, as before the move check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_naming_its_commit_on_a_workspace_moved_back_is_anchored_there() {
+    let (daemon, repo, ws, _hold, [first, last]) = before_a_branch_moved_back().await;
+    reefs_import(&daemon, &repo).await;
+    let comment = |expected: &str| reef_api::v1::CreateCommentRequest {
+        repo: repo.id.clone(),
+        workspace: ws.id.clone(),
+        revision: "@".to_owned(),
+        expected_commit_id: expected.to_owned(),
+        kind: reef_api::v1::CommentKind::Note.into(),
+        text: "looks fine".to_owned(),
+        skip_snapshot: true,
+        ..reef_api::v1::CreateCommentRequest::default()
+    };
+
+    let error = daemon
+        .client
+        .create_comment(comment(&last))
+        .await
+        .unwrap_err();
+    let reef_daemon::client::ClientError::Rpc { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(reason, "EXPECTED_COMMIT_MISMATCH", "{error:?}");
+
+    let written = daemon
+        .client
+        .create_comment(comment(&first))
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    assert_eq!(written.commit_id, first);
 }
 
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,

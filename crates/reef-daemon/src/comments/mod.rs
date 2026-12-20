@@ -1128,6 +1128,7 @@ struct Facts {
 async fn resolve(
     head: &mut crate::repo::RepoHead,
     request: &CreateRequest,
+    manager: &crate::workspace::Manager,
 ) -> Result<Facts, CommentError> {
     let expected = rewrite::parse_expected(&head.repo.readonly(), &request.expected_commit)?;
     let workspace = request.workspace.as_ref().map(|record| record.id);
@@ -1137,8 +1138,9 @@ async fn resolve(
             .as_ref()
             .map(|record| record.owner.clone())
     });
-    crate::workspace::refresh_for_resolve(
+    let last = crate::workspace::refresh_for_write(
         head,
+        manager,
         &crate::workspace::import_meta(workspace, agent.as_deref()),
     )
     .await?;
@@ -1150,14 +1152,17 @@ async fn resolve(
         root: &request.root,
     };
     let resolved = revset::resolve_revision(&repo, &request.revision, &scope).await?;
-    if let Some(expected) = expected
-        && expected != resolved.commit_id
-    {
-        return Err(RewriteError::Mismatch {
-            expected,
-            actual: resolved.commit_id,
+    match expected {
+        Some(expected) if expected != resolved.commit_id => {
+            return Err(RewriteError::Mismatch {
+                expected,
+                actual: resolved.commit_id,
+            }
+            .into());
         }
-        .into());
+        // It names its commit: anchored there, wherever a workspace moved.
+        Some(_) => {}
+        None => last.refuse_moved(&repo, &resolved.commit_id).await?,
     }
     let describer = Describer::new(&repo, &scope)?;
     let info = describer.describe(&resolved.commit_id).await?;
@@ -1340,8 +1345,11 @@ async fn create_inner(
 
     let mut facts = {
         let request = request.clone();
+        let manager = Arc::clone(&state.manager);
         handle
-            .call_async(move |head| async move { resolve(head, &request).await }.boxed_local())
+            .call_async(move |head| {
+                async move { resolve(head, &request, &manager).await }.boxed_local()
+            })
             .await??
     };
     // Checks re-run on the proposal's recorded commit, when the change has

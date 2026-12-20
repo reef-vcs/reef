@@ -23,18 +23,20 @@
 // snapshot will not follow the move, as when someone moved a git branch on
 // the workspace's change, or on the change below, back to an earlier
 // commit, the commit the workspace is on does not hold its files. DescribeChange, AbandonChange, TransitionChange,
-// FileService.EditFiles, GitService.PublishChange, LandingService.LandChange
-// and PolicyService.EvaluatePolicy (with `stack`) refuse to act on that
-// commit, whichever workspace or revision the request names, and record
-// nothing beyond the snapshots they take first and their import of git
-// refs: FAILED_PRECONDITION with reason
+// RebaseChange, FileService.EditFiles, GitService.PublishChange,
+// LandingService.LandChange, PolicyService.EvaluatePolicy (with `stack`),
+// CommentService.CreateComment, and WorkspaceService.CreateWorkspace and
+// MoveWorkspace for their start commit, refuse to act on that commit,
+// whichever workspace or revision the request names, and record nothing
+// beyond the snapshots they take first and their import of git refs:
+// FAILED_PRECONDITION with reason
 // WORKING_COPY_MOVED (metadata `workspace_id`, the workspace that was
 // moved; `previous_commit_id`, its last snapshot; `commit_id`, the commit
 // it is on). A snapshot (`reef status`) then keeps the workspace's files in
 // a new commit of the change, which is divergent until one of its commits
 // is abandoned: DescribeChange acts on the commit `@` names, and
 // TransitionChange, PublishChange and LandChange refuse with
-// CHANGE_DIVERGENT.
+// CHANGE_DIVERGENT, whose `next` lists the change's commits.
 // `at_operation` is an operation id or unique prefix of lowercase hex: the
 // read answers from that operation's view; empty means the current head.
 // A commit created after that operation, named by commit id, resolves as
