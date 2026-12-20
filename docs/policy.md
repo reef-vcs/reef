@@ -388,7 +388,7 @@ A change to `crates/reef-lib` therefore runs `reef-lib`, every target whose `use
 | `not_indexed` | the index did not reach `COMPLETE` within the wait | the full set |
 | `disabled` | `[symbols] enabled = false` | the full set |
 | `too_many_files` | more than 1,000 files differ | the full set |
-| `capped` | a name or symbol has more references than Reef reads, more than 5,000 names, or more than 10,000 callers | the full set |
+| `capped` | a name or symbol has more than 10,000 references in the judged tree, more than 5,000 names, or more than 10,000 callers | the full set |
 | `failed` | the index or a blob read failed | the full set |
 
 The index records calls by name, method, macro use, `new`, `extends` and type identifiers, but not calls inside a macro's arguments, a function passed as a value, an import, a JSX element or handler, a decorator's effect, or a call across a process boundary. Most Rust test assertions call the code under test inside `assert!` macros, so the index would miss them. That is why changed paths and `uses` decide, and the index only adds targets: over-matching costs runs, never soundness.

@@ -81,7 +81,6 @@ pub(crate) fn callers(
     if asks.len() > MAX_SELECT_NAMES {
         return Ok(capped());
     }
-    let limit = Some(MAX_CANDIDATES + 1);
     // A name changed in more than one file is one key with each home; the
     // caller counts for every one of them.
     let mut homes: BTreeMap<Lookup, Vec<&str>> = BTreeMap::new();
@@ -91,54 +90,25 @@ pub(crate) fn callers(
             .or_default()
             .push(ask.defined_in.as_str());
     }
+    let keys: Vec<RefKey<'_>> = homes
+        .keys()
+        .map(|key| match key {
+            Lookup::Name(name) => RefKey::Name(name),
+            Lookup::Symbol(symbol) => RefKey::Symbol(symbol),
+        })
+        .collect();
+    // Only the file versions the judged tree holds are read, so the bound
+    // counts the tree's references, not every version's (#511).
     let mut current = Current::new(store, tree);
+    let found = store.find_kept(
+        &keys,
+        Role::Reference,
+        MAX_CANDIDATES + 1,
+        |entry, file_id| current.keeps(entry, file_id, None),
+    )?;
     let mut callers: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let names: BTreeSet<&str> = asks
-        .iter()
-        .filter_map(|ask| match &ask.key {
-            Lookup::Name(name) => Some(name.as_str()),
-            Lookup::Symbol(_) => None,
-        })
-        .collect();
-    let name_keys: Vec<RefKey<'_>> = names.iter().map(|name| RefKey::Name(name)).collect();
-    for (name, rows) in
-        names
-            .iter()
-            .zip(store.find_rows(&name_keys, Some(Role::Reference), limit)?)
-    {
-        if !keep_rows(
-            &Lookup::Name((*name).to_owned()),
-            &rows,
-            &homes,
-            &mut current,
-            &mut callers,
-        )? {
-            return Ok(capped());
-        }
-    }
-    let symbols: BTreeSet<&str> = asks
-        .iter()
-        .filter_map(|ask| match &ask.key {
-            Lookup::Symbol(symbol) => Some(symbol.as_str()),
-            Lookup::Name(_) => None,
-        })
-        .collect();
-    let symbol_keys: Vec<RefKey<'_>> = symbols
-        .iter()
-        .map(|symbol| RefKey::Symbol(symbol))
-        .collect();
-    for (symbol, rows) in
-        symbols
-            .iter()
-            .zip(store.find_rows(&symbol_keys, Some(Role::Reference), limit)?)
-    {
-        if !keep_rows(
-            &Lookup::Symbol((*symbol).to_owned()),
-            &rows,
-            &homes,
-            &mut current,
-            &mut callers,
-        )? {
+    for (defined, rows) in homes.values().zip(found) {
+        if !keep_rows(&rows, defined, &mut callers) {
             return Ok(capped());
         }
     }
@@ -155,25 +125,18 @@ pub(crate) fn callers(
     })
 }
 
-/// Keeps the callers among one key's rows that the judged tree holds.
-/// `false` past a bound, which makes the state `capped`.
+/// Adds one key's rows, each in a file the judged tree holds, as callers
+/// of each file the key is defined in. `false` past a bound, which makes
+/// the state `capped`.
 fn keep_rows(
-    key: &Lookup,
     rows: &[Found],
-    homes: &BTreeMap<Lookup, Vec<&str>>,
-    current: &mut Current<'_>,
+    defined: &[&str],
     callers: &mut BTreeSet<(String, String, String)>,
-) -> Result<bool, SymbolError> {
+) -> bool {
     if rows.len() > MAX_CANDIDATES {
-        return Ok(false);
+        return false;
     }
-    let Some(defined) = homes.get(key) else {
-        return Ok(true);
-    };
     for hit in rows {
-        if !current.keeps(hit, None)? {
-            continue;
-        }
         for defined_in in defined {
             callers.insert((
                 hit.entry.path.clone(),
@@ -181,11 +144,11 @@ fn keep_rows(
                 (*defined_in).to_owned(),
             ));
             if callers.len() > MAX_CALLERS {
-                return Ok(false);
+                return false;
             }
         }
     }
-    Ok(true)
+    true
 }
 
 fn capped() -> Reached {

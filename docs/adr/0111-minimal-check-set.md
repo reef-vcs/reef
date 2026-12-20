@@ -1,6 +1,6 @@
 # 0111. Minimal check set: a passing check on a related tree stands for each target the diff cannot reach by path, declared dependency or recorded call; the symbol index only adds, and gates reuse
 
-- Status: accepted
+- Status: accepted (amended by [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md))
 - Date: 2026-12-08
 - Ticket: R3.18 ([brief](../dev-tickets/phase-3/R3.18-minimal-check-set.md))
 
