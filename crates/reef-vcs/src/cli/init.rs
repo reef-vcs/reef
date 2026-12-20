@@ -159,15 +159,15 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     let (registered, root) = if args.check || global.no_register {
         (None, find_root(&path)?)
     } else {
+        // Registering initializes jj, so `--local` fails first.
+        if args.local {
+            local_git(&canonical(&find_root(&path)?)?)?;
+        }
         let repo = register(global, out, &path).await?;
         let root = PathBuf::from(&repo.root);
         (Some(repo), root)
     };
-    let root = root.canonicalize().map_err(|source| CliError::Io {
-        op: "resolve",
-        path: root.clone(),
-        source,
-    })?;
+    let root = canonical(&root)?;
     let home = agents::Home::from_env(|name| std::env::var_os(name));
     if args.user && home.is_none() {
         return Err(CliError::Usage(
@@ -408,6 +408,14 @@ fn find_root(path: &Path) -> Result<PathBuf, CliError> {
         .find(|dir| dir.join(".jj").exists() || dir.join(".git").exists())
         .unwrap_or(path)
         .to_owned())
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, CliError> {
+    path.canonicalize().map_err(|source| CliError::Io {
+        op: "resolve",
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// `--check`: fails with the files `reef init` would write, and the `reef
