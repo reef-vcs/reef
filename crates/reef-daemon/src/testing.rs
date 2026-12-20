@@ -78,13 +78,20 @@ pub enum CreateHold {
     BeforeBase,
     /// After its row and lease are written.
     AfterRow,
+    /// In its base step, held past a caller that gives up, as a base
+    /// checkout already running goes on (#188, #592).
+    InBase,
 }
 
 /// What [`hold_creates`] holds, by [`CreateHold`].
-static HOLDS: [tokio::sync::RwLock<()>; 2] = [
+static HOLDS: [tokio::sync::RwLock<()>; 3] = [
+    tokio::sync::RwLock::const_new(()),
     tokio::sync::RwLock::const_new(()),
     tokio::sync::RwLock::const_new(()),
 ];
+
+/// Told when a create held in its base step has seen its caller give up.
+static CALLER_GONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 
 /// Holds every create at `at` while the guard lives, or until its caller
 /// stops waiting, so a test can drop the client there (#198). Nextest runs
@@ -101,6 +108,31 @@ pub(crate) async fn create_at(at: CreateHold, abandoned: &tokio_util::sync::Canc
     tokio::select! {
         _held = HOLDS[at as usize].read() => {}
         () = abandoned.cancelled() => {}
+    }
+}
+
+/// Waits until a create held in its base step ([`CreateHold::InBase`]) has
+/// seen its caller give up.
+pub async fn base_caller_gone() {
+    let _permit = CALLER_GONE
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Holds a create in its base step while a test holds
+/// [`CreateHold::InBase`]. Unlike [`create_at`], a caller that gives up
+/// does not end the hold: a base checkout already running goes on (#188,
+/// #592). Signals [`base_caller_gone`] when the caller gives up.
+pub(crate) async fn base_step(abandoned: &tokio_util::sync::CancellationToken) {
+    let hold = HOLDS[CreateHold::InBase as usize].read();
+    tokio::pin!(hold);
+    tokio::select! {
+        _held = &mut hold => {}
+        () = abandoned.cancelled() => {
+            CALLER_GONE.add_permits(1);
+            let _held = hold.await;
+        }
     }
 }
 

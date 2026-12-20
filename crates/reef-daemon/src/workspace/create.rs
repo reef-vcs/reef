@@ -196,6 +196,8 @@ impl Manager {
             return Err(ManagerError::Abandoned);
         }
         progress.phase("base", 1);
+        #[cfg(feature = "testing")]
+        crate::testing::base_step(&spec.abandoned).await;
 
         // 3.
         let (base, base_was_cached) = self.ensure_base(&handle, &resolved, &*backend).await?;
