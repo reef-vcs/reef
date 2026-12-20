@@ -2020,6 +2020,24 @@ mod tests {
         }
     }
 
+    /// #608 review: a daemon older than API revision 78 names no missing
+    /// store, so a store-missing workspace is sent to `ws inspect`, as
+    /// before #602.
+    #[test]
+    fn a_store_missing_mark_naming_no_store_blocks() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "inspect", "0123456789abcdef"],
+                "{step:?}: {hint}"
+            );
+        }
+    }
+
     #[test]
     fn missing_dependencies_name_the_install() {
         let temp = tempfile::tempdir().unwrap();
