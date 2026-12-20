@@ -274,6 +274,7 @@ async fn create_without_store_fails_unavailable() {
         advice.next[..6],
         ["reef", "store", "build", "deps", "--repo", repo.id.as_str()]
     );
+    assert!(advice.hint.contains("--require-stores"), "{}", advice.hint);
     let listed = daemon
         .client
         .list_workspaces(ListWorkspacesRequest {
@@ -875,6 +876,10 @@ async fn move_to_own_change_remounts_rebuilt_store() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
+    // `ws move` has `--skip-missing-stores` and no `--require-stores`.
+    let hint = error.advice().unwrap().hint;
+    assert!(hint.contains("--skip-missing-stores"), "{hint}");
+    assert!(!hint.contains("--require-stores"), "{hint}");
     let row = daemon
         .client
         .inspect_workspace(&repo.id, &ws.id, false)
