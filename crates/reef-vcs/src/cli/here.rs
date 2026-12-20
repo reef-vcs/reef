@@ -2042,6 +2042,38 @@ mod tests {
         }
     }
 
+    /// #608 review: on an overlay backend a move empties the workspace's
+    /// upper layer, ignored files with it, so the move that mounts a
+    /// built store is a sentence that says so, never `next`.
+    #[test]
+    fn on_overlay_the_mount_is_not_next() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        for backend in ["overlayfs", "fuse-overlayfs"] {
+            let mut ws = stepped(Step::Work, State::Draft, false);
+            ws.path = temp.path().display().to_string();
+            ws.backend = backend.into();
+            let alone = advise_with_disk(&ws, false, false, None);
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            ws.missing_stores = vec![MissingStore {
+                name: "deps".into(),
+                lockfile_hash: "ab".into(),
+                mount: "vendor/deps".into(),
+                commit_id: "c0ffee".into(),
+                built: true,
+            }];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(next, alone.1, "{backend}: {hint}");
+            assert!(
+                hint.contains(
+                    "`reef ws move 0123456789abcdef --change @` mounts it at vendor/deps"
+                ),
+                "{backend}: {hint}"
+            );
+            assert!(hint.contains("ignored files"), "{backend}: {hint}");
+        }
+    }
+
     #[test]
     fn missing_dependencies_name_the_install() {
         let temp = tempfile::tempdir().unwrap();
