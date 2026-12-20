@@ -293,6 +293,10 @@ tokens-check:
 formal *ARGS:
     formal/workspace-release/check.sh {{ARGS}}
 
+# Folds changelog.d/ fragments into CHANGELOG.md's Unreleased section (#603).
+changelog:
+    scripts/changelog-fold.sh
+
 # Every relative link in the repository's Markdown resolves (R1.24).
 doc-links:
     scripts/doc-links.sh
