@@ -295,8 +295,9 @@ pub struct CreateSpec {
     /// operations' `reef.remote-token`.
     pub remote: Option<reef_lib::jj::oplog::RemoteToken>,
     /// Cancelled when the caller stops waiting (#198): the create then
-    /// stops after its base step or before its row, and undoes what it made
-    /// ([`ManagerError::Abandoned`]).
+    /// stops at its next step boundary before its row, and undoes what it
+    /// made ([`ManagerError::Abandoned`]). A base checkout that has started
+    /// finishes for a retry.
     pub abandoned: CancellationToken,
 }
 

@@ -41,8 +41,8 @@
 //! A failure after step 4 unmounts the stores and tears the directory down;
 //! after step 5 also forgets the jj workspace and removes its state
 //! directory. Partial state never leaves a row behind. A create whose
-//! caller stopped waiting ([`CreateSpec::abandoned`]) stops after step 3 or
-//! step 6 the same way. From mounting the stores to the row, the create
+//! caller stopped waiting ([`CreateSpec::abandoned`]) stops before step 3,
+//! after it, after step 4 or after step 6 the same way. From mounting the stores to the row, the create
 //! holds the store manager's mount lock shared, so GC cannot remove a store
 //! it mounts before its entry counts it as in use.
 
@@ -191,6 +191,10 @@ impl Manager {
         timings.resolve_ms = lap.next();
         #[cfg(feature = "testing")]
         crate::testing::create_at(crate::testing::CreateHold::BeforeBase, &spec.abandoned).await;
+        // Before the base checkout, which may take minutes; nothing made yet.
+        if spec.abandoned.is_cancelled() {
+            return Err(ManagerError::Abandoned);
+        }
         progress.phase("base", 1);
 
         // 3.
@@ -212,6 +216,10 @@ impl Manager {
             .mount_planned(&resolved, &spec, &paths.root, &mut undo)
             .await?;
         timings.mount_ms = lap.next();
+        if spec.abandoned.is_cancelled() {
+            undo.run().await;
+            return Err(ManagerError::Abandoned);
+        }
         progress.phase("jj", 4);
 
         // 5.
