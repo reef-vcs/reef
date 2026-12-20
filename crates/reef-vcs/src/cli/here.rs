@@ -2001,6 +2001,39 @@ mod tests {
         assert_eq!(advise_with_disk(&ws, false, false, None), alone);
     }
 
+    /// #615: with two built missing stores and the agent's own copy at
+    /// one mount, `reef here` withholds advice only for that store: a
+    /// move mounts the other and leaves the copy alone.
+    #[test]
+    fn a_move_mounts_the_missing_stores_without_the_agents_own_copy() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        let store = |name: &str, mount: &str| MissingStore {
+            name: name.into(),
+            lockfile_hash: "ab".into(),
+            mount: mount.into(),
+            commit_id: "c0ffee".into(),
+            built: true,
+        };
+        let mut ws = stepped(Step::Work, State::Draft, false);
+        ws.path = temp.path().display().to_string();
+        ws.backend = "copy".into();
+        ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+        ws.missing_stores = vec![store("deps", "vendor/deps"), store("tools", "tools")];
+        std::fs::create_dir_all(temp.path().join("tools")).unwrap();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains("Store deps now has a build for this lockfile"),
+            "{hint}"
+        );
+        assert!(!hint.contains("tools"), "{hint}");
+    }
+
     /// #608 review: a store-missing workspace whose mounted store's
     /// lockfile changed is sent to `ws inspect`, as a
     /// `store-hash-mismatch` one is.
