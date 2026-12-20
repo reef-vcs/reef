@@ -115,18 +115,37 @@ jobs:
           # notes; a dry run checks them too.
           scripts/release-notes.sh "$version" >/dev/null
           # An unfolded fragment must never ship missing from the release
-          # notes. On a dry run, fire while the version's tag does not exist
-          # yet: an ordinary PR sits on a released version and may carry its
-          # own fragment, while a release PR has bumped the version and must
-          # fold first.
-          if [[ "$publish" == true ]] || ! git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+          # notes. On a dry run, run the checks when the version's tag does
+          # not exist yet: an ordinary PR sits on a released version and may
+          # carry its own fragment, while a release PR has bumped the version.
+          # A release PR must also leave nothing under Unreleased: folding
+          # after the rename would put entries above the version heading.
+          run_checks=false
+          if [[ "$publish" == true ]]; then
+            run_checks=true
+          else
+            rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || rc=$?
+            if [[ "$rc" -eq 2 ]]; then
+              run_checks=true
+            elif [[ "$rc" -ne 0 ]]; then
+              echo "::error::could not list origin's tags (git ls-remote exit $rc)"
+              exit 1
+            fi
+          fi
+          if [[ "$run_checks" == true ]]; then
+            fragments=""
             if [[ -d changelog.d ]]; then
               fragments=$(find changelog.d -maxdepth 1 -type f ! -name '.*' ! -name README.md | LC_ALL=C sort)
-              if [[ -n "$fragments" ]]; then
-                echo "::error::changelog.d/ still holds unfolded fragments; run just changelog:"
-                echo "$fragments"
-                exit 1
-              fi
+            fi
+            if [[ -n "$fragments" ]]; then
+              echo "::error::changelog.d/ still holds unfolded fragments; fold with just changelog before renaming ## [Unreleased] to the version:"
+              echo "$fragments"
+              exit 1
+            fi
+            if awk '/^## \[Unreleased\]$/{u=1;next} /^## /{u=0} u&&NF{f=1} END{exit !f}' CHANGELOG.md; then
+              echo "::error::CHANGELOG.md's Unreleased section has entries; fold with just changelog before renaming ## [Unreleased] to the version"
+              exit 1
             fi
           fi
           # The packages name this version and pin its tag (R2.25): a release
