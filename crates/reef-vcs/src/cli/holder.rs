@@ -418,7 +418,7 @@ fn open_log(
     if let Err(error) = lock(&file) {
         let _ = writeln!(
             &file,
-            "reef: warning: could not lock this log ({error}); GC removes it once its workspace ends"
+            "reef: warning: could not lock this log ({error}); GC may remove it before this follower exits"
         );
     }
     Ok((file, path))
