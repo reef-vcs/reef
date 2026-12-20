@@ -1179,14 +1179,29 @@ fn track(git: &Git, plan: &mut [FileAction]) -> Result<(), FileError> {
     Ok(())
 }
 
+/// The files in the repository that `plan` writes or keeps and git does
+/// not track, which `--local` lists in `info/exclude`: not that file
+/// itself.
+fn hidden<'a>(git: &'a Git, plan: &'a [FileAction]) -> impl Iterator<Item = &'a Path> {
+    plan.iter()
+        .filter(|file| !file.tracked && !matches!(file.action, Action::Skip(_)))
+        .filter(|file| file.path != git.exclude())
+        .map(|file| file.target.as_path())
+        .filter(|target| target.starts_with(git.top()))
+}
+
+/// The files `--local` lists in `info/exclude` that git shows anyway,
+/// because a `.gitignore` rule un-ignores them, each with that rule.
+pub(crate) fn shown(git: &Git, plan: &[FileAction]) -> Result<Vec<(PathBuf, String)>, FileError> {
+    git.shown(&hidden(git, plan).collect::<Vec<_>>())
+}
+
 /// Git's `info/exclude` with a line for each file in the repository that
 /// `plan` writes or keeps and git does not track, so that git shows none of
 /// them; lines already there are kept. None when there is no such file.
 fn exclude(git: &Git, plan: &[FileAction]) -> Result<Option<FileAction>, FileError> {
-    let lines: Vec<String> = plan
-        .iter()
-        .filter(|file| !file.tracked && !matches!(file.action, Action::Skip(_)))
-        .filter_map(|file| file.target.strip_prefix(git.top()).ok())
+    let lines: Vec<String> = hidden(git, plan)
+        .filter_map(|target| target.strip_prefix(git.top()).ok())
         .map(ignore_line)
         .collect();
     if lines.is_empty() {

@@ -91,7 +91,8 @@ pub(crate) struct InitJson {
     files: Vec<FileJson>,
     /// Set when `reef init` wrote files git tracks: committing them sets
     /// Reef up for everyone in the repository, and `next` for this user
-    /// only.
+    /// only. With `--local`, set when git still shows a file it wrote, and
+    /// why.
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
     /// `reef init --local`, with `hint`.
@@ -199,12 +200,17 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
         (git, false) => Scope::Shared(git.as_ref()),
     };
     let plan = agents::plan(&root, home.as_ref(), &harnesses, &guide, version, scope)?;
+    let mut shown = Vec::new();
     if args.check {
         check(&plan, &root, &args, global)?;
     } else {
         agents::apply(&plan)?;
+        if let Scope::Local { git, .. } = scope {
+            shown = agents::shown(git, &plan)?;
+        }
     }
     let (hint, next) = tracked_notice(&plan, &root, &args, global).unzip();
+    let hint = shown_notice(&shown, &root).or(hint);
     out.object(&InitJson {
         registered,
         files: plan.iter().map(|file| file_json(file, &root)).collect(),
@@ -212,7 +218,7 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
         next,
     })?;
     if !args.check && plan.iter().any(|file| file.contents.is_some()) {
-        out.note(if args.local {
+        out.note(if args.local && shown.is_empty() {
             "reef: files written, and git shows none of them"
         } else {
             "reef: files written, not committed"
@@ -267,6 +273,24 @@ fn tracked_notice(
     let mut next = rerun(args, global);
     next.push("--local".to_owned());
     Some((hint, next))
+}
+
+/// `--local`'s hint when git still shows files it wrote, which `shown`
+/// lists with the rule that un-ignores each.
+fn shown_notice(shown: &[(PathBuf, String)], root: &Path) -> Option<String> {
+    if shown.is_empty() {
+        return None;
+    }
+    let listed: Vec<String> = shown
+        .iter()
+        .map(|(path, why)| format!("{} ({why})", agents::display(path, root)))
+        .collect();
+    let them = if listed.len() == 1 { "it" } else { "them" };
+    Some(format!(
+        "git still shows {}: a .gitignore rule outranks info/exclude, so git and Reef's \
+         snapshots show {them}",
+        listed.join(", ")
+    ))
 }
 
 /// The harnesses `--agents` and `--user` name, or None for `auto`, which

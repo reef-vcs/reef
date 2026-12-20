@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -114,6 +114,64 @@ impl Git {
                     .any(|name| name.eq_ignore_ascii_case(relative))
             })
             .map(|(file, _)| file.to_owned())
+            .collect())
+    }
+
+    /// Which of `files` (absolute, under [`Git::top`] or not) git's ignore
+    /// rules leave showing, whether or not git tracks them, in one `git
+    /// check-ignore` run for them all: each with the rule that un-ignores
+    /// it as git reports it (`source:line: pattern`), or that none ignores
+    /// it.
+    pub(crate) fn shown(&self, files: &[&Path]) -> Result<Vec<(PathBuf, String)>, FileError> {
+        let under: Vec<&Path> = files
+            .iter()
+            .filter_map(|file| file.strip_prefix(&self.top).ok())
+            .collect();
+        if under.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = git(&self.top)
+            .args(["check-ignore", "-v", "-n", "--no-index", "-z", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        let mut input = Vec::new();
+        for path in &under {
+            input.extend_from_slice(path.as_os_str().as_bytes());
+            input.push(0);
+        }
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&input).map_err(failed)?;
+        }
+        let output = child.wait_with_output().map_err(failed)?;
+        // 1: none of them is ignored.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(failed(io::Error::other(format!(
+                "git check-ignore: {}",
+                stderr.trim()
+            ))));
+        }
+        let fields: Vec<&[u8]> = output.stdout.split(|&byte| byte == 0).collect();
+        Ok(fields
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter_map(|[source, line, pattern, path]| {
+                let why = match pattern.first() {
+                    None => "no rule ignores it".to_owned(),
+                    Some(b'!') => format!(
+                        "{}:{}: {}",
+                        String::from_utf8_lossy(source),
+                        String::from_utf8_lossy(line),
+                        String::from_utf8_lossy(pattern)
+                    ),
+                    Some(_) => return None,
+                };
+                Some((self.top.join(OsStr::from_bytes(path)), why))
+            })
             .collect())
     }
 }
