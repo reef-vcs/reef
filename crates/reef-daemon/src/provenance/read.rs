@@ -93,7 +93,7 @@ fn verified(envelope: &[u8], public_key: &[u8]) -> Option<Arc<Checked>> {
         return Some(checked);
     }
     #[cfg(any(test, feature = "testing"))]
-    SIGNATURE_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    record_signature_check(envelope);
     let checked = Arc::new(check(envelope, public_key).ok()?);
     VERIFIED
         .lock()
@@ -132,16 +132,33 @@ fn matches(stored: &StoredProvenance, checked: &Checked) -> bool {
         && row.recorded_at.0 == record.recorded_on_ms
 }
 
-/// Test hook: how many provenance signatures the process has checked.
+/// Test hook: how many provenance signatures the process has checked, by
+/// the BLAKE3 digest of the envelope's bytes.
 #[cfg(any(test, feature = "testing"))]
-static SIGNATURE_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SIGNATURE_CHECKS: LazyLock<Mutex<HashMap<[u8; 32], u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Test hook: how many provenance signatures the process has checked since
-/// it started.
+/// A test-only signature check of `envelope`.
+#[cfg(any(test, feature = "testing"))]
+fn record_signature_check(envelope: &[u8]) {
+    *SIGNATURE_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(fingerprint(envelope))
+        .or_insert(0) += 1;
+}
+
+/// Test hook: how many times the process has checked `envelope`'s
+/// signature since it started.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub fn signature_checks() -> u64 {
-    SIGNATURE_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+pub fn signature_checks(envelope: &[u8]) -> u64 {
+    SIGNATURE_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&fingerprint(envelope))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// `rows` read as the API's records; with `with_envelope`, each carries its
@@ -260,4 +277,41 @@ fn record_message(
     }
     message.identity = Some(identity);
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use reef_evidence::SigningKey;
+    use reef_evidence::provenance::{Context, Record, sign};
+
+    use super::verified;
+
+    fn record() -> Record {
+        Record {
+            commit_id: "a".repeat(40),
+            change_id: "b".repeat(32),
+            tree_id: Some("c".repeat(40)),
+            workspace: "d".repeat(16),
+            kind: "snapshot".to_owned(),
+            session: format!("ses_{}", "e".repeat(16)),
+            sequence: 1,
+            agent: Some("tester@host".to_owned()),
+            recorded_on_ms: 1_700_000_000_000,
+            context: Context::default(),
+        }
+    }
+
+    /// A cached verdict is keyed by the public key as well as the envelope:
+    /// the same envelope checked with another key is a miss.
+    #[test]
+    fn cached_verdict_is_keyed_by_the_public_key() {
+        let key_a = SigningKey::from_seed(&[1; 32]).unwrap();
+        let key_b = SigningKey::from_seed(&[2; 32]).unwrap();
+        let envelope = sign(&key_a, &record()).unwrap().to_bytes();
+        let key_a = key_a.public_key().spki();
+        let key_b = key_b.public_key().spki();
+        assert!(verified(&envelope, key_a).is_some());
+        assert!(verified(&envelope, key_b).is_none());
+        assert!(verified(&envelope, key_a).is_some());
+    }
 }

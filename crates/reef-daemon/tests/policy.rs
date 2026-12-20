@@ -351,7 +351,8 @@ async fn setup(daemon: &TestDaemon, repo: &SyntheticRepo) -> Setup {
 }
 
 /// A second evaluation of the same change verifies no provenance signature
-/// again: each record's signature is checked once and cached.
+/// again: each record's signature is checked once and cached. Counts are
+/// per envelope, so other tests' records in the same process do not count.
 #[tokio::test(flavor = "multi_thread")]
 async fn provenance_signatures_are_verified_once() {
     use reef_daemon::provenance::read::signature_checks;
@@ -361,34 +362,61 @@ async fn provenance_signatures_are_verified_once() {
     let Setup { change, .. } = setup(&daemon, &repo).await;
     let ws = workspace(client, &repo.id, &change.commit_id).await;
     let records = 4usize;
+    let mut commits = Vec::with_capacity(records);
     for i in 0..records {
         std::fs::write(
             Path::new(&ws.path).join("crates/a/src/note.rs"),
             format!("// {i}\n"),
         )
         .unwrap();
-        client.snapshot_workspace("", &ws.id, "").await.unwrap();
+        let snapshot = client.snapshot_workspace("", &ws.id, "").await.unwrap();
+        commits.push(snapshot.commit_id);
     }
     let own = change_at(client, &repo.id, &format!("{}@", ws_name(&ws))).await;
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let envelopes: Vec<Vec<u8>> = commits
+        .iter()
+        .map(|commit| {
+            daemon
+                .handle
+                .state()
+                .db
+                .provenance_by_commit(repo_id, commit)
+                .unwrap()
+                .unwrap()
+                .row
+                .envelope
+        })
+        .collect();
+    let counts = || -> Vec<u64> {
+        envelopes
+            .iter()
+            .map(|envelope| signature_checks(envelope))
+            .collect()
+    };
 
-    let before_first = signature_checks();
+    let before_first = counts();
     let first = evaluated(client, on(&repo.id, &own.commit_id)).await;
-    let first_checks = signature_checks() - before_first;
+    let after_first = counts();
     assert_eq!(input(&first).provenance.len(), records);
-    let expected = u64::try_from(records).unwrap();
-    assert!(
-        first_checks >= expected,
-        "the first evaluation checked {first_checks} signatures for {records} records"
-    );
+    for (at, (before, after)) in before_first.iter().zip(&after_first).enumerate() {
+        assert_eq!(
+            after - before,
+            1,
+            "the first evaluation checked record {at} {} times",
+            after - before
+        );
+    }
 
-    let before_second = signature_checks();
     let second = evaluated(client, on(&repo.id, &own.commit_id)).await;
-    let second_checks = signature_checks() - before_second;
+    let after_second = counts();
     assert_eq!(second.decision(), first.decision());
-    assert_eq!(
-        second_checks, 0,
-        "a second evaluation of the same change checked {second_checks} signatures again"
-    );
+    for (at, (first, second)) in after_first.iter().zip(&after_second).enumerate() {
+        assert_eq!(
+            second, first,
+            "a second evaluation of the same change checked record {at} again"
+        );
+    }
 }
 
 /// A policy whose only rule needs every provenance record to verify with a
