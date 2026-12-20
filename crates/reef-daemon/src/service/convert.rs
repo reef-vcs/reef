@@ -298,6 +298,8 @@ impl From<WorkspaceView<'_>> for v1::Workspace {
             base_move: None,
             workspaces_above: Vec::new(),
             workspaces_above_count: 0,
+            // Set by GetWorkspace for a store-missing workspace (#602).
+            missing_stores: Vec::new(),
         }
     }
 }
@@ -325,6 +327,7 @@ impl From<&MissingStore> for v1::MissingStore {
             lockfile_hash: store.key.lockfile_hash.clone(),
             mount: store.mount.clone(),
             commit_id: store.commit.to_string(),
+            built: store.built,
         }
     }
 }

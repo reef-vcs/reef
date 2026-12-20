@@ -1528,8 +1528,17 @@ async fn here_names_a_missing_store_and_its_build() {
         .collect();
     assert_eq!(
         next[..7],
-        ["reef", "store", "build", "deps", "--repo", &repo.id, "--rev"],
+        [
+            "reef", "store", "build", "deps", "--repo", &repo.id, "--rev"
+        ],
         "{here}"
+    );
+
+    let inspect = run(reef(&daemon), &["-o", "text", "ws", "inspect", id]).await;
+    assert!(
+        stdout(&inspect).contains("deps at vendor/deps (not mounted, no build)"),
+        "{}",
+        stdout(&inspect)
     );
 
     let mut build = next.clone();

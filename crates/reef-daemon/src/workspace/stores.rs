@@ -174,11 +174,59 @@ impl Manager {
                         key: target.key.clone(),
                         mount: target.mount.clone(),
                         commit: commit.clone(),
+                        built: false,
                     });
                 }
             }
         }
         Ok(plan)
+    }
+
+    /// The stores `entry`'s working-copy commit declares that it does not
+    /// have mounted, each with whether it has a sealed build now (#602).
+    /// Failures are logged; they mean none.
+    pub async fn unmounted_stores(&self, entry: &Arc<WorkspaceEntry>) -> Vec<MissingStore> {
+        let id = entry.paths.id;
+        let Ok(commit) = entry.record().commit_id.parse::<CommitIdHex>() else {
+            return Vec::new();
+        };
+        let at = commit.clone();
+        let read = entry
+            .repo
+            .call_async(move |head| {
+                async move {
+                    match head.repo.spec_at(&at).await? {
+                        Some(spec) => {
+                            store_targets(&head.repo, &spec.stores, TreeAt::Commit(&at)).await
+                        }
+                        None => Ok(Vec::new()),
+                    }
+                }
+                .boxed_local()
+            })
+            .await;
+        let targets = match read {
+            Ok(Ok(targets)) => targets,
+            Ok(Err(error)) => {
+                tracing::warn!(workspace_id = %id, error = %ErrorChain(&error), "cannot read the workspace's stores");
+                return Vec::new();
+            }
+            Err(error) => {
+                tracing::warn!(workspace_id = %id, error = %ErrorChain(&error), "cannot read the workspace's stores");
+                return Vec::new();
+            }
+        };
+        let mounted = entry.stores();
+        targets
+            .into_iter()
+            .filter(|target| !mounted.iter().any(|store| store.mount == target.mount))
+            .map(|target| MissingStore {
+                built: matches!(self.stores.sealed(&target.key, &target.mount), Ok(Some(_))),
+                key: target.key,
+                mount: target.mount,
+                commit: commit.clone(),
+            })
+            .collect()
     }
 
     /// Mounts the planned stores into the materialized workspace at

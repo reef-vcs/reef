@@ -33,8 +33,8 @@ use super::written_operation;
 use crate::daemon::AppState;
 use crate::error::status;
 use crate::model::{
-    LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceId, WorkspaceRecord,
-    WorkspaceState,
+    Attention, LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceId,
+    WorkspaceRecord, WorkspaceState,
 };
 use crate::snapshot::{SnapshotKind, index};
 use crate::workspace::{CreateSpec, ManagerError, MissingStores, ReleaseSpec, Start};
@@ -781,6 +781,18 @@ impl WorkspaceService for WorkspacesService {
                 crate::base_moves::above(&self.state, &inspected.record, None).await;
             workspace.workspaces_above = above;
             workspace.workspaces_above_count = count;
+            // #602: which stores, for `reef here`'s build and move.
+            if inspected.record.state == WorkspaceState::Active
+                && inspected.record.attention == Some(Attention::StoreMissing)
+                && let Some(entry) = manager.entry(inspected.record.id)
+            {
+                workspace.missing_stores = manager
+                    .unmounted_stores(&entry)
+                    .await
+                    .iter()
+                    .map(v1::MissingStore::from)
+                    .collect();
+            }
         }
         Ok(Response::new(GetWorkspaceResponse {
             workspace: workspace.pop(),

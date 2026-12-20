@@ -340,6 +340,69 @@ async fn create_unspecified_skips_a_missing_store() {
     );
 }
 
+/// #602: a store-missing workspace's read names the store it lacks, from
+/// its working-copy commit, and whether it has a build yet; a move that
+/// mounts it leaves none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_missing_workspace_names_the_store() {
+    let (daemon, repo) = fixture().await;
+    let ws = create(&daemon, &repo, MissingStores::Skip).await.unwrap();
+    let read = |ws: &Workspace| {
+        let (client, repo, id) = (&daemon.client, repo.id.clone(), ws.id.clone());
+        async move {
+            client
+                .inspect_workspace(&repo, &id, false)
+                .await
+                .unwrap()
+                .workspace
+                .unwrap()
+        }
+    };
+    let row = read(&ws).await;
+    assert_eq!(row.attention(), Attention::StoreMissing);
+    let [missing] = &row.missing_stores[..] else {
+        panic!("one store missing: {:?}", row.missing_stores);
+    };
+    assert_eq!(missing.name, "deps");
+    assert_eq!(missing.mount, "vendor/deps");
+    assert_eq!(missing.lockfile_hash, key_hash());
+    assert_eq!(missing.commit_id, row.commit_id);
+    assert!(!missing.built);
+
+    let mut stream = daemon
+        .client
+        .build_store(
+            &repo.id,
+            "deps",
+            &missing.commit_id,
+            Duration::from_mins(5),
+            false,
+        )
+        .await
+        .unwrap();
+    while stream.message().await.unwrap().is_some() {}
+    let row = read(&ws).await;
+    assert!(row.missing_stores[0].built, "{:?}", row.missing_stores);
+
+    let moved = daemon
+        .client
+        .move_workspace(v1::MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            target: Some(v1::move_workspace_request::Target::Change(
+                ws.change_id.clone(),
+            )),
+            ..v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(moved.attention(), Attention::Unspecified);
+    let row = read(&ws).await;
+    assert!(row.missing_stores.is_empty(), "{:?}", row.missing_stores);
+}
+
 // 3
 #[tokio::test(flavor = "multi_thread")]
 async fn build_seals_and_lists() {
