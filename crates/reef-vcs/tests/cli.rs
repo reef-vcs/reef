@@ -1462,13 +1462,15 @@ async fn a_mounted_store_is_named_read_only() {
     assert!(note.contains(&format!("reef: {named}")), "{note}");
     // A plain `ws run` releases its workspace on exit, so its way out runs
     // inside the next run, relative to the workspace root, not at a path
-    // that is gone.
+    // that is gone. This store's build reads `$REEF_STORE_DIR`, which only
+    // the daemon sets, so the note names no install to paste.
     if symlink {
         assert!(
-            note.contains("`reef ws run -- sh -c 'rm vendor/deps && npm ci'`"),
+            note.contains("remove the link with `rm vendor/deps` and run the store's install in the same `reef ws run`."),
             "{note}"
         );
         assert!(!note.contains("`rm /"), "{note}");
+        assert!(!note.contains("npm ci'"), "{note}");
     }
 
     let path = PathBuf::from(ws["path"].as_str().unwrap());
@@ -1486,6 +1488,60 @@ async fn a_mounted_store_is_named_read_only() {
         let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
         let hint = here["hint"].as_str().unwrap();
         assert!(!hint.contains("read-only store"), "{hint}");
+    }
+}
+
+/// #278: `ws run`'s in-run way out installs with each store's own `build`
+/// from `reef.toml`, run from the workspace root as the daemon runs it, so a
+/// store mounted below the root or built by something other than npm gets
+/// its own command.
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_run_names_each_stores_own_build() {
+    let (daemon, repo) = with_repo().await;
+    let spec = "[[store]]\nname = \"web\"\nlockfile = \"web/package-lock.json\"\nmount = \"web/node_modules\"\nbuild = [\"mkdir\", \"-p\", \"web/node_modules/pkg\"]\n\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"tools\"\nbuild = [\"mkdir\", \"-p\", \"tools/bin\"]\n";
+    std::fs::create_dir(repo.root.join("web")).unwrap();
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", spec),
+            ("web/package-lock.json", "{}\n"),
+            ("tools.lock", "v1\n"),
+        ],
+    )
+    .await;
+    for store in ["web", "tools"] {
+        json(
+            &run(
+                reef(&daemon),
+                &["store", "build", store, "--repo", &repo.id],
+            )
+            .await,
+        );
+    }
+
+    let output = run(
+        reef(&daemon),
+        &["ws", "run", "--repo", &repo.id, "--", "true"],
+    )
+    .await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(
+        note.contains("reef: web/node_modules is the read-only store web"),
+        "{note}"
+    );
+    if note.contains("fails with EACCES") {
+        assert!(
+            note.contains(
+                "`reef ws run -- sh -c 'rm web/node_modules && mkdir -p web/node_modules/pkg'`"
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains("`reef ws run -- sh -c 'rm tools && mkdir -p tools/bin'`"),
+            "{note}"
+        );
+        assert!(!note.contains("npm"), "{note}");
     }
 }
 
