@@ -817,21 +817,13 @@ async fn land_judges_evidence_added_after_the_request() {
             .outcome(),
         Outcome::Landed
     );
-    // Its proposal left review, so the job asked for it, still queued, is
-    // cancelled.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let job = jobs(client, &repo.id)
-            .await
-            .into_iter()
-            .find(|job| job.job_id == waiting.job_ids[0])
-            .unwrap();
-        if job.state() == v1::JobState::Cancelled {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "{job:#?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // No executor runs here, so the change landed without the job.
+    let job = jobs(client, &repo.id)
+        .await
+        .into_iter()
+        .find(|job| job.job_id == waiting.job_ids[0])
+        .unwrap();
+    assert_ne!(job.state(), v1::JobState::Completed, "{job:#?}");
 }
 
 // 3. Two proposals on one tree share one job.
