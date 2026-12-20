@@ -295,8 +295,8 @@ pub struct CreateSpec {
     /// operations' `reef.remote-token`.
     pub remote: Option<reef_lib::jj::oplog::RemoteToken>,
     /// Cancelled when the caller stops waiting (#198): the create then
-    /// stops before its next long step, or before its row, and undoes
-    /// what it made ([`ManagerError::Abandoned`]).
+    /// stops after its base step or before its row, and undoes what it made
+    /// ([`ManagerError::Abandoned`]).
     pub abandoned: CancellationToken,
 }
 
@@ -450,7 +450,7 @@ pub enum ManagerError {
     #[error(transparent)]
     Db(#[from] DbError),
     /// The create's caller stopped waiting before its row was written
-    /// ([`CreateSpec::abandoned`]); nothing is left of it.
+    /// ([`CreateSpec::abandoned`]); what it made is undone.
     #[error("the create was abandoned: its caller stopped waiting")]
     Abandoned,
     /// A backend failed.

@@ -404,10 +404,10 @@ async fn attach_provenance(state: &AppState, workspaces: &mut [Workspace]) -> Re
 
 impl WorkspacesService {
     /// `CreateWorkspace`, on the task [`WorkspaceService::create_workspace`]
-    /// spawns; `abandoned` is cancelled when the client stops waiting.
-    #[allow(
+    /// spawns.
+    #[expect(
         clippy::too_many_lines,
-        reason = "the handler's body, moved unchanged onto its task (#198); async_trait hid its length"
+        reason = "the create, its provenance session and its response, in order"
     )]
     async fn create(
         &self,
@@ -580,12 +580,11 @@ impl WorkspacesService {
 
 #[tonic::async_trait]
 impl WorkspaceService for WorkspacesService {
-    /// Runs the create on a task of its own (#198). hyper drops this future
+    /// Runs the create on a task of its own (#198): hyper drops this future
     /// when the client resets the stream, which would stop the create at
-    /// its next await and leave a directory, a jj workspace or a leased
-    /// workspace nobody holds. Dropping it cancels `abandoned` instead: the
-    /// create stops at its next checkpoint and undoes what it made, and one
-    /// that finished is released, since the client never learns its id.
+    /// any await and leave what it made. Dropping it cancels the create's
+    /// [`CreateSpec::abandoned`] instead, and a create that finished anyway
+    /// is released.
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn create_workspace(
         &self,

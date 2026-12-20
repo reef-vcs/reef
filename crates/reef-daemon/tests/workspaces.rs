@@ -1718,9 +1718,14 @@ async fn create_reports_timings() {
     }
 }
 
+/// How long the abandoned-create tests wait for a phase, a row, an ended
+/// entry or the cleanup: a cold `Medium` base took over 30 s on a loaded
+/// laptop.
+const ABANDON_BOUND: Duration = Duration::from_secs(120);
+
 /// Starts a create of `request` and drops it, as a client that gives up
-/// does, once its progress entry reaches `phase` (R2.10). The daemon must
-/// publish progress at once (`presence.progress_after` zero). Returns the
+/// does, once its progress entry reaches `phase` (R2.10), on a daemon that
+/// publishes progress at once (`presence.progress_after` zero). Returns the
 /// id of the workspace being created and the subscription, which goes on
 /// to see the entry end.
 async fn drop_create_at(
@@ -1729,6 +1734,7 @@ async fn drop_create_at(
     request: CreateWorkspaceRequest,
     phase: &str,
 ) -> (String, tonic::Streaming<v1::SubscribePresenceResponse>) {
+    assert!(daemon.config.presence.progress_after.is_zero());
     let client = &daemon.client;
     let mut stream = client
         .subscribe_presence(v1::SubscribePresenceRequest {
@@ -1739,7 +1745,7 @@ async fn drop_create_at(
         .await
         .unwrap();
     let mut abandoned = Box::pin(client.create_workspace(request));
-    let id = tokio::time::timeout(Duration::from_secs(30), async {
+    let id = tokio::time::timeout(ABANDON_BOUND, async {
         loop {
             tokio::select! {
                 result = &mut abandoned => {
@@ -1767,7 +1773,7 @@ async fn drop_create_at(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no {phase} phase within 30 s"));
+    .unwrap_or_else(|_| panic!("no {phase} phase within {ABANDON_BOUND:?}"));
     drop(abandoned);
     (id, stream)
 }
@@ -1803,10 +1809,10 @@ async fn left_by_create(daemon: &TestDaemon, repo: &SyntheticRepo, id: &str) -> 
     left
 }
 
-/// Waits up to 30 s for a create of `id` whose client gave up to leave
-/// nothing behind (#198), with no daemon restart.
+/// Waits up to [`ABANDON_BOUND`] for a create of `id` whose client gave up
+/// to leave nothing behind (#198), with no daemon restart.
 async fn assert_create_leaves_nothing(daemon: &TestDaemon, repo: &SyntheticRepo, id: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + ABANDON_BOUND;
     loop {
         let left = left_by_create(daemon, repo, id).await;
         if left.is_empty() {
@@ -1814,7 +1820,7 @@ async fn assert_create_leaves_nothing(daemon: &TestDaemon, repo: &SyntheticRepo,
         }
         assert!(
             Instant::now() < deadline,
-            "30 s after its client gave up, create {id} left {left:?}"
+            "{ABANDON_BOUND:?} after its client gave up, create {id} left {left:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1857,7 +1863,7 @@ async fn abandoned_create_leaves_its_base() {
     // Dropped once its entry says it is building the base, which goes on;
     // the entry ends when the create stops after it.
     let (id, mut stream) = drop_create_at(&daemon, &repo, request(&repo, None), "base").await;
-    wait_for_ended(&mut stream, Duration::from_secs(60)).await;
+    wait_for_ended(&mut stream, ABANDON_BOUND).await;
 
     // The retry waits for the running checkout, or finds it done.
     let retry = client.create_workspace(request(&repo, None)).await.unwrap();
@@ -1881,9 +1887,8 @@ async fn create_dropped_while_copying_leaves_nothing() {
     .await;
     let (id, mut stream) =
         drop_create_at(&daemon, &repo, request(&repo, None), "materialize").await;
-    wait_for_ended(&mut stream, Duration::from_secs(30)).await;
+    wait_for_ended(&mut stream, ABANDON_BOUND).await;
     assert_create_leaves_nothing(&daemon, &repo, &id).await;
-    // Undone before its row: none was written.
     let all = all_workspaces(&daemon).await;
     assert!(all.is_empty(), "{all:?}");
 }
@@ -1897,7 +1902,7 @@ async fn create_dropped_after_its_row_leaves_no_active_workspace() {
     let (daemon, repo) = fixture().await;
     let hold = reef_daemon::testing::hold_creates_after_row().await;
     let mut abandoned = Box::pin(daemon.client.create_workspace(request(&repo, None)));
-    let id = tokio::time::timeout(Duration::from_secs(30), async {
+    let id = tokio::time::timeout(ABANDON_BOUND, async {
         loop {
             tokio::select! {
                 result = &mut abandoned => panic!("the create finished while held: {result:?}"),
@@ -1910,11 +1915,10 @@ async fn create_dropped_after_its_row_leaves_no_active_workspace() {
         }
     })
     .await
-    .expect("no row within 30 s");
+    .expect("no row within the bound");
     drop(abandoned);
     assert_create_leaves_nothing(&daemon, &repo, &id).await;
     drop(hold);
-    // Released, since its row was written.
     let all = all_workspaces(&daemon).await;
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].state(), v1::WorkspaceState::Released, "{all:?}");

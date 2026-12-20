@@ -41,12 +41,10 @@
 //! A failure after step 4 unmounts the stores and tears the directory down;
 //! after step 5 also forgets the jj workspace and removes its state
 //! directory. Partial state never leaves a row behind. A create whose
-//! caller stopped waiting ([`CreateSpec::abandoned`], #198) stops after
-//! step 3 or step 6 the same way; `CreateWorkspace` runs it on a task of
-//! its own, so it gets there whether or not the client is still connected.
-//! From mounting the stores to the row, the create holds the store
-//! manager's mount lock shared, so GC cannot remove a store it mounts
-//! before its entry counts it as in use.
+//! caller stopped waiting ([`CreateSpec::abandoned`]) stops after step 3 or
+//! step 6 the same way. From mounting the stores to the row, the create
+//! holds the store manager's mount lock shared, so GC cannot remove a store
+//! it mounts before its entry counts it as in use.
 
 use std::cell::Cell;
 use std::io;
@@ -196,8 +194,8 @@ impl Manager {
         // 3.
         let (base, base_was_cached) = self.ensure_base(&handle, &resolved, &*backend).await?;
         timings.base_ms = lap.next();
-        // The base stays cached for a retry; the copy backend's step 4
-        // copies the whole tree, which nobody would use (#198).
+        // After the base, which a retry uses; before step 4, which on the
+        // copy backend copies the whole tree.
         if spec.abandoned.is_cancelled() {
             return Err(ManagerError::Abandoned);
         }
