@@ -961,13 +961,14 @@ pub(crate) struct FileError {
 }
 
 /// What writing `harnesses` under `root` (canonical) for `scope` does to
-/// each file, in the order given. Reads files and writes nothing. `home` is where the user-level files go; a
-/// harness that needs it is skipped without one. In [`Scope::Local`] each
-/// harness is its [`Harness::local`], git is asked (once) which files it
-/// tracks, a tracked file is never written, and
-/// git's `info/exclude`, listing the rest, comes last when there is any;
-/// unless the agents were named, a user-level file that replaces a
-/// repository one is skipped when its agent's home directory is missing.
+/// each file, in the order given. Reads files and writes nothing. `home` is
+/// where the user-level files go; a harness that needs it is skipped
+/// without one. In [`Scope::Local`] each harness is its [`Harness::local`],
+/// git is asked (once) which files it tracks, a tracked file is never
+/// written, and git's `info/exclude`, listing the rest, comes last when
+/// there is any; unless the agents were named, a user-level file that
+/// replaces a repository one is skipped when its agent's home directory is
+/// missing.
 pub(crate) fn plan(
     root: &Path,
     home: Option<&Home>,
