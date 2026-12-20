@@ -1098,6 +1098,44 @@ async fn move_keeps_the_workspace_s_own_directory_and_mounts_the_rest() {
     assert!(std::fs::symlink_metadata(&own).unwrap().is_symlink());
 }
 
+// A store link the move could not take out is the daemon's, not the
+// workspace's own files: the store is missing, as before #600.
+#[tokio::test(flavor = "multi_thread")]
+async fn move_marks_a_store_it_cannot_unmount_missing() {
+    if is_root() {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    let (daemon, repo) = fixture().await;
+    build(&daemon, &repo).await;
+    let ws = create_ok(&daemon, &repo).await;
+    let vendor = Path::new(&ws.path).join("vendor");
+    std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let moved = daemon
+        .client
+        .move_workspace(v1::MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            target: Some(v1::move_workspace_request::Target::Change(
+                ws.change_id.clone(),
+            )),
+            ..v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if moved.backend() == Backend::FuseOverlayfs {
+        // The move starts on a new upper layer, which drops the link.
+        assert_eq!(moved.stores.len(), 1, "{:?}", moved.stores);
+        return;
+    }
+    assert_eq!(moved.attention(), Attention::StoreMissing);
+    assert!(moved.stores.is_empty(), "{:?}", moved.stores);
+}
+
 // A package manager that deletes its output directory first (`npm ci`
 // removes `node_modules`) replaces the build's link into the store with a
 // directory of its own; that directory is what gets sealed.
