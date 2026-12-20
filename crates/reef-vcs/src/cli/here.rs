@@ -288,23 +288,24 @@ fn advise_with_disk(
     let Some(missing) = missing_store(ws).or_else(|| missing_install(ws)) else {
         return advice();
     };
-    match ws.step.as_deref() {
-        None | Some("work" | "unknown") => (missing.lead, missing.next),
-        Some("describe" | "propose" | "revise") => {
+    match (ws.step.as_deref(), missing.lead) {
+        (None | Some("work" | "unknown"), Some(lead)) => lead,
+        (None | Some("work" | "unknown" | "describe" | "propose" | "revise"), _) => {
             let (hint, next) = advice();
             (format!("{hint} {}", missing.sentence), next)
         }
-        Some(_) => advice(),
+        (Some(_), _) => advice(),
     }
 }
 
-/// What a workspace without its dependencies is told: `lead` and `next`
-/// while its change is being worked on, `sentence` after the step's hint
-/// where the change may still be built.
+/// What a workspace without its dependencies is told. While its change
+/// is being worked on: `lead`, a hint and the `next` that acts on it, or
+/// `sentence` after the step's hint when that command should not run
+/// unread. Where the change may still be built: `sentence` after the
+/// step's hint.
 struct Dependencies {
-    lead: String,
+    lead: Option<(String, Vec<String>)>,
     sentence: String,
-    next: Vec<String>,
 }
 
 /// #602: the build of the stores a `store-missing` workspace lacks, else
@@ -322,9 +323,8 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     if let Some((hint, next)) = missing_stores_advice(&unbuilt, &ws.id, &ws.repo_id) {
         let sentence = format!("{hint} `{}` builds {}.", shell_line(&next), unbuilt[0].name);
         return Some(Dependencies {
-            lead: hint,
+            lead: Some((hint, next)),
             sentence,
-            next,
         });
     }
     if built.is_empty() {
@@ -346,10 +346,19 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         shell_line(&next),
         mounts.join(", ")
     );
+    // The overlay backends' `swap_base` empties the upper layer.
+    if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
+        return Some(Dependencies {
+            lead: None,
+            sentence: format!(
+                "{hint} On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+                ws.backend
+            ),
+        });
+    }
     Some(Dependencies {
-        lead: hint.clone(),
+        lead: Some((hint.clone(), next)),
         sentence: hint,
-        next,
     })
 }
 
@@ -510,11 +519,13 @@ fn missing_install(ws: &Workspace) -> Option<Dependencies> {
     };
     let missing = format!("{place} has {lockfile} but no {installed}");
     Some(Dependencies {
-        lead: format!(
-            "{missing}: each workspace installs its own. Install them, or declare a shared store in reef.toml (`reef store --help`)."
-        ),
         sentence: format!("{missing}; to build here, run `{}`.", shell_line(&next)),
-        next,
+        lead: Some((
+            format!(
+                "{missing}: each workspace installs its own. Install them, or declare a shared store in reef.toml (`reef store --help`)."
+            ),
+            next,
+        )),
     })
 }
 
