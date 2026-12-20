@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt as _, TryStreamExt as _};
-use jj_lib::backend::{BackendError, ChangeId, CommitId, MergedTreeValue, TreeId};
+use jj_lib::backend::{BackendError, ChangeId, CommitId, MergedTreeValue, Timestamp, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::fsmonitor::FsmonitorSettings;
@@ -2333,20 +2333,95 @@ pub async fn moved_by_reef(
 /// with no edits since, then checks the view's commit out; otherwise it
 /// diverges and keeps the files in a new commit. A write asks before it
 /// acts on the view's commit (#569).
+///
+/// `known` is what an earlier call for the workspace found, and is left
+/// as what this one found. When it is about `from`, only the operations
+/// since it are read, not every operation since `from` (#582).
 pub async fn holds_snapshot(
     repo: &ReadonlyRepo,
     workspace: &str,
     from: &CommitIdHex,
+    known: &mut Option<CameFrom>,
 ) -> Result<bool, SnapshotError> {
     let name = WorkspaceName::new(workspace);
     let from = commit_by_hex(repo, from).await?;
-    if let Some(now) = repo.view().get_wc_commit_id(name) {
-        let now = repo.store().get_commit_async(now).await?;
-        if now.tree_ids() == from.tree_ids() {
-            return Ok(true);
+    let Some(now) = repo.view().get_wc_commit_id(name) else {
+        return Ok(false);
+    };
+    let tree = repo.store().get_commit_async(now).await?;
+    if tree.tree_ids() == from.tree_ids() {
+        return Ok(true);
+    }
+    let earlier = known.take().filter(|known| &known.from == from.id());
+    *known = match earlier {
+        Some(earlier) => earlier.confirm_at_head(repo, name).await?,
+        None => None,
+    };
+    if known.is_none() && came_from(repo, name, from.id()).await? {
+        *known = Some(CameFrom::at(repo, from.id().clone(), now.clone()));
+    }
+    Ok(known.is_some())
+}
+
+/// What [`holds_snapshot`] read from the operation log: at operation
+/// `op`, which ended at `ended`, the view's commit for the workspace, `to`,
+/// came from `from`.
+#[derive(Clone, Debug)]
+pub struct CameFrom {
+    from: CommitId,
+    op: OperationId,
+    ended: Timestamp,
+    to: CommitId,
+}
+
+impl CameFrom {
+    fn at(repo: &ReadonlyRepo, from: CommitId, to: CommitId) -> Self {
+        let op = repo.operation();
+        Self {
+            from,
+            op: op.id().clone(),
+            ended: op.metadata().time.end,
+            to,
         }
     }
-    came_from(repo, name, from.id()).await
+
+    async fn confirm_at_head(
+        self,
+        repo: &ReadonlyRepo,
+        name: &WorkspaceName,
+    ) -> Result<Option<Self>, SnapshotError> {
+        let mut line = Vec::new();
+        let mut op = repo.operation().clone();
+        while op.id() != &self.op {
+            let [parent] = op.parent_ids() else {
+                return Ok(None);
+            };
+            // One that ended first is not after `self.op`: the log was
+            // rewritten, or a clock went back.
+            if op.metadata().time.end < self.ended {
+                return Ok(None);
+            }
+            let Some(parent) = kept(repo.loader().load_operation(parent).await)? else {
+                return Ok(None);
+            };
+            line.push(op);
+            op = parent;
+        }
+        let mut was = self.to;
+        for op in line.iter().rev() {
+            let Some(now) = op.view().await?.get_wc_commit_id(name).cloned() else {
+                return Ok(None);
+            };
+            if now == was {
+                continue;
+            }
+            if !(reef_decided(op) || rewrote(repo, &[op], &was, &now).await?) {
+                return Ok(None);
+            }
+            was = now;
+        }
+        Ok(Some(Self::at(repo, self.from, was)))
+    }
 }
 
 /// Whether workspace `mover`'s working-copy commit after `op` is in the

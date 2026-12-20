@@ -1905,6 +1905,83 @@ async fn a_comment_naming_its_commit_on_a_workspace_moved_back_is_anchored_there
     assert_eq!(written.commit_id, first);
 }
 
+async fn evaluate(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+    commit: &str,
+) -> Result<reef_api::v1::EvaluatePolicyResponse, reef_daemon::client::ClientError> {
+    daemon
+        .client
+        .evaluate_policy(reef_api::v1::EvaluatePolicyRequest {
+            repo: repo.id.clone(),
+            revision: commit.to_owned(),
+            stack: true,
+            skip_snapshot: true,
+            ..reef_api::v1::EvaluatePolicyRequest::default()
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_reads_on_from_the_last_one_refuses_another_clients_move() {
+    let (daemon, repo) = fixture().await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let a = create(&daemon, &repo, None).await;
+    let _hold_a = scheduler.pause(id_of(&a));
+    write(&a, "first.txt", "first\n");
+    let first = daemon
+        .client
+        .snapshot_workspace(&repo.id, &a.id, "")
+        .await
+        .unwrap();
+    let start = create_workspace_request::Start::Change(a.change_id.clone());
+    let b = create(&daemon, &repo, Some(start)).await;
+    let _hold_b = scheduler.pause(id_of(&b));
+    assert_eq!(b.commit_id, first.commit_id);
+    let [below] = parents_of(&repo.root, &b.commit_id)
+        .await
+        .try_into()
+        .unwrap();
+    let main = CommitId::try_from_hex(&below).unwrap();
+    another_client(&repo, "point main below the change", move |repo| {
+        let target = jj_lib::op_store::RefTarget::normal(main);
+        repo.set_local_bookmark_target(jj_lib::ref_name::RefName::new("main"), target);
+    })
+    .await;
+    for n in 0..3 {
+        write(&a, &format!("from-a-{n}.txt"), "a\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &a.id, "")
+            .await
+            .unwrap();
+        evaluate(&daemon, &repo, &snapshot.commit_id)
+            .await
+            .unwrap_or_else(|error| panic!("snapshot {n} of a: {error:?}"));
+    }
+
+    let name = format!("reef-{}", b.id);
+    let checked_out = jj_lib::ref_name::WorkspaceNameBuf::from(name.as_str());
+    another_client(&repo, "check out main", move |repo| {
+        let main = commit_of(repo, &below);
+        pollster::block_on(repo.check_out(checked_out, &main)).unwrap();
+    })
+    .await;
+    let moved = reef_lib::jj::view_wc_commit(open(&repo.root).await.head(), &name).unwrap();
+    assert!(!tree_has(&repo.root, moved.as_str(), "first.txt").await);
+
+    let error = evaluate(&daemon, &repo, moved.as_str()).await.unwrap_err();
+    let reef_daemon::client::ClientError::Rpc {
+        reason, metadata, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(reason, "WORKING_COPY_MOVED", "{error:?}");
+    assert_eq!(metadata.get("workspace_id"), Some(&b.id));
+    assert_eq!(metadata.get("commit_id"), Some(&moved.to_string()));
+}
+
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,
 /// are on disk and in its commit, which is marked divergent.
 async fn assert_keeps(daemon: &TestDaemon, repo: &SyntheticRepo, ws: &Workspace, more: &[&str]) {

@@ -12,18 +12,37 @@
 //! the view's commit after a move of the second kind would act on a commit
 //! without the workspace's files.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use reef_lib::error::ErrorChain;
 use reef_lib::jj::rewrite::RewriteError;
+use reef_lib::jj::snapshot::CameFrom;
 use reef_lib::jj::{CommitIdHex, OpMeta, ReadonlyRepo};
 
 use super::create::refresh_for_resolve;
-use super::{Manager, ManagerError};
-use crate::model::{RepoId, WorkspaceId, WorkspaceState};
+use super::{Manager, ManagerError, WorkspaceEntry};
+use crate::model::{RepoId, WorkspaceState};
 use crate::repo::RepoHead;
+
+/// What the last write's check of a workspace found about the view moving
+/// it off its row's commit, so the next check reads only the operations
+/// since (#582).
+#[derive(Default)]
+pub struct LastCheck(Mutex<Option<CameFrom>>);
+
+impl LastCheck {
+    fn take(&self) -> Option<CameFrom> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn set(&self, found: Option<CameFrom>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = found;
+    }
+}
 
 /// The commit each active workspace of one repository last snapshotted, as
 /// its row says.
-pub(crate) struct LastSnapshots(Vec<(WorkspaceId, CommitIdHex)>);
+pub(crate) struct LastSnapshots(Vec<(Arc<WorkspaceEntry>, CommitIdHex)>);
 
 impl Manager {
     /// The rows now. Read them before the reload a write resolves at: a row
@@ -38,7 +57,7 @@ impl Manager {
                 let record = entry.record();
                 let active = record.repo_id == repo && record.state == WorkspaceState::Active;
                 let commit = record.commit_id.parse().ok()?;
-                active.then_some((record.id, commit))
+                active.then(|| (Arc::clone(entry), commit))
             })
             .collect();
         LastSnapshots(rows)
@@ -68,13 +87,15 @@ impl LastSnapshots {
         repo: &ReadonlyRepo,
         commit: &CommitIdHex,
     ) -> Result<(), RewriteError> {
-        for (id, last) in &self.0 {
+        for (entry, last) in &self.0 {
+            let id = entry.paths.id;
             let name = id.jj_workspace_name();
             if last == commit || reef_lib::jj::view_wc_commit(repo, &name).as_ref() != Some(commit)
             {
                 continue;
             }
-            let holds = reef_lib::jj::snapshot::holds_snapshot(repo, &name, last)
+            let mut known = entry.last_check.take();
+            let holds = reef_lib::jj::snapshot::holds_snapshot(repo, &name, last, &mut known)
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(
@@ -84,6 +105,7 @@ impl LastSnapshots {
                     );
                 })
                 .unwrap_or(false);
+            entry.last_check.set(known);
             if !holds {
                 return Err(RewriteError::WorkingCopyMoved {
                     workspace: id.as_hex(),
