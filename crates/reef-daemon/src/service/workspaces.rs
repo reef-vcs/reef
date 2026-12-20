@@ -412,10 +412,10 @@ impl WorkspacesService {
     async fn create(
         &self,
         request: Request<CreateWorkspaceRequest>,
+        agent: Option<String>,
         abandoned: CancellationToken,
     ) -> Result<(WorkspaceId, CreateWorkspaceResponse), Status> {
         let arrived = std::time::Instant::now();
-        let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
         let channel = super::identity::channel_of(&self.state, &request);
         let request = request.into_inner();
@@ -550,7 +550,7 @@ impl WorkspacesService {
     /// Releases workspace `id`, which a create made for a client that
     /// stopped waiting before its response (#198): nobody holds it or was
     /// told its path. A failure is logged, and the lease ends it then.
-    async fn release_undelivered(&self, id: WorkspaceId) {
+    async fn release_undelivered(&self, id: WorkspaceId, agent: Option<String>) {
         let released = self
             .state
             .manager
@@ -560,6 +560,7 @@ impl WorkspacesService {
                 ReclaimReason::Released,
                 ReleaseSpec {
                     detail: Some("client gone"),
+                    agent,
                     ..ReleaseSpec::default()
                 },
             )
@@ -590,15 +591,16 @@ impl WorkspaceService for WorkspacesService {
         &self,
         request: Request<CreateWorkspaceRequest>,
     ) -> Result<Response<CreateWorkspaceResponse>, Status> {
+        let agent = super::caller_of(&request)?;
         let abandoned = CancellationToken::new();
         let _cancel_when_dropped = abandoned.clone().drop_guard();
         let (reply, created) = oneshot::channel();
         let service = WorkspacesService::new(Arc::clone(&self.state));
         tokio::spawn(
             async move {
-                let created = service.create(request, abandoned).await;
+                let created = service.create(request, agent.clone(), abandoned).await;
                 if let Err(Ok((id, _))) = reply.send(created) {
-                    service.release_undelivered(id).await;
+                    service.release_undelivered(id, agent).await;
                 }
             }
             .in_current_span(),

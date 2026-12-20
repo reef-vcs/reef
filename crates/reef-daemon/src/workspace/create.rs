@@ -982,6 +982,9 @@ impl Undo {
             .await
         {
             tracing::error!(workspace_id = %id, error = %ErrorChain(&error), "cannot undo the jj workspace");
+            // Kept, so the next start's sweep finds the id and forgets the
+            // jj workspace (a forget fails once shutdown stops the thread).
+            self.state_dir = None;
         }
         if let Some(state_dir) = self.state_dir.take() {
             remove_state_dir(&state_dir).await;
