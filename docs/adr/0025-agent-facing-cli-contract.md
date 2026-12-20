@@ -25,7 +25,7 @@ We will hold the CLI to five rules. Every later command, including R2.05's rewri
 4. **One call answers "where am I".** `reef here` finds the workspace by `REEF_WORKSPACE` (set by `ws run`), else by the current directory: the active workspace whose directory is the cwd or contains it, deepest first. It reads that workspace without a snapshot and without walking the directory for disk usage, and prints at most 12 lines or one JSON object: the workspace's fields plus `in_workspace`, `hint`, and `next`. `next` follows the state:
    - healthy and outside `ws run`: `reef ws release <id>`;
    - healthy inside `ws run`: nothing, since `ws run` releases the workspace when its command exits;
-   - divergent or flagged: `reef ws inspect <id>`;
+   - divergent or flagged: `reef ws inspect <id>`. Amended for #579: only a mark the agent must act on comes first. A `watch-failed` workspace still works on the fallback timer, so its hint says snapshots can lag by `watcher.fallback_interval` and that `reef ws snapshot` records a write now, and `next` is the step's;
    - released, reclaimed, or expired: `reef ws create --repo <id>`.
 
    Outside every workspace, `here` exits 0 and names the registered repository that contains the directory, if any. Its `next` is `["reef", "ws", "run", "--"]`, the one `next` that is a prefix: the command to append is the agent's own, and the hint says so. Like every command that talks to the daemon, `here` starts it when nothing answers: the daemon is the only thing that knows the answer, and starting it also gives leases their restart grace.

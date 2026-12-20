@@ -135,7 +135,7 @@ impl TextRow for Workspace {
             truncate(&self.owner, NAME_WIDTH),
             lease_text(self.lease.as_ref(), now_ms()),
             self.backend.clone(),
-            truncate(&or_dash(self.attention.as_deref()), NAME_WIDTH),
+            truncate(&or_dash(self.attention.map(|mark| mark.name)), NAME_WIDTH),
             self.path.clone(),
         ]
     }
@@ -157,7 +157,7 @@ fn workspace_pairs(ws: &Workspace) -> Vec<(&'static str, String)> {
         ("backend", ws.backend.clone()),
         ("watcher", watcher_text(ws)),
         ("divergent", ws.divergent.to_string()),
-        ("attention", or_dash(ws.attention.as_deref())),
+        ("attention", or_dash(ws.attention.map(|mark| mark.name))),
         ("created_at", or_dash(ws.created_at.as_deref())),
         ("last_snapshot_at", or_dash(ws.last_snapshot_at.as_deref())),
         ("last_snapshot_op", or_dash(ws.last_snapshot_op.as_deref())),
