@@ -165,6 +165,18 @@ def test_workspace_block_keep_and_raise(client: reef.Client, repo: str) -> None:
     assert state == WorkspaceState.WORKSPACE_STATE_RELEASED
 
 
+def test_workspace_read_file(client: reef.Client, repo: str) -> None:
+    big = bytes(range(256)) * (3 << 12) + b"tail"
+    with client.workspace(repo, purpose="read files", report_presence=False) as ws:
+        (ws.path / "small.txt").write_text("small\n")
+        assert ws.read_file("small.txt").content == b"small\n"
+        # Through the API: jj does not snapshot a new file over 1 MiB in the directory.
+        ws.edit_files(edits=[FileEdit(path="big.bin", content=big)])
+        one = client.read_file(workspace=ws.id, revision="@", path="big.bin")
+        assert len(one.content) < one.size == len(big)
+        assert ws.read_file("big.bin").content == big
+
+
 def test_attach(client: reef.Client, repo: str) -> None:
     from datetime import timedelta
 
@@ -329,6 +341,10 @@ async def test_async_client(daemon: Daemon, repo: str) -> None:
 
         async with client.workspace(repo, purpose="async block") as ws:
             (ws.path / "async.txt").write_text("async\n")
+            assert (await ws.read_file("async.txt")).content == b"async\n"
+            big = bytes(range(256)) * (9 << 10) + b"tail"
+            await ws.edit_files(edits=[FileEdit(path="big.bin", content=big)])
+            assert (await ws.read_file("big.bin")).content == big
             async with client.subscribe_presence(workspaces=[ws.id]) as stream:
                 async for frame in stream:
                     if any(e.presence.activity == "async block" for e in frame.events):
