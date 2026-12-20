@@ -99,16 +99,24 @@ impl std::fmt::Debug for Tokens {
     }
 }
 
-/// A verified request's hold on its token: dropping it, when the response
-/// body ends, ends the request's use.
-#[derive(Debug)]
+/// A verified request's hold on its token: one request slot (and stream
+/// slot). Cloning shares the slot; dropping the last clone ends the
+/// request's use, so a task that inherits a clone keeps the slot held after
+/// the response body is gone (#592).
+#[derive(Clone, Debug)]
 pub struct Use {
+    #[allow(dead_code, reason = "held for its drop")]
+    inner: Arc<UseInner>,
+}
+
+#[derive(Debug)]
+struct UseInner {
     tokens: Arc<Tokens>,
     id: String,
     stream: bool,
 }
 
-impl Drop for Use {
+impl Drop for UseInner {
     fn drop(&mut self) {
         let mut entries = self.tokens.lock();
         if let Some(entry) = entries.get_mut(&self.id) {
@@ -664,9 +672,11 @@ impl Tokens {
             entry.streams += 1;
         }
         Ok(Use {
-            tokens: Arc::clone(self),
-            id: id.to_owned(),
-            stream,
+            inner: Arc::new(UseInner {
+                tokens: Arc::clone(self),
+                id: id.to_owned(),
+                stream,
+            }),
         })
     }
 
@@ -882,6 +892,24 @@ mod tests {
         ));
         drop((stream, call));
         tokens.hold(&row.id, true).unwrap();
+    }
+
+    #[test]
+    fn a_shared_use_holds_its_slot_until_the_last_clone_drops() {
+        let tokens = tokens(&Limits {
+            max_requests_per_token: 1,
+            ..Limits::default()
+        });
+        let (row, _) = tokens.create("a", TokenScope::Read, None, None).unwrap();
+        let held = tokens.hold(&row.id, false).unwrap();
+        let shared = held.clone();
+        drop(held);
+        assert!(matches!(
+            tokens.hold(&row.id, false),
+            Err(Refused::Busy("requests"))
+        ));
+        drop(shared);
+        tokens.hold(&row.id, false).unwrap();
     }
 
     #[test]

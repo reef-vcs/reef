@@ -19,12 +19,14 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use reef_api::v1::{
     self, CreateWorkspaceRequest, DescribeChangeRequest, GetDaemonStatusRequest,
     MoveWorkspaceRequest, PresenceKind, RemoteListenerState, RemoteScope, ReportPresenceRequest,
-    SubscribeOperationsRequest,
+    SubscribeOperationsRequest, SubscribePresenceRequest,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, TlsFailure, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_daemon::testing::{
+    CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, hold_creates, no_automatic_snapshots,
+};
 use reef_lib::error::Classify as _;
 use reef_testing::synth::Preset;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -1240,6 +1242,100 @@ async fn per_token_limits() {
 
 async fn daemon_limits_token(daemon: &TestDaemon, name: &str) -> String {
     token(daemon, name, RemoteScope::Read).await
+}
+
+/// #592: a create that a client resets while its base step runs keeps the
+/// token's request slot until the base work ends, so a second request is
+/// refused meanwhile. The base step is held deterministically, and keeps
+/// running after the reset as a base checkout already running does (#188).
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_create_counts_until_its_base_ends() {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+        config.presence.progress_after = Duration::ZERO;
+    })
+    .await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    // Presence over the socket, so the subscription takes none of the
+    // remote token's one slot.
+    let mut presence = daemon
+        .client
+        .subscribe_presence(SubscribePresenceRequest {
+            repos: vec![repo.id.clone()],
+            kinds: vec![PresenceKind::Progress.into()],
+            ..SubscribePresenceRequest::default()
+        })
+        .await
+        .unwrap();
+    let hold = hold_creates(CreateHold::InBase).await;
+    let gone = base_caller_gone();
+    let mut create = Box::pin(remote.create_workspace(CreateWorkspaceRequest {
+        repo: repo.id.clone(),
+        owner: "remote-test".to_owned(),
+        ..CreateWorkspaceRequest::default()
+    }));
+    let bound = Duration::from_secs(120);
+    tokio::time::timeout(bound, async {
+        loop {
+            tokio::select! {
+                result = &mut create => {
+                    panic!("the create finished while held in its base: {result:?}");
+                }
+                frame = presence.message() => {
+                    let frame = frame.expect("no error").expect("the stream is open");
+                    if frame
+                        .events
+                        .iter()
+                        .filter(|event| !event.ended)
+                        .filter_map(|event| event.presence.as_ref())
+                        .any(|entry| {
+                            entry.repo_id == repo.id
+                                && entry
+                                    .progress
+                                    .as_ref()
+                                    .is_some_and(|progress| progress.phase == "base")
+                        })
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the create never reached its base step");
+    // Reset the stream, as a client giving up does, and wait until the
+    // create's task has seen its caller go while the base is still held.
+    drop(create);
+    tokio::time::timeout(bound, gone)
+        .await
+        .expect("the create's task never saw its caller give up");
+    let error = remote
+        .list_workspaces(v1::ListWorkspacesRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), reef_api::error::REMOTE_BUSY);
+    assert_eq!(meta(&error, "limit"), "requests");
+    // Let the base step finish; the abandoned create ends and frees the
+    // slot.
+    drop(hold);
+    tokio::time::timeout(bound, async {
+        loop {
+            match remote
+                .list_workspaces(v1::ListWorkspacesRequest::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(error) if reason(&error) == reef_api::error::REMOTE_BUSY => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("the next request failed: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the token's slot was never freed");
 }
 
 // ---- 19 to 22: the web UI, the socket, binding, shutdown ----

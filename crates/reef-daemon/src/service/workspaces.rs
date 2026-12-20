@@ -36,6 +36,7 @@ use crate::model::{
     Attention, LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceId,
     WorkspaceRecord, WorkspaceState,
 };
+use crate::remote::tokens::Use;
 use crate::snapshot::{SnapshotKind, index};
 use crate::workspace::{CreateSpec, ManagerError, MissingStores, ReleaseSpec, Start};
 
@@ -596,15 +597,19 @@ impl WorkspaceService for WorkspacesService {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn create_workspace(
         &self,
-        request: Request<CreateWorkspaceRequest>,
+        mut request: Request<CreateWorkspaceRequest>,
     ) -> Result<Response<CreateWorkspaceResponse>, Status> {
         let agent = super::caller_of(&request)?;
+        let slot = request.extensions_mut().remove::<Use>();
         let abandoned = CancellationToken::new();
         let _cancel_when_dropped = abandoned.clone().drop_guard();
         let (reply, created) = oneshot::channel();
         let service = WorkspacesService::new(Arc::clone(&self.state));
         tokio::spawn(
             async move {
+                // A remote request's token slot stays held until the
+                // create's work, including a release, ends (#592).
+                let _slot = slot;
                 let created = service.create(request, agent.clone(), abandoned).await;
                 if let Err(Ok((id, _))) = reply.send(created) {
                     service.release_undelivered(id, agent).await;

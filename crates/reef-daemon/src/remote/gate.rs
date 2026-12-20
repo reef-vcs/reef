@@ -443,6 +443,9 @@ where
         let held = match admitted {
             Ok(Admitted::Token(caller, held)) => {
                 request.extensions_mut().insert(caller);
+                // A handler whose work outlives its response can move this
+                // clone into that work (#592); the body keeps `held`.
+                request.extensions_mut().insert(held.clone());
                 Some(held)
             }
             Ok(Admitted::Pairing(pairing)) => {
