@@ -5219,8 +5219,20 @@ async fn policy_simulate_cli() {
 /// rebased onto the first outside the daemon: `(first, second, rebased)`
 /// commits (R3.25).
 async fn conflicted(daemon: &TestDaemon, repo: &SyntheticRepo) -> (String, String, String) {
+    conflicted_with(daemon, repo, &[]).await
+}
+
+/// [`conflicted`], with `files` also written on the first side.
+async fn conflicted_with(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+    files: &[(&str, &str)],
+) -> (String, String, String) {
     let a = create_at(daemon, repo, None).await.workspace.unwrap();
     let b = create_at(daemon, repo, None).await.workspace.unwrap();
+    for (file, contents) in files {
+        write(&a, file, contents);
+    }
     write(&a, "conflict.txt", "one\nfrom a\nthree\n");
     write(&b, "conflict.txt", "one\nfrom b\nthree\n");
     let a_commit = daemon
@@ -5353,6 +5365,49 @@ async fn conflict_cli() {
     )
     .await;
     assert_eq!(next_of(&error)[..3], ["reef", "show", "-r"]);
+    daemon.stop().await;
+}
+
+/// #279: `conflict claim` outside a workspace makes one on the change
+/// without a store that has no build, and says so on stderr with the
+/// `reef store build` to run, as `ws create` does.
+#[tokio::test]
+async fn conflict_claim_notes_a_missing_store() {
+    let (daemon, repo) = fixture().await;
+    daemon.handle.state().assignments.set_grace(Duration::ZERO);
+    let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"true\"]\n";
+    conflicted_with(
+        &daemon,
+        &repo,
+        &[("reef.toml", spec), ("deps.lock", "v1\n")],
+    )
+    .await;
+    let root = repo.root.clone();
+    let queue = ok(&daemon, &root, &["-o", "json", "conflict", "queue"]).await;
+    assert_eq!(queue.as_array().unwrap().len(), 1, "{queue}");
+
+    let output = run_in(
+        &daemon,
+        &root,
+        &["-o", "json", "conflict", "claim", "--next"],
+    )
+    .await;
+    let note = stderr(&output);
+    assert!(output.status.success(), "{note}");
+    let claimed = json(&output);
+    let made = claimed["workspace"]["id"].as_str().unwrap();
+    let ws = ok(
+        &daemon,
+        &root,
+        &["-o", "json", "ws", "inspect", "--no-snapshot", made],
+    )
+    .await;
+    assert_eq!(ws["attention"], "store-missing", "{ws}");
+    assert!(
+        note.contains("reef: No build of store deps")
+            && note.contains(&format!("next: reef store build deps --repo {}", repo.id)),
+        "{note}"
+    );
     daemon.stop().await;
 }
 

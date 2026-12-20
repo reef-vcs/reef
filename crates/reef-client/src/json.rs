@@ -1058,12 +1058,78 @@ pub struct Created {
     /// What the default start chose: a bookmark, or `root checkout`; `None`
     /// when the request named a start (R1.31).
     pub start: Option<String>,
+    /// The declared shared stores it was created without, having no build
+    /// for their lockfile; `attention` is then `store-missing`.
+    pub missing_stores: Vec<MissingStore>,
+    /// What to do about them; `None` when none is missing.
+    pub hint: Option<String>,
+    /// The `reef store build` argv for the first of `missing_stores`; empty
+    /// when none is missing.
+    pub next: Vec<String>,
+}
+
+/// A declared shared store a workspace was created without.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MissingStore {
+    /// The `[[store]] name`.
+    pub name: String,
+    /// Its lockfile's blake3 hash.
+    pub lockfile_hash: String,
+    /// Where it would be mounted, repository-root relative.
+    pub mount: String,
+    /// The commit its lockfile was read from, full hex.
+    pub commit_id: String,
+}
+
+/// The hint naming every store a create left out, and the `reef store
+/// build` argv for the first; `None` when it left none out or the response
+/// has no workspace.
+pub fn missing_stores_advice(
+    response: &v1::CreateWorkspaceResponse,
+) -> Option<(String, Vec<String>)> {
+    let first = response.missing_stores.first()?;
+    let ws = response.workspace.as_ref()?;
+    let names: Vec<&str> = response
+        .missing_stores
+        .iter()
+        .map(|store| store.name.as_str())
+        .collect();
+    let mounts: Vec<&str> = response
+        .missing_stores
+        .iter()
+        .map(|store| store.mount.as_str())
+        .collect();
+    let (stores, are, them, paths) = if names.len() == 1 {
+        ("store", "is", "it", "that path")
+    } else {
+        ("stores", "are", "them", "those paths")
+    };
+    let hint = format!(
+        "No build of {stores} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {stores} and, with nothing at {paths}, mount {them} with `reef ws move {} --change @`.",
+        names.join(", "),
+        mounts.join(", "),
+        ws.id,
+    );
+    let next = [
+        "reef",
+        "store",
+        "build",
+        &first.name,
+        "--repo",
+        &ws.repo_id,
+        "--rev",
+        &first.commit_id,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    Some((hint, next))
 }
 
 impl Created {
     /// From the response; `None` if it carries no workspace.
     pub fn from_response(response: &v1::CreateWorkspaceResponse) -> Option<Self> {
         let timings = response.timings.unwrap_or_default();
+        let (hint, next) = missing_stores_advice(response).unzip();
         Some(Self {
             workspace: Workspace::from(response.workspace.as_ref()?),
             op_id: operation_id(response.operation.as_ref()),
@@ -1072,6 +1138,18 @@ impl Created {
             base_was_cached: response.base_was_cached,
             timings: CreateTimings::from(&timings),
             start: text(&response.start),
+            missing_stores: response
+                .missing_stores
+                .iter()
+                .map(|store| MissingStore {
+                    name: store.name.clone(),
+                    lockfile_hash: store.lockfile_hash.clone(),
+                    mount: store.mount.clone(),
+                    commit_id: store.commit_id.clone(),
+                })
+                .collect(),
+            hint,
+            next: next.unwrap_or_default(),
         })
     }
 }

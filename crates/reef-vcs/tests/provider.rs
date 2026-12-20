@@ -1811,3 +1811,41 @@ async fn a_follower_does_not_follow_a_reused_pid() {
     );
     assert!(record(&daemon, &id).is_none());
 }
+
+/// #279: a create whose lockfile has no store build goes on without the
+/// store, marks the workspace `store-missing`, and says so on stderr with
+/// the `reef store build` to run, as `ws create` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_notes_a_missing_store() {
+    let (daemon, repo) = daemon().await;
+    let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"true\"]\n";
+    for (path, contents) in [("reef.toml", spec), ("deps.lock", "v1\n")] {
+        std::fs::write(repo.root.join(path), contents).unwrap();
+    }
+    let root = repo.root.clone();
+    tokio::task::spawn_blocking(move || {
+        pollster::block_on(async {
+            let settings = reef_daemon::testing::test_settings();
+            let mut repo = reef_lib::jj::Repo::open(&root, &settings).await.unwrap();
+            repo.snapshot("declare a store").await.unwrap();
+        });
+    })
+    .await
+    .unwrap();
+
+    let output = run(
+        &daemon,
+        &["-o", "json", "ws", "provider", "create", "--repo", &repo.id],
+    )
+    .await;
+    let note = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{note}");
+    let created: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = text(&created["workspace_id"]);
+    assert_eq!(inspect(&daemon, &id).await["attention"], "store-missing");
+    assert!(
+        note.contains("reef: No build of store deps")
+            && note.contains(&format!("next: reef store build deps --repo {}", repo.id)),
+        "{note}"
+    );
+}

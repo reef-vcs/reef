@@ -1506,7 +1506,8 @@ tool!(create_workspace, args::CreateWorkspace, |call, args| {
         purpose: args.purpose.unwrap_or_default(),
         missing_stores: args
             .missing_stores
-            .map_or(0, |missing| v1::MissingStores::from(missing).into()),
+            .map_or(v1::MissingStores::Skip, v1::MissingStores::from)
+            .into(),
         provenance: (declared != v1::ProvenanceDeclaration::default()).then_some(declared),
         ..CreateWorkspaceRequest::default()
     };

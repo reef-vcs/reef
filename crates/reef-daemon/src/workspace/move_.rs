@@ -54,7 +54,7 @@ use crate::backend::{BaseEntry, SwapOutcome};
 use crate::model::{Attention, WorkspaceId, WorkspaceState};
 use crate::repo::RepoHandle;
 use crate::snapshot::{SnapshotKind, description};
-use crate::store::MountedStore;
+use crate::store::{MountedStore, StoreRequest};
 
 /// What step 5 did to the tree.
 struct Swapped {
@@ -158,6 +158,7 @@ impl Manager {
             .await?;
         let rules = StoreRules {
             repo: repo_id,
+            request: StoreRequest::Move,
             missing: missing_stores,
             skip: None,
         };

@@ -13,12 +13,12 @@ use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::spec::StoreSpec;
 
-use super::{CreateSpec, Manager, ManagerError, MissingStores, WorkspaceEntry};
+use super::{CreateSpec, Manager, ManagerError, MissingStore, MissingStores, WorkspaceEntry};
 use crate::backend::BackendKind;
 use crate::model::{Attention, RepoId, WorkspaceRecord};
 use crate::repo::RepoHandle;
 use crate::snapshot::SnapshotOutcome;
-use crate::store::{MountedStore, StoreError, StoreKey, StoreManager, hash_lockfile};
+use crate::store::{MountedStore, StoreError, StoreKey, StoreManager, StoreRequest, hash_lockfile};
 
 /// One `[[store]]` of a spec, resolved against a tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub(crate) async fn store_targets(
 #[derive(Debug, Default)]
 pub(super) struct StorePlan {
     pub mount: Vec<StoreTarget>,
-    pub missing: Vec<StoreKey>,
+    pub missing: Vec<MissingStore>,
 }
 
 /// How [`Manager::plan_stores`] treats a store with no sealed build.
@@ -91,6 +91,8 @@ pub(super) struct StorePlan {
 pub(super) struct StoreRules<'a> {
     /// The repository, for the error's advice.
     pub repo: RepoId,
+    /// Which request this is, for the error's advice.
+    pub request: StoreRequest,
     /// Fail, or leave the store out.
     pub missing: MissingStores,
     /// A store left out without counting as missing.
@@ -102,6 +104,7 @@ impl CreateSpec {
     pub(super) fn store_rules(&self) -> StoreRules<'_> {
         StoreRules {
             repo: self.repo,
+            request: StoreRequest::Create,
             missing: self.missing_stores,
             skip: self.skip_store.as_deref(),
         }
@@ -157,6 +160,7 @@ impl Manager {
                         hash: target.key.lockfile_hash.clone(),
                         repo: rules.repo,
                         commit: commit.to_string(),
+                        request: rules.request,
                     }
                     .into());
                 }
@@ -166,7 +170,11 @@ impl Manager {
                         lockfile_hash = %target.key.lockfile_hash,
                         "store has no build; creating the workspace without it"
                     );
-                    plan.missing.push(target.key.clone());
+                    plan.missing.push(MissingStore {
+                        key: target.key.clone(),
+                        mount: target.mount.clone(),
+                        commit: commit.clone(),
+                    });
                 }
             }
         }

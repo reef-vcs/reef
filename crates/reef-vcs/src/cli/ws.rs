@@ -24,7 +24,7 @@ use super::advice::AdviceCtx;
 use super::changes::{note_divergence, short, workspace_after};
 use super::heartbeat::{Heartbeater, heartbeats};
 use super::holder::{self, HoldWhile, ReleasedBy};
-use super::out::TextRender;
+use super::out::{TextRender, shell_line};
 use super::render::{GcReports, StoreRemoval, lease_text, now_ms, span};
 use super::repo::missing;
 use super::{CliError, Ctx, Global, RepoArg, absolute, provider, scope, ws_move, ws_run};
@@ -184,10 +184,14 @@ pub(crate) struct CreateTarget {
     #[arg(long, value_name = "DIR")]
     pub(crate) path: Option<PathBuf>,
     /// Create the workspace even if a shared store it declares is not
-    /// built; it is marked `store-missing` [default: fail, naming the `reef
-    /// store build` to run].
-    #[arg(long)]
+    /// built: the default, so this changes nothing. Hidden; accepted so
+    /// scripts that pass it keep working.
+    #[arg(long, hide = true)]
     pub(crate) skip_missing_stores: bool,
+    /// Fail if a shared store it declares is not built [default: create the
+    /// workspace without it, marked `store-missing`].
+    #[arg(long, conflicts_with = "skip_missing_stores")]
+    pub(crate) require_stores: bool,
 }
 
 impl CreateTarget {
@@ -211,10 +215,10 @@ impl CreateTarget {
             Some(path) => absolute(path)?.display().to_string(),
             None => String::new(),
         };
-        let missing_stores = if self.skip_missing_stores {
-            MissingStores::Skip
-        } else {
+        let missing_stores = if self.require_stores {
             MissingStores::Fail
+        } else {
+            MissingStores::Skip
         };
         Ok(CreateWorkspaceRequest {
             repo,
@@ -1075,6 +1079,7 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
     let response = create_declared(ctx, &args.target.repo()?, request, &args.provenance).await?;
     let created = Created::from_response(&response).ok_or_else(|| missing("workspace"))?;
     note_default_start(ctx, &response.start);
+    note_missing_stores(ctx, &response);
     note_read_only_stores(ctx, &created.workspace, StoreRemoval::AtPath);
     if let Some(holder) = holder {
         let id = &created.workspace.id;
@@ -1109,6 +1114,14 @@ pub(crate) fn note_default_start(ctx: &Ctx, start: &str) {
         ctx.out.note(
             "reef: no main, master or trunk bookmark; starting on the root checkout's change (pass --new-on <branch>)",
         );
+    }
+}
+
+/// The stderr line when a create left out a store with no build.
+pub(crate) fn note_missing_stores(ctx: &Ctx, response: &CreateWorkspaceResponse) {
+    if let Some((hint, next)) = json::missing_stores_advice(response) {
+        ctx.out
+            .note(&format!("reef: {hint} next: {}", shell_line(&next)));
     }
 }
 

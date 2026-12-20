@@ -411,7 +411,7 @@ pub(super) struct CreateWorkspace {
     pub(super) new_on: Option<String>,
     /// What the workspace is for, shown in list_workspaces.
     pub(super) purpose: Option<String>,
-    /// When a declared dependency store is not built [default: fail].
+    /// When a declared dependency store is not built [default: skip].
     pub(super) missing_stores: Option<Missing>,
 }
 

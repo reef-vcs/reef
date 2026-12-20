@@ -25,7 +25,7 @@ use crate::snapshot::SnapshotKind;
 use crate::snapshot::index::SnapshotEntry;
 use crate::store::{MountMode, MountedStore};
 use crate::watcher::PendingWatch;
-use crate::workspace::{CreateTimings, MissingStores};
+use crate::workspace::{CreateTimings, MissingStore, MissingStores};
 
 /// Unix milliseconds as a `google.protobuf.Timestamp`.
 pub(crate) fn timestamp(time: Timestamp) -> prost_types::Timestamp {
@@ -155,11 +155,15 @@ pub(super) fn backend_choice(backend: v1::Backend) -> Option<BackendChoice> {
     Some(BackendChoice::Named(kind))
 }
 
-/// A request's missing-stores policy; unspecified is `Fail`.
-pub(super) fn missing_stores(value: v1::MissingStores) -> MissingStores {
+/// A request's missing-stores policy, `unspecified` when it names none.
+pub(super) fn missing_stores(
+    value: v1::MissingStores,
+    unspecified: MissingStores,
+) -> MissingStores {
     match value {
         v1::MissingStores::Skip => MissingStores::Skip,
-        v1::MissingStores::Fail | v1::MissingStores::Unspecified => MissingStores::Fail,
+        v1::MissingStores::Fail => MissingStores::Fail,
+        v1::MissingStores::Unspecified => unspecified,
     }
 }
 
@@ -310,6 +314,17 @@ impl From<&MountedStore> for v1::MountedStore {
             mount: store.mount.clone(),
             mode: mode.into(),
             verified: store.verified,
+        }
+    }
+}
+
+impl From<&MissingStore> for v1::MissingStore {
+    fn from(store: &MissingStore) -> Self {
+        Self {
+            name: store.key.name.clone(),
+            lockfile_hash: store.key.lockfile_hash.clone(),
+            mount: store.mount.clone(),
+            commit_id: store.commit.to_string(),
         }
     }
 }

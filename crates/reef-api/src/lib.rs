@@ -46,7 +46,7 @@ pub use reef::daemon::v0;
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 76;
+pub const API_REVISION: u32 = 77;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -288,6 +288,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R3.46: DeliveryChannel.WEBHOOK, WebhookState, WebhookDelivery,
     // Instruction.webhook, WebhookEndpoint, GetDaemonStatusResponse.webhooks.
     "1e9c8f2536d173768cb36fbd325511c7aa21755a45eb37421063cf7d6df74bdf",
+    // #279: MissingStore, CreateWorkspaceResponse.missing_stores.
+    "fc3fe4a03b7bfb34c081ac3b83d997114c966d9345acc39f67e6ff044758c374",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

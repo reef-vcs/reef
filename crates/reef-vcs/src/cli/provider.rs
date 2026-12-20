@@ -32,7 +32,7 @@ use super::input::{Fields, Input, Rules};
 use super::out::TextRender;
 use super::repo::missing;
 use super::scope::is_workspace_not_found;
-use super::ws::{lease_length, note_default_start};
+use super::ws::{lease_length, note_default_start, note_missing_stores};
 use super::ws_run::attach_rule;
 use super::{CREATE_TIMEOUT, CliError, Ctx, Global, RepoArg};
 
@@ -350,6 +350,26 @@ impl CreateRequest {
     }
 }
 
+impl CreateRequest {
+    /// The `CreateWorkspace` request, repo unset: on `start`, declared as
+    /// `declared`, and without a store that has no build on any daemon.
+    fn workspace(
+        &self,
+        start: Option<create_workspace_request::Start>,
+        declared: v1::ProvenanceDeclaration,
+    ) -> Result<CreateWorkspaceRequest, CliError> {
+        Ok(CreateWorkspaceRequest {
+            start,
+            owner: self.owner.clone(),
+            purpose: self.purpose.clone().unwrap_or_default(),
+            lease_length: lease_length(self.lease)?,
+            missing_stores: MissingStores::Skip.into(),
+            provenance: (declared != v1::ProvenanceDeclaration::default()).then_some(declared),
+            ..CreateWorkspaceRequest::default()
+        })
+    }
+}
+
 async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliError> {
     let fields = Fields::read(&args.input, &rules(CREATE_FIELDS))?;
     let request = CreateRequest::from(args, &fields)?;
@@ -387,15 +407,7 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
         super::ambient::Ambient::current(),
         global.state_dir().ok().as_deref(),
     );
-    let create = CreateWorkspaceRequest {
-        start,
-        owner: request.owner.clone(),
-        purpose: request.purpose.clone().unwrap_or_default(),
-        lease_length: lease_length(request.lease)?,
-        missing_stores: MissingStores::Fail.into(),
-        provenance: (declared != v1::ProvenanceDeclaration::default()).then_some(declared),
-        ..CreateWorkspaceRequest::default()
-    };
+    let create = request.workspace(start, declared)?;
     let call = |create: CreateWorkspaceRequest| {
         ctx.call_with_repo_within(deadline, &repo, move |repo| {
             ctx.client.create_workspace(CreateWorkspaceRequest {
@@ -419,6 +431,7 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
         response => response?,
     };
     note_default_start(ctx, &response.start);
+    note_missing_stores(ctx, &response);
     let start = (!response.start.is_empty()).then_some(response.start);
     let ws = response.workspace.ok_or_else(|| missing("workspace"))?;
     let id = ws.id.clone();
@@ -1003,6 +1016,17 @@ mod tests {
         let request = create(&["--name", "t1"], None).unwrap();
         assert_eq!(request.purpose.as_deref(), Some("t1"));
         assert_eq!(request.owner, format!("{}:t1", default_owner()));
+    }
+
+    /// #279: a create leaves out a store with no build whatever the
+    /// daemon's default, since an API 76 daemon fails one unspecified.
+    #[test]
+    fn create_skips_a_missing_store() {
+        let request = create(&[], None).unwrap();
+        let sent = request
+            .workspace(None, v1::ProvenanceDeclaration::default())
+            .unwrap();
+        assert_eq!(sent.missing_stores(), MissingStores::Skip);
     }
 
     #[test]

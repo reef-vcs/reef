@@ -274,6 +274,7 @@ async fn create_without_store_fails_unavailable() {
         advice.next[..6],
         ["reef", "store", "build", "deps", "--repo", repo.id.as_str()]
     );
+    assert!(advice.hint.contains("--require-stores"), "{}", advice.hint);
     let listed = daemon
         .client
         .list_workspaces(ListWorkspacesRequest {
@@ -293,6 +294,50 @@ async fn create_with_skip_marks_attention() {
     assert_eq!(ws.attention(), Attention::StoreMissing);
     assert!(ws.stores.is_empty(), "nothing mounted: {:?}", ws.stores);
     assert!(std::fs::symlink_metadata(mount_of(&ws)).is_err());
+}
+
+// 2b
+#[tokio::test(flavor = "multi_thread")]
+async fn create_unspecified_skips_a_missing_store() {
+    let (daemon, repo) = fixture().await;
+    let failed_next = create(&daemon, &repo, MissingStores::Fail)
+        .await
+        .unwrap_err()
+        .advice()
+        .unwrap()
+        .next;
+    let response = daemon
+        .client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: OWNER.to_owned(),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap();
+    let ws = response.workspace.unwrap();
+    assert_eq!(ws.attention(), Attention::StoreMissing);
+    assert!(ws.stores.is_empty(), "nothing mounted: {:?}", ws.stores);
+    assert!(std::fs::symlink_metadata(mount_of(&ws)).is_err());
+    let [missing] = &response.missing_stores[..] else {
+        panic!("one store left out: {:?}", response.missing_stores);
+    };
+    assert_eq!(missing.name, "deps");
+    assert_eq!(missing.mount, "vendor/deps");
+    assert_eq!(missing.lockfile_hash, key_hash());
+    assert_eq!(
+        failed_next,
+        [
+            "reef",
+            "store",
+            "build",
+            "deps",
+            "--repo",
+            &repo.id,
+            "--rev",
+            &missing.commit_id
+        ]
+    );
 }
 
 // 3
@@ -831,6 +876,10 @@ async fn move_to_own_change_remounts_rebuilt_store() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
+    // `ws move` has `--skip-missing-stores` and no `--require-stores`.
+    let hint = error.advice().unwrap().hint;
+    assert!(hint.contains("--skip-missing-stores"), "{hint}");
+    assert!(!hint.contains("--require-stores"), "{hint}");
     let row = daemon
         .client
         .inspect_workspace(&repo.id, &ws.id, false)

@@ -1406,12 +1406,12 @@ async fn store_build_and_list() {
     let value: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(value["sealed"], false);
     assert_eq!(value["exit_code"], 7);
-    // Without the store, a create fails unless told to skip it.
-    let output = run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await;
-    let text = failed(&output, 6, "unavailable");
-    assert!(
-        text.contains("\nnext: reef store build deps --repo "),
-        "{text}"
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    assert_eq!(ws["stores"], serde_json::json!([]));
+    assert_eq!(
+        ws["next"].as_array().unwrap()[..6],
+        ["reef", "store", "build", "deps", "--repo", repo.id.as_str()]
     );
     let ws = json(
         &run(
@@ -1421,6 +1421,16 @@ async fn store_build_and_list() {
         .await,
     );
     assert_eq!(ws["attention"], "store-missing");
+    let output = run(
+        reef(&daemon),
+        &["ws", "create", "--require-stores", "--repo", &repo.id],
+    )
+    .await;
+    let text = failed(&output, 6, "unavailable");
+    assert!(
+        text.contains("\nnext: reef store build deps --repo "),
+        "{text}"
+    );
 }
 
 /// #278: `ws create`, `ws run` and `reef here` name a mounted store as
@@ -2311,7 +2321,15 @@ async fn missing_store_error_carries_next() {
 
     let output = run(
         reef(&daemon),
-        &["ws", "create", "-o", "json", "--repo", &repo.id],
+        &[
+            "ws",
+            "create",
+            "-o",
+            "json",
+            "--require-stores",
+            "--repo",
+            &repo.id,
+        ],
     )
     .await;
     failed(&output, 6, "unavailable");
@@ -2331,7 +2349,15 @@ async fn missing_store_error_carries_next() {
 
     let output = run(
         reef(&daemon),
-        &["-o", "text", "ws", "create", "--repo", &repo.id],
+        &[
+            "-o",
+            "text",
+            "ws",
+            "create",
+            "--require-stores",
+            "--repo",
+            &repo.id,
+        ],
     )
     .await;
     output.clone().assert().code(6);
@@ -2340,6 +2366,9 @@ async fn missing_store_error_carries_next() {
         text.contains(&format!("\nnext: {}\n", next.join(" "))),
         "{text}"
     );
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    assert_eq!(ws["next"], serde_json::json!(next));
 
     // Run verbatim, it fixes what it was given for.
     json(&run(reef(&daemon), &words(&next[1..])).await);
