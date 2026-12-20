@@ -97,14 +97,50 @@ async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]
 /// Sets a local bookmark from outside the daemon, as `jj bookmark set`
 /// would.
 async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
-    let (root, name, commit) = (repo.root.clone(), name.to_owned(), commit.to_owned());
-    tokio::task::spawn_blocking(move || {
+    let (name, commit) = (name.to_owned(), commit.to_owned());
+    another_client(repo, "bookmark set", move |repo| {
         use jj_lib::backend::CommitId;
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        repo.set_local_bookmark_target(
+            RefName::new(&name),
+            RefTarget::normal(CommitId::try_from_hex(&commit).unwrap()),
+        );
+    })
+    .await;
+}
+
+/// Moves workspace `ws` onto `commit` from outside the daemon, as
+/// `jj edit` in its directory would, without a snapshot.
+async fn jj_edit(repo: &SyntheticRepo, ws: &v1::Workspace, commit: &str) {
+    let name = ws
+        .id
+        .parse::<reef_daemon::model::WorkspaceId>()
+        .unwrap()
+        .jj_workspace_name();
+    let commit = commit.to_owned();
+    another_client(repo, "edit", move |repo| {
+        use jj_lib::repo::Repo as _;
+        let id = jj_lib::backend::CommitId::try_from_hex(&commit).unwrap();
+        let commit = pollster::block_on(repo.store().get_commit_async(&id)).unwrap();
+        pollster::block_on(repo.edit(jj_lib::ref_name::WorkspaceNameBuf::from(name), &commit))
+            .unwrap();
+    })
+    .await;
+}
+
+/// Another jj client's operation at the registered root: `edit` in a
+/// transaction on the head, committed with `description`.
+async fn another_client(
+    repo: &SyntheticRepo,
+    description: &'static str,
+    edit: impl FnOnce(&mut jj_lib::repo::MutableRepo) + Send + 'static,
+) {
+    let root = repo.root.clone();
+    tokio::task::spawn_blocking(move || {
         use jj_lib::default_backend_factories::{
             default_backend_factories, default_working_copy_factories,
         };
-        use jj_lib::op_store::RefTarget;
-        use jj_lib::ref_name::RefName;
         let settings = reef_daemon::testing::test_settings();
         let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
             .create(&root)
@@ -117,11 +153,9 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
             .unwrap();
         let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
         let mut tx = repo.start_transaction();
-        tx.repo_mut().set_local_bookmark_target(
-            RefName::new(&name),
-            RefTarget::normal(CommitId::try_from_hex(&commit).unwrap()),
-        );
-        pollster::block_on(tx.commit("bookmark set")).unwrap();
+        edit(tx.repo_mut());
+        pollster::block_on(tx.repo_mut().rebase_descendants()).unwrap();
+        pollster::block_on(tx.commit(description)).unwrap();
     })
     .await
     .unwrap();
@@ -971,6 +1005,77 @@ async fn an_amended_top_lets_the_bottom_land() {
     assert_eq!(landed.outcome(), Outcome::Landed, "{landed:#?}");
     let top_status = status_until(client, &repo.id, &top, AutomaticState::Needs).await;
     assert_eq!(top_status.reason, "amended", "{top_status:#?}");
+}
+
+// #577 review: another client moves a workspace onto the bottom of a
+// proposed stack without its files, and the destination moves so the
+// bottom conflicts. The pass judges the stack by its top, and its
+// instruction to the bottom names the commit it judged, so it is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_on_the_commit_a_workspace_was_moved_to_is_written() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, &policy("automatic = true")).await;
+    let bottom = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("README.md", "bottom\n")],
+    )
+    .await;
+    let top = commit_on(client, &repo.id, &bottom.commit_id, &[("y.txt", "y\n")]).await;
+    let moved = commit_on(
+        client,
+        &repo.id,
+        &main.commit_id,
+        &[("README.md", "main\n")],
+    )
+    .await;
+    // Proposed with no executor, so the stack waits for its checks.
+    propose(client, &repo.id, &top).await;
+    status_until(client, &repo.id, &top, AutomaticState::Waiting).await;
+    let ws = client
+        .create_workspace(v1::CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            start: Some(v1::create_workspace_request::Start::NewOn(
+                main.commit_id.clone(),
+            )),
+            owner: "tester@host".to_owned(),
+            ..v1::CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::write(std::path::Path::new(&ws.path).join("w.txt"), "w\n").unwrap();
+    client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+
+    jj_edit(&repo, &ws, &bottom.commit_id).await;
+    bookmark(&repo, "main", &moved.commit_id).await;
+    let state = daemon.handle.state();
+    state.automatic.mark_all(state.repos.ids()[0]);
+    let conflicted = status_until(client, &repo.id, &bottom, AutomaticState::Needs).await;
+    assert_eq!(conflicted.reason, "conflicted", "{conflicted:#?}");
+    // Passes run one at a time, so once another pass judges, the one that
+    // judged it has sent whatever it sends.
+    let judged = state.automatic.evaluations();
+    state.automatic.mark_all(state.repos.ids()[0]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while state.automatic.evaluations() == judged {
+        assert!(std::time::Instant::now() < deadline, "never judged again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let told = instructions(client, &repo.id, &bottom.change_id).await;
+    assert_eq!(told.len(), 1, "{told:#?}");
+    assert!(
+        told[0].text.contains("conflicts with main"),
+        "{}",
+        told[0].text
+    );
+    assert_eq!(told[0].commit_id, bottom.commit_id, "{:#?}", told[0]);
 }
 
 /// A help request (R3.32) on `change`, asked by `session`.
