@@ -221,16 +221,6 @@ pub(crate) enum Scope<'a> {
     Local(&'a Git),
 }
 
-impl<'a> Scope<'a> {
-    /// The git working tree, if any.
-    fn git(self) -> Option<&'a Git> {
-        match self {
-            Scope::Shared(git) => git,
-            Scope::Local(git) => Some(git),
-        }
-    }
-}
-
 /// The home directory and the agents' directories in it, which their
 /// variables can move.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1029,21 +1019,31 @@ pub(crate) fn plan(
             tracked: false,
         });
     }
-    if let Some(git) = scope.git() {
-        track(git, &mut plan)?;
-    }
-    if let Scope::Local(git) = scope {
-        hide(git, &mut plan)?;
+    match scope {
+        Scope::Shared(None) => {}
+        // Plain init asks git only for the notice: when git cannot answer
+        // (a damaged index), nothing is marked tracked.
+        Scope::Shared(Some(git)) => track(git, &mut plan).unwrap_or(()),
+        Scope::Local(git) => {
+            track(git, &mut plan)?;
+            hide(git, &mut plan)?;
+        }
     }
     Ok(plan)
 }
 
-/// `--local`'s two rules: skips each file git tracks that `plan` would
-/// write, and appends git's `info/exclude`, listing the rest of its
-/// repository files, when there is any.
+/// `--local`'s rules: skips each file inside another git repository (a
+/// submodule), whose changes this one's `info/exclude` cannot hide, and
+/// each file git tracks that `plan` would write; then appends git's
+/// `info/exclude`, listing the rest of its repository files, when there is
+/// any.
 fn hide(git: &Git, plan: &mut Vec<FileAction>) -> Result<(), FileError> {
     for file in plan.iter_mut() {
-        if file.tracked && matches!(file.action, Action::Write | Action::Update) {
+        if !matches!(file.action, Action::Skip(_)) && in_nested_repository(git.top(), &file.target)
+        {
+            file.action = Action::Skip("inside another git repository".to_owned());
+            file.contents = None;
+        } else if file.tracked && matches!(file.action, Action::Write | Action::Update) {
             file.action = Action::Skip("tracked by git".to_owned());
             file.contents = None;
         }
@@ -1051,6 +1051,18 @@ fn hide(git: &Git, plan: &mut Vec<FileAction>) -> Result<(), FileError> {
     let exclude = exclude(git, plan)?;
     plan.extend(exclude);
     Ok(())
+}
+
+/// Whether a directory strictly between `top` and `file` (under it) has a
+/// `.git`, file or directory: a nested repository or submodule, whose files
+/// `top`'s git neither lists nor ignores.
+fn in_nested_repository(top: &Path, file: &Path) -> bool {
+    file.parent().is_some_and(|parent| {
+        parent
+            .ancestors()
+            .take_while(|dir| *dir != top && dir.starts_with(top))
+            .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+    })
 }
 
 /// What writing `harness` does to a file whose text is `existing` (None
@@ -1112,27 +1124,21 @@ fn exclude(git: &Git, plan: &[FileAction]) -> Result<Option<FileAction>, FileErr
         return Ok(None);
     }
     let path = git.exclude().to_owned();
-    let existing = match fs::read(&path) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(text) => Some(text),
-            Err(_) => {
-                return Ok(Some(FileAction {
-                    target: path.clone(),
-                    path,
-                    action: Action::Skip("not UTF-8".to_owned()),
-                    contents: None,
-                    tracked: false,
-                }));
-            }
-        },
+    // A file Reef cannot edit fails the run: skipping it would leave every
+    // other file written and showing in git.
+    let fail = |source| FileError {
+        op: "read",
+        path: path.clone(),
+        source,
+    };
+    let target = resolve(&path)?.map_err(|why| fail(io::Error::other(why)))?;
+    let existing = match fs::read(&target) {
+        Ok(bytes) => Some(
+            String::from_utf8(bytes)
+                .map_err(|error| fail(io::Error::new(io::ErrorKind::InvalidData, error)))?,
+        ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(FileError {
-                op: "read",
-                path,
-                source,
-            });
-        }
+        Err(source) => return Err(fail(source)),
     };
     let (action, contents) = match existing {
         None => (Action::Write, Some(format!("{}\n", lines.join("\n")))),
@@ -1158,8 +1164,8 @@ fn exclude(git: &Git, plan: &[FileAction]) -> Result<Option<FileAction>, FileErr
         }
     };
     Ok(Some(FileAction {
-        target: path.clone(),
         path,
+        target,
         action,
         contents,
         tracked: false,

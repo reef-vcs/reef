@@ -26,9 +26,7 @@ impl Git {
     /// installed, `root` is in no git working tree, or the tree's top is
     /// another directory.
     pub(crate) fn open(root: &Path) -> Result<Option<Git>, FileError> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let output = git(root)
             .args(["rev-parse", "--show-toplevel", "--git-path", "info/exclude"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -83,11 +81,8 @@ impl Git {
         if under.is_empty() {
             return Ok(HashSet::new());
         }
-        let mut command = Command::new("git");
-        command
-            .arg("-C")
-            .arg(&self.top)
-            .args(["ls-files", "-z", "--"]);
+        let mut command = git(&self.top);
+        command.args(["ls-files", "-z", "--"]);
         for (_, relative) in &under {
             let mut spec = b":(literal,icase)".to_vec();
             spec.extend_from_slice(relative.as_os_str().as_bytes());
@@ -121,6 +116,23 @@ impl Git {
             .map(|(file, _)| file.to_owned())
             .collect())
     }
+}
+
+/// `git -C dir`, blind to the variables that name another repository:
+/// Reef names the repository by its directory alone.
+fn git(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        command.env_remove(var);
+    }
+    command.arg("-C").arg(dir);
+    command
 }
 
 fn failed(source: io::Error) -> FileError {

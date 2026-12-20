@@ -190,8 +190,8 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
         (Some(git), true) => Scope::Local(git),
         (None, true) => {
             return Err(CliError::Usage(format!(
-                "--local lists Reef's files in git's info/exclude, and {} is not the top of a \
-                 git working tree",
+                "--local lists Reef's files in git's info/exclude, and git found no working tree \
+                 whose top is {} (or git is not installed)",
                 root.display()
             )));
         }
@@ -227,27 +227,38 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     Ok(())
 }
 
-/// The hint and `next` for the files git tracks that `plan` writes, if
-/// any.
+/// The hint and `next` when `plan` writes files git tracks: the hint names
+/// them and the repository files it creates that git does not track, which
+/// `--local` would leave showing in git unless deleted.
 fn tracked_notice(
     plan: &[FileAction],
     root: &Path,
     args: &Args,
     global: &Global,
 ) -> Option<(String, Vec<String>)> {
-    let tracked: Vec<String> = plan
-        .iter()
-        .filter(|file| file.tracked && file.contents.is_some())
-        .map(|file| agents::display(&file.path, root))
-        .collect();
+    let names = |keep: &dyn Fn(&FileAction) -> bool| {
+        plan.iter()
+            .filter(|file| keep(file))
+            .map(|file| agents::display(&file.path, root))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let tracked = names(&|file| file.tracked && file.contents.is_some());
     if tracked.is_empty() {
         return None;
     }
+    let created = names(&|file| {
+        file.action == Action::Write && !file.tracked && file.target.starts_with(root)
+    });
+    let delete = if created.is_empty() {
+        String::new()
+    } else {
+        format!(", delete {created}")
+    };
     let hint = format!(
-        "git tracks {}, so committing these edits sets Reef up for everyone who works in \
-         this repository. To set it up for yourself only, restore them with git restore and \
-         run reef init --local.",
-        tracked.join(", ")
+        "git tracks {tracked}, so committing these edits sets Reef up for everyone who works \
+         in this repository. To set it up for yourself only, undo this run's edits to them\
+         {delete}, and run reef init --local."
     );
     let mut next = rerun(args, global);
     next.push("--local".to_owned());
