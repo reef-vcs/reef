@@ -1501,6 +1501,59 @@ async fn a_mounted_store_is_named_read_only() {
     }
 }
 
+/// #602: `reef here` in a `store-missing` workspace names the store and
+/// its build, then the move that mounts it once built; a workspace that
+/// installed its own copy at the mount gets its step instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_names_a_missing_store_and_its_build() {
+    let (daemon, repo) = with_repo().await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let hint = here["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("No build of store deps for this lockfile, so vendor/deps is not mounted"),
+        "{hint}"
+    );
+    let next: Vec<&str> = here["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        next[..7],
+        ["reef", "store", "build", "deps", "--repo", &repo.id, "--rev"],
+        "{here}"
+    );
+
+    let mut build = next.clone();
+    build.remove(0);
+    json(&run(reef(&daemon), &build).await);
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(
+        here["next"],
+        serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
+        "{here}"
+    );
+    let moved = json(&run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await);
+    assert_eq!(moved["attention"], Value::Null, "{moved}");
+
+    commit_at_root(&repo.root, &[("deps.lock", "v2\n")]).await;
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    std::fs::create_dir_all(path.join("vendor/deps")).unwrap();
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_ne!(here["next"][1], "store", "{here}");
+    assert_ne!(here["next"][2], "inspect", "{here}");
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets
