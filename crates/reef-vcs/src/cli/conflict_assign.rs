@@ -768,21 +768,35 @@ async fn create_on(
 ) -> Result<v1::Workspace, CliError> {
     let flags = super::provenance::SessionFlags::default();
     let state_dir: Option<PathBuf> = global.state_dir().ok();
-    let request = CreateWorkspaceRequest {
-        repo: scope.repo_id.clone(),
-        owner: default_owner(),
-        purpose: format!("resolve {}", short(&reverse_hex(change_id))),
-        start: Some(v1::create_workspace_request::Start::Change(
-            change_id.to_owned(),
-        )),
-        provenance: flags.declaration(state_dir.as_deref())?,
-        ..CreateWorkspaceRequest::default()
-    };
+    let request = claim_workspace(
+        &scope.repo_id,
+        change_id,
+        flags.declaration(state_dir.as_deref())?,
+    );
     let repo = RepoArg::parse(&scope.repo_id)?;
     let response = super::ws::create_declared(ctx, &repo, request, &flags).await?;
     response
         .workspace
         .ok_or_else(|| super::repo::missing("workspace"))
+}
+
+/// The `CreateWorkspace` request for a workspace in `repo` editing
+/// `change_id`, declared as `provenance`.
+fn claim_workspace(
+    repo: &str,
+    change_id: &str,
+    provenance: Option<v1::ProvenanceDeclaration>,
+) -> CreateWorkspaceRequest {
+    CreateWorkspaceRequest {
+        repo: repo.to_owned(),
+        owner: default_owner(),
+        purpose: format!("resolve {}", short(&reverse_hex(change_id))),
+        start: Some(v1::create_workspace_request::Start::Change(
+            change_id.to_owned(),
+        )),
+        provenance,
+        ..CreateWorkspaceRequest::default()
+    }
 }
 
 pub(crate) async fn release(ctx: &Ctx, args: ReleaseArgs) -> Result<(), CliError> {
@@ -900,6 +914,15 @@ async fn send_assign(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #279: a claim's workspace leaves out a store with no build
+    /// whatever the daemon's default, since an API 76 daemon fails one
+    /// unspecified.
+    #[test]
+    fn claim_skips_a_missing_store() {
+        let sent = claim_workspace("repo", "00", None);
+        assert_eq!(sent.missing_stores(), v1::MissingStores::Skip);
+    }
 
     fn row(state: &str) -> ConflictAssignment {
         ConflictAssignment {
