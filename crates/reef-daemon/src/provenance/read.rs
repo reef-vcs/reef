@@ -1,22 +1,27 @@
-//! Reading provenance records (R3.04): every read checks each record again,
-//! in ADR 0055's order, and takes every field it reports from the verified
+//! Reading provenance records (R3.04): every read checks each record in
+//! ADR 0055's order, and takes every field it reports from the verified
 //! payload, never from the columns, as evidence reads do.
 //!
 //! 1. The envelope, its key from `evidence_keys`, the signature, the
 //!    statement; then every index column must equal the payload, the id
 //!    must be the canonical envelope's SHA-256. All of that is
-//!    `SIGNATURE_CHECK_VALID`; anything else `INVALID`.
+//!    `SIGNATURE_CHECK_VALID`; anything else `INVALID`. The signature check
+//!    itself depends only on the envelope's bytes and the public key's, so
+//!    its verified result is cached in memory keyed by the BLAKE3 digest of
+//!    both (#591); the column comparisons still run on every read.
 //! 2. The key's identity: R3.03's certificate check and status at the
 //!    record's `recorded_at`, the daemon being its own witness. On top of
 //!    R3.03's rules, a certificate whose custody is not `daemon`, or whose
 //!    session is not the record's, makes the identity `INVALID`: a
 //!    client's key cannot sign provenance that reads as the daemon's, and a
-//!    held key cannot vouch for another session.
+//!    held key cannot vouch for another session. The keys and their
+//!    revocations are read again on every read, never cached.
 //!
 //! The keys of a page are looked up in one query, and each distinct
 //! certificate is checked once.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use reef_api::v1;
 use reef_evidence::provenance::{Checked, check, context_digest};
@@ -27,6 +32,75 @@ use crate::db::{Db, DbError, DeclaredColumns, StoredProvenance};
 use crate::identity::read::{ReadKey, key_identity, read_keys, unverified_identity};
 use crate::model::Timestamp;
 use crate::service::convert::timestamp;
+
+/// The most verified records kept in memory. Entries are evicted oldest
+/// first past this many distinct envelope-key pairs.
+const CACHE_CAPACITY: usize = 20_000;
+
+/// A signature check's inputs: the BLAKE3 digest of the envelope's bytes and
+/// of the public key's bytes. Different bytes share an entry only on a
+/// BLAKE3 collision.
+type VerdictKey = ([u8; 32], [u8; 32]);
+
+/// Verified records by the bytes they verified over.
+#[derive(Default)]
+struct VerifiedCache {
+    entries: HashMap<VerdictKey, Arc<Checked>>,
+    order: VecDeque<VerdictKey>,
+}
+
+impl VerifiedCache {
+    /// The cached result for `key`.
+    fn get(&self, key: &VerdictKey) -> Option<Arc<Checked>> {
+        self.entries.get(key).cloned()
+    }
+
+    /// Keeps `checked` for `key`, evicting the oldest entry when full. A
+    /// concurrent reader may have stored `key` meanwhile; its result is the
+    /// same, so keep the first.
+    fn insert(&mut self, key: VerdictKey, checked: Arc<Checked>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        if self.entries.len() >= CACHE_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, checked);
+    }
+}
+
+/// The process's verified records.
+static VERIFIED: LazyLock<Mutex<VerifiedCache>> =
+    LazyLock::new(|| Mutex::new(VerifiedCache::default()));
+
+fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
+/// `envelope`'s signature checked with `public_key`, verifying it the first
+/// time this pair of bytes is seen and returning the cached result after.
+/// `None` when the signature does not verify, which is not cached.
+fn verified(envelope: &[u8], public_key: &[u8]) -> Option<Arc<Checked>> {
+    let key = (fingerprint(envelope), fingerprint(public_key));
+    if let Some(checked) = VERIFIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Some(checked);
+    }
+    #[cfg(any(test, feature = "testing"))]
+    SIGNATURE_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let checked = Arc::new(check(envelope, public_key).ok()?);
+    VERIFIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, Arc::clone(&checked));
+    Some(checked)
+}
 
 /// Whether `checked` is `stored`'s record: its canonical form, its id, and
 /// every index column.
@@ -77,14 +151,13 @@ pub fn read_records(
     rows: Vec<StoredProvenance>,
     with_envelope: bool,
 ) -> Result<Vec<v1::ProvenanceRecord>, DbError> {
-    let checked: Vec<(StoredProvenance, Option<Checked>)> = rows
+    let checked: Vec<(StoredProvenance, Option<Arc<Checked>>)> = rows
         .into_iter()
         .map(|stored| {
-            let checked = stored.public_key.as_deref().and_then(|key| {
-                #[cfg(any(test, feature = "testing"))]
-                SIGNATURE_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                check(&stored.row.envelope, key).ok()
-            });
+            let checked = stored
+                .public_key
+                .as_deref()
+                .and_then(|key| verified(&stored.row.envelope, key));
             (stored, checked)
         })
         .collect();
@@ -104,7 +177,7 @@ pub fn read_records(
     };
     Ok(checked
         .into_iter()
-        .map(|(stored, checked)| record_message(&stored, checked.as_ref(), &keys, with_envelope))
+        .map(|(stored, checked)| record_message(&stored, checked.as_deref(), &keys, with_envelope))
         .collect())
 }
 
