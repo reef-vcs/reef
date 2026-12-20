@@ -844,7 +844,14 @@ fn remove_ended_logs(
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %ErrorChain(&error),
+                    "cannot tell whether a follower holds this log; kept"
+                );
+                continue;
+            }
         }
         if !dry_run {
             match std::fs::remove_file(&path) {
@@ -859,8 +866,13 @@ fn remove_ended_logs(
 }
 
 /// Whether a running follower holds `log`: its log is locked from before
-/// it starts until it exits.
+/// it starts until it exits. A follower's log is a regular file, so
+/// anything else is not held and is not opened, since opening a FIFO
+/// blocks.
 fn held(log: &Path) -> io::Result<bool> {
+    if !std::fs::symlink_metadata(log)?.is_file() {
+        return Ok(false);
+    }
     match std::fs::File::open(log)?.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
