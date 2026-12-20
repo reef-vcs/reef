@@ -401,16 +401,20 @@ pub(crate) fn remove_own_log(state_dir: &Path, workspace_id: &str) {
 }
 
 /// A new log for a follower of `workspace_id` in `logs`, under a name of
-/// its own and locked: the follower inherits the lock, so GC leaves the log
-/// while it runs.
-fn open_log(logs: &Path, workspace_id: &str) -> Result<(fs::File, PathBuf), CliError> {
+/// its own and locked with `lock`: the follower inherits the lock, so GC
+/// leaves the log while it runs.
+fn open_log(
+    logs: &Path,
+    workspace_id: &str,
+    lock: fn(&fs::File) -> io::Result<()>,
+) -> Result<(fs::File, PathBuf), CliError> {
     let (file, path) = tempfile::Builder::new()
         .prefix(&format!("follower-{workspace_id}-"))
         .suffix(".log")
         .tempfile_in(logs)
         .and_then(|log| log.keep().map_err(|error| error.error))
         .map_err(|error| spawn_failed("open", logs, &error))?;
-    if let Err(error) = file.lock() {
+    if let Err(error) = lock(&file) {
         let _ = fs::remove_file(&path);
         return Err(spawn_failed("lock", &path, &error));
     }
@@ -483,7 +487,7 @@ pub(crate) fn spawn_follower(
         .mode(0o700)
         .create(&logs)
         .map_err(|error| spawn_failed("create", &logs, &error))?;
-    let (stderr, log) = open_log(&logs, workspace_id)?;
+    let (stderr, log) = open_log(&logs, workspace_id, fs::File::lock)?;
     let child = match command.stderr(stderr).spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -557,6 +561,27 @@ mod tests {
         let login = parse_stat(&format!("5 (-zsh) S 1 {fields}")).unwrap();
         assert_eq!(login.name, "zsh");
         assert_eq!(parse_stat(&format!("5 (x) Z 1 {fields}")), None);
+    }
+
+    /// A filesystem without working locks, such as NFS with no lock
+    /// daemon, still starts the follower: its log, unlocked, is its stderr,
+    /// and says why GC may remove it before the follower exits.
+    #[test]
+    fn an_unlockable_log_still_starts_the_follower() {
+        let logs = tempfile::tempdir().unwrap();
+        let (log, path) = open_log(logs.path(), "abc", |_| {
+            Err(io::Error::from_raw_os_error(libc::ENOLCK))
+        })
+        .expect("a lock failure must not stop the follower");
+        let status = Command::new("sh")
+            .args(["-c", "echo following >&2"])
+            .stderr(log)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let said = fs::read_to_string(&path).unwrap();
+        assert!(said.starts_with("reef: warning: could not lock"), "{said}");
+        assert!(said.ends_with("following\n"), "{said}");
     }
 
     /// R2.26 test 4: a child is alive with its start time, not with
