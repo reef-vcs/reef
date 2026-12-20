@@ -19,8 +19,8 @@ use std::io;
 use std::time::Duration;
 
 use reef_api::v1::{
-    self, CreateWorkspaceRequest, GetWorkspaceRequest, ListWorkspacesRequest, WorkspaceState,
-    create_workspace_request,
+    self, CreateWorkspaceRequest, GetWorkspaceRequest, ListWorkspacesRequest, MissingStores,
+    WorkspaceState, create_workspace_request,
 };
 use reef_client::json::{self, Lease};
 use reef_client::{default_owner, json::reverse_hex};
@@ -32,7 +32,7 @@ use super::input::{Fields, Input, Rules};
 use super::out::TextRender;
 use super::repo::missing;
 use super::scope::is_workspace_not_found;
-use super::ws::{lease_length, note_default_start};
+use super::ws::{lease_length, note_default_start, note_missing_stores};
 use super::ws_run::attach_rule;
 use super::{CREATE_TIMEOUT, CliError, Ctx, Global, RepoArg};
 
@@ -363,6 +363,7 @@ impl CreateRequest {
             owner: self.owner.clone(),
             purpose: self.purpose.clone().unwrap_or_default(),
             lease_length: lease_length(self.lease)?,
+            missing_stores: MissingStores::Skip.into(),
             provenance: (declared != v1::ProvenanceDeclaration::default()).then_some(declared),
             ..CreateWorkspaceRequest::default()
         })
@@ -430,6 +431,7 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
         response => response?,
     };
     note_default_start(ctx, &response.start);
+    note_missing_stores(ctx, &response);
     let start = (!response.start.is_empty()).then_some(response.start);
     let ws = response.workspace.ok_or_else(|| missing("workspace"))?;
     let id = ws.id.clone();
@@ -1024,7 +1026,7 @@ mod tests {
         let sent = request
             .workspace(None, v1::ProvenanceDeclaration::default())
             .unwrap();
-        assert_eq!(sent.missing_stores(), v1::MissingStores::Skip);
+        assert_eq!(sent.missing_stores(), MissingStores::Skip);
     }
 
     #[test]

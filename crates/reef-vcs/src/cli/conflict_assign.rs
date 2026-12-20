@@ -775,13 +775,15 @@ async fn create_on(
     );
     let repo = RepoArg::parse(&scope.repo_id)?;
     let response = super::ws::create_declared(ctx, &repo, request, &flags).await?;
+    super::ws::note_missing_stores(ctx, &response);
     response
         .workspace
         .ok_or_else(|| super::repo::missing("workspace"))
 }
 
 /// The `CreateWorkspace` request for a workspace in `repo` editing
-/// `change_id`, declared as `provenance`.
+/// `change_id`, declared as `provenance`, and without a store that has no
+/// build on any daemon.
 fn claim_workspace(
     repo: &str,
     change_id: &str,
@@ -794,6 +796,7 @@ fn claim_workspace(
         start: Some(v1::create_workspace_request::Start::Change(
             change_id.to_owned(),
         )),
+        missing_stores: v1::MissingStores::Skip.into(),
         provenance,
         ..CreateWorkspaceRequest::default()
     }
