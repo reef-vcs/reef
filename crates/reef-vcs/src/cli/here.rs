@@ -13,7 +13,9 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use reef_api::v1::{self, GetWorkspaceRequest};
-use reef_client::json::{DiskStatus, Repository, Workspace, human_bytes, millis_of};
+use reef_client::json::{
+    AttentionEffect, DiskStatus, Repository, Workspace, human_bytes, millis_of,
+};
 use serde::Serialize;
 
 use super::out::{TextRender, block, shell_line};
@@ -178,6 +180,14 @@ fn inside(ws: &v1::Workspace, in_run: bool, held: bool, disk: Option<&DiskStatus
     let mut workspace = Workspace::from(ws);
     let disk = disk.filter(|disk| disk.level != "ok").cloned();
     let (mut hint, next) = advise_with_disk(&workspace, in_run, held, disk.as_ref());
+    if let Some(AttentionEffect::Informs { hint: sentence }) = workspace
+        .attention
+        .map(|mark| mark.effect)
+        .filter(|_| usable(&workspace))
+    {
+        hint.push(' ');
+        hint.push_str(sentence);
+    }
     if let Some(overlap) = overlap_hint(&workspace) {
         hint.push(' ');
         hint.push_str(&overlap);
@@ -239,10 +249,11 @@ fn overlap_hint(ws: &Workspace) -> Option<String> {
 }
 
 /// [`advise`], with the disk's word where it matters (#272): a `low` disk
-/// after divergence, attention and an expiring lease; then a conflict to
-/// resolve or a person to wait for (steps `resolve`, `ask`, `await_help`),
-/// or being behind trunk; then missing dependencies (#195) while the step is
-/// `work`, where the agent is about to build; then a `warn` disk. At the
+/// after divergence, a mark that blocks the work and an expiring lease;
+/// then a conflict to resolve or a person to wait for (steps `resolve`,
+/// `ask`, `await_help`), or being behind trunk; then missing dependencies
+/// (#195) while the step is `work`, where the agent is about to build;
+/// then a `warn` disk. At the
 /// steps that may still build, the install is a sentence after the hint; at
 /// the rest it is left out (#333).
 fn advise_with_disk(
@@ -251,18 +262,13 @@ fn advise_with_disk(
     held: bool,
     disk: Option<&DiskStatus>,
 ) -> (String, Vec<String>) {
-    let usable = matches!(ws.state.as_str(), "active")
-        && ws
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.state == "active" || lease.state == "in_grace");
     let urgent = ws.divergent
-        || ws.attention.is_some()
+        || blocked(ws)
         || ws
             .lease
             .as_ref()
             .is_some_and(|lease| lease.state == "in_grace" && !in_run);
-    if !usable || urgent {
+    if !usable(ws) || urgent {
         return advise(ws, in_run, held);
     }
     if let Some(disk) = disk.filter(|disk| disk.level == "low") {
@@ -451,9 +457,26 @@ fn missing_install(ws: &Workspace) -> Option<(String, Vec<String>)> {
     Some((format!("{place} has {lockfile} but no {installed}"), next))
 }
 
+/// Whether `ws` can be worked in: active, with a lease that has not run
+/// out past its grace.
+fn usable(ws: &Workspace) -> bool {
+    ws.state == "active"
+        && ws
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.state == "active" || lease.state == "in_grace")
+}
+
+/// Whether `ws` has an attention mark the agent must act on before going
+/// on (#579).
+fn blocked(ws: &Workspace) -> bool {
+    ws.attention
+        .is_some_and(|mark| mark.effect == AttentionEffect::Blocks)
+}
+
 /// What to do in `ws`, by its state: release a healthy one when done (or
 /// nothing, inside `ws run`), renew one in its grace period (R2.11), list a divergent one's commits (R2.27),
-/// inspect a flagged one, make another if it is gone.
+/// inspect one with a mark that blocks the work, make another if it is gone.
 fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
     let argv = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     let lease_state = ws
@@ -465,7 +488,7 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             "Its change is divergent: two or more commits of one change. List them, then abandon the one to drop (reef abandon <commit id>).".to_owned(),
             divergent_log(&ws.id, &ws.change_id),
         ),
-        ("active", "active" | "in_grace") if ws.attention.is_some() => (
+        ("active", "active" | "in_grace") if blocked(ws) => (
             "It needs attention; inspect it before going on.".to_owned(),
             argv(&["reef", "ws", "inspect", &ws.id]),
         ),
@@ -920,7 +943,7 @@ impl<'a> From<&'a Inside> for BriefInside<'a> {
             change_id_reverse_hex: &ws.change_id_reverse_hex,
             state: (ws.state != "active").then_some(ws.state.as_str()),
             divergent: ws.divergent,
-            attention: ws.attention.as_deref(),
+            attention: ws.attention.map(|mark| mark.name),
             changed_file_count: ws.changed_file_count,
             step: ws.step.as_deref(),
             conflicted_path_count: ws.conflicted_path_count,
@@ -948,9 +971,9 @@ impl TextRender for Inside {
         if ws.divergent {
             state.push_str(", divergent");
         }
-        if let Some(attention) = &ws.attention {
+        if let Some(attention) = ws.attention {
             state.push_str(", attention: ");
-            state.push_str(attention);
+            state.push_str(attention.name);
         }
         let snapshot = match (self.snapshot_age_ms, &ws.last_snapshot_op) {
             (Some(age), Some(op)) => format!(
@@ -1118,7 +1141,8 @@ mod tests {
         );
         assert!(hint.contains("reef abandon"), "{hint}");
         let mut flagged = workspace("active", Some("active"));
-        flagged.attention = Some("store-missing".into());
+        flagged.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
         let (_, next) = advise(&flagged, true, false);
         assert_eq!(next, ["reef", "ws", "inspect", "0123456789abcdef"]);
     }
@@ -1588,7 +1612,7 @@ mod tests {
     fn text_fits_twelve_lines() {
         let mut ws = workspace("active", Some("active"));
         ws.divergent = true;
-        ws.attention = Some("store-missing".into());
+        ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
         ws.overlaps = vec![overlap(Some("1111222233334444"), false)];
         ws.overlap_count = 2;
         let (hint, next) = advise(&ws, false, false);
@@ -1707,7 +1731,7 @@ mod tests {
 
     /// `reef here` hands the hold it read to the advice (R2.26 test 11).
     /// provider.rs checks the hold end to end on a workspace whose watch
-    /// failed, where `next` is `ws inspect` either way (#575).
+    /// failed (#575), which keeps the step's `next` (#579).
     #[test]
     fn inside_passes_the_hold_to_next() {
         let ws = v1::Workspace {
@@ -1735,6 +1759,46 @@ mod tests {
             serde_json::json!(["reef", "ws", "release", "0123456789abcdef"]),
             "{free}"
         );
+    }
+
+    /// #579: a failed watch leaves the workspace working on the fallback
+    /// timer, so it is a sentence in the hint and the step keeps `next`. A
+    /// mark the agent must act on keeps `ws inspect` first.
+    #[test]
+    fn only_a_blocking_mark_comes_before_the_step() {
+        let marked = |attention: v1::Attention| v1::Workspace {
+            id: "0123456789abcdef".into(),
+            state: v1::WorkspaceState::Active.into(),
+            lease: Some(v1::Lease {
+                state: v1::LeaseState::Active.into(),
+                ..v1::Lease::default()
+            }),
+            changed_file_count: Some(3),
+            step: v1::ChangeStep::Describe.into(),
+            attention: attention.into(),
+            ..v1::Workspace::default()
+        };
+        let lagging = inside(&marked(v1::Attention::WatchFailed), false, false, None);
+        assert_eq!(lagging.next, ["reef", "describe", "-m"]);
+        assert!(
+            lagging.hint.starts_with("3 files changed")
+                && lagging.hint.contains("`watcher.fallback_interval`")
+                && lagging.hint.contains("`reef ws snapshot` records it now"),
+            "{}",
+            lagging.hint
+        );
+        let blocked = inside(&marked(v1::Attention::StoreMissing), false, false, None);
+        assert_eq!(blocked.next, ["reef", "ws", "inspect", "0123456789abcdef"]);
+        assert!(!blocked.hint.contains("fallback"), "{}", blocked.hint);
+        // One that cannot be worked in is not told to snapshot.
+        let mut expired = marked(v1::Attention::WatchFailed);
+        expired.lease = None;
+        let mut releasing = marked(v1::Attention::WatchFailed);
+        releasing.state = v1::WorkspaceState::Releasing.into();
+        for ws in [expired, releasing] {
+            let gone = inside(&ws, false, false, None);
+            assert!(!gone.hint.contains("fallback"), "{}", gone.hint);
+        }
     }
 
     /// #432: a `warn` disk with an idle workspace to release told a change

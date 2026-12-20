@@ -155,7 +155,7 @@ impl<'a> From<&'a json::Workspace> for Workspace<'a> {
             owner: &ws.owner,
             state: (!ws.state.is_empty() && ws.state != "active").then_some(ws.state.as_str()),
             divergent: ws.divergent,
-            attention: ws.attention.as_deref(),
+            attention: ws.attention.map(|mark| mark.name),
             changed_file_count: ws.changed_file_count,
             disk: None,
             overlaps: ws.overlaps.iter().map(Overlap::from).collect(),
@@ -1103,7 +1103,7 @@ mod tests {
         let flagged = json::Workspace {
             state: "releasing".into(),
             divergent: true,
-            attention: Some("divergent".into()),
+            attention: json::AttentionMark::of(reef_api::v1::Attention::Divergent.into()),
             ..full.clone()
         };
         let brief = value(&Workspace::from(&flagged));
@@ -1346,7 +1346,7 @@ mod tests {
         let flagged = json::Workspace {
             state: "releasing".into(),
             divergent: true,
-            attention: Some("divergent".into()),
+            attention: json::AttentionMark::of(reef_api::v1::Attention::Divergent.into()),
             ..workspace.clone()
         };
         let overlapped = overlapping(&workspace);

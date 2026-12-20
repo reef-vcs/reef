@@ -166,23 +166,64 @@ pub fn state_name(state: i32) -> &'static str {
     }
 }
 
+/// Why a workspace needs attention: the reason's name, and what it asks
+/// of an agent there. Serialized as its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionMark {
+    /// Such as `final-snapshot-failed`.
+    pub name: &'static str,
+    /// What it asks of the agent.
+    pub effect: AttentionEffect,
+}
+
+/// What an attention mark asks of an agent in the workspace (#579).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionEffect {
+    /// The agent must act on it before going on.
+    Blocks,
+    /// The workspace still works.
+    Informs {
+        /// What the mark costs and what helps, in one sentence.
+        hint: &'static str,
+    },
+}
+
+impl AttentionMark {
+    /// `attention`'s mark; `None` when the workspace needs none.
+    pub fn of(attention: i32) -> Option<Self> {
+        use AttentionEffect::{Blocks, Informs};
+        let (name, effect) = match v1::Attention::try_from(attention) {
+            Ok(v1::Attention::Unspecified) => return None,
+            Ok(v1::Attention::Divergent) => ("divergent", Blocks),
+            Ok(v1::Attention::StaleRecovered) => ("stale-recovered", Blocks),
+            Ok(v1::Attention::FinalSnapshotFailed) => ("final-snapshot-failed", Blocks),
+            Ok(v1::Attention::StoreHashMismatch) => ("store-hash-mismatch", Blocks),
+            Ok(v1::Attention::StoreMissing) => ("store-missing", Blocks),
+            Ok(v1::Attention::WatchFailed) => (
+                "watch-failed",
+                Informs {
+                    hint: "This workspace's file watch could not be attached, so it is snapshotted on the fallback timer: a write can take up to `watcher.fallback_interval` (60 s by default) to be recorded, and `reef ws snapshot` records it now.",
+                },
+            ),
+            Ok(v1::Attention::UpperMissing) => ("upper-missing", Blocks),
+            Ok(v1::Attention::MountFailed) => ("mount-failed", Blocks),
+            Err(_) => (UNKNOWN, Blocks),
+        };
+        Some(Self { name, effect })
+    }
+}
+
+impl Serialize for AttentionMark {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name)
+    }
+}
+
 /// An attention reason's name, such as `final-snapshot-failed`; `None`
 /// when the workspace needs none. The daemon's `Attention::as_str`; a test
 /// in the daemon keeps the two equal.
 pub fn attention_name(attention: i32) -> Option<&'static str> {
-    let name = match v1::Attention::try_from(attention) {
-        Ok(v1::Attention::Unspecified) => return None,
-        Ok(v1::Attention::Divergent) => "divergent",
-        Ok(v1::Attention::StaleRecovered) => "stale-recovered",
-        Ok(v1::Attention::FinalSnapshotFailed) => "final-snapshot-failed",
-        Ok(v1::Attention::StoreHashMismatch) => "store-hash-mismatch",
-        Ok(v1::Attention::StoreMissing) => "store-missing",
-        Ok(v1::Attention::WatchFailed) => "watch-failed",
-        Ok(v1::Attention::UpperMissing) => "upper-missing",
-        Ok(v1::Attention::MountFailed) => "mount-failed",
-        Err(_) => UNKNOWN,
-    };
-    Some(name)
+    AttentionMark::of(attention).map(|mark| mark.name)
 }
 
 fn watcher_name(watcher: i32) -> &'static str {
@@ -439,7 +480,7 @@ pub struct Workspace {
     pub divergent: bool,
     /// Why it needs attention, if it does.
     #[schemars(schema_with = "attention_name_schema_or_null")]
-    pub attention: Option<String>,
+    pub attention: Option<AttentionMark>,
     /// When it was created.
     pub created_at: Option<String>,
     /// When its last snapshot recorded an operation.
@@ -944,7 +985,7 @@ impl From<&v1::Workspace> for Workspace {
             path: ws.path.clone(),
             state: state_name(ws.state).to_owned(),
             divergent: ws.divergent,
-            attention: attention_name(ws.attention).map(str::to_owned),
+            attention: AttentionMark::of(ws.attention),
             created_at: time(ws.created_at.as_ref()),
             last_snapshot_at: time(ws.last_snapshot_at.as_ref()),
             last_snapshot_op: text(&ws.last_snapshot_operation_id),
