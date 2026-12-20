@@ -1515,8 +1515,19 @@ async fn gc_removes_the_logs_of_ended_workspaces() {
     ];
     let ended = text(&ok(&daemon, &create).await["id"]);
     let held = text(&ok(&daemon, &create).await["id"]);
+    let lost = text(&ok(&daemon, &create).await["id"]);
     wait_record(&daemon, &ended).await;
     wait_record(&daemon, &held).await;
+    wait_record(&daemon, &lost).await;
+    ok(&daemon, &["ws", "release", &lost]).await;
+    until(
+        RECORD_WITHIN,
+        "the released workspace's follower ends",
+        || record(&daemon, &lost).is_none(),
+    )
+    .await;
+    let said = std::fs::read_to_string(log(&daemon, &lost)).unwrap_or_default();
+    assert!(said.contains("cannot be renewed"), "{said:?}");
     let follower = record(&daemon, &ended).unwrap()["follower"]["pid"]
         .as_i64()
         .unwrap();
@@ -1531,10 +1542,12 @@ async fn gc_removes_the_logs_of_ended_workspaces() {
     ok(&daemon, &["ws", "gc", "--dry-run", "--repo", &repo.id]).await;
     assert!(log(&daemon, &ended).exists(), "a dry run removed a log");
     ok(&daemon, &["ws", "gc", "--repo", &repo.id]).await;
-    assert!(
-        !log(&daemon, &ended).exists(),
-        "an ended workspace's log is kept"
-    );
+    for id in [&ended, &lost] {
+        assert!(
+            !log(&daemon, id).exists(),
+            "an ended workspace's log is kept"
+        );
+    }
     assert!(
         log(&daemon, &held).exists(),
         "a held workspace's log is removed"
