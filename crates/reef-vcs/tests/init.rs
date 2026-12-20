@@ -877,8 +877,7 @@ fn init_writes_the_new_agents() {
     );
 }
 
-/// Runs the `git` CLI in `repo`'s root: `reef_testing::git::commit` writes
-/// no index, and `git status` reads one.
+/// Runs the `git` CLI in `repo`'s root and returns its stdout.
 fn git(repo: &Fixture, args: &[&str]) -> String {
     let output = Command::new("git")
         .env("HOME", repo.home())
@@ -936,7 +935,7 @@ fn local_writes_only_files_git_does_not_show() {
             (".mcp.json", "skipped"),
             (".agents/skills/reef/SKILL.md", "wrote"),
             (&codex.display().to_string(), "wrote"),
-            // `git init`'s template has one already.
+            // `gix::init`'s template has one already.
             (".git/info/exclude", "updated"),
         ])
     );
@@ -986,7 +985,6 @@ fn local_writes_only_files_git_does_not_show() {
         "{value}"
     );
 
-    // Again: nothing to do, and `--check --local` agrees.
     let again = json(&repo.init(&["--local"]));
     assert!(
         actions(&again, &repo.root)
@@ -996,7 +994,6 @@ fn local_writes_only_files_git_does_not_show() {
     );
     repo.init(&["--check", "--local"]).assert().success();
 
-    // A lost exclude line is stale, and `--local` puts it back.
     repo.write(
         ".git/info/exclude",
         "# mine\n/CLAUDE.local.md\n/.agents/skills/reef/SKILL.md",
@@ -1029,7 +1026,7 @@ fn local_writes_only_files_git_does_not_show() {
 
 /// #192: on a repository whose only agent file is a committed AGENTS.md,
 /// `--local` writes for the agents whose home directories exist, and none
-/// of their user-level files, which would apply to every repository.
+/// of the user-level skills `--user` would add.
 #[test]
 fn local_finds_the_agents_this_user_runs() {
     let repo = Fixture::new();
@@ -1113,7 +1110,6 @@ fn plain_init_names_tracked_files_and_local() {
         "{text}"
     );
 
-    // Files git does not track yet: nothing to say.
     let fresh = Fixture::new();
     fs::create_dir(fresh.root.join(".claude")).unwrap();
     fresh.write("AGENTS.md", "# Mine\n");

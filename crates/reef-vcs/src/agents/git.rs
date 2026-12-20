@@ -1,6 +1,6 @@
 //! What `reef init` asks git about the repository it writes in: which of
 //! its files git tracks, and where git's own ignore list (`info/exclude`)
-//! is (#192). The CLI links no git library, so it runs the `git` binary.
+//! is (#192).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -24,8 +24,7 @@ pub(crate) struct Git {
 impl Git {
     /// The git working tree at `root` (canonical). None when `git` is not
     /// installed, `root` is in no git working tree, or the tree's top is
-    /// another directory: a jj repository inside someone's dotfiles
-    /// repository must not borrow that repository's index.
+    /// another directory.
     pub(crate) fn open(root: &Path) -> Result<Option<Git>, FileError> {
         let output = Command::new("git")
             .arg("-C")

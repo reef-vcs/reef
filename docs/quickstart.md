@@ -210,7 +210,7 @@ $ reef init --local
 skipped AGENTS.md (no untracked variant; Reef's skills carry the guide)
 wrote CLAUDE.local.md
 wrote .claude/skills/reef/SKILL.md
-skipped .mcp.json (Claude Code reads a project's MCP servers only from .mcp.json; run `claude mcp add --scope local reef -- reef mcp` instead)
+skipped .mcp.json (Claude Code has no untracked project MCP file; run `claude mcp add --scope local reef -- reef mcp` instead)
 wrote .agents/skills/reef/SKILL.md
 wrote /Users/you/.codex/config.toml
 updated .git/info/exclude
@@ -225,7 +225,7 @@ updated .git/info/exclude
 | opencode | `.agents/skills/reef/SKILL.md` | `~/.config/opencode/opencode.json` |
 | Cursor | `.cursor/rules/reef.mdc` | none |
 
-`AGENTS.md` has no untracked variant, so `--local` leaves it alone. Claude Code keeps a project's MCP servers for one user in `~/.claude.json`, which Reef does not edit. Codex and opencode read no untracked project configuration, so their MCP entries go in your user configuration and apply in every repository on this machine. `--user` adds each agent's user-level skill as well. `reef init --check --local` checks the same files.
+`AGENTS.md` has no untracked variant, so `--local` leaves it alone. Claude Code keeps a project's MCP servers for one user in `~/.claude.json`, which Reef does not edit. Codex and opencode have no project configuration file for one user, so their MCP entries go in your user configuration and apply in every repository on this machine. `--user` adds each agent's user-level skill as well. `reef init --check --local` checks the same files.
 
 ## Watch it reclaim
 

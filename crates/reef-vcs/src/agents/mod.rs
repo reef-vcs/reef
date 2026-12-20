@@ -144,16 +144,15 @@ impl Harness {
     }
 
     /// What `--local` writes instead of this file, for one user and
-    /// untracked. Every harness is named, so a new one must say.
+    /// untracked.
     pub(crate) fn local(self) -> Local {
         match self {
             Harness::AgentsMd => Local::None("no untracked variant; Reef's skills carry the guide"),
             Harness::ClaudeMd => Local::Instead(Harness::ClaudeLocalMd),
             Harness::McpJson => Local::None(
-                "Claude Code reads a project's MCP servers only from .mcp.json; \
+                "Claude Code has no untracked project MCP file; \
                  run `claude mcp add --scope local reef -- reef mcp` instead",
             ),
-            // Codex and opencode read no untracked project configuration.
             Harness::CodexConfig { user: false } => {
                 Local::Instead(Harness::CodexConfig { user: true })
             }
@@ -927,7 +926,7 @@ pub(crate) struct FileError {
 /// tracks, and writes nothing. `home` is where the user-level files go; a
 /// harness that needs it is skipped without one. In [`Scope::Local`] each
 /// harness is its [`Harness::local`], a tracked file is never written, and
-/// the last file is git's `info/exclude`, listing the rest.
+/// git's `info/exclude`, listing the rest, comes last when there is any.
 pub(crate) fn plan(
     root: &Path,
     home: Option<&Home>,
@@ -944,7 +943,6 @@ pub(crate) fn plan(
         tracked: false,
     };
     let mut plan: Vec<FileAction> = Vec::new();
-    // A local harness may be one `--user` named too.
     let mut planned: Vec<Harness> = Vec::new();
     for &asked in harnesses {
         let harness = match (scope, asked.local()) {
@@ -1041,8 +1039,8 @@ pub(crate) fn plan(
 }
 
 /// `--local`'s two rules: skips each file git tracks that `plan` would
-/// write, and lists the rest of its repository files in git's
-/// `info/exclude`, the plan's last file.
+/// write, and appends git's `info/exclude`, listing the rest of its
+/// repository files, when there is any.
 fn hide(git: &Git, plan: &mut Vec<FileAction>) -> Result<(), FileError> {
     for file in plan.iter_mut() {
         if file.tracked && matches!(file.action, Action::Write | Action::Update) {
@@ -2635,8 +2633,6 @@ mod tests {
             !found.contains(&Harness::CodexConfig { user: true }),
             "{found:?}"
         );
-        // `--local` alone: the agent's repository files, not its user-level
-        // ones.
         assert_eq!(
             detect(&root, Some(&home), false, &[]),
             [&[Harness::AgentsMd], harnesses(Agent::ClaudeCode)].concat()
@@ -3111,7 +3107,6 @@ mod tests {
         assert_eq!(names.len(), 2, "{names:?}");
     }
 
-    /// Every harness, by a match that stops compiling when one is added.
     fn every_harness() -> Vec<Harness> {
         let mut every = vec![
             Harness::AgentsMd,
@@ -3127,19 +3122,6 @@ mod tests {
                 Harness::CodexConfig { user },
                 Harness::OpencodeJson { user },
             ]);
-        }
-        for &harness in &every {
-            match harness {
-                Harness::AgentsMd
-                | Harness::ClaudeMd
-                | Harness::ClaudeLocalMd
-                | Harness::ClaudeSkill { .. }
-                | Harness::CursorRule
-                | Harness::McpJson
-                | Harness::AgentSkill { .. }
-                | Harness::CodexConfig { .. }
-                | Harness::OpencodeJson { .. } => {}
-            }
         }
         every
     }

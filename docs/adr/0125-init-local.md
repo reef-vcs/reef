@@ -9,7 +9,7 @@
 
 `reef init` writes Reef's instructions and MCP entry into the files a repository's agents read: a section in `AGENTS.md` and `CLAUDE.md`, Reef's entry in `.mcp.json`, `.codex/config.toml` and `opencode.json`, and Reef's own skill and rule files. In a team's repository those files are tracked and maintained by the team. Running `reef init` there to try Reef edited them, and committing the edits would have set Reef up for everyone, with an MCP entry that fails for anyone without Reef installed. Nothing in the output said so.
 
-Each harness reads files of its own, and only some have a variant one user keeps out of git: Claude Code reads `CLAUDE.local.md` beside `CLAUDE.md`. Codex and opencode read a user-level configuration (`$CODEX_HOME/config.toml`, `~/.config/opencode/opencode.json`), but no untracked project file. Claude Code keeps a user's own project MCP servers in `~/.claude.json`, a state file that Reef does not edit. `AGENTS.md` has no variant: Codex's `AGENTS.override.md` replaces `AGENTS.md` rather than adding to it. Git ignores any path listed in `.git/info/exclude`, which is never committed, and Reef's snapshots read the same file (`reef_lib::jj::ignore`), so a listed file reaches no change.
+Each harness reads files of its own, and only some have a variant one user keeps out of git: Claude Code reads `CLAUDE.local.md` beside `CLAUDE.md`. Codex and opencode read a user-level configuration (`$CODEX_HOME/config.toml`, `~/.config/opencode/opencode.json`), and in the project only the file a team shares (`.codex/config.toml`, `opencode.json`), with no variant for one user. Claude Code keeps a user's own project MCP servers in `~/.claude.json`, a state file that Reef does not edit. `AGENTS.md` has no variant: Codex's `AGENTS.override.md` replaces `AGENTS.md` rather than adding to it. Git ignores any path listed in `.git/info/exclude`, which is never committed, and Reef's snapshots read the same file (`reef_lib::jj::ignore`), so a listed file reaches no change.
 
 ## Decision
 
@@ -30,7 +30,7 @@ The set `--local` writes depends only on the harnesses selected, never on which 
 ## Alternatives considered
 
 - **Make `--local` the default when tracked files have other authors.** Reading authorship is slow in a large repository, and a default that changes with history surprises the person who set it up for the team. The hint makes the choice visible instead.
-- **Write `AGENTS.md` and `.mcp.json` when they are absent, and exclude them.** The team could commit its own later, and git would then overwrite the ignored copy without a word. A set that depends on the tree is also harder to predict.
+- **Write `AGENTS.md`, `.mcp.json`, `.codex/config.toml` or `opencode.json` when the team has none, and exclude it.** The team could commit its own later, and git would then overwrite the ignored copy without a word. A set that depends on the tree is also harder to predict.
 - **Edit `~/.claude.json` for Claude Code's MCP server.** It is Claude Code's state file, rewritten while Claude Code runs. Its own command and the plugin are the supported ways in.
 - **Use Codex's `AGENTS.override.md`.** It hides the team's `AGENTS.md` from Codex.
 - **Read tracked files through the daemon.** That adds an RPC and an API revision for what one `git` run answers, and `--no-register` and `--check` must work without a daemon.

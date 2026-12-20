@@ -105,7 +105,8 @@ pub(crate) struct FileJson {
     path: String,
     action: &'static str,
     reason: Option<String>,
-    /// Whether git tracks the file written.
+    /// Whether git tracks the file. Always false for `--check` without
+    /// `--local`, which does not ask git.
     tracked: bool,
     /// For text output: relative to the root.
     #[serde(skip)]
@@ -178,11 +179,8 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     } else {
         agents::running(|name| std::env::var_os(name))
     };
-    // `--local` finds the agents this user runs, but writes their
-    // user-level files only with `--user`: those apply to every repository.
     let used = home.as_ref().filter(|_| args.user || args.local);
     let harnesses = harnesses.unwrap_or_else(|| agents::detect(&root, used, args.user, &running));
-    // Plain `--check`, like its harnesses, goes by the files alone.
     let git = if args.local || !args.check {
         Git::open(&root)?
     } else {
@@ -230,7 +228,7 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
 }
 
 /// The hint and `next` for the files git tracks that `plan` writes, if
-/// any: committing them is a choice for everyone in the repository.
+/// any.
 fn tracked_notice(
     plan: &[FileAction],
     root: &Path,
