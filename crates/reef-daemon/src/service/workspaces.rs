@@ -37,7 +37,7 @@ use crate::model::{
     WorkspaceState,
 };
 use crate::snapshot::{SnapshotKind, index};
-use crate::workspace::{CreateSpec, MissingStores, ReleaseSpec, Start};
+use crate::workspace::{CreateSpec, ManagerError, MissingStores, ReleaseSpec, Start};
 
 /// Serves `WorkspaceService`.
 #[derive(Debug)]
@@ -548,8 +548,10 @@ impl WorkspacesService {
     }
 
     /// Releases workspace `id`, which a create made for a client that
-    /// stopped waiting before its response (#198): nobody holds it or was
-    /// told its path. A failure is logged, and the lease ends it then.
+    /// stopped waiting before its response (#198), unless someone attached
+    /// it since: renewed its lease, as a retried `ws provider create --name`
+    /// does when it finds it. A failure is logged, and the lease ends it
+    /// then.
     async fn release_undelivered(&self, id: WorkspaceId, agent: Option<String>) {
         let released = self
             .state
@@ -561,6 +563,7 @@ impl WorkspacesService {
                 ReleaseSpec {
                     detail: Some("client gone"),
                     agent,
+                    unless_renewed: true,
                     ..ReleaseSpec::default()
                 },
             )
@@ -569,6 +572,10 @@ impl WorkspacesService {
             Ok(_) => tracing::info!(
                 workspace_id = %id,
                 "released a workspace whose client stopped waiting for its create"
+            ),
+            Err(ManagerError::LeaseRenewed(_)) => tracing::info!(
+                workspace_id = %id,
+                "kept a workspace whose client stopped waiting for its create: someone attached it since"
             ),
             Err(error) => tracing::warn!(
                 workspace_id = %id,
@@ -842,6 +849,7 @@ impl WorkspaceService for WorkspacesService {
                     final_snapshot: !request.skip_final_snapshot,
                     detail: None,
                     agent: agent.clone(),
+                    ..ReleaseSpec::default()
                 },
             )
             .await

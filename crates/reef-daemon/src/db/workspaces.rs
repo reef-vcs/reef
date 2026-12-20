@@ -342,15 +342,18 @@ impl Db {
     }
 
     /// Starts a release or reclaim: `active` → `releasing`, only if the
-    /// workspace is `active` and, with `expired_by`, only if its current
-    /// lease is unended and past its grace at that time (`expires_at +
-    /// grace_ms < expired_by`), all in one statement so a heartbeat that
-    /// renewed the lease since the expiry tick read it wins. Returns whether
-    /// the workspace moved; when two callers race, exactly one does.
+    /// workspace is `active`; with `expired_by`, only if its current lease
+    /// is unended and past its grace at that time (`expires_at + grace_ms <
+    /// expired_by`); with `never_renewed`, only if its current lease is
+    /// unended and was never renewed (`last_heartbeat_at = issued_at`). All
+    /// in one statement, so a heartbeat that renewed the lease first wins.
+    /// Returns whether the workspace moved; when two callers race, exactly
+    /// one does.
     pub fn begin_reclaim(
         &self,
         id: WorkspaceId,
         expired_by: Option<Timestamp>,
+        never_renewed: bool,
     ) -> Result<bool, DbError> {
         let _wake = AttentionWake(&self.attention);
         let changed = self.with(|conn| {
@@ -360,8 +363,12 @@ impl Db {
                    AND (?2 IS NULL OR EXISTS (
                         SELECT 1 FROM leases
                         WHERE leases.id = workspaces.lease_id AND leases.ended_at IS NULL
-                          AND leases.expires_at + leases.grace_ms < ?2))",
-                params![id, expired_by],
+                          AND leases.expires_at + leases.grace_ms < ?2))
+                   AND (NOT ?3 OR EXISTS (
+                        SELECT 1 FROM leases
+                        WHERE leases.id = workspaces.lease_id AND leases.ended_at IS NULL
+                          AND leases.last_heartbeat_at = leases.issued_at))",
+                params![id, expired_by, never_renewed],
             )
         })?;
         Ok(changed == 1)

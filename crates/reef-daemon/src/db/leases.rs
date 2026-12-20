@@ -606,7 +606,7 @@ mod tests {
             Renewal::NoWorkspace
         );
 
-        assert!(db.begin_reclaim(ws, None).unwrap());
+        assert!(db.begin_reclaim(ws, None, false).unwrap());
         assert_eq!(
             db.renew_lease(ws, l.id, Timestamp(2_000)).unwrap(),
             Renewal::Releasing
@@ -635,15 +635,43 @@ mod tests {
         l.grace = Duration::from_millis(500);
         db.issue_lease(&l).unwrap();
 
-        assert!(!db.begin_reclaim(ws, Some(Timestamp(1_500))).unwrap());
+        assert!(!db.begin_reclaim(ws, Some(Timestamp(1_500)), false).unwrap());
         assert!(
-            !db.begin_reclaim(unleased, Some(Timestamp(9_000))).unwrap(),
+            !db.begin_reclaim(unleased, Some(Timestamp(9_000)), false)
+                .unwrap(),
             "no lease, nothing expired"
         );
         assert_eq!(db.workspace(ws).unwrap().state, WorkspaceState::Active);
-        assert!(db.begin_reclaim(ws, Some(Timestamp(1_501))).unwrap());
+        assert!(db.begin_reclaim(ws, Some(Timestamp(1_501)), false).unwrap());
         assert_eq!(db.workspace(ws).unwrap().state, WorkspaceState::Releasing);
-        assert!(!db.begin_reclaim(ws, None).unwrap(), "only one caller wins");
+        assert!(
+            !db.begin_reclaim(ws, None, false).unwrap(),
+            "only one caller wins"
+        );
+    }
+
+    #[test]
+    fn a_release_unless_renewed_loses_to_a_heartbeat() {
+        let (db, repo_id, ws, unleased) = fixture();
+        let l = lease(repo_id, ws, "cccc000000000001");
+        db.issue_lease(&l).unwrap();
+        assert!(
+            !db.begin_reclaim(unleased, None, true).unwrap(),
+            "no lease, nothing to have renewed"
+        );
+        db.renew_lease(ws, l.id, Timestamp(1_000)).unwrap();
+        assert!(!db.begin_reclaim(ws, None, true).unwrap());
+        assert_eq!(db.workspace(ws).unwrap().state, WorkspaceState::Active);
+        assert!(db.begin_reclaim(ws, None, false).unwrap());
+    }
+
+    #[test]
+    fn a_release_unless_renewed_starts_on_an_unrenewed_lease() {
+        let (db, repo_id, ws, _) = fixture();
+        db.issue_lease(&lease(repo_id, ws, "cccc000000000001"))
+            .unwrap();
+        assert!(db.begin_reclaim(ws, None, true).unwrap());
+        assert_eq!(db.workspace(ws).unwrap().state, WorkspaceState::Releasing);
     }
 
     #[test]

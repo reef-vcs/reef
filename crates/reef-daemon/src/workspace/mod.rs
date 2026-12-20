@@ -391,6 +391,10 @@ pub struct ReleaseSpec {
     /// The operations' `reef.agent`; `None` for the workspace's owner
     /// (R2.03).
     pub agent: Option<String>,
+    /// Release only if nobody renewed the lease since it was issued:
+    /// whoever did attached the workspace and holds it (#198). Otherwise
+    /// [`ManagerError::LeaseRenewed`].
+    pub unless_renewed: bool,
 }
 
 impl Default for ReleaseSpec {
@@ -400,6 +404,7 @@ impl Default for ReleaseSpec {
             final_snapshot: true,
             detail: None,
             agent: None,
+            unless_renewed: false,
         }
     }
 }
@@ -559,6 +564,10 @@ pub enum ManagerError {
     /// it has no lease); nothing was done.
     #[error("the lease of workspace {0} is not past its grace; not reclaimed")]
     LeaseNotExpired(WorkspaceId),
+    /// A release [`ReleaseSpec::unless_renewed`] found the lease renewed
+    /// since it was issued; nothing was done.
+    #[error("the lease of workspace {0} was renewed since it was issued; not released")]
+    LeaseRenewed(WorkspaceId),
     /// The request named no repository where one is required.
     #[error("a repository must be named")]
     RepoRequired,
@@ -782,6 +791,7 @@ impl Classify for ManagerError {
             | Self::FinalSnapshotRepositoryGone { .. } => ErrorKind::Unavailable,
             Self::NotActive { .. }
             | Self::LeaseNotExpired(_)
+            | Self::LeaseRenewed(_)
             | Self::WriteInFlight { .. }
             | Self::RepositoryHasWorkspaces { .. }
             | Self::RewriteSnapshot { .. } => ErrorKind::Conflict,

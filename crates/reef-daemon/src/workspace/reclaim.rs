@@ -71,7 +71,8 @@ impl Manager {
     /// Ends an `active` workspace's life:
     ///
     /// 1. `releasing` (for [`ReclaimReason::Expired`], only if the lease is
-    ///    still past its grace: a heartbeat since the tick wins), and
+    ///    still past its grace: a heartbeat since the tick wins; with
+    ///    [`ReleaseSpec::unless_renewed`], only if it was never renewed), and
     ///    untracked so no watcher snapshot races the final one.
     /// 2. A final snapshot (unless `spec.final_snapshot` is off), described
     ///    `reef: final snapshot of workspace <id> (<reason>)`. If the root is
@@ -130,7 +131,7 @@ impl Manager {
                     state: record.state,
                 });
             }
-            self.begin_reclaim(id, record.repo_id, reason)?;
+            self.begin_reclaim(id, record.repo_id, reason, &spec)?;
             entry.update_record(|record| record.state = WorkspaceState::Releasing);
             false
         };
@@ -420,19 +421,23 @@ impl Manager {
 
     /// Step 1 of [`Manager::reclaim`]: `active` to `releasing` in the
     /// database (for [`ReclaimReason::Expired`], only if the lease is still
-    /// past its grace), or why not.
+    /// past its grace; with [`ReleaseSpec::unless_renewed`], only if it was
+    /// never renewed), or why not.
     fn begin_reclaim(
         &self,
         id: WorkspaceId,
         repo: RepoId,
         reason: ReclaimReason,
+        spec: &ReleaseSpec,
     ) -> Result<(), ManagerError> {
         let expired_by = (reason == ReclaimReason::Expired).then(Timestamp::now);
-        if self.db.begin_reclaim(id, expired_by)? {
+        if self.db.begin_reclaim(id, expired_by, spec.unless_renewed)? {
             return Ok(());
         }
         let state = self.db.workspace(id)?.state;
-        Err(if state == WorkspaceState::Active {
+        Err(if state == WorkspaceState::Active && spec.unless_renewed {
+            ManagerError::LeaseRenewed(id)
+        } else if state == WorkspaceState::Active {
             ManagerError::LeaseNotExpired(id)
         } else {
             ManagerError::NotActive { id, repo, state }
@@ -505,7 +510,7 @@ impl Manager {
             _ => {}
         }
         if record.state == WorkspaceState::Active {
-            self.begin_reclaim(id, record.repo_id, reason)?;
+            self.begin_reclaim(id, record.repo_id, reason, spec)?;
         }
         let mut details = Vec::new();
         if missing {
@@ -550,7 +555,7 @@ impl Manager {
     pub async fn strand_releasing(&self, id: WorkspaceId) -> Result<(), ManagerError> {
         let entry = self.active_entry(id)?;
         let _scan = entry.scan_lock.lock().await;
-        if !self.db.begin_reclaim(id, None)? {
+        if !self.db.begin_reclaim(id, None, false)? {
             return Err(ManagerError::NotActive {
                 id,
                 repo: entry.record().repo_id,

@@ -465,6 +465,7 @@ async fn build_in_scratch(
         final_snapshot: false,
         detail: Some(BUILD_DETAIL),
         agent: request.agent.clone(),
+        ..ReleaseSpec::default()
     };
     let op_id = match manager
         .leases()
