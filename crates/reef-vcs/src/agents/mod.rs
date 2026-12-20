@@ -218,7 +218,41 @@ pub(crate) enum Scope<'a> {
     Shared(Option<&'a Git>),
     /// Only this user (`--local`): never a tracked file, and every file
     /// it writes in the repository listed in git's info/exclude.
-    Local(&'a Git),
+    Local {
+        git: &'a Git,
+        /// Whether the user named the agents (`--agents` with a list, or
+        /// `--user`) rather than `auto` finding them. Unnamed, an agent
+        /// whose home directory is missing gets no user-level file.
+        named: bool,
+    },
+}
+
+impl Scope<'_> {
+    /// What `plan` writes for `asked`, or the file it skips and why.
+    fn harness(
+        self,
+        asked: Harness,
+        root: &Path,
+        home: Option<&Home>,
+    ) -> Result<Harness, (PathBuf, String)> {
+        let skip = |harness: Harness, why: String| {
+            let path = harness.path(root, home);
+            Err((
+                path.unwrap_or_else(|| PathBuf::from(harness.home_path())),
+                why,
+            ))
+        };
+        match (self, asked.local()) {
+            (Scope::Shared(_), _) | (Scope::Local { .. }, Local::Same) => Ok(asked),
+            (Scope::Local { named, .. }, Local::Instead(local)) => {
+                match home.filter(|_| !named).and_then(|home| unused(home, local)) {
+                    Some(why) => skip(local, why),
+                    None => Ok(local),
+                }
+            }
+            (Scope::Local { .. }, Local::None(why)) => skip(asked, why.to_owned()),
+        }
+    }
 }
 
 /// The home directory and the agents' directories in it, which their
@@ -257,10 +291,14 @@ impl Home {
 
     /// Whether `place` exists as a directory.
     fn has(&self, place: Place) -> bool {
+        self.place(place).is_dir()
+    }
+
+    fn place(&self, place: Place) -> PathBuf {
         match place {
-            Place::ClaudeHome => self.claude.is_dir(),
-            Place::CodexHome => self.codex.is_dir(),
-            Place::Config(name) => self.config.join(name).is_dir(),
+            Place::ClaudeHome => self.claude.clone(),
+            Place::CodexHome => self.codex.clone(),
+            Place::Config(name) => self.config.join(name),
         }
     }
 }
@@ -306,7 +344,8 @@ pub(crate) struct Sign {
     /// What Reef writes for it in the repository.
     harnesses: &'static [Harness],
     /// Directories in the home directory that show the agent is used on
-    /// this machine, so `auto --user` writes its user-level files.
+    /// this machine, so `auto` with `--user` or `--local` writes its
+    /// user-level files.
     home: &'static [Place],
     /// What `--user` adds outside the repository, which also turns the
     /// agent's files on.
@@ -927,7 +966,9 @@ pub(crate) struct FileError {
 /// tracks, and writes nothing. `home` is where the user-level files go; a
 /// harness that needs it is skipped without one. In [`Scope::Local`] each
 /// harness is its [`Harness::local`], a tracked file is never written, and
-/// git's `info/exclude`, listing the rest, comes last when there is any.
+/// git's `info/exclude`, listing the rest, comes last when there is any;
+/// unless the agents were named, a user-level file that replaces a
+/// repository one is skipped when its agent's home directory is missing.
 pub(crate) fn plan(
     root: &Path,
     home: Option<&Home>,
@@ -946,14 +987,10 @@ pub(crate) fn plan(
     let mut plan: Vec<FileAction> = Vec::new();
     let mut planned: Vec<Harness> = Vec::new();
     for &asked in harnesses {
-        let harness = match (scope, asked.local()) {
-            (Scope::Shared(_), _) | (Scope::Local(_), Local::Same) => asked,
-            (Scope::Local(_), Local::Instead(local)) => local,
-            (Scope::Local(_), Local::None(why)) => {
-                let path = asked
-                    .path(root, home)
-                    .unwrap_or_else(|| PathBuf::from(asked.home_path()));
-                plan.push(skip(path, why.to_owned()));
+        let harness = match scope.harness(asked, root, home) {
+            Ok(harness) => harness,
+            Err((path, why)) => {
+                plan.push(skip(path, why));
                 continue;
             }
         };
@@ -1035,7 +1072,7 @@ pub(crate) fn plan(
         // Plain init asks git only for the notice: when git cannot answer
         // (a damaged index), nothing is marked tracked.
         Scope::Shared(Some(git)) => track(git, &mut plan).unwrap_or(()),
-        Scope::Local(git) => {
+        Scope::Local { git, .. } => {
             track(git, &mut plan)?;
             hide(git, &mut plan)?;
         }
@@ -1062,6 +1099,27 @@ fn hide(git: &Git, plan: &mut Vec<FileAction>) -> Result<(), FileError> {
     let exclude = exclude(git, plan)?;
     plan.extend(exclude);
     Ok(())
+}
+
+/// Why `--local` under `auto` skips `harness`, an agent's user-level file:
+/// none of the agent's directories in `home` exists, so the agent looks
+/// unused on this machine. None when one does.
+fn unused(home: &Home, harness: Harness) -> Option<String> {
+    let sign = SIGNS.iter().find(|sign| sign.user.contains(&harness))?;
+    let &place = sign.home.first()?;
+    if sign.home.iter().any(|&place| home.has(place)) {
+        return None;
+    }
+    let (name, value) = match sign.agent {
+        Agent::ClaudeCode => ("Claude Code", "claude"),
+        Agent::Cursor => ("Cursor", "cursor"),
+        Agent::Codex => ("Codex", "codex"),
+        Agent::Opencode => ("opencode", "opencode"),
+    };
+    Some(format!(
+        "{} not found, so {name} looks unused here; reef init --local --agents {value} writes it",
+        home.place(place).display()
+    ))
 }
 
 /// Whether a directory strictly between `top` and `file` (under it) has a

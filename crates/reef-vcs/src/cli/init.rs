@@ -153,6 +153,7 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
         };
     }
     let harnesses = harnesses(&args)?;
+    let named = harnesses.is_some() || args.user;
     let path = absolute(&args.path)?;
     let (registered, root) = if args.check || global.no_register {
         (None, find_root(&path)?)
@@ -187,7 +188,7 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
         None
     };
     let scope = match (&git, args.local) {
-        (Some(git), true) => Scope::Local(git),
+        (Some(git), true) => Scope::Local { git, named },
         (None, true) => {
             return Err(CliError::Usage(format!(
                 "--local lists Reef's files in git's info/exclude, and git found no working tree \
