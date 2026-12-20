@@ -71,23 +71,35 @@ pub fn no_automatic_snapshots(config: &mut Config) {
     watcher.notify_attach_background = false;
 }
 
-/// What [`hold_creates_after_row`] holds.
-static AFTER_ROW: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
-
-/// Holds every create after its row and lease are written while the guard
-/// lives, or until its caller stops waiting, so a test can drop the client
-/// there (#198). Nextest runs each test in its own process.
-pub async fn hold_creates_after_row() -> tokio::sync::RwLockWriteGuard<'static, ()> {
-    AFTER_ROW.write().await
+/// Where [`hold_creates`] holds a create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateHold {
+    /// After its repository is resolved, before its base step starts.
+    BeforeBase,
+    /// After its row and lease are written.
+    AfterRow,
 }
 
-/// Where a create waits while a test holds [`hold_creates_after_row`], or
+/// What [`hold_creates`] holds, by [`CreateHold`].
+static HOLDS: [tokio::sync::RwLock<()>; 2] = [
+    tokio::sync::RwLock::const_new(()),
+    tokio::sync::RwLock::const_new(()),
+];
+
+/// Holds every create at `at` while the guard lives, or until its caller
+/// stops waiting, so a test can drop the client there (#198). Nextest runs
+/// each test in its own process.
+pub async fn hold_creates(at: CreateHold) -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    HOLDS[at as usize].write().await
+}
+
+/// Where a create waits while a test holds [`hold_creates`] at `at`, or
 /// until `abandoned`, its
 /// [`CreateSpec::abandoned`](crate::workspace::CreateSpec::abandoned), is
 /// cancelled.
-pub(crate) async fn after_row(abandoned: &tokio_util::sync::CancellationToken) {
+pub(crate) async fn create_at(at: CreateHold, abandoned: &tokio_util::sync::CancellationToken) {
     tokio::select! {
-        _held = AFTER_ROW.read() => {}
+        _held = HOLDS[at as usize].read() => {}
         () = abandoned.cancelled() => {}
     }
 }

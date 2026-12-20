@@ -27,6 +27,7 @@ use reef_daemon::backend::{BackendChoice, BackendKind};
 use reef_daemon::client::ClientError;
 use reef_daemon::error::detail_of;
 use reef_daemon::model::{ReclaimReason, WorkspaceState};
+use reef_daemon::testing::{CreateHold, hold_creates};
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::{ChangeSummary, CommitIdHex, Repo, RepoPath};
 use reef_testing::synth::{self, Preset};
@@ -1875,9 +1876,37 @@ async fn abandoned_create_leaves_its_base() {
     assert_create_leaves_nothing(&daemon, &repo, &id).await;
 }
 
+/// #198: a create whose client gave up before its base step started never
+/// starts the base checkout: a retry builds it. The create is held before
+/// its base ([`CreateHold::BeforeBase`]), so the client is dropped there
+/// whatever the machine's load.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_dropped_before_its_base_checks_nothing_out() {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+        config.presence.progress_after = Duration::ZERO;
+    })
+    .await;
+    let hold = hold_creates(CreateHold::BeforeBase).await;
+    let (id, mut stream) = drop_create_at(&daemon, &repo, request(&repo, None), "resolve").await;
+    wait_for_ended(&mut stream, ABANDON_BOUND).await;
+    drop(hold);
+
+    let retry = daemon
+        .client
+        .create_workspace(request(&repo, None))
+        .await
+        .unwrap();
+    assert!(
+        !retry.base_was_cached,
+        "the abandoned create checked the base out"
+    );
+    assert_create_leaves_nothing(&daemon, &repo, &id).await;
+}
+
 /// #198: a create whose client gave up while the copy backend copied its
 /// tree leaves no directory, state directory or jj workspace, without
-/// waiting for the next daemon start.
+/// waiting for the next daemon start, and stops before it creates its jj
+/// workspace.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_dropped_while_copying_leaves_nothing() {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Medium, |config| {
@@ -1891,24 +1920,30 @@ async fn create_dropped_while_copying_leaves_nothing() {
     assert_create_leaves_nothing(&daemon, &repo, &id).await;
     let all = all_workspaces(&daemon).await;
     assert!(all.is_empty(), "{all:?}");
+    assert!(
+        !any_create_op(&repo.root).await,
+        "the abandoned create made its jj workspace"
+    );
 }
 
-/// #198: a create whose client gave up after its row and lease were
-/// written leaves no active workspace that nobody holds. The create is
-/// held after its row ([`reef_daemon::testing::hold_creates_after_row`]),
-/// so the client is dropped there whatever the machine's load.
-#[tokio::test(flavor = "multi_thread")]
-async fn create_dropped_after_its_row_leaves_no_active_workspace() {
-    let (daemon, repo) = fixture().await;
-    let hold = reef_daemon::testing::hold_creates_after_row().await;
-    let mut abandoned = Box::pin(daemon.client.create_workspace(request(&repo, None)));
-    let id = tokio::time::timeout(ABANDON_BOUND, async {
+/// Starts a create of the fixture's repository while a test holds creates
+/// after their row ([`CreateHold::AfterRow`]), and returns the create's
+/// future, still waiting, and its workspace once listed.
+async fn create_held_after_row(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+) -> (
+    std::pin::Pin<Box<impl Future<Output = Result<v1::CreateWorkspaceResponse, ClientError>>>>,
+    Workspace,
+) {
+    let mut abandoned = Box::pin(daemon.client.create_workspace(request(repo, None)));
+    let ws = tokio::time::timeout(ABANDON_BOUND, async {
         loop {
             tokio::select! {
                 result = &mut abandoned => panic!("the create finished while held: {result:?}"),
                 () = tokio::time::sleep(Duration::from_millis(50)) => {
-                    if let Some(ws) = all_workspaces(&daemon).await.pop() {
-                        break ws.id;
+                    if let Some(ws) = all_workspaces(daemon).await.pop() {
+                        break ws;
                     }
                 }
             }
@@ -1916,10 +1951,62 @@ async fn create_dropped_after_its_row_leaves_no_active_workspace() {
     })
     .await
     .expect("no row within the bound");
+    (abandoned, ws)
+}
+
+/// #198: a create whose client gave up after its row and lease were
+/// written leaves no active workspace that nobody holds. The create is
+/// held after its row, so the client is dropped there whatever the
+/// machine's load.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_dropped_after_its_row_leaves_no_active_workspace() {
+    let (daemon, repo) = fixture().await;
+    let hold = hold_creates(CreateHold::AfterRow).await;
+    let (abandoned, ws) = create_held_after_row(&daemon, &repo).await;
     drop(abandoned);
-    assert_create_leaves_nothing(&daemon, &repo, &id).await;
+    assert_create_leaves_nothing(&daemon, &repo, &ws.id).await;
     drop(hold);
     let all = all_workspaces(&daemon).await;
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].state(), v1::WorkspaceState::Released, "{all:?}");
+}
+
+/// #198: a workspace someone attached (renewed its lease) after its create
+/// wrote the row is theirs: the create's client giving up does not release
+/// it. `ws provider create --name` retried after a kill attaches so.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_dropped_after_an_attach_keeps_the_workspace() {
+    let (daemon, repo) = fixture().await;
+    let _hold = hold_creates(CreateHold::AfterRow).await;
+    let (abandoned, ws) = create_held_after_row(&daemon, &repo).await;
+    let lease = ws.lease.expect("a lease");
+    // A later millisecond than the lease's issue.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    daemon
+        .client
+        .renew_lease("", &ws.id, &lease.id)
+        .await
+        .unwrap();
+    drop(abandoned);
+
+    // A release would start within milliseconds of the drop.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let state = all_workspaces(&daemon)
+            .await
+            .into_iter()
+            .find(|listed| listed.id == ws.id)
+            .map(|listed| listed.state());
+        assert_eq!(
+            state,
+            Some(v1::WorkspaceState::Active),
+            "the abandoned create released a workspace attached since"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    daemon
+        .client
+        .renew_lease("", &ws.id, &lease.id)
+        .await
+        .expect("the attacher still holds the lease");
 }

@@ -189,6 +189,8 @@ impl Manager {
         // Fails a create that would fail anyway before anything is made.
         self.plan_stores(&resolved.stores, &spec.store_rules(), &resolved.commit)?;
         timings.resolve_ms = lap.next();
+        #[cfg(feature = "testing")]
+        crate::testing::create_at(crate::testing::CreateHold::BeforeBase, &spec.abandoned).await;
         progress.phase("base", 1);
 
         // 3.
@@ -272,7 +274,7 @@ impl Manager {
         }
         timings.insert_ms = lap.next();
         #[cfg(feature = "testing")]
-        crate::testing::after_row(&spec.abandoned).await;
+        crate::testing::create_at(crate::testing::CreateHold::AfterRow, &spec.abandoned).await;
         progress.phase("watch", 7);
         self.load_created(
             &record,
