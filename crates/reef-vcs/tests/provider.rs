@@ -249,20 +249,22 @@ fn zombie(pid: i32) -> bool {
     })
 }
 
+fn log(daemon: &TestDaemon, id: &str) -> PathBuf {
+    daemon
+        .state_dir()
+        .join("logs")
+        .join(format!("follower-{id}.log"))
+}
+
 /// Waits for a follower's record of `id`, showing its log if none comes.
 async fn wait_record(daemon: &TestDaemon, id: &str) {
     let deadline = Instant::now() + RECORD_WITHIN;
     while record(daemon, id).is_none() {
-        if Instant::now() >= deadline {
-            let log = daemon
-                .state_dir()
-                .join("logs")
-                .join(format!("follower-{id}.log"));
-            panic!(
-                "no holder record for {id} within {RECORD_WITHIN:?}; follower log: {}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "no holder record for {id} within {RECORD_WITHIN:?}; follower log: {}",
+            std::fs::read_to_string(log(daemon, id)).unwrap_or_default()
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -1485,9 +1487,71 @@ async fn create_is_held_while_a_named_process_runs() {
     tokio::time::sleep(Duration::from_secs(20)).await;
     let held = inspect(&daemon, &id).await;
     assert_eq!(held["state"], "active", "{held}");
+    assert!(log(&daemon, &id).exists());
 
     holders.kill(holder);
+    until(RECORD_WITHIN, "the follower removes its log", || {
+        !log(&daemon, &id).exists()
+    })
+    .await;
     until_state(&daemon, &id, "reclaimed", Duration::from_secs(40)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_removes_the_logs_of_ended_workspaces() {
+    let (daemon, repo) = daemon().await;
+    let _followers = Followers::of(&daemon);
+    let mut holders = Holders::default();
+    let holder = holders.spawn().to_string();
+    let create = [
+        "ws",
+        "create",
+        "--repo",
+        &repo.id,
+        "--lease",
+        HELD_LEASE,
+        "--hold-while",
+        &holder,
+    ];
+    let ended = text(&ok(&daemon, &create).await["id"]);
+    let held = text(&ok(&daemon, &create).await["id"]);
+    let lost = text(&ok(&daemon, &create).await["id"]);
+    wait_record(&daemon, &ended).await;
+    wait_record(&daemon, &held).await;
+    wait_record(&daemon, &lost).await;
+    ok(&daemon, &["ws", "release", &lost]).await;
+    until(
+        RECORD_WITHIN,
+        "the released workspace's follower ends",
+        || record(&daemon, &lost).is_none(),
+    )
+    .await;
+    let said = std::fs::read_to_string(log(&daemon, &lost)).unwrap_or_default();
+    assert!(said.contains("cannot be renewed"), "{said:?}");
+    let follower = record(&daemon, &ended).unwrap()["follower"]["pid"]
+        .as_i64()
+        .unwrap();
+    kill(
+        Pid::from_raw(i32::try_from(follower).unwrap()),
+        Signal::SIGKILL,
+    )
+    .unwrap();
+    ok(&daemon, &["ws", "release", &ended]).await;
+    assert!(log(&daemon, &ended).exists());
+
+    ok(&daemon, &["ws", "gc", "--dry-run", "--repo", &repo.id]).await;
+    assert!(log(&daemon, &ended).exists(), "a dry run removed a log");
+    ok(&daemon, &["ws", "gc", "--repo", &repo.id]).await;
+    for id in [&ended, &lost] {
+        assert!(
+            !log(&daemon, id).exists(),
+            "an ended workspace's log is kept"
+        );
+    }
+    assert!(
+        log(&daemon, &held).exists(),
+        "a held workspace's log is removed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1500,11 +1564,7 @@ async fn create_held_by_none_is_reclaimed() {
     )
     .await;
     let id = text(&created["id"]);
-    let log = daemon
-        .state_dir()
-        .join("logs")
-        .join(format!("follower-{id}.log"));
-    assert!(!log.exists(), "a follower started");
+    assert!(!log(&daemon, &id).exists(), "a follower started");
     until_state(&daemon, &id, "reclaimed", Duration::from_secs(30)).await;
 }
 

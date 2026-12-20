@@ -333,7 +333,7 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
             while_started_at,
             released_by,
         } => {
-            follow(
+            let followed = follow(
                 ctx,
                 global,
                 workspace.as_deref(),
@@ -341,7 +341,14 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
                 while_pid.map(|pid| (pid, while_started_at)),
                 released_by,
             )
-            .await
+            .await?;
+            if followed == Followed::Done
+                && let Some(workspace) = workspace.as_deref()
+                && let Ok(state_dir) = global.state_dir()
+            {
+                holder::remove_own_log(&state_dir, workspace);
+            }
+            Ok(())
         }
         WsCommand::Renew {
             workspace,
@@ -665,7 +672,7 @@ async fn follow(
     lease_id: Option<&str>,
     while_pid: Option<(i32, Option<u64>)>,
     released_by: ReleasedBy,
-) -> Result<(), CliError> {
+) -> Result<Followed, CliError> {
     use tokio::signal::unix::{SignalKind, signal};
 
     // First, so a signal at any point below ends the follower cleanly.
@@ -680,7 +687,7 @@ async fn follow(
     };
     // Already gone: nothing to hold the lease for.
     if while_pid.is_some() && holder.is_none() {
-        return Ok(());
+        return Ok(Followed::Done);
     }
     let named = named_or_current(ctx, workspace).await?;
     // The first renewal is retried while the daemon is away (a restart,
@@ -696,7 +703,7 @@ async fn follow(
                 let holder_gone = holder.as_ref().is_some_and(|holder| !holder::alive(holder));
                 let unheld_too_long = holder.is_none() && started.elapsed() > FIRST_RENEWAL_UNHELD;
                 if holder_gone {
-                    return Ok(());
+                    return Ok(Followed::Done);
                 }
                 if unheld_too_long {
                     return Err(error);
@@ -708,8 +715,8 @@ async fn follow(
                 ));
                 tokio::select! {
                     () = tokio::time::sleep(backoff) => {}
-                    _ = terminate.recv() => return Ok(()),
-                    _ = interrupt.recv() => return Ok(()),
+                    _ = terminate.recv() => return Ok(Followed::Done),
+                    _ = interrupt.recv() => return Ok(Followed::Done),
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
@@ -756,7 +763,7 @@ async fn follow(
     tokio::pin!(ceiling);
     loop {
         tokio::select! {
-            () = &mut beats => break,
+            () = &mut beats => return Ok(Followed::LeaseLost),
             () = &mut ceiling => break,
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
@@ -767,7 +774,17 @@ async fn follow(
             }
         }
     }
-    Ok(())
+    Ok(Followed::Done)
+}
+
+/// How `ws renew --follow` ended without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Followed {
+    /// Its holder exited, a signal came, or the ceiling passed: its log
+    /// goes.
+    Done,
+    /// A renewal failed: its log, which says why, stays for GC.
+    LeaseLost,
 }
 
 /// How long a follower with no holder retries its first renewal.
@@ -1060,22 +1077,8 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
     note_default_start(ctx, &response.start);
     if let Some(holder) = holder {
         let id = &created.workspace.id;
-        let lease = response
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.lease.as_ref())
-            .ok_or_else(|| missing("lease"))?;
-        let held = holder.and_then(|holder| {
-            holder::spawn_follower(
-                global,
-                ctx.agent.as_deref(),
-                id,
-                &lease.id,
-                &holder,
-                ReleasedBy::Creator,
-            )
-        });
-        if let Err(error) = held {
+        let lease = response.workspace.as_ref().and_then(|ws| ws.lease.as_ref());
+        if let Err(error) = hold_created(global, ctx.agent.as_deref(), id, lease, holder) {
             ctx.out.note(&format!(
                 "reef: {id}'s lease is not renewed while you work ({}); run `reef ws renew {id}` before it runs out",
                 reef_error::ErrorChain(&error)
@@ -1083,6 +1086,19 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
         }
     }
     ctx.out.object(&created)
+}
+
+/// Starts the follower that renews created workspace `id`'s `lease` while
+/// `holder` runs; the error is why the lease is not renewed.
+fn hold_created(
+    global: &Global,
+    agent: Option<&str>,
+    id: &str,
+    lease: Option<&reef_api::v1::Lease>,
+    holder: Result<holder::Holder, CliError>,
+) -> Result<u32, CliError> {
+    let lease = lease.ok_or_else(|| missing("lease"))?;
+    holder::spawn_follower(global, agent, id, &lease.id, &holder?, ReleasedBy::Creator)
 }
 
 /// The stderr line when a create without a start revision found no
@@ -1138,6 +1154,24 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_create_answer_without_a_lease_is_not_held() {
+        use clap::Parser as _;
+
+        let state = tempfile::tempdir().unwrap();
+        let cli = crate::cli::Cli::try_parse_from([
+            "reef",
+            "--state-dir",
+            state.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        let me =
+            holder::resolve(HoldWhile::Pid(i32::try_from(std::process::id()).unwrap())).unwrap();
+        let error = hold_created(&cli.global, None, "w1", None, Ok(me)).unwrap_err();
+        assert!(error.to_string().contains("has no lease"), "{error}");
+        assert!(!state.path().join("logs").exists(), "a follower started");
     }
 
     /// #188 test 5: a call that finishes first is not noted.
