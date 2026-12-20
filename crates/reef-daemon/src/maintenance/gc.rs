@@ -71,8 +71,11 @@
 //!     are never touched. Not in a dry run; a failure is logged.
 //!
 //! The first report of a run also removes the lease followers' logs,
-//! `<state>/logs/follower-<workspace id>.log`, whose workspace is neither
-//! active nor releasing. A failure is logged.
+//! `<state>/logs/follower-<workspace id>-<follower pid>.log`, whose
+//! workspace is neither active nor releasing and whose follower has exited:
+//! a running follower holds a lock on its log, which keeps the log of a
+//! workspace this daemon does not know, such as one a follower started
+//! through another daemon's socket renews. A failure is logged.
 //!
 //! `keep_newer` is `now - max(gc.undo_window, backup.retention while the
 //! last backup is within it)` ([`keep_newer`]); every age cutoff uses it, so
@@ -818,9 +821,9 @@ fn follower_logs(logs: &Path) -> io::Result<Vec<(String, std::path::PathBuf)>> {
 }
 
 /// Removes the logs in `found` whose workspace is neither active nor
-/// releasing, or would in a dry run, and returns how many. `found` is
-/// listed before the workspaces are read, since a log is written only
-/// after its workspace exists.
+/// releasing and that no running follower holds, or would in a dry run,
+/// and returns how many. `found` is listed before the workspaces are read,
+/// since a log is written only after its workspace exists.
 fn remove_ended_logs(
     db: &Db,
     found: Vec<(String, std::path::PathBuf)>,
@@ -837,6 +840,19 @@ fn remove_ended_logs(
         if live.contains(&id) {
             continue;
         }
+        match held(&path) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %ErrorChain(&error),
+                    "cannot tell whether a follower holds this log; kept"
+                );
+                continue;
+            }
+        }
         if !dry_run {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -847,6 +863,21 @@ fn remove_ended_logs(
         removed += 1;
     }
     Ok(removed)
+}
+
+/// Whether a running follower holds `log`: its log is locked from before
+/// it starts until it exits. A follower's log is a regular file, so
+/// anything else is not held and is not opened, since opening a FIFO
+/// blocks.
+fn held(log: &Path) -> io::Result<bool> {
+    if !std::fs::symlink_metadata(log)?.is_file() {
+        return Ok(false);
+    }
+    match std::fs::File::open(log)?.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// Step 4: removes the stores `id` built first that nothing keeps, and with
@@ -1014,6 +1045,32 @@ mod tests {
         let (gc, backup) = sections(7 * DAY, DAY / 2);
         let hour_ago = Some(now - Duration::from_hours(1));
         assert_eq!(keep_newer(&gc, &backup, hour_ago, now), now - 7 * DAY);
+    }
+
+    /// A follower writes only regular files, so GC opens nothing else: a
+    /// FIFO would block the open, and a dangling symlink would fail it.
+    /// Neither is held, so its workspace alone decides.
+    #[test]
+    fn held_opens_only_regular_files() {
+        let logs = tempfile::tempdir().unwrap();
+        let fifo = logs.path().join("follower-ab-1.log");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dangling = logs.path().join("follower-ab-2.log");
+        std::os::unix::fs::symlink(logs.path().join("gone"), &dangling).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send((held(&fifo).ok(), held(&dangling).ok())).unwrap();
+        });
+        let found = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("held blocked on a FIFO");
+        assert_eq!(found, (Some(false), Some(false)));
     }
 
     #[test]

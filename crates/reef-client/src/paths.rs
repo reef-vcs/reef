@@ -215,15 +215,18 @@ pub fn platform_defaults() -> Result<PlatformDefaults, PathsError> {
     })
 }
 
-/// A lease follower's stderr, `<logs>/follower-<workspace id>.log`.
-pub fn follower_log(logs: &Path, workspace_id: &str) -> PathBuf {
-    logs.join(format!("follower-{workspace_id}.log"))
+/// A lease follower's stderr, `<logs>/follower-<workspace id>-<follower
+/// pid>.log`: one per follower, since a workspace may have several.
+pub fn follower_log(logs: &Path, workspace_id: &str, follower_pid: u32) -> PathBuf {
+    logs.join(format!("follower-{workspace_id}-{follower_pid}.log"))
 }
 
-/// The workspace id in a [`follower_log`]'s file name; `None` for any other
-/// file.
+/// The workspace id in a follower log's file name,
+/// `follower-<workspace id>-<anything>.log` or the earlier
+/// `follower-<workspace id>.log`; `None` for any other file.
 pub fn follower_log_workspace(file_name: &str) -> Option<&str> {
-    file_name.strip_prefix("follower-")?.strip_suffix(".log")
+    let name = file_name.strip_prefix("follower-")?.strip_suffix(".log")?;
+    Some(name.split_once('-').map_or(name, |(id, _)| id))
 }
 
 /// `path` made absolute against the current directory, without touching the
@@ -623,10 +626,19 @@ mod tests {
 
     #[test]
     fn a_follower_log_names_its_workspace() {
-        let log = follower_log(Path::new("/s/logs"), "0fdf348d6199336c");
-        assert_eq!(log, Path::new("/s/logs/follower-0fdf348d6199336c.log"));
-        let name = log.file_name().unwrap().to_str().unwrap();
-        assert_eq!(follower_log_workspace(name), Some("0fdf348d6199336c"));
+        let log = follower_log(Path::new("/s/logs"), "0fdf348d6199336c", 4242);
+        assert_eq!(log, Path::new("/s/logs/follower-0fdf348d6199336c-4242.log"));
+        for name in [
+            log.file_name().unwrap().to_str().unwrap(),
+            "follower-0fdf348d6199336c-Xa9q2b.log",
+            "follower-0fdf348d6199336c.log",
+        ] {
+            assert_eq!(
+                follower_log_workspace(name),
+                Some("0fdf348d6199336c"),
+                "{name}"
+            );
+        }
         for other in [
             "daemon.log.2026-12-19",
             "follower-x.log.tmp",
