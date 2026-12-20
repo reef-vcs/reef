@@ -1294,6 +1294,30 @@ fn local_skips_files_inside_a_nested_repository() {
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 }
 
+/// #192: a submodule that is not initialized has no `.git` yet, and
+/// `--local` still writes nothing in its directory.
+#[test]
+fn local_skips_files_inside_an_uninitialized_submodule() {
+    let repo = Fixture::new();
+    repo.write(
+        ".gitmodules",
+        "[submodule \"claude\"]\n\tpath = .claude\n\turl = ../claude\n",
+    );
+    fs::create_dir(repo.root.join(".claude")).unwrap();
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let gitlink = format!("160000,{},.claude", head.trim());
+    git(&repo, &["update-index", "--add", "--cacheinfo", &gitlink]);
+    git(&repo, &["add", ".gitmodules"]);
+    git(&repo, &["commit", "-q", "-m", "submodule"]);
+    let value = json(&repo.init(&["--local"]));
+    let skill = reported(&value, &repo.root, ".claude/skills/reef/SKILL.md");
+    assert_eq!(skill["action"], "skipped", "{value}");
+    assert_eq!(skill["reason"], "inside another git repository", "{value}");
+    assert_eq!(files(&repo.root.join(".claude")), Vec::<String>::new());
+    assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
 /// #192: Reef names the repository by its root alone; `GIT_DIR` pointing
 /// at another repository, or a pathspec variable, changes nothing.
 #[test]
