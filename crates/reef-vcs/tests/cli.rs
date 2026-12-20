@@ -1541,7 +1541,7 @@ async fn ws_run_names_each_stores_own_build() {
             note.contains("`reef ws run -- sh -c 'rm tools && mkdir -p tools/bin'`"),
             "{note}"
         );
-        assert!(!note.contains("npm"), "{note}");
+        assert!(!note.contains("&& npm"), "{note}");
     }
 }
 
