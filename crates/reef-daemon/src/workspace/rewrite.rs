@@ -340,7 +340,15 @@ impl Manager {
             .scheduler
             .manager()
             .ok_or(ManagerError::RepoNotOpen(request.repo))?;
-        let task = async move { manager.rewrite_detached(request, held).await };
+        #[cfg(any(test, feature = "testing"))]
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        #[cfg(any(test, feature = "testing"))]
+        let _cancel_when_dropped = cancelled.clone().drop_guard();
+        let task = async move {
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::rewrite_step(&cancelled).await;
+            manager.rewrite_detached(request, held).await
+        };
         tokio::spawn(task.instrument(tracing::Span::current())).await?
     }
 

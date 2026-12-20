@@ -25,7 +25,8 @@ use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, TlsFailure, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
 use reef_daemon::testing::{
-    CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, hold_creates, no_automatic_snapshots,
+    CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, hold_creates, hold_rewrites,
+    no_automatic_snapshots, rewrite_caller_gone, rewrite_reached,
 };
 use reef_lib::error::Classify as _;
 use reef_testing::synth::Preset;
@@ -1319,6 +1320,71 @@ async fn reset_create_counts_until_its_base_ends() {
     assert_eq!(meta(&error, "limit"), "requests");
     // Let the base step finish; the abandoned create ends and frees the
     // slot.
+    drop(hold);
+    tokio::time::timeout(bound, async {
+        loop {
+            match remote
+                .list_workspaces(v1::ListWorkspacesRequest::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(error) if reason(&error) == reef_api::error::REMOTE_BUSY => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("the next request failed: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the token's slot was never freed");
+}
+
+/// #614: a rewrite that a client resets while it runs in its own spawned
+/// task keeps the token's request slot until the rewrite ends, so a second
+/// request is refused meanwhile. The rewrite is held deterministically.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_describe_counts_until_its_rewrite_ends() {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+    })
+    .await;
+    // A workspace for the remote describe to rewrite; the local socket takes
+    // no remote token's slot.
+    let workspace = create(&daemon.client, &repo).await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let hold = hold_rewrites().await;
+    let gone = rewrite_caller_gone();
+    let mut describe = Box::pin(remote.describe_change(DescribeChangeRequest {
+        workspace: workspace.id.clone(),
+        revision: "@".to_owned(),
+        description: "held rewrite".to_owned(),
+        ..DescribeChangeRequest::default()
+    }));
+    let bound = Duration::from_secs(120);
+    tokio::time::timeout(bound, async {
+        tokio::select! {
+            result = &mut describe => {
+                panic!("the describe finished while held in its rewrite: {result:?}");
+            }
+            () = rewrite_reached() => {}
+        }
+    })
+    .await
+    .expect("the describe never reached its rewrite");
+    // Reset the stream, as a client giving up does, and wait until the
+    // handler's future has been dropped while the rewrite is still held.
+    drop(describe);
+    tokio::time::timeout(bound, gone)
+        .await
+        .expect("the rewrite never saw its caller give up");
+    let error = remote
+        .list_workspaces(v1::ListWorkspacesRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), reef_api::error::REMOTE_BUSY);
+    assert_eq!(meta(&error, "limit"), "requests");
+    // Let the rewrite finish; it ends and frees the slot.
     drop(hold);
     tokio::time::timeout(bound, async {
         loop {
