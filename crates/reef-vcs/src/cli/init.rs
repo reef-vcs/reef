@@ -256,12 +256,12 @@ fn tracked_notice(
     let delete = if created.is_empty() {
         String::new()
     } else {
-        format!(", delete {created}")
+        format!(" Delete {created}.")
     };
     let hint = format!(
         "git tracks {tracked}, so committing these edits sets Reef up for everyone who works \
-         in this repository. To set it up for yourself only, undo this run's edits to them\
-         {delete}, and run reef init --local."
+         in this repository. To set it up for yourself only, undo this run's edits to them.\
+         {delete} Then run reef init --local."
     );
     let mut next = rerun(args, global);
     next.push("--local".to_owned());

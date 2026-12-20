@@ -1093,7 +1093,7 @@ fn plain_init_names_tracked_files_and_local() {
         value["hint"],
         "git tracks AGENTS.md, .mcp.json, .codex/config.toml, so committing these edits sets \
          Reef up for everyone who works in this repository. To set it up for yourself only, \
-         undo this run's edits to them, and run reef init --local."
+         undo this run's edits to them. Then run reef init --local."
     );
     assert_eq!(
         value["next"],
@@ -1157,8 +1157,8 @@ fn plain_init_hint_names_the_files_it_created() {
     assert_eq!(
         value["hint"],
         "git tracks CLAUDE.md, so committing these edits sets Reef up for everyone who works \
-         in this repository. To set it up for yourself only, undo this run's edits to them, \
-         delete AGENTS.md, .mcp.json, and run reef init --local."
+         in this repository. To set it up for yourself only, undo this run's edits to them. \
+         Delete AGENTS.md, .mcp.json. Then run reef init --local."
     );
     git(&repo, &["checkout", "--", "CLAUDE.md"]);
     for name in ["AGENTS.md", ".mcp.json"] {
@@ -1191,7 +1191,7 @@ fn local_skips_files_inside_a_nested_repository() {
 }
 
 /// #192: Reef names the repository by its root alone; `GIT_DIR` pointing
-/// at another repository changes nothing.
+/// at another repository, or a pathspec variable, changes nothing.
 #[test]
 fn local_ignores_the_git_environment() {
     let repo = team_repo();
@@ -1204,6 +1204,8 @@ fn local_ignores_the_git_environment() {
     let output = repo
         .reef(&repo.tmp.path().join("no-daemon"))
         .env("GIT_DIR", other.join(".git"))
+        // Would stop git reading the `:(literal,icase)` pathspecs.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["--no-register", "init", "--local"])
         .output()
         .unwrap();

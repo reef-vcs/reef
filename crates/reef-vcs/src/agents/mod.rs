@@ -701,11 +701,13 @@ pub(crate) fn all() -> Vec<Harness> {
 
 /// Whether `path` is a repository file that `--local` writes as it is and
 /// hides with `info/exclude` ([`Local::Same`]), so it never needs deleting
-/// before `--local`.
+/// before `--local`. Not one inside a nested repository, which `--local`
+/// skips.
 pub(crate) fn local_keeps(path: &Path, root: &Path) -> bool {
-    all().into_iter().any(|harness| {
-        harness.local() == Local::Same && harness.path(root, None).as_deref() == Some(path)
-    })
+    !in_nested_repository(root, path)
+        && all().into_iter().any(|harness| {
+            harness.local() == Local::Same && harness.path(root, None).as_deref() == Some(path)
+        })
 }
 
 /// The agents that say they started this process, by the variables in
@@ -3139,6 +3141,19 @@ mod tests {
             ]);
         }
         every
+    }
+
+    /// `--local` writes the skill again, so plain init's copy needs no
+    /// deleting, unless it is inside a nested repository `--local` skips.
+    #[test]
+    fn local_keeps_reefs_own_files_outside_nested_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let skill = root.join(".claude/skills/reef/SKILL.md");
+        assert!(local_keeps(&skill, root));
+        assert!(!local_keeps(&root.join("AGENTS.md"), root));
+        fs::create_dir_all(root.join(".claude/.git")).unwrap();
+        assert!(!local_keeps(&skill, root));
     }
 
     /// `--local` writes no file the repository shares: each harness's local
