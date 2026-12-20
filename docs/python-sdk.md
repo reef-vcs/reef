@@ -98,6 +98,8 @@ while True:
         time.sleep(1)
 ```
 
+**Whole files.** `read_file` returns at most 1 MiB. `client.read_file_to_end(...)` takes the same request and reads the rest from the commit the first read returned, so every chunk comes from one commit.
+
 ## Errors
 
 Every failure is a `reef.ReefError`, of one class per kind:
@@ -140,7 +142,7 @@ The block holds the workspace as `reef ws run` holds one for a command:
 - **While it runs**, the block renews the lease on the daemon's cadence and reports one `ACTIVITY` presence entry, which `reef presence watch` and the web UI's fleet page show. The entry's text is `activity=`, else the purpose, else the command line. `ws.activity(text)` replaces it, at most once a second. Neither the heartbeats nor presence ever raise into the block: a lost link and an expired lease are logged at `warning` on the `reef` logger, and `ws.lease_lost` says whether the daemon ended the lease.
 - **Leaving**, whether the block returned or raised, clears the entry, stops the heartbeats and releases the workspace with a final snapshot, so every edit is in its change. `keep=True` leaves the workspace active instead. If the release fails after a block that raised, the block's exception propagates and the release's is logged.
 
-The handle has `id`, `path` (a `pathlib.Path` on the daemon's machine), `repo_id`, `change_id`, `workspace` (the last `Workspace` message), and the calls an agent makes most, with the workspace filled in: `snapshot()`, `status()`, `diff()`, `read_file(path)`, `edit_files(edits=...)` (on the workspace's change unless `revision` or `new_on` names another), `move(...)`, `activity(text)` and `release()`.
+The handle has `id`, `path` (a `pathlib.Path` on the daemon's machine), `repo_id`, `change_id`, `workspace` (the last `Workspace` message), and the calls an agent makes most, with the workspace filled in: `snapshot()`, `status()`, `diff()`, `read_file(path)` (the whole file, through `read_file_to_end`, at the workspace's change unless `revision` names another), `edit_files(edits=...)` (on the workspace's change unless `revision` or `new_on` names another), `move(...)`, `activity(text)` and `release()`.
 
 `client.attach(workspace_id)` holds an existing workspace the same way, by `ws run --workspace`'s rule: it must be active with a live lease and held by `owner=` or, without one, by this user on this machine. It is released at the end only with `release=True`.
 

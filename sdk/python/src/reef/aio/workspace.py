@@ -125,8 +125,11 @@ class AsyncWorkspaceHandle:
         return await self._client.get_diff(workspace=self.id, **fields)
 
     async def read_file(self, path: str, **fields: Any) -> ReadFileResponse:
-        """``read_file`` in the workspace."""
-        return await self._client.read_file(workspace=self.id, path=path, **fields)
+        """The whole file in the workspace, through ``read_file_to_end``: at its change (``@``)
+        unless ``revision`` names another.
+        """
+        fields["revision"] = fields.get("revision") or "@"
+        return await self._client.read_file_to_end(workspace=self.id, path=path, **fields)
 
     async def edit_files(self, **fields: Any) -> EditFilesResponse:
         """``edit_files`` in the workspace: its change (``@``) unless ``revision`` or ``new_on``

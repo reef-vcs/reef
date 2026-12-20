@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import grpc
 from google.protobuf.message import Message
 
-from reef import _channel, _connect, _identity
+from reef import _channel, _connect, _identity, _rpcs
+from reef._calls import build
 from reef._rpc import Rpc
 from reef.aio._methods import Methods
 from reef.aio._stream import AsyncStream
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from reef.aio.workspace import AsyncWorkspaceBlock
-    from reef.api.v1 import GetDaemonStatusResponse
+    from reef.api.v1 import GetDaemonStatusResponse, ReadFileRequest, ReadFileResponse
     from reef.provenance import Provenance
 
 Req = TypeVar("Req", bound=Message)
@@ -282,6 +283,59 @@ class AsyncClient(Methods):
             IncompatibleError: The daemon's revision is lower.
         """
         _connect.require(self._transport.spec, revision, await self.daemon_status())
+
+    async def read_file_to_end(
+        self,
+        _request: ReadFileRequest | None = None,
+        /,
+        *,
+        repo: str | None = None,
+        workspace: str | None = None,
+        revision: str | None = None,
+        path: str | None = None,
+        at_operation: str | None = None,
+        skip_snapshot: bool | None = None,
+        offset: int | None = None,
+    ) -> ReadFileResponse:
+        """A whole file, from ``offset`` to the end: the first read at the request's revision,
+        then the rest from the commit it returned, so every chunk comes from one commit.
+
+        Takes :meth:`read_file`'s request; its ``limit`` is ignored. ``content`` holds every
+        byte; the other fields are the first response's.
+        """
+        request = _rpcs.READ_FILE.request()
+        request.CopyFrom(
+            build(
+                _rpcs.READ_FILE,
+                _request,
+                {
+                    "repo": repo,
+                    "workspace": workspace,
+                    "revision": revision,
+                    "path": path,
+                    "at_operation": at_operation,
+                    "skip_snapshot": skip_snapshot,
+                    "offset": offset,
+                },
+            )
+        )
+        request.limit = 0
+        start = request.offset
+        whole = await self.read_file(request)
+        chunks = [whole.content]
+        read = len(whole.content)
+        request.revision = whole.commit_id
+        request.skip_snapshot = True
+        while start + read < whole.size:
+            request.offset = start + read
+            page = await self.read_file(request)
+            if not page.content:
+                break
+            chunks.append(page.content)
+            read += len(page.content)
+        if len(chunks) > 1:
+            whole.content = b"".join(chunks)
+        return whole
 
     def workspace(
         self,

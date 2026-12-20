@@ -177,6 +177,39 @@ def test_workspace_read_file(client: reef.Client, repo: str) -> None:
         assert ws.read_file("big.bin").content == big
 
 
+def test_read_file_to_end_reads_one_commit(
+    client: reef.Client, repo: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = bytes(range(256)) * (3 << 12)
+    with client.workspace(repo, purpose="read to end", report_presence=False) as ws:
+        ws.edit_files(edits=[FileEdit(path="big.bin", content=first)])
+        read_file = client.read_file
+        commits: list[str] = []
+
+        def rewritten_after_the_first_read(request):  # type: ignore[no-untyped-def]
+            page = read_file(request)
+            if not commits:
+                (ws.path / "big.bin").write_bytes(b"\xff" * len(first))
+                client.snapshot_workspace(workspace=ws.id)
+            commits.append(page.commit_id)
+            return page
+
+        monkeypatch.setattr(client, "read_file", rewritten_after_the_first_read)
+        whole = client.read_file_to_end(workspace=ws.id, revision="@", path="big.bin")
+        monkeypatch.undo()
+        assert len(commits) == 3
+        assert set(commits) == {whole.commit_id}
+        assert whole.content == first
+        now = client.read_file(workspace=ws.id, revision="@", path="big.bin")
+        assert now.commit_id != whole.commit_id
+        assert now.content[:4] == b"\xff" * 4
+
+        tail = client.read_file_to_end(
+            workspace=ws.id, revision=whole.commit_id, path="big.bin", offset=(1 << 20) + 5
+        )
+        assert tail.content == first[(1 << 20) + 5 :]
+
+
 def test_attach(client: reef.Client, repo: str) -> None:
     from datetime import timedelta
 
