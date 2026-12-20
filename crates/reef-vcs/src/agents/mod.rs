@@ -30,9 +30,9 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+mod git;
 // Rendered and checked by its tests, and written by `just packages`; the
 // binary never writes them.
-mod git;
 #[cfg(test)]
 mod packages;
 
@@ -147,13 +147,11 @@ impl Harness {
     /// untracked. Every harness is named, so a new one must say.
     pub(crate) fn local(self) -> Local {
         match self {
-            Harness::AgentsMd => {
-                Local::None("no untracked variant; the skills and CLAUDE.local.md carry the guide")
-            }
+            Harness::AgentsMd => Local::None("no untracked variant; Reef's skills carry the guide"),
             Harness::ClaudeMd => Local::Instead(Harness::ClaudeLocalMd),
             Harness::McpJson => Local::None(
-                "Claude Code reads a project's servers only from .mcp.json; \
-                 run `claude mcp add --scope local reef -- reef mcp`",
+                "Claude Code reads a project's MCP servers only from .mcp.json; \
+                 run `claude mcp add --scope local reef -- reef mcp` instead",
             ),
             // Codex and opencode read no untracked project configuration.
             Harness::CodexConfig { user: false } => {
@@ -641,10 +639,15 @@ pub(crate) const SIGNS: &[Sign] = &[
 ];
 
 /// The harnesses `auto` writes: `AGENTS.md` always, then each agent's when
-/// the repository has its files at `root` or the agent is `running` `reef
-/// init`; with `user`, also each agent's user-level files when `home` shows
-/// it is used on this machine, which turns its repository files on too.
-pub(crate) fn detect(root: &Path, user: Option<&Home>, running: &[Agent]) -> Vec<Harness> {
+/// the repository has its files at `root`, the agent is `running` `reef
+/// init`, or its directory in `home` shows it is used on this machine;
+/// with `user`, also the user-level files of each agent found.
+pub(crate) fn detect(
+    root: &Path,
+    home: Option<&Home>,
+    user: bool,
+    running: &[Agent],
+) -> Vec<Harness> {
     let mut found = vec![Harness::AgentsMd];
     for sign in SIGNS {
         let mut present = false;
@@ -662,15 +665,12 @@ pub(crate) fn detect(root: &Path, user: Option<&Home>, running: &[Agent]) -> Vec
             }
         }
         let running = !blocked && running.contains(&sign.agent);
-        let user = user.is_some_and(|home| {
-            !sign.user.is_empty()
-                && (present || running || sign.home.iter().any(|&place| home.has(place)))
-        });
-        if present || user || running {
+        let installed = home.is_some_and(|home| sign.home.iter().any(|&place| home.has(place)));
+        if present || running || installed {
             push_unique(&mut found, sign.harnesses);
-        }
-        if user {
-            push_unique(&mut found, sign.user);
+            if user {
+                push_unique(&mut found, sign.user);
+            }
         }
     }
     found
@@ -2528,22 +2528,25 @@ mod tests {
         let root = root.as_path();
         fs::create_dir(root).unwrap();
         let home = home(&dir.path().join("home"));
-        assert_eq!(detect(root, None, &[]), [Harness::AgentsMd]);
+        assert_eq!(detect(root, None, false, &[]), [Harness::AgentsMd]);
         // No agent's directory in the home: `--user` adds nothing.
-        assert_eq!(detect(root, Some(&home), &[]), [Harness::AgentsMd]);
+        assert_eq!(detect(root, Some(&home), true, &[]), [Harness::AgentsMd]);
         let claude = [&[Harness::AgentsMd], harnesses(Agent::ClaudeCode)].concat();
         fs::write(root.join("CLAUDE.md"), "").unwrap();
-        assert_eq!(detect(root, None, &[]), claude);
+        assert_eq!(detect(root, None, false, &[]), claude);
         // The repository shows Claude Code, so `--user` writes its skill.
         assert_eq!(
-            detect(root, Some(&home), &[]),
+            detect(root, Some(&home), true, &[]),
             [&claude[..], &[Harness::ClaudeSkill { user: true }]].concat()
         );
         fs::remove_file(root.join("CLAUDE.md")).unwrap();
         fs::create_dir(root.join(".claude")).unwrap();
         fs::create_dir(root.join(".cursor")).unwrap();
-        assert_eq!(detect(root, None, &[]).last(), Some(&Harness::CursorRule));
-        assert_eq!(detect(root, None, &[]).len(), 5);
+        assert_eq!(
+            detect(root, None, false, &[]).last(),
+            Some(&Harness::CursorRule)
+        );
+        assert_eq!(detect(root, None, false, &[]).len(), 5);
     }
 
     /// Test 1: Codex by `.codex/`, opencode by any of its three names, and
@@ -2554,7 +2557,7 @@ mod tests {
         let root = dir.path();
         let codex = [&[Harness::AgentsMd], harnesses(Agent::Codex)].concat();
         fs::create_dir(root.join(".codex")).unwrap();
-        assert_eq!(detect(root, None, &[]), codex);
+        assert_eq!(detect(root, None, false, &[]), codex);
         for name in ["opencode.json", "opencode.jsonc", ".opencode"] {
             let other = tempfile::tempdir().unwrap();
             if name.starts_with('.') {
@@ -2563,13 +2566,13 @@ mod tests {
                 fs::write(other.path().join(name), "{}").unwrap();
             }
             assert_eq!(
-                detect(other.path(), None, &[]),
+                detect(other.path(), None, false, &[]),
                 [&[Harness::AgentsMd], harnesses(Agent::Opencode)].concat(),
                 "{name}"
             );
         }
         fs::write(root.join("opencode.json"), "{}").unwrap();
-        let both = detect(root, None, &[]);
+        let both = detect(root, None, false, &[]);
         assert_eq!(
             both,
             [
@@ -2582,7 +2585,10 @@ mod tests {
         // A file where `.codex/` goes blocks the row, as for the others.
         let blocked = tempfile::tempdir().unwrap();
         fs::write(blocked.path().join(".codex"), "").unwrap();
-        assert_eq!(detect(blocked.path(), None, &[]), [Harness::AgentsMd]);
+        assert_eq!(
+            detect(blocked.path(), None, false, &[]),
+            [Harness::AgentsMd]
+        );
         // `all` lists the new harnesses after the existing ones, once each.
         let all = all();
         let at = |h: Harness| all.iter().position(|&x| x == h).unwrap();
@@ -2606,7 +2612,7 @@ mod tests {
         let home_dir = dir.path().join("home");
         fs::create_dir_all(home_dir.join(".codex")).unwrap();
         let home = home(&home_dir);
-        let found = detect(&root, Some(&home), &[]);
+        let found = detect(&root, Some(&home), true, &[]);
         for harness in user_harnesses(Agent::Codex) {
             assert!(found.contains(harness), "{harness:?} in {found:?}");
         }
@@ -2620,7 +2626,7 @@ mod tests {
         );
         fs::remove_dir(home_dir.join(".codex")).unwrap();
         fs::create_dir(home_dir.join(".claude")).unwrap();
-        let found = detect(&root, Some(&home), &[]);
+        let found = detect(&root, Some(&home), true, &[]);
         assert!(
             found.contains(&Harness::ClaudeSkill { user: true }),
             "{found:?}"
@@ -2628,6 +2634,12 @@ mod tests {
         assert!(
             !found.contains(&Harness::CodexConfig { user: true }),
             "{found:?}"
+        );
+        // `--local` alone: the agent's repository files, not its user-level
+        // ones.
+        assert_eq!(
+            detect(&root, Some(&home), false, &[]),
+            [&[Harness::AgentsMd], harnesses(Agent::ClaudeCode)].concat()
         );
         // The variables move the agents' directories.
         let codex = dir.path().join("codex-home");
@@ -2641,7 +2653,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let found = detect(&root, Some(&moved), &[]);
+        let found = detect(&root, Some(&moved), true, &[]);
         assert!(
             found.contains(&Harness::CodexConfig { user: true }),
             "{found:?}"
@@ -2868,10 +2880,10 @@ mod tests {
         let root = dir.path();
         fs::write(root.join(".cursor"), "").unwrap();
         fs::write(root.join(".claude"), "").unwrap();
-        assert_eq!(detect(root, None, &[]), [Harness::AgentsMd]);
+        assert_eq!(detect(root, None, false, &[]), [Harness::AgentsMd]);
         fs::remove_file(root.join(".cursor")).unwrap();
         std::os::unix::fs::symlink(root.join("nowhere"), root.join(".cursor")).unwrap();
-        assert_eq!(detect(root, None, &[]), [Harness::AgentsMd]);
+        assert_eq!(detect(root, None, false, &[]), [Harness::AgentsMd]);
         assert_eq!(all()[0], Harness::AgentsMd);
         let mut unique: Vec<Harness> = Vec::new();
         for sign in SIGNS {
@@ -2912,13 +2924,13 @@ mod tests {
         let root = dir.path();
         fs::write(root.join(".claude"), "").unwrap();
         assert_eq!(
-            detect(root, None, &[Agent::ClaudeCode]),
+            detect(root, None, false, &[Agent::ClaudeCode]),
             [Harness::AgentsMd]
         );
         fs::remove_file(root.join(".claude")).unwrap();
         std::os::unix::fs::symlink(root.join("nowhere"), root.join(".claude")).unwrap();
         assert_eq!(
-            detect(root, None, &[Agent::ClaudeCode]),
+            detect(root, None, false, &[Agent::ClaudeCode]),
             [Harness::AgentsMd]
         );
     }
@@ -2927,9 +2939,12 @@ mod tests {
     fn a_running_agent_counts_as_its_files() {
         let dir = tempfile::tempdir().unwrap();
         let claude = [&[Harness::AgentsMd], harnesses(Agent::ClaudeCode)].concat();
-        assert_eq!(detect(dir.path(), None, &[Agent::ClaudeCode]), claude);
         assert_eq!(
-            detect(dir.path(), None, &[Agent::Cursor]),
+            detect(dir.path(), None, false, &[Agent::ClaudeCode]),
+            claude
+        );
+        assert_eq!(
+            detect(dir.path(), None, false, &[Agent::Cursor]),
             [Harness::AgentsMd, Harness::CursorRule]
         );
         for sign in SIGNS {
@@ -3026,7 +3041,7 @@ mod tests {
     fn a_dangling_claude_md_link_counts_as_claude() {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("AGENTS.md", dir.path().join("CLAUDE.md")).unwrap();
-        assert!(detect(dir.path(), None, &[]).contains(&Harness::ClaudeMd));
+        assert!(detect(dir.path(), None, false, &[]).contains(&Harness::ClaudeMd));
     }
 
     #[test]

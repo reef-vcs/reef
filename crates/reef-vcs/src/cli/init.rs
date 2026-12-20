@@ -178,8 +178,10 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     } else {
         agents::running(|name| std::env::var_os(name))
     };
-    let user = home.as_ref().filter(|_| args.user);
-    let harnesses = harnesses.unwrap_or_else(|| agents::detect(&root, user, &running));
+    // `--local` finds the agents this user runs, but writes their
+    // user-level files only with `--user`: those apply to every repository.
+    let used = home.as_ref().filter(|_| args.user || args.local);
+    let harnesses = harnesses.unwrap_or_else(|| agents::detect(&root, used, args.user, &running));
     // Plain `--check`, like its harnesses, goes by the files alone.
     let git = if args.local || !args.check {
         Git::open(&root)?
@@ -212,7 +214,7 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     })?;
     if !args.check && plan.iter().any(|file| file.contents.is_some()) {
         out.note(if args.local {
-            "reef: files written; git shows none of them"
+            "reef: files written, and git shows none of them"
         } else {
             "reef: files written, not committed"
         });
@@ -244,8 +246,9 @@ fn tracked_notice(
         return None;
     }
     let hint = format!(
-        "git tracks {}: committing them sets Reef up for everyone who works in the \
-         repository. To set it up for you alone, restore them and run reef init --local.",
+        "git tracks {}, so committing these edits sets Reef up for everyone who works in \
+         this repository. To set it up for yourself only, restore them with git restore and \
+         run reef init --local.",
         tracked.join(", ")
     );
     let mut next = rerun(args, global);

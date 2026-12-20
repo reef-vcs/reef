@@ -1027,6 +1027,53 @@ fn local_writes_only_files_git_does_not_show() {
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 }
 
+/// #192: on a repository whose only agent file is a committed AGENTS.md,
+/// `--local` writes for the agents whose home directories exist, and none
+/// of their user-level files, which would apply to every repository.
+#[test]
+fn local_finds_the_agents_this_user_runs() {
+    let repo = Fixture::new();
+    repo.write("AGENTS.md", "# Team\n\nOur rules.\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "team files"]);
+    fs::create_dir(repo.home().join(".claude")).unwrap();
+    fs::create_dir(repo.home().join(".codex")).unwrap();
+    let output = repo.init(&["--local"]);
+    let value = json(&output);
+    let codex = repo.home().join(".codex/config.toml");
+    assert_eq!(
+        actions(&value, &repo.root),
+        pairs(&[
+            ("AGENTS.md", "skipped"),
+            ("CLAUDE.local.md", "wrote"),
+            (".claude/skills/reef/SKILL.md", "wrote"),
+            (".mcp.json", "skipped"),
+            (".agents/skills/reef/SKILL.md", "wrote"),
+            (&codex.display().to_string(), "wrote"),
+            (".git/info/exclude", "updated"),
+        ])
+    );
+    assert!(section(&repo.read("CLAUDE.local.md")).contains("reef ws run"));
+    assert!(repo.root.join(".claude/skills/reef/SKILL.md").is_file());
+    assert!(repo.root.join(".agents/skills/reef/SKILL.md").is_file());
+    assert!(
+        fs::read_to_string(&codex)
+            .unwrap()
+            .contains("[mcp_servers.reef]")
+    );
+    assert!(repo.read(".git/info/exclude").ends_with(
+        "\n/CLAUDE.local.md\n/.claude/skills/reef/SKILL.md\n/.agents/skills/reef/SKILL.md\n"
+    ));
+    assert!(!repo.home().join(".claude/skills").exists());
+    assert!(!repo.home().join(".agents").exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert!(
+        stderr(&output).contains("reef: files written, and git shows none of them"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// #192: plain `reef init` says which files it changed that git tracks,
 /// and how to set Reef up for this user alone.
 #[test]
