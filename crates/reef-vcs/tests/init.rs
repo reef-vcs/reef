@@ -1027,6 +1027,60 @@ fn local_writes_only_files_git_does_not_show() {
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 }
 
+/// #192: plain `reef init` says which files it changed that git tracks,
+/// and how to set Reef up for this user alone.
+#[test]
+fn plain_init_names_tracked_files_and_local() {
+    let repo = team_repo();
+    let value = json(&repo.init(&[]));
+    for (name, tracked) in [
+        ("AGENTS.md", true),
+        (".mcp.json", true),
+        (".codex/config.toml", true),
+        (".claude/skills/reef/SKILL.md", false),
+    ] {
+        assert_eq!(
+            reported(&value, &repo.root, name)["tracked"],
+            tracked,
+            "{name}"
+        );
+    }
+    let hint = value["hint"].as_str().unwrap();
+    for name in ["AGENTS.md", ".mcp.json", ".codex/config.toml"] {
+        assert!(hint.contains(name), "{hint}");
+    }
+    assert!(!hint.contains("SKILL.md"), "{hint}");
+    assert!(hint.contains("reef init --local"), "{hint}");
+    assert_eq!(
+        value["next"],
+        serde_json::json!(["reef", "init", "--no-register", "--local"])
+    );
+
+    git(&repo, &["checkout", "--", "."]);
+    let output = repo.init(&["-o", "text"]);
+    output.clone().assert().success();
+    let text = stdout(&output);
+    assert!(text.contains("\nhint: git tracks AGENTS.md"), "{text}");
+    assert!(
+        text.ends_with("\nnext: reef init --no-register --local\n"),
+        "{text}"
+    );
+
+    // Files git does not track yet: nothing to say.
+    let fresh = Fixture::new();
+    fs::create_dir(fresh.root.join(".claude")).unwrap();
+    fresh.write("AGENTS.md", "# Mine\n");
+    let value = json(&fresh.init(&[]));
+    assert_eq!(
+        reported(&value, &fresh.root, "AGENTS.md")["action"],
+        "updated"
+    );
+    assert!(
+        value.get("hint").is_none() && value.get("next").is_none(),
+        "{value}"
+    );
+}
+
 /// #192: `--local` needs git's ignore list.
 #[test]
 fn local_outside_a_git_working_tree_is_a_usage_error() {

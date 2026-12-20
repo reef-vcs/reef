@@ -4,7 +4,9 @@
 //! commits, snapshots, or stages what it writes, and never prompts.
 //!
 //! `--local` writes for this user alone (#192): nothing git tracks, and
-//! Reef's files in the repository listed in git's `info/exclude`.
+//! Reef's files in the repository listed in git's `info/exclude`. Without
+//! it, a file git tracks that `init` writes gets a `hint` and a `next` that
+//! names `--local`.
 //!
 //! `--check` and `--print` write nothing, and so register nothing either;
 //! neither needs the daemon. Without registration the repository's root is
@@ -20,7 +22,7 @@ use reef_error::Advice;
 use reef_error::ErrorKind;
 use serde::Serialize;
 
-use super::out::TextRender;
+use super::out::{TextRender, shell_line};
 use super::{CliError, Global, Out, Output, REGISTER_TIMEOUT, absolute, connect, guide, repo};
 use crate::agents::{self, Action, Agent, FileAction, FileError, Git, Guide, Harness, Scope};
 
@@ -87,6 +89,14 @@ pub(crate) struct InitJson {
     /// asked for.
     registered: Option<Repository>,
     files: Vec<FileJson>,
+    /// Set when `reef init` wrote files git tracks: committing them sets
+    /// Reef up for everyone in the repository, and `next` for this user
+    /// only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    /// `reef init --local`, with `hint`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<Vec<String>>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -109,6 +119,12 @@ impl TextRender for InitJson {
                 Some(reason) => writeln!(w, "{} {} ({reason})", file.action, file.shown)?,
                 None => writeln!(w, "{} {}", file.action, file.shown)?,
             }
+        }
+        if let Some(hint) = &self.hint {
+            writeln!(w, "hint: {hint}")?;
+        }
+        if let Some(next) = &self.next {
+            writeln!(w, "next: {}", shell_line(next))?;
         }
         Ok(())
     }
@@ -187,9 +203,12 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
     } else {
         agents::apply(&plan)?;
     }
+    let (hint, next) = tracked_notice(&plan, &root, &args, global).unzip();
     out.object(&InitJson {
         registered,
         files: plan.iter().map(|file| file_json(file, &root)).collect(),
+        hint,
+        next,
     })?;
     if !args.check && plan.iter().any(|file| file.contents.is_some()) {
         out.note(if args.local {
@@ -206,6 +225,32 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
         }
     }
     Ok(())
+}
+
+/// The hint and `next` for the files git tracks that `plan` writes, if
+/// any: committing them is a choice for everyone in the repository.
+fn tracked_notice(
+    plan: &[FileAction],
+    root: &Path,
+    args: &Args,
+    global: &Global,
+) -> Option<(String, Vec<String>)> {
+    let tracked: Vec<String> = plan
+        .iter()
+        .filter(|file| file.tracked && file.contents.is_some())
+        .map(|file| agents::display(&file.path, root))
+        .collect();
+    if tracked.is_empty() {
+        return None;
+    }
+    let hint = format!(
+        "git tracks {}: committing them sets Reef up for everyone who works in the \
+         repository. To set it up for you alone, restore them and run reef init --local.",
+        tracked.join(", ")
+    );
+    let mut next = rerun(args, global);
+    next.push("--local".to_owned());
+    Some((hint, next))
 }
 
 /// The harnesses `--agents` and `--user` name, or None for `auto`, which
