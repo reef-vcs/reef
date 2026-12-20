@@ -252,13 +252,16 @@ impl Manager {
     }
 
     /// Mounts the planned stores into the materialized workspace at
-    /// `root`, on the blocking pool. On failure the ones already mounted
-    /// are unmounted again.
+    /// `root`, on the blocking pool. A store whose mount path is one of
+    /// `own` (the workspace's own files, which a move found there) and
+    /// still holds something is left out. On failure the ones already
+    /// mounted are unmounted again.
     pub(super) async fn mount_stores(
         &self,
         plan: &[StoreTarget],
         root: &Path,
         backend: BackendKind,
+        own: &[String],
     ) -> Result<Vec<MountedStore>, ManagerError> {
         if plan.is_empty() {
             return Ok(Vec::new());
@@ -266,6 +269,7 @@ impl Manager {
         let stores = Arc::clone(&self.stores);
         let plan = plan.to_vec();
         let root = root.to_owned();
+        let own = own.to_vec();
         // FUSE overlays cannot host bind mounts (ADR 0022).
         let bind_allowed = backend != BackendKind::FuseOverlayfs;
         Ok(tokio::task::spawn_blocking(move || {
@@ -280,6 +284,13 @@ impl Manager {
                         lockfile_id: target.lockfile_id,
                         verified: true,
                     }),
+                    Err(StoreError::MountExists { mount }) if own.contains(&mount) => {
+                        tracing::warn!(
+                            store = %target.key.name,
+                            %mount,
+                            "the workspace has its own files at the store's mount path; leaving them, without the store"
+                        );
+                    }
                     Err(error) => {
                         unmount_all(&stores, &root, &mounted);
                         return Err(error);

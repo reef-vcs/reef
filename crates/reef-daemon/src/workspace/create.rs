@@ -335,7 +335,7 @@ impl Manager {
             .await?;
         let kind = undo.backend.as_ref().map(|(backend, _)| backend.kind());
         let mounted = match kind {
-            Some(kind) => self.mount_stores(&plan.mount, root, kind).await,
+            Some(kind) => self.mount_stores(&plan.mount, root, kind, &[]).await,
             None => Ok(Vec::new()),
         };
         let mounted = undo.or_undo(mounted).await?;
