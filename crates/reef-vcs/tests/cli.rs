@@ -1423,6 +1423,63 @@ async fn store_build_and_list() {
     assert_eq!(ws["attention"], "store-missing");
 }
 
+/// #278: a mounted store is read-only, so an install that empties it
+/// (`npm ci`) fails there. `ws create`, `ws run` and `reef here` name it and
+/// the way out; once the link is replaced by a directory of the workspace's
+/// own, `reef here` stops naming it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mounted_store_is_named_read_only() {
+    let (daemon, repo) = with_repo().await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\" && touch \"$REEF_STORE_DIR/pkg\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "deps", "--repo", &repo.id],
+        )
+        .await,
+    );
+    let named = "vendor/deps is the read-only store deps, installed from its lockfile: an install that empties it, such as `npm ci`,";
+
+    let output = run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await;
+    let ws = json(&output);
+    let note = stderr(&output);
+    assert!(note.contains(&format!("reef: {named}")), "{note}");
+    let symlink = ws["stores"][0]["mode"] == "symlink";
+    if symlink {
+        assert!(
+            note.contains("fails with EACCES. To install your own copy, `rm "),
+            "{note}"
+        );
+    }
+
+    let output = run(
+        reef(&daemon),
+        &["ws", "run", "--repo", &repo.id, "--", "true"],
+    )
+    .await;
+    output.clone().assert().success();
+    assert!(
+        stderr(&output).contains(&format!("reef: {named}")),
+        "{}",
+        stderr(&output)
+    );
+
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let hint = here["hint"].as_str().unwrap();
+    assert!(hint.contains(named), "{hint}");
+
+    if symlink {
+        let mount = path.join("vendor/deps");
+        std::fs::remove_file(&mount).unwrap();
+        std::fs::create_dir(&mount).unwrap();
+        let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+        let hint = here["hint"].as_str().unwrap();
+        assert!(!hint.contains("read-only store"), "{hint}");
+    }
+}
+
 /// `reef` against `daemon`, run from `dir`.
 fn reef_at(daemon: &TestDaemon, dir: &Path) -> Command {
     let mut command = reef(daemon);
