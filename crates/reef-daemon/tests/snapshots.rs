@@ -28,6 +28,9 @@ use reef_api::v1::{Backend, WatchState};
 use reef_daemon::model::WorkspaceId;
 use reef_daemon::snapshot::PauseGuard;
 use reef_daemon::workspace::SnapshotSpec;
+
+const NAME: &str = "Pat Example";
+const EMAIL: &str = "pat@example.com";
 use reef_lib::jj::oplog::OpEntry;
 use reef_lib::jj::revset::RevisionError;
 use reef_lib::jj::{CommitIdHex, Repo};
@@ -718,11 +721,15 @@ async fn a_clean_workspace_keeps_its_file_over_a_jj_undo() {
     );
 }
 
-/// Runs git at `root` with `env` set, failing the test on an error; its
-/// standard output.
+/// Runs git at `root` with `env` set and an identity (CI runners have none),
+/// failing the test on an error; its standard output.
 fn git(root: &Path, env: &[(&str, &Path)], args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args(args)
+        .env("GIT_AUTHOR_NAME", NAME)
+        .env("GIT_AUTHOR_EMAIL", EMAIL)
+        .env("GIT_COMMITTER_NAME", NAME)
+        .env("GIT_COMMITTER_EMAIL", EMAIL)
         .envs(env.iter().copied())
         .current_dir(root)
         .output()
