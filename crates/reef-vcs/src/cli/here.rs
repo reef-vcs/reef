@@ -182,6 +182,10 @@ fn inside(ws: &v1::Workspace, in_run: bool, held: bool, disk: Option<&DiskStatus
         hint.push(' ');
         hint.push_str(&overlap);
     }
+    if let Some(stores) = super::render::read_only_stores_text(&workspace) {
+        hint.push(' ');
+        hint.push_str(&stores);
+    }
     // #424: who moved its base, and who is built on it.
     if let Some(moved) = &workspace.base_move {
         hint.push(' ');

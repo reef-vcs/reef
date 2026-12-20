@@ -1075,6 +1075,7 @@ async fn create(ctx: &Ctx, global: &Global, args: CreateArgs) -> Result<(), CliE
     let response = create_declared(ctx, &args.target.repo()?, request, &args.provenance).await?;
     let created = Created::from_response(&response).ok_or_else(|| missing("workspace"))?;
     note_default_start(ctx, &response.start);
+    note_read_only_stores(ctx, &created.workspace);
     if let Some(holder) = holder {
         let id = &created.workspace.id;
         let lease = response.workspace.as_ref().and_then(|ws| ws.lease.as_ref());
@@ -1108,6 +1109,14 @@ pub(crate) fn note_default_start(ctx: &Ctx, start: &str) {
         ctx.out.note(
             "reef: no main, master or trunk bookmark; starting on the root checkout's change (pass --new-on <branch>)",
         );
+    }
+}
+
+/// #278: a created workspace's read-only stores, and the way out, on
+/// stderr: an agent's first `npm ci` there fails with EACCES.
+pub(crate) fn note_read_only_stores(ctx: &Ctx, ws: &Workspace) {
+    if let Some(text) = super::render::read_only_stores_text(ws) {
+        ctx.out.note(&format!("reef: {text}"));
     }
 }
 

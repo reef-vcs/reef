@@ -71,16 +71,26 @@ deny-advisories:
 # The web UI (R2.18, ADR 0047) needs Node (web/.node-version); nothing else here does. Nothing
 # built or generated is committed: a plain `cargo build` embeds a placeholder page, which `reef ui`
 # refuses. `web-install` once, then `web-build` before `cargo build` for a daemon with the app.
-web-install:
-    cd web && npm ci && npm run gen
+web-install: _web-ci
+    cd web && npm run gen
 
 # The TypeScript generated from the protos, for an editor's types; every npm script regenerates it.
 web-gen:
     cd web && npm run gen
 
 # Builds the app into crates/reef-web/assets, which the next `cargo build` embeds.
-web-build:
-    cd web && npm ci && npm run build
+web-build: _web-ci
+    cd web && npm run build
+
+# `npm ci` in web, unless web/node_modules is a read-only Reef store (#278): npm ci would fail
+# emptying it, and the store already holds the lockfile's packages.
+[private]
+_web-ci:
+    if [ -L web/node_modules ] || { [ -d web/node_modules ] && [ ! -w web/node_modules ]; }; then \
+        echo "web/node_modules is a read-only Reef store; skipping npm ci" >&2; \
+    else \
+        cd web && npm ci; \
+    fi
 
 # What CI's `web` job runs: lint, typecheck, Vitest, the build, then reef-web's tests against it.
 web-check:

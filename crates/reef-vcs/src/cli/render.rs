@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_client::json::{
@@ -12,7 +13,7 @@ use reef_client::json::{
 
 use serde::Serialize;
 
-use super::out::{TextRender, TextRow, block};
+use super::out::{TextRender, TextRow, block, shell_line};
 
 /// An id in these lines: the first 12 characters, as the other text forms
 /// show ids.
@@ -356,6 +357,42 @@ fn mover_text(moved: &BaseMove) -> String {
         (None, true) => "A write outside a workspace".to_owned(),
         (None, false) => format!("A write outside a workspace ({owner})"),
     }
+}
+
+/// #278: a sentence for each store mounted in `ws`, naming it read-only
+/// and the way to install into the workspace anyway. A symlink is removable,
+/// and the workspace's own directory in its place is no longer the store; a
+/// bind mount is neither. `ws create`, `ws run` and `reef here` print it.
+pub(crate) fn read_only_stores_text(ws: &Workspace) -> Option<String> {
+    let sentences: Vec<String> = ws
+        .stores
+        .iter()
+        .filter_map(|store| {
+            let path = Path::new(&ws.path).join(&store.mount);
+            let installed = if store.verified {
+                ", installed from its lockfile"
+            } else {
+                ""
+            };
+            let named = format!(
+                "{} is the read-only store {}{installed}: an install that empties it, such as `npm ci`,",
+                store.mount, store.name
+            );
+            if store.mode == "bind" {
+                return Some(format!(
+                    "{named} fails, and a bind mount cannot be removed from inside the workspace."
+                ));
+            }
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+                return None;
+            }
+            let rm = shell_line(&["rm".to_owned(), path.display().to_string()]);
+            Some(format!(
+                "{named} fails with EACCES. To install your own copy, `{rm}` first."
+            ))
+        })
+        .collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
 /// The notice a moved workspace shows (#424), in one sentence: who moved
