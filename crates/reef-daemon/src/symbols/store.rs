@@ -232,6 +232,12 @@ pub(crate) struct Store {
     instance: u64,
     /// How many writes have committed; [`Store::generation`] reads it.
     writes: AtomicU64,
+    /// Set by [`SymbolIndex::hold_next_selection_lookup`]: who hears that
+    /// the next [`Store::find_kept`] waits, and what lets it go on.
+    ///
+    /// [`SymbolIndex::hold_next_selection_lookup`]: crate::symbols::SymbolIndex::hold_next_selection_lookup
+    #[cfg(any(test, feature = "testing"))]
+    hold: Mutex<Option<testing::Hold>>,
 }
 
 fn opened(path: &Path) -> rusqlite::Result<Connection> {
@@ -312,6 +318,8 @@ impl Store {
             max_readers,
             instance: rand::random(),
             writes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            hold: Mutex::new(None),
         })
     }
 
@@ -569,11 +577,15 @@ impl Store {
         keys: &[RefKey<'_>],
         role: Role,
         limit: usize,
-        mut keep: impl FnMut(&EntryRow, &[u8]) -> Result<bool, E>,
+        mut keep: impl FnMut(&Snapshot<'_>, &EntryRow, &[u8]) -> Result<bool, E>,
     ) -> Result<Vec<Vec<Found>>, E> {
         let mut failed = None;
         let out = self.read(|conn| {
             let tx = conn.unchecked_transaction()?;
+            let snapshot = Snapshot {
+                store: self,
+                conn: &tx,
+            };
             let mut entries: HashMap<i64, Option<(EntryRow, Vec<u8>)>> = HashMap::new();
             let mut out = Vec::with_capacity(keys.len());
             'keys: for key in keys {
@@ -585,6 +597,8 @@ impl Store {
                     .prepare_cached(list)?
                     .query_map([text], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
+                #[cfg(any(test, feature = "testing"))]
+                self.wait_if_held();
                 let mut found = Vec::new();
                 for file in files {
                     if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(file) {
@@ -593,7 +607,7 @@ impl Store {
                     let Some((entry, file_id)) = &entries[&file] else {
                         continue;
                     };
-                    match keep(entry, file_id) {
+                    match keep(&snapshot, entry, file_id) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
@@ -982,6 +996,34 @@ impl Store {
             conn.query_row("SELECT count(*) FROM files", [], |row| row.get::<_, i64>(0))
                 .map(|n| u64::try_from(n).unwrap_or(0))
         })
+    }
+}
+
+/// Whether an uploaded SCIP document covers a file version.
+pub(crate) trait Coverage {
+    /// Whether a SCIP entry is stored for `file_id` at `path`.
+    fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError>;
+}
+
+/// Reads on a reader of its own: what the store holds now.
+impl Coverage for Store {
+    fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError> {
+        Ok(self.entry(path, file_id, Source::Scip, None)?.is_some())
+    }
+}
+
+/// A read transaction of [`Store::find_kept`]: what the store held when the
+/// lookup read its first row, whatever commits since.
+pub(crate) struct Snapshot<'a> {
+    store: &'a Store,
+    conn: &'a Connection,
+}
+
+impl Coverage for Snapshot<'_> {
+    fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError> {
+        entry_in(self.conn, path, file_id, Source::Scip, None)
+            .map(|found| found.is_some())
+            .map_err(|e| self.store.sqlite(e))
     }
 }
 
@@ -1393,6 +1435,54 @@ fn occurrence_at(row: &rusqlite::Row<'_>, base: usize) -> rusqlite::Result<Occur
             .get::<_, Option<i64>>(at(14))?
             .map(|v| u64::from_le_bytes(v.to_le_bytes())),
     })
+}
+
+/// Test hooks.
+#[cfg(any(test, feature = "testing"))]
+mod testing {
+    use std::sync::PoisonError;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+    use super::Store;
+    use crate::model::RepoId;
+    use crate::symbols::{SymbolError, SymbolIndex};
+
+    /// Who hears that a lookup waits, and what lets it go on.
+    pub(super) type Hold = (SyncSender<()>, Receiver<()>);
+
+    impl Store {
+        /// Waits for the release when a hold is set, once.
+        pub(super) fn wait_if_held(&self) {
+            let held = self
+                .hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((reached, release)) = held {
+                let _ = reached.send(());
+                let _ = release.recv();
+            }
+        }
+    }
+
+    impl SymbolIndex {
+        /// The next selection lookup in `repo`'s store waits after its first
+        /// read, inside its transaction: the receiver hears when it waits,
+        /// and a send on (or a drop of) the sender lets it go on.
+        pub fn hold_next_selection_lookup(
+            &self,
+            repo: RepoId,
+        ) -> Result<(Receiver<()>, SyncSender<()>), SymbolError> {
+            let (reached, held) = sync_channel(1);
+            let (release, released) = sync_channel(1);
+            *self
+                .store(repo)?
+                .hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((reached, released));
+            Ok((held, release))
+        }
+    }
 }
 
 #[cfg(test)]

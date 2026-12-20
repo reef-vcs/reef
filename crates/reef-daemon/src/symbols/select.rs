@@ -99,12 +99,12 @@ pub(crate) fn callers(
         .collect();
     // Only the file versions the judged tree holds are read, so the bound
     // counts the tree's references, not every version's (#511).
-    let mut current = Current::new(store, tree);
+    let mut current = Current::new(tree);
     let found = store.find_kept(
         &keys,
         Role::Reference,
         MAX_CANDIDATES + 1,
-        |entry, file_id| current.keeps(entry, file_id, None),
+        |snapshot, entry, file_id| current.keeps(snapshot, entry, file_id, None),
     )?;
     let mut callers: BTreeSet<(String, String, String)> = BTreeSet::new();
     for (defined, rows) in homes.values().zip(found) {

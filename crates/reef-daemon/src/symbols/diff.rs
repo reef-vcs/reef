@@ -1105,14 +1105,21 @@ pub(crate) fn call_sites(
             store.find_rows(&symbol_keys, Some(Role::Reference), limit)?,
         ),
     };
-    let mut current = Current::new(store, tree);
+    let mut current = Current::new(tree);
     for path in &paths {
         let Some(file) = diff.files.get_mut(path) else {
             continue;
         };
         for change in &mut file.changes {
             if let Some(lookup) = change.lookup.take() {
-                look_up(change, &lookup, &rows, &mut current, request.call_sites)?;
+                look_up(
+                    store,
+                    change,
+                    &lookup,
+                    &rows,
+                    &mut current,
+                    request.call_sites,
+                )?;
             }
         }
     }
@@ -1121,6 +1128,7 @@ pub(crate) fn call_sites(
 
 /// One change's call sites from `rows`.
 fn look_up(
+    store: &Store,
     change: &mut SymbolChange,
     lookup: &Lookup,
     rows: &Rows<'_>,
@@ -1149,7 +1157,7 @@ fn look_up(
         for hit in found.iter().take(MAX_CANDIDATES) {
             if hit.entry.source == Source::Scip
                 && !excluded(hit)
-                && current.keeps(&hit.entry, &hit.file_id, None)?
+                && current.keeps(store, &hit.entry, &hit.file_id, None)?
             {
                 sites.push(site(hit));
             }
@@ -1172,7 +1180,10 @@ fn look_up(
         capped |= found.len() > MAX_CANDIDATES;
         let mut used = lookup.symbol.is_none();
         for hit in found.iter().take(MAX_CANDIDATES) {
-            if reference(hit) && !excluded(hit) && current.keeps(&hit.entry, &hit.file_id, None)? {
+            if reference(hit)
+                && !excluded(hit)
+                && current.keeps(store, &hit.entry, &hit.file_id, None)?
+            {
                 used = true;
                 sites.push(site(hit));
             }
@@ -1182,7 +1193,7 @@ fn look_up(
             // included.
             let mut count = 0;
             for hit in rows.definitions.get(name.as_str()).unwrap_or(&empty) {
-                if in_family(hit, defs) && current.keeps(&hit.entry, &hit.file_id, None)? {
+                if in_family(hit, defs) && current.keeps(store, &hit.entry, &hit.file_id, None)? {
                     count += 1;
                 }
             }
