@@ -205,6 +205,37 @@ async fn fresh_git_repo_gets_agents_md_only() {
     assert_eq!(stderr(&output), "");
 }
 
+/// #192: `--local` checks for its git working tree before it registers the
+/// repository, so a repository git refuses is neither registered nor given
+/// a `.jj`.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_checks_git_before_registering() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    let mut command = repo.reef(daemon.state_dir());
+    command
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "--local"]);
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    output.clone().assert().code(2);
+    assert!(
+        stdout(&output).contains("dubious ownership"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(!repo.root.join(".jj").exists());
+
+    let mut command = repo.reef(daemon.state_dir());
+    command.args(["repo", "list"]);
+    let listed = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(json(&listed), serde_json::json!([]));
+}
+
 #[test]
 fn detects_claude_and_cursor() {
     let repo = Fixture::new();
