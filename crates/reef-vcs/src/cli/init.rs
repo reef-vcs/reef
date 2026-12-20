@@ -228,8 +228,8 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<(), Cl
 }
 
 /// The hint and `next` when `plan` writes files git tracks: the hint names
-/// them and the repository files it creates that git does not track, which
-/// `--local` would leave showing in git unless deleted.
+/// them and the repository files it creates that git does not track and
+/// `--local` does not write, which git would go on showing unless deleted.
 fn tracked_notice(
     plan: &[FileAction],
     root: &Path,
@@ -248,7 +248,10 @@ fn tracked_notice(
         return None;
     }
     let created = names(&|file| {
-        file.action == Action::Write && !file.tracked && file.target.starts_with(root)
+        file.action == Action::Write
+            && !file.tracked
+            && file.target.starts_with(root)
+            && !agents::local_keeps(&file.path, root)
     });
     let delete = if created.is_empty() {
         String::new()

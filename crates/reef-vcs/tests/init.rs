@@ -1093,8 +1093,7 @@ fn plain_init_names_tracked_files_and_local() {
         value["hint"],
         "git tracks AGENTS.md, .mcp.json, .codex/config.toml, so committing these edits sets \
          Reef up for everyone who works in this repository. To set it up for yourself only, \
-         undo this run's edits to them, delete .claude/skills/reef/SKILL.md, \
-         .agents/skills/reef/SKILL.md, and run reef init --local."
+         undo this run's edits to them, and run reef init --local."
     );
     assert_eq!(
         value["next"],
@@ -1159,10 +1158,10 @@ fn plain_init_hint_names_the_files_it_created() {
         value["hint"],
         "git tracks CLAUDE.md, so committing these edits sets Reef up for everyone who works \
          in this repository. To set it up for yourself only, undo this run's edits to them, \
-         delete AGENTS.md, .claude/skills/reef/SKILL.md, .mcp.json, and run reef init --local."
+         delete AGENTS.md, .mcp.json, and run reef init --local."
     );
     git(&repo, &["checkout", "--", "CLAUDE.md"]);
-    for name in ["AGENTS.md", ".claude/skills/reef/SKILL.md", ".mcp.json"] {
+    for name in ["AGENTS.md", ".mcp.json"] {
         fs::remove_file(repo.root.join(name)).unwrap();
     }
     json(&repo.init(&["--local"]));

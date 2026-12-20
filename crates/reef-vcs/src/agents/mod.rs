@@ -699,6 +699,15 @@ pub(crate) fn all() -> Vec<Harness> {
     all
 }
 
+/// Whether `path` is a repository file that `--local` writes as it is and
+/// hides with `info/exclude` ([`Local::Same`]), so it never needs deleting
+/// before `--local`.
+pub(crate) fn local_keeps(path: &Path, root: &Path) -> bool {
+    all().into_iter().any(|harness| {
+        harness.local() == Local::Same && harness.path(root, None).as_deref() == Some(path)
+    })
+}
+
 /// The agents that say they started this process, by the variables in
 /// [`SIGNS`]; `var` looks one up (`std::env::var_os`).
 pub(crate) fn running(var: impl Fn(&str) -> Option<OsString>) -> Vec<Agent> {
