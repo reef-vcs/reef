@@ -264,7 +264,7 @@ impl Advise for StoreError {
             Self::Missing {
                 name, repo, commit, ..
             } => Some(Advice::run(
-                "Build the store for this lockfile first (a store built by an older Reef, or for a mount path with another name, is rebuilt the same way), or create the workspace with --skip-missing-stores.",
+                "Build the store for this lockfile first (a store built by an older Reef, or for a mount path with another name, is rebuilt the same way), or go on without it: a create without --require-stores, a move with --skip-missing-stores.",
                 [
                     "reef",
                     "store",

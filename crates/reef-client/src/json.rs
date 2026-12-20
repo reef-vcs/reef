@@ -1099,13 +1099,13 @@ pub fn missing_stores_advice(
         .iter()
         .map(|store| store.mount.as_str())
         .collect();
-    let (stores, are, them) = if names.len() == 1 {
-        ("store", "is", "it")
+    let (stores, are, them, paths) = if names.len() == 1 {
+        ("store", "is", "it", "that path")
     } else {
-        ("stores", "are", "them")
+        ("stores", "are", "them", "those paths")
     };
     let hint = format!(
-        "No build of {stores} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {stores} and mount {them} with `reef ws move {} --change @`.",
+        "No build of {stores} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {stores} and, with nothing at {paths}, mount {them} with `reef ws move {} --change @`.",
         names.join(", "),
         mounts.join(", "),
         ws.id,
