@@ -1122,11 +1122,9 @@ async fn move_marks_a_store_it_cannot_unmount_missing() {
             )),
             ..v1::MoveWorkspaceRequest::default()
         })
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
+        .await;
     std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let moved = moved.unwrap().workspace.unwrap();
     if moved.backend() == Backend::FuseOverlayfs {
         // The move starts on a new upper layer, which drops the link.
         assert_eq!(moved.stores.len(), 1, "{:?}", moved.stores);
