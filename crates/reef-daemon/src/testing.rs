@@ -191,10 +191,11 @@ pub(crate) async fn rewrite_step(cancelled: &tokio_util::sync::CancellationToken
     }
 }
 
-/// Told when a read's snapshot task has seen its caller give up.
+/// Told when a snapshot has seen its caller give up.
 static SNAPSHOT_CALLER_GONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 
-/// Waits until a read's snapshot has seen its caller give up.
+/// Waits until a snapshot has seen its caller give up: a read's, an explicit
+/// snapshot's, a move's `new_on` snapshot or a release's final snapshot.
 pub async fn snapshot_caller_gone() {
     let _permit = SNAPSHOT_CALLER_GONE
         .acquire()

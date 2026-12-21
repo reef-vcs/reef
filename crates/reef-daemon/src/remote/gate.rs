@@ -29,8 +29,9 @@
 //! 10. The token is under its limits of calls and streams, or
 //!     `REMOTE_BUSY`.
 //! 11. The request passes with a [`Caller`] in its extensions, which a
-//!     client cannot set, and any `reef-remote*` header removed; it holds
-//!     its token's slots until the response body ends.
+//!     client cannot set, and any `reef-remote*` header removed. It holds
+//!     its token's slots until the response body ends, and longer while
+//!     work a reset request started is still running (#592, #619, #630).
 //!
 //! Steps 8 to 10 answer as gRPC trailers-only responses, in gRPC-web's
 //! content type for a gRPC-web request. Every response gets R2.18's
