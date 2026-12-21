@@ -338,28 +338,6 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
             None => unblocked.push(store),
         }
     }
-    let blocked_unbuilt = blocked_unbuilt_sentences(ws, &blocked_unbuilt);
-    let overlay = overlay_note(ws);
-    if let Some((hint, next)) = unblocked_build_advice(ws, &unblocked) {
-        let sentence = format!(
-            "{hint} `{}` builds {}.",
-            shell_line(&next),
-            unblocked[0].name
-        );
-        let lead = join_sentences(&join_sentences(&hint, &blocked_unbuilt), &overlay);
-        let sentence = join_sentences(&join_sentences(&sentence, &blocked_unbuilt), &overlay);
-        return Some(Dependencies {
-            lead: Some((lead, next)),
-            sentence,
-        });
-    }
-    if built.is_empty() {
-        return (!blocked_unbuilt.is_empty()).then_some(Dependencies {
-            lead: None,
-            sentence: join_sentences(&blocked_unbuilt, &overlay),
-        });
-    }
-    let next = mount_move(ws, &[]);
     let mut mountable: Vec<MissingStore> = Vec::new();
     let mut blocked_built: Vec<(MissingStore, PathBuf)> = Vec::new();
     for store in built {
@@ -368,12 +346,31 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
             None => mountable.push(store),
         }
     }
+    let next = mount_move(ws, &[]);
     let blocked_built = blocked_built_sentences(&blocked_built, &next);
+    let blocked_unbuilt = blocked_unbuilt_sentences(ws, &blocked_unbuilt);
     let blocked = join_sentences(&blocked_built, &blocked_unbuilt);
+    let overlay = overlay_note(ws);
+    if let Some((hint, build)) = unblocked_build_advice(ws, &unblocked) {
+        let sentence = format!(
+            "{hint} `{}` builds {}.",
+            shell_line(&build),
+            unblocked[0].name
+        );
+        let lead = join_sentences(&join_sentences(&hint, &blocked), &overlay);
+        let sentence = join_sentences(&join_sentences(&sentence, &blocked), &overlay);
+        return Some(Dependencies {
+            lead: Some((lead, build)),
+            sentence,
+        });
+    }
     if mountable.is_empty() {
+        if blocked.is_empty() {
+            return None;
+        }
         return Some(Dependencies {
             lead: None,
-            sentence: format!("{blocked}{overlay}"),
+            sentence: join_sentences(&blocked, &overlay),
         });
     }
     let names: Vec<&str> = mountable.iter().map(|store| store.name.as_str()).collect();
@@ -389,11 +386,7 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         shell_line(&next),
         mounts.join(", ")
     );
-    let sentence = if blocked.is_empty() {
-        format!("{hint}{overlay}")
-    } else {
-        format!("{hint} {blocked}{overlay}")
-    };
+    let sentence = join_sentences(&join_sentences(&hint, &blocked), &overlay);
     if !overlay.is_empty() {
         return Some(Dependencies {
             lead: None,
@@ -468,7 +461,7 @@ fn blocked_built_sentences(blocked: &[(MissingStore, PathBuf)], next: &[String])
 fn overlay_note(ws: &Workspace) -> String {
     if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
         format!(
-            " On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+            "On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
             ws.backend
         )
     } else {
