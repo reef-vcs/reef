@@ -1558,6 +1558,93 @@ async fn here_names_a_missing_store_and_its_build() {
     assert_ne!(here["next"][2], "inspect", "{here}");
 }
 
+/// #623: `reef here` names the path blocking a built store's mount and
+/// leaves that store out of the move advice, so running `next` for a store
+/// that can mount and reading `reef here` again never sends the blocked
+/// store to the move in a loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
+    let (daemon, repo) = with_repo().await;
+    let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"local/tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n";
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", spec),
+            ("deps.lock", "v1\n"),
+            ("tools.lock", "v1\n"),
+            (".gitignore", "vendor\n"),
+        ],
+    )
+    .await;
+
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    for store in ["deps", "tools"] {
+        json(
+            &run(
+                reef(&daemon),
+                &["store", "build", store, "--repo", &repo.id],
+            )
+            .await,
+        );
+    }
+    // The store build mounts a scratch workspace from the repository, so
+    // the blocking file is written into the workspace after both builds.
+    // Ignored, it leaves the workspace change on its work step.
+    std::fs::write(path.join("vendor"), "not a directory\n").unwrap();
+
+    let blocking = path.join("vendor").display().to_string();
+    let blocked = format!(
+        "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move {id} --change @`."
+    );
+    let is_move = |next: &Value| {
+        next.as_array().is_some_and(|words| {
+            words.len() >= 3 && words[0] == "reef" && words[1] == "ws" && words[2] == "move"
+        })
+    };
+
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let hint = here["hint"].as_str().unwrap();
+    assert_eq!(
+        here["next"],
+        serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
+        "{here}"
+    );
+    assert!(
+        hint.contains(&format!(
+            "Store tools now has a build for this lockfile; `reef ws move {id} --change @` mounts it at local/tools."
+        )),
+        "{hint}"
+    );
+    assert!(!hint.contains("Stores deps, tools"), "{hint}");
+    assert!(hint.contains(&blocked), "{hint}");
+
+    let next: Vec<String> = here["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+    json(&run(reef(&daemon), &words(&next[1..])).await);
+
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let hint = here["hint"].as_str().unwrap();
+    assert!(!is_move(&here["next"]), "{here}");
+    assert!(hint.contains(&blocked), "{hint}");
+    assert!(!hint.contains("mounts it at vendor/deps"), "{hint}");
+
+    let inspect = run(reef(&daemon), &["-o", "text", "ws", "inspect", id]).await;
+    assert!(
+        stdout(&inspect).contains(&format!(
+            "deps at vendor/deps (not mounted, built, blocked by {blocking})"
+        )),
+        "{}",
+        stdout(&inspect)
+    );
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets

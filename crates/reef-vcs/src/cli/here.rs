@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use reef_api::v1::{self, GetWorkspaceRequest};
 use reef_client::json::{
@@ -20,7 +20,7 @@ use reef_client::json::{
 use serde::Serialize;
 
 use super::out::{TextRender, block, shell_line};
-use super::render::{lease_text, now_ms, span};
+use super::render::{blocking_ancestor, lease_text, now_ms, span};
 use super::repo::missing;
 use super::scope::{current_dir, divergent_log, is_workspace_not_found};
 use super::{CliError, Ctx, Global};
@@ -312,7 +312,9 @@ struct Dependencies {
 /// the move that mounts the built ones; nothing when every missing store's
 /// mount holds the agent's own copy. A move leaves out only a store whose
 /// mount holds that copy and mounts the rest (#600), and `reef here`
-/// withholds advice only for that store (#615).
+/// withholds advice only for that store (#615). A built store whose mount
+/// has a non-directory ancestor cannot be mounted by a move (#623): it is
+/// left out of the move's hint and named in a sentence instead.
 fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     let missing: Vec<MissingStore> = ws
         .missing_stores
@@ -322,6 +324,8 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         .collect();
     let (built, unbuilt): (Vec<MissingStore>, Vec<MissingStore>) =
         missing.into_iter().partition(|store| store.built);
+    // An unbuilt store's build is still the next step when its mount is
+    // blocked; once built, the blocked sentence replaces the move advice.
     if let Some((hint, next)) = missing_stores_advice(&unbuilt, &ws.id, &ws.repo_id) {
         let sentence = format!("{hint} `{}` builds {}.", shell_line(&next), unbuilt[0].name);
         return Some(Dependencies {
@@ -335,9 +339,46 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     let next: Vec<String> = ["reef", "ws", "move", &ws.id, "--change", "@"]
         .map(str::to_owned)
         .to_vec();
-    let names: Vec<&str> = built.iter().map(|store| store.name.as_str()).collect();
-    let mounts: Vec<&str> = built.iter().map(|store| store.mount.as_str()).collect();
-    let (noun, has, it) = if built.len() == 1 {
+    let mut mountable: Vec<MissingStore> = Vec::new();
+    let mut blocked: Vec<(MissingStore, PathBuf)> = Vec::new();
+    for store in built {
+        match blocking_ancestor(Path::new(&ws.path), &store.mount) {
+            Some(path) => blocked.push((store, path)),
+            None => mountable.push(store),
+        }
+    }
+    let blocked: String = blocked
+        .iter()
+        .map(|(store, path)| {
+            format!(
+                "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is a file or a symlink, not a directory. Move or remove {}, then run `{}`.",
+                store.name,
+                store.mount,
+                path.display(),
+                path.display(),
+                shell_line(&next),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The overlay backends' `swap_base` empties the upper layer.
+    let overlay = if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
+        format!(
+            " On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+            ws.backend
+        )
+    } else {
+        String::new()
+    };
+    if mountable.is_empty() {
+        return Some(Dependencies {
+            lead: None,
+            sentence: format!("{blocked}{overlay}"),
+        });
+    }
+    let names: Vec<&str> = mountable.iter().map(|store| store.name.as_str()).collect();
+    let mounts: Vec<&str> = mountable.iter().map(|store| store.mount.as_str()).collect();
+    let (noun, has, it) = if mountable.len() == 1 {
         ("Store", "has", "it")
     } else {
         ("Stores", "have", "them")
@@ -348,19 +389,20 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         shell_line(&next),
         mounts.join(", ")
     );
-    // The overlay backends' `swap_base` empties the upper layer.
-    if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
+    let sentence = if blocked.is_empty() {
+        format!("{hint}{overlay}")
+    } else {
+        format!("{hint} {blocked}{overlay}")
+    };
+    if !overlay.is_empty() {
         return Some(Dependencies {
             lead: None,
-            sentence: format!(
-                "{hint} On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
-                ws.backend
-            ),
+            sentence,
         });
     }
     Some(Dependencies {
-        lead: Some((hint.clone(), next)),
-        sentence: hint,
+        lead: Some((sentence.clone(), next)),
+        sentence,
     })
 }
 
@@ -451,12 +493,15 @@ fn disk_advice(ws: &Workspace, disk: &DiskStatus, low: bool) -> (String, Vec<Str
 const RUST_HINT_BYTES: u64 = 2 << 30;
 
 /// Something is at `store`'s mount in `ws`: the agent's own install,
-/// which `reef ws move` does not mount the store over.
+/// which `reef ws move` does not mount the store over. For a built store,
+/// a non-directory ancestor blocks the path before the mount, so nothing
+/// through it is the agent's install at that mount (#623); an unbuilt
+/// store's own copy through such a path is still the agent's, since a
+/// build's scratch workspace would hit the same block.
 fn own_install(ws: &Workspace, store: &MissingStore) -> bool {
-    Path::new(&ws.path)
-        .join(&store.mount)
-        .symlink_metadata()
-        .is_ok()
+    let root = Path::new(&ws.path);
+    (!store.built || blocking_ancestor(root, &store.mount).is_none())
+        && root.join(&store.mount).symlink_metadata().is_ok()
 }
 
 /// #195: the first directory whose declared dependencies are not
@@ -2031,6 +2076,177 @@ mod tests {
             "{hint}"
         );
         assert!(!hint.contains("tools"), "{hint}");
+    }
+
+    /// A `store-missing` workspace at `work` with one built store `deps`,
+    /// mounted at `vendor/deps`, whose directory is `temp`.
+    fn blocked_workspace(temp: &Path, backend: &str) -> Workspace {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let mut ws = stepped(Step::Work, State::Draft, false);
+        ws.path = temp.display().to_string();
+        ws.backend = backend.into();
+        ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+        ws.missing_stores = vec![MissingStore {
+            name: "deps".into(),
+            lockfile_hash: "ab".into(),
+            mount: "vendor/deps".into(),
+            commit_id: "c0ffee".into(),
+            built: true,
+        }];
+        ws
+    }
+
+    /// #623: a built store whose mount has a regular file as an ancestor
+    /// cannot be mounted by a move; the advice names the file and does not
+    /// make the move `next`.
+    #[test]
+    fn a_built_store_under_a_file_ancestor_names_the_blocking_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = blocked_workspace(temp.path(), "copy");
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+            )),
+            "{hint}"
+        );
+    }
+
+    /// #623: a symlink to a directory is not a real directory and blocks
+    /// the mount too, as the daemon's `checked_path` decides it.
+    #[test]
+    fn a_built_store_under_a_symlink_ancestor_names_the_blocking_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = blocked_workspace(temp.path(), "copy");
+        // Something at `vendor/deps` through the link is not the agent's
+        // own install: the link blocks the mount before it.
+        std::fs::create_dir_all(temp.path().join("real/deps")).unwrap();
+        std::os::unix::fs::symlink("real", temp.path().join("vendor")).unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+            )),
+            "{hint}"
+        );
+    }
+
+    /// #623: with one blocked built store and one that can mount, the move
+    /// leads for the mountable store alone and a sentence names the
+    /// blocked one; after that move only the blocked advice remains, so
+    /// nothing loops.
+    #[test]
+    fn a_blocked_store_is_left_out_of_a_move_that_mounts_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores.push(MissingStore {
+            name: "tools".into(),
+            lockfile_hash: "cd".into(),
+            mount: "local/tools".into(),
+            commit_id: "c0ffee".into(),
+            built: true,
+        });
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains("Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @` mounts it at local/tools."),
+            "{hint}"
+        );
+        assert!(
+            !hint.contains("Store deps now has a build for this lockfile;"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+            )),
+            "{hint}"
+        );
+        ws.missing_stores.retain(|store| store.name == "deps");
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory"
+            )),
+            "{hint}"
+        );
+        assert!(!hint.contains("tools"), "{hint}");
+    }
+
+    /// #623: an unbuilt store keeps its build advice even when an ancestor
+    /// of its mount is a file; the blocked-mount advice comes once it is
+    /// built.
+    #[test]
+    fn an_unbuilt_store_keeps_its_build_advice_when_its_mount_is_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores[0].built = false;
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            [
+                "reef",
+                "store",
+                "build",
+                "deps",
+                "--repo",
+                "fedcba9876543210",
+                "--rev",
+                "c0ffee"
+            ],
+            "{hint}"
+        );
+        assert!(
+            hint.starts_with(
+                "No build of store deps for this lockfile, so vendor/deps is not mounted"
+            ),
+            "{hint}"
+        );
+    }
+
+    /// #623 review: an unbuilt store whose agent's own copy sits at its
+    /// mount through a symlink ancestor gets the step's advice, not a
+    /// build that the same symlink would fail.
+    #[test]
+    fn an_unbuilt_store_with_its_own_install_through_a_symlink_gets_no_build_advice() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores[0].built = false;
+        std::fs::create_dir_all(temp.path().join("real/deps")).unwrap();
+        std::os::unix::fs::symlink("real", temp.path().join("vendor")).unwrap();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(!hint.contains("No build of store"), "{hint}");
+        assert!(!hint.contains("reef store build"), "{hint}");
     }
 
     /// #608 review: a store-missing workspace whose mounted store's
