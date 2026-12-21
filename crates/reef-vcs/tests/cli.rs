@@ -1597,7 +1597,7 @@ async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
 
     let blocking = path.join("vendor").display().to_string();
     let blocked = format!(
-        "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is not a directory. Move or remove {blocking}, then run `reef ws move {id} --change @`."
+        "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move {id} --change @`."
     );
     let is_move = |next: &Value| {
         next.as_array().is_some_and(|words| {

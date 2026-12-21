@@ -351,7 +351,7 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         .iter()
         .map(|(store, path)| {
             format!(
-                "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is not a directory. Move or remove {}, then run `{}`.",
+                "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is a file or a symlink, not a directory. Move or remove {}, then run `{}`.",
                 store.name,
                 store.mount,
                 path.display(),
@@ -493,12 +493,14 @@ fn disk_advice(ws: &Workspace, disk: &DiskStatus, low: bool) -> (String, Vec<Str
 const RUST_HINT_BYTES: u64 = 2 << 30;
 
 /// Something is at `store`'s mount in `ws`: the agent's own install,
-/// which `reef ws move` does not mount the store over. A non-directory
-/// ancestor blocks the path before the mount, so nothing through it is
-/// the agent's install at that mount (#623).
+/// which `reef ws move` does not mount the store over. For a built store,
+/// a non-directory ancestor blocks the path before the mount, so nothing
+/// through it is the agent's install at that mount (#623); an unbuilt
+/// store's own copy through such a path is still the agent's, since a
+/// build's scratch workspace would hit the same block.
 fn own_install(ws: &Workspace, store: &MissingStore) -> bool {
     let root = Path::new(&ws.path);
-    blocking_ancestor(root, &store.mount).is_none()
+    (!store.built || blocking_ancestor(root, &store.mount).is_none())
         && root.join(&store.mount).symlink_metadata().is_ok()
 }
 
@@ -2111,7 +2113,7 @@ mod tests {
         );
         assert!(
             hint.contains(&format!(
-                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
             )),
             "{hint}"
         );
@@ -2136,7 +2138,7 @@ mod tests {
         );
         assert!(
             hint.contains(&format!(
-                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
             )),
             "{hint}"
         );
@@ -2175,7 +2177,7 @@ mod tests {
         );
         assert!(
             hint.contains(&format!(
-                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
             )),
             "{hint}"
         );
@@ -2188,7 +2190,7 @@ mod tests {
         );
         assert!(
             hint.contains(&format!(
-                "its mount vendor/deps is blocked: {blocking} is not a directory"
+                "its mount vendor/deps is blocked: {blocking} is a file or a symlink, not a directory"
             )),
             "{hint}"
         );
