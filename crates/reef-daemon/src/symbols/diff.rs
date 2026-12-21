@@ -26,7 +26,7 @@ use reef_symbols::{Kind, Language, Occurrence, Range, Role};
 
 use super::index::extract_missing;
 use super::query::{Current, Listed, path_order};
-use super::store::{EntryRow, Found, RefKey, SKIP_CONFLICTED, Source, Store};
+use super::store::{EntryRow, Found, RefKey, SKIP_CONFLICTED, Snapshot, Source, Store};
 use super::{IndexStatus, SymbolError, SymbolIndex};
 
 /// Changes listed per file at most; the summary counts the rest.
@@ -1091,44 +1091,46 @@ pub(crate) fn call_sites(
     let name_keys: Vec<RefKey<'_>> = names.iter().map(|n| RefKey::Name(n)).collect();
     let symbol_keys: Vec<RefKey<'_>> = symbols.iter().map(|s| RefKey::Symbol(s)).collect();
     let limit = Some(MAX_CANDIDATES + 1);
-    let rows = Rows {
-        references: keyed(
-            &names,
-            store.find_rows(&name_keys, Some(Role::Reference), limit)?,
-        ),
-        definitions: keyed(
-            &names,
-            store.find_rows(&name_keys, Some(Role::Definition), limit)?,
-        ),
-        by_symbol: keyed(
-            &symbols,
-            store.find_rows(&symbol_keys, Some(Role::Reference), limit)?,
-        ),
-    };
-    let mut current = Current::new(tree);
-    for path in &paths {
-        let Some(file) = diff.files.get_mut(path) else {
-            continue;
+    store.with_snapshot(|snapshot| -> Result<(), SymbolError> {
+        let rows = Rows {
+            references: keyed(
+                &names,
+                snapshot.find_rows(&name_keys, Some(Role::Reference), limit)?,
+            ),
+            definitions: keyed(
+                &names,
+                snapshot.find_rows(&name_keys, Some(Role::Definition), limit)?,
+            ),
+            by_symbol: keyed(
+                &symbols,
+                snapshot.find_rows(&symbol_keys, Some(Role::Reference), limit)?,
+            ),
         };
-        for change in &mut file.changes {
-            if let Some(lookup) = change.lookup.take() {
-                look_up(
-                    store,
-                    change,
-                    &lookup,
-                    &rows,
-                    &mut current,
-                    request.call_sites,
-                )?;
+        let mut current = Current::new(tree);
+        for path in &paths {
+            let Some(file) = diff.files.get_mut(path) else {
+                continue;
+            };
+            for change in &mut file.changes {
+                if let Some(lookup) = change.lookup.take() {
+                    look_up(
+                        snapshot,
+                        change,
+                        &lookup,
+                        &rows,
+                        &mut current,
+                        request.call_sites,
+                    )?;
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// One change's call sites from `rows`.
 fn look_up(
-    store: &Store,
+    snapshot: &Snapshot<'_>,
     change: &mut SymbolChange,
     lookup: &Lookup,
     rows: &Rows<'_>,
@@ -1157,7 +1159,7 @@ fn look_up(
         for hit in found.iter().take(MAX_CANDIDATES) {
             if hit.entry.source == Source::Scip
                 && !excluded(hit)
-                && current.keeps(store, &hit.entry, &hit.file_id, None)?
+                && current.keeps(snapshot, &hit.entry, &hit.file_id, None)?
             {
                 sites.push(site(hit));
             }
@@ -1182,7 +1184,7 @@ fn look_up(
         for hit in found.iter().take(MAX_CANDIDATES) {
             if reference(hit)
                 && !excluded(hit)
-                && current.keeps(store, &hit.entry, &hit.file_id, None)?
+                && current.keeps(snapshot, &hit.entry, &hit.file_id, None)?
             {
                 used = true;
                 sites.push(site(hit));
@@ -1193,7 +1195,9 @@ fn look_up(
             // included.
             let mut count = 0;
             for hit in rows.definitions.get(name.as_str()).unwrap_or(&empty) {
-                if in_family(hit, defs) && current.keeps(store, &hit.entry, &hit.file_id, None)? {
+                if in_family(hit, defs)
+                    && current.keeps(snapshot, &hit.entry, &hit.file_id, None)?
+                {
                     count += 1;
                 }
             }

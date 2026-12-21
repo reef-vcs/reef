@@ -476,36 +476,39 @@ mod testing {
         after: Cursor<'_>,
         limit: usize,
     ) -> Result<Page, SymbolError> {
-        let found = store
-            .find_rows(&[key], None, None)?
-            .pop()
-            .unwrap_or_default();
-        let mut current = Current::new(tree);
         let mut items = Vec::new();
-        for hit in found {
-            let path = hit.entry.path.clone();
-            if !under(&path, dir) || !filters.keeps(&hit.occurrence) {
-                continue;
+        store.with_snapshot(|snapshot| -> Result<(), SymbolError> {
+            let found = snapshot
+                .find_rows(&[key], None, None)?
+                .pop()
+                .unwrap_or_default();
+            let mut current = Current::new(tree);
+            for hit in found {
+                let path = hit.entry.path.clone();
+                if !under(&path, dir) || !filters.keeps(&hit.occurrence) {
+                    continue;
+                }
+                if after.is_some_and(|(cursor, seq)| match path_order(&path, cursor) {
+                    Ordering::Less => true,
+                    Ordering::Equal => hit.seq <= seq,
+                    Ordering::Greater => false,
+                }) {
+                    continue;
+                }
+                if !current.keeps(snapshot, &hit.entry, &hit.file_id, filters.source)? {
+                    continue;
+                }
+                items.push(Listed {
+                    path,
+                    seq: hit.seq,
+                    occurrence: hit.occurrence,
+                    enclosing_symbol: hit.enclosing_symbol,
+                    source: hit.entry.source,
+                    language: hit.entry.language,
+                });
             }
-            if after.is_some_and(|(cursor, seq)| match path_order(&path, cursor) {
-                Ordering::Less => true,
-                Ordering::Equal => hit.seq <= seq,
-                Ordering::Greater => false,
-            }) {
-                continue;
-            }
-            if !current.keeps(store, &hit.entry, &hit.file_id, filters.source)? {
-                continue;
-            }
-            items.push(Listed {
-                path,
-                seq: hit.seq,
-                occurrence: hit.occurrence,
-                enclosing_symbol: hit.enclosing_symbol,
-                source: hit.entry.source,
-                language: hit.entry.language,
-            });
-        }
+            Ok(())
+        })?;
         items.sort_by(|a, b| path_order(&a.path, &b.path).then(a.seq.cmp(&b.seq)));
         let more = items.len() > limit;
         items.truncate(limit);
