@@ -1488,6 +1488,22 @@ async fn wait_held_scan(scheduler: &reef_daemon::snapshot::Scheduler) {
     }
 }
 
+/// A daemon that allows one request per token, and a remote client whose
+/// write token owns a new workspace: the starting point of every reset test
+/// below. A full scan every read (`status_index` off) reaches the held scan
+/// step deterministically.
+async fn limited_remote() -> (TestDaemon, SyntheticRepo, Client, v1::Workspace) {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+        config.file.status_index.enabled = false;
+    })
+    .await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let workspace = create(&remote, &repo).await;
+    (daemon, repo, remote, workspace)
+}
+
 /// A reset request's held work keeps the token's one request slot until the
 /// work ends (#614, #619). `request` reaches `reached` while `hold` is held,
 /// the client drops it, and the next request is refused until `hold` drops
@@ -1548,17 +1564,31 @@ async fn reset_holds_slot<F, T, R, G, H>(
     .unwrap_or_else(|_| panic!("the token's slot was never freed after the {what}"));
 }
 
+/// #630: a release a client resets keeps the token's request slot until the
+/// reclaim's final snapshot ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_release_counts_until_its_reclaim_ends() {
+    let (daemon, repo, remote, workspace) = limited_remote().await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_scans().await;
+    let gone = snapshot_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.release_workspace(&repo.id, &workspace.id, true, false),
+        wait_held_scan(scheduler),
+        gone,
+        hold,
+        "release",
+    )
+    .await;
+}
+
 /// #619: a snapshot a client resets keeps the token's request slot until the
 /// snapshot ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_snapshot_counts_until_its_snapshot_ends() {
-    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
-        config.remote_limits.max_requests_per_token = 1;
-    })
-    .await;
-    let workspace = create(&daemon.client, &repo).await;
-    let secret = token(&daemon, "limited", RemoteScope::Write).await;
-    let remote = connect(addr, &fingerprint, &secret).await;
+    let (daemon, repo, remote, workspace) = limited_remote().await;
     let scheduler = daemon.handle.state().manager.scheduler();
     let hold = scheduler.hold_scans().await;
     let gone = snapshot_caller_gone();
@@ -1578,13 +1608,7 @@ async fn reset_snapshot_counts_until_its_snapshot_ends() {
 /// move's work ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_move_counts_until_its_move_ends() {
-    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
-        config.remote_limits.max_requests_per_token = 1;
-    })
-    .await;
-    let secret = token(&daemon, "limited", RemoteScope::Write).await;
-    let remote = connect(addr, &fingerprint, &secret).await;
-    let workspace = create(&remote, &repo).await;
+    let (daemon, repo, remote, workspace) = limited_remote().await;
     let scheduler = daemon.handle.state().manager.scheduler();
     let hold = scheduler.hold_scans().await;
     let gone = snapshot_caller_gone();
@@ -1608,13 +1632,7 @@ async fn reset_move_counts_until_its_move_ends() {
 /// spawned comment write ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_comment_counts_until_its_work_ends() {
-    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
-        config.remote_limits.max_requests_per_token = 1;
-    })
-    .await;
-    let workspace = create(&daemon.client, &repo).await;
-    let secret = token(&daemon, "limited", RemoteScope::Write).await;
-    let remote = connect(addr, &fingerprint, &secret).await;
+    let (_daemon, repo, remote, workspace) = limited_remote().await;
     let hold = hold_comments().await;
     let gone = comment_caller_gone();
     reset_holds_slot(
@@ -1641,13 +1659,7 @@ async fn reset_comment_counts_until_its_work_ends() {
 /// the spawned transition ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_transition_counts_until_its_work_ends() {
-    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
-        config.remote_limits.max_requests_per_token = 1;
-    })
-    .await;
-    let workspace = create(&daemon.client, &repo).await;
-    let secret = token(&daemon, "limited", RemoteScope::Write).await;
-    let remote = connect(addr, &fingerprint, &secret).await;
+    let (_daemon, repo, remote, workspace) = limited_remote().await;
     let hold = hold_transitions().await;
     let gone = transition_caller_gone();
     reset_holds_slot(
@@ -1665,6 +1677,130 @@ async fn reset_transition_counts_until_its_work_ends() {
         gone,
         hold,
         "transition",
+    )
+    .await;
+}
+
+/// #630: a reset instruction update keeps the token's request slot until its
+/// spawned write ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_update_counts_until_its_work_ends() {
+    let (_daemon, repo, remote, _workspace) = limited_remote().await;
+    let hold = hold_comments().await;
+    let gone = comment_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.update_instruction(v1::UpdateInstructionRequest {
+            repo: repo.id.clone(),
+            id: "nope".to_owned(),
+            to: v1::InstructionState::Running.into(),
+            ..Default::default()
+        }),
+        comment_reached(),
+        gone,
+        hold,
+        "update",
+    )
+    .await;
+}
+
+/// #630: a reset instruction claim keeps the token's request slot until its
+/// spawned write ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_claim_counts_until_its_work_ends() {
+    let (_daemon, repo, remote, workspace) = limited_remote().await;
+    let hold = hold_comments().await;
+    let gone = comment_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.claim_instruction(v1::ClaimInstructionRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            ..Default::default()
+        }),
+        comment_reached(),
+        gone,
+        hold,
+        "claim",
+    )
+    .await;
+}
+
+/// #630: a reset help withdrawal keeps the token's request slot until its
+/// spawned write ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_withdraw_counts_until_its_work_ends() {
+    let (_daemon, repo, remote, _workspace) = limited_remote().await;
+    let hold = hold_comments().await;
+    let gone = comment_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.withdraw_help_request(v1::WithdrawHelpRequestRequest {
+            repo: repo.id.clone(),
+            id: "nope".to_owned(),
+            ..Default::default()
+        }),
+        comment_reached(),
+        gone,
+        hold,
+        "withdraw",
+    )
+    .await;
+}
+
+/// #630: `CreateComment`'s snapshot before the write keeps the token's
+/// request slot until the snapshot ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_comment_snapshot_counts_until_its_snapshot_ends() {
+    let (daemon, repo, remote, workspace) = limited_remote().await;
+    std::fs::write(std::path::Path::new(&workspace.path).join("probe.txt"), "x").unwrap();
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_scans().await;
+    let gone = snapshot_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            revision: "@".to_owned(),
+            kind: v1::CommentKind::Note.into(),
+            text: "held comment".to_owned(),
+            ..CreateCommentRequest::default()
+        }),
+        wait_held_scan(scheduler),
+        gone,
+        hold,
+        "comment snapshot",
+    )
+    .await;
+}
+
+/// #630: a move's `new_on` snapshot keeps the token's request slot until the
+/// snapshot ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_move_new_on_counts_until_its_snapshot_ends() {
+    let (daemon, repo, remote, workspace) = limited_remote().await;
+    std::fs::write(std::path::Path::new(&workspace.path).join("probe.txt"), "x").unwrap();
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_scans().await;
+    let gone = snapshot_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.move_workspace(MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            target: Some(v1::move_workspace_request::Target::NewOn("@-".into())),
+            ..MoveWorkspaceRequest::default()
+        }),
+        wait_held_scan(scheduler),
+        gone,
+        hold,
+        "move new_on snapshot",
     )
     .await;
 }

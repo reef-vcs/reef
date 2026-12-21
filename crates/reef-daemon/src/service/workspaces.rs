@@ -851,10 +851,13 @@ impl WorkspaceService for WorkspacesService {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn release_workspace(
         &self,
-        request: Request<ReleaseWorkspaceRequest>,
+        mut request: Request<ReleaseWorkspaceRequest>,
     ) -> Result<Response<ReleaseWorkspaceResponse>, Status> {
+        #[cfg(any(test, feature = "testing"))]
+        let _caller_gone = crate::testing::snapshot_caller(self.state.manager.scheduler());
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let manager = &self.state.manager;
         let record = manager
@@ -863,21 +866,27 @@ impl WorkspaceService for WorkspacesService {
         record_ids(record.repo_id, record.id);
         crate::remote::rules::check_owned(remote.as_ref(), &record)?;
         let workspace_id = record.id.as_hex();
-        let released = manager
-            .leases()
-            .reclaim(
-                record.id,
-                ReclaimReason::Released,
-                ReleaseSpec {
-                    force: request.force,
-                    final_snapshot: !request.skip_final_snapshot,
-                    detail: None,
-                    agent: agent.clone(),
-                    ..ReleaseSpec::default()
-                },
-            )
-            .await
-            .map_err(status)?;
+        let spec = ReleaseSpec {
+            force: request.force,
+            final_snapshot: !request.skip_final_snapshot,
+            detail: None,
+            agent: agent.clone(),
+            ..ReleaseSpec::default()
+        };
+        let state = Arc::clone(&self.state);
+        let released = super::with_slot(
+            slot,
+            async move {
+                state
+                    .manager
+                    .leases()
+                    .reclaim(record.id, ReclaimReason::Released, spec)
+                    .await
+            },
+            ManagerError::Task,
+        )
+        .await
+        .map_err(status)?;
         let operation = written_operation(
             &self.state,
             record.repo_id,
