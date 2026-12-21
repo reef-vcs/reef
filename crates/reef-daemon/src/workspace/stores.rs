@@ -11,6 +11,7 @@ use futures::FutureExt as _;
 use reef_lib::error::ErrorChain;
 use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::revset::{self, RevsetScope};
+use reef_lib::jj::spec::ReadFileError;
 use reef_lib::spec::StoreSpec;
 
 use super::{CreateSpec, Manager, ManagerError, MissingStore, MissingStores, WorkspaceEntry};
@@ -80,8 +81,11 @@ pub(crate) async fn store_targets(
 
 /// The blob id of each of `lockfiles` in `commit`'s tree, for comparing
 /// with the lockfile id a store was chosen by. A path that is not a valid
-/// repository path (validated when the spec was parsed) or not in the tree
-/// is `None`. Runs on the repository thread.
+/// repository path (validated when the spec was parsed), not in the tree,
+/// or holding something other than a regular file (a symlink, directory,
+/// submodule, or conflict) is `None`: it is not the lockfile a store was
+/// chosen by. A commit or tree that cannot be read is an error. Runs on the
+/// repository thread.
 async fn lockfile_ids_at(
     repo: &reef_lib::jj::Repo,
     commit: &CommitIdHex,
@@ -93,7 +97,11 @@ async fn lockfile_ids_at(
             ids.push(None);
             continue;
         };
-        ids.push(repo.file_id_at(commit, path).await?);
+        match repo.file_id_at(commit, path).await {
+            Ok(id) => ids.push(id),
+            Err(ReadFileError::NotAFile { .. }) => ids.push(None),
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(ids)
 }
@@ -101,9 +109,10 @@ async fn lockfile_ids_at(
 /// The stores a workspace had mounted at load: the targets of its base
 /// tree's spec (or, failing that, its working-copy commit's), and the blob
 /// ids of their lockfiles in the working-copy commit when it has any
-/// stores. A failed parse or read of the lockfiles is logged and leaves
-/// the ids `None`, so the caller falls back to the workspace's mark. Runs
-/// on the repository thread.
+/// stores. A lockfile path that is not a regular file has no id, so that
+/// store alone does not match; a failed parse of the commit id or a commit
+/// or tree read failure is logged and leaves the ids `None`, so the caller
+/// falls back to the workspace's mark. Runs on the repository thread.
 async fn load_targets(
     repo: &reef_lib::jj::Repo,
     key: &str,
@@ -479,8 +488,10 @@ impl Manager {
     /// bind mount a reboot dropped mounted again. A store not at its mount
     /// path is not mounted. Failures are logged; they mean no stores. Each
     /// mounted store is `verified` when its lockfile in the working-copy
-    /// commit is still the one it was chosen by; if that cannot be read,
-    /// the workspace's `store-hash-mismatch` mark decides (#610).
+    /// commit is still the one it was chosen by; a lockfile path that is no
+    /// regular file is not verified on its own, and a commit or tree that
+    /// cannot be read leaves the workspace's `store-hash-mismatch` mark to
+    /// decide (#610).
     pub(super) async fn load_stores(
         &self,
         handle: &RepoHandle,
@@ -565,10 +576,11 @@ impl Manager {
     /// After a snapshot that moved the working-copy commit off `previous`
     /// (a recorded change, an adopted rewrite, or a view that moved it):
     /// compares each mounted store's lockfile in the new commit with the one
-    /// the store was chosen by, by blob id (no rehash). A difference marks
-    /// the workspace `store-hash-mismatch` and logs a warning; the mount
-    /// stays. When every lockfile matches again, the mark is cleared.
-    /// Failures are logged.
+    /// the store was chosen by, by blob id (no rehash). A lockfile path that
+    /// is no regular file has no id and differs. A difference marks the
+    /// workspace `store-hash-mismatch` and logs a warning; the mount stays.
+    /// When every lockfile matches again, the mark is cleared. Failures are
+    /// logged.
     pub(super) async fn verify_stores(
         &self,
         entry: &Arc<WorkspaceEntry>,
