@@ -350,6 +350,254 @@ async fn setup(daemon: &TestDaemon, repo: &SyntheticRepo) -> Setup {
     Setup { main, change }
 }
 
+/// A second evaluation of the same change verifies no provenance signature
+/// again: each record's signature is checked once and cached. Counts are
+/// per envelope, so other tests' records in the same process do not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn provenance_signatures_are_verified_once() {
+    use reef_daemon::provenance::read::signature_checks;
+
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo).await;
+    let ws = workspace(client, &repo.id, &change.commit_id).await;
+    let records = 4usize;
+    let mut commits = Vec::with_capacity(records);
+    for i in 0..records {
+        std::fs::write(
+            Path::new(&ws.path).join("crates/a/src/note.rs"),
+            format!("// {i}\n"),
+        )
+        .unwrap();
+        let snapshot = client.snapshot_workspace("", &ws.id, "").await.unwrap();
+        commits.push(snapshot.commit_id);
+    }
+    let own = change_at(client, &repo.id, &format!("{}@", ws_name(&ws))).await;
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    let envelopes: Vec<Vec<u8>> = commits
+        .iter()
+        .map(|commit| {
+            daemon
+                .handle
+                .state()
+                .db
+                .provenance_by_commit(repo_id, commit)
+                .unwrap()
+                .unwrap()
+                .row
+                .envelope
+        })
+        .collect();
+    let counts = || -> Vec<u64> {
+        envelopes
+            .iter()
+            .map(|envelope| signature_checks(envelope))
+            .collect()
+    };
+
+    let before_first = counts();
+    let first = evaluated(client, on(&repo.id, &own.commit_id)).await;
+    let after_first = counts();
+    assert_eq!(input(&first).provenance.len(), records);
+    for (at, (before, after)) in before_first.iter().zip(&after_first).enumerate() {
+        assert_eq!(
+            after - before,
+            1,
+            "the first evaluation checked record {at} {} times",
+            after - before
+        );
+    }
+
+    let second = evaluated(client, on(&repo.id, &own.commit_id)).await;
+    let after_second = counts();
+    assert_eq!(second.decision(), first.decision());
+    for (at, (first, second)) in after_first.iter().zip(&after_second).enumerate() {
+        assert_eq!(
+            second, first,
+            "a second evaluation of the same change checked record {at} again"
+        );
+    }
+}
+
+/// A policy whose only rule needs every provenance record to verify with a
+/// bound key.
+const PROVENANCE_POLICY: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[rule]]
+name = "signed"
+expr = 'provenance.all(r, r.signature == "valid" && r.key.status == "bound")'
+message = "every commit of the change has a signed, bound provenance record"
+"#;
+
+fn with_policy(repo: &str, revision: &str, policy: &str) -> EvaluatePolicyRequest {
+    EvaluatePolicyRequest {
+        policy: policy.as_bytes().to_vec(),
+        ..on(repo, revision)
+    }
+}
+
+async fn record_of(client: &Client, repo: &str, commit: &str) -> v1::ProvenanceRecord {
+    client
+        .get_provenance(v1::GetProvenanceRequest {
+            repo: repo.to_owned(),
+            target: Some(v1::get_provenance_request::Target::CommitId(
+                commit.to_owned(),
+            )),
+            ..v1::GetProvenanceRequest::default()
+        })
+        .await
+        .unwrap()
+        .record
+        .unwrap()
+}
+
+/// A tampered record never counts, even after a valid result for its
+/// envelope and key (and for other records) is cached: changed columns and
+/// changed envelope bytes both read invalid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_valid_signature_does_not_cover_a_tampered_record() {
+    use rusqlite::types::Value;
+
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo).await;
+    let ws = workspace(client, &repo.id, &change.commit_id).await;
+    let mut commits = Vec::new();
+    for i in 0..3 {
+        std::fs::write(
+            Path::new(&ws.path).join(format!("crates/a/src/n{i}.rs")),
+            format!("pub const N: u32 = {i};\n"),
+        )
+        .unwrap();
+        let snapshot = client.snapshot_workspace("", &ws.id, "").await.unwrap();
+        commits.push(snapshot.commit_id);
+    }
+    let own = change_at(client, &repo.id, &format!("{}@", ws_name(&ws))).await;
+    let mut records = Vec::new();
+    for commit in &commits {
+        records.push(record_of(client, &repo.id, commit).await);
+    }
+
+    let first = evaluated(
+        client,
+        with_policy(&repo.id, &own.commit_id, PROVENANCE_POLICY),
+    )
+    .await;
+    assert_eq!(rule(&first, "signed").status(), PolicyRuleStatus::Satisfied);
+
+    let db = &daemon.handle.state().db;
+    let repo_id: reef_daemon::model::RepoId = repo.id.parse().unwrap();
+    // A column changed behind the daemon: the envelope and key are the
+    // bytes whose check was cached, but the row no longer matches them.
+    db.tamper_provenance(
+        repo_id,
+        &records[0].id,
+        "model",
+        &Value::Text("forged".into()),
+    )
+    .unwrap();
+    let column = evaluated(
+        client,
+        with_policy(&repo.id, &own.commit_id, PROVENANCE_POLICY),
+    )
+    .await;
+    assert_eq!(
+        rule(&column, "signed").status(),
+        PolicyRuleStatus::Unsatisfied
+    );
+    let seen = input(&column);
+    let signature = |id: &str| {
+        seen.provenance
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap()
+            .signature
+            .clone()
+    };
+    assert_eq!(signature(&records[0].id), "invalid");
+    assert_eq!(signature(&records[1].id), "valid");
+    assert_eq!(signature(&records[2].id), "valid");
+
+    // Envelope bytes changed behind the daemon: different bytes, so the
+    // cached result for the old envelope cannot apply.
+    let mut envelope = records[1].envelope.clone();
+    let at = envelope.len() / 2;
+    envelope[at] ^= 1;
+    db.tamper_provenance(repo_id, &records[1].id, "envelope", &Value::Blob(envelope))
+        .unwrap();
+    let bytes = evaluated(
+        client,
+        with_policy(&repo.id, &own.commit_id, PROVENANCE_POLICY),
+    )
+    .await;
+    assert_eq!(
+        rule(&bytes, "signed").status(),
+        PolicyRuleStatus::Unsatisfied
+    );
+    let seen = input(&bytes);
+    let signature = |id: &str| {
+        seen.provenance
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap()
+            .signature
+            .clone()
+    };
+    assert_eq!(signature(&records[0].id), "invalid");
+    assert_eq!(signature(&records[1].id), "invalid");
+    assert_eq!(signature(&records[2].id), "valid");
+}
+
+/// Trust is read again on every evaluation, not cached with the signature:
+/// revoking the session after a valid evaluation turns the same record's key
+/// status to revoked and blocks the rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_signature_still_reads_a_revocation() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo).await;
+    let ws = workspace(client, &repo.id, &change.commit_id).await;
+    std::fs::write(Path::new(&ws.path).join("crates/a/src/revoked.rs"), "x\n").unwrap();
+    client.snapshot_workspace("", &ws.id, "").await.unwrap();
+    let own = change_at(client, &repo.id, &format!("{}@", ws_name(&ws))).await;
+
+    let first = evaluated(
+        client,
+        with_policy(&repo.id, &own.commit_id, PROVENANCE_POLICY),
+    )
+    .await;
+    assert_eq!(rule(&first, "signed").status(), PolicyRuleStatus::Satisfied);
+    let before = input(&first);
+    let session = before.provenance[0].session.clone();
+    assert_eq!(before.provenance[0].signature, "valid");
+    assert_eq!(before.provenance[0].key.status, "bound");
+
+    client
+        .revoke_session_keys(v1::RevokeSessionKeysRequest {
+            target: Some(v1::revoke_session_keys_request::Target::SessionId(session)),
+            since_issued: true,
+            ..v1::RevokeSessionKeysRequest::default()
+        })
+        .await
+        .unwrap();
+    let after = evaluated(
+        client,
+        with_policy(&repo.id, &own.commit_id, PROVENANCE_POLICY),
+    )
+    .await;
+    assert_eq!(
+        rule(&after, "signed").status(),
+        PolicyRuleStatus::Unsatisfied
+    );
+    let seen = input(&after);
+    assert_eq!(seen.provenance[0].signature, "valid");
+    assert_eq!(seen.provenance[0].key.status, "revoked");
+}
+
 // 11.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
