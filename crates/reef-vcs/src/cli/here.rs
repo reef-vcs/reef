@@ -2227,6 +2227,26 @@ mod tests {
         );
     }
 
+    /// #623 review: an unbuilt store whose agent's own copy sits at its
+    /// mount through a symlink ancestor gets the step's advice, not a
+    /// build that the same symlink would fail.
+    #[test]
+    fn an_unbuilt_store_with_its_own_install_through_a_symlink_gets_no_build_advice() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores[0].built = false;
+        std::fs::create_dir_all(temp.path().join("real/deps")).unwrap();
+        std::os::unix::fs::symlink("real", temp.path().join("vendor")).unwrap();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(!hint.contains("No build of store"), "{hint}");
+        assert!(!hint.contains("reef store build"), "{hint}");
+    }
+
     /// #608 review: a store-missing workspace whose mounted store's
     /// lockfile changed is sent to `ws inspect`, as a
     /// `store-hash-mismatch` one is.
