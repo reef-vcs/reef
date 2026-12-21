@@ -20,7 +20,14 @@
 //!    of the most recently used base (backends with a [`DirCloner`](crate::backend::DirCloner), R1.08)
 //!    or `Repo::materialize_tree`, which is also the fallback.
 //! 4. (blocking) The backend materializes the workspace from the base, and
-//!    the sealed stores are mounted into it (R1.20).
+//!    the sealed stores are mounted into it (R1.20). With
+//!    `MissingStores::Skip`, a store whose mount the commit's tree blocks
+//!    (`StoreError::MountBlocked` or `StoreError::MountExists`) is left out
+//!    and recorded as missing with `built: true`, while the other stores
+//!    stay mounted; a store build's scratch create (which sets
+//!    `CreateSpec::skip_store`) still fails on one, and with
+//!    `MissingStores::Fail` or any other mount failure, every mount is
+//!    taken out again and the create fails (#639).
 //! 5. (repository thread) `Repo::create_workspace_with`, the working copy
 //!    loaded with the watcher's jj settings.
 //! 6. (blocking) Seed the working copy's `tree_state` from the base's, or
@@ -65,10 +72,10 @@ use reef_lib::telemetry::elapsed_ms;
 
 use super::last_snapshots::LastSnapshots;
 use super::manager::{forget_jj_workspace, remove_state_dir};
-use super::stores::{StorePlan, StoreTarget, TreeAt, store_targets};
+use super::stores::{StoreMounts, StorePlan, StoreTarget, TreeAt, store_targets};
 use super::{
     CreateSpec, CreateTimings, Created, LastCheck, MAX_OWNER_BYTES, MAX_PURPOSE_BYTES, Manager,
-    ManagerError, SnapshotSpec, Start, WorkspaceEntry, op_meta,
+    ManagerError, MissingStore, MissingStores, SnapshotSpec, Start, WorkspaceEntry, op_meta,
 };
 use crate::backend::{Backend, BackendChoice, BackendError, BaseEntry, WorkspacePaths, select};
 use crate::model::{Attention, RepoId, Timestamp, WorkspaceId, WorkspaceRecord, WorkspaceState};
@@ -314,9 +321,15 @@ impl Manager {
 
     /// The end of step 4: the stores looked up again under the store
     /// manager's mount lock (GC may have removed one since step 2) and
-    /// mounted at `root`, recorded in `undo`. Returns the lock, which the
-    /// create holds until its row is written, so GC sees the new entry use
-    /// them.
+    /// mounted at `root` one at a time. `undo` records every store that
+    /// mounted before any failure is judged, so it is the one owner that
+    /// unmounts them. With `MissingStores::Skip`, a store whose mount the
+    /// commit's tree blocks is left out, logged with its own error, and
+    /// recorded in `plan.missing` with `built: true`, except in a store
+    /// build's scratch create (when `spec.skip_store` is set), which still
+    /// fails on one; any other mount failure still fails the create.
+    /// Returns the lock, which the create holds until its row is written,
+    /// so GC sees the new entry use them.
     async fn mount_planned(
         &self,
         resolved: &ResolvedStart,
@@ -332,17 +345,48 @@ impl Manager {
         ManagerError,
     > {
         let mounting = self.stores.mounting.read().await;
-        let plan = undo
+        let mut plan = undo
             .or_undo(self.plan_stores(&resolved.stores, &spec.store_rules(), &resolved.commit))
             .await?;
         let kind = undo.backend.as_ref().map(|(backend, _)| backend.kind());
-        let mounted = match kind {
-            Some(kind) => self.mount_stores(&plan.mount, root, kind, &[]).await,
-            None => Ok(Vec::new()),
+        let outcomes = match kind {
+            Some(kind) => self.mount_stores_each(&plan.mount, root, kind, &[]).await,
+            None => Ok(StoreMounts {
+                mounted: Vec::new(),
+                failed: Vec::new(),
+            }),
         };
-        let mounted = undo.or_undo(mounted).await?;
-        undo.mount_stores(Arc::clone(&self.stores), mounted.clone());
-        Ok((mounting, plan, mounted))
+        let outcomes = undo.or_undo(outcomes).await?;
+        undo.mount_stores(Arc::clone(&self.stores), outcomes.mounted.clone());
+        // Only a store build sets `skip_store`; its sealed result is shared
+        // by every workspace with the lockfile, so its scratch create must
+        // still fail on a blocked store rather than seal without it. A
+        // sibling with no build is still left out by `plan_stores`.
+        let build_scratch = spec.skip_store.is_some();
+        for (target, error) in outcomes.failed {
+            if spec.missing_stores == MissingStores::Skip
+                && !build_scratch
+                && error.blocked_by_tree()
+            {
+                tracing::warn!(
+                    workspace_id = %undo.id,
+                    store = %target.key.name,
+                    mount = %target.mount,
+                    error = %ErrorChain(&error),
+                    "cannot mount the store; creating the workspace without it"
+                );
+                plan.missing.push(MissingStore {
+                    key: target.key,
+                    mount: target.mount,
+                    commit: resolved.commit.clone(),
+                    built: true,
+                });
+            } else {
+                undo.run().await;
+                return Err(error.into());
+            }
+        }
+        Ok((mounting, plan, outcomes.mounted))
     }
 
     /// The end of step 7: loads the new workspace, taking the backend from

@@ -398,6 +398,20 @@ fn classify_places_keys_and_orders_newest_first() {
 }
 
 #[test]
+fn a_store_missing_workspace_says_not_mounted() {
+    let mut workspace = v1::Workspace {
+        id: "ws1".to_owned(),
+        owner: "claude@b".to_owned(),
+        ..v1::Workspace::default()
+    };
+    workspace.set_attention(v1::Attention::StoreMissing);
+    assert_eq!(
+        words::workspace(&workspace),
+        "Workspace claude@b: a store it declares is not mounted"
+    );
+}
+
+#[test]
 fn a_bucket_is_cut_with_its_total() {
     let help: Vec<v1::Comment> = (0..250).map(|n| help(&format!("cmt{n}"), n)).collect();
     let buckets = classify(Sources {

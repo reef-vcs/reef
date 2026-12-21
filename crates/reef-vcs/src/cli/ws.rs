@@ -184,12 +184,12 @@ pub(crate) struct CreateTarget {
     #[arg(long, value_name = "DIR")]
     pub(crate) path: Option<PathBuf>,
     /// Create the workspace even if a shared store it declares is not
-    /// built: the default, so this changes nothing. Hidden; accepted so
+    /// mounted: the default, so this changes nothing. Hidden; accepted so
     /// scripts that pass it keep working.
     #[arg(long, hide = true)]
     pub(crate) skip_missing_stores: bool,
-    /// Fail if a shared store it declares is not built [default: create the
-    /// workspace without it, marked `store-missing`].
+    /// Fail if a shared store it declares is not mounted [default: create
+    /// the workspace without it, marked `store-missing`].
     #[arg(long, conflicts_with = "skip_missing_stores")]
     pub(crate) require_stores: bool,
 }
@@ -1117,19 +1117,24 @@ pub(crate) fn note_default_start(ctx: &Ctx, start: &str) {
     }
 }
 
-/// The stderr line when a create left out a store with no build.
+/// The stderr line when a create left out a store.
 pub(crate) fn note_missing_stores(ctx: &Ctx, response: &CreateWorkspaceResponse) {
     let Some(ws) = &response.workspace else {
         return;
     };
+    let workspace = Workspace::from(ws);
     let stores: Vec<json::MissingStore> = response
         .missing_stores
         .iter()
         .map(json::MissingStore::from)
         .collect();
-    if let Some((hint, next)) = json::missing_stores_advice(&stores, &ws.id, &ws.repo_id) {
-        ctx.out
-            .note(&format!("reef: {hint} next: {}", shell_line(&next)));
+    if let Some((hint, next)) = json::created_missing_stores_advice(&stores, &workspace) {
+        if next.is_empty() {
+            ctx.out.note(&format!("reef: {hint}"));
+        } else {
+            ctx.out
+                .note(&format!("reef: {hint} next: {}", shell_line(&next)));
+        }
     }
 }
 

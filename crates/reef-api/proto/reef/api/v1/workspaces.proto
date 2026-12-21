@@ -269,7 +269,8 @@ enum Attention {
   ATTENTION_FINAL_SNAPSHOT_FAILED = 3;
   // Its lockfile no longer matches a mounted shared store.
   ATTENTION_STORE_HASH_MISMATCH = 4;
-  // A shared store it declares had no sealed build and was left out.
+  // A shared store it declares is not mounted: it had no sealed build, or
+  // a create left it out because the commit's tree blocks its mount.
   ATTENTION_STORE_MISSING = 5;
   // Its file watch could not be attached.
   ATTENTION_WATCH_FAILED = 6;
@@ -332,14 +333,21 @@ enum LeaseEndReason {
 }
 
 // What to do about a shared store `reef.toml` declares that has no sealed
-// build for the lockfile's hash (R1.20).
+// build for the lockfile's hash (R1.20); for CreateWorkspace, also one whose
+// mount the commit's tree blocks with a file or symlink at or above its
+// mount path or a directory at it (#639).
 enum MissingStores {
   // MISSING_STORES_SKIP for CreateWorkspace (#279), MISSING_STORES_FAIL for
   // MoveWorkspace.
   MISSING_STORES_UNSPECIFIED = 0;
-  // Fail with UNAVAILABLE, naming the `reef store build` to run.
+  // Fail with UNAVAILABLE, naming the `reef store build` to run, when the
+  // store has no build. A create also fails on any mount failure: a mount
+  // the tree blocks is a conflict naming no build, and an I/O failure keeps
+  // its own error status.
   MISSING_STORES_FAIL = 1;
-  // Go on without it, with ATTENTION_STORE_MISSING.
+  // Go on without a store that has no build or, at a create other than a
+  // store build's scratch create, whose mount the tree blocks, with
+  // ATTENTION_STORE_MISSING.
   MISSING_STORES_SKIP = 2;
 }
 
@@ -729,8 +737,9 @@ message MountedStore {
 }
 
 // A shared store `reef.toml` declares with no sealed build for its
-// lockfile, so a new workspace was created without it (#279), or one a
-// store-missing workspace does not have mounted (#602).
+// lockfile, so a new workspace was created without it (#279), a store a
+// create left out because the commit's tree blocks its mount (#639), or one
+// a store-missing workspace does not have mounted (#602).
 message MissingStore {
   // The `[[store]] name`.
   string name = 1;
@@ -738,13 +747,14 @@ message MissingStore {
   string lockfile_hash = 2;
   // Where it would be mounted, repository-root relative.
   string mount = 3;
-  // The commit its lockfile was read from, full hex: the `--rev` of the
-  // `reef store build` that builds it.
+  // The commit its lockfile was read from, full hex: for an unbuilt store,
+  // the `--rev` of the `reef store build` that builds it.
   string commit_id = 4;
-  // A sealed build of it exists now, so `reef ws move <workspace> --change
-  // @` mounts it where nothing is at `mount` (#602). Set in
-  // `Workspace.missing_stores`; always false in CreateWorkspaceResponse,
-  // which leaves a store out only when it has no build.
+  // A sealed build of it exists now (#602), so a move can mount it where
+  // nothing is at `mount`; true in CreateWorkspaceResponse when a create
+  // left it out because the tree put a file or symlink at or above `mount`
+  // or a directory at it (#639), false when it was left out for want of a
+  // build.
   bool built = 5;
 }
 
@@ -830,8 +840,10 @@ message CreateWorkspaceRequest {
   // The lease length; unset for the daemon's `lease.default`. Grace is
   // never per request.
   google.protobuf.Duration lease_length = 8;
-  // What to do about a declared shared store with no sealed build;
-  // unspecified creates the workspace without it.
+  // What to do about a declared shared store with no sealed build, or whose
+  // mount the commit's tree blocks; unspecified (SKIP) creates the workspace
+  // without it, while FAIL fails the create on any missing store or mount
+  // failure.
   MissingStores missing_stores = 9;
   // The provenance session's initial context, identity and actor (R3.04);
   // unset for the issuance rules' identity, actor `agent`, and nothing
@@ -856,9 +868,10 @@ message CreateWorkspaceResponse {
   // bookmark (`main`, `master@origin`), or `root checkout` when none
   // exists. Empty when the request named a start.
   string start = 6;
-  // The declared shared stores it was created without, having no sealed
-  // build (the workspace's ATTENTION_STORE_MISSING); empty when every one
-  // is mounted.
+  // The declared shared stores it was created without: having no sealed
+  // build, or a built store whose mount the commit's tree blocks with a file
+  // or symlink at or above its mount path or a directory at it (the
+  // workspace's ATTENTION_STORE_MISSING); empty when every one is mounted.
   repeated MissingStore missing_stores = 7;
 }
 

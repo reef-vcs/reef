@@ -251,6 +251,18 @@ pub enum StoreError {
     Db(#[from] DbError),
 }
 
+impl StoreError {
+    /// Whether the commit's tree itself blocks the mount: a file, symlink,
+    /// or directory at the mount path (`MountExists`), or a file or symlink
+    /// at an ancestor (`MountBlocked`). A create with
+    /// [`MissingStores::Skip`](crate::workspace::MissingStores::Skip) leaves
+    /// such a store out, except a store build's scratch create; any other
+    /// mount failure still fails it.
+    pub fn blocked_by_tree(&self) -> bool {
+        matches!(self, Self::MountExists { .. } | Self::MountBlocked { .. })
+    }
+}
+
 impl Classify for StoreError {
     fn kind(&self) -> ErrorKind {
         match self {

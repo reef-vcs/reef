@@ -254,7 +254,7 @@ pub(super) fn workspace(workspace: &v1::Workspace) -> String {
         v1::Attention::StaleRecovered => "its working copy was stale and was recovered",
         v1::Attention::FinalSnapshotFailed => "its final snapshot failed; it was kept",
         v1::Attention::StoreHashMismatch => "its lockfile no longer matches a mounted store",
-        v1::Attention::StoreMissing => "a store it declares had no build",
+        v1::Attention::StoreMissing => "a store it declares is not mounted",
         v1::Attention::WatchFailed => "its file watch could not be attached",
         v1::Attention::UpperMissing => "its overlay's upper directory is gone",
         v1::Attention::MountFailed => "its overlay could not be mounted",

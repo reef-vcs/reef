@@ -24,7 +24,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{TestDaemon, proto_millis};
-use reef_api::v1::{Backend, CreateWorkspaceRequest, IfNotJj, Workspace, create_workspace_request};
+use reef_api::v1::{
+    Attention, Backend, CreateWorkspaceRequest, IfNotJj, MissingStores, Workspace,
+    create_workspace_request,
+};
 use reef_daemon::backend::fs_util::TRASH_INFIX;
 use reef_daemon::client::ClientError;
 use reef_daemon::config::Config;
@@ -660,13 +663,43 @@ async fn store_mount_under_a_symlinked_ancestor_is_refused_end_to_end() {
     assert!(sealed, "the store is built");
     let link = blob(&f.root, canary.to_str().unwrap().as_bytes());
     with_store(&f, "hostile-store", &[(LINK, b"vendor", &link)]);
-    let error = f
+    // #639: with the default SKIP, the create goes on without the store
+    // rather than failing, and must still not mount through the symlink.
+    let ws = f
         .create_on("hostile-store", Backend::Unspecified)
+        .await
+        .unwrap();
+    assert_eq!(ws.attention(), Attention::StoreMissing);
+    assert!(ws.stores.is_empty(), "{:?}", ws.stores);
+    assert!(
+        std::fs::symlink_metadata(Path::new(&ws.path).join("vendor/deps")).is_err(),
+        "the store is not mounted"
+    );
+    assert_eq!(snapshot_dir(&canary), before);
+    // MISSING_STORES_FAIL still refuses the create, leaving no directory.
+    let before_refused = f.workspace_dirs();
+    let error = f
+        .daemon
+        .client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: f.repo.clone(),
+            start: Some(create_workspace_request::Start::NewOn(
+                "hostile-store".to_owned(),
+            )),
+            owner: OWNER.to_owned(),
+            backend: Backend::Unspecified.into(),
+            missing_stores: MissingStores::Fail.into(),
+            ..CreateWorkspaceRequest::default()
+        })
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
+    assert_eq!(
+        f.workspace_dirs(),
+        before_refused,
+        "the refused create leaves no directory"
+    );
     assert_eq!(snapshot_dir(&canary), before);
-    assert!(f.workspace_dirs().is_empty(), "{:?}", f.workspace_dirs());
 }
 
 // 16

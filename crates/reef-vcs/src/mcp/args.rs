@@ -411,11 +411,11 @@ pub(super) struct CreateWorkspace {
     pub(super) new_on: Option<String>,
     /// What the workspace is for, shown in list_workspaces.
     pub(super) purpose: Option<String>,
-    /// When a declared dependency store is not built [default: skip].
+    /// When a declared dependency store is not mounted [default: skip].
     pub(super) missing_stores: Option<Missing>,
 }
 
-/// What to do about stores that are not built.
+/// What to do about stores not built, or blocked on create.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Missing {

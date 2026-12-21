@@ -1645,6 +1645,281 @@ async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
     );
 }
 
+/// #639: once a build exists for trunk's lockfile, a create and `ws run` on
+/// trunk still succeed when the tree puts a file at a store's mount path's
+/// ancestor, leaving the store out; the hint names the move that mounts it
+/// once the file is removed, and that move mounts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_skips_a_built_store_its_tree_blocks() {
+    let (daemon, repo) = with_repo().await;
+    let spec =
+        store_spec("mkdir -p \"$REEF_STORE_DIR\" && cp deps.lock \"$REEF_STORE_DIR/manifest\"");
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &spec),
+            ("deps.lock", "v1\n"),
+            ("vendor", "not a directory\n"),
+        ],
+    )
+    .await;
+
+    // With no build yet, the create works and leaves the store out.
+    let first = create(&daemon, &repo).await;
+    assert_eq!(first["attention"], "store-missing", "{first}");
+    let first_path = PathBuf::from(first["path"].as_str().unwrap());
+    let change = first["change_id"].as_str().unwrap();
+
+    // A change that removes the blocking file, with the same lockfile,
+    // builds the store for trunk's lockfile too.
+    std::fs::remove_file(first_path.join("vendor")).unwrap();
+    json(
+        &run(
+            reef(&daemon),
+            &["ws", "snapshot", first["id"].as_str().unwrap()],
+        )
+        .await,
+    );
+    json(
+        &run(
+            reef(&daemon),
+            &[
+                "store", "build", "deps", "--repo", &repo.id, "--rev", change,
+            ],
+        )
+        .await,
+    );
+
+    // A create on trunk now leaves the blocked store out and succeeds.
+    let output = run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await;
+    output.clone().assert().success();
+    let ws = json(&output);
+    assert_eq!(ws["attention"], "store-missing", "{ws}");
+    assert_eq!(ws["stores"], serde_json::json!([]), "{ws}");
+    assert_eq!(ws["missing_stores"][0]["name"], "deps", "{ws}");
+    assert_eq!(ws["missing_stores"][0]["built"], true, "{ws}");
+    assert_eq!(ws["next"], serde_json::json!([]), "{ws}");
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    let hint = format!(
+        "Store deps has a build for this lockfile, but its mount path vendor/deps is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/deps (even when empty), then `reef ws move {id} --change @` mounts it."
+    );
+    assert_eq!(ws["hint"], hint.as_str(), "{ws}");
+    let note = stderr(&output);
+    assert!(note.contains(&format!("reef: {hint}")), "{note}");
+    assert!(!note.contains("next: "), "no build is named: {note}");
+
+    let ran = run(
+        reef(&daemon),
+        &["ws", "run", "--repo", &repo.id, "--", "true"],
+    )
+    .await;
+    ran.clone().assert().success();
+
+    // Follow the hint literally: remove the blocking file, then run the
+    // move it names.
+    std::fs::remove_file(path.join("vendor")).unwrap();
+    let start = hint.find("`reef ").expect("a command") + 1;
+    let end = start + hint[start..].find('`').expect("a closed command");
+    let argv = &hint[start..end];
+    assert_eq!(argv, format!("reef ws move {id} --change @"));
+    let words: Vec<&str> = argv.split_whitespace().collect();
+    let moved = json(&run(reef(&daemon), &words[1..]).await);
+    assert_eq!(moved["attention"], Value::Null, "{moved}");
+    assert_eq!(moved["stores"][0]["name"], "deps", "{moved}");
+    assert_eq!(
+        std::fs::read_to_string(path.join("vendor/deps/manifest")).unwrap(),
+        "v1\n",
+        "the store is mounted"
+    );
+}
+
+/// #639 review 1: a tracked directory at the store's mount path blocks a
+/// built store's mount, and the hint says to remove the whole directory
+/// (even when empty); following it mounts the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_skips_a_built_store_when_a_tracked_directory_is_at_its_mount_path() {
+    let (daemon, repo) = with_repo().await;
+    let spec =
+        store_spec("mkdir -p \"$REEF_STORE_DIR\" && cp deps.lock \"$REEF_STORE_DIR/manifest\"");
+    std::fs::create_dir_all(repo.root.join("vendor/deps")).unwrap();
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &spec),
+            ("deps.lock", "v1\n"),
+            ("vendor/deps/a", "tracked\n"),
+        ],
+    )
+    .await;
+
+    // With no build, the create works and leaves the store out.
+    let first = create(&daemon, &repo).await;
+    assert_eq!(first["attention"], "store-missing", "{first}");
+    let first_path = PathBuf::from(first["path"].as_str().unwrap());
+    let change = first["change_id"].as_str().unwrap();
+
+    // A change without the directory builds the store for the same lockfile.
+    std::fs::remove_file(first_path.join("vendor/deps/a")).unwrap();
+    json(
+        &run(
+            reef(&daemon),
+            &["ws", "snapshot", first["id"].as_str().unwrap()],
+        )
+        .await,
+    );
+    json(
+        &run(
+            reef(&daemon),
+            &[
+                "store", "build", "deps", "--repo", &repo.id, "--rev", change,
+            ],
+        )
+        .await,
+    );
+
+    // The create on trunk leaves the blocked store out and says to remove
+    // the whole directory at the mount path.
+    let ws = create(&daemon, &repo).await;
+    assert_eq!(ws["attention"], "store-missing", "{ws}");
+    assert_eq!(ws["stores"], serde_json::json!([]), "{ws}");
+    assert_eq!(ws["missing_stores"][0]["built"], true, "{ws}");
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    let hint = format!(
+        "Store deps has a build for this lockfile, but its mount path vendor/deps is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/deps (even when empty), then `reef ws move {id} --change @` mounts it."
+    );
+    assert_eq!(ws["hint"], hint.as_str(), "{ws}");
+
+    // Follow the hint literally: remove the whole directory, then run the
+    // move it names.
+    assert!(path.join("vendor/deps/a").is_file());
+    std::fs::remove_dir_all(path.join("vendor/deps")).unwrap();
+    let start = hint.find("`reef ").expect("a command") + 1;
+    let end = start + hint[start..].find('`').expect("a closed command");
+    let argv = &hint[start..end];
+    assert_eq!(argv, format!("reef ws move {id} --change @"));
+    let words: Vec<&str> = argv.split_whitespace().collect();
+    let moved = json(&run(reef(&daemon), &words[1..]).await);
+    assert_eq!(moved["attention"], Value::Null, "{moved}");
+    assert_eq!(moved["stores"][0]["name"], "deps", "{moved}");
+    assert_eq!(
+        std::fs::read_to_string(path.join("vendor/deps/manifest")).unwrap(),
+        "v1\n",
+        "the store is mounted"
+    );
+}
+
+/// #639 review 2: a create that left out an unbuilt store and a built store
+/// its tree blocks gives an ordered hint with an empty `next`; following it
+/// literally mounts both stores.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_skips_mixed_stores_and_the_hint_mounts_both() {
+    let (daemon, repo) = with_repo().await;
+    let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\" && cp deps.lock \\\"$REEF_STORE_DIR/manifest\\\"\"]\n\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"local/tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\" && cp tools.lock \\\"$REEF_STORE_DIR/manifest\\\"\"]\n";
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", spec),
+            ("deps.lock", "v1\n"),
+            ("tools.lock", "t1\n"),
+            ("vendor", "not a directory\n"),
+        ],
+    )
+    .await;
+
+    // With no builds yet, a create works; build deps from a change without
+    // the blocking file, leaving tools unbuilt.
+    let first = create(&daemon, &repo).await;
+    assert_eq!(first["attention"], "store-missing", "{first}");
+    let first_path = PathBuf::from(first["path"].as_str().unwrap());
+    let first_change = first["change_id"].as_str().unwrap();
+    std::fs::remove_file(first_path.join("vendor")).unwrap();
+    json(
+        &run(
+            reef(&daemon),
+            &["ws", "snapshot", first["id"].as_str().unwrap()],
+        )
+        .await,
+    );
+    json(
+        &run(
+            reef(&daemon),
+            &[
+                "store",
+                "build",
+                "deps",
+                "--repo",
+                &repo.id,
+                "--rev",
+                first_change,
+            ],
+        )
+        .await,
+    );
+
+    // The create on trunk left out both: deps is blocked, tools has no build.
+    let ws = create(&daemon, &repo).await;
+    assert_eq!(ws["attention"], "store-missing", "{ws}");
+    assert_eq!(ws["stores"], serde_json::json!([]), "{ws}");
+    assert_eq!(ws["next"], serde_json::json!([]), "{ws}");
+    let id = ws["id"].as_str().unwrap();
+    let change = ws["change_id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    let missing = ws["missing_stores"].as_array().unwrap();
+    let store = |name: &str| {
+        missing
+            .iter()
+            .find(|store| store["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is missing from {missing:?}"))
+    };
+    assert_eq!(store("deps")["built"], true, "{ws}");
+    assert_eq!(store("tools")["built"], false, "{ws}");
+    let hint = format!(
+        "Store deps has a build for this lockfile, but its mount path vendor/deps is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/deps (even when empty). Then run `reef ws snapshot {id}`, then `reef store build tools --repo {} --rev {change}`, then `reef ws move {id} --change @`, which mounts them all.",
+        repo.id,
+    );
+    assert_eq!(ws["hint"], hint.as_str(), "{ws}");
+
+    // Follow the hint literally: remove the blocking file, then run the
+    // commands it names in order.
+    std::fs::remove_file(path.join("vendor")).unwrap();
+    let commands: Vec<&str> = hint
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|part| part.starts_with("reef "))
+        .collect();
+    let expected = [
+        format!("reef ws snapshot {id}"),
+        format!("reef store build tools --repo {} --rev {change}", repo.id),
+        format!("reef ws move {id} --change @"),
+    ];
+    assert_eq!(commands, expected, "{hint}");
+    for command in &commands {
+        let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+        json(&run(reef(&daemon), &words).await);
+    }
+    let after = json(&run(reef(&daemon), &["ws", "inspect", id]).await);
+    assert_eq!(after["attention"], Value::Null, "{after}");
+    let mut names: Vec<&str> = after["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|store| store["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["deps", "tools"], "{after}");
+    assert_eq!(
+        std::fs::read_to_string(path.join("vendor/deps/manifest")).unwrap(),
+        "v1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("local/tools/manifest")).unwrap(),
+        "t1\n"
+    );
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets
