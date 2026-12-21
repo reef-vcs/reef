@@ -194,9 +194,7 @@ fn watcher_text(ws: &Workspace) -> String {
 /// nothing, and so does a workspace path that is not on this machine.
 pub(super) fn blocking_ancestor(ws_root: &Path, mount: &str) -> Option<PathBuf> {
     let parts: Vec<&str> = mount.split('/').collect();
-    let Some((_, ancestors)) = parts.split_last() else {
-        return None;
-    };
+    let (_, ancestors) = parts.split_last()?;
     let mut dir = ws_root.to_path_buf();
     for part in ancestors {
         dir.push(part);
