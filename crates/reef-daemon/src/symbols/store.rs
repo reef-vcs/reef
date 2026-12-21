@@ -517,57 +517,27 @@ impl Store {
         })
     }
 
-    /// The occurrences of each of `keys`, with their entries, from any
-    /// source and any file version, newest entries first (a tree's files are
-    /// usually the newest versions): `role` only when set, and at most
-    /// `limit` per key. Reads only the matching rows and each one's
-    /// enclosing definition's symbol, never a whole file's occurrences
-    /// (R2.15), in one transaction.
-    pub(crate) fn find_rows(
+    /// Runs `read` in one read transaction with a [`Snapshot`] of it: every
+    /// read `read` makes sees the state the transaction's first read saw,
+    /// whatever commits since.
+    pub(crate) fn with_snapshot<E: From<StoreError>>(
         &self,
-        keys: &[RefKey<'_>],
-        role: Option<Role>,
-        limit: Option<usize>,
-    ) -> Result<Vec<Vec<Found>>, StoreError> {
-        // SQLite reads a negative LIMIT as none.
-        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
-        let role = role.map(|r| r as i64);
+        read: impl FnOnce(&Snapshot<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut failed = None;
         self.read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let mut entries: HashMap<i64, Option<(EntryRow, Vec<u8>)>> = HashMap::new();
-            let mut out = Vec::with_capacity(keys.len());
-            for key in keys {
-                let (sql, text) = match key {
-                    RefKey::Name(name) => (FIND_BY_NAME, *name),
-                    RefKey::Symbol(symbol) => (FIND_BY_SYMBOL, *symbol),
-                };
-                let rows: Vec<(i64, u32, Occurrence, Option<String>)> = tx
-                    .prepare_cached(sql)?
-                    .query_map(params![text, role, limit], found_row)?
-                    .collect::<rusqlite::Result<_>>()?;
-                let mut found = Vec::with_capacity(rows.len());
-                for (file, seq, occurrence, enclosing_symbol) in rows {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(file) {
-                        slot.insert(entry_by_id(&tx, file)?);
-                    }
-                    let Some((entry, file_id)) = &entries[&file] else {
-                        continue;
-                    };
-                    found.push(Found {
-                        entry: entry.clone(),
-                        file_id: file_id.clone(),
-                        seq,
-                        occurrence,
-                        enclosing_symbol,
-                    });
-                }
-                out.push(found);
+            let snapshot = Snapshot {
+                store: self,
+                conn: &tx,
+            };
+            if let Err(error) = read(&snapshot) {
+                failed = Some(error);
             }
-            #[cfg(any(test, feature = "testing"))]
-            self.wait_if_held();
             tx.finish()?;
-            Ok(out)
-        })
+            Ok(())
+        })?;
+        failed.map_or(Ok(()), Err)
     }
 
     /// The occurrences of each of `keys` in `role` in the entries `keep`
@@ -1009,18 +979,32 @@ pub(crate) trait Coverage {
     fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError>;
 }
 
-/// Reads on a reader of its own: what the store holds now.
-impl Coverage for Store {
-    fn covered(&self, path: &str, file_id: &[u8]) -> Result<bool, StoreError> {
-        Ok(self.entry(path, file_id, Source::Scip, None)?.is_some())
-    }
-}
-
-/// A read transaction of [`Store::find_kept`]: what the store held when the
-/// lookup read its first row, whatever commits since.
+/// A read transaction of [`Store::find_kept`] or [`Store::with_snapshot`]:
+/// what the store held when the transaction read its first row, whatever
+/// commits since.
 pub(crate) struct Snapshot<'a> {
     store: &'a Store,
     conn: &'a Connection,
+}
+
+impl Snapshot<'_> {
+    /// The occurrences of each of `keys`, with their entries, from any
+    /// source and any file version, newest entries first (a tree's files are
+    /// usually the newest versions): `role` only when set, and at most
+    /// `limit` per key. Reads only the matching rows and each one's
+    /// enclosing definition's symbol, never a whole file's occurrences
+    /// (R2.15), in this snapshot's transaction.
+    pub(crate) fn find_rows(
+        &self,
+        keys: &[RefKey<'_>],
+        role: Option<Role>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Found>>, StoreError> {
+        let out = find_rows_in(self.conn, keys, role, limit).map_err(|e| self.store.sqlite(e))?;
+        #[cfg(any(test, feature = "testing"))]
+        self.store.wait_if_held();
+        Ok(out)
+    }
 }
 
 impl Coverage for Snapshot<'_> {
@@ -1031,7 +1015,49 @@ impl Coverage for Snapshot<'_> {
     }
 }
 
-/// What [`Store::find_rows`] looks up.
+/// [`Snapshot::find_rows`], on `conn` inside the caller's transaction.
+fn find_rows_in(
+    conn: &Connection,
+    keys: &[RefKey<'_>],
+    role: Option<Role>,
+    limit: Option<usize>,
+) -> rusqlite::Result<Vec<Vec<Found>>> {
+    // SQLite reads a negative LIMIT as none.
+    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    let role = role.map(|r| r as i64);
+    let mut entries: HashMap<i64, Option<(EntryRow, Vec<u8>)>> = HashMap::new();
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (sql, text) = match key {
+            RefKey::Name(name) => (FIND_BY_NAME, *name),
+            RefKey::Symbol(symbol) => (FIND_BY_SYMBOL, *symbol),
+        };
+        let rows: Vec<(i64, u32, Occurrence, Option<String>)> = conn
+            .prepare_cached(sql)?
+            .query_map(params![text, role, limit], found_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut found = Vec::with_capacity(rows.len());
+        for (file, seq, occurrence, enclosing_symbol) in rows {
+            if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(file) {
+                slot.insert(entry_by_id(conn, file)?);
+            }
+            let Some((entry, file_id)) = &entries[&file] else {
+                continue;
+            };
+            found.push(Found {
+                entry: entry.clone(),
+                file_id: file_id.clone(),
+                seq,
+                occurrence,
+                enclosing_symbol,
+            });
+        }
+        out.push(found);
+    }
+    Ok(out)
+}
+
+/// What [`Snapshot::find_rows`] looks up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefKey<'a> {
     /// A display name.
