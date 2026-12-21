@@ -309,17 +309,19 @@ struct Dependencies {
 }
 
 /// #602: the build of the stores a `store-missing` workspace lacks, else
-/// the move that mounts the built ones; nothing once the agent installed
-/// its own copy at any of their mounts.
+/// the move that mounts the built ones; nothing when every missing store's
+/// mount holds the agent's own copy. A move leaves out only a store whose
+/// mount holds that copy and mounts the rest (#600), and `reef here`
+/// withholds advice only for that store (#615).
 fn missing_store(ws: &Workspace) -> Option<Dependencies> {
-    if ws.missing_stores.iter().any(|store| own_install(ws, store)) {
-        return None;
-    }
-    let (built, unbuilt): (Vec<MissingStore>, Vec<MissingStore>) = ws
+    let missing: Vec<MissingStore> = ws
         .missing_stores
         .iter()
+        .filter(|store| !own_install(ws, store))
         .cloned()
-        .partition(|store| store.built);
+        .collect();
+    let (built, unbuilt): (Vec<MissingStore>, Vec<MissingStore>) =
+        missing.into_iter().partition(|store| store.built);
     if let Some((hint, next)) = missing_stores_advice(&unbuilt, &ws.id, &ws.repo_id) {
         let sentence = format!("{hint} `{}` builds {}.", shell_line(&next), unbuilt[0].name);
         return Some(Dependencies {
@@ -1926,8 +1928,8 @@ mod tests {
 
     /// #602: a store-missing workspace is told the store's build at
     /// `work` and beside the steps that may still build, nothing at the
-    /// rest; once built, the move that mounts it; nothing once something
-    /// is at any missing store's mount.
+    /// rest; once built, the move that mounts it; nothing about a store
+    /// once something is at that store's mount.
     #[test]
     fn a_missing_store_names_its_build_then_its_mount() {
         use v1::{ChangeStep as Step, LifecycleState as State};
@@ -1992,13 +1994,43 @@ mod tests {
             hint.contains("Store deps now has a build for this lockfile"),
             "{hint}"
         );
-        // A move mounts no store over the agent's own copy of another.
-        let mut tools = store(true);
-        tools.name = "tools".into();
-        tools.mount = "tools".into();
-        ws.missing_stores.push(tools);
+        // #615: one missing store with the agent's own copy gives the
+        // step's own `next`.
         std::fs::create_dir_all(temp.path().join("vendor/deps")).unwrap();
         assert_eq!(advise_with_disk(&ws, false, false, None), alone);
+    }
+
+    /// #615: with two built missing stores and the agent's own copy at
+    /// one mount, `reef here` withholds advice only for that store: a
+    /// move mounts the other and leaves the copy alone.
+    #[test]
+    fn a_move_mounts_the_missing_stores_without_the_agents_own_copy() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        let store = |name: &str, mount: &str| MissingStore {
+            name: name.into(),
+            lockfile_hash: "ab".into(),
+            mount: mount.into(),
+            commit_id: "c0ffee".into(),
+            built: true,
+        };
+        let mut ws = stepped(Step::Work, State::Draft, false);
+        ws.path = temp.path().display().to_string();
+        ws.backend = "copy".into();
+        ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+        ws.missing_stores = vec![store("deps", "vendor/deps"), store("tools", "tools")];
+        std::fs::create_dir_all(temp.path().join("tools")).unwrap();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains("Store deps now has a build for this lockfile"),
+            "{hint}"
+        );
+        assert!(!hint.contains("tools"), "{hint}");
     }
 
     /// #608 review: a store-missing workspace whose mounted store's
