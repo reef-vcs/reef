@@ -853,6 +853,8 @@ impl WorkspaceService for WorkspacesService {
         &self,
         request: Request<ReleaseWorkspaceRequest>,
     ) -> Result<Response<ReleaseWorkspaceResponse>, Status> {
+        #[cfg(any(test, feature = "testing"))]
+        let _caller_gone = crate::testing::snapshot_caller(self.state.manager.scheduler());
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
         let request = request.into_inner();

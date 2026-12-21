@@ -1488,6 +1488,22 @@ async fn wait_held_scan(scheduler: &reef_daemon::snapshot::Scheduler) {
     }
 }
 
+/// A daemon that allows one request per token, and a remote client whose
+/// write token owns a new workspace: the starting point of every reset test
+/// below. A full scan every read (`status_index` off) reaches the held scan
+/// step deterministically.
+async fn limited_remote() -> (TestDaemon, SyntheticRepo, Client, v1::Workspace) {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+        config.file.status_index.enabled = false;
+    })
+    .await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let workspace = create(&remote, &repo).await;
+    (daemon, repo, remote, workspace)
+}
+
 /// A reset request's held work keeps the token's one request slot until the
 /// work ends (#614, #619). `request` reaches `reached` while `hold` is held,
 /// the client drops it, and the next request is refused until `hold` drops
@@ -1546,6 +1562,26 @@ async fn reset_holds_slot<F, T, R, G, H>(
     })
     .await
     .unwrap_or_else(|_| panic!("the token's slot was never freed after the {what}"));
+}
+
+/// #630: a release a client resets keeps the token's request slot until the
+/// reclaim's final snapshot ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_release_counts_until_its_reclaim_ends() {
+    let (daemon, repo, remote, workspace) = limited_remote().await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_scans().await;
+    let gone = snapshot_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.release_workspace(&repo.id, &workspace.id, true, false),
+        wait_held_scan(scheduler),
+        gone,
+        hold,
+        "release",
+    )
+    .await;
 }
 
 /// #619: a snapshot a client resets keeps the token's request slot until the
