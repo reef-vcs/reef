@@ -86,6 +86,26 @@ pub(super) struct StorePlan {
     pub missing: Vec<MissingStore>,
 }
 
+/// What mounting the planned stores did: the stores that mounted, and the
+/// ones that failed with their errors. A store left out because the
+/// workspace has its own files at its mount path is in neither.
+#[derive(Debug)]
+pub(super) struct StoreMounts {
+    /// The stores that mounted, in plan order.
+    pub mounted: Vec<MountedStore>,
+    /// The stores that failed, in plan order, with their errors.
+    pub failed: Vec<(StoreTarget, StoreError)>,
+}
+
+/// What mounting the planned stores does when one fails to mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MountFailure {
+    /// Unmount the ones already mounted and return the error: a create.
+    AllOrNothing,
+    /// Leave the store out with its error and mount the rest: a move.
+    KeepOthers,
+}
+
 /// How [`Manager::plan_stores`] treats a store with no sealed build.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StoreRules<'a> {
@@ -252,10 +272,12 @@ impl Manager {
     }
 
     /// Mounts the planned stores into the materialized workspace at
-    /// `root`, on the blocking pool. A store whose mount path is one of
-    /// `own` (the workspace's own files, which a move found there) and
-    /// still holds something is left out. On failure the ones already
-    /// mounted are unmounted again.
+    /// `root`, on the blocking pool, all or nothing. A store whose mount
+    /// path is one of `own` (the workspace's own files, which a move found
+    /// there) and still holds something is left out. On any other failure
+    /// the ones already mounted are unmounted again and the error is
+    /// returned. A move mounts each store on its own with
+    /// [`Manager::mount_stores_each`].
     pub(super) async fn mount_stores(
         &self,
         plan: &[StoreTarget],
@@ -263,8 +285,45 @@ impl Manager {
         backend: BackendKind,
         own: &[String],
     ) -> Result<Vec<MountedStore>, ManagerError> {
+        let outcomes = self
+            .mount_stores_with(plan, root, backend, own, MountFailure::AllOrNothing)
+            .await?;
+        match outcomes.failed.into_iter().next() {
+            Some((_, error)) => Err(error.into()),
+            None => Ok(outcomes.mounted),
+        }
+    }
+
+    /// Mounts each planned store into the materialized workspace at `root`
+    /// on its own, on the blocking pool: one that fails is returned in the
+    /// report's `failed` list with its error, and the others still mount.
+    /// A store whose mount path is one of `own` (the workspace's own
+    /// files, which a move found there) and still holds something is left
+    /// out without counting as failed.
+    pub(super) async fn mount_stores_each(
+        &self,
+        plan: &[StoreTarget],
+        root: &Path,
+        backend: BackendKind,
+        own: &[String],
+    ) -> Result<StoreMounts, ManagerError> {
+        self.mount_stores_with(plan, root, backend, own, MountFailure::KeepOthers)
+            .await
+    }
+
+    async fn mount_stores_with(
+        &self,
+        plan: &[StoreTarget],
+        root: &Path,
+        backend: BackendKind,
+        own: &[String],
+        failure: MountFailure,
+    ) -> Result<StoreMounts, ManagerError> {
         if plan.is_empty() {
-            return Ok(Vec::new());
+            return Ok(StoreMounts {
+                mounted: Vec::new(),
+                failed: Vec::new(),
+            });
         }
         let stores = Arc::clone(&self.stores);
         let plan = plan.to_vec();
@@ -274,6 +333,7 @@ impl Manager {
         let bind_allowed = backend != BackendKind::FuseOverlayfs;
         Ok(tokio::task::spawn_blocking(move || {
             let mut mounted: Vec<MountedStore> = Vec::with_capacity(plan.len());
+            let mut failed = Vec::new();
             for target in plan {
                 match stores.mount(&target.key, &root, &target.mount, bind_allowed) {
                     Ok(mode) => mounted.push(MountedStore {
@@ -291,15 +351,21 @@ impl Manager {
                             "the workspace has its own files at the store's mount path; leaving them, without the store"
                         );
                     }
-                    Err(error) => {
-                        unmount_all(&stores, &root, &mounted);
-                        return Err(error);
-                    }
+                    Err(error) => match failure {
+                        MountFailure::AllOrNothing => {
+                            unmount_all(&stores, &root, &mounted);
+                            return StoreMounts {
+                                mounted: Vec::new(),
+                                failed: vec![(target, error)],
+                            };
+                        }
+                        MountFailure::KeepOthers => failed.push((target, error)),
+                    },
                 }
             }
-            Ok(mounted)
+            StoreMounts { mounted, failed }
         })
-        .await??)
+        .await?)
     }
 
     /// Unmounts every store mounted in `entry`, before its tear-down, and

@@ -67,7 +67,11 @@ async fn fixture_with(
 /// workspace, which a create or build without a revision starts on.
 async fn commit_at_root(root: &Path, files: &[(&str, &str)]) {
     for (path, contents) in files {
-        std::fs::write(root.join(path), contents).unwrap();
+        let path = root.join(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
     }
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1132,6 +1136,178 @@ async fn move_marks_a_store_it_cannot_unmount_missing() {
     }
     assert_eq!(moved.attention(), Attention::StoreMissing);
     assert!(moved.stores.is_empty(), "{:?}", moved.stores);
+}
+
+/// Two stores, `deps` at `node_modules` and `tools` at `vendor/tools`, so
+/// a target tree with a regular file at an ancestor of `tools`'s mount
+/// blocks only `tools`.
+const TWO_STORES: &str = r#"
+[[store]]
+name = "deps"
+lockfile = "deps.lock"
+mount = "node_modules"
+build = ["sh", "-c", "mkdir -p \"$REEF_STORE_DIR\" && cp deps.lock \"$REEF_STORE_DIR/manifest\" && echo built"]
+
+[[store]]
+name = "tools"
+lockfile = "tools.lock"
+mount = "vendor/tools"
+build = ["sh", "-c", "mkdir -p \"$REEF_STORE_DIR\" && cp tools.lock \"$REEF_STORE_DIR/manifest\" && echo built"]
+"#;
+
+async fn build_named(daemon: &TestDaemon, repo: &SyntheticRepo, name: &str) {
+    let mut stream = daemon
+        .client
+        .build_store(&repo.id, name, "", Duration::from_mins(5), false)
+        .await
+        .unwrap();
+    while stream.message().await.unwrap().is_some() {}
+}
+
+/// The two-store fixture: both stores committed and built.
+async fn two_store_fixture() -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) = fixture().await;
+    commit_at_root(
+        &repo.root,
+        &[("reef.toml", TWO_STORES), ("tools.lock", "t1\n")],
+    )
+    .await;
+    build(&daemon, &repo).await;
+    build_named(&daemon, &repo, "tools").await;
+    (daemon, repo)
+}
+
+// #609: a move mounts each planned store on its own. Store `tools` is
+// blocked by the target tree's regular file at `vendor/blocked`; `deps`
+// still mounts and stays in the workspace's stores, and the workspace is
+// marked `store-missing`.
+#[tokio::test(flavor = "multi_thread")]
+async fn move_keeps_the_stores_that_mount_when_another_is_blocked() {
+    let (daemon, repo) = two_store_fixture().await;
+    let ws = create_ok(&daemon, &repo).await;
+    assert_eq!(ws.stores.len(), 2, "{:?}", ws.stores);
+    assert!(Path::new(&ws.path).join("node_modules/manifest").is_file());
+    assert!(Path::new(&ws.path).join("vendor/tools/manifest").is_file());
+
+    // The target tree moves `tools`'s mount under a regular file at
+    // `vendor/blocked`, an ancestor that blocks only that mount.
+    let blocked_spec = TWO_STORES.replace(
+        "mount = \"vendor/tools\"",
+        "mount = \"vendor/blocked/tools\"",
+    );
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &blocked_spec),
+            ("vendor/blocked", "blocked\n"),
+        ],
+    )
+    .await;
+    let moved = daemon
+        .client
+        .move_workspace(v1::MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            ..v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(moved.attention(), Attention::StoreMissing);
+    let names: Vec<&str> = moved
+        .stores
+        .iter()
+        .map(|store| store.name.as_str())
+        .collect();
+    assert_eq!(names, ["deps"], "{:?}", moved.stores);
+    assert!(
+        Path::new(&moved.path)
+            .join("node_modules/manifest")
+            .is_file(),
+        "the store that mounted stays mounted"
+    );
+    assert!(
+        std::fs::symlink_metadata(Path::new(&moved.path).join("vendor/blocked/tools")).is_err(),
+        "the blocked store is not mounted"
+    );
+    assert!(Path::new(&moved.path).join("vendor/blocked").is_file());
+}
+
+// #609: a create with a blocked store still fails, leaves no workspace
+// behind, leaves both stores in use by nothing, and leaves their sealed
+// contents intact. (On the symlink tier the failed create's tear-down
+// removes a leaked link too, so this is a characterization test, not a
+// proof that `mount_stores` unmounted `deps` first.)
+#[tokio::test(flavor = "multi_thread")]
+async fn create_fails_and_leaves_the_stores_intact_when_one_is_blocked() {
+    let (daemon, repo) = two_store_fixture().await;
+    let blocked_spec = TWO_STORES.replace(
+        "mount = \"vendor/tools\"",
+        "mount = \"vendor/blocked/tools\"",
+    );
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &blocked_spec),
+            ("vendor/blocked", "blocked\n"),
+        ],
+    )
+    .await;
+    let before: Vec<(String, String)> = daemon
+        .client
+        .list_stores("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|store| (store.name, store.path))
+        .collect();
+    assert_eq!(before.len(), 2, "{before:?}");
+    let path = repo
+        .root
+        .with_file_name(format!("blocked-create-{}", repo.id));
+    let error = daemon
+        .client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: OWNER.to_owned(),
+            missing_stores: MissingStores::Fail.into(),
+            path: path.display().to_string(),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
+    assert!(error.to_string().contains("is not a directory"), "{error}");
+    assert!(
+        std::fs::symlink_metadata(path.join("node_modules")).is_err(),
+        "no store is at the mount path after the failed create"
+    );
+    let listed = daemon
+        .client
+        .list_workspaces(ListWorkspacesRequest {
+            repo: repo.id.clone(),
+            ..ListWorkspacesRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        listed.iter().all(|ws| ws.state() != WorkspaceState::Active),
+        "a failed create leaves no active row: {listed:?}"
+    );
+    let stores = daemon.client.list_stores("").await.unwrap();
+    for (name, before_path) in &before {
+        let store = stores.iter().find(|store| store.name == *name).unwrap();
+        assert_eq!(store.in_use_by, 0, "{name} is in use by no workspace");
+        assert_eq!(store.path, *before_path, "{name}");
+        assert_sealed(Path::new(&store.path));
+        let expected = if name == "deps" { LOCKFILE } else { "t1\n" };
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&store.path).join("manifest")).unwrap(),
+            expected,
+            "{name}'s sealed contents are intact"
+        );
+    }
 }
 
 // A package manager that deletes its output directory first (`npm ci`
