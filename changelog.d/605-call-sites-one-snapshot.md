@@ -1,3 +1,3 @@
 section: Fixed
 
-- `GetDiff` call sites and the SCIP coverage check of each call site are now read in one transaction (#605). A SCIP upload committing during the lookup could drop a tags call site from the response while the rows held no SCIP entry for its file.
+- `reef diff --symbols` and `GetDiff` no longer drop a call site from their response while a SCIP upload lands (#605). A response could disagree with itself when the upload committed between reading the references and checking whether the caller file had a SCIP upload, losing a tags call site while holding no SCIP entry for that file. Call sites and their SCIP coverage are now read in one snapshot, so each response is consistent. No API revision.
