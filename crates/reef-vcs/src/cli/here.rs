@@ -2429,6 +2429,69 @@ mod tests {
         assert!(!hint.contains("No build of store deps"), "{hint}");
     }
 
+    /// #629 review 2: an unblocked unbuilt store's build lead also names a
+    /// blocked built store beside it; a mountable built store is left to the
+    /// lead's move, with no sentence of its own.
+    #[test]
+    fn an_unblocked_unbuilt_build_lead_names_a_blocked_built_beside_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores = vec![
+            MissingStore {
+                name: "deps".into(),
+                lockfile_hash: "ab".into(),
+                mount: "vendor/deps".into(),
+                commit_id: "c0ffee".into(),
+                built: false,
+            },
+            MissingStore {
+                name: "tools".into(),
+                lockfile_hash: "cd".into(),
+                mount: "local/tools".into(),
+                commit_id: "beef".into(),
+                built: true,
+            },
+            MissingStore {
+                name: "web".into(),
+                lockfile_hash: "ef".into(),
+                mount: "other/web".into(),
+                commit_id: "cafe".into(),
+                built: true,
+            },
+        ];
+        std::fs::write(temp.path().join("local"), "not a directory").unwrap();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            [
+                "reef",
+                "store",
+                "build",
+                "deps",
+                "--repo",
+                "fedcba9876543210",
+                "--rev",
+                "c0ffee"
+            ],
+            "{hint}"
+        );
+        let lead = hint
+            .find("No build of store deps for this lockfile, so vendor/deps is not mounted")
+            .unwrap_or_else(|| panic!("{hint}"));
+        let blocked = hint
+            .find("Store tools now has a build for this lockfile, but its mount local/tools is blocked:")
+            .unwrap_or_else(|| panic!("{hint}"));
+        assert!(lead < blocked, "{hint}");
+        assert!(
+            hint.contains(
+                "then run `reef ws move 0123456789abcdef --change @ --skip-missing-stores`."
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("web"), "{hint}");
+        assert!(!hint.contains("  "), "{hint}");
+    }
+
     /// #629 review: every mix of blocked, mountable and own-install stores,
     /// built and unbuilt, names only moves that succeed when reached, adds
     /// `--skip-missing-stores` while any unbuilt store remains, and warns
@@ -2486,6 +2549,33 @@ mod tests {
                     "then run `reef ws move 0123456789abcdef --change @ --skip-missing-stores`.",
                 ],
                 absent: &["No build of store"],
+                overlay: 0,
+            },
+            MixCase {
+                name: "blocked built beside unblocked unbuilt",
+                backend: "copy",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", true),
+                ],
+                files: &["local"],
+                dirs: &[],
+                next: &[
+                    "reef",
+                    "store",
+                    "build",
+                    "deps",
+                    "--repo",
+                    "fedcba9876543210",
+                    "--rev",
+                    "c0ffee",
+                ],
+                contains: &[
+                    "No build of store deps for this lockfile, so vendor/deps is not mounted",
+                    "Store tools now has a build for this lockfile, but its mount local/tools is blocked:",
+                    "then run `reef ws move 0123456789abcdef --change @ --skip-missing-stores`.",
+                ],
+                absent: &[],
                 overlay: 0,
             },
             MixCase {
@@ -2712,6 +2802,7 @@ mod tests {
                 "{}: {hint}",
                 case.name
             );
+            assert!(!hint.contains("  "), "{}: two spaces: {hint}", case.name);
         }
     }
 
