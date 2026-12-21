@@ -85,6 +85,12 @@ pub(crate) fn prepare(ws_root: &Path, mount: &str) -> Result<PathBuf, StoreError
     }
 }
 
+/// Whether something is at `mount` in the workspace. Nothing is under an
+/// ancestor that is not a directory.
+pub(crate) fn taken(ws_root: &Path, mount: &str) -> bool {
+    checked_path(ws_root, mount, false).is_ok_and(|target| fs::symlink_metadata(target).is_ok())
+}
+
 /// A symlink at `mount` in the workspace pointing at `store` (absolute,
 /// since a workspace may live anywhere).
 pub(crate) fn symlink_mount(store: &Path, ws_root: &Path, mount: &str) -> Result<(), StoreError> {

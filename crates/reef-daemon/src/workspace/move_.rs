@@ -23,7 +23,10 @@
 //!    (overlay) resets it to the target, seeded with the base's
 //!    `tree_state` as a create is. Then mount the target's stores, which is
 //!    what makes a move to the same change remount a rebuilt store (ADR
-//!    0022).
+//!    0022). A mount path that held something after the unmount holds the
+//!    workspace's own files, such as an install that replaced a store's
+//!    link (#600): if they are still there, they stay and the store is
+//!    left out, without counting as missing.
 //! 6. Record the row (change, commit, base tree, attention) and take the
 //!    target's snapshot spec.
 //!
@@ -35,6 +38,7 @@
 //! so jj diffs from it); if that fails too, the log says the directory may
 //! hold part of the target's files.
 
+use std::path::Path;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
@@ -177,11 +181,21 @@ impl Manager {
         };
         let old_stores = entry.stores();
         let mut details = Vec::new();
-        self.unmount_stores(&entry, &mut details).await;
+        // A link the unmount left is the daemon's, not the workspace's.
+        let stuck = self.unmount_stores(&entry, &mut details).await;
+        let mounts = (plan.mount.iter().map(|target| target.mount.clone()))
+            .chain(old_stores.iter().map(|store| store.mount.clone()))
+            .filter(|mount| !stuck.contains(mount))
+            .collect();
+        let own = own_files(&entry.paths.root, mounts).await;
         let swapped = match swap(self, &entry, &from, &base, &pointer).await {
             Ok(swapped) => swapped,
             Err(failed) => {
                 let abandon_left = matches!(resolved.start, StartPoint::NewOn(_));
+                let old_stores = old_stores
+                    .into_iter()
+                    .filter(|store| !own.contains(&store.mount))
+                    .collect();
                 self.roll_back(&entry, &handle, &pointer, abandon_left, old_stores, &agent)
                     .await;
                 if failed.checkout_started {
@@ -190,7 +204,7 @@ impl Manager {
                 return Err(*failed.error);
             }
         };
-        let (mounted, stores_missing) = self.mount_target_stores(&entry, &plan).await;
+        let (mounted, stores_missing) = self.mount_target_stores(&entry, &plan, &own).await;
         drop(mounting);
 
         // 6. Read again: the final snapshot and the watcher may have marked
@@ -249,24 +263,26 @@ impl Manager {
     /// The end of step 5: the target's planned stores mounted, and the
     /// entry's list replaced with them; whether one the target declares is
     /// not mounted (skipped as missing, or failed: the workspace has moved,
-    /// so a failure is logged, not returned).
+    /// so a failure is logged, not returned). One left out for the
+    /// workspace's `own` files is not missing.
     async fn mount_target_stores(
         &self,
         entry: &WorkspaceEntry,
         plan: &StorePlan,
+        own: &[String],
     ) -> (Vec<MountedStore>, bool) {
         let kind = entry.backend.kind();
-        let mounted = match self
-            .mount_stores(&plan.mount, &entry.paths.root, kind)
+        let (mounted, failed) = match self
+            .mount_stores(&plan.mount, &entry.paths.root, kind, own)
             .await
         {
-            Ok(mounted) => mounted,
+            Ok(mounted) => (mounted, false),
             Err(error) => {
                 tracing::error!(workspace_id = %entry.paths.id, error = %ErrorChain(&error), "cannot mount the target's stores; the workspace moved without them");
-                Vec::new()
+                (Vec::new(), true)
             }
         };
-        let missing = !plan.missing.is_empty() || mounted.len() < plan.mount.len();
+        let missing = !plan.missing.is_empty() || failed;
         entry
             .stores
             .lock()
@@ -386,7 +402,10 @@ impl Manager {
             })
             .collect();
         let kind = entry.backend.kind();
-        match self.mount_stores(&targets, &entry.paths.root, kind).await {
+        match self
+            .mount_stores(&targets, &entry.paths.root, kind, &[])
+            .await
+        {
             Ok(mut mounted) => {
                 // Mounted again, they are what they were.
                 for (store, old) in mounted.iter_mut().zip(&old_stores) {
@@ -430,11 +449,11 @@ fn target_label(start: &Start) -> String {
 
 /// A moved workspace's attention. A move to the change it is on keeps a
 /// mark about that change (divergent, stale-recovered), which says more.
-/// Then `store-missing` when a target store is not mounted. Otherwise a
-/// watch failure stays, and so do the overlay marks unless the backend
-/// replaced the tree (a fresh upper, mounted); the rest, about the change
-/// or the stores it left (or a final snapshot that has now succeeded),
-/// clear.
+/// Then `store-missing` when a target store has no build or failed to
+/// mount. Otherwise a watch failure stays, and so do the overlay marks
+/// unless the backend replaced the tree (a fresh upper, mounted); the
+/// rest, about the change or the stores it left (or a final snapshot that
+/// has now succeeded), clear.
 fn moved_attention(
     current: Option<Attention>,
     stores_missing: bool,
@@ -464,6 +483,21 @@ fn moved_attention(
         )
         | None => None,
     }
+}
+
+/// Step 5, after the unmount and before the swap: which of `mounts` still
+/// hold something. The move took its own links out, so that is the
+/// workspace's own files. Failures mean none.
+async fn own_files(root: &Path, mounts: Vec<String>) -> Vec<String> {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        mounts
+            .into_iter()
+            .filter(|mount| crate::store::mount::taken(&root, mount))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Step 4, on the repository thread.
@@ -594,12 +628,7 @@ async fn restore_tree(entry: &Arc<WorkspaceEntry>, handle: &RepoHandle, pointer:
 /// failure is logged and not returned: without the reset the next snapshot
 /// finds the working copy stale with files that match its commit and
 /// adopts it (ADR 0018); without the copy it rehashes every file.
-fn seed(
-    ws: &mut reef_lib::jj::Repo,
-    base: &BaseEntry,
-    state_dir: &std::path::Path,
-    commit: &CommitIdHex,
-) {
+fn seed(ws: &mut reef_lib::jj::Repo, base: &BaseEntry, state_dir: &Path, commit: &CommitIdHex) {
     if let Err(error) = pollster::block_on(ws.reset_to(commit)) {
         tracing::warn!(error = %ErrorChain(&error), "cannot reset the working copy after the swap; the next snapshot adopts the commit");
         return;
