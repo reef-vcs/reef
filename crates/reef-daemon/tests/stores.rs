@@ -1234,11 +1234,13 @@ async fn move_keeps_the_stores_that_mount_when_another_is_blocked() {
     assert!(Path::new(&moved.path).join("vendor/blocked").is_file());
 }
 
-// #609: a create is still all-or-nothing. Store `deps` mounts, `tools` is
-// blocked by the same target tree, and the create fails with nothing
-// mounted and no workspace left behind.
+// #609: a create with a blocked store still fails, leaves no workspace
+// behind, leaves both stores in use by nothing, and leaves their sealed
+// contents intact. (On the symlink tier the failed create's tear-down
+// removes a leaked link too, so this is a characterization test, not a
+// proof that `mount_stores` unmounted `deps` first.)
 #[tokio::test(flavor = "multi_thread")]
-async fn create_still_unmounts_every_store_when_one_is_blocked() {
+async fn create_fails_and_leaves_the_stores_intact_when_one_is_blocked() {
     let (daemon, repo) = two_store_fixture().await;
     let blocked_spec = TWO_STORES.replace(
         "mount = \"vendor/tools\"",
@@ -1252,6 +1254,15 @@ async fn create_still_unmounts_every_store_when_one_is_blocked() {
         ],
     )
     .await;
+    let before: Vec<(String, String)> = daemon
+        .client
+        .list_stores("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|store| (store.name, store.path))
+        .collect();
+    assert_eq!(before.len(), 2, "{before:?}");
     let path = repo
         .root
         .with_file_name(format!("blocked-create-{}", repo.id));
@@ -1270,7 +1281,7 @@ async fn create_still_unmounts_every_store_when_one_is_blocked() {
     assert!(error.to_string().contains("is not a directory"), "{error}");
     assert!(
         std::fs::symlink_metadata(path.join("node_modules")).is_err(),
-        "the store that mounted was unmounted"
+        "no store is at the mount path after the failed create"
     );
     let listed = daemon
         .client
@@ -1285,9 +1296,17 @@ async fn create_still_unmounts_every_store_when_one_is_blocked() {
         "a failed create leaves no active row: {listed:?}"
     );
     let stores = daemon.client.list_stores("").await.unwrap();
-    for name in ["deps", "tools"] {
-        let store = stores.iter().find(|store| store.name == name).unwrap();
-        assert_eq!(store.in_use_by, 0, "{name} is mounted nowhere");
+    for (name, before_path) in &before {
+        let store = stores.iter().find(|store| store.name == *name).unwrap();
+        assert_eq!(store.in_use_by, 0, "{name} is in use by no workspace");
+        assert_eq!(store.path, *before_path, "{name}");
+        assert_sealed(Path::new(&store.path));
+        let expected = if name == "deps" { LOCKFILE } else { "t1\n" };
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&store.path).join("manifest")).unwrap(),
+            expected,
+            "{name}'s sealed contents are intact"
+        );
     }
 }
 
