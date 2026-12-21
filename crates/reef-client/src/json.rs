@@ -5125,6 +5125,79 @@ mod tests {
         assert!(parsed.metadata.is_empty());
     }
 
+    fn missing_store(name: &str, mount: &str, commit_id: &str, built: bool) -> MissingStore {
+        MissingStore {
+            name: name.to_owned(),
+            lockfile_hash: "ab".to_owned(),
+            mount: mount.to_owned(),
+            commit_id: commit_id.to_owned(),
+            built,
+        }
+    }
+
+    #[test]
+    fn missing_store_advice_for_unbuilt_stores_is_unchanged() {
+        let one = [missing_store("deps", "vendor/deps", "c0", false)];
+        let (hint, next) = missing_stores_advice(&one, "ws", "repo").unwrap();
+        assert_eq!(
+            hint,
+            "No build of store deps for this lockfile, so vendor/deps is not mounted: install the dependencies in the workspace, or build the store and, with nothing at that path, mount it with `reef ws move ws --change @`."
+        );
+        assert_eq!(
+            next,
+            [
+                "reef", "store", "build", "deps", "--repo", "repo", "--rev", "c0"
+            ]
+        );
+
+        let two = [
+            missing_store("deps", "vendor/deps", "c0", false),
+            missing_store("tools", "tools", "c1", false),
+        ];
+        let (hint, next) = missing_stores_advice(&two, "ws", "repo").unwrap();
+        assert_eq!(
+            hint,
+            "No build of stores deps, tools for this lockfile, so vendor/deps, tools are not mounted: install the dependencies in the workspace, or build the stores and, with nothing at those paths, mount them with `reef ws move ws --change @`."
+        );
+        assert_eq!(
+            next,
+            [
+                "reef", "store", "build", "deps", "--repo", "repo", "--rev", "c0"
+            ]
+        );
+        assert_eq!(missing_stores_advice(&[], "ws", "repo"), None);
+    }
+
+    #[test]
+    fn missing_store_advice_for_built_stores_names_the_blocked_mount() {
+        let stores = [missing_store("deps", "vendor/deps", "c0", true)];
+        let (hint, next) = missing_stores_advice(&stores, "ws", "repo").unwrap();
+        assert_eq!(
+            hint,
+            "Store deps has a build for this lockfile, but a file or symlink in the tree is at or above its mount path vendor/deps: move or remove it, then `reef ws move ws --change @` mounts it."
+        );
+        assert!(next.is_empty(), "{next:?}");
+    }
+
+    #[test]
+    fn missing_store_advice_for_mixed_stores_skips_unbuilt_at_the_move() {
+        let stores = [
+            missing_store("deps", "vendor/deps", "c0", false),
+            missing_store("tools", "vendor/tools", "c1", true),
+        ];
+        let (hint, next) = missing_stores_advice(&stores, "ws", "repo").unwrap();
+        assert_eq!(
+            hint,
+            "No build of store deps for this lockfile, so vendor/deps is not mounted: install the dependencies in the workspace, or build the store and, with nothing at that path, mount it with `reef ws move ws --change @`. Store tools has a build for this lockfile, but a file or symlink in the tree is at or above its mount path vendor/tools: move or remove it, then `reef ws move ws --change @ --skip-missing-stores` mounts it."
+        );
+        assert_eq!(
+            next,
+            [
+                "reef", "store", "build", "deps", "--repo", "repo", "--rev", "c0"
+            ]
+        );
+    }
+
     #[test]
     fn created_flattens_the_workspace() {
         let response = v1::CreateWorkspaceResponse {
