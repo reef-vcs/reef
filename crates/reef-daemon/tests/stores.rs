@@ -922,6 +922,21 @@ async fn restart_keeps_changed_lockfile_unverified_under_store_missing() {
     assert_eq!(moved.stores.len(), 1, "{:?}", moved.stores);
     assert!(moved.stores[0].verified, "the mounted store matches");
 
+    let daemon = daemon.restart().await;
+    let after_move = daemon
+        .client
+        .inspect_workspace(&repo.id, &moved.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after_move.attention(), Attention::StoreMissing);
+    assert_eq!(after_move.stores.len(), 1, "{:?}", after_move.stores);
+    assert!(
+        after_move.stores[0].verified,
+        "a move's base and working-copy lockfiles match"
+    );
+
     std::fs::write(Path::new(&moved.path).join("deps.lock"), "v2\n").unwrap();
     daemon
         .client
