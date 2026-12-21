@@ -232,10 +232,12 @@ pub(crate) struct Store {
     instance: u64,
     /// How many writes have committed; [`Store::generation`] reads it.
     writes: AtomicU64,
-    /// Set by [`SymbolIndex::hold_next_selection_lookup`]: who hears that
-    /// the next [`Store::find_kept`] waits, and what lets it go on.
+    /// Set by [`SymbolIndex::hold_next_selection_lookup`] or
+    /// [`SymbolIndex::hold_next_call_site_lookup`]: who hears that the next
+    /// lookup waits, and what lets it go on.
     ///
     /// [`SymbolIndex::hold_next_selection_lookup`]: crate::symbols::SymbolIndex::hold_next_selection_lookup
+    /// [`SymbolIndex::hold_next_call_site_lookup`]: crate::symbols::SymbolIndex::hold_next_call_site_lookup
     #[cfg(any(test, feature = "testing"))]
     hold: Mutex<Option<testing::Hold>>,
 }
@@ -561,6 +563,8 @@ impl Store {
                 }
                 out.push(found);
             }
+            #[cfg(any(test, feature = "testing"))]
+            self.wait_if_held();
             tx.finish()?;
             Ok(out)
         })
@@ -1473,6 +1477,21 @@ mod testing {
             &self,
             repo: RepoId,
         ) -> Result<(Receiver<()>, SyncSender<()>), SymbolError> {
+            self.hold_next(repo)
+        }
+
+        /// The next call-site lookup in `repo`'s store waits after its first
+        /// read, inside its transaction: the receiver hears when it waits,
+        /// and a send on (or a drop of) the sender lets it go on.
+        pub fn hold_next_call_site_lookup(
+            &self,
+            repo: RepoId,
+        ) -> Result<(Receiver<()>, SyncSender<()>), SymbolError> {
+            self.hold_next(repo)
+        }
+
+        /// Arms a hold in `repo`'s store; see [`Store::wait_if_held`].
+        fn hold_next(&self, repo: RepoId) -> Result<(Receiver<()>, SyncSender<()>), SymbolError> {
             let (reached, held) = sync_channel(1);
             let (release, released) = sync_channel(1);
             *self

@@ -1276,3 +1276,68 @@ async fn disabled() {
         "no symbol file is created"
     );
 }
+
+// #605.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_during_call_sites_drops_no_call_site() {
+    let fx = start(|_| {}).await;
+    let a_before: &[u8] = b"def target():\n    return 1\n";
+    let a_after: &[u8] = b"def target():\n    return 2\n";
+    let b: &[u8] = b"def run():\n    return target()\n";
+    let before = fx
+        .write(&fx.main, &[("lib/a.py", a_before), ("b.py", b)])
+        .await;
+    let after = fx.write(&before, &[("lib/a.py", a_after)]).await;
+    fx.index(&after).await;
+    let request = fx.request(&before, &after);
+    let sites = |diff: &GetDiffResponse| {
+        let target = change(diff, "lib/a.py", "target");
+        (
+            target.call_site_count,
+            target
+                .call_sites
+                .iter()
+                .map(|s| (s.path.clone(), s.source()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let plain = fx.diff(request.clone()).await.unwrap();
+    assert_eq!(
+        sites(&plain),
+        (1, vec![("b.py".to_owned(), SymbolSource::Tags)]),
+        "before the upload"
+    );
+
+    let (held, release) = fx
+        .state()
+        .symbols
+        .hold_next_call_site_lookup(fx.repo.parse().unwrap())
+        .unwrap();
+    let upload = async {
+        tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(120)))
+            .await
+            .unwrap()
+            .expect("the call-site lookup reached the hold");
+        upload(
+            &fx,
+            &after,
+            vec![("b.py", b, scip_python("b.py", None, &[1]))],
+        )
+        .await;
+        release.send(()).unwrap();
+    };
+    let ((), raced) = tokio::join!(upload, fx.diff(request));
+    let raced = raced.unwrap();
+    assert_eq!(
+        sites(&raced),
+        (1, vec![("b.py".to_owned(), SymbolSource::Tags)]),
+        "the diff the upload raced"
+    );
+
+    let after_upload = fx.symbols(&before, &after).await;
+    assert_eq!(
+        sites(&after_upload),
+        (1, vec![("b.py".to_owned(), SymbolSource::Scip)]),
+        "the diff after the upload"
+    );
+}
