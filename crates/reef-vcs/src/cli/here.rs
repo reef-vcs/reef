@@ -2033,6 +2033,155 @@ mod tests {
         assert!(!hint.contains("tools"), "{hint}");
     }
 
+    /// A `store-missing` workspace at `work` with one built store `deps`,
+    /// mounted at `vendor/deps`, whose directory is `temp`.
+    fn blocked_workspace(temp: &std::path::Path, backend: &str) -> Workspace {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let mut ws = stepped(Step::Work, State::Draft, false);
+        ws.path = temp.display().to_string();
+        ws.backend = backend.into();
+        ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+        ws.missing_stores = vec![MissingStore {
+            name: "deps".into(),
+            lockfile_hash: "ab".into(),
+            mount: "vendor/deps".into(),
+            commit_id: "c0ffee".into(),
+            built: true,
+        }];
+        ws
+    }
+
+    /// #623: a built store whose mount has a regular file as an ancestor
+    /// cannot be mounted by a move; the advice names the file and does not
+    /// make the move `next`.
+    #[test]
+    fn a_built_store_under_a_file_ancestor_names_the_blocking_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = blocked_workspace(temp.path(), "copy");
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+            )),
+            "{hint}"
+        );
+    }
+
+    /// #623: a symlink to a directory is not a real directory and blocks
+    /// the mount too, as the daemon's `checked_path` decides it.
+    #[test]
+    fn a_built_store_under_a_symlink_ancestor_names_the_blocking_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = blocked_workspace(temp.path(), "copy");
+        std::fs::create_dir(temp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", temp.path().join("vendor")).unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+            )),
+            "{hint}"
+        );
+    }
+
+    /// #623: with one blocked built store and one that can mount, the move
+    /// leads for the mountable store alone and a sentence names the
+    /// blocked one; after that move only the blocked advice remains, so
+    /// nothing loops.
+    #[test]
+    fn a_blocked_store_is_left_out_of_a_move_that_mounts_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores.push(MissingStore {
+            name: "tools".into(),
+            lockfile_hash: "cd".into(),
+            mount: "local/tools".into(),
+            commit_id: "c0ffee".into(),
+            built: true,
+        });
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains("Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @` mounts it at local/tools."),
+            "{hint}"
+        );
+        assert!(
+            !hint.contains("Store deps now has a build for this lockfile;"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "Store deps now has a build for this lockfile, but its mount vendor/deps is blocked: {blocking} is not a directory. Move or remove {blocking}, then run `reef ws move 0123456789abcdef --change @`."
+            )),
+            "{hint}"
+        );
+        ws.missing_stores.retain(|store| store.name == "deps");
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "its mount vendor/deps is blocked: {blocking} is not a directory"
+            )),
+            "{hint}"
+        );
+        assert!(!hint.contains("tools"), "{hint}");
+    }
+
+    /// #623: an unbuilt store keeps its build advice even when an ancestor
+    /// of its mount is a file; the blocked-mount advice comes once it is
+    /// built.
+    #[test]
+    fn an_unbuilt_store_keeps_its_build_advice_when_its_mount_is_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores[0].built = false;
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            [
+                "reef",
+                "store",
+                "build",
+                "deps",
+                "--repo",
+                "fedcba9876543210",
+                "--rev",
+                "c0ffee"
+            ],
+            "{hint}"
+        );
+        assert!(
+            hint.starts_with(
+                "No build of store deps for this lockfile, so vendor/deps is not mounted"
+            ),
+            "{hint}"
+        );
+    }
+
     /// #608 review: a store-missing workspace whose mounted store's
     /// lockfile changed is sent to `ws inspect`, as a
     /// `store-hash-mismatch` one is.
