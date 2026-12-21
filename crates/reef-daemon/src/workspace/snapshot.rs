@@ -290,7 +290,7 @@ impl Manager {
             .manager()
             .ok_or(ManagerError::NotLoaded(id))?;
         #[cfg(any(test, feature = "testing"))]
-        let _caller_gone = crate::testing::snapshot_caller();
+        let _caller_gone = crate::testing::snapshot_caller(&self.scheduler);
         let task = async move {
             // A remote request's token slot stays held until its read
             // snapshot ends, even if the client resets the request first

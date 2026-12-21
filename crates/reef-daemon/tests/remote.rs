@@ -10,6 +10,7 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,16 +18,19 @@ use std::time::{Duration, Instant};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use reef_api::v1::{
-    self, CreateWorkspaceRequest, DescribeChangeRequest, GetDaemonStatusRequest,
-    MoveWorkspaceRequest, PresenceKind, RemoteListenerState, RemoteScope, ReportPresenceRequest,
-    SubscribeOperationsRequest, SubscribePresenceRequest,
+    self, CreateCommentRequest, CreateWorkspaceRequest, DescribeChangeRequest,
+    GetDaemonStatusRequest, MoveWorkspaceRequest, PresenceKind, RemoteListenerState, RemoteScope,
+    ReportPresenceRequest, SubscribeOperationsRequest, SubscribePresenceRequest,
+    TransitionChangeRequest,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, TlsFailure, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
 use reef_daemon::testing::{
-    CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, hold_creates, hold_rewrites,
-    no_automatic_snapshots, rewrite_caller_gone, rewrite_reached, snapshot_caller_gone,
+    CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, comment_caller_gone, comment_reached,
+    hold_comments, hold_creates, hold_rewrites, hold_transitions, no_automatic_snapshots,
+    rewrite_caller_gone, rewrite_reached, snapshot_caller_gone, transition_caller_gone,
+    transition_reached,
 };
 use reef_lib::error::Classify as _;
 use reef_testing::synth::Preset;
@@ -1473,6 +1477,196 @@ async fn reset_describe_counts_until_its_snapshot_ends() {
     })
     .await
     .expect("the token's slot was never freed");
+}
+
+async fn wait_held_scan(scheduler: &reef_daemon::snapshot::Scheduler) {
+    loop {
+        if scheduler.held_scans() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A reset request's held work keeps the token's one request slot until the
+/// work ends (#614, #619). `request` reaches `reached` while `hold` is held,
+/// the client drops it, and the next request is refused until `hold` drops
+/// and the work ends.
+async fn reset_holds_slot<F, T, R, G, H>(
+    remote: &Client,
+    bound: Duration,
+    request: F,
+    reached: R,
+    gone: G,
+    hold: H,
+    what: &str,
+) where
+    F: Future<Output = Result<T, ClientError>>,
+    T: std::fmt::Debug,
+    R: Future<Output = ()>,
+    G: Future<Output = ()>,
+{
+    let mut request = Box::pin(request);
+    tokio::time::timeout(bound, async {
+        tokio::select! {
+            result = &mut request => {
+                panic!("the {what} finished while held: {result:?}");
+            }
+            () = reached => {}
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the {what} never reached its held work"));
+    drop(request);
+    tokio::time::timeout(bound, gone)
+        .await
+        .unwrap_or_else(|_| panic!("the {what} never saw its caller give up"));
+    let Err(error) = remote
+        .list_workspaces(v1::ListWorkspacesRequest::default())
+        .await
+    else {
+        panic!("a reset {what} freed the token's slot");
+    };
+    assert_eq!(reason(&error), reef_api::error::REMOTE_BUSY);
+    assert_eq!(meta(&error, "limit"), "requests");
+    drop(hold);
+    tokio::time::timeout(bound, async {
+        loop {
+            match remote
+                .list_workspaces(v1::ListWorkspacesRequest::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(error) if reason(&error) == reef_api::error::REMOTE_BUSY => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("the next request failed: {error:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the token's slot was never freed after the {what}"));
+}
+
+/// #619: a snapshot a client resets keeps the token's request slot until the
+/// snapshot ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_snapshot_counts_until_its_snapshot_ends() {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+    })
+    .await;
+    let workspace = create(&daemon.client, &repo).await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_scans().await;
+    let gone = snapshot_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.snapshot_workspace(&repo.id, &workspace.id, "held snapshot"),
+        wait_held_scan(scheduler),
+        gone,
+        hold,
+        "snapshot",
+    )
+    .await;
+}
+
+/// #619: a move a client resets keeps the token's request slot until the
+/// move's work ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_move_counts_until_its_move_ends() {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+    })
+    .await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let workspace = create(&remote, &repo).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_scans().await;
+    let gone = snapshot_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.move_workspace(MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            ..MoveWorkspaceRequest::default()
+        }),
+        wait_held_scan(scheduler),
+        gone,
+        hold,
+        "move",
+    )
+    .await;
+}
+
+/// #619: a comment a client resets keeps the token's request slot until the
+/// spawned comment write ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_comment_counts_until_its_work_ends() {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+    })
+    .await;
+    let workspace = create(&daemon.client, &repo).await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let hold = hold_comments().await;
+    let gone = comment_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            revision: "@".to_owned(),
+            kind: v1::CommentKind::Note.into(),
+            text: "held comment".to_owned(),
+            skip_snapshot: true,
+            ..CreateCommentRequest::default()
+        }),
+        comment_reached(),
+        gone,
+        hold,
+        "comment",
+    )
+    .await;
+}
+
+/// #619: a transition a client resets keeps the token's request slot until
+/// the spawned transition ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_transition_counts_until_its_work_ends() {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+    })
+    .await;
+    let workspace = create(&daemon.client, &repo).await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let hold = hold_transitions().await;
+    let gone = transition_caller_gone();
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            workspace: workspace.id.clone(),
+            revision: "@".to_owned(),
+            to: v1::LifecycleState::Proposed.into(),
+            skip_snapshot: true,
+            ..TransitionChangeRequest::default()
+        }),
+        transition_reached(),
+        gone,
+        hold,
+        "transition",
+    )
+    .await;
 }
 
 // ---- 19 to 22: the web UI, the socket, binding, shutdown ----

@@ -989,11 +989,15 @@ pub async fn transition(
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
+    #[cfg(any(test, feature = "testing"))]
+    let _caller_gone = crate::testing::transition_caller();
     tokio::spawn(
         async move {
             // The request's token slot stays held until the transition's
             // work, including a supersede's rewrite, ends (#614).
             let _slot = slot;
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::transition_step().await;
             // A stack proposal reads its members' recorded commits: carry
             // them across rewrites below first, so a declined member rebased
             // by one still counts as declined (R3.11, S-245).

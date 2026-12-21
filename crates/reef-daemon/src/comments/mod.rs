@@ -1258,10 +1258,16 @@ pub async fn create(
     let inner = Arc::clone(&state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    let mut outcome =
-        tokio::spawn(async move { create_inner(&inner, request).await }.instrument(span))
-            .await
-            .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))??;
+    let mut outcome = tokio::spawn(
+        async move {
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::comment_step().await;
+            create_inner(&inner, request).await
+        }
+        .instrument(span),
+    )
+    .await
+    .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))??;
     let awaiting = outcome
         .comment
         .instruction
@@ -1774,9 +1780,16 @@ pub async fn update(
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    tokio::spawn(async move { update_inner(&state, request).await }.instrument(span))
-        .await
-        .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))?
+    tokio::spawn(
+        async move {
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::comment_step().await;
+            update_inner(&state, request).await
+        }
+        .instrument(span),
+    )
+    .await
+    .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))?
 }
 
 #[expect(
@@ -1959,9 +1972,16 @@ pub async fn claim(
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    tokio::spawn(async move { claim_inner(&state, request).await }.instrument(span))
-        .await
-        .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))?
+    tokio::spawn(
+        async move {
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::comment_step().await;
+            claim_inner(&state, request).await
+        }
+        .instrument(span),
+    )
+    .await
+    .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))?
 }
 
 #[expect(

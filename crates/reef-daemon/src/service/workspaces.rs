@@ -916,6 +916,8 @@ impl WorkspaceService for WorkspacesService {
         &self,
         request: Request<SnapshotWorkspaceRequest>,
     ) -> Result<Response<SnapshotWorkspaceResponse>, Status> {
+        #[cfg(any(test, feature = "testing"))]
+        let _caller_gone = crate::testing::snapshot_caller(self.state.manager.scheduler());
         let agent = super::caller_of(&request)?;
         let request = request.into_inner();
         let manager = &self.state.manager;
@@ -990,6 +992,8 @@ impl WorkspaceService for WorkspacesService {
         &self,
         request: Request<MoveWorkspaceRequest>,
     ) -> Result<Response<MoveWorkspaceResponse>, Status> {
+        #[cfg(any(test, feature = "testing"))]
+        let _caller_gone = crate::testing::snapshot_caller(self.state.manager.scheduler());
         let arrived = std::time::Instant::now();
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();

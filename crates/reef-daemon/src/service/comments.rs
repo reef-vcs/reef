@@ -177,6 +177,8 @@ impl CommentService for CommentHandler {
         &self,
         request: Request<CreateCommentRequest>,
     ) -> Result<Response<CreateCommentResponse>, Status> {
+        #[cfg(any(test, feature = "testing"))]
+        let _caller_gone = crate::testing::comment_caller();
         let arrived = Instant::now();
         let (agent, remote) = caller(&request)?;
         let page = super::page_of(&request);
