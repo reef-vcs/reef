@@ -111,9 +111,6 @@ jobs:
               exit 1
             fi
           fi
-          # Fail now, not after the builds, if the release would have no
-          # notes; a dry run checks them too.
-          scripts/release-notes.sh "$version" >/dev/null
           # An unfolded fragment must never ship missing from the release
           # notes. On a dry run, run the checks when the version's tag does
           # not exist yet: an ordinary PR sits on a released version and may
@@ -148,6 +145,9 @@ jobs:
               exit 1
             fi
           fi
+          # Fail now, not after the builds, if the release would have no
+          # notes; a dry run checks them too.
+          scripts/release-notes.sh "$version" >/dev/null
           # The packages name this version and pin its tag (R2.25): a release
           # pull request that bumped the version without `just packages`
           # fails here.
