@@ -26,7 +26,7 @@ use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
 use reef_daemon::testing::{
     CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, hold_creates, hold_rewrites,
-    no_automatic_snapshots, rewrite_caller_gone, rewrite_reached,
+    no_automatic_snapshots, rewrite_caller_gone, rewrite_reached, snapshot_caller_gone,
 };
 use reef_lib::error::Classify as _;
 use reef_testing::synth::Preset;
@@ -1386,6 +1386,77 @@ async fn reset_describe_counts_until_its_rewrite_ends() {
     assert_eq!(meta(&error, "limit"), "requests");
     // Let the rewrite finish; it ends and frees the slot.
     drop(hold);
+    tokio::time::timeout(bound, async {
+        loop {
+            match remote
+                .list_workspaces(v1::ListWorkspacesRequest::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(error) if reason(&error) == reef_api::error::REMOTE_BUSY => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("the next request failed: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the token's slot was never freed");
+}
+
+/// #614: the snapshot a describe takes before its rewrite also keeps the
+/// token's request slot until it ends, so a reset while it is held still
+/// refuses a second request. A full scan every read (`status_index` off)
+/// reaches the held scan step deterministically.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_describe_counts_until_its_snapshot_ends() {
+    let (daemon, repo, addr, fingerprint) = remote_repo_with(|config| {
+        config.remote_limits.max_requests_per_token = 1;
+        config.file.status_index.enabled = false;
+    })
+    .await;
+    let workspace = create(&daemon.client, &repo).await;
+    let secret = token(&daemon, "limited", RemoteScope::Write).await;
+    let remote = connect(addr, &fingerprint, &secret).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let scans = scheduler.hold_scans().await;
+    let gone = snapshot_caller_gone();
+    let mut describe = Box::pin(remote.describe_change(DescribeChangeRequest {
+        workspace: workspace.id.clone(),
+        revision: "@".to_owned(),
+        description: "held snapshot".to_owned(),
+        ..DescribeChangeRequest::default()
+    }));
+    let bound = Duration::from_secs(120);
+    tokio::time::timeout(bound, async {
+        loop {
+            tokio::select! {
+                result = &mut describe => {
+                    panic!("the describe finished while held in its snapshot: {result:?}");
+                }
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            if scheduler.held_scans() == 1 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the describe never reached its snapshot");
+    // Reset the stream, as a client giving up does, and wait until the
+    // handler's future has been dropped while the snapshot is still held.
+    drop(describe);
+    tokio::time::timeout(bound, gone)
+        .await
+        .expect("the snapshot never saw its caller give up");
+    let error = remote
+        .list_workspaces(v1::ListWorkspacesRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), reef_api::error::REMOTE_BUSY);
+    assert_eq!(meta(&error, "limit"), "requests");
+    // Let the snapshot finish; the spawned task ends and frees the slot.
+    drop(scans);
     tokio::time::timeout(bound, async {
         loop {
             match remote

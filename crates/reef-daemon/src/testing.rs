@@ -191,6 +191,34 @@ pub(crate) async fn rewrite_step(cancelled: &tokio_util::sync::CancellationToken
     }
 }
 
+/// Told when a read's snapshot task has seen its caller give up.
+static SNAPSHOT_CALLER_GONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Waits until a read's snapshot has seen its caller give up.
+pub async fn snapshot_caller_gone() {
+    let _permit = SNAPSHOT_CALLER_GONE
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Signals [`snapshot_caller_gone`] when dropped, in the future awaiting
+/// [`Manager::snapshot_for_read`](crate::workspace::Manager::snapshot_for_read):
+/// a caller that resets the request drops it while the spawned snapshot goes
+/// on (#614).
+pub(crate) struct SnapshotCaller(());
+
+impl Drop for SnapshotCaller {
+    fn drop(&mut self) {
+        SNAPSHOT_CALLER_GONE.add_permits(1);
+    }
+}
+
+/// A [`SnapshotCaller`] guard.
+pub(crate) fn snapshot_caller() -> SnapshotCaller {
+    SnapshotCaller(())
+}
+
 /// A running daemon with its own state directory and a connected client.
 #[derive(Debug)]
 pub struct TestDaemon {
