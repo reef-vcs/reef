@@ -30,8 +30,10 @@
 //!     `REMOTE_BUSY`.
 //! 11. The request passes with a [`Caller`] in its extensions, which a
 //!     client cannot set, and any `reef-remote*` header removed. It holds
-//!     its token's slots until the response body ends, and longer while
-//!     work a reset request started is still running (#592, #619, #630).
+//!     its token's slots until the response body ends. A handler that
+//!     takes the slot (`service::take_slot`) holds it until its own work
+//!     ends, even after a reset (#592, #614, #619, #630); the rest free
+//!     it on a reset (#631).
 //!
 //! Steps 8 to 10 answer as gRPC trailers-only responses, in gRPC-web's
 //! content type for a gRPC-web request. Every response gets R2.18's
