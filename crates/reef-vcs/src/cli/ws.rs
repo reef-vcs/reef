@@ -1122,12 +1122,13 @@ pub(crate) fn note_missing_stores(ctx: &Ctx, response: &CreateWorkspaceResponse)
     let Some(ws) = &response.workspace else {
         return;
     };
+    let workspace = Workspace::from(ws);
     let stores: Vec<json::MissingStore> = response
         .missing_stores
         .iter()
         .map(json::MissingStore::from)
         .collect();
-    if let Some((hint, next)) = json::missing_stores_advice(&stores, &ws.id, &ws.repo_id) {
+    if let Some((hint, next)) = json::created_missing_stores_advice(&stores, &workspace) {
         if next.is_empty() {
             ctx.out.note(&format!("reef: {hint}"));
         } else {

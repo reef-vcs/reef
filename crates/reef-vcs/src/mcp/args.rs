@@ -415,7 +415,7 @@ pub(super) struct CreateWorkspace {
     pub(super) missing_stores: Option<Missing>,
 }
 
-/// What to do about stores that are not mounted.
+/// What to do about stores not built, or blocked on create.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Missing {

@@ -1113,10 +1113,15 @@ pub struct Created {
     /// file or symlink at or above the mount path or a directory at it;
     /// `attention` is then `store-missing`.
     pub missing_stores: Vec<MissingStore>,
-    /// What to do about them; `None` when none is missing.
+    /// What to do about them; `None` when none is missing. An unbuilt store
+    /// names its `reef store build`; a built store whose mount the tree
+    /// blocks names what to remove; with both, the sequence that removes the
+    /// blocker, snapshots the workspace, builds each unbuilt store, and
+    /// moves the workspace to mount them all.
     pub hint: Option<String>,
-    /// The `reef store build` argv for the first of `missing_stores` that
-    /// has no build; empty when none is missing or every one has a build.
+    /// The `reef store build` argv for the first missing store when every
+    /// one has no build; empty when none is missing, every one has a build,
+    /// or a blocked built store must be cleared before building.
     pub next: Vec<String>,
 }
 
@@ -1150,62 +1155,98 @@ impl From<&v1::MissingStore> for MissingStore {
 }
 
 /// The hint naming each of `stores`, which workspace `workspace_id` of
-/// repository `repo_id` lacks, and the `reef store build` argv for the
-/// first that has no build (empty when every one has a build); `None` when
-/// `stores` is empty. An unbuilt store is told to build; a built store left
-/// out has its mount path blocked by a file or symlink at or above it or a
-/// directory at it, and once the blocking file or symlink or the whole
-/// directory is removed, the named move mounts it (with
-/// `--skip-missing-stores` when an unbuilt store is also missing).
+/// repository `repo_id` lacks for want of a build, and the `reef store
+/// build` argv for the first; `None` when `stores` is empty.
 pub fn missing_stores_advice(
     stores: &[MissingStore],
     workspace_id: &str,
     repo_id: &str,
 ) -> Option<(String, Vec<String>)> {
-    stores.first()?;
+    let first = stores.first()?;
+    let names: Vec<&str> = stores.iter().map(|store| store.name.as_str()).collect();
+    let mounts: Vec<&str> = stores.iter().map(|store| store.mount.as_str()).collect();
+    let (noun, are, them, paths) = if names.len() == 1 {
+        ("store", "is", "it", "that path")
+    } else {
+        ("stores", "are", "them", "those paths")
+    };
+    let hint = format!(
+        "No build of {noun} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {noun} and, with nothing at {paths}, mount {them} with `reef ws move {} --change @`.",
+        names.join(", "),
+        mounts.join(", "),
+        workspace_id,
+    );
+    let next = [
+        "reef",
+        "store",
+        "build",
+        &first.name,
+        "--repo",
+        repo_id,
+        "--rev",
+        &first.commit_id,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    Some((hint, next))
+}
+
+/// The create's hint and `next` for `stores` that `workspace` was created
+/// without; `None` when `stores` is empty. With only unbuilt stores it
+/// returns [`missing_stores_advice`]. With only built stores it names each
+/// blocked mount and what to remove, then the move that mounts it. With
+/// both, it says what to remove first, then the snapshot, each unbuilt
+/// store's build from the workspace's change, and the move that mounts them
+/// all; `next` is empty because no command works until the blocker is gone.
+pub fn created_missing_stores_advice(
+    stores: &[MissingStore],
+    workspace: &Workspace,
+) -> Option<(String, Vec<String>)> {
+    if stores.is_empty() {
+        return None;
+    }
     let (built, unbuilt): (Vec<&MissingStore>, Vec<&MissingStore>) =
         stores.iter().partition(|store| store.built);
-    let mut sentences: Vec<String> = Vec::new();
-    if !unbuilt.is_empty() {
-        let names: Vec<&str> = unbuilt.iter().map(|store| store.name.as_str()).collect();
-        let mounts: Vec<&str> = unbuilt.iter().map(|store| store.mount.as_str()).collect();
-        let (noun, are, them, paths) = if names.len() == 1 {
-            ("store", "is", "it", "that path")
-        } else {
-            ("stores", "are", "them", "those paths")
-        };
-        sentences.push(format!(
-            "No build of {noun} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {noun} and, with nothing at {paths}, mount {them} with `reef ws move {workspace_id} --change @`.",
-            names.join(", "),
-            mounts.join(", "),
-        ));
+    if built.is_empty() {
+        return missing_stores_advice(stores, &workspace.id, &workspace.repo_id);
     }
-    let skip = if unbuilt.is_empty() {
-        ""
-    } else {
-        " --skip-missing-stores"
-    };
-    for store in built {
-        sentences.push(format!(
-            "Store {} has a build for this lockfile, but its mount path {} is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at {} (even when empty), then `reef ws move {workspace_id} --change @{skip}` mounts it.",
+    let removal = |store: &MissingStore| {
+        format!(
+            "Store {} has a build for this lockfile, but its mount path {} is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at {} (even when empty)",
             store.name, store.mount, store.mount,
-        ));
+        )
+    };
+    if unbuilt.is_empty() {
+        let hint = built
+            .iter()
+            .map(|store| {
+                format!(
+                    "{}, then `reef ws move {} --change @` mounts it.",
+                    removal(store),
+                    workspace.id
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some((hint, Vec::new()));
     }
-    let next = unbuilt.first().map_or_else(Vec::new, |first| {
-        [
-            "reef",
-            "store",
-            "build",
-            &first.name,
-            "--repo",
-            repo_id,
-            "--rev",
-            &first.commit_id,
-        ]
-        .map(str::to_owned)
-        .to_vec()
-    });
-    Some((sentences.join(" "), next))
+    let mut sentences: Vec<String> = built
+        .iter()
+        .map(|store| format!("{}.", removal(store)))
+        .collect();
+    let mut steps: Vec<String> = vec![format!("`reef ws snapshot {}`", workspace.id)];
+    steps.extend(unbuilt.iter().map(|store| {
+        format!(
+            "`reef store build {} --repo {} --rev {}`",
+            store.name, workspace.repo_id, workspace.change_id
+        )
+    }));
+    steps.push(format!("`reef ws move {} --change @`", workspace.id));
+    sentences.push(format!(
+        "Then run {}, which mounts them all.",
+        steps.join(", then ")
+    ));
+    Some((sentences.join(" "), Vec::new()))
 }
 
 impl Created {
@@ -1213,14 +1254,15 @@ impl Created {
     pub fn from_response(response: &v1::CreateWorkspaceResponse) -> Option<Self> {
         let timings = response.timings.unwrap_or_default();
         let ws = response.workspace.as_ref()?;
+        let workspace = Workspace::from(ws);
         let missing_stores: Vec<MissingStore> = response
             .missing_stores
             .iter()
             .map(MissingStore::from)
             .collect();
-        let (hint, next) = missing_stores_advice(&missing_stores, &ws.id, &ws.repo_id).unzip();
+        let (hint, next) = created_missing_stores_advice(&missing_stores, &workspace).unzip();
         Some(Self {
-            workspace: Workspace::from(ws),
+            workspace,
             op_id: operation_id(response.operation.as_ref()),
             shared_change: response.shared_change,
             materialize_ms: timings.base_ms.saturating_add(timings.materialize_ms),
@@ -5159,6 +5201,15 @@ mod tests {
         }
     }
 
+    fn workspace(id: &str, repo: &str, change: &str) -> Workspace {
+        Workspace::from(&v1::Workspace {
+            id: id.to_owned(),
+            repo_id: repo.to_owned(),
+            change_id: change.to_owned(),
+            ..v1::Workspace::default()
+        })
+    }
+
     #[test]
     fn missing_store_advice_for_unbuilt_stores_is_unchanged() {
         let one = [missing_store("deps", "vendor/deps", "c0", false)];
@@ -5172,6 +5223,10 @@ mod tests {
             [
                 "reef", "store", "build", "deps", "--repo", "repo", "--rev", "c0"
             ]
+        );
+        assert_eq!(
+            created_missing_stores_advice(&one, &workspace("ws", "repo", "ch")),
+            Some((hint, next))
         );
 
         let two = [
@@ -5193,9 +5248,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_store_advice_for_built_stores_names_the_blocked_mount() {
+    fn created_advice_for_built_stores_names_the_blocked_mount() {
         let stores = [missing_store("deps", "vendor/deps", "c0", true)];
-        let (hint, next) = missing_stores_advice(&stores, "ws", "repo").unwrap();
+        let ws = workspace("ws", "repo", "ch");
+        let (hint, next) = created_missing_stores_advice(&stores, &ws).unwrap();
         assert_eq!(
             hint,
             "Store deps has a build for this lockfile, but its mount path vendor/deps is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/deps (even when empty), then `reef ws move ws --change @` mounts it."
@@ -5204,22 +5260,18 @@ mod tests {
     }
 
     #[test]
-    fn missing_store_advice_for_mixed_stores_skips_unbuilt_at_the_move() {
+    fn created_advice_for_mixed_stores_removes_then_snapshots_builds_and_moves() {
         let stores = [
-            missing_store("deps", "vendor/deps", "c0", false),
-            missing_store("tools", "vendor/tools", "c1", true),
+            missing_store("tools", "local/tools", "c1", false),
+            missing_store("deps", "vendor/deps", "c0", true),
         ];
-        let (hint, next) = missing_stores_advice(&stores, "ws", "repo").unwrap();
+        let ws = workspace("ws", "repo", "ch");
+        let (hint, next) = created_missing_stores_advice(&stores, &ws).unwrap();
         assert_eq!(
             hint,
-            "No build of store deps for this lockfile, so vendor/deps is not mounted: install the dependencies in the workspace, or build the store and, with nothing at that path, mount it with `reef ws move ws --change @`. Store tools has a build for this lockfile, but its mount path vendor/tools is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/tools (even when empty), then `reef ws move ws --change @ --skip-missing-stores` mounts it."
+            "Store deps has a build for this lockfile, but its mount path vendor/deps is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/deps (even when empty). Then run `reef ws snapshot ws`, then `reef store build tools --repo repo --rev ch`, then `reef ws move ws --change @`, which mounts them all."
         );
-        assert_eq!(
-            next,
-            [
-                "reef", "store", "build", "deps", "--repo", "repo", "--rev", "c0"
-            ]
-        );
+        assert!(next.is_empty(), "{next:?}");
     }
 
     #[test]
