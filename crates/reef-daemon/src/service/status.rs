@@ -128,7 +128,17 @@ impl StatusService for StatusHandler {
         let snapshot = if request.skip_snapshot || at {
             None
         } else {
-            Some(snapshot_first(state, &target, target.workspace.is_some(), arrived, agent).await?)
+            Some(
+                snapshot_first(
+                    state,
+                    &target,
+                    target.workspace.is_some(),
+                    arrived,
+                    agent,
+                    None,
+                )
+                .await?,
+            )
         };
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let above_head = Arc::clone(&head);

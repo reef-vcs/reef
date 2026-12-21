@@ -480,7 +480,7 @@ impl ExecutorService for ExecutorHandler {
             revisions.push(base_revision.clone());
         }
         let needed = uses_working_copy(state, &target, revisions).await?;
-        snapshot_first(state, &target, needed, Instant::now(), agent.clone()).await?;
+        snapshot_first(state, &target, needed, Instant::now(), agent.clone(), None).await?;
         let (tree_id, commit_id, change_id, base) = match &request.source {
             Some(submit_job_request::Source::Revision(revision)) if !revision.trim().is_empty() => {
                 let head = state.reads.current(&target.handle).await.map_err(status)?;

@@ -192,7 +192,7 @@ impl CommentService for CommentHandler {
         let mut snapshot = None;
         if !request.skip_snapshot && !request.revision.trim().is_empty() {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone())
+            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone(), None)
                 .await?
                 .operation;
         }

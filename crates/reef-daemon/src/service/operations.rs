@@ -299,6 +299,7 @@ async fn undo_transitions(
         true,
         std::time::Instant::now(),
         agent.clone(),
+        slot.clone(),
     )
     .await?
     .operation;

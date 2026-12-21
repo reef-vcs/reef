@@ -218,7 +218,7 @@ async fn resolve(
     }
     if pinned.is_none() && at_operation.is_empty() && !skip_snapshot {
         let needed = uses_working_copy(state, target, vec![revision.to_owned()]).await?;
-        snapshot_first(state, target, needed, Instant::now(), agent).await?;
+        snapshot_first(state, target, needed, Instant::now(), agent, None).await?;
     }
     let head = state.reads.current(&target.handle).await.map_err(status)?;
     let reads = Arc::clone(&state.reads);

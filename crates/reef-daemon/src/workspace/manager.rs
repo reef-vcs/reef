@@ -616,7 +616,7 @@ impl Manager {
             // From the status index, as every read that snapshots first
             // (R2.23).
             let answer = self
-                .snapshot_for_read(id, std::time::Instant::now(), agent)
+                .snapshot_for_read(id, std::time::Instant::now(), agent, None)
                 .await?;
             match answer.snapshot {
                 ReadSnapshot::Taken(snapshot) => {

@@ -132,7 +132,7 @@ impl ChangeService for ChangesHandler {
         if page.pinned().is_none() && request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = request.revset.trim().is_empty()
                 || uses_working_copy(state, &target, vec![request.revset.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let reads = Arc::clone(&state.reads);
@@ -243,7 +243,7 @@ impl ChangeService for ChangesHandler {
         let target = target(state, &request.repo, &request.workspace)?;
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let reads = Arc::clone(&state.reads);
@@ -300,7 +300,7 @@ impl ChangeService for ChangesHandler {
         let target = target(state, &request.repo, &request.workspace)?;
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let reads = Arc::clone(&state.reads);
@@ -389,7 +389,15 @@ impl ChangeService for ChangesHandler {
         // and publish; the rewrite itself takes no snapshot (ADR 0031).
         let needed =
             uses_working_copy(&self.state, &target, vec![request.revision.clone()]).await?;
-        snapshot_first(&self.state, &target, needed, arrived, agent.clone()).await?;
+        snapshot_first(
+            &self.state,
+            &target,
+            needed,
+            arrived,
+            agent.clone(),
+            slot.clone(),
+        )
+        .await?;
         let write = Write::Describe {
             revision: request.revision,
             description: request.description,
@@ -479,7 +487,7 @@ impl ChangeService for ChangesHandler {
                 texts.push(request.superseded_by.clone());
             }
             let needed = uses_working_copy(state, &target, texts).await?;
-            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone())
+            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone(), slot.clone())
                 .await?
                 .operation;
         }

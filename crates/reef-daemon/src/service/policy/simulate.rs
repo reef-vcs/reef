@@ -461,7 +461,7 @@ pub(super) async fn simulate(
             texts.push(baseline_revision.clone());
         }
         let needed = uses_working_copy(state, &target, texts).await?;
-        snapshot_first(state, &target, needed, Instant::now(), agent).await?;
+        snapshot_first(state, &target, needed, Instant::now(), agent, None).await?;
     }
     let head = state.reads.current(&target.handle).await.map_err(status)?;
     let reads = Arc::clone(&state.reads);

@@ -448,6 +448,7 @@ impl WorkspacesService {
                 super::backpressure::Operation::Create,
                 arrived,
                 agent.clone(),
+                None,
             )
             .await?;
         }
@@ -707,8 +708,15 @@ impl WorkspaceService for WorkspacesService {
         // last snapshot's answer, whose health fields say what is wrong.
         let synced = if request.sync_first && !request.snapshot_first {
             let target = super::reading::target(&self.state, "", &record.id.as_hex())?;
-            match super::reading::snapshot_first(&self.state, &target, true, arrived, agent.clone())
-                .await
+            match super::reading::snapshot_first(
+                &self.state,
+                &target,
+                true,
+                arrived,
+                agent.clone(),
+                None,
+            )
+            .await
             {
                 Ok(taken) => taken.operation,
                 Err(error) => {
@@ -1011,6 +1019,7 @@ impl WorkspaceService for WorkspacesService {
                 super::backpressure::Operation::Move,
                 arrived,
                 agent.clone(),
+                None,
             )
             .await?
         } else {

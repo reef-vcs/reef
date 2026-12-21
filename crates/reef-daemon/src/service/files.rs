@@ -86,7 +86,7 @@ impl FileService for FilesHandler {
         let target = target(state, &request.repo, &request.workspace)?;
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let reads = Arc::clone(&state.reads);
@@ -158,7 +158,7 @@ impl FileService for FilesHandler {
         let target = target(state, &request.repo, &request.workspace)?;
         if page.pinned().is_none() && request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let options = ListOptions {
             dir,
@@ -247,6 +247,7 @@ impl FileService for FilesHandler {
                 super::backpressure::Operation::Edit,
                 arrived,
                 agent.clone(),
+                slot.clone(),
             )
             .await?;
         }
