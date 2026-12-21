@@ -317,9 +317,11 @@ struct Dependencies {
 /// left out of the move's hint and named in a sentence instead. An unbuilt
 /// store with such an ancestor cannot be built from its commit either, so
 /// its blocking path and the steps that work once it is gone are a
-/// sentence, never `next` (#629). Every move named adds
-/// `--skip-missing-stores` while an unbuilt store would make the daemon
-/// refuse it.
+/// sentence, never `next` (#629). An unblocked unbuilt store beside a
+/// blocked built store also gets no build `next`: the sentence removes each
+/// blocking path first, then snapshots, builds each unbuilt store from the
+/// change and moves once. Every move named adds `--skip-missing-stores`
+/// while an unbuilt store would make the daemon refuse it.
 fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     let root = Path::new(&ws.path);
     let missing: Vec<MissingStore> = ws
@@ -347,10 +349,17 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         }
     }
     let next = mount_move(ws, &[]);
+    let overlay = overlay_note(ws);
+    if !blocked_built.is_empty() && (!unblocked.is_empty() || !blocked_unbuilt.is_empty()) {
+        let sentence = mixed_blocked_advice(ws, &blocked_built, &blocked_unbuilt, &unblocked);
+        return Some(Dependencies {
+            lead: None,
+            sentence: join_sentences(&sentence, &overlay),
+        });
+    }
     let blocked_built = blocked_built_sentences(&blocked_built, &next);
     let blocked_unbuilt = blocked_unbuilt_sentences(ws, &blocked_unbuilt);
     let blocked = join_sentences(&blocked_built, &blocked_unbuilt);
-    let overlay = overlay_note(ws);
     if let Some((hint, build)) = unblocked_build_advice(ws, &unblocked) {
         let sentence = format!(
             "{hint} `{}` builds {}.",
@@ -438,6 +447,18 @@ fn unblocked_build_advice(
     Some((hint, next))
 }
 
+/// A blocked built store's removal sentence without its final punctuation:
+/// what is blocked and which path to move or remove (#623).
+fn blocked_built_removal(store: &MissingStore, path: &Path) -> String {
+    format!(
+        "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is a file or a symlink, not a directory. Move or remove {}",
+        store.name,
+        store.mount,
+        path.display(),
+        path.display(),
+    )
+}
+
 /// The sentences for built stores whose mount has a non-directory ancestor,
 /// naming the blocking path and the move to run once it is gone (#623).
 fn blocked_built_sentences(blocked: &[(MissingStore, PathBuf)], next: &[String]) -> String {
@@ -445,12 +466,9 @@ fn blocked_built_sentences(blocked: &[(MissingStore, PathBuf)], next: &[String])
         .iter()
         .map(|(store, path)| {
             format!(
-                "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is a file or a symlink, not a directory. Move or remove {}, then run `{}`.",
-                store.name,
-                store.mount,
-                path.display(),
-                path.display(),
-                shell_line(next),
+                "{}, then run `{}`.",
+                blocked_built_removal(store, path),
+                shell_line(next)
             )
         })
         .collect::<Vec<_>>()
@@ -469,41 +487,102 @@ fn overlay_note(ws: &Workspace) -> String {
     }
 }
 
+/// A blocked unbuilt store's removal sentence without its final
+/// punctuation: the blocking path, its mount and what removing it costs.
+fn blocked_unbuilt_removal(store: &MissingStore, path: &Path) -> String {
+    format!(
+        "{} is a file or a symlink, not a directory, and blocks the mount {} of store {}, which has no build for this lockfile. Move or remove {} (if the repository tracks it, your change will delete it)",
+        path.display(),
+        store.mount,
+        store.name,
+        path.display(),
+    )
+}
+
+/// The argv that builds `store` from the workspace's own change, after a
+/// snapshot. `reef store build --rev <commit_id>` would fail for ever on a
+/// tracked blocker, because that commit still has it; the change builds
+/// and the store is keyed by the lockfile's hash (#629).
+fn build_store_argv(ws: &Workspace, store: &MissingStore) -> Vec<String> {
+    [
+        "reef",
+        "store",
+        "build",
+        store.name.as_str(),
+        "--repo",
+        ws.repo_id.as_str(),
+        "--rev",
+        ws.change_id.as_str(),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 /// The sentences for unbuilt stores whose mount has a non-directory
 /// ancestor: the blocking path first, then the commands that work once it
-/// is gone. `reef store build --rev <commit_id>` would fail for ever on a
-/// tracked blocker, because that commit still has it; the workspace's own
-/// change builds after a snapshot, and the store is keyed by the
-/// lockfile's hash (#629).
+/// is gone (#629).
 fn blocked_unbuilt_sentences(ws: &Workspace, blocked: &[(MissingStore, PathBuf)]) -> String {
     let snapshot = shell_line(&["reef", "ws", "snapshot"].map(str::to_owned));
     blocked
         .iter()
         .map(|(store, path)| {
-            let build = shell_line(
-                &[
-                    "reef",
-                    "store",
-                    "build",
-                    store.name.as_str(),
-                    "--repo",
-                    ws.repo_id.as_str(),
-                    "--rev",
-                    ws.change_id.as_str(),
-                ]
-                .map(str::to_owned),
-            );
+            let build = shell_line(&build_store_argv(ws, store));
             let move_cmd = shell_line(&mount_move(ws, &[store.name.as_str()]));
             format!(
-                "{} is a file or a symlink, not a directory, and blocks the mount {} of store {}, which has no build for this lockfile. Move or remove {} (if the repository tracks it, your change will delete it), then run `{snapshot}`, `{build}`, and `{move_cmd}`.",
-                path.display(),
-                store.mount,
-                store.name,
-                path.display(),
+                "{}, then run `{snapshot}`, `{build}`, and `{move_cmd}`.",
+                blocked_unbuilt_removal(store, path),
             )
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The advice when unbuilt stores stand beside a blocked built store: its
+/// build scratch workspace refuses the tree that still blocks the built
+/// store, so no build is `next` and there is no lead. Each blocking path
+/// and its removal come first, then one snapshot, one build from the
+/// workspace's change for each unbuilt store, and the move that mounts them
+/// all (#629 review 3).
+fn mixed_blocked_advice(
+    ws: &Workspace,
+    blocked_built: &[(MissingStore, PathBuf)],
+    blocked_unbuilt: &[(MissingStore, PathBuf)],
+    unblocked: &[MissingStore],
+) -> String {
+    let mut removals: Vec<String> = blocked_built
+        .iter()
+        .map(|(store, path)| format!("{}.", blocked_built_removal(store, path)))
+        .collect();
+    removals.extend(
+        blocked_unbuilt
+            .iter()
+            .map(|(store, path)| format!("{}.", blocked_unbuilt_removal(store, path))),
+    );
+    let mut built: Vec<&MissingStore> = unblocked
+        .iter()
+        .chain(blocked_unbuilt.iter().map(|(store, _)| store))
+        .collect();
+    built.sort_by_key(|store| {
+        ws.missing_stores
+            .iter()
+            .position(|missing| missing.name == store.name)
+            .unwrap_or(usize::MAX)
+    });
+    let built_names: Vec<&str> = built.iter().map(|store| store.name.as_str()).collect();
+    let snapshot = shell_line(&["reef", "ws", "snapshot"].map(str::to_owned));
+    let mut steps: Vec<String> = vec![format!("`{snapshot}`")];
+    steps.extend(
+        built
+            .iter()
+            .map(|store| format!("`{}`", shell_line(&build_store_argv(ws, store)))),
+    );
+    let move_cmd = shell_line(&mount_move(ws, &built_names));
+    steps.push(format!("`{move_cmd}`"));
+    format!(
+        "{} Then run {}, which mounts them all.",
+        removals.join(" "),
+        steps.join(", then ")
+    )
 }
 
 /// Two pieces of advice joined by a space, either one alone when the other
@@ -2549,7 +2628,6 @@ mod tests {
                     "reef ws move 0123456789abcdef --change @",
                 ],
                 overlay: 0,
-                ..base
             },
             MixCase {
                 name: "blocked built beside unblocked unbuilt",
@@ -2572,7 +2650,6 @@ mod tests {
                     "reef ws move 0123456789abcdef --change @",
                 ],
                 overlay: 0,
-                ..base
             },
             MixCase {
                 name: "own-install unbuilt beside blocked built and unblocked unbuilt",
@@ -2596,7 +2673,6 @@ mod tests {
                     "reef ws move 0123456789abcdef --change @ --skip-missing-stores",
                 ],
                 overlay: 0,
-                ..base
             },
             MixCase {
                 name: "blocked built beside unblocked unbuilt on overlayfs",
@@ -2621,7 +2697,6 @@ mod tests {
                     "ignored files",
                 ],
                 overlay: 1,
-                ..base
             },
             MixCase {
                 name: "own-install unbuilt beside built mountable",
