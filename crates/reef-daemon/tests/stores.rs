@@ -128,10 +128,19 @@ struct Built {
 }
 
 async fn build_with(daemon: &TestDaemon, repo: &SyntheticRepo, timeout: Duration) -> Built {
+    build_named_with(daemon, repo, "deps", timeout).await
+}
+
+async fn build_named_with(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+    name: &str,
+    timeout: Duration,
+) -> Built {
     let mut built = Built::default();
     let mut stream = match daemon
         .client
-        .build_store(&repo.id, "deps", "", timeout, false)
+        .build_store(&repo.id, name, "", timeout, false)
         .await
     {
         Ok(stream) => stream,
@@ -1762,6 +1771,79 @@ async fn a_create_that_skipped_a_blocked_store_reports_it_built_and_releases() {
         .await
         .unwrap();
     assert!(!Path::new(&ws.path).exists());
+}
+
+// #639 review 1: a store build's scratch create still fails on a built
+// sibling store the tree blocks, so the build seals nothing and leaves no
+// scratch workspace behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_fails_when_a_sibling_store_its_tree_blocks() {
+    let (daemon, repo) = fixture().await;
+    build(&daemon, &repo).await;
+    let two = format!(
+        "{SPEC}\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n"
+    );
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &two),
+            ("tools.lock", "t1\n"),
+            ("vendor", "not a directory\n"),
+        ],
+    )
+    .await;
+    let ws_root = daemon.state_dir().join("repos").join(&repo.id).join("ws");
+    let workspace_dirs = || -> Vec<String> {
+        std::fs::read_dir(&ws_root)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.contains(".trash-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let before_dirs = workspace_dirs();
+    let before_rows = daemon
+        .client
+        .list_workspaces(ListWorkspacesRequest {
+            repo: repo.id.clone(),
+            ..ListWorkspacesRequest::default()
+        })
+        .await
+        .unwrap();
+    let built = build_named_with(&daemon, &repo, "tools", Duration::from_mins(5)).await;
+    let error = built.error.expect("the blocked sibling fails the build");
+    assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
+    assert!(error.to_string().contains("is not a directory"), "{error}");
+    assert!(built.done.is_none(), "nothing sealed: {:?}", built.done);
+    let stores = daemon.client.list_stores("").await.unwrap();
+    assert_eq!(stores.len(), 1, "only deps is sealed: {stores:?}");
+    assert_eq!(stores[0].name, "deps");
+    let after_rows = daemon
+        .client
+        .list_workspaces(ListWorkspacesRequest {
+            repo: repo.id.clone(),
+            ..ListWorkspacesRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        after_rows.len(),
+        before_rows.len(),
+        "no scratch workspace row stays"
+    );
+    assert!(
+        after_rows
+            .iter()
+            .all(|ws| ws.state() != WorkspaceState::Active),
+        "{after_rows:?}"
+    );
+    assert_eq!(
+        workspace_dirs(),
+        before_dirs,
+        "no scratch workspace directory stays"
+    );
 }
 
 // A package manager that deletes its output directory first (`npm ci`
