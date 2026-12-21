@@ -15,7 +15,7 @@ use reef_lib::spec::StoreSpec;
 
 use super::{CreateSpec, Manager, ManagerError, MissingStore, MissingStores, WorkspaceEntry};
 use crate::backend::BackendKind;
-use crate::model::{Attention, RepoId, WorkspaceRecord};
+use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceRecord};
 use crate::repo::RepoHandle;
 use crate::snapshot::SnapshotOutcome;
 use crate::store::{MountedStore, StoreError, StoreKey, StoreManager, StoreRequest, hash_lockfile};
@@ -76,6 +76,79 @@ pub(crate) async fn store_targets(
         });
     }
     Ok(targets)
+}
+
+/// The blob id of each of `lockfiles` in `commit`'s tree, for comparing
+/// with the lockfile id a store was chosen by. A path that is not a valid
+/// repository path (validated when the spec was parsed) or not in the tree
+/// is `None`. Runs on the repository thread.
+async fn lockfile_ids_at(
+    repo: &reef_lib::jj::Repo,
+    commit: &CommitIdHex,
+    lockfiles: &[String],
+) -> Result<Vec<Option<String>>, ManagerError> {
+    let mut ids = Vec::with_capacity(lockfiles.len());
+    for lockfile in lockfiles {
+        let Ok(path) = reef_lib::jj::RepoPath::from_internal_string(lockfile) else {
+            ids.push(None);
+            continue;
+        };
+        ids.push(repo.file_id_at(commit, path).await?);
+    }
+    Ok(ids)
+}
+
+/// The stores a workspace had mounted at load: the targets of its base
+/// tree's spec (or, failing that, its working-copy commit's), and the blob
+/// ids of their lockfiles in the working-copy commit when it has any
+/// stores. A failed parse or read of the lockfiles is logged and leaves
+/// the ids `None`, so the caller falls back to the workspace's mark. Runs
+/// on the repository thread.
+async fn load_targets(
+    repo: &reef_lib::jj::Repo,
+    key: &str,
+    commit: Option<&CommitIdHex>,
+    workspace_id: WorkspaceId,
+    commit_id: &str,
+) -> Result<(Vec<StoreTarget>, Option<Vec<Option<String>>>), ManagerError> {
+    let targets = if let Ok(Some(spec)) = repo.spec_in_tree(key).await {
+        store_targets(repo, &spec.stores, TreeAt::Tree(key)).await?
+    } else {
+        let Some(commit) = commit else {
+            return Ok((Vec::new(), None));
+        };
+        match repo.spec_at(commit).await? {
+            Some(spec) => store_targets(repo, &spec.stores, TreeAt::Commit(commit)).await?,
+            None => Vec::new(),
+        }
+    };
+    if targets.is_empty() {
+        return Ok((targets, None));
+    }
+    let Some(commit) = commit else {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            commit_id = %commit_id,
+            "cannot parse the workspace's commit id; taking its stores' verified state from its mark"
+        );
+        return Ok((targets, None));
+    };
+    let lockfiles: Vec<String> = targets
+        .iter()
+        .map(|target| target.lockfile.clone())
+        .collect();
+    let ids = match lockfile_ids_at(repo, commit, &lockfiles).await {
+        Ok(ids) => Some(ids),
+        Err(error) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                error = %ErrorChain(&error),
+                "cannot check the workspace's lockfiles; taking their verified state from its mark"
+            );
+            None
+        }
+    };
+    Ok((targets, ids))
 }
 
 /// What a create or a move does about stores: the ones to mount, and
@@ -404,7 +477,10 @@ impl Manager {
     /// the `reef.toml` and lockfiles of the tree it was created on (or,
     /// failing that, its current commit, as for its snapshot spec), with a
     /// bind mount a reboot dropped mounted again. A store not at its mount
-    /// path is not mounted. Failures are logged; they mean no stores.
+    /// path is not mounted. Failures are logged; they mean no stores. Each
+    /// mounted store is `verified` when its lockfile in the working-copy
+    /// commit is still the one it was chosen by; if that cannot be read,
+    /// the workspace's `store-hash-mismatch` mark decides (#610).
     pub(super) async fn load_stores(
         &self,
         handle: &RepoHandle,
@@ -412,27 +488,16 @@ impl Manager {
     ) -> Vec<MountedStore> {
         let key = record.base_tree_id.clone();
         let commit = record.commit_id.parse::<CommitIdHex>().ok();
+        let commit_id = record.commit_id.clone();
+        let id = record.id;
         let read = handle
             .call_async(move |head| {
-                async move {
-                    if let Ok(Some(spec)) = head.repo.spec_in_tree(&key).await {
-                        return store_targets(&head.repo, &spec.stores, TreeAt::Tree(&key)).await;
-                    }
-                    let Some(commit) = commit else {
-                        return Ok(Vec::new());
-                    };
-                    match head.repo.spec_at(&commit).await? {
-                        Some(spec) => {
-                            store_targets(&head.repo, &spec.stores, TreeAt::Commit(&commit)).await
-                        }
-                        None => Ok(Vec::new()),
-                    }
-                }
-                .boxed_local()
+                async move { load_targets(&head.repo, &key, commit.as_ref(), id, &commit_id).await }
+                    .boxed_local()
             })
             .await;
-        let targets = match read {
-            Ok(Ok(targets)) => targets,
+        let (targets, ids) = match read {
+            Ok(Ok(read)) => read,
             Ok(Err(error)) => {
                 tracing::error!(workspace_id = %record.id, error = %ErrorChain(&error), "cannot read the workspace's stores");
                 return Vec::new();
@@ -447,12 +512,25 @@ impl Manager {
         }
         let stores = Arc::clone(&self.stores);
         let root = record.path.clone();
-        let id = record.id;
-        let verified = record.attention != Some(Attention::StoreHashMismatch);
+        let mark_verified = record.attention != Some(Attention::StoreHashMismatch);
+        let targets: Vec<(StoreTarget, bool)> = targets
+            .into_iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let verified = match &ids {
+                    Some(ids) => {
+                        ids.get(index).and_then(Option::as_deref)
+                            == Some(target.lockfile_id.as_str())
+                    }
+                    None => mark_verified,
+                };
+                (target, verified)
+            })
+            .collect();
         let bind_allowed = record.backend != BackendKind::FuseOverlayfs.as_str();
         let found = tokio::task::spawn_blocking(move || {
             let mut mounted = Vec::new();
-            for target in targets {
+            for (target, verified) in targets {
                 match stores.remount(&target.key, &root, &target.mount, bind_allowed) {
                     Ok(Some(mode)) => mounted.push(MountedStore {
                         key: target.key,
@@ -510,20 +588,7 @@ impl Manager {
         let read = entry
             .repo
             .call_async(move |head| {
-                async move {
-                    let mut ids = Vec::with_capacity(lockfiles.len());
-                    for lockfile in &lockfiles {
-                        // Validated when the spec was parsed.
-                        let Ok(path) = reef_lib::jj::RepoPath::from_internal_string(lockfile)
-                        else {
-                            ids.push(None);
-                            continue;
-                        };
-                        ids.push(head.repo.file_id_at(&commit, path).await?);
-                    }
-                    Ok::<_, ManagerError>(ids)
-                }
-                .boxed_local()
+                async move { lockfile_ids_at(&head.repo, &commit, &lockfiles).await }.boxed_local()
             })
             .await;
         let ids = match read {
