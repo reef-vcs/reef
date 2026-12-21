@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_client::json::{
@@ -188,9 +188,31 @@ fn watcher_text(ws: &Workspace) -> String {
     }
 }
 
+/// The first ancestor of `mount` below `ws_root` that exists and is not a
+/// real directory: a symlink blocks even when it points at a directory, as
+/// the daemon's `checked_path` decides (#623). An absent ancestor blocks
+/// nothing, and so does a workspace path that is not on this machine.
+pub(super) fn blocking_ancestor(ws_root: &Path, mount: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = mount.split('/').collect();
+    let Some((_, ancestors)) = parts.split_last() else {
+        return None;
+    };
+    let mut dir = ws_root.to_path_buf();
+    for part in ancestors {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Some(dir),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// `deps at vendor/deps (symlink), tools at .tools (bind, lockfile
 /// changed)`, then a store-missing workspace's unmounted ones (`web at
-/// web/node_modules (not mounted, no build)`, #602), or `-`.
+/// web/node_modules (not mounted, no build)`, #602; a blocking ancestor
+/// named too, #623), or `-`.
 fn stores_text(ws: &Workspace) -> String {
     let mounted = ws.stores.iter().map(|store| {
         let changed = if store.verified {
@@ -205,7 +227,14 @@ fn stores_text(ws: &Workspace) -> String {
     });
     let missing = ws.missing_stores.iter().map(|store| {
         let build = if store.built { "built" } else { "no build" };
-        format!("{} at {} (not mounted, {build})", store.name, store.mount)
+        let blocked = blocking_ancestor(Path::new(&ws.path), &store.mount)
+            .map_or_else(String::new, |path| {
+                format!(", blocked by {}", path.display())
+            });
+        format!(
+            "{} at {} (not mounted, {build}{blocked})",
+            store.name, store.mount
+        )
     });
     let text = mounted.chain(missing).collect::<Vec<_>>().join(", ");
     if text.is_empty() {

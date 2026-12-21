@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use reef_api::v1::{self, GetWorkspaceRequest};
 use reef_client::json::{
@@ -20,7 +20,7 @@ use reef_client::json::{
 use serde::Serialize;
 
 use super::out::{TextRender, block, shell_line};
-use super::render::{lease_text, now_ms, span};
+use super::render::{blocking_ancestor, lease_text, now_ms, span};
 use super::repo::missing;
 use super::scope::{current_dir, divergent_log, is_workspace_not_found};
 use super::{CliError, Ctx, Global};
@@ -312,7 +312,9 @@ struct Dependencies {
 /// the move that mounts the built ones; nothing when every missing store's
 /// mount holds the agent's own copy. A move leaves out only a store whose
 /// mount holds that copy and mounts the rest (#600), and `reef here`
-/// withholds advice only for that store (#615).
+/// withholds advice only for that store (#615). A built store whose mount
+/// has a non-directory ancestor cannot be mounted by a move (#623): it is
+/// left out of the move's hint and named in a sentence instead.
 fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     let missing: Vec<MissingStore> = ws
         .missing_stores
@@ -322,6 +324,8 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         .collect();
     let (built, unbuilt): (Vec<MissingStore>, Vec<MissingStore>) =
         missing.into_iter().partition(|store| store.built);
+    // An unbuilt store's build is still the next step when its mount is
+    // blocked; once built, the blocked sentence replaces the move advice.
     if let Some((hint, next)) = missing_stores_advice(&unbuilt, &ws.id, &ws.repo_id) {
         let sentence = format!("{hint} `{}` builds {}.", shell_line(&next), unbuilt[0].name);
         return Some(Dependencies {
@@ -335,9 +339,46 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     let next: Vec<String> = ["reef", "ws", "move", &ws.id, "--change", "@"]
         .map(str::to_owned)
         .to_vec();
-    let names: Vec<&str> = built.iter().map(|store| store.name.as_str()).collect();
-    let mounts: Vec<&str> = built.iter().map(|store| store.mount.as_str()).collect();
-    let (noun, has, it) = if built.len() == 1 {
+    let mut mountable: Vec<MissingStore> = Vec::new();
+    let mut blocked: Vec<(MissingStore, PathBuf)> = Vec::new();
+    for store in built {
+        match blocking_ancestor(Path::new(&ws.path), &store.mount) {
+            Some(path) => blocked.push((store, path)),
+            None => mountable.push(store),
+        }
+    }
+    let blocked: String = blocked
+        .iter()
+        .map(|(store, path)| {
+            format!(
+                "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is not a directory. Move or remove {}, then run `{}`.",
+                store.name,
+                store.mount,
+                path.display(),
+                path.display(),
+                shell_line(&next),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The overlay backends' `swap_base` empties the upper layer.
+    let overlay = if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
+        format!(
+            " On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+            ws.backend
+        )
+    } else {
+        String::new()
+    };
+    if mountable.is_empty() {
+        return Some(Dependencies {
+            lead: None,
+            sentence: format!("{blocked}{overlay}"),
+        });
+    }
+    let names: Vec<&str> = mountable.iter().map(|store| store.name.as_str()).collect();
+    let mounts: Vec<&str> = mountable.iter().map(|store| store.mount.as_str()).collect();
+    let (noun, has, it) = if mountable.len() == 1 {
         ("Store", "has", "it")
     } else {
         ("Stores", "have", "them")
@@ -348,19 +389,20 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         shell_line(&next),
         mounts.join(", ")
     );
-    // The overlay backends' `swap_base` empties the upper layer.
-    if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
+    let sentence = if blocked.is_empty() {
+        format!("{hint}{overlay}")
+    } else {
+        format!("{hint} {blocked}{overlay}")
+    };
+    if !overlay.is_empty() {
         return Some(Dependencies {
             lead: None,
-            sentence: format!(
-                "{hint} On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
-                ws.backend
-            ),
+            sentence,
         });
     }
     Some(Dependencies {
-        lead: Some((hint.clone(), next)),
-        sentence: hint,
+        lead: Some((sentence.clone(), next)),
+        sentence,
     })
 }
 
