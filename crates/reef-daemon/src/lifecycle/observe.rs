@@ -193,19 +193,22 @@ async fn start_on_landed(
 ) -> Result<(), String> {
     let written = state
         .manager
-        .rewrite(WriteRequest {
-            repo,
-            workspace: None,
-            agent: None,
-            write: Write::StartOnLanded {
-                workspaces: vec![id.jj_workspace_name()],
-                transitions: Vec::new(),
-                description: format!(
-                    "reef: new change on landed {} for workspace {id}",
-                    landed.short()
-                ),
+        .rewrite(
+            WriteRequest {
+                repo,
+                workspace: None,
+                agent: None,
+                write: Write::StartOnLanded {
+                    workspaces: vec![id.jj_workspace_name()],
+                    transitions: Vec::new(),
+                    description: format!(
+                        "reef: new change on landed {} for workspace {id}",
+                        landed.short()
+                    ),
+                },
             },
-        })
+            None,
+        )
         .await
         .map_err(|error| ErrorChain(&error).to_string())?;
     if let Some(op_id) = written.op_id {

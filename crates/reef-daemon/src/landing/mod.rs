@@ -1655,9 +1655,12 @@ pub enum Landed {
 /// is in, within the wait (R3.45); when the wait ends, the gate judges it,
 /// and it still waits only if refused. Runs as its own task, so a caller that
 /// stops waiting cannot cut it between its enqueue's operation and its row.
+/// `slot` is a remote request's token slot, held until its judged task
+/// ends (#614); `None` for a local caller.
 pub async fn land_change(
     state: &Arc<AppState>,
     request: LandRequest,
+    slot: Option<crate::remote::tokens::Use>,
 ) -> Result<Landed, LandingError> {
     if request.wait > MAX_WAIT {
         return Err(LandingError::InvalidWait);
@@ -1692,6 +1695,9 @@ pub async fn land_change(
     let span = tracing::Span::current();
     let judged = tokio::spawn(
         async move {
+            // A remote request's token slot stays held until its judged
+            // landing work ends (#614).
+            let _slot = slot;
             let outcome = match decide(&task_state, &request).await? {
                 Gate::Queued(outcome) => *outcome,
                 Gate::Judged(judgment) => match waiting {

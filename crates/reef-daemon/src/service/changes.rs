@@ -365,10 +365,11 @@ impl ChangeService for ChangesHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn describe_change(
         &self,
-        request: Request<DescribeChangeRequest>,
+        mut request: Request<DescribeChangeRequest>,
     ) -> Result<Response<DescribeChangeResponse>, Status> {
         let arrived = Instant::now();
         let agent = super::caller_of(&request)?;
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let target = target(&self.state, &request.repo, &request.workspace)?;
         if (request.signoff || request.reset_author) && self.state.config.identity_is_default() {
@@ -396,8 +397,15 @@ impl ChangeService for ChangesHandler {
             signoff: request.signoff.then(|| self.state.config.identity.clone()),
             reset_author: request.reset_author,
         };
-        let (rewritten, operation) =
-            write_change(&self.state, &target, agent, write, OperationKind::Describe).await?;
+        let (rewritten, operation) = write_change(
+            &self.state,
+            &target,
+            agent,
+            slot,
+            write,
+            OperationKind::Describe,
+        )
+        .await?;
         let mut change = rewritten.change.as_ref().map(convert::change);
         crate::lifecycle::messages::fill(&self.state, target.repo.id, change.iter_mut(), None)
             .await;
@@ -415,9 +423,10 @@ impl ChangeService for ChangesHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn abandon_change(
         &self,
-        request: Request<AbandonChangeRequest>,
+        mut request: Request<AbandonChangeRequest>,
     ) -> Result<Response<AbandonChangeResponse>, Status> {
         let agent = super::caller_of(&request)?;
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let target = target(&self.state, &request.repo, &request.workspace)?;
         check_abandon(&self.state, &target, &request.revision).await?;
@@ -425,8 +434,15 @@ impl ChangeService for ChangesHandler {
             revision: request.revision,
             expected: request.expected_commit_id,
         };
-        let (rewritten, operation) =
-            write_change(&self.state, &target, agent, write, OperationKind::Abandon).await?;
+        let (rewritten, operation) = write_change(
+            &self.state,
+            &target,
+            agent,
+            slot,
+            write,
+            OperationKind::Abandon,
+        )
+        .await?;
         Ok(Response::new(AbandonChangeResponse {
             abandoned_commit_id: rewritten
                 .abandoned
@@ -440,7 +456,7 @@ impl ChangeService for ChangesHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn transition_change(
         &self,
-        request: Request<TransitionChangeRequest>,
+        mut request: Request<TransitionChangeRequest>,
     ) -> Result<Response<TransitionChangeResponse>, Status> {
         let arrived = Instant::now();
         let agent = super::caller_of(&request)?;
@@ -448,6 +464,7 @@ impl ChangeService for ChangesHandler {
             .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
         let page = super::page_of(&request);
         let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let state = &self.state;
         let messages = &crate::lifecycle::messages::state_of;
@@ -486,6 +503,7 @@ impl ChangeService for ChangesHandler {
                 device,
                 stack: request.stack,
             },
+            slot,
         )
         .await
         .map_err(status)?;
@@ -843,21 +861,27 @@ async fn check_abandon(
 }
 
 /// Runs `write` for `target` and reads back the operation it recorded.
+/// `slot` is the request's remote token slot, held until the rewrite ends
+/// (#614); `None` for a local or web caller.
 pub(super) async fn write_change(
     state: &AppState,
     target: &super::reading::Target,
     agent: Option<String>,
+    slot: Option<crate::remote::tokens::Use>,
     write: Write,
     kind: OperationKind,
 ) -> Result<(crate::workspace::Rewritten, Option<v1::Operation>), Status> {
     let rewritten = state
         .manager
-        .rewrite(WriteRequest {
-            repo: target.repo.id,
-            workspace: target.workspace.as_ref().map(|record| record.id),
-            agent: agent.clone(),
-            write,
-        })
+        .rewrite(
+            WriteRequest {
+                repo: target.repo.id,
+                workspace: target.workspace.as_ref().map(|record| record.id),
+                agent: agent.clone(),
+                write,
+            },
+            slot,
+        )
         .await
         .map_err(status)?;
     let workspace_id = target.workspace.as_ref().map(|record| record.id.as_hex());

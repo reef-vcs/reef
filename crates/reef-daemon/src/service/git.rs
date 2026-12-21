@@ -134,6 +134,7 @@ impl GitService for GitHandler {
                 state,
                 &target,
                 agent.clone(),
+                None,
                 write,
                 OperationKind::Describe,
             )

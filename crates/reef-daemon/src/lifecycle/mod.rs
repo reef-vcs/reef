@@ -48,6 +48,7 @@ use crate::db::{
 };
 use crate::error::{Advice, Advise};
 use crate::model::{RepoId, Timestamp, WorkspaceRecord};
+use crate::remote::tokens::Use;
 use crate::repo::RepoThreadError;
 use crate::workspace::ManagerError;
 use crate::workspace::{Write, WriteRequest};
@@ -977,16 +978,22 @@ pub(crate) fn identity_for(
 /// Moves a change through its lifecycle for a client; see the module docs.
 ///
 /// Runs as its own task, as a workspace move does, so a caller that stops
-/// waiting cannot cut it between its operation and its row.
+/// waiting cannot cut it between its operation and its row. `slot` is a
+/// remote request's token slot, held until the task, including a
+/// supersede's rewrite, ends (#614); `None` for a local caller.
 pub async fn transition(
     state: &Arc<AppState>,
     request: TransitionRequest,
+    slot: Option<Use>,
 ) -> Result<TransitionOutcome, LifecycleError> {
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
     tokio::spawn(
         async move {
+            // The request's token slot stays held until the transition's
+            // work, including a supersede's rewrite, ends (#614).
+            let _slot = slot;
             // A stack proposal reads its members' recorded commits: carry
             // them across rewrites below first, so a declined member rebased
             // by one still counts as declined (R3.11, S-245).
@@ -1666,11 +1673,13 @@ pub struct UndoOutcome {
 /// view (a supersede that moved its dependents, R3.11), and the same
 /// operation reverts that too, its workspaces following. `remote` is the
 /// caller's token id through the remote listener; `actor` is the resolved
-/// actor, which each inverse transition records (#244), and `record` is the
-/// undo's `reef.undo` attribute (R3.26).
+/// actor, which each inverse transition records (#244), `record` is the
+/// undo's `reef.undo` attribute (R3.26), and `slot` is a remote request's
+/// token slot, held until the task, including any rewrite, ends (#614;
+/// `None` for a local caller).
 #[expect(
     clippy::too_many_arguments,
-    reason = "the caller's resolved actor and its undo record sit beside the operation"
+    reason = "the caller's resolved actor, its undo record and token slot sit beside the operation"
 )]
 pub async fn undo(
     state: &Arc<AppState>,
@@ -1681,11 +1690,15 @@ pub async fn undo(
     (op_id, view): (OperationIdHex, bool),
     actor: Actor,
     undo_attr: oplog::UndoAttr,
+    slot: Option<Use>,
 ) -> Result<UndoOutcome, LifecycleError> {
     let state = Arc::clone(state);
     let span = tracing::Span::current();
     tokio::spawn(
         async move {
+            // The request's token slot stays held until the undo's work,
+            // including a rewrite of the view, ends (#614).
+            let _slot = slot;
             undo_inner(
                 &state,
                 repo,

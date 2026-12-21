@@ -36,7 +36,6 @@ use crate::model::{
     Attention, LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceId,
     WorkspaceRecord, WorkspaceState,
 };
-use crate::remote::tokens::Use;
 use crate::snapshot::{SnapshotKind, index};
 use crate::workspace::{CreateSpec, ManagerError, MissingStores, ReleaseSpec, Start};
 
@@ -600,7 +599,7 @@ impl WorkspaceService for WorkspacesService {
         mut request: Request<CreateWorkspaceRequest>,
     ) -> Result<Response<CreateWorkspaceResponse>, Status> {
         let agent = super::caller_of(&request)?;
-        let slot = request.extensions_mut().remove::<Use>();
+        let slot = super::take_slot(&mut request);
         let abandoned = CancellationToken::new();
         let _cancel_when_dropped = abandoned.clone().drop_guard();
         let (reply, created) = oneshot::channel();
