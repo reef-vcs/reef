@@ -314,8 +314,12 @@ struct Dependencies {
 /// mount holds that copy and mounts the rest (#600), and `reef here`
 /// withholds advice only for that store (#615). A built store whose mount
 /// has a non-directory ancestor cannot be mounted by a move (#623): it is
-/// left out of the move's hint and named in a sentence instead.
+/// left out of the move's hint and named in a sentence instead. An unbuilt
+/// store with such an ancestor cannot be built from its commit either, so
+/// its blocking path and the steps that work once it is gone are a
+/// sentence, never `next` (#629).
 fn missing_store(ws: &Workspace) -> Option<Dependencies> {
+    let root = Path::new(&ws.path);
     let missing: Vec<MissingStore> = ws
         .missing_stores
         .iter()
@@ -324,52 +328,46 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         .collect();
     let (built, unbuilt): (Vec<MissingStore>, Vec<MissingStore>) =
         missing.into_iter().partition(|store| store.built);
-    // An unbuilt store's build is still the next step when its mount is
-    // blocked; once built, the blocked sentence replaces the move advice.
-    if let Some((hint, next)) = missing_stores_advice(&unbuilt, &ws.id, &ws.repo_id) {
-        let sentence = format!("{hint} `{}` builds {}.", shell_line(&next), unbuilt[0].name);
+    let mut unblocked: Vec<MissingStore> = Vec::new();
+    let mut blocked_unbuilt: Vec<(MissingStore, PathBuf)> = Vec::new();
+    for store in unbuilt {
+        match blocking_ancestor(root, &store.mount) {
+            Some(path) => blocked_unbuilt.push((store, path)),
+            None => unblocked.push(store),
+        }
+    }
+    let blocked_unbuilt = blocked_unbuilt_sentences(ws, &blocked_unbuilt);
+    if let Some((hint, next)) = missing_stores_advice(&unblocked, &ws.id, &ws.repo_id) {
+        let sentence = format!(
+            "{hint} `{}` builds {}.",
+            shell_line(&next),
+            unblocked[0].name
+        );
         return Some(Dependencies {
-            lead: Some((hint, next)),
-            sentence,
+            lead: Some((join_sentences(&hint, &blocked_unbuilt), next)),
+            sentence: join_sentences(&sentence, &blocked_unbuilt),
         });
     }
     if built.is_empty() {
-        return None;
+        return (!blocked_unbuilt.is_empty()).then_some(Dependencies {
+            lead: None,
+            sentence: blocked_unbuilt,
+        });
     }
     let next: Vec<String> = ["reef", "ws", "move", &ws.id, "--change", "@"]
         .map(str::to_owned)
         .to_vec();
     let mut mountable: Vec<MissingStore> = Vec::new();
-    let mut blocked: Vec<(MissingStore, PathBuf)> = Vec::new();
+    let mut blocked_built: Vec<(MissingStore, PathBuf)> = Vec::new();
     for store in built {
-        match blocking_ancestor(Path::new(&ws.path), &store.mount) {
-            Some(path) => blocked.push((store, path)),
+        match blocking_ancestor(root, &store.mount) {
+            Some(path) => blocked_built.push((store, path)),
             None => mountable.push(store),
         }
     }
-    let blocked: String = blocked
-        .iter()
-        .map(|(store, path)| {
-            format!(
-                "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is a file or a symlink, not a directory. Move or remove {}, then run `{}`.",
-                store.name,
-                store.mount,
-                path.display(),
-                path.display(),
-                shell_line(&next),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    // The overlay backends' `swap_base` empties the upper layer.
-    let overlay = if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
-        format!(
-            " On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
-            ws.backend
-        )
-    } else {
-        String::new()
-    };
+    let blocked_built = blocked_built_sentences(&blocked_built, &next);
+    let blocked = join_sentences(&blocked_built, &blocked_unbuilt);
+    let overlay = overlay_note(ws);
     if mountable.is_empty() {
         return Some(Dependencies {
             lead: None,
@@ -404,6 +402,84 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         lead: Some((sentence.clone(), next)),
         sentence,
     })
+}
+
+/// The sentences for built stores whose mount has a non-directory ancestor,
+/// naming the blocking path and the move to run once it is gone (#623).
+fn blocked_built_sentences(blocked: &[(MissingStore, PathBuf)], next: &[String]) -> String {
+    blocked
+        .iter()
+        .map(|(store, path)| {
+            format!(
+                "Store {} now has a build for this lockfile, but its mount {} is blocked: {} is a file or a symlink, not a directory. Move or remove {}, then run `{}`.",
+                store.name,
+                store.mount,
+                path.display(),
+                path.display(),
+                shell_line(next),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The overlay backends' `swap_base` empties the upper layer.
+fn overlay_note(ws: &Workspace) -> String {
+    if matches!(ws.backend.as_str(), "overlayfs" | "fuse-overlayfs") {
+        format!(
+            " On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+            ws.backend
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// The sentences for unbuilt stores whose mount has a non-directory
+/// ancestor: the blocking path first, then the commands that work once it
+/// is gone. `reef store build --rev <commit_id>` would fail for ever on a
+/// tracked blocker, because that commit still has it; the workspace's own
+/// change builds after a snapshot, and the store is keyed by the
+/// lockfile's hash (#629).
+fn blocked_unbuilt_sentences(ws: &Workspace, blocked: &[(MissingStore, PathBuf)]) -> String {
+    let snapshot = shell_line(&["reef", "ws", "snapshot"].map(str::to_owned));
+    let mount = shell_line(&["reef", "ws", "move", &ws.id, "--change", "@"].map(str::to_owned));
+    blocked
+        .iter()
+        .map(|(store, path)| {
+            let build = shell_line(
+                &[
+                    "reef",
+                    "store",
+                    "build",
+                    store.name.as_str(),
+                    "--repo",
+                    ws.repo_id.as_str(),
+                    "--rev",
+                    ws.change_id.as_str(),
+                ]
+                .map(str::to_owned),
+            );
+            format!(
+                "{} is a file or a symlink, not a directory, and blocks the mount {} of store {}, which has no build for this lockfile. Remove {}, then run `{snapshot}`, `{build}`, and `{mount}`.",
+                path.display(),
+                store.mount,
+                store.name,
+                path.display(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Two pieces of advice joined by a space, either one alone when the other
+/// is empty.
+fn join_sentences(first: &str, second: &str) -> String {
+    match (first.is_empty(), second.is_empty()) {
+        (true, _) => second.to_owned(),
+        (_, true) => first.to_owned(),
+        _ => format!("{first} {second}"),
+    }
 }
 
 /// [`advise`], with a `warn` disk first in the hint. The step keeps
