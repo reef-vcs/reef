@@ -2105,6 +2105,7 @@ async fn here_blocked_unbuilt_beside_built_mounts_and_stops() {
 /// build-from-change and move that mount both stores without naming either
 /// as missing.
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one sentence followed end to end")]
 async fn here_unblocked_unbuilt_beside_blocked_built_follows_the_sentence() {
     let (daemon, repo) = with_repo().await;
     let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"local/tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n";
@@ -2119,16 +2120,9 @@ async fn here_unblocked_unbuilt_beside_blocked_built_follows_the_sentence() {
     )
     .await;
 
-    // Create the workspace before deps is built: today's daemon would refuse
-    // a create on trunk once deps has a build and the tracked vendor blocks it.
-    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
-    assert_eq!(ws["attention"], "store-missing");
-    let id = ws["id"].as_str().unwrap();
-    let change_id = ws["change_id"].as_str().unwrap();
-    let path = PathBuf::from(ws["path"].as_str().unwrap());
-
-    // A helper workspace removes the tracked blocker and builds deps for the
-    // lockfile, leaving `ws` with deps built and blocked beside tools unbuilt.
+    // Build deps first: a helper workspace removes the tracked blocker and
+    // builds deps for the lockfile, since a store build's scratch workspace
+    // still refuses its own blocked store.
     let helper = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
     let helper_id = helper["id"].as_str().unwrap();
     let helper_change = helper["change_id"].as_str().unwrap();
@@ -2151,6 +2145,26 @@ async fn here_unblocked_unbuilt_beside_blocked_built_follows_the_sentence() {
         .await,
     );
     json(&run(reef(&daemon), &["ws", "release", helper_id]).await);
+
+    // Create the workspace after deps is built: the create leaves out the
+    // blocked built store and marks it missing, beside unbuilt tools.
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    assert_eq!(ws["stores"], serde_json::json!([]), "{ws}");
+    let missing = ws["missing_stores"].as_array().unwrap();
+    let deps = missing
+        .iter()
+        .find(|store| store["name"] == "deps")
+        .unwrap_or_else(|| panic!("{ws}"));
+    assert_eq!(deps["built"], true, "{ws}");
+    let tools = missing
+        .iter()
+        .find(|store| store["name"] == "tools")
+        .unwrap_or_else(|| panic!("{ws}"));
+    assert_eq!(tools["built"], false, "{ws}");
+    let id = ws["id"].as_str().unwrap();
+    let change_id = ws["change_id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
 
     let blocking = path.join("vendor").display().to_string();
     let sentence = format!(
