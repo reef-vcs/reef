@@ -57,11 +57,14 @@ pub(crate) fn entry_type_name(kind: reef_lib::jj::diff::EntryKind) -> &'static s
     convert::entry_type(Some(kind)).as_str_name()
 }
 
+use std::future::Future;
+
 use reef_api::v1;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::OperationIdHex;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
+use tracing::Instrument as _;
 
 use crate::daemon::AppState;
 use crate::error::status;
@@ -181,6 +184,42 @@ pub(crate) fn take_slot<T>(request: &mut tonic::Request<T>) -> Option<crate::rem
     request
         .extensions_mut()
         .remove::<crate::remote::tokens::Use>()
+}
+
+/// Runs `work` in a spawned task that owns `slot` until the work ends, when
+/// the request is remote (#619): a reset request drops this future while the
+/// spawned work goes on, and the token's slot stays held until that work
+/// ends. A local or web request has no slot, skips the extra task, and
+/// awaits `work` here. A panic in the spawned task maps through `on_join` as
+/// the handler maps its own task's join error.
+pub(crate) async fn with_slot<T, E, F>(
+    slot: Option<crate::remote::tokens::Use>,
+    work: F,
+    on_join: impl FnOnce(tokio::task::JoinError) -> E,
+) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let Some(slot) = slot else {
+        return work.await;
+    };
+    let span = tracing::Span::current();
+    match tokio::spawn(
+        async move {
+            // A remote request's token slot stays held until its work ends,
+            // even if the client resets the request first (#619).
+            let _slot = slot;
+            work.await
+        }
+        .instrument(span),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(on_join(error)),
+    }
 }
 
 /// The operation `op_id` of `repo` that a handler just caused, read back in

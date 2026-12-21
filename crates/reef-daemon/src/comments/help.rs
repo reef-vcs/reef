@@ -509,9 +509,16 @@ pub async fn withdraw(
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    tokio::spawn(async move { withdraw_inner(&state, request).await }.instrument(span))
-        .await
-        .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))?
+    tokio::spawn(
+        async move {
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::comment_step().await;
+            withdraw_inner(&state, request).await
+        }
+        .instrument(span),
+    )
+    .await
+    .map_err(|_| CommentError::Thread(RepoThreadError::Panicked { id: repo }))?
 }
 
 async fn withdraw_inner(
