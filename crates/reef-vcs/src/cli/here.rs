@@ -493,12 +493,13 @@ fn disk_advice(ws: &Workspace, disk: &DiskStatus, low: bool) -> (String, Vec<Str
 const RUST_HINT_BYTES: u64 = 2 << 30;
 
 /// Something is at `store`'s mount in `ws`: the agent's own install,
-/// which `reef ws move` does not mount the store over.
+/// which `reef ws move` does not mount the store over. A non-directory
+/// ancestor blocks the path before the mount, so nothing through it is
+/// the agent's install at that mount (#623).
 fn own_install(ws: &Workspace, store: &MissingStore) -> bool {
-    Path::new(&ws.path)
-        .join(&store.mount)
-        .symlink_metadata()
-        .is_ok()
+    let root = Path::new(&ws.path);
+    blocking_ancestor(root, &store.mount).is_none()
+        && root.join(&store.mount).symlink_metadata().is_ok()
 }
 
 /// #195: the first directory whose declared dependencies are not
@@ -2122,7 +2123,9 @@ mod tests {
     fn a_built_store_under_a_symlink_ancestor_names_the_blocking_path() {
         let temp = tempfile::tempdir().unwrap();
         let ws = blocked_workspace(temp.path(), "copy");
-        std::fs::create_dir(temp.path().join("real")).unwrap();
+        // Something at `vendor/deps` through the link is not the agent's
+        // own install: the link blocks the mount before it.
+        std::fs::create_dir_all(temp.path().join("real/deps")).unwrap();
         std::os::unix::fs::symlink("real", temp.path().join("vendor")).unwrap();
         let blocking = temp.path().join("vendor").display().to_string();
         let (hint, next) = advise_with_disk(&ws, false, false, None);
