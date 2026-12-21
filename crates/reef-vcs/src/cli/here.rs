@@ -2275,9 +2275,14 @@ mod tests {
 
     /// The blocked-unbuilt sentence for store `name` at `mount` in the
     /// `blocked_workspace` fixture, blocked by `path`.
-    fn blocked_unbuilt_sentence(name: &str, mount: &str, path: &str) -> String {
+    fn blocked_unbuilt_sentence(name: &str, mount: &str, path: &str, skip_missing: bool) -> String {
+        let move_cmd = if skip_missing {
+            "reef ws move 0123456789abcdef --change @ --skip-missing-stores"
+        } else {
+            "reef ws move 0123456789abcdef --change @"
+        };
         format!(
-            "{path} is a file or a symlink, not a directory, and blocks the mount {mount} of store {name}, which has no build for this lockfile. Remove {path}, then run `reef ws snapshot`, `reef store build {name} --repo fedcba9876543210 --rev 01`, and `reef ws move 0123456789abcdef --change @`."
+            "{path} is a file or a symlink, not a directory, and blocks the mount {mount} of store {name}, which has no build for this lockfile. Move or remove {path} (if the repository tracks it, your change will delete it), then run `reef ws snapshot`, `reef store build {name} --repo fedcba9876543210 --rev 01`, and `{move_cmd}`."
         )
     }
 
@@ -2292,7 +2297,7 @@ mod tests {
         ws.missing_stores[0].built = false;
         std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
         let blocking = temp.path().join("vendor").display().to_string();
-        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking);
+        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking, false);
         let (hint, next) = advise_with_disk(&ws, false, false, None);
         assert_eq!(
             next,
@@ -2320,7 +2325,7 @@ mod tests {
         });
         std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
         let blocking = temp.path().join("vendor").display().to_string();
-        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking);
+        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking, true);
         let (hint, next) = advise_with_disk(&ws, false, false, None);
         assert_eq!(
             next,
@@ -2362,17 +2367,310 @@ mod tests {
         });
         std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
         let blocking = temp.path().join("vendor").display().to_string();
-        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking);
+        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking, false);
         let (hint, next) = advise_with_disk(&ws, false, false, None);
         assert_eq!(
             next,
-            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+            [
+                "reef",
+                "ws",
+                "move",
+                "0123456789abcdef",
+                "--change",
+                "@",
+                "--skip-missing-stores"
+            ],
             "{hint}"
         );
-        let build = hint.find("Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @` mounts it at local/tools.").unwrap_or_else(|| panic!("{hint}"));
+        let build = hint.find("Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @ --skip-missing-stores` mounts it at local/tools.").unwrap_or_else(|| panic!("{hint}"));
         let blocked = hint.find(&sentence).unwrap_or_else(|| panic!("{hint}"));
         assert!(build < blocked, "{hint}");
         assert!(!hint.contains("No build of store deps"), "{hint}");
+    }
+
+    /// #629 review: every mix of blocked, mountable and own-install stores,
+    /// built and unbuilt, names only moves that succeed when reached, adds
+    /// `--skip-missing-stores` while any unbuilt store remains, and warns
+    /// once about the overlay move's ignored-file deletion.
+    #[test]
+    fn blocked_and_unbuilt_store_mixes_name_only_working_moves() {
+        #[derive(Clone, Copy)]
+        struct MixCase {
+            name: &'static str,
+            backend: &'static str,
+            stores: &'static [(&'static str, &'static str, bool)],
+            files: &'static [&'static str],
+            dirs: &'static [&'static str],
+            next: &'static [&'static str],
+            contains: &'static [&'static str],
+            absent: &'static [&'static str],
+            overlay: usize,
+        }
+        let cases = [
+            MixCase {
+                name: "two blocked unbuilt",
+                backend: "copy",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", false),
+                ],
+                files: &["vendor", "local"],
+                dirs: &[],
+                next: &["reef", "ws", "release", "0123456789abcdef"],
+                contains: &[
+                    "blocks the mount vendor/deps of store deps, which has no build for this lockfile",
+                    "blocks the mount local/tools of store tools, which has no build for this lockfile",
+                    "reef store build deps --repo fedcba9876543210 --rev 01`, and `reef ws move 0123456789abcdef --change @ --skip-missing-stores`.",
+                    "reef store build tools --repo fedcba9876543210 --rev 01`, and `reef ws move 0123456789abcdef --change @ --skip-missing-stores`.",
+                    "(if the repository tracks it, your change will delete it)",
+                ],
+                absent: &["No build of store"],
+                overlay: 0,
+            },
+            MixCase {
+                name: "blocked built beside blocked unbuilt",
+                backend: "copy",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", true),
+                ],
+                files: &["vendor", "local"],
+                dirs: &[],
+                next: &["reef", "ws", "release", "0123456789abcdef"],
+                contains: &[
+                    "blocks the mount vendor/deps of store deps, which has no build for this lockfile",
+                    "reef store build deps --repo fedcba9876543210 --rev 01`, and `reef ws move 0123456789abcdef --change @`.",
+                    "Store tools now has a build for this lockfile, but its mount local/tools is blocked:",
+                    "then run `reef ws move 0123456789abcdef --change @ --skip-missing-stores`.",
+                ],
+                absent: &["No build of store"],
+                overlay: 0,
+            },
+            MixCase {
+                name: "own-install unbuilt beside built mountable",
+                backend: "copy",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", true),
+                ],
+                files: &[],
+                dirs: &["vendor/deps"],
+                next: &[
+                    "reef",
+                    "ws",
+                    "move",
+                    "0123456789abcdef",
+                    "--change",
+                    "@",
+                    "--skip-missing-stores",
+                ],
+                contains: &[
+                    "Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @ --skip-missing-stores` mounts it at local/tools.",
+                ],
+                absent: &["deps", "No build of store", "blocked"],
+                overlay: 0,
+            },
+            MixCase {
+                name: "own-install unbuilt beside blocked built",
+                backend: "copy",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", true),
+                ],
+                files: &["local"],
+                dirs: &["vendor/deps"],
+                next: &["reef", "ws", "release", "0123456789abcdef"],
+                contains: &[
+                    "Store tools now has a build for this lockfile, but its mount local/tools is blocked:",
+                    "then run `reef ws move 0123456789abcdef --change @ --skip-missing-stores`.",
+                ],
+                absent: &["deps", "No build of store"],
+                overlay: 0,
+            },
+            MixCase {
+                name: "own-install built beside built mountable",
+                backend: "copy",
+                stores: &[
+                    ("deps", "vendor/deps", true),
+                    ("tools", "local/tools", true),
+                ],
+                files: &[],
+                dirs: &["vendor/deps"],
+                next: &["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                contains: &[
+                    "Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @` mounts it at local/tools.",
+                ],
+                absent: &["deps", "--skip-missing-stores"],
+                overlay: 0,
+            },
+            MixCase {
+                name: "own-install unbuilt alone",
+                backend: "copy",
+                stores: &[("deps", "vendor/deps", false)],
+                files: &[],
+                dirs: &["vendor/deps"],
+                next: &["reef", "ws", "release", "0123456789abcdef"],
+                contains: &[],
+                absent: &["deps", "No build of store", "blocked", "reef ws move"],
+                overlay: 0,
+            },
+            MixCase {
+                name: "blocked unbuilt alone on overlayfs",
+                backend: "overlayfs",
+                stores: &[("deps", "vendor/deps", false)],
+                files: &["vendor"],
+                dirs: &[],
+                next: &["reef", "ws", "release", "0123456789abcdef"],
+                contains: &[
+                    "blocks the mount vendor/deps of store deps, which has no build for this lockfile",
+                    "reef store build deps --repo fedcba9876543210 --rev 01`, and `reef ws move 0123456789abcdef --change @`.",
+                    "On overlayfs, the move also deletes ignored files (build output, .env): copy out what you need first.",
+                ],
+                absent: &["--skip-missing-stores"],
+                overlay: 1,
+            },
+            MixCase {
+                name: "blocked unbuilt alone on fuse-overlayfs",
+                backend: "fuse-overlayfs",
+                stores: &[("deps", "vendor/deps", false)],
+                files: &["vendor"],
+                dirs: &[],
+                next: &["reef", "ws", "release", "0123456789abcdef"],
+                contains: &[
+                    "blocks the mount vendor/deps of store deps, which has no build for this lockfile",
+                    "On fuse-overlayfs, the move also deletes ignored files (build output, .env): copy out what you need first.",
+                ],
+                absent: &[],
+                overlay: 1,
+            },
+            MixCase {
+                name: "blocked unbuilt beside built mountable on overlayfs",
+                backend: "overlayfs",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", true),
+                ],
+                files: &["vendor"],
+                dirs: &[],
+                next: &["reef", "ws", "release", "0123456789abcdef"],
+                contains: &[
+                    "Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @ --skip-missing-stores` mounts it at local/tools.",
+                    "blocks the mount vendor/deps of store deps, which has no build for this lockfile",
+                    "On overlayfs, the move also deletes ignored files (build output, .env): copy out what you need first.",
+                ],
+                absent: &[],
+                overlay: 1,
+            },
+            MixCase {
+                name: "blocked unbuilt beside unblocked unbuilt on overlayfs",
+                backend: "overlayfs",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", false),
+                ],
+                files: &["vendor"],
+                dirs: &[],
+                next: &[
+                    "reef",
+                    "store",
+                    "build",
+                    "tools",
+                    "--repo",
+                    "fedcba9876543210",
+                    "--rev",
+                    "beef",
+                ],
+                contains: &[
+                    "No build of store tools for this lockfile, so local/tools is not mounted",
+                    "reef ws move 0123456789abcdef --change @ --skip-missing-stores",
+                    "reef store build deps --repo fedcba9876543210 --rev 01`, and `reef ws move 0123456789abcdef --change @ --skip-missing-stores`.",
+                    "On overlayfs, the move also deletes ignored files (build output, .env): copy out what you need first.",
+                ],
+                absent: &["No build of store deps"],
+                overlay: 1,
+            },
+            MixCase {
+                name: "unblocked unbuilt beside own-install unbuilt",
+                backend: "copy",
+                stores: &[
+                    ("deps", "vendor/deps", false),
+                    ("tools", "local/tools", false),
+                ],
+                files: &[],
+                dirs: &["vendor/deps"],
+                next: &[
+                    "reef",
+                    "store",
+                    "build",
+                    "tools",
+                    "--repo",
+                    "fedcba9876543210",
+                    "--rev",
+                    "beef",
+                ],
+                contains: &[
+                    "No build of store tools for this lockfile, so local/tools is not mounted",
+                    "`reef ws move 0123456789abcdef --change @ --skip-missing-stores`",
+                ],
+                absent: &["deps", "No build of store deps"],
+                overlay: 0,
+            },
+        ];
+        for case in cases {
+            let temp = tempfile::tempdir().unwrap();
+            for file in case.files {
+                std::fs::write(temp.path().join(file), "not a directory").unwrap();
+            }
+            for dir in case.dirs {
+                std::fs::create_dir_all(temp.path().join(dir)).unwrap();
+            }
+            let mut ws = stepped(v1::ChangeStep::Work, v1::LifecycleState::Draft, false);
+            ws.path = temp.path().display().to_string();
+            ws.backend = case.backend.into();
+            ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+            ws.missing_stores = case
+                .stores
+                .iter()
+                .map(|(name, mount, built)| MissingStore {
+                    name: (*name).into(),
+                    lockfile_hash: if *name == "deps" {
+                        "ab".into()
+                    } else {
+                        "cd".into()
+                    },
+                    mount: (*mount).into(),
+                    commit_id: if *name == "deps" {
+                        "c0ffee".into()
+                    } else {
+                        "beef".into()
+                    },
+                    built: *built,
+                })
+                .collect();
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            let next: Vec<&str> = next.iter().map(String::as_str).collect();
+            assert_eq!(next, case.next, "{}: {hint}", case.name);
+            for expected in case.contains {
+                assert!(
+                    hint.contains(expected),
+                    "{}: missing {expected:?}: {hint}",
+                    case.name
+                );
+            }
+            for unexpected in case.absent {
+                assert!(
+                    !hint.contains(unexpected),
+                    "{}: unexpected {unexpected:?}: {hint}",
+                    case.name
+                );
+            }
+            assert_eq!(
+                hint.matches("ignored files").count(),
+                case.overlay,
+                "{}: {hint}",
+                case.name
+            );
+        }
     }
 
     /// #623 review: an unbuilt store whose agent's own copy sits at its

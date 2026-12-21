@@ -1945,7 +1945,7 @@ async fn here_blocked_unbuilt_store_advises_a_build_that_works_after_removal() {
     let path = PathBuf::from(ws["path"].as_str().unwrap());
     let blocking = path.join("vendor").display().to_string();
     let blocked = format!(
-        "{blocking} is a file or a symlink, not a directory, and blocks the mount vendor/deps of store deps, which has no build for this lockfile. Remove {blocking}, then run `reef ws snapshot`, `reef store build deps --repo {} --rev {change_id}`, and `reef ws move {id} --change @`.",
+        "{blocking} is a file or a symlink, not a directory, and blocks the mount vendor/deps of store deps, which has no build for this lockfile. Move or remove {blocking} (if the repository tracks it, your change will delete it), then run `reef ws snapshot`, `reef store build deps --repo {} --rev {change_id}`, and `reef ws move {id} --change @`.",
         repo.id
     );
 
@@ -1992,6 +1992,111 @@ async fn here_blocked_unbuilt_store_advises_a_build_that_works_after_removal() {
     assert!(!hint.contains("No build of store"), "{hint}");
     assert!(!hint.contains("is blocked"), "{hint}");
     assert!(!hint.contains("reef store build"), "{hint}");
+}
+
+/// #629 review: with `deps` unbuilt and blocked by a tracked file beside
+/// `tools` built and mountable, `next` is a move with
+/// `--skip-missing-stores`; following it mounts `tools`, and the next
+/// `reef here` gives the step's own command instead of looping on a move
+/// the daemon refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_blocked_unbuilt_beside_built_mounts_and_stops() {
+    let (daemon, repo) = with_repo().await;
+    let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"local/tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n";
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", spec),
+            ("deps.lock", "v1\n"),
+            ("tools.lock", "v1\n"),
+            ("vendor", "not a directory\n"),
+        ],
+    )
+    .await;
+
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    let id = ws["id"].as_str().unwrap();
+    let change_id = ws["change_id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "tools", "--repo", &repo.id],
+        )
+        .await,
+    );
+    let blocking = path.join("vendor").display().to_string();
+    let blocked = format!(
+        "{blocking} is a file or a symlink, not a directory, and blocks the mount vendor/deps of store deps, which has no build for this lockfile. Move or remove {blocking} (if the repository tracks it, your change will delete it), then run `reef ws snapshot`, `reef store build deps --repo {} --rev {change_id}`, and `reef ws move {id} --change @`.",
+        repo.id
+    );
+
+    let mut rounds = 0;
+    let mut final_here = Value::Null;
+    loop {
+        rounds += 1;
+        assert!(
+            rounds <= 3,
+            "reef here still gives a move after {rounds} rounds: {final_here}"
+        );
+        let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+        let hint = here["hint"].as_str().unwrap();
+        let next: Vec<String> = here["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|word| word.as_str().unwrap().to_owned())
+            .collect();
+        let next_refs: Vec<&str> = next.iter().map(String::as_str).collect();
+        if rounds == 1 {
+            assert_eq!(
+                next_refs,
+                [
+                    "reef",
+                    "ws",
+                    "move",
+                    id,
+                    "--change",
+                    "@",
+                    "--skip-missing-stores"
+                ],
+                "{here}"
+            );
+            assert!(
+                hint.contains(&format!(
+                    "Store tools now has a build for this lockfile; `reef ws move {id} --change @ --skip-missing-stores` mounts it at local/tools."
+                )),
+                "{hint}"
+            );
+            assert!(hint.contains(&blocked), "{hint}");
+        }
+        if next_refs == ["reef", "ws", "release", id] {
+            final_here = here;
+            break;
+        }
+        json(&run(reef_at(&daemon, &path), &words(&next[1..])).await);
+    }
+    assert_eq!(rounds, 2, "{final_here}");
+    let here = final_here;
+    assert_eq!(
+        here["next"],
+        serde_json::json!(["reef", "ws", "release", id]),
+        "{here}"
+    );
+    assert!(
+        here["stores"].as_array().unwrap().iter().any(|store| {
+            store["name"] == "tools" && store["mount"] == "local/tools" && store["verified"] == true
+        }),
+        "{here}"
+    );
+    assert!(path.join("local/tools").is_dir(), "{here}");
+    let missing = here["missing_stores"].as_array().unwrap();
+    assert_eq!(missing.len(), 1, "{here}");
+    assert_eq!(missing[0]["name"], "deps", "{here}");
+    assert_eq!(missing[0]["built"], false, "{here}");
+    let hint = here["hint"].as_str().unwrap();
+    assert!(hint.contains(&blocked), "{hint}");
 }
 
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
