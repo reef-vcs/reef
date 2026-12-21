@@ -24,8 +24,10 @@
 //!    `MissingStores::Skip`, a store whose mount the commit's tree blocks
 //!    (`StoreError::MountBlocked` or `StoreError::MountExists`) is left out
 //!    and recorded as missing with `built: true`, while the other stores
-//!    stay mounted; with `MissingStores::Fail`, or any other mount failure,
-//!    every mount is taken out again and the create fails (#639).
+//!    stay mounted; a store build's scratch create (which sets
+//!    `CreateSpec::skip_store`) still fails on one, and with
+//!    `MissingStores::Fail` or any other mount failure, every mount is
+//!    taken out again and the create fails (#639).
 //! 5. (repository thread) `Repo::create_workspace_with`, the working copy
 //!    loaded with the watcher's jj settings.
 //! 6. (blocking) Seed the working copy's `tree_state` from the base's, or
@@ -323,9 +325,11 @@ impl Manager {
     /// mounted before any failure is judged, so it is the one owner that
     /// unmounts them. With `MissingStores::Skip`, a store whose mount the
     /// commit's tree blocks is left out, logged with its own error, and
-    /// recorded in `plan.missing` with `built: true`; any other mount
-    /// failure still fails the create. Returns the lock, which the create
-    /// holds until its row is written, so GC sees the new entry use them.
+    /// recorded in `plan.missing` with `built: true`, except in a store
+    /// build's scratch create (when `spec.skip_store` is set), which still
+    /// fails on one; any other mount failure still fails the create.
+    /// Returns the lock, which the create holds until its row is written,
+    /// so GC sees the new entry use them.
     async fn mount_planned(
         &self,
         resolved: &ResolvedStart,
@@ -354,9 +358,17 @@ impl Manager {
         };
         let outcomes = undo.or_undo(outcomes).await?;
         undo.mount_stores(Arc::clone(&self.stores), outcomes.mounted.clone());
+        // Only a store build sets `skip_store`; its sealed result is shared
+        // by every workspace with the lockfile, so its scratch create must
+        // still fail on a blocked store rather than seal without it. A
+        // sibling with no build is still left out by `plan_stores`.
+        let build_scratch = spec.skip_store.is_some();
         for (target, error) in outcomes.failed {
-            if spec.missing_stores == MissingStores::Skip && error.blocked_by_tree() {
-                tracing::error!(
+            if spec.missing_stores == MissingStores::Skip
+                && !build_scratch
+                && error.blocked_by_tree()
+            {
+                tracing::warn!(
                     workspace_id = %undo.id,
                     store = %target.key.name,
                     mount = %target.mount,

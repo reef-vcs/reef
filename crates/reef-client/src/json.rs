@@ -1109,8 +1109,9 @@ pub struct Created {
     /// when the request named a start (R1.31).
     pub start: Option<String>,
     /// The declared shared stores it was created without: having no build
-    /// for their lockfile, or a build whose mount a file or symlink in the
-    /// tree blocks; `attention` is then `store-missing`.
+    /// for their lockfile, or a build whose mount the tree blocks with a
+    /// file or symlink at or above the mount path or a directory at it;
+    /// `attention` is then `store-missing`.
     pub missing_stores: Vec<MissingStore>,
     /// What to do about them; `None` when none is missing.
     pub hint: Option<String>,
@@ -1152,8 +1153,9 @@ impl From<&v1::MissingStore> for MissingStore {
 /// repository `repo_id` lacks, and the `reef store build` argv for the
 /// first that has no build (empty when every one has a build); `None` when
 /// `stores` is empty. An unbuilt store is told to build; a built store left
-/// out has a file or symlink in the tree at or above its mount path, and,
-/// once that is moved or removed, the named move mounts it (with
+/// out has its mount path blocked by a file or symlink at or above it or a
+/// directory at it, and once the blocking file or symlink or the whole
+/// directory is removed, the named move mounts it (with
 /// `--skip-missing-stores` when an unbuilt store is also missing).
 pub fn missing_stores_advice(
     stores: &[MissingStore],
@@ -1185,8 +1187,8 @@ pub fn missing_stores_advice(
     };
     for store in built {
         sentences.push(format!(
-            "Store {} has a build for this lockfile, but a file or symlink in the tree is at or above its mount path {}: move or remove it, then `reef ws move {workspace_id} --change @{skip}` mounts it.",
-            store.name, store.mount,
+            "Store {} has a build for this lockfile, but its mount path {} is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at {} (even when empty), then `reef ws move {workspace_id} --change @{skip}` mounts it.",
+            store.name, store.mount, store.mount,
         ));
     }
     let next = unbuilt.first().map_or_else(Vec::new, |first| {
@@ -5196,7 +5198,7 @@ mod tests {
         let (hint, next) = missing_stores_advice(&stores, "ws", "repo").unwrap();
         assert_eq!(
             hint,
-            "Store deps has a build for this lockfile, but a file or symlink in the tree is at or above its mount path vendor/deps: move or remove it, then `reef ws move ws --change @` mounts it."
+            "Store deps has a build for this lockfile, but its mount path vendor/deps is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/deps (even when empty), then `reef ws move ws --change @` mounts it."
         );
         assert!(next.is_empty(), "{next:?}");
     }
@@ -5210,7 +5212,7 @@ mod tests {
         let (hint, next) = missing_stores_advice(&stores, "ws", "repo").unwrap();
         assert_eq!(
             hint,
-            "No build of store deps for this lockfile, so vendor/deps is not mounted: install the dependencies in the workspace, or build the store and, with nothing at that path, mount it with `reef ws move ws --change @`. Store tools has a build for this lockfile, but a file or symlink in the tree is at or above its mount path vendor/tools: move or remove it, then `reef ws move ws --change @ --skip-missing-stores` mounts it."
+            "No build of store deps for this lockfile, so vendor/deps is not mounted: install the dependencies in the workspace, or build the store and, with nothing at that path, mount it with `reef ws move ws --change @`. Store tools has a build for this lockfile, but its mount path vendor/tools is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/tools (even when empty), then `reef ws move ws --change @ --skip-missing-stores` mounts it."
         );
         assert_eq!(
             next,

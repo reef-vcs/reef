@@ -184,12 +184,12 @@ pub(crate) struct CreateTarget {
     #[arg(long, value_name = "DIR")]
     pub(crate) path: Option<PathBuf>,
     /// Create the workspace even if a shared store it declares is not
-    /// built: the default, so this changes nothing. Hidden; accepted so
+    /// mounted: the default, so this changes nothing. Hidden; accepted so
     /// scripts that pass it keep working.
     #[arg(long, hide = true)]
     pub(crate) skip_missing_stores: bool,
-    /// Fail if a shared store it declares is not built [default: create the
-    /// workspace without it, marked `store-missing`].
+    /// Fail if a shared store it declares is not mounted [default: create
+    /// the workspace without it, marked `store-missing`].
     #[arg(long, conflicts_with = "skip_missing_stores")]
     pub(crate) require_stores: bool,
 }

@@ -269,7 +269,8 @@ enum Attention {
   ATTENTION_FINAL_SNAPSHOT_FAILED = 3;
   // Its lockfile no longer matches a mounted shared store.
   ATTENTION_STORE_HASH_MISMATCH = 4;
-  // A shared store it declares had no sealed build and was left out.
+  // A shared store it declares is not mounted: it had no sealed build, or
+  // a create left it out because the commit's tree blocks its mount.
   ATTENTION_STORE_MISSING = 5;
   // Its file watch could not be attached.
   ATTENTION_WATCH_FAILED = 6;
@@ -334,16 +335,19 @@ enum LeaseEndReason {
 // What to do about a shared store `reef.toml` declares that has no sealed
 // build for the lockfile's hash (R1.20); for CreateWorkspace, also one whose
 // mount the commit's tree blocks with a file or symlink at or above its
-// mount path (#639).
+// mount path or a directory at it (#639).
 enum MissingStores {
   // MISSING_STORES_SKIP for CreateWorkspace (#279), MISSING_STORES_FAIL for
   // MoveWorkspace.
   MISSING_STORES_UNSPECIFIED = 0;
-  // Fail with UNAVAILABLE, naming the `reef store build` to run (for a
-  // create, also any mount failure, including one the tree blocks).
+  // Fail with UNAVAILABLE, naming the `reef store build` to run, when the
+  // store has no build. A create also fails on any mount failure: a mount
+  // the tree blocks is a conflict naming no build, and an I/O failure keeps
+  // its own error status.
   MISSING_STORES_FAIL = 1;
-  // Go on without a store that has no build or, at a create, whose mount the
-  // tree blocks, with ATTENTION_STORE_MISSING.
+  // Go on without a store that has no build or, at a create other than a
+  // store build's scratch create, whose mount the tree blocks, with
+  // ATTENTION_STORE_MISSING.
   MISSING_STORES_SKIP = 2;
 }
 
@@ -747,9 +751,10 @@ message MissingStore {
   // the `--rev` of the `reef store build` that builds it.
   string commit_id = 4;
   // A sealed build of it exists now (#602), so a move can mount it where
-  // nothing is at `mount`; true in CreateWorkspaceResponse when the tree's
-  // file or symlink at or above `mount` made a create leave it out (#639),
-  // false when it was left out for want of a build.
+  // nothing is at `mount`; true in CreateWorkspaceResponse when a create
+  // left it out because the tree put a file or symlink at or above `mount`
+  // or a directory at it (#639), false when it was left out for want of a
+  // build.
   bool built = 5;
 }
 
@@ -864,7 +869,8 @@ message CreateWorkspaceResponse {
   // exists. Empty when the request named a start.
   string start = 6;
   // The declared shared stores it was created without: having no sealed
-  // build, or a built store whose mount the commit's tree blocks (the
+  // build, or a built store whose mount the commit's tree blocks with a file
+  // or symlink at or above its mount path or a directory at it (the
   // workspace's ATTENTION_STORE_MISSING); empty when every one is mounted.
   repeated MissingStore missing_stores = 7;
 }

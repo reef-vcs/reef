@@ -1702,7 +1702,7 @@ async fn create_skips_a_built_store_its_tree_blocks() {
     let id = ws["id"].as_str().unwrap();
     let path = PathBuf::from(ws["path"].as_str().unwrap());
     let hint = format!(
-        "Store deps has a build for this lockfile, but a file or symlink in the tree is at or above its mount path vendor/deps: move or remove it, then `reef ws move {id} --change @` mounts it."
+        "Store deps has a build for this lockfile, but its mount path vendor/deps is blocked: a file or symlink is at or above it, or a directory is at it. Remove the blocking file or symlink, or the whole directory at vendor/deps (even when empty), then `reef ws move {id} --change @` mounts it."
     );
     assert_eq!(ws["hint"], hint.as_str(), "{ws}");
     let note = stderr(&output);

@@ -1555,6 +1555,7 @@ async fn create_fails_and_leaves_the_stores_intact_when_one_is_blocked() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
     assert!(error.to_string().contains("is not a directory"), "{error}");
+    assert!(!path.exists(), "the failed create's directory is gone");
     assert!(
         std::fs::symlink_metadata(path.join("node_modules")).is_err(),
         "no store is at the mount path after the failed create"
@@ -1671,10 +1672,13 @@ async fn create_skips_a_store_when_a_tracked_file_is_at_its_mount_path() {
     assert_eq!(std::fs::read_to_string(&blocking).unwrap(), "blocked\n");
 }
 
-// #639: a mount failure that is not the tree's still fails a create with
-// SKIP, unmounts the store that mounted, and leaves no active row. A mount
-// path component longer than any filesystem's name limit fails the mount
-// with an I/O error on both the symlink and bind tiers.
+// #639: a mount failure that is not one the hint names still fails a create
+// with SKIP, unmounts the store that mounted, and leaves no active row. A
+// mount path component longer than any filesystem's name limit fails the
+// mount with an I/O error on both the symlink and bind tiers. (On the
+// symlink tier the failed create's tear-down removes a leaked link too, so
+// this is a characterization test, not a proof that the mounted store was
+// unmounted first.)
 #[tokio::test(flavor = "multi_thread")]
 async fn create_with_skip_still_fails_when_a_mount_fails_for_another_reason() {
     let (daemon, repo) = two_store_fixture().await;
@@ -1699,6 +1703,7 @@ async fn create_with_skip_still_fails_when_a_mount_fails_for_another_reason() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(!path.exists(), "the failed create's directory is gone");
     assert!(
         std::fs::symlink_metadata(path.join("node_modules")).is_err(),
         "the store that mounted is taken out"

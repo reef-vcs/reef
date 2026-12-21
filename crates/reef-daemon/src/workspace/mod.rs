@@ -232,7 +232,8 @@ pub enum MissingStores {
     Fail,
     /// Create the workspace without the store, marked `store-missing`; a
     /// store left out because the tree blocks its mount is still reported
-    /// with `built: true`.
+    /// with `built: true`. A store build's scratch create (`skip_store`
+    /// set) still fails on a blocked store.
     Skip,
 }
 
@@ -297,7 +298,9 @@ pub struct CreateSpec {
     /// What to do about a store with no sealed build (R1.20).
     pub missing_stores: MissingStores,
     /// A store left out without counting as missing: the one a store
-    /// build's scratch workspace is building (R1.20).
+    /// build's scratch workspace is building (R1.20). Only a store build
+    /// sets it; its scratch create still fails on a blocked store, since
+    /// the sealed result is shared by every workspace with the lockfile.
     pub skip_store: Option<String>,
     /// The operations' `reef.agent`; `None` for `owner` (R2.03).
     pub agent: Option<String>,

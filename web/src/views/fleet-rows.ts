@@ -27,7 +27,7 @@ export const ATTENTION_MEANINGS: Partial<Record<Attention, string>> = {
   [Attention.STALE_RECOVERED]: "its working copy was stale and was recovered",
   [Attention.FINAL_SNAPSHOT_FAILED]: "the final snapshot before a release failed; it was kept",
   [Attention.STORE_HASH_MISMATCH]: "its lockfile no longer matches a mounted shared store",
-  [Attention.STORE_MISSING]: "a shared store it declares had no sealed build",
+  [Attention.STORE_MISSING]: "a shared store it declares is not mounted",
   [Attention.WATCH_FAILED]: "its file watch could not be attached",
   [Attention.UPPER_MISSING]: "its overlay's upper directory is gone",
   [Attention.MOUNT_FAILED]: "its overlay could not be mounted",

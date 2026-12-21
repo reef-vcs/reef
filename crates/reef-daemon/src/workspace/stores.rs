@@ -239,8 +239,9 @@ impl Manager {
     /// a move mounts: each needs a sealed store, else
     /// [`StoreError::Missing`] unless `rules.missing` is `Skip`.
     /// `rules.skip` (a store build's own store) is left out without
-    /// counting as missing. A create may later leave out a planned store
-    /// whose mount the tree blocks, with `built: true` (#639).
+    /// counting as missing. A create other than a store build's scratch
+    /// create may later leave out a planned store whose mount the tree
+    /// blocks, with `built: true` (#639).
     pub(super) fn plan_stores(
         &self,
         targets: &[StoreTarget],
@@ -383,8 +384,9 @@ impl Manager {
     /// A store whose mount path is one of `own` (the workspace's own
     /// files, which a move found there) and still holds something is left
     /// out without counting as failed. A create decides which failures to
-    /// keep (`StoreError::blocked_by_tree` under `MissingStores::Skip`) and
-    /// a move keeps every one, each logging its own error.
+    /// keep (`StoreError::blocked_by_tree` under `MissingStores::Skip`,
+    /// except a store build's scratch create) and a move keeps every one,
+    /// each logging its own error.
     pub(super) async fn mount_stores_each(
         &self,
         plan: &[StoreTarget],

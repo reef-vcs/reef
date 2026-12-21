@@ -676,7 +676,8 @@ async fn store_mount_under_a_symlinked_ancestor_is_refused_end_to_end() {
         "the store is not mounted"
     );
     assert_eq!(snapshot_dir(&canary), before);
-    // MISSING_STORES_FAIL still refuses the create.
+    // MISSING_STORES_FAIL still refuses the create, leaving no directory.
+    let before_refused = f.workspace_dirs();
     let error = f
         .daemon
         .client
@@ -693,6 +694,11 @@ async fn store_mount_under_a_symlinked_ancestor_is_refused_end_to_end() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
+    assert_eq!(
+        f.workspace_dirs(),
+        before_refused,
+        "the refused create leaves no directory"
+    );
     assert_eq!(snapshot_dir(&canary), before);
 }
 
