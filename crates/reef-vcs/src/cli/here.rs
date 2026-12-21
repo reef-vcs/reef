@@ -2035,7 +2035,7 @@ mod tests {
 
     /// A `store-missing` workspace at `work` with one built store `deps`,
     /// mounted at `vendor/deps`, whose directory is `temp`.
-    fn blocked_workspace(temp: &std::path::Path, backend: &str) -> Workspace {
+    fn blocked_workspace(temp: &Path, backend: &str) -> Workspace {
         use v1::{ChangeStep as Step, LifecycleState as State};
         let mut ws = stepped(Step::Work, State::Draft, false);
         ws.path = temp.display().to_string();

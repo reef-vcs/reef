@@ -1572,7 +1572,7 @@ async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
             ("reef.toml", spec),
             ("deps.lock", "v1\n"),
             ("tools.lock", "v1\n"),
-            ("vendor", "not a directory\n"),
+            (".gitignore", "vendor\n"),
         ],
     )
     .await;
@@ -1590,6 +1590,10 @@ async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
             .await,
         );
     }
+    // The store build mounts a scratch workspace from the repository, so
+    // the blocking file is written into the workspace after both builds.
+    // Ignored, it leaves the workspace change on its work step.
+    std::fs::write(path.join("vendor"), "not a directory\n").unwrap();
 
     let blocking = path.join("vendor").display().to_string();
     let blocked = format!(
