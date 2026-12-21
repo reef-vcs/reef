@@ -1920,6 +1920,80 @@ async fn create_skips_mixed_stores_and_the_hint_mounts_both() {
     );
 }
 
+/// #629: an unbuilt store whose mount has a tracked blocking file never
+/// makes its build `next`; the hint names the blocking path and the steps
+/// that work once it is gone, and following them literally leaves the
+/// store built and mounted.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_blocked_unbuilt_store_advises_a_build_that_works_after_removal() {
+    let (daemon, repo) = with_repo().await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &spec),
+            ("deps.lock", "v1\n"),
+            ("vendor", "not a directory\n"),
+        ],
+    )
+    .await;
+
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    assert_eq!(ws["attention"], "store-missing");
+    let id = ws["id"].as_str().unwrap();
+    let change_id = ws["change_id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    let blocking = path.join("vendor").display().to_string();
+    let blocked = format!(
+        "{blocking} is a file or a symlink, not a directory, and blocks the mount vendor/deps of store deps, which has no build for this lockfile. Remove {blocking}, then run `reef ws snapshot`, `reef store build deps --repo {} --rev {change_id}`, and `reef ws move {id} --change @`.",
+        repo.id
+    );
+
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let hint = here["hint"].as_str().unwrap();
+    assert_eq!(
+        here["next"],
+        serde_json::json!(["reef", "ws", "release", id]),
+        "{here}"
+    );
+    assert!(hint.ends_with(&blocked), "{hint}");
+
+    let commands: Vec<&str> = hint
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|part| part.starts_with("reef "))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "reef ws snapshot".to_owned(),
+            format!("reef store build deps --repo {} --rev {change_id}", repo.id),
+            format!("reef ws move {id} --change @"),
+        ],
+        "{hint}"
+    );
+    std::fs::remove_file(path.join("vendor")).unwrap();
+    for command in commands {
+        let argv: Vec<&str> = command.split_whitespace().skip(1).collect();
+        json(&run(reef_at(&daemon, &path), &argv).await);
+    }
+
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert!(here.get("missing_stores").is_none(), "{here}");
+    assert!(
+        here["stores"].as_array().unwrap().iter().any(|store| {
+            store["name"] == "deps" && store["mount"] == "vendor/deps" && store["verified"] == true
+        }),
+        "{here}"
+    );
+    assert!(path.join("vendor/deps").is_dir(), "{here}");
+    let hint = here["hint"].as_str().unwrap();
+    assert!(!hint.contains("No build of store"), "{hint}");
+    assert!(!hint.contains("is blocked"), "{hint}");
+    assert!(!hint.contains("reef store build"), "{hint}");
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets

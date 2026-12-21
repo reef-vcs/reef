@@ -2197,15 +2197,54 @@ mod tests {
         assert!(!hint.contains("tools"), "{hint}");
     }
 
-    /// #623: an unbuilt store keeps its build advice even when an ancestor
-    /// of its mount is a file; the blocked-mount advice comes once it is
-    /// built.
+    /// The blocked-unbuilt sentence for store `name` at `mount` in the
+    /// `blocked_workspace` fixture, blocked by `path`.
+    fn blocked_unbuilt_sentence(name: &str, mount: &str, path: &str) -> String {
+        format!(
+            "{path} is a file or a symlink, not a directory, and blocks the mount {mount} of store {name}, which has no build for this lockfile. Remove {path}, then run `reef ws snapshot`, `reef store build {name} --repo fedcba9876543210 --rev 01`, and `reef ws move 0123456789abcdef --change @`."
+        )
+    }
+
+    /// #629: an unbuilt store under a file ancestor cannot be built from
+    /// its commit (a tracked blocker stays there), so the build is never
+    /// `next`; the blocking path comes first and the steps that work once
+    /// it is gone follow.
     #[test]
-    fn an_unbuilt_store_keeps_its_build_advice_when_its_mount_is_blocked() {
+    fn a_blocked_unbuilt_store_names_the_blocking_path_first_and_does_not_build_next() {
         let temp = tempfile::tempdir().unwrap();
         let mut ws = blocked_workspace(temp.path(), "copy");
         ws.missing_stores[0].built = false;
         std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking);
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "release", "0123456789abcdef"],
+            "{hint}"
+        );
+        assert!(hint.ends_with(&sentence), "{hint}");
+        assert!(!hint.contains("No build of store deps"), "{hint}");
+    }
+
+    /// #629: a blocked unbuilt store beside an unblocked unbuilt one keeps
+    /// today's build advice as the lead for the unblocked store alone; the
+    /// blocked store's sentence follows.
+    #[test]
+    fn a_blocked_unbuilt_store_follows_the_build_of_an_unblocked_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores[0].built = false;
+        ws.missing_stores.push(MissingStore {
+            name: "tools".into(),
+            lockfile_hash: "cd".into(),
+            mount: "local/tools".into(),
+            commit_id: "beef".into(),
+            built: false,
+        });
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking);
         let (hint, next) = advise_with_disk(&ws, false, false, None);
         assert_eq!(
             next,
@@ -2213,20 +2252,51 @@ mod tests {
                 "reef",
                 "store",
                 "build",
-                "deps",
+                "tools",
                 "--repo",
                 "fedcba9876543210",
                 "--rev",
-                "c0ffee"
+                "beef"
             ],
             "{hint}"
         );
-        assert!(
-            hint.starts_with(
-                "No build of store deps for this lockfile, so vendor/deps is not mounted"
-            ),
+        let build = hint
+            .find("No build of store tools for this lockfile, so local/tools is not mounted")
+            .unwrap_or_else(|| panic!("{hint}"));
+        let blocked = hint.find(&sentence).unwrap_or_else(|| panic!("{hint}"));
+        assert!(build < blocked, "{hint}");
+        assert!(!hint.contains("No build of store deps"), "{hint}");
+        assert!(!hint.contains("No build of stores deps, tools"), "{hint}");
+    }
+
+    /// #629: a blocked unbuilt store beside a built mountable one leaves
+    /// #627's move advice for the built store as the lead; the blocked
+    /// unbuilt store's sentence follows.
+    #[test]
+    fn a_blocked_unbuilt_store_follows_the_move_of_a_built_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = blocked_workspace(temp.path(), "copy");
+        ws.missing_stores[0].built = false;
+        ws.missing_stores.push(MissingStore {
+            name: "tools".into(),
+            lockfile_hash: "cd".into(),
+            mount: "local/tools".into(),
+            commit_id: "c0ffee".into(),
+            built: true,
+        });
+        std::fs::write(temp.path().join("vendor"), "not a directory").unwrap();
+        let blocking = temp.path().join("vendor").display().to_string();
+        let sentence = blocked_unbuilt_sentence("deps", "vendor/deps", &blocking);
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
             "{hint}"
         );
+        let build = hint.find("Store tools now has a build for this lockfile; `reef ws move 0123456789abcdef --change @` mounts it at local/tools.").unwrap_or_else(|| panic!("{hint}"));
+        let blocked = hint.find(&sentence).unwrap_or_else(|| panic!("{hint}"));
+        assert!(build < blocked, "{hint}");
+        assert!(!hint.contains("No build of store deps"), "{hint}");
     }
 
     /// #623 review: an unbuilt store whose agent's own copy sits at its
