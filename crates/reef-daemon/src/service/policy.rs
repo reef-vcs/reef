@@ -1335,7 +1335,7 @@ async fn evaluate_stack(
     };
     if !request.skip_snapshot {
         let needed = uses_working_copy(state, &target, vec![revision.clone()]).await?;
-        snapshot_first(state, &target, needed, Instant::now(), agent.clone()).await?;
+        snapshot_first(state, &target, needed, Instant::now(), agent.clone(), None).await?;
     }
     let destination = match request.policy_revision.trim() {
         "" => {
@@ -1430,7 +1430,7 @@ impl PolicyService for PolicyHandler {
                 texts.push(policy_revision.clone());
             }
             let needed = uses_working_copy(state, &target, texts).await?;
-            snapshot_first(state, &target, needed, Instant::now(), agent).await?;
+            snapshot_first(state, &target, needed, Instant::now(), agent, None).await?;
         }
         // The landing preview below writes objects through `head`'s store;
         // GC, which replaces the store, waits for it (#289).

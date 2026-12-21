@@ -58,7 +58,7 @@ impl LandingService for LandingHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn land_change(
         &self,
-        request: Request<LandChangeRequest>,
+        mut request: Request<LandChangeRequest>,
     ) -> Result<Response<LandChangeResponse>, Status> {
         let arrived = Instant::now();
         let agent = super::caller_of(&request)?;
@@ -66,6 +66,7 @@ impl LandingService for LandingHandler {
             .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
         let page = super::page_of(&request);
         let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         crate::web::rules::check_land(web, &request).map_err(status)?;
         let state = &self.state;
@@ -77,7 +78,7 @@ impl LandingService for LandingHandler {
         let mut snapshot = None;
         if !request.skip_snapshot && !request.revision.trim().is_empty() {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone())
+            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone(), slot.clone())
                 .await?
                 .operation;
         }
@@ -99,6 +100,7 @@ impl LandingService for LandingHandler {
                 device,
                 person_waits: false,
             },
+            slot,
         )
         .await
         .map_err(status)?;

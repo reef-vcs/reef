@@ -36,7 +36,6 @@ use crate::model::{
     Attention, LeaseId, LeaseRecord, ReclaimReason, RepoId, Timestamp, WorkspaceId,
     WorkspaceRecord, WorkspaceState,
 };
-use crate::remote::tokens::Use;
 use crate::snapshot::{SnapshotKind, index};
 use crate::workspace::{CreateSpec, ManagerError, MissingStores, ReleaseSpec, Start};
 
@@ -449,6 +448,7 @@ impl WorkspacesService {
                 super::backpressure::Operation::Create,
                 arrived,
                 agent.clone(),
+                None,
             )
             .await?;
         }
@@ -600,7 +600,7 @@ impl WorkspaceService for WorkspacesService {
         mut request: Request<CreateWorkspaceRequest>,
     ) -> Result<Response<CreateWorkspaceResponse>, Status> {
         let agent = super::caller_of(&request)?;
-        let slot = request.extensions_mut().remove::<Use>();
+        let slot = super::take_slot(&mut request);
         let abandoned = CancellationToken::new();
         let _cancel_when_dropped = abandoned.clone().drop_guard();
         let (reply, created) = oneshot::channel();
@@ -708,8 +708,15 @@ impl WorkspaceService for WorkspacesService {
         // last snapshot's answer, whose health fields say what is wrong.
         let synced = if request.sync_first && !request.snapshot_first {
             let target = super::reading::target(&self.state, "", &record.id.as_hex())?;
-            match super::reading::snapshot_first(&self.state, &target, true, arrived, agent.clone())
-                .await
+            match super::reading::snapshot_first(
+                &self.state,
+                &target,
+                true,
+                arrived,
+                agent.clone(),
+                None,
+            )
+            .await
             {
                 Ok(taken) => taken.operation,
                 Err(error) => {
@@ -1012,6 +1019,7 @@ impl WorkspaceService for WorkspacesService {
                 super::backpressure::Operation::Move,
                 arrived,
                 agent.clone(),
+                None,
             )
             .await?
         } else {

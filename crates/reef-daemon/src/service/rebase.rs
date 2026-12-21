@@ -35,10 +35,11 @@ const MAX_CONFLICT_PATHS: usize = 20;
 /// Serves `RebaseChange`.
 pub(super) async fn rebase_change(
     state: &Arc<AppState>,
-    request: Request<RebaseChangeRequest>,
+    mut request: Request<RebaseChangeRequest>,
 ) -> Result<Response<RebaseChangeResponse>, Status> {
     let agent = super::caller_of(&request)?;
     let remote_caller = super::remote_of(&request).is_some();
+    let slot = super::take_slot(&mut request);
     let request = request.into_inner();
     let target = target(state, &request.repo, &request.workspace)?;
     if request.revision.trim().is_empty() {
@@ -83,8 +84,15 @@ pub(super) async fn rebase_change(
         transitions: Vec::new(),
         description: String::new(),
     };
-    let (rewritten, operation) =
-        write_change(state, &target, agent.clone(), write, OperationKind::Rebase).await?;
+    let (rewritten, operation) = write_change(
+        state,
+        &target,
+        agent.clone(),
+        slot,
+        write,
+        OperationKind::Rebase,
+    )
+    .await?;
     let workspace_id = target.workspace.as_ref().map(|record| record.id.as_hex());
     let owner = target
         .workspace

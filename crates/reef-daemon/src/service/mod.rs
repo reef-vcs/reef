@@ -173,6 +173,16 @@ pub(crate) fn web_of<T>(request: &tonic::Request<T>) -> Option<&crate::web::Call
     request.extensions().get::<crate::web::Caller>()
 }
 
+/// Takes the request's remote token slot out of its extensions, for a
+/// handler whose work outlives the response (#592, #614): the work holds
+/// the slot until it ends, so a reset request keeps counting against the
+/// token. `None` for a local or web request, which holds no token slot.
+pub(crate) fn take_slot<T>(request: &mut tonic::Request<T>) -> Option<crate::remote::tokens::Use> {
+    request
+        .extensions_mut()
+        .remove::<crate::remote::tokens::Use>()
+}
+
 /// The operation `op_id` of `repo` that a handler just caused, read back in
 /// full with its effects (R2.02); `None` when it recorded none (`op_id`
 /// empty or absent). Effects that cannot be computed are left unset.

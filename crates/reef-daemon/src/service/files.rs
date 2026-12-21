@@ -86,7 +86,7 @@ impl FileService for FilesHandler {
         let target = target(state, &request.repo, &request.workspace)?;
         if request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let reads = Arc::clone(&state.reads);
@@ -158,7 +158,7 @@ impl FileService for FilesHandler {
         let target = target(state, &request.repo, &request.workspace)?;
         if page.pinned().is_none() && request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let options = ListOptions {
             dir,
@@ -224,11 +224,12 @@ impl FileService for FilesHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn edit_files(
         &self,
-        request: Request<EditFilesRequest>,
+        mut request: Request<EditFilesRequest>,
     ) -> Result<Response<EditFilesResponse>, Status> {
         let arrived = Instant::now();
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let target = target(&self.state, &request.repo, &request.workspace)?;
         let edit_target = match request.target {
@@ -246,6 +247,7 @@ impl FileService for FilesHandler {
                 super::backpressure::Operation::Edit,
                 arrived,
                 agent.clone(),
+                slot.clone(),
             )
             .await?;
         }
@@ -255,8 +257,15 @@ impl FileService for FilesHandler {
             edits: request.edits.into_iter().map(edit_of).collect(),
             description: request.description,
         };
-        let (rewritten, operation) =
-            write_change(&self.state, &target, agent, write, OperationKind::Edit).await?;
+        let (rewritten, operation) = write_change(
+            &self.state,
+            &target,
+            agent,
+            slot,
+            write,
+            OperationKind::Edit,
+        )
+        .await?;
         if let Some(change) = &rewritten.change {
             self.state
                 .symbols

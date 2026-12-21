@@ -19,6 +19,7 @@ use super::{
 use crate::daemon::AppState;
 use crate::db::TransitionRow;
 use crate::model::RepoId;
+use crate::remote::tokens::Use;
 use crate::repo::RepoThreadError;
 use crate::workspace::{Write, WriteRequest};
 
@@ -69,10 +70,13 @@ pub struct RevertOutcome {
 
 /// Writes `request`'s revert, with its proposal in the same operation.
 /// Runs as its own task, as a transition does, so a caller that stops
-/// waiting cannot cut it between its operation and its row.
+/// waiting cannot cut it between its operation and its row. `slot` is a
+/// remote request's token slot, held until the task, including its
+/// rewrite, ends (#614); `None` for a local caller.
 pub async fn revert(
     state: &Arc<AppState>,
     request: RevertRequest,
+    slot: Option<Use>,
 ) -> Result<RevertOutcome, LifecycleError> {
     let state = Arc::clone(state);
     let repo = request.repo;
@@ -84,9 +88,17 @@ pub async fn revert(
         &request.destination,
         &request.commits,
     )?;
-    tokio::spawn(async move { revert_inner(&state, request).await }.in_current_span())
-        .await
-        .map_err(|_| LifecycleError::Thread(RepoThreadError::Panicked { id: repo }))?
+    tokio::spawn(
+        async move {
+            // The request's token slot stays held until the revert's work,
+            // including its rewrite, ends (#614).
+            let _slot = slot;
+            revert_inner(&state, request).await
+        }
+        .in_current_span(),
+    )
+    .await
+    .map_err(|_| LifecycleError::Thread(RepoThreadError::Panicked { id: repo }))?
 }
 
 async fn revert_inner(
@@ -105,12 +117,15 @@ async fn revert_inner(
     let Some(proposal) = &request.propose else {
         let written = state
             .manager
-            .rewrite(WriteRequest {
-                repo,
-                workspace: None,
-                agent: request.agent.clone(),
-                write: write(Vec::new()),
-            })
+            .rewrite(
+                WriteRequest {
+                    repo,
+                    workspace: None,
+                    agent: request.agent.clone(),
+                    write: write(Vec::new()),
+                },
+                None,
+            )
             .await?;
         return Ok(RevertOutcome {
             op_id: written.op_id.as_deref().and_then(|id| id.parse().ok()),

@@ -108,7 +108,7 @@ impl GitService for GitHandler {
         let mut snapshot = None;
         if !request.skip_snapshot && !request.dry_run && !request.revision.trim().is_empty() {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone())
+            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone(), None)
                 .await?
                 .operation;
         }
@@ -134,6 +134,7 @@ impl GitService for GitHandler {
                 state,
                 &target,
                 agent.clone(),
+                None,
                 write,
                 OperationKind::Describe,
             )

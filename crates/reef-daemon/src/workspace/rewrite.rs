@@ -57,6 +57,7 @@ use super::last_snapshots::LastSnapshots;
 use super::{Manager, ManagerError, MovedWorkspace, WorkspaceEntry, base_moves};
 use crate::db::Db;
 use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
+use crate::remote::tokens::Use;
 use crate::repo::{RepoHandle, RepoHead};
 use crate::snapshot::{SnapshotKind, description};
 
@@ -311,10 +312,16 @@ struct Written {
 impl Manager {
     /// Runs a describe, abandon or undo; see the module docs. Runs as its
     /// own task, so a caller that stops waiting cannot cut it between the
-    /// write and the follow-up.
+    /// write and the follow-up. `slot` is a remote request's token slot,
+    /// held until the task ends (#614); `None` for a local or background
+    /// caller, and for one whose own task already holds the slot.
     #[tracing::instrument(skip_all, fields(repo = %request.repo, kind = request.write.kind().as_str()))]
-    pub async fn rewrite(&self, request: WriteRequest) -> Result<Rewritten, ManagerError> {
-        self.rewrite_spawned(request, None).await
+    pub async fn rewrite(
+        &self,
+        request: WriteRequest,
+        slot: Option<Use>,
+    ) -> Result<Rewritten, ManagerError> {
+        self.rewrite_spawned(request, None, slot).await
     }
 
     /// [`Manager::rewrite`] for a caller that already holds the
@@ -322,25 +329,40 @@ impl Manager {
     /// `Manager::repo_lock`), which step 2 then does not take again:
     /// taking it twice would wait behind GC's queued writer forever. The
     /// landing service holds it from its evaluation to its record (R3.13),
-    /// and keeps a clone of `held` until then.
+    /// and keeps a clone of `held` until then. The caller runs in a task
+    /// that already holds any remote request's token slot until the write
+    /// ends (#614): the lifecycle's transition, undo and revert tasks do,
+    /// and the landing worker is not a remote request.
     pub async fn rewrite_held(
         &self,
         request: WriteRequest,
         held: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Rewritten, ManagerError> {
-        self.rewrite_spawned(request, Some(held)).await
+        self.rewrite_spawned(request, Some(held), None).await
     }
 
     async fn rewrite_spawned(
         &self,
         request: WriteRequest,
         held: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+        slot: Option<Use>,
     ) -> Result<Rewritten, ManagerError> {
         let manager = self
             .scheduler
             .manager()
             .ok_or(ManagerError::RepoNotOpen(request.repo))?;
-        let task = async move { manager.rewrite_detached(request, held).await };
+        #[cfg(any(test, feature = "testing"))]
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        #[cfg(any(test, feature = "testing"))]
+        let _cancel_when_dropped = cancelled.clone().drop_guard();
+        let task = async move {
+            // A remote request's token slot stays held until the rewrite
+            // ends, even if the client resets the request first (#614).
+            let _slot = slot;
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::rewrite_step(&cancelled).await;
+            manager.rewrite_detached(request, held).await
+        };
         tokio::spawn(task.instrument(tracing::Span::current())).await?
     }
 

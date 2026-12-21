@@ -1107,6 +1107,7 @@ async fn a_head_that_moves_before_the_write_is_refused() {
                 scope: ("reef-test@example.com".to_owned(), repo.root.clone()),
             }),
         },
+        None,
     )
     .await
     .unwrap_err();

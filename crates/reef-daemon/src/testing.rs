@@ -136,6 +136,89 @@ pub(crate) async fn base_step(abandoned: &tokio_util::sync::CancellationToken) {
     }
 }
 
+/// Holds every rewrite in its spawned task while a test holds
+/// [`hold_rewrites`]. Nextest runs each test in its own process.
+static REWRITE_HOLD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Taken when a rewrite reaches [`hold_rewrites`]' hold.
+static REWRITE_REACHED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Told when a rewrite held in its spawned task has seen its caller give up.
+static REWRITE_CALLER_GONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Holds every rewrite in its spawned task while the guard lives, so a test
+/// can reset its request there (#614).
+pub async fn hold_rewrites() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    REWRITE_HOLD.write().await
+}
+
+/// Waits until a rewrite reaches [`hold_rewrites`]' hold.
+pub async fn rewrite_reached() {
+    let _permit = REWRITE_REACHED
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Waits until a rewrite held in its spawned task ([`hold_rewrites`]) has
+/// seen its caller give up.
+pub async fn rewrite_caller_gone() {
+    let _permit = REWRITE_CALLER_GONE
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Holds a rewrite in its spawned task while a test holds
+/// [`hold_rewrites`]. A caller that gives up does not end the hold: the
+/// rewrite already spawned goes on, as a rewrite does after a reset
+/// (#614). Signals [`rewrite_caller_gone`] when the caller gives up.
+pub(crate) async fn rewrite_step(cancelled: &tokio_util::sync::CancellationToken) {
+    // Only a held rewrite signals; an unheld one, as every other test's
+    // rewrites are, goes straight through.
+    if REWRITE_HOLD.try_read().is_ok() {
+        return;
+    }
+    REWRITE_REACHED.add_permits(1);
+    let hold = REWRITE_HOLD.read();
+    tokio::pin!(hold);
+    tokio::select! {
+        _held = &mut hold => {}
+        () = cancelled.cancelled() => {
+            REWRITE_CALLER_GONE.add_permits(1);
+            let _held = hold.await;
+        }
+    }
+}
+
+/// Told when a read's snapshot task has seen its caller give up.
+static SNAPSHOT_CALLER_GONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Waits until a read's snapshot has seen its caller give up.
+pub async fn snapshot_caller_gone() {
+    let _permit = SNAPSHOT_CALLER_GONE
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Signals [`snapshot_caller_gone`] when dropped, in the future awaiting
+/// [`Manager::snapshot_for_read`](crate::workspace::Manager::snapshot_for_read):
+/// a caller that resets the request drops it while the spawned snapshot goes
+/// on (#614).
+pub(crate) struct SnapshotCaller(());
+
+impl Drop for SnapshotCaller {
+    fn drop(&mut self) {
+        SNAPSHOT_CALLER_GONE.add_permits(1);
+    }
+}
+
+/// A [`SnapshotCaller`] guard.
+pub(crate) fn snapshot_caller() -> SnapshotCaller {
+    SnapshotCaller(())
+}
+
 /// A running daemon with its own state directory and a connected client.
 #[derive(Debug)]
 pub struct TestDaemon {

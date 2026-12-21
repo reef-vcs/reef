@@ -534,7 +534,7 @@ impl ConflictService for ConflictHandler {
         };
         if page.pinned().is_none() && request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![revset_text.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let reads = Arc::clone(&state.reads);
@@ -720,7 +720,7 @@ impl ConflictService for ConflictHandler {
         }
         if page.pinned().is_none() && request.at_operation.is_empty() && !request.skip_snapshot {
             let needed = uses_working_copy(state, &target, vec![revision.clone()]).await?;
-            snapshot_first(state, &target, needed, arrived, agent).await?;
+            snapshot_first(state, &target, needed, arrived, agent, None).await?;
         }
         let head = state.reads.current(&target.handle).await.map_err(status)?;
         let reads = Arc::clone(&state.reads);

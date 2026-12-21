@@ -59,6 +59,8 @@ use reef_lib::jj::{
 use reef_lib::telemetry::elapsed_ms;
 use tracing::Instrument as _;
 
+use crate::remote::tokens::Use;
+
 use super::{Manager, ManagerError, SnapshotSpec, WorkspaceEntry, base_moves};
 
 /// What [`Manager::snapshot_for_read`] did.
@@ -273,18 +275,29 @@ impl Manager {
     /// read `arrived` that covers every write the client finished before
     /// sending it is enough, so concurrent reads of one workspace cost at
     /// most two scans. With `[status_index] enabled = false`, a full scan.
-    /// Runs as its own task, as [`Manager::snapshot`].
+    /// Runs as its own task, as [`Manager::snapshot`]. `slot` is a remote
+    /// request's token slot, held until the task ends (#614); `None` for a
+    /// local or background caller.
     pub async fn snapshot_for_read(
         &self,
         id: WorkspaceId,
         arrived: Instant,
         agent: Option<String>,
+        slot: Option<Use>,
     ) -> Result<ReadAnswer, ManagerError> {
         let manager = self
             .scheduler
             .manager()
             .ok_or(ManagerError::NotLoaded(id))?;
-        let task = async move { manager.read_snapshot(id, arrived, agent).await };
+        #[cfg(any(test, feature = "testing"))]
+        let _caller_gone = crate::testing::snapshot_caller();
+        let task = async move {
+            // A remote request's token slot stays held until its read
+            // snapshot ends, even if the client resets the request first
+            // (#614).
+            let _slot = slot;
+            manager.read_snapshot(id, arrived, agent).await
+        };
         let answer = tokio::spawn(task.instrument(tracing::Span::current())).await?;
         self.scheduler.read_hold_point().await;
         answer

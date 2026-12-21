@@ -279,6 +279,10 @@ struct UndoneWrite {
 /// (R3.09): the named workspace snapshotted first, as every undo does, then
 /// the inverse transitions, with the view reverted too when the operation
 /// changed it (`view`, R3.11).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the caller's resolved actor and undo record sit beside the operation and its token slot"
+)]
 async fn undo_transitions(
     state: &Arc<AppState>,
     target: &super::reading::Target,
@@ -287,6 +291,7 @@ async fn undo_transitions(
     (entry, view): (&OpEntry, bool),
     actor: crate::lifecycle::Actor,
     record: oplog::UndoAttr,
+    slot: Option<crate::remote::tokens::Use>,
 ) -> Result<UndoneWrite, Status> {
     let snapshot = super::reading::snapshot_first(
         state,
@@ -294,6 +299,7 @@ async fn undo_transitions(
         true,
         std::time::Instant::now(),
         agent.clone(),
+        slot.clone(),
     )
     .await?
     .operation;
@@ -306,6 +312,7 @@ async fn undo_transitions(
         (entry.id.clone(), view),
         actor,
         record,
+        slot,
     )
     .await
     .map_err(status)?;
@@ -358,6 +365,10 @@ fn refused_before_writing(error: &Status) -> bool {
 /// `UndoOperation` of `operation_id`, a full id once a web undo's touch
 /// was checked over it: comments refused, transitions undone in the
 /// daemon's records, anything else reverted in the view.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the caller's resolved actor and undo record sit beside the operation and its token slot"
+)]
 async fn undo_now(
     state: &Arc<AppState>,
     target: &super::reading::Target,
@@ -366,6 +377,7 @@ async fn undo_now(
     operation_id: String,
     actor: crate::lifecycle::Actor,
     record: oplog::UndoAttr,
+    slot: Option<crate::remote::tokens::Use>,
 ) -> Result<UndoneWrite, Status> {
     if let Some(entry) = comment_operation(target, &operation_id).await {
         // A delivered instruction cannot be unsent, nor a note unsaid
@@ -376,16 +388,32 @@ async fn undo_now(
         }));
     }
     if let Some((entry, view)) = lifecycle_operation(target, &operation_id).await {
-        return undo_transitions(state, target, agent, remote, (&entry, view), actor, record).await;
+        return undo_transitions(
+            state,
+            target,
+            agent,
+            remote,
+            (&entry, view),
+            actor,
+            record,
+            slot,
+        )
+        .await;
     }
     let write = crate::workspace::Write::Undo {
         operation: operation_id,
         transitions: Vec::new(),
         record,
     };
-    let (rewritten, operation) =
-        super::changes::write_change(state, target, agent.clone(), write, v1::OperationKind::Undo)
-            .await?;
+    let (rewritten, operation) = super::changes::write_change(
+        state,
+        target,
+        agent.clone(),
+        slot,
+        write,
+        v1::OperationKind::Undo,
+    )
+    .await?;
     let workspace_id = target.workspace.as_ref().map(|record| record.id.as_hex());
     let owner = target
         .workspace
@@ -875,7 +903,7 @@ impl OperationService for OperationsHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn undo_operation(
         &self,
-        request: Request<UndoOperationRequest>,
+        mut request: Request<UndoOperationRequest>,
     ) -> Result<Response<UndoOperationResponse>, Status> {
         let agent = super::caller_of(&request)?;
         let web_session = super::web_of(&request).map(|caller| caller.session.clone());
@@ -917,6 +945,7 @@ impl OperationService for OperationsHandler {
         // The request's own fields take its body; the marks' borrows end
         // here.
         let web = marks.web.map(str::to_owned);
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         if matches!(channel, crate::identity::issue::Channel::Web { .. }) {
             // The touch approves one operation by its full id, over the
@@ -962,6 +991,7 @@ impl OperationService for OperationsHandler {
             entry.id.to_string(),
             actor,
             record,
+            slot,
         )
         .await;
         let written = match written {

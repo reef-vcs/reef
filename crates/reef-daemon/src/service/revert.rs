@@ -154,7 +154,7 @@ pub(super) async fn start_revert(
 /// `RevertChange`.
 pub(super) async fn revert_change(
     state: &Arc<AppState>,
-    request: Request<RevertChangeRequest>,
+    mut request: Request<RevertChangeRequest>,
 ) -> Result<Response<RevertChangeResponse>, Status> {
     let agent = super::caller_of(&request)?;
     let remote = super::remote_of(&request)
@@ -165,6 +165,7 @@ pub(super) async fn revert_change(
     if request.get_ref().presence.is_some() {
         crate::identity::passkeys::web_only(&channel, "RevertChange").map_err(status)?;
     }
+    let slot = super::take_slot(&mut request);
     let request = request.into_inner();
     let target = target(state, &request.repo, "")?;
     let read = read(
@@ -216,6 +217,7 @@ pub(super) async fn revert_change(
                 scope: (target.user_email.clone(), target.repo.root.clone()),
             }),
         },
+        slot,
     )
     .await
     .map_err(status);

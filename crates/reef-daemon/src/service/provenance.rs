@@ -220,7 +220,7 @@ impl ProvenanceService for ProvenanceHandler {
                     _ => "@".to_owned(),
                 };
                 let needed = uses_working_copy(state, &target, vec![revision.clone()]).await?;
-                snapshot_first(state, &target, needed, Instant::now(), agent).await?;
+                snapshot_first(state, &target, needed, Instant::now(), agent, None).await?;
                 let head = state.reads.current(&target.handle).await.map_err(status)?;
                 let scope_target = target.clone();
                 let resolved = state

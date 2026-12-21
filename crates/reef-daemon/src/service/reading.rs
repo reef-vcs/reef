@@ -124,20 +124,22 @@ pub(super) fn walk_reason(reason: WalkReason) -> v1::StatusWalkReason {
 
 /// Snapshots `target`'s workspace before a read when `needed` and the
 /// workspace is active, for `agent` (the request's `reef-agent`); a
-/// failure fails the read.
+/// failure fails the read. `slot` is the request's remote token slot, held
+/// until the snapshot ends (#614); `None` for a local or web caller.
 pub(super) async fn snapshot_first(
     state: &AppState,
     target: &Target,
     needed: bool,
     arrived: Instant,
     agent: Option<String>,
+    slot: Option<crate::remote::tokens::Use>,
 ) -> Result<Snapshotted, Status> {
     let Some(record) = target.active().filter(|_| needed) else {
         return Ok(Snapshotted::default());
     };
     let taken = state
         .manager
-        .snapshot_for_read(record.id, arrived, agent.clone())
+        .snapshot_for_read(record.id, arrived, agent.clone(), slot)
         .await
         .map_err(|error| {
             status(ReadError::Snapshot {

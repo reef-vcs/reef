@@ -285,6 +285,7 @@ pub(super) async fn new_on(
     operation: Operation,
     arrived: Instant,
     agent: Option<String>,
+    slot: Option<crate::remote::tokens::Use>,
 ) -> Result<Option<v1::Operation>, Status> {
     // A workspace that was named and is not active cannot move or be
     // edited; the write path refuses it with its own reason, which is the
@@ -294,7 +295,7 @@ pub(super) async fn new_on(
         return Ok(None);
     }
     let needed = uses_working_copy(state, target, vec![revision.to_owned()]).await?;
-    let snapshot = snapshot_first(state, target, needed, arrived, agent).await?;
+    let snapshot = snapshot_first(state, target, needed, arrived, agent, slot).await?;
     let head = state.reads.current(&target.handle).await.map_err(status)?;
     let read_target = target.clone();
     let revision = revision.to_owned();
