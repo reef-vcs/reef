@@ -182,9 +182,9 @@ pub(super) struct StoreMounts {
 /// What mounting the planned stores does when one fails to mount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MountFailure {
-    /// Unmount the ones already mounted and return the error: a create.
+    /// Unmount the ones already mounted and return the first error.
     AllOrNothing,
-    /// Leave the store out with its error and mount the rest: a move.
+    /// Return every failure beside the stores that mounted.
     KeepOthers,
 }
 
@@ -239,7 +239,8 @@ impl Manager {
     /// a move mounts: each needs a sealed store, else
     /// [`StoreError::Missing`] unless `rules.missing` is `Skip`.
     /// `rules.skip` (a store build's own store) is left out without
-    /// counting as missing.
+    /// counting as missing. A create may later leave out a planned store
+    /// whose mount the tree blocks, with `built: true` (#639).
     pub(super) fn plan_stores(
         &self,
         targets: &[StoreTarget],
@@ -358,8 +359,8 @@ impl Manager {
     /// path is one of `own` (the workspace's own files, which a move found
     /// there) and still holds something is left out. On any other failure
     /// the ones already mounted are unmounted again and the error is
-    /// returned. A move mounts each store on its own with
-    /// [`Manager::mount_stores_each`].
+    /// returned. A create and a move mount each store on its own with
+    /// [`Manager::mount_stores_each`]; this is the move rollback's remount.
     pub(super) async fn mount_stores(
         &self,
         plan: &[StoreTarget],
@@ -381,7 +382,9 @@ impl Manager {
     /// report's `failed` list with its error, and the others still mount.
     /// A store whose mount path is one of `own` (the workspace's own
     /// files, which a move found there) and still holds something is left
-    /// out without counting as failed.
+    /// out without counting as failed. A create decides which failures to
+    /// keep (`StoreError::blocked_by_tree` under `MissingStores::Skip`) and
+    /// a move keeps every one, each logging its own error.
     pub(super) async fn mount_stores_each(
         &self,
         plan: &[StoreTarget],

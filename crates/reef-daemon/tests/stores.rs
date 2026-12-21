@@ -1500,11 +1500,12 @@ async fn move_keeps_the_stores_that_mount_when_another_is_blocked() {
     assert!(Path::new(&moved.path).join("vendor/blocked").is_file());
 }
 
-// #609: a create with a blocked store still fails, leaves no workspace
-// behind, leaves both stores in use by nothing, and leaves their sealed
-// contents intact. (On the symlink tier the failed create's tear-down
-// removes a leaked link too, so this is a characterization test, not a
-// proof that `mount_stores` unmounted `deps` first.)
+// #609 alongside #639: a create with `MISSING_STORES_FAIL` and a store the
+// tree blocks still fails, leaves no workspace behind, leaves both stores
+// in use by nothing, and leaves their sealed contents intact. (On the
+// symlink tier the failed create's tear-down removes a leaked link too, so
+// this is a characterization test, not a proof that the mounted store was
+// unmounted first.)
 #[tokio::test(flavor = "multi_thread")]
 async fn create_fails_and_leaves_the_stores_intact_when_one_is_blocked() {
     let (daemon, repo) = two_store_fixture().await;

@@ -315,7 +315,7 @@ node_modules  9571f160d298  151 MiB  0       2026-10-23T20:09:01.140Z  ~/Library
 > Running "tsc --build"...
 ```
 
-The daemon runs the build once per lockfile, seals the result read-only, and mounts it into every workspace whose lockfile matches. A workspace whose lockfile has no build is created without the store and marked `store-missing`, so an agent can install its own dependencies; `reef ws create` names the `reef store build` to run in `next`, and so does `reef here` in that workspace until the store is built, then the `reef ws move <id> --change @` that mounts it; `--require-stores` fails instead. The mount is a read-only bind mount when the workspace is on kernel overlayfs (Linux as root), and a symlink otherwise (macOS, fuse-overlayfs).
+The daemon runs the build once per lockfile, seals the result read-only, and mounts it into every workspace whose lockfile matches. A workspace whose lockfile has no build, or whose tree puts a file or symlink at or above a store's mount path, is created without that store and marked `store-missing`, so an agent can install its own dependencies; `reef ws create` names the `reef store build` to run in `next`, and so does `reef here` in that workspace until the store is built, then the `reef ws move <id> --change @` that mounts it. A built store its tree blocks gets a hint naming the blocking path and the move that mounts it once that path is moved or removed; `--require-stores` fails instead. The mount is a read-only bind mount when the workspace is on kernel overlayfs (Linux as root), and a symlink otherwise (macOS, fuse-overlayfs).
 
 ## Builds share the machine
 

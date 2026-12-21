@@ -222,29 +222,35 @@ impl WorkspaceEntry {
 }
 
 /// What [`Manager::create`] does when a store the spec declares has no
-/// sealed build for the lockfile's hash (R1.20).
+/// sealed build for the lockfile's hash (R1.20), or its mount fails
+/// because the commit's tree blocks it (#639).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MissingStores {
-    /// Fail the create with [`StoreError::Missing`].
+    /// Fail the create with [`StoreError::Missing`], or on any mount
+    /// failure.
     #[default]
     Fail,
-    /// Create the workspace without the store, marked `store-missing`.
+    /// Create the workspace without the store, marked `store-missing`; a
+    /// store left out because the tree blocks its mount is still reported
+    /// with `built: true`.
     Skip,
 }
 
-/// A declared store a create left out, having no sealed build, or one a
-/// store-missing workspace does not have mounted (#602).
+/// A declared store a create left out, having no sealed build or because
+/// the commit's tree blocks its mount, or one a store-missing workspace
+/// does not have mounted (#602).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingStore {
     /// The store and its lockfile's hash.
     pub key: StoreKey,
     /// Where it would be mounted, repository-root relative.
     pub mount: String,
-    /// The commit its lockfile was read from: what `reef store build
-    /// --rev` builds it from.
+    /// The commit its lockfile was read from: for a store with no build,
+    /// what `reef store build --rev` builds it from.
     pub commit: CommitIdHex,
-    /// It has a sealed build now; never at a create, which leaves a store
-    /// out only when it has none.
+    /// It has a sealed build now: true when a create left it out because
+    /// the tree blocks its mount (#639), and false when one left it out
+    /// for want of a build.
     pub built: bool,
 }
 

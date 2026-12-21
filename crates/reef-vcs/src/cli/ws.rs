@@ -1117,7 +1117,7 @@ pub(crate) fn note_default_start(ctx: &Ctx, start: &str) {
     }
 }
 
-/// The stderr line when a create left out a store with no build.
+/// The stderr line when a create left out a store.
 pub(crate) fn note_missing_stores(ctx: &Ctx, response: &CreateWorkspaceResponse) {
     let Some(ws) = &response.workspace else {
         return;
@@ -1128,8 +1128,12 @@ pub(crate) fn note_missing_stores(ctx: &Ctx, response: &CreateWorkspaceResponse)
         .map(json::MissingStore::from)
         .collect();
     if let Some((hint, next)) = json::missing_stores_advice(&stores, &ws.id, &ws.repo_id) {
-        ctx.out
-            .note(&format!("reef: {hint} next: {}", shell_line(&next)));
+        if next.is_empty() {
+            ctx.out.note(&format!("reef: {hint}"));
+        } else {
+            ctx.out
+                .note(&format!("reef: {hint} next: {}", shell_line(&next)));
+        }
     }
 }
 

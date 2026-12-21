@@ -1108,13 +1108,14 @@ pub struct Created {
     /// What the default start chose: a bookmark, or `root checkout`; `None`
     /// when the request named a start (R1.31).
     pub start: Option<String>,
-    /// The declared shared stores it was created without, having no build
-    /// for their lockfile; `attention` is then `store-missing`.
+    /// The declared shared stores it was created without: having no build
+    /// for their lockfile, or a build whose mount a file or symlink in the
+    /// tree blocks; `attention` is then `store-missing`.
     pub missing_stores: Vec<MissingStore>,
     /// What to do about them; `None` when none is missing.
     pub hint: Option<String>,
-    /// The `reef store build` argv for the first of `missing_stores`; empty
-    /// when none is missing.
+    /// The `reef store build` argv for the first of `missing_stores` that
+    /// has no build; empty when none is missing or every one has a build.
     pub next: Vec<String>,
 }
 
@@ -1130,8 +1131,8 @@ pub struct MissingStore {
     pub mount: String,
     /// The commit its lockfile was read from, full hex.
     pub commit_id: String,
-    /// It has a build now, so `reef ws move <id> --change @` mounts it
-    /// where nothing is at `mount`; always false in `ws create`.
+    /// It has a sealed build now, so a move can mount it where nothing is
+    /// at `mount`; false when a create left it out for want of a build.
     pub built: bool,
 }
 
@@ -1148,40 +1149,61 @@ impl From<&v1::MissingStore> for MissingStore {
 }
 
 /// The hint naming each of `stores`, which workspace `workspace_id` of
-/// repository `repo_id` lacks for want of a build, and the `reef store
-/// build` argv for the first; `None` when `stores` is empty.
+/// repository `repo_id` lacks, and the `reef store build` argv for the
+/// first that has no build (empty when every one has a build); `None` when
+/// `stores` is empty. An unbuilt store is told to build; a built store left
+/// out has a file or symlink in the tree at or above its mount path, and,
+/// once that is moved or removed, the named move mounts it (with
+/// `--skip-missing-stores` when an unbuilt store is also missing).
 pub fn missing_stores_advice(
     stores: &[MissingStore],
     workspace_id: &str,
     repo_id: &str,
 ) -> Option<(String, Vec<String>)> {
-    let first = stores.first()?;
-    let names: Vec<&str> = stores.iter().map(|store| store.name.as_str()).collect();
-    let mounts: Vec<&str> = stores.iter().map(|store| store.mount.as_str()).collect();
-    let (noun, are, them, paths) = if names.len() == 1 {
-        ("store", "is", "it", "that path")
+    stores.first()?;
+    let (built, unbuilt): (Vec<&MissingStore>, Vec<&MissingStore>) =
+        stores.iter().partition(|store| store.built);
+    let mut sentences: Vec<String> = Vec::new();
+    if !unbuilt.is_empty() {
+        let names: Vec<&str> = unbuilt.iter().map(|store| store.name.as_str()).collect();
+        let mounts: Vec<&str> = unbuilt.iter().map(|store| store.mount.as_str()).collect();
+        let (noun, are, them, paths) = if names.len() == 1 {
+            ("store", "is", "it", "that path")
+        } else {
+            ("stores", "are", "them", "those paths")
+        };
+        sentences.push(format!(
+            "No build of {noun} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {noun} and, with nothing at {paths}, mount {them} with `reef ws move {workspace_id} --change @`.",
+            names.join(", "),
+            mounts.join(", "),
+        ));
+    }
+    let skip = if unbuilt.is_empty() {
+        ""
     } else {
-        ("stores", "are", "them", "those paths")
+        " --skip-missing-stores"
     };
-    let hint = format!(
-        "No build of {noun} {} for this lockfile, so {} {are} not mounted: install the dependencies in the workspace, or build the {noun} and, with nothing at {paths}, mount {them} with `reef ws move {} --change @`.",
-        names.join(", "),
-        mounts.join(", "),
-        workspace_id,
-    );
-    let next = [
-        "reef",
-        "store",
-        "build",
-        &first.name,
-        "--repo",
-        repo_id,
-        "--rev",
-        &first.commit_id,
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    Some((hint, next))
+    for store in built {
+        sentences.push(format!(
+            "Store {} has a build for this lockfile, but a file or symlink in the tree is at or above its mount path {}: move or remove it, then `reef ws move {workspace_id} --change @{skip}` mounts it.",
+            store.name, store.mount,
+        ));
+    }
+    let next = unbuilt.first().map_or_else(Vec::new, |first| {
+        [
+            "reef",
+            "store",
+            "build",
+            &first.name,
+            "--repo",
+            repo_id,
+            "--rev",
+            &first.commit_id,
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    });
+    Some((sentences.join(" "), next))
 }
 
 impl Created {
