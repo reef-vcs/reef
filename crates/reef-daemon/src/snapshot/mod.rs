@@ -766,12 +766,6 @@ impl Scheduler {
         self.inner.held.load(Ordering::SeqCst)
     }
 
-    /// Test hook: whether a test holds [`Scheduler::hold_scans`]' hold now.
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn scan_held(&self) -> bool {
-        self.inner.scan_hold.try_read().is_err()
-    }
-
     /// Where a snapshot waits while `Scheduler::hold_scans` (a test hook)
     /// holds it.
     pub(crate) async fn scan_hold_point(&self) {

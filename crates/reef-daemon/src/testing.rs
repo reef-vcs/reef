@@ -202,15 +202,16 @@ pub async fn snapshot_caller_gone() {
         .expect("the semaphore is never closed");
 }
 
-/// Signals [`snapshot_caller_gone`] when dropped while a scan is held, in
-/// the future awaiting a snapshot: a caller that resets the request drops it
-/// while the spawned snapshot goes on (#614, #619). A normal return drops it
-/// too, so a quiet one leaves the signal alone.
+/// Signals [`snapshot_caller_gone`] when dropped while a snapshot waits at a
+/// held scan, in the future awaiting a snapshot: a caller that resets the
+/// request drops it while the spawned snapshot goes on (#614, #619). A
+/// normal return drops it too, so one with no snapshot at the hold leaves
+/// the signal alone.
 pub(crate) struct SnapshotCaller<'a>(&'a crate::snapshot::Scheduler);
 
 impl Drop for SnapshotCaller<'_> {
     fn drop(&mut self) {
-        if self.0.scan_held() {
+        if self.0.held_scans() > 0 {
             SNAPSHOT_CALLER_GONE.add_permits(1);
         }
     }

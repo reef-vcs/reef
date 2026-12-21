@@ -31,6 +31,7 @@ use crate::daemon::AppState;
 use crate::db::{CommentFilter, CommentRow};
 use crate::error::status;
 use crate::model::Timestamp;
+use crate::repo::RepoThreadError;
 
 const LIST_COMMENTS: &str = "/reef.api.v1.CommentService/ListComments";
 
@@ -175,7 +176,7 @@ impl CommentService for CommentHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn create_comment(
         &self,
-        request: Request<CreateCommentRequest>,
+        mut request: Request<CreateCommentRequest>,
     ) -> Result<Response<CreateCommentResponse>, Status> {
         #[cfg(any(test, feature = "testing"))]
         let _caller_gone = crate::testing::comment_caller();
@@ -186,6 +187,7 @@ impl CommentService for CommentHandler {
         // A paired device's call, as the gate admitted it (R3.40): its answer
         // is a person's, and its identity and token are recorded (R3.29).
         let device_caller = super::remote_of(&request).and_then(|caller| caller.device.clone());
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let declared = crate::lifecycle::messages::actor_of(request.actor);
         crate::web::rules::check_comment(web, &request).map_err(status)?;
@@ -194,7 +196,7 @@ impl CommentService for CommentHandler {
         let mut snapshot = None;
         if !request.skip_snapshot && !request.revision.trim().is_empty() {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
-            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone(), None)
+            snapshot = snapshot_first(state, &target, needed, arrived, agent.clone(), slot.clone())
                 .await?
                 .operation;
         }
@@ -213,29 +215,33 @@ impl CommentService for CommentHandler {
             max_agent_wall_ms: ceilings.max_agent_wall_ms,
             allow_unknown: ceilings.allow_unknown,
         });
-        let outcome = crate::comments::create(
-            state,
-            CreateRequest {
-                repo: target.repo.id,
-                workspace: target.workspace.clone(),
-                user_email: target.user_email.clone(),
-                root: target.repo.root.clone(),
-                revision: request.revision.clone(),
-                expected_commit: request.expected_commit_id.clone(),
-                anchor,
-                reply_to: request.reply_to.clone(),
-                kind: kind_of(request.kind),
-                text: request.text.clone(),
-                actor: crate::lifecycle::messages::actor_of(request.actor),
-                confirm: request.confirm,
-                ceilings,
-                agent: agent.clone(),
-                remote: remote.clone(),
-                help: help_input_of(request.help.as_ref()),
-                client_session: request.client_session.clone(),
-                web,
-                device,
-            },
+        let create = CreateRequest {
+            repo: target.repo.id,
+            workspace: target.workspace.clone(),
+            user_email: target.user_email.clone(),
+            root: target.repo.root.clone(),
+            revision: request.revision.clone(),
+            expected_commit: request.expected_commit_id.clone(),
+            anchor,
+            reply_to: request.reply_to.clone(),
+            kind: kind_of(request.kind),
+            text: request.text.clone(),
+            actor: crate::lifecycle::messages::actor_of(request.actor),
+            confirm: request.confirm,
+            ceilings,
+            agent: agent.clone(),
+            remote: remote.clone(),
+            help: help_input_of(request.help.as_ref()),
+            client_session: request.client_session.clone(),
+            web,
+            device,
+        };
+        let inner = Arc::clone(&self.state);
+        let repo_id = target.repo.id;
+        let outcome = super::with_slot(
+            slot,
+            async move { crate::comments::create(&inner, create).await },
+            |_| CommentError::Thread(RepoThreadError::Panicked { id: repo_id }),
         )
         .await
         .map_err(status)?;
@@ -445,30 +451,35 @@ impl CommentService for CommentHandler {
     #[tracing::instrument(skip_all, fields(repo))]
     async fn update_instruction(
         &self,
-        request: Request<UpdateInstructionRequest>,
+        mut request: Request<UpdateInstructionRequest>,
     ) -> Result<Response<UpdateInstructionResponse>, Status> {
         let (agent, remote) = caller(&request)?;
         let page = super::page_of(&request);
         let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         crate::web::rules::check_confirm(web, &request).map_err(status)?;
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
-        let outcome = crate::comments::update(
-            state,
-            UpdateRequest {
-                repo: target.repo.id,
-                id: request.id.clone(),
-                to: state_of(request.to),
-                expected: state_of(request.expected_state),
-                summary: request.summary.clone(),
-                actor: crate::lifecycle::messages::actor_of(request.actor),
-                workspace: target.workspace.clone(),
-                agent: agent.clone(),
-                remote,
-                web,
-                device,
-            },
+        let update = UpdateRequest {
+            repo: target.repo.id,
+            id: request.id.clone(),
+            to: state_of(request.to),
+            expected: state_of(request.expected_state),
+            summary: request.summary.clone(),
+            actor: crate::lifecycle::messages::actor_of(request.actor),
+            workspace: target.workspace.clone(),
+            agent: agent.clone(),
+            remote,
+            web,
+            device,
+        };
+        let inner = Arc::clone(&self.state);
+        let repo_id = target.repo.id;
+        let outcome = super::with_slot(
+            slot,
+            async move { crate::comments::update(&inner, update).await },
+            |_| CommentError::Thread(RepoThreadError::Panicked { id: repo_id }),
         )
         .await
         .map_err(status)?;
@@ -504,28 +515,33 @@ impl CommentService for CommentHandler {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn claim_instruction(
         &self,
-        request: Request<ClaimInstructionRequest>,
+        mut request: Request<ClaimInstructionRequest>,
     ) -> Result<Response<ClaimInstructionResponse>, Status> {
         let (agent, remote) = caller(&request)?;
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
-        let outcome = crate::comments::claim(
-            state,
-            ClaimRequest {
-                repo: target.repo.id,
-                workspace: target.workspace.clone(),
-                user_email: target.user_email.clone(),
-                root: target.repo.root.clone(),
-                client_session: request.client_session.clone(),
-                change: request.change.clone(),
-                comment_id: request.comment_id.clone(),
-                take: request.take,
-                start: request.start,
-                channel: channel_of(request.channel),
-                agent: agent.clone(),
-                remote,
-            },
+        let claim = ClaimRequest {
+            repo: target.repo.id,
+            workspace: target.workspace.clone(),
+            user_email: target.user_email.clone(),
+            root: target.repo.root.clone(),
+            client_session: request.client_session.clone(),
+            change: request.change.clone(),
+            comment_id: request.comment_id.clone(),
+            take: request.take,
+            start: request.start,
+            channel: channel_of(request.channel),
+            agent: agent.clone(),
+            remote,
+        };
+        let inner = Arc::clone(&self.state);
+        let repo_id = target.repo.id;
+        let outcome = super::with_slot(
+            slot,
+            async move { crate::comments::claim(&inner, claim).await },
+            |_| CommentError::Thread(RepoThreadError::Panicked { id: repo_id }),
         )
         .await
         .map_err(status)?;
@@ -561,23 +577,28 @@ impl CommentService for CommentHandler {
     #[tracing::instrument(skip_all, fields(repo))]
     async fn withdraw_help_request(
         &self,
-        request: Request<WithdrawHelpRequestRequest>,
+        mut request: Request<WithdrawHelpRequestRequest>,
     ) -> Result<Response<WithdrawHelpRequestResponse>, Status> {
         let (agent, remote) = caller(&request)?;
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
-        let outcome = help::withdraw(
-            state,
-            WithdrawRequest {
-                repo: target.repo.id,
-                id: request.id.clone(),
-                summary: request.summary.clone(),
-                actor: crate::lifecycle::messages::actor_of(request.actor),
-                workspace: target.workspace.clone(),
-                agent: agent.clone(),
-                remote,
-            },
+        let withdraw = WithdrawRequest {
+            repo: target.repo.id,
+            id: request.id.clone(),
+            summary: request.summary.clone(),
+            actor: crate::lifecycle::messages::actor_of(request.actor),
+            workspace: target.workspace.clone(),
+            agent: agent.clone(),
+            remote,
+        };
+        let inner = Arc::clone(&self.state);
+        let repo_id = target.repo.id;
+        let outcome = super::with_slot(
+            slot,
+            async move { help::withdraw(&inner, withdraw).await },
+            |_| CommentError::Thread(RepoThreadError::Panicked { id: repo_id }),
         )
         .await
         .map_err(status)?;

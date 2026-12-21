@@ -914,11 +914,12 @@ impl WorkspaceService for WorkspacesService {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn snapshot_workspace(
         &self,
-        request: Request<SnapshotWorkspaceRequest>,
+        mut request: Request<SnapshotWorkspaceRequest>,
     ) -> Result<Response<SnapshotWorkspaceResponse>, Status> {
         #[cfg(any(test, feature = "testing"))]
         let _caller_gone = crate::testing::snapshot_caller(self.state.manager.scheduler());
         let agent = super::caller_of(&request)?;
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let manager = &self.state.manager;
         let record = manager
@@ -926,15 +927,26 @@ impl WorkspaceService for WorkspacesService {
             .map_err(status)?;
         record_ids(record.repo_id, record.id);
         let workspace_id = record.id.as_hex();
-        let snapshot = manager
-            .snapshot(
-                record.id,
-                SnapshotKind::Explicit,
-                &request.description,
-                agent.clone(),
-            )
-            .await
-            .map_err(status)?;
+        let state = Arc::clone(&self.state);
+        let snapshot_agent = agent.clone();
+        let description = request.description;
+        let snapshot = super::with_slot(
+            slot,
+            async move {
+                state
+                    .manager
+                    .snapshot(
+                        record.id,
+                        SnapshotKind::Explicit,
+                        &description,
+                        snapshot_agent,
+                    )
+                    .await
+            },
+            ManagerError::Task,
+        )
+        .await
+        .map_err(status)?;
         let op_id = snapshot.op_id.to_string();
         let operation = written_operation(
             &self.state,
@@ -990,13 +1002,14 @@ impl WorkspaceService for WorkspacesService {
     #[tracing::instrument(skip_all, fields(repo, workspace_id))]
     async fn move_workspace(
         &self,
-        request: Request<MoveWorkspaceRequest>,
+        mut request: Request<MoveWorkspaceRequest>,
     ) -> Result<Response<MoveWorkspaceResponse>, Status> {
         #[cfg(any(test, feature = "testing"))]
         let _caller_gone = crate::testing::snapshot_caller(self.state.manager.scheduler());
         let arrived = std::time::Instant::now();
         let agent = super::caller_of(&request)?;
         let remote = super::remote_of(&request).cloned();
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let manager = &self.state.manager;
         let record = manager
@@ -1023,16 +1036,26 @@ impl WorkspaceService for WorkspacesService {
                 super::backpressure::Operation::Move,
                 arrived,
                 agent.clone(),
-                None,
+                slot.clone(),
             )
             .await?
         } else {
             None
         };
-        let moved = manager
-            .move_to(record.id, start, missing_stores, agent.clone())
-            .await
-            .map_err(status)?;
+        let state = Arc::clone(&self.state);
+        let move_agent = agent.clone();
+        let moved = super::with_slot(
+            slot,
+            async move {
+                state
+                    .manager
+                    .move_to(record.id, start, missing_stores, move_agent)
+                    .await
+            },
+            ManagerError::Task,
+        )
+        .await
+        .map_err(status)?;
         let (_, local_snapshot_count) = index::counts(&self.state.db, record.id).map_err(status)?;
         let operation = written_operation(
             &self.state,
