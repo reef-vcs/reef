@@ -889,6 +889,136 @@ async fn restart_finds_mounts_again() {
     assert_eq!(skipped.attention(), Attention::StoreMissing);
 }
 
+// #610: a store-missing workspace's changed lockfile is still unverified
+// after a restart, though its mark is not store-hash-mismatch.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_keeps_changed_lockfile_unverified_under_store_missing() {
+    let (daemon, repo) = two_store_fixture().await;
+    let ws = create_ok(&daemon, &repo).await;
+    let blocked_spec = TWO_STORES.replace(
+        "mount = \"vendor/tools\"",
+        "mount = \"vendor/blocked/tools\"",
+    );
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &blocked_spec),
+            ("vendor/blocked", "blocked\n"),
+        ],
+    )
+    .await;
+    let moved = daemon
+        .client
+        .move_workspace(v1::MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            ..v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(moved.attention(), Attention::StoreMissing);
+    assert_eq!(moved.stores.len(), 1, "{:?}", moved.stores);
+    assert!(moved.stores[0].verified, "the mounted store matches");
+
+    let daemon = daemon.restart().await;
+    let after_move = daemon
+        .client
+        .inspect_workspace(&repo.id, &moved.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after_move.attention(), Attention::StoreMissing);
+    assert_eq!(after_move.stores.len(), 1, "{:?}", after_move.stores);
+    assert!(
+        after_move.stores[0].verified,
+        "a move's base and working-copy lockfiles match"
+    );
+
+    std::fs::write(Path::new(&moved.path).join("deps.lock"), "v2\n").unwrap();
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &moved.id, "")
+        .await
+        .unwrap();
+    let before = daemon
+        .client
+        .inspect_workspace(&repo.id, &moved.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(before.attention(), Attention::StoreMissing);
+    assert!(!before.stores[0].verified);
+
+    let daemon = daemon.restart().await;
+    let after = daemon
+        .client
+        .inspect_workspace(&repo.id, &moved.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after.attention(), Attention::StoreMissing);
+    assert_eq!(after.stores.len(), 1, "{:?}", after.stores);
+    assert_eq!(after.stores[0].name, "deps");
+    assert!(
+        !after.stores[0].verified,
+        "a restart must not re-verify a changed lockfile"
+    );
+}
+
+// #610: with the store-hash-mismatch mark, a restart decides each mounted
+// store's verified flag from its own lockfile.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_verifies_each_store_on_its_own_lockfile() {
+    let (daemon, repo) = two_store_fixture().await;
+    let ws = create_ok(&daemon, &repo).await;
+    assert_eq!(ws.stores.len(), 2, "{:?}", ws.stores);
+    std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let before = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(before.attention(), Attention::StoreHashMismatch);
+    let verified = |ws: &Workspace| -> Vec<(String, bool)> {
+        let mut stores: Vec<(String, bool)> = ws
+            .stores
+            .iter()
+            .map(|store| (store.name.clone(), store.verified))
+            .collect();
+        stores.sort();
+        stores
+    };
+    let expected = [("deps".to_owned(), false), ("tools".to_owned(), true)];
+    assert_eq!(verified(&before), expected);
+
+    let daemon = daemon.restart().await;
+    let after = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after.attention(), Attention::StoreHashMismatch);
+    assert_eq!(
+        verified(&after),
+        expected,
+        "only the store whose lockfile changed is unverified"
+    );
+}
+
 // 14: GC removes a store nothing names or mounts, and keeps the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_removes_unused_stores() {
