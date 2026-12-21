@@ -317,7 +317,9 @@ struct Dependencies {
 /// left out of the move's hint and named in a sentence instead. An unbuilt
 /// store with such an ancestor cannot be built from its commit either, so
 /// its blocking path and the steps that work once it is gone are a
-/// sentence, never `next` (#629).
+/// sentence, never `next` (#629). Every move named adds
+/// `--skip-missing-stores` while an unbuilt store would make the daemon
+/// refuse it.
 fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     let root = Path::new(&ws.path);
     let missing: Vec<MissingStore> = ws
@@ -337,26 +339,27 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         }
     }
     let blocked_unbuilt = blocked_unbuilt_sentences(ws, &blocked_unbuilt);
-    if let Some((hint, next)) = missing_stores_advice(&unblocked, &ws.id, &ws.repo_id) {
+    let overlay = overlay_note(ws);
+    if let Some((hint, next)) = unblocked_build_advice(ws, &unblocked) {
         let sentence = format!(
             "{hint} `{}` builds {}.",
             shell_line(&next),
             unblocked[0].name
         );
+        let lead = join_sentences(&join_sentences(&hint, &blocked_unbuilt), &overlay);
+        let sentence = join_sentences(&join_sentences(&sentence, &blocked_unbuilt), &overlay);
         return Some(Dependencies {
-            lead: Some((join_sentences(&hint, &blocked_unbuilt), next)),
-            sentence: join_sentences(&sentence, &blocked_unbuilt),
+            lead: Some((lead, next)),
+            sentence,
         });
     }
     if built.is_empty() {
         return (!blocked_unbuilt.is_empty()).then_some(Dependencies {
             lead: None,
-            sentence: blocked_unbuilt,
+            sentence: join_sentences(&blocked_unbuilt, &overlay),
         });
     }
-    let next: Vec<String> = ["reef", "ws", "move", &ws.id, "--change", "@"]
-        .map(str::to_owned)
-        .to_vec();
+    let next = mount_move(ws, &[]);
     let mut mountable: Vec<MissingStore> = Vec::new();
     let mut blocked_built: Vec<(MissingStore, PathBuf)> = Vec::new();
     for store in built {
@@ -367,7 +370,6 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
     }
     let blocked_built = blocked_built_sentences(&blocked_built, &next);
     let blocked = join_sentences(&blocked_built, &blocked_unbuilt);
-    let overlay = overlay_note(ws);
     if mountable.is_empty() {
         return Some(Dependencies {
             lead: None,
@@ -402,6 +404,45 @@ fn missing_store(ws: &Workspace) -> Option<Dependencies> {
         lead: Some((sentence.clone(), next)),
         sentence,
     })
+}
+
+/// The move that mounts built stores, with `--skip-missing-stores` while
+/// an unbuilt store other than `built` would make the daemon refuse it
+/// (`MissingStores::Fail`).
+fn mount_move(ws: &Workspace, built: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = ["reef", "ws", "move", &ws.id, "--change", "@"]
+        .map(str::to_owned)
+        .to_vec();
+    if ws
+        .missing_stores
+        .iter()
+        .any(|store| !store.built && !built.contains(&store.name.as_str()))
+    {
+        argv.push("--skip-missing-stores".to_owned());
+    }
+    argv
+}
+
+/// `missing_stores_advice` for the unblocked unbuilt stores, with the move
+/// it names given `--skip-missing-stores` when blocked or own-install
+/// unbuilt stores remain once these are built.
+fn unblocked_build_advice(
+    ws: &Workspace,
+    unblocked: &[MissingStore],
+) -> Option<(String, Vec<String>)> {
+    let (hint, next) = missing_stores_advice(unblocked, &ws.id, &ws.repo_id)?;
+    let built: Vec<&str> = unblocked.iter().map(|store| store.name.as_str()).collect();
+    let move_cmd = mount_move(ws, &built);
+    let plain = shell_line(&["reef", "ws", "move", &ws.id, "--change", "@"].map(str::to_owned));
+    let hint = if shell_line(&move_cmd) == plain {
+        hint
+    } else {
+        hint.replace(
+            &format!("`{plain}`"),
+            &format!("`{}`", shell_line(&move_cmd)),
+        )
+    };
+    Some((hint, next))
 }
 
 /// The sentences for built stores whose mount has a non-directory ancestor,
@@ -443,7 +484,6 @@ fn overlay_note(ws: &Workspace) -> String {
 /// lockfile's hash (#629).
 fn blocked_unbuilt_sentences(ws: &Workspace, blocked: &[(MissingStore, PathBuf)]) -> String {
     let snapshot = shell_line(&["reef", "ws", "snapshot"].map(str::to_owned));
-    let mount = shell_line(&["reef", "ws", "move", &ws.id, "--change", "@"].map(str::to_owned));
     blocked
         .iter()
         .map(|(store, path)| {
@@ -460,8 +500,9 @@ fn blocked_unbuilt_sentences(ws: &Workspace, blocked: &[(MissingStore, PathBuf)]
                 ]
                 .map(str::to_owned),
             );
+            let move_cmd = shell_line(&mount_move(ws, &[store.name.as_str()]));
             format!(
-                "{} is a file or a symlink, not a directory, and blocks the mount {} of store {}, which has no build for this lockfile. Remove {}, then run `{snapshot}`, `{build}`, and `{mount}`.",
+                "{} is a file or a symlink, not a directory, and blocks the mount {} of store {}, which has no build for this lockfile. Move or remove {} (if the repository tracks it, your change will delete it), then run `{snapshot}`, `{build}`, and `{move_cmd}`.",
                 path.display(),
                 store.mount,
                 store.name,
@@ -2393,6 +2434,7 @@ mod tests {
     /// `--skip-missing-stores` while any unbuilt store remains, and warns
     /// once about the overlay move's ignored-file deletion.
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one table of store-mix cases")]
     fn blocked_and_unbuilt_store_mixes_name_only_working_moves() {
         #[derive(Clone, Copy)]
         struct MixCase {
