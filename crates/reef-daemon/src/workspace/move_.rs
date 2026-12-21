@@ -21,12 +21,15 @@
 //!    (clone, copy) checks the target's tree out in the workspace's own
 //!    working copy, writing only the files that differ; `TreeReplaced`
 //!    (overlay) resets it to the target, seeded with the base's
-//!    `tree_state` as a create is. Then mount the target's stores, which is
-//!    what makes a move to the same change remount a rebuilt store (ADR
-//!    0022). A mount path that held something after the unmount holds the
-//!    workspace's own files, such as an install that replaced a store's
-//!    link (#600): if they are still there, they stay and the store is
-//!    left out, without counting as missing.
+//!    `tree_state` as a create is. Then mount the target's stores, each on
+//!    its own, which is what makes a move to the same change remount a
+//!    rebuilt store (ADR 0022). A store that fails is logged with its own
+//!    error and left out, and the stores that mounted stay mounted; the
+//!    workspace is marked `store-missing` (#609). A mount path that held
+//!    something after the unmount holds the workspace's own files, such as
+//!    an install that replaced a store's link (#600): if they are still
+//!    there, they stay and the store is left out, without counting as
+//!    missing.
 //! 6. Record the row (change, commit, base tree, attention) and take the
 //!    target's snapshot spec.
 //!
@@ -260,8 +263,10 @@ impl Manager {
         })
     }
 
-    /// The end of step 5: the target's planned stores mounted, and the
-    /// entry's list replaced with them; whether one the target declares is
+    /// The end of step 5: each of the target's planned stores mounted on
+    /// its own, and the entry's list replaced with the ones that mounted.
+    /// A store that fails is logged with its own error and left out; the
+    /// stores that mounted stay mounted. Whether one the target declares is
     /// not mounted (skipped as missing, or failed: the workspace has moved,
     /// so a failure is logged, not returned). One left out for the
     /// workspace's `own` files is not missing.
@@ -273,10 +278,21 @@ impl Manager {
     ) -> (Vec<MountedStore>, bool) {
         let kind = entry.backend.kind();
         let (mounted, failed) = match self
-            .mount_stores(&plan.mount, &entry.paths.root, kind, own)
+            .mount_stores_each(&plan.mount, &entry.paths.root, kind, own)
             .await
         {
-            Ok(mounted) => (mounted, false),
+            Ok(outcomes) => {
+                for (target, error) in &outcomes.failed {
+                    tracing::error!(
+                        workspace_id = %entry.paths.id,
+                        store = %target.key.name,
+                        mount = %target.mount,
+                        error = %ErrorChain(error),
+                        "cannot mount the store; the workspace moved without it"
+                    );
+                }
+                (outcomes.mounted, !outcomes.failed.is_empty())
+            }
             Err(error) => {
                 tracing::error!(workspace_id = %entry.paths.id, error = %ErrorChain(&error), "cannot mount the target's stores; the workspace moved without them");
                 (Vec::new(), true)
