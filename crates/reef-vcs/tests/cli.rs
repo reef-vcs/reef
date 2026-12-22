@@ -2362,6 +2362,77 @@ async fn here_gives_conflict_advice_after_a_rebuilt_store_is_remounted() {
     );
 }
 
+/// #646: editing a mounted store's lockfile marks the workspace
+/// `store-hash-mismatch` at `describe`; `reef here` gives the build for its
+/// new lockfile, which is the one `reef ws move --change @` names, then the
+/// move that remounts it. Following both leaves a workspace with no mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_advises_the_build_and_move_for_a_store_mismatch() {
+    let (daemon, repo) = with_repo().await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "deps", "--repo", &repo.id],
+        )
+        .await,
+    );
+
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    assert_eq!(ws["stores"][0]["verified"], true, "{ws}");
+
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(here["attention"], "store-hash-mismatch", "{here}");
+    assert_eq!(here["step"], "describe", "{here}");
+    let commit = here["commit_id"].as_str().unwrap();
+    let build = format!("reef store build deps --repo {} --rev {commit}", repo.id);
+    let move_cmd = format!("reef ws move {id} --change @");
+    let advice = format!(
+        "The lockfile no longer matches mounted store deps; `{build}` builds deps for its new lockfile, then `{move_cmd}` remounts it."
+    );
+    let hint = here["hint"].as_str().unwrap();
+    assert!(hint.starts_with(&advice), "{hint}");
+    assert!(!hint.contains("ws inspect"), "{hint}");
+    let next = serde_json::json!([
+        "reef",
+        "store",
+        "build",
+        "deps",
+        "--repo",
+        repo.id.as_str(),
+        "--rev",
+        commit
+    ]);
+    assert_eq!(here["next"], next, "{here}");
+
+    // `reef ws move --change @` names the same build while it has no build.
+    let output = run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await;
+    failed(&output, 6, "unavailable");
+    let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(error["error"]["next"], here["next"], "{error}");
+
+    let build_argv: Vec<&str> = next
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    json(&run(reef(&daemon), &build_argv).await);
+    json(&run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await);
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(here["attention"], Value::Null, "{here}");
+    assert_eq!(here["stores"][0]["verified"], true, "{here}");
+    assert!(
+        !here["hint"].as_str().unwrap().contains("no longer matches"),
+        "{here}"
+    );
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets
