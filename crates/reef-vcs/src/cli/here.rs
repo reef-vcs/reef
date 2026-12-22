@@ -3201,12 +3201,13 @@ mod tests {
     }
 
     /// #646: at `work` and `describe`, a store mismatch that is the only
-    /// block advises the build for the new lockfile and the move that
-    /// remounts the store, in that order, instead of `ws inspect`; `next`
-    /// is the first build. Checked with the mark over several stores and
-    /// with only an unverified store.
+    /// block makes the move that remounts the store `next`, and names each
+    /// mismatched store's build for its new lockfile in order, as what the
+    /// move asks for if a build is missing, instead of `ws inspect`.
+    /// Checked with the mark over several stores and with only an
+    /// unverified store.
     #[test]
-    fn a_store_mismatch_gives_the_build_then_the_move() {
+    fn a_store_mismatch_moves_and_names_the_build() {
         use v1::{ChangeStep as Step, LifecycleState as State};
         let build_deps = [
             "reef",
@@ -3239,11 +3240,15 @@ mod tests {
                 mounted("web", "other/web", false),
             ];
             let (hint, next) = advise_with_disk(&marked, false, false, None);
-            assert_eq!(next, build_deps, "{step:?}: {hint}");
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?}: {hint}"
+            );
             assert_eq!(
                 hint,
                 format!(
-                    "The lockfiles no longer match mounted stores deps, web; `{}` builds deps for its new lockfile, `{}` builds web for its new lockfile, then `reef ws move 0123456789abcdef --change @` remounts them.",
+                    "The lockfiles no longer match mounted stores deps, web; `reef ws move 0123456789abcdef --change @` remounts them, and if a store has no build for its new lockfile yet, the move names `{}` for deps, then `{}` for web.",
                     build_deps.join(" "),
                     build_web.join(" "),
                 ),
@@ -3257,11 +3262,15 @@ mod tests {
                 mounted("tools", "local/tools", true),
             ];
             let (hint, next) = advise_with_disk(&unverified, false, false, None);
-            assert_eq!(next, build_deps, "{step:?}: {hint}");
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?}: {hint}"
+            );
             assert_eq!(
                 hint,
                 format!(
-                    "The lockfile no longer matches mounted store deps; `{}` builds deps for its new lockfile, then `reef ws move 0123456789abcdef --change @` remounts it.",
+                    "The lockfile no longer matches mounted store deps; `reef ws move 0123456789abcdef --change @` remounts it, and if its new lockfile has no build yet, the move names `{}`.",
                     build_deps.join(" "),
                 ),
                 "{step:?}"
@@ -3269,10 +3278,11 @@ mod tests {
         }
     }
 
-    /// #646: every step other than `resolve` and `ask` gets the same build
-    /// then move for a store mismatch that is the only block.
+    /// #646: every step other than `resolve` and `ask` gets the same move
+    /// as `next` and named build for a store mismatch that is the only
+    /// block.
     #[test]
-    fn every_other_step_gives_the_build_then_the_move() {
+    fn every_other_step_moves_and_names_the_build() {
         use v1::{ChangeStep as Step, LifecycleState as State};
         for step in [
             Step::Work,
@@ -3294,21 +3304,14 @@ mod tests {
             let (hint, next) = advise_with_disk(&ws, false, false, None);
             assert_eq!(
                 next,
-                [
-                    "reef",
-                    "store",
-                    "build",
-                    "deps",
-                    "--repo",
-                    "fedcba9876543210",
-                    "--rev",
-                    "c0ffee"
-                ],
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
                 "{step:?}: {hint}"
             );
             assert!(!hint.contains("ws inspect"), "{step:?}: {hint}");
             assert!(
-                hint.contains("then `reef ws move 0123456789abcdef --change @` remounts it."),
+                hint.contains(
+                    "`reef ws move 0123456789abcdef --change @` remounts it, and if its new lockfile has no build yet, the move names `reef store build deps --repo fedcba9876543210 --rev c0ffee`."
+                ),
                 "{step:?}: {hint}"
             );
         }
@@ -3400,7 +3403,15 @@ mod tests {
         // Inside `ws run` the lease's grace is no block, so the store
         // advice leads there.
         let (hint, next) = advise_with_disk(&in_grace, true, false, None);
-        assert_eq!(next[..3], ["reef", "store", "build"], "{hint}");
+        assert_eq!(
+            next,
+            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+            "{hint}"
+        );
+        assert!(
+            hint.starts_with("The lockfile no longer matches mounted store deps;"),
+            "{hint}"
+        );
     }
 
     /// #608 review: a daemon older than API revision 78 names no missing

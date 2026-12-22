@@ -103,6 +103,49 @@ fn failed(output: &Output, code: i32, kind: &str) -> String {
     text
 }
 
+/// The arguments after `reef` in a command vector from `next`.
+fn next_args(next: &Value) -> Vec<String> {
+    next.as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A command vector as arguments for `run`.
+fn cmd_args(argv: &[String]) -> Vec<&str> {
+    argv.iter().map(String::as_str).collect()
+}
+
+/// Follows a `store-hash-mismatch` workspace's advice until it has no
+/// mark, up to four rounds: runs `next` from `reef here`, and when a
+/// command refuses, the command vector its error names. Returns the build
+/// commands followed, the last `reef here`, and the rounds taken.
+async fn follow_store_advice(daemon: &TestDaemon, path: &Path) -> (Vec<Value>, Value, usize) {
+    let mut here = json(&run(reef_at(daemon, path), &["-o", "json", "here"]).await);
+    let mut rounds = 0;
+    let mut asked: Vec<Value> = Vec::new();
+    while here["attention"] == "store-hash-mismatch" && rounds < 4 {
+        let next = next_args(&here["next"]);
+        let output = run(reef(daemon), &cmd_args(&next)).await;
+        if output.status.success() {
+            json(&output);
+        } else {
+            failed(&output, 6, "unavailable");
+            let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
+            let build_next = error["error"]["next"].clone();
+            assert!(!build_next.is_null(), "{error}");
+            asked.push(build_next.clone());
+            let argv = next_args(&build_next);
+            json(&run(reef(daemon), &cmd_args(&argv)).await);
+        }
+        rounds += 1;
+        here = json(&run(reef_at(daemon, path), &["-o", "json", "here"]).await);
+    }
+    (asked, here, rounds)
+}
+
 async fn with_repo() -> (TestDaemon, SyntheticRepo) {
     TestDaemon::with_synthetic_repo(Preset::Small).await
 }
@@ -2363,9 +2406,10 @@ async fn here_gives_conflict_advice_after_a_rebuilt_store_is_remounted() {
 }
 
 /// #646: editing a mounted store's lockfile marks the workspace
-/// `store-hash-mismatch` at `describe`; `reef here` gives the build for its
-/// new lockfile, which is the one `reef ws move --change @` names, then the
-/// move that remounts it. Following both leaves a workspace with no mark.
+/// `store-hash-mismatch` at `describe`; `reef here` makes the move that
+/// remounts it `next` and names the build the move asks for if the new
+/// lockfile has no build yet. Following only `next` (and the build the
+/// move's refusal names) reaches a workspace with no mark.
 #[tokio::test(flavor = "multi_thread")]
 async fn here_advises_the_build_and_move_for_a_store_mismatch() {
     let (daemon, repo) = with_repo().await;
@@ -2386,19 +2430,31 @@ async fn here_advises_the_build_and_move_for_a_store_mismatch() {
 
     std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
     json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
-    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
-    assert_eq!(here["attention"], "store-hash-mismatch", "{here}");
-    assert_eq!(here["step"], "describe", "{here}");
-    let commit = here["commit_id"].as_str().unwrap();
-    let build = format!("reef store build deps --repo {} --rev {commit}", repo.id);
-    let move_cmd = format!("reef ws move {id} --change @");
-    let advice = format!(
-        "The lockfile no longer matches mounted store deps; `{build}` builds deps for its new lockfile, then `{move_cmd}` remounts it."
+    let first = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(first["attention"], "store-hash-mismatch", "{first}");
+    assert_eq!(first["step"], "describe", "{first}");
+
+    let (asked, here, rounds) = follow_store_advice(&daemon, &path).await;
+    assert_eq!(
+        here["attention"],
+        Value::Null,
+        "still blocked after {rounds} rounds: {here}"
     );
-    let hint = here["hint"].as_str().unwrap();
-    assert!(hint.starts_with(&advice), "{hint}");
-    assert!(!hint.contains("ws inspect"), "{hint}");
-    let next = serde_json::json!([
+    assert!(
+        here["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|store| store["verified"] == true),
+        "{here}"
+    );
+    assert!(
+        !here["hint"].as_str().unwrap().contains("no longer matches"),
+        "{here}"
+    );
+
+    let commit = first["commit_id"].as_str().unwrap();
+    let build = serde_json::json!([
         "reef",
         "store",
         "build",
@@ -2408,29 +2464,116 @@ async fn here_advises_the_build_and_move_for_a_store_mismatch() {
         "--rev",
         commit
     ]);
-    assert_eq!(here["next"], next, "{here}");
+    assert_eq!(asked, vec![build], "{asked:?}");
+    assert_eq!(
+        first["next"],
+        serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
+        "{first}"
+    );
+    let hint = first["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with(&format!(
+            "The lockfile no longer matches mounted store deps; `reef ws move {id} --change @` remounts it, and if its new lockfile has no build yet, the move names `reef store build deps --repo {} --rev {commit}`.",
+            repo.id
+        )),
+        "{hint}"
+    );
+}
 
-    // `reef ws move --change @` names the same build while it has no build.
-    let output = run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await;
-    failed(&output, 6, "unavailable");
-    let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
-    assert_eq!(error["error"]["next"], here["next"], "{error}");
+/// #646: with two mismatched stores, following only `next` (the move) and
+/// the build each refusal names visits both builds in the hint's order and
+/// remounts both stores, leaving a workspace with no mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_follows_next_to_clean_for_two_mismatched_stores() {
+    let (daemon, repo) = with_repo().await;
+    let spec = format!(
+        "{}[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"vendor/tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n",
+        store_spec("mkdir -p \"$REEF_STORE_DIR\"")
+    );
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &spec),
+            ("deps.lock", "v1\n"),
+            ("tools.lock", "t1\n"),
+        ],
+    )
+    .await;
+    for store in ["deps", "tools"] {
+        json(
+            &run(
+                reef(&daemon),
+                &["store", "build", store, "--repo", &repo.id],
+            )
+            .await,
+        );
+    }
 
-    let build_argv: Vec<&str> = next
-        .as_array()
-        .unwrap()
-        .iter()
-        .skip(1)
-        .map(|arg| arg.as_str().unwrap())
-        .collect();
-    json(&run(reef(&daemon), &build_argv).await);
-    json(&run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await);
-    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
-    assert_eq!(here["attention"], Value::Null, "{here}");
-    assert_eq!(here["stores"][0]["verified"], true, "{here}");
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    let stores = ws["stores"].as_array().unwrap();
+    assert_eq!(stores.len(), 2, "{ws}");
+    assert!(stores.iter().all(|store| store["verified"] == true), "{ws}");
+
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    std::fs::write(path.join("tools.lock"), "t2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
+    let first = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(first["attention"], "store-hash-mismatch", "{first}");
+    assert_eq!(first["step"], "describe", "{first}");
+    assert!(
+        first["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|store| store["verified"] == false),
+        "{first}"
+    );
+
+    let (asked, here, rounds) = follow_store_advice(&daemon, &path).await;
+    assert_eq!(
+        here["attention"],
+        Value::Null,
+        "still blocked after {rounds} rounds: {here}"
+    );
+    let stores = here["stores"].as_array().unwrap();
+    assert_eq!(stores.len(), 2, "{here}");
+    assert!(
+        stores.iter().all(|store| store["verified"] == true),
+        "{here}"
+    );
     assert!(
         !here["hint"].as_str().unwrap().contains("no longer matches"),
         "{here}"
+    );
+
+    let commit = first["commit_id"].as_str().unwrap();
+    let build = |name: &str| {
+        serde_json::json!([
+            "reef",
+            "store",
+            "build",
+            name,
+            "--repo",
+            repo.id.as_str(),
+            "--rev",
+            commit
+        ])
+    };
+    assert_eq!(asked, vec![build("deps"), build("tools")], "{asked:?}");
+    assert_eq!(
+        first["next"],
+        serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
+        "{first}"
+    );
+    let hint = first["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with(&format!(
+            "The lockfiles no longer match mounted stores deps, tools; `reef ws move {id} --change @` remounts them, and if a store has no build for its new lockfile yet, the move names `reef store build deps --repo {} --rev {commit}` for deps, then `reef store build tools --repo {} --rev {commit}` for tools.",
+            repo.id, repo.id
+        )),
+        "{hint}"
     );
 }
 
