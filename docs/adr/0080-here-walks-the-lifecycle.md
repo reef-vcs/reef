@@ -60,3 +60,10 @@ Separately, `DescribeChange` never snapshotted (#327). A file written just befor
 - **Quote the decline reason in the hint** after "untrusted:". Rejected: `hint` is what an agent reads as advice (S-216).
 - **`next` = `reef publish`** for a described change in a repository without proposals. Rejected: pushing to a team's remote is the operator's call, and `next` is something agents run.
 - **A "your change landed" step from a landed parent.** Rejected: a workspace created on a trunk head that someone else landed through Reef has the same parent.
+
+## Amendment, 2026-12-21 (#634): a store mismatch yields to a conflict
+
+ADR 0022 decision 6 marks a workspace `store-hash-mismatch` when a mounted store's lockfile changes; after #632 a rebase that leaves the lockfile conflicted sets it too. Decision 5 put attention ahead of conflicts, so `reef here` answered `It needs attention; inspect it before going on.` with `next: reef ws inspect <id>` and hid the conflict advice (`reef conflict show --hunks`) that the agent had to act on, and `ask` lost its "Do not edit the conflicted files" hint the same way.
+
+- **A block that only a store mismatch causes yields to `resolve` and `ask`.** When the attention mark is `store-hash-mismatch` or does not block, and the only other reason `blocked` holds is a store with `verified: false`, `reef here` gives the step's conflict advice and `next` exactly as it does without the mark, followed by one sentence naming each store whose lockfile no longer matches and saying `reef here` gives its next step once the conflict is resolved. It does not promise the mark clears.
+- **Every other blocking mark still comes first, unchanged.** Divergence, `final-snapshot-failed`, any other `Blocks` mark, a `Detailed` mark with no missing stores, and any other step keep `ws inspect` first and today's output byte for byte. Those marks are not caused by the conflict and resolving it does not clear them, while a conflicted lockfile is what the agent must fix first.
