@@ -3322,6 +3322,81 @@ mod tests {
         }
     }
 
+    /// #646 review 2: on an overlay backend the move empties the upper
+    /// layer, ignored files with it, so the move stays in the hint with the
+    /// warning and `next` is the step's, as for a missing store (#602,
+    /// ADR 0022).
+    #[test]
+    fn on_overlay_a_store_mismatch_names_the_move_and_leaves_next_to_the_step() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let store_hint = "The lockfiles no longer match mounted stores deps, web; `reef ws move 0123456789abcdef --change @` remounts them, and if a store has no build for its new lockfile yet, the move names `reef store build deps --repo fedcba9876543210 --rev c0ffee` for deps, then `reef store build web --repo fedcba9876543210 --rev c0ffee` for web.";
+        let cases = [
+            (
+                Step::Work,
+                "Work here; release it when done (a final snapshot is taken first).",
+                ["reef", "ws", "release", "0123456789abcdef"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            (
+                Step::Describe,
+                "3 files changed, and the change has no description: describe it.",
+                ["reef", "describe", "-m"].map(str::to_owned).to_vec(),
+            ),
+        ];
+        for backend in ["overlayfs", "fuse-overlayfs"] {
+            let overlay = format!(
+                "On {backend}, the move also deletes ignored files (build output, .env): copy out what you need first."
+            );
+            for (step, step_hint, step_next) in &cases {
+                let mut ws = stepped(*step, State::Draft, false);
+                ws.commit_id = "c0ffee".into();
+                ws.backend = backend.into();
+                ws.attention =
+                    reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+                ws.stores = vec![
+                    mounted("deps", "vendor/deps", false),
+                    mounted("tools", "local/tools", true),
+                    mounted("web", "other/web", false),
+                ];
+                let (hint, next) = advise_with_disk(&ws, false, false, None);
+                assert_eq!(&next, step_next, "{backend} {step:?}: {hint}");
+                assert_eq!(
+                    hint,
+                    format!("{step_hint} {store_hint} {overlay}"),
+                    "{backend} {step:?}"
+                );
+                assert_eq!(
+                    hint.matches("ignored files").count(),
+                    1,
+                    "{backend} {step:?}: {hint}"
+                );
+            }
+        }
+    }
+
+    /// #646 review 2: on a non-overlay backend the move stays `next` and
+    /// the hint carries no ignored-file warning.
+    #[test]
+    fn a_store_mismatch_moves_next_on_apfs_and_copy() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for backend in ["apfs", "copy"] {
+            let mut ws = stepped(Step::Work, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.backend = backend.into();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{backend}: {hint}"
+            );
+            assert!(!hint.contains("ignored files"), "{backend}: {hint}");
+        }
+    }
+
     /// #646: advice that is not a store mismatch alone keeps main's answer:
     /// divergence, another blocking mark, a missing store or blocked mount,
     /// a mark naming no unverified store, and a lease in its grace outside
