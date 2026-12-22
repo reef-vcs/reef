@@ -654,20 +654,11 @@ impl Manager {
         let MarkChange::Write(attention) = change else {
             return true;
         };
-        match self.db.set_workspace_attention(record.id, attention, None) {
-            Ok(()) => {
-                record.attention = attention;
-                true
-            }
-            Err(error) => {
-                tracing::error!(
-                    workspace_id = %record.id,
-                    error = %ErrorChain(&error),
-                    "cannot mark the workspace"
-                );
-                false
-            }
+        let written = self.set_store_attention(record.id, attention);
+        if written {
+            record.attention = attention;
         }
+        written
     }
 
     /// After a snapshot whose working-copy commit is `outcome.commit_id`:
@@ -749,7 +740,9 @@ impl Manager {
         else {
             return;
         };
-        if !self.set_store_attention(entry, attention) {
+        if self.set_store_attention(id, attention) {
+            entry.set_attention(attention);
+        } else {
             // The mark never reached the row: forget this check unless a
             // newer one has already recorded its own commit (#650).
             let mut stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
@@ -759,18 +752,13 @@ impl Manager {
         }
     }
 
-    /// Sets the workspace's mark to `attention`, or clears it when `None`,
-    /// updating the loaded entry, and logs a failed write. Returns whether
-    /// the row's mark is up to date, false after a failed write so the
-    /// snapshot check is forgotten and the next snapshot checks again
-    /// (#650).
-    fn set_store_attention(&self, entry: &WorkspaceEntry, attention: Option<Attention>) -> bool {
-        let id = entry.paths.id;
+    /// Writes `attention` (or clears it when `None`) to workspace `id`'s
+    /// row and logs a failed write. Returns whether the row's mark is up to
+    /// date, false after a failed write so the caller keeps its old
+    /// in-memory mark and the next snapshot checks again (#645, #650).
+    fn set_store_attention(&self, id: WorkspaceId, attention: Option<Attention>) -> bool {
         match self.db.set_workspace_attention(id, attention, None) {
-            Ok(()) => {
-                entry.set_attention(attention);
-                true
-            }
+            Ok(()) => true,
             Err(error) => {
                 tracing::error!(workspace_id = %id, error = %ErrorChain(&error), "cannot mark the workspace");
                 false
