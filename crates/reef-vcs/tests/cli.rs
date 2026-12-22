@@ -2688,15 +2688,17 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
     std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
     json(&run(reef(&daemon), &["ws", "snapshot", &id]).await);
 
-    let mut tries = 0;
+    let deadline = Instant::now() + Duration::from_secs(15);
     let first = loop {
         let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
         if here["lease"]["state"] == "in_grace" {
             break here;
         }
-        tries += 1;
-        assert!(tries < 60, "never entered the lease grace: {here}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            Instant::now() < deadline,
+            "never entered the lease grace: {here}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(first["attention"], "store-hash-mismatch", "{first}");
     assert_eq!(
