@@ -520,15 +520,11 @@ async fn restart_applies_grace() {
         inspect(&daemon.client, &ws).await.state() == v1::WorkspaceState::Reclaimed
     })
     .await;
-    // Measured from the restart, not from the wait: the grace starts in
-    // `Daemon::start`, and startup, connect, the first tick and the inspect
-    // above all spend it.
-    let reclaimed_at = now_ms();
-    let earliest = started + i64::try_from(RESTART_GRACE.as_millis()).unwrap() - 500;
+    let grace_ended_at = expires_at + i64::try_from(GRACE.as_millis()).unwrap();
+    let reclaimed_at = reclaims_of(&daemon, &ws)[0].at.0;
     assert!(
-        reclaimed_at >= earliest,
-        "reclaimed {} ms after the restart, inside the restart grace",
-        reclaimed_at - started
+        reclaimed_at > grace_ended_at,
+        "reclaimed at {reclaimed_at}, before the lease's grace ended at {grace_ended_at} (expires_at {expires_at} + {GRACE:?})"
     );
 }
 
