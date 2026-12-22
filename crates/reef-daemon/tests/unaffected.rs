@@ -422,6 +422,31 @@ async fn status_until(
     }
 }
 
+/// Waits until `change`'s status has been judged again after `previous`,
+/// and returns it.
+async fn rejudged(
+    client: &Client,
+    repo: &str,
+    change: &v1::Change,
+    previous: &v1::AutomaticStatus,
+) -> v1::AutomaticStatus {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let found = status(client, repo, change).await;
+        if let Some(found) = &found
+            && found.evaluated_at != previous.evaluated_at
+        {
+            return found.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} was not judged again: {found:#?}",
+            change.change_id
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The jobs of the repository, newest first.
 async fn jobs(client: &Client, repo: &str) -> Vec<v1::Job> {
     client
@@ -869,6 +894,14 @@ async fn without_the_index_the_full_set() {
         )],
     )
     .await;
+    // Hold the change's index pass: with a zero wait the pass can finish
+    // before the timeout polls, and the judgment would see it indexed.
+    let (_reached, release) = daemon
+        .handle
+        .state()
+        .symbols
+        .hold_next_pass(repo.id.parse().unwrap())
+        .unwrap();
     propose(client, &repo.id, &change).await;
     let waiting = status_until(client, &repo.id, &change, AutomaticState::Waiting).await;
     let mut asked = asked_for(client, &repo.id, &waiting.job_ids).await;
@@ -878,6 +911,7 @@ async fn without_the_index_the_full_set() {
         vec![TARGETS.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>()],
         "{waiting:#?}"
     );
+    release.send(()).unwrap();
     // The word `not_indexed` is the policy's (its tests 5); here the
     // promise is the fallback: with no wait for the pass, every target is
     // asked for.
@@ -1252,6 +1286,14 @@ async fn a_wider_open_job_counts() {
         )],
     )
     .await;
+    // Hold the first pass: with a zero wait the pass can finish before the
+    // timeout polls, and the first judgment would ask for `crates/a` only.
+    let (_reached, release) = daemon
+        .handle
+        .state()
+        .symbols
+        .hold_next_pass(repo.id.parse().unwrap())
+        .unwrap();
     propose(client, &repo.id, &change).await;
     let waiting = status_until(client, &repo.id, &change, AutomaticState::Waiting).await;
     assert_eq!(waiting.job_ids.len(), 1, "{waiting:#?}");
@@ -1260,7 +1302,8 @@ async fn a_wider_open_job_counts() {
 
     // The index catches up; a later judgment needs `crates/a` only, and
     // the wider open job is the job asked for.
-    client
+    release.send(()).unwrap();
+    let indexed = client
         .index_symbols(IndexSymbolsRequest {
             repo: repo.id.clone(),
             revision: change.commit_id.clone(),
@@ -1272,21 +1315,28 @@ async fn a_wider_open_job_counts() {
         })
         .await
         .unwrap();
+    assert_eq!(
+        indexed.status.unwrap().state(),
+        v1::SymbolIndexState::Complete,
+        "the index caught up"
+    );
     daemon
         .handle
         .state()
         .policy
         .set_select_wait(Duration::from_secs(30));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = status(client, &repo.id, &change).await.unwrap();
-        if status.state() == AutomaticState::Waiting && !status.job_ids.is_empty() {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "{status:#?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The index pass ending changes no evaluation key, so mark the
+    // proposal as the daemon does when something outside the keys changed,
+    // and wait for the judgment that follows.
+    let state = daemon.handle.state();
+    state
+        .automatic
+        .mark(repo.id.parse().unwrap(), [change.change_id.clone()]);
+    let judged = rejudged(client, &repo.id, &change, &waiting).await;
+    assert_eq!(
+        judged.job_ids, waiting.job_ids,
+        "the wider job still covers the narrower need: {judged:#?}"
+    );
     let found = jobs(client, &repo.id).await;
     assert_eq!(found.len(), 1, "one job covers the wider need: {found:#?}");
     assert_eq!(found[0].spec.as_ref().unwrap().targets.len(), 3);
