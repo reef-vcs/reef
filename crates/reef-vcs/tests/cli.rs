@@ -2632,6 +2632,156 @@ async fn here_follows_next_to_clean_for_two_mismatched_stores() {
     );
 }
 
+/// #652: a workspace in its lease grace whose only block is a store
+/// mismatch renews first. With a 15 s lease and 60 s grace, following
+/// `next` alone renews once, then runs the move (and the build its refusal
+/// names), and reaches a workspace with no mark; it never reaches
+/// `ws inspect` and converges in a bounded number of steps.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup and next-only follower followed end to end"
+)]
+async fn here_renews_first_for_a_store_mismatch_in_grace() {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+        config.file.workspace.backend =
+            reef_daemon::backend::BackendChoice::Named(reef_daemon::backend::BackendKind::Copy);
+        let lease = &mut config.file.lease;
+        lease.default = Duration::from_secs(60);
+        lease.grace = Duration::from_secs(60);
+        lease.heartbeat = Duration::from_millis(500);
+        lease.tick = Duration::from_millis(500);
+    })
+    .await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "deps", "--repo", &repo.id],
+        )
+        .await,
+    );
+
+    let ws = json(
+        &run(
+            reef(&daemon),
+            &[
+                "ws",
+                "create",
+                "--repo",
+                &repo.id,
+                "--lease",
+                "15s",
+                "--hold-while",
+                "none",
+            ],
+        )
+        .await,
+    );
+    let id = ws["id"].as_str().unwrap().to_owned();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    assert_eq!(ws["stores"][0]["verified"], true, "{ws}");
+    assert_eq!(ws["lease"]["length_ms"], 15_000, "{ws}");
+    assert_eq!(ws["lease"]["grace_ms"], 60_000, "{ws}");
+
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", &id]).await);
+
+    let deadline = Instant::now() + Duration::from_secs(75);
+    let first = loop {
+        let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+        if here["lease"]["state"] == "in_grace" {
+            break here;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never entered the lease grace: {here}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(first["attention"], "store-hash-mismatch", "{first}");
+    assert_eq!(
+        first["next"],
+        serde_json::json!(["reef", "ws", "renew", id]),
+        "{first}"
+    );
+    let hint = first["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with(
+            "Its lease ran out; renew it to keep working here, or release it. It is reclaimed when the grace period ends. The lockfile no longer matches mounted store deps; `reef here` gives the move that remounts it once the lease is renewed."
+        ),
+        "{hint}"
+    );
+    assert!(!hint.contains("ws inspect"), "{hint}");
+
+    let mut here = first;
+    let mut followed: Vec<String> = Vec::new();
+    let mut builds = 0;
+    for _ in 0..12 {
+        if here["attention"] == Value::Null
+            && here["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|store| store["verified"] == true)
+        {
+            break;
+        }
+        let next = next_args(&here["next"]);
+        assert!(next.len() >= 3, "{here}");
+        assert_ne!(next[..2], ["ws", "inspect"], "{here}");
+        followed.push(format!("reef {}", next.join(" ")));
+        let output = run(reef(&daemon), &cmd_args(&next)).await;
+        if !output.status.success() {
+            failed(&output, 6, "unavailable");
+            let error: Value = serde_json::from_str(&stdout(&output)).unwrap();
+            let build_next = error["error"]["next"].clone();
+            assert!(!build_next.is_null(), "{error}");
+            builds += 1;
+            let build = next_args(&build_next);
+            assert_eq!(build[..2], ["store", "build"], "{error}");
+            json(&run(reef(&daemon), &cmd_args(&build)).await);
+        }
+        here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    }
+    assert_eq!(
+        here["attention"],
+        Value::Null,
+        "still blocked: {here}; followed {followed:?}"
+    );
+    assert!(
+        here["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|store| store["verified"] == true),
+        "{here}"
+    );
+    assert_eq!(builds, 1, "{followed:?}");
+    assert_eq!(followed[0], format!("reef ws renew {id}"), "{followed:?}");
+    assert_eq!(
+        followed
+            .iter()
+            .filter(|command| command.starts_with(&format!("reef ws renew {id}")))
+            .count(),
+        1,
+        "{followed:?}"
+    );
+    assert!(
+        followed
+            .iter()
+            .any(|command| command.starts_with(&format!("reef ws move {id} --change @"))),
+        "{followed:?}"
+    );
+    assert!(
+        followed
+            .iter()
+            .all(|command| !command.contains("ws inspect")),
+        "{followed:?}"
+    );
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets
