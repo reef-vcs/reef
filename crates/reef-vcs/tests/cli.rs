@@ -2224,6 +2224,127 @@ async fn here_unblocked_unbuilt_beside_blocked_built_follows_the_sentence() {
     assert!(!hint.contains("which mounts them all"), "{hint}");
 }
 
+/// #634: a rebase that leaves a mounted store's lockfile conflicted marks
+/// the workspace `store-hash-mismatch`; `reef here` still gives the
+/// conflict advice first, with `next` the conflict show and a sentence
+/// naming the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_gives_the_conflict_advice_before_a_store_mismatch() {
+    let (daemon, repo) = with_repo().await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "deps", "--repo", &repo.id],
+        )
+        .await,
+    );
+
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    assert_eq!(ws["stores"][0]["name"], "deps", "{ws}");
+    assert_eq!(ws["stores"][0]["verified"], true, "{ws}");
+
+    // The workspace's lockfile changes, and trunk's changes differently.
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
+    land(&repo.root, &[("deps.lock", "trunk\n")]);
+    json(
+        &run(
+            reef_at(&daemon, &path),
+            &["rebase", "--no-fetch", "-o", "json"],
+        )
+        .await,
+    );
+
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(here["attention"], "store-hash-mismatch", "{here}");
+    assert_eq!(here["step"], "resolve", "{here}");
+    assert_eq!(
+        here["next"],
+        serde_json::json!(["reef", "conflict", "show", "--hunks"]),
+        "{here}"
+    );
+    let hint = here["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with(
+            "Its change has conflicts in 1 file; `reef conflict show --hunks` shows each side"
+        ),
+        "{hint}"
+    );
+    assert!(
+        hint.contains(
+            "The lockfile no longer matches mounted store deps; `reef here` gives its next step once the conflict is resolved."
+        ),
+        "{hint}"
+    );
+}
+
+/// Points `main` at a new commit on the head writing `files`, as a landing
+/// would; its id.
+fn land(root: &Path, files: &[(&str, &str)]) -> String {
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::{RefName, WorkspaceName};
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPathBuf;
+    let repo = load_repo(root);
+    let head = repo
+        .view()
+        .get_wc_commit_id(WorkspaceName::DEFAULT)
+        .unwrap()
+        .clone();
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let parent = pollster::block_on(store.get_commit_async(&head)).unwrap();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(parent.tree());
+    for (file, text) in files {
+        let path = RepoPathBuf::from_internal_string(*file).unwrap();
+        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        builder.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let commit = pollster::block_on(
+        tx.repo_mut()
+            .new_commit(vec![parent.id().clone()], tree)
+            .set_description("landed")
+            .write(),
+    )
+    .unwrap();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
+    pollster::block_on(tx.commit("landed")).unwrap();
+    commit.id().hex()
+}
+
+/// Opens `root` at its head with jj-lib.
+fn load_repo(root: &Path) -> std::sync::Arc<jj_lib::repo::ReadonlyRepo> {
+    use jj_lib::default_backend_factories::{
+        default_backend_factories, default_working_copy_factories,
+    };
+    let settings = reef_daemon::testing::test_settings();
+    let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+        .create(root)
+        .unwrap()
+        .load(
+            &settings,
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .unwrap();
+    pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap()
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets

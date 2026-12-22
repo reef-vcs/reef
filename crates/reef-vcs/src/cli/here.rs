@@ -2997,6 +2997,109 @@ mod tests {
         }
     }
 
+    /// A mounted store named `name` at `mount`, `verified` or not.
+    fn mounted(name: &str, mount: &str, verified: bool) -> reef_client::json::MountedStore {
+        reef_client::json::MountedStore {
+            name: name.into(),
+            lockfile_hash: "ab".into(),
+            mount: mount.into(),
+            mode: "symlink".into(),
+            verified,
+        }
+    }
+
+    /// #634: a `resolve` step whose only block is `store-hash-mismatch`
+    /// gets the conflict advice first, then a sentence naming each store
+    /// whose lockfile no longer matches.
+    #[test]
+    fn a_store_mismatch_yields_to_a_conflict() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let mut ws = stepped(Step::Resolve, State::Draft, false);
+        ws.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+        ws.stores = vec![
+            mounted("deps", "vendor/deps", false),
+            mounted("tools", "local/tools", true),
+            mounted("web", "other/web", false),
+        ];
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(next, ["reef", "conflict", "show", "--hunks"], "{hint}");
+        assert!(
+            hint.starts_with(
+                "Its change has conflicts in 2 files; `reef conflict show --hunks` shows each side"
+            ),
+            "{hint}"
+        );
+        assert!(
+            hint.ends_with(
+                "The lockfiles no longer match mounted stores deps, web; `reef here` gives its next step once the conflict is resolved."
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("tools"), "{hint}");
+    }
+
+    /// #634: `ask` with only an unverified store keeps the "Do not edit"
+    /// hint, then names the store.
+    #[test]
+    fn an_unverified_store_yields_to_ask() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let mut ws = stepped(Step::Ask, State::Draft, false);
+        ws.stores = vec![mounted("deps", "vendor/deps", false)];
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert!(hint.contains("Do not edit the conflicted files"), "{hint}");
+        assert!(hint.contains("waits for a person"), "{hint}");
+        assert_eq!(next[..4], ["reef", "ask", "--reason", "conflict"], "{hint}");
+        assert!(
+            hint.ends_with(
+                "The lockfile no longer matches mounted store deps; `reef here` gives its next step once the conflict is resolved."
+            ),
+            "{hint}"
+        );
+    }
+
+    /// #634: another blocking mark beside a store mismatch still sends the
+    /// workspace to `ws inspect` at `resolve`, unchanged.
+    #[test]
+    fn another_blocking_mark_still_comes_before_resolve() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let mut ws = stepped(Step::Resolve, State::Draft, false);
+        ws.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::FinalSnapshotFailed.into());
+        ws.stores = vec![mounted("deps", "vendor/deps", false)];
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(hint, "It needs attention; inspect it before going on.");
+        assert_eq!(next, ["reef", "ws", "inspect", "0123456789abcdef"]);
+        // A `Detailed` mark with no missing stores still blocks too.
+        ws.attention = reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+        let (hint, next) = advise_with_disk(&ws, false, false, None);
+        assert_eq!(hint, "It needs attention; inspect it before going on.");
+        assert_eq!(next, ["reef", "ws", "inspect", "0123456789abcdef"]);
+    }
+
+    /// #634: `work` and other steps with `store-hash-mismatch` keep
+    /// `ws inspect` first, unchanged.
+    #[test]
+    fn a_store_mismatch_still_blocks_work() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                hint, "It needs attention; inspect it before going on.",
+                "{step:?}"
+            );
+            assert_eq!(
+                next,
+                ["reef", "ws", "inspect", "0123456789abcdef"],
+                "{step:?}"
+            );
+        }
+    }
+
     /// #608 review: a daemon older than API revision 78 names no missing
     /// store, so a store-missing workspace is sent to `ws inspect`, as
     /// before #602.
