@@ -13,7 +13,7 @@ pub(crate) mod schema;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -108,15 +108,11 @@ pub(crate) fn daemon_beside(dir: &Path) {
     std::os::unix::fs::symlink(daemon_bin(), dir.join("reef-daemon")).unwrap();
 }
 
-/// Points `main` at a new commit on the root commit holding a permissive
-/// `reef-policy.toml`, so a landing has a policy that allows it (R3.13).
-pub(crate) fn set_main_with_policy(root: &Path) {
+/// Opens `root` at its head with jj-lib.
+pub(crate) fn load_repo(root: &Path) -> Arc<jj_lib::repo::ReadonlyRepo> {
     use jj_lib::default_backend_factories::{
         default_backend_factories, default_working_copy_factories,
     };
-    use jj_lib::op_store::RefTarget;
-    use jj_lib::ref_name::RefName;
-    use jj_lib::repo::Repo as _;
     let settings = reef_daemon::testing::test_settings();
     let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
         .create(root)
@@ -127,7 +123,93 @@ pub(crate) fn set_main_with_policy(root: &Path) {
             &default_working_copy_factories(),
         )
         .unwrap();
-    let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
+    pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap()
+}
+
+/// Points `main` at a new commit on the head writing `files`, as a landing
+/// would; its id.
+pub(crate) fn land(root: &Path, files: &[(&str, &str)]) -> String {
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::{RefName, WorkspaceName};
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPathBuf;
+    let repo = load_repo(root);
+    let head = repo
+        .view()
+        .get_wc_commit_id(WorkspaceName::DEFAULT)
+        .unwrap()
+        .clone();
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let parent = pollster::block_on(store.get_commit_async(&head)).unwrap();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(parent.tree());
+    for (file, text) in files {
+        let path = RepoPathBuf::from_internal_string(*file).unwrap();
+        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        builder.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let commit = pollster::block_on(
+        tx.repo_mut()
+            .new_commit(vec![parent.id().clone()], tree)
+            .set_description("landed")
+            .write(),
+    )
+    .unwrap();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
+    pollster::block_on(tx.commit("landed")).unwrap();
+    commit.id().hex()
+}
+
+/// Points `main` at a new commit on the root commit holding `files` and
+/// nothing else.
+pub(crate) fn set_main_files(root: &Path, files: &[(&str, &str)]) {
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::RefName;
+    use jj_lib::repo::Repo as _;
+    let repo = load_repo(root);
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let mut builder =
+        jj_lib::merged_tree_builder::MergedTreeBuilder::new(store.empty_merged_tree());
+    for (name, text) in files {
+        let path = jj_lib::repo_path::RepoPathBuf::from_internal_string(*name).unwrap();
+        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        builder.set_or_remove(
+            path,
+            Some(jj_lib::backend::TreeValue::File {
+                id,
+                executable: false,
+                copy_id: jj_lib::backend::CopyId::placeholder(),
+            }),
+        );
+    }
+    let tree = pollster::block_on(builder.write_tree()).unwrap();
+    let root_commit = tx.repo().store().root_commit_id().clone();
+    let commit =
+        pollster::block_on(tx.repo_mut().new_commit(vec![root_commit], tree).write()).unwrap();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
+    pollster::block_on(tx.commit("main")).unwrap();
+}
+
+/// Points `main` at a new commit on the root commit holding a permissive
+/// `reef-policy.toml`, so a landing has a policy that allows it (R3.13).
+pub(crate) fn set_main_with_policy(root: &Path) {
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::RefName;
+    use jj_lib::repo::Repo as _;
+    let repo = load_repo(root);
     let mut tx = repo.start_transaction();
     let store = tx.repo().store().clone();
     let path = jj_lib::repo_path::RepoPathBuf::from_internal_string("reef-policy.toml").unwrap();

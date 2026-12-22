@@ -2224,6 +2224,144 @@ async fn here_unblocked_unbuilt_beside_blocked_built_follows_the_sentence() {
     assert!(!hint.contains("which mounts them all"), "{hint}");
 }
 
+/// #634: a rebase that leaves a mounted store's lockfile conflicted marks
+/// the workspace `store-hash-mismatch`; `reef here` still gives the
+/// conflict advice first, with `next` the conflict show and a sentence
+/// naming the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_gives_the_conflict_advice_before_a_store_mismatch() {
+    let (daemon, repo) = with_repo().await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "deps", "--repo", &repo.id],
+        )
+        .await,
+    );
+
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    assert_eq!(ws["stores"][0]["name"], "deps", "{ws}");
+    assert_eq!(ws["stores"][0]["verified"], true, "{ws}");
+
+    // The workspace's lockfile changes, and trunk's changes differently.
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
+    common::land(&repo.root, &[("deps.lock", "trunk\n")]);
+    json(
+        &run(
+            reef_at(&daemon, &path),
+            &["rebase", "--no-fetch", "-o", "json"],
+        )
+        .await,
+    );
+
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(here["attention"], "store-hash-mismatch", "{here}");
+    assert_eq!(here["step"], "resolve", "{here}");
+    assert_eq!(
+        here["next"],
+        serde_json::json!(["reef", "conflict", "show", "--hunks"]),
+        "{here}"
+    );
+    let hint = here["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with(
+            "Its change has conflicts in 1 file; `reef conflict show --hunks` shows each side"
+        ),
+        "{hint}"
+    );
+    assert!(
+        hint.contains(
+            "The lockfile no longer matches mounted store deps; `reef here` gives its next step once the conflict is resolved."
+        ),
+        "{hint}"
+    );
+}
+
+/// #632/#634: after the lockfile was rebuilt and its store remounted, a
+/// rebase that conflicts on it still gives the conflict advice and names
+/// the store; resolving it to the mounted store's lockfile clears the mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_gives_conflict_advice_after_a_rebuilt_store_is_remounted() {
+    let (daemon, repo) = with_repo().await;
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "deps", "--repo", &repo.id],
+        )
+        .await,
+    );
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    let id = ws["id"].as_str().unwrap();
+    let change_id = ws["change_id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    assert_eq!(ws["stores"][0]["verified"], true, "{ws}");
+
+    // Edit the lockfile, rebuild and remount the store for it: verified
+    // with no mark.
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
+    json(
+        &run(
+            reef(&daemon),
+            &[
+                "store", "build", "deps", "--repo", &repo.id, "--rev", change_id,
+            ],
+        )
+        .await,
+    );
+    json(&run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await);
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(here["attention"], Value::Null, "{here}");
+    assert_eq!(here["stores"][0]["verified"], true, "{here}");
+
+    // Trunk's lockfile changes differently, so the rebase conflicts on it.
+    common::land(&repo.root, &[("deps.lock", "trunk\n")]);
+    json(
+        &run(
+            reef_at(&daemon, &path),
+            &["rebase", "--no-fetch", "-o", "json"],
+        )
+        .await,
+    );
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(here["attention"], "store-hash-mismatch", "{here}");
+    assert_eq!(here["step"], "resolve", "{here}");
+    assert_eq!(
+        here["next"],
+        serde_json::json!(["reef", "conflict", "show", "--hunks"]),
+        "{here}"
+    );
+    let hint = here["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with("Its change has conflicts in 1 file; `reef conflict show --hunks`"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains(
+            "The lockfile no longer matches mounted store deps; `reef here` gives its next step once the conflict is resolved."
+        ),
+        "{hint}"
+    );
+
+    // Resolving the conflict to the mounted store's lockfile clears the mark.
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
+    let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(here["attention"], Value::Null, "{here}");
+    assert_eq!(here["stores"][0]["verified"], true, "{here}");
+    assert!(
+        !here["hint"].as_str().unwrap().contains("no longer matches"),
+        "{here}"
+    );
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets
@@ -3968,52 +4106,10 @@ async fn land_and_propose_declare_agent_under_a_harness() {
 /// R3.37 test 15: `reef explain` names the change behind a line from the
 /// repository root, where `@` would fail; its brief keeps the subject and
 /// drops the author; neither or both modes is a usage error.
-fn set_main_files(root: &Path, files: &[(&str, &str)]) {
-    use jj_lib::default_backend_factories::{
-        default_backend_factories, default_working_copy_factories,
-    };
-    use jj_lib::op_store::RefTarget;
-    use jj_lib::ref_name::RefName;
-    use jj_lib::repo::Repo as _;
-    let settings = reef_daemon::testing::test_settings();
-    let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
-        .create(root)
-        .unwrap()
-        .load(
-            &settings,
-            &default_backend_factories(),
-            &default_working_copy_factories(),
-        )
-        .unwrap();
-    let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
-    let mut tx = repo.start_transaction();
-    let store = tx.repo().store().clone();
-    let mut builder =
-        jj_lib::merged_tree_builder::MergedTreeBuilder::new(store.empty_merged_tree());
-    for (name, text) in files {
-        let path = jj_lib::repo_path::RepoPathBuf::from_internal_string(*name).unwrap();
-        let id = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
-        builder.set_or_remove(
-            path,
-            Some(jj_lib::backend::TreeValue::File {
-                id,
-                executable: false,
-                copy_id: jj_lib::backend::CopyId::placeholder(),
-            }),
-        );
-    }
-    let tree = pollster::block_on(builder.write_tree()).unwrap();
-    let root = tx.repo().store().root_commit_id().clone();
-    let commit = pollster::block_on(tx.repo_mut().new_commit(vec![root], tree).write()).unwrap();
-    tx.repo_mut()
-        .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
-    pollster::block_on(tx.commit("main")).unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn explain_cli() {
     let (daemon, repo) = with_repo().await;
-    set_main_files(
+    common::set_main_files(
         &repo.root,
         &[
             (
