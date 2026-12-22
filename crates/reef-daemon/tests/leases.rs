@@ -4,8 +4,9 @@
 //!
 //! The brief's test configuration: `lease.default = 2s`, `max = 10s`,
 //! `grace = 1s`, `restart_grace = 3s`, `tick = 500ms`, on the `small`
-//! preset. `grace_revives` raises `grace` to 5 s for itself so the clock
-//! cannot refuse its renew on a loaded runner.
+//! preset. `grace_revives` raises `grace` to 5 s for itself: it wakes 1 s
+//! into the grace, leaving 4 s to renew and at least 2.8 s of margin
+//! after its final check.
 
 #![allow(
     clippy::unwrap_used,
@@ -40,8 +41,9 @@ use reef_testing::synth::Preset;
 const OWNER: &str = "tester@host";
 const LENGTH: Duration = Duration::from_secs(2);
 const GRACE: Duration = Duration::from_secs(1);
-/// The grace `grace_revives` needs: it wakes 200 ms into the grace and
-/// must still renew with the clock well short of `expires_at + grace`.
+/// The grace `grace_revives` needs: it wakes 1 s into the grace, leaving
+/// 4 s to renew, and checks 200 ms past the grace with at least 2.8 s
+/// left on the renewed lease.
 const REVIVES_GRACE: Duration = Duration::from_secs(5);
 const RESTART_GRACE: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(500);
@@ -387,10 +389,10 @@ async fn grace_revives() {
     .await;
     let ws = create(&daemon, &repo).await;
     let expires_at = millis(ws.lease.as_ref().unwrap().expires_at.as_ref());
-    // Early in the grace, so a slow machine still heartbeats inside it. A
-    // create slower than the lease (a loaded machine) is in the grace
-    // already: no wait.
-    let wait = u64::try_from(expires_at + 200 - now_ms()).unwrap_or(0);
+    // A second into the grace, so a slow machine still heartbeats inside
+    // it with 4 s left. A create slower than the lease (a loaded machine)
+    // is in the grace already: no wait.
+    let wait = u64::try_from(expires_at + 1_000 - now_ms()).unwrap_or(0);
     tokio::time::sleep(Duration::from_millis(wait)).await;
     assert_eq!(
         inspect(&daemon.client, &ws).await.lease.unwrap().state(),
@@ -402,12 +404,12 @@ async fn grace_revives() {
         .await
         .unwrap();
 
-    // Check a second after the unrenewed lease's grace ends (`expires_at +
-    // 5 s`), still more than a second before the renewed lease's grace
-    // ends (`renew time + 2 s + 5 s`, at least 7.2 s after `expires_at`). A
-    // renew that did nothing is expired by then; a renewed lease is still
-    // live with margin on both sides.
-    let check_at = expires_at + i64::try_from(REVIVES_GRACE.as_millis()).unwrap() + 1_000;
+    // Check 200 ms after the unrenewed lease's grace ends (`expires_at +
+    // 5 s`), still at least 2.8 s before the renewed lease's grace ends
+    // (`renew time + 2 s + 5 s`, at least 8 s after `expires_at`). A renew
+    // that did nothing is expired by the clock; a renewed lease still has
+    // that margin.
+    let check_at = expires_at + i64::try_from(REVIVES_GRACE.as_millis()).unwrap() + 200;
     let wait = u64::try_from(check_at - now_ms()).unwrap_or(0);
     tokio::time::sleep(Duration::from_millis(wait)).await;
     let inspected = inspect(&daemon.client, &ws).await;
