@@ -846,15 +846,19 @@ fn mismatched_stores_text(ws: &Workspace) -> String {
 /// the store `next`, and name each mismatched store's build for its new
 /// lockfile in store order, as what the move asks for when a build is
 /// missing. The builds are named as `reef ws move --change @` names them
-/// for the same workspace. Called only when `blocked_before_step` holds,
-/// which already leaves a sole mismatch at `resolve` and `ask` to their
-/// conflict advice (#634). Nothing when a store mismatch does not lead: a
-/// lease in its grace outside `ws run`, a missing store beside it (a
-/// blocked mount or a tracked file at the mount keeps main's `ws inspect`,
-/// #636), another blocking mark, or no unverified store named.
+/// for the same workspace. On an overlay backend the move empties the
+/// upper layer, ignored files with it, so it stays only in the hint with
+/// `overlay_note(ws)` and `next` is the step's, as for a missing store
+/// (#602, ADR 0022). Called only when `blocked_before_step` holds, which
+/// already leaves a sole mismatch at `resolve` and `ask` to their conflict
+/// advice (#634). Nothing when a store mismatch does not lead: a lease in
+/// its grace outside `ws run`, a missing store beside it (a blocked mount
+/// or a tracked file at the mount keeps main's `ws inspect`, #636),
+/// another blocking mark, or no unverified store named.
 fn store_mismatch_advice(
     ws: &Workspace,
     in_run: bool,
+    held: bool,
     lease_state: &str,
 ) -> Option<(String, Vec<String>)> {
     if lease_state == "in_grace" && !in_run {
@@ -895,7 +899,15 @@ fn store_mismatch_advice(
             )
         }
     };
-    Some((hint, next))
+    let overlay = overlay_note(ws);
+    if overlay.is_empty() {
+        return Some((hint, next));
+    }
+    let (step_hint, step_next) = step_advice(ws, in_run, held);
+    Some((
+        join_sentences(&step_hint, &join_sentences(&hint, &overlay)),
+        step_next,
+    ))
 }
 
 /// What to inspect when a mark blocks `ws` and no store advice leads.
@@ -924,7 +936,8 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             divergent_log(&ws.id, &ws.change_id),
         ),
         ("active", "active" | "in_grace") if blocked_before_step(ws) => {
-            store_mismatch_advice(ws, in_run, lease_state).unwrap_or_else(|| inspect_advice(ws))
+            store_mismatch_advice(ws, in_run, held, lease_state)
+                .unwrap_or_else(|| inspect_advice(ws))
         }
         ("active", "in_grace") if !in_run => (
             "Its lease ran out; renew it to keep working here, or release it. It is reclaimed when the grace period ends."
@@ -951,24 +964,7 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             }
             (hint, next)
         }
-        ("active", "active" | "in_grace") if ws.step.as_deref() == Some("dependency") => {
-            dependency_step_advice(ws)
-        }
-        ("active", "active" | "in_grace") if behind_and_rebase_fits(ws) => {
-            let behind = ws.behind_trunk.unwrap_or_default();
-            let count = match behind {
-                1 => "1 commit".to_owned(),
-                1000.. => "over 1,000 commits".to_owned(),
-                n => format!("{n} commits"),
-            };
-            (
-                format!(
-                    "Its change is {count} behind trunk (as of Reef's last fetch); `reef rebase` fetches and brings it onto trunk's head, files included."
-                ),
-                argv(&["reef", "rebase", "--workspace", &ws.id]),
-            )
-        }
-        ("active", "active" | "in_grace") => lifecycle_advice(ws, in_run, held),
+        ("active", "active" | "in_grace") => step_advice(ws, in_run, held),
         ("releasing", _) => (
             "It is being released; its directory is about to go.".to_owned(),
             Vec::new(),
@@ -981,6 +977,31 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             argv(&["reef", "ws", "create", "--repo", &ws.repo_id]),
         ),
     }
+}
+
+/// The step's own advice for an active, usable workspace whose health
+/// asks for nothing first: a dependency step, a rebase when the change is
+/// behind trunk and one fits, else the step of its change.
+fn step_advice(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
+    let argv = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+    if ws.step.as_deref() == Some("dependency") {
+        return dependency_step_advice(ws);
+    }
+    if behind_and_rebase_fits(ws) {
+        let behind = ws.behind_trunk.unwrap_or_default();
+        let count = match behind {
+            1 => "1 commit".to_owned(),
+            1000.. => "over 1,000 commits".to_owned(),
+            n => format!("{n} commits"),
+        };
+        return (
+            format!(
+                "Its change is {count} behind trunk (as of Reef's last fetch); `reef rebase` fetches and brings it onto trunk's head, files included."
+            ),
+            argv(&["reef", "rebase", "--workspace", &ws.id]),
+        );
+    }
+    lifecycle_advice(ws, in_run, held)
 }
 
 /// What a conflict that waits for a person asks for (R3.28, R3.32): a help
