@@ -2420,6 +2420,7 @@ async fn here_advises_the_build_and_move_for_a_store_mismatch() {
         .as_array()
         .unwrap()
         .iter()
+        .skip(1)
         .map(|arg| arg.as_str().unwrap())
         .collect();
     json(&run(reef(&daemon), &build_argv).await);
