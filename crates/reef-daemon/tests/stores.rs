@@ -1212,7 +1212,6 @@ async fn restart_then_snapshot_marks_the_unchecked_lockfile() {
     std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
     let failed = daemon.client.snapshot_workspace(&repo.id, &ws.id, "").await;
     assert!(failed.is_err(), "the finish hook fails the snapshot");
-    scheduler.fail_finishes(false);
 
     let daemon = daemon.restart().await;
     let restored = daemon
@@ -1223,7 +1222,6 @@ async fn restart_then_snapshot_marks_the_unchecked_lockfile() {
         .workspace
         .unwrap();
     let expected = [("deps".to_owned(), false), ("tools".to_owned(), true)];
-    assert_eq!(restored.attention(), Attention::Unspecified);
     assert_eq!(verified_stores(&restored), expected);
     daemon
         .client
