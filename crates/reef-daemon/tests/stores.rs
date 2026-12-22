@@ -1429,14 +1429,14 @@ async fn restart_with_no_store_mounted_keeps_the_mark() {
     assert_eq!(after.attention(), Attention::StoreHashMismatch);
 }
 
-/// Makes writes of `store-hash-mismatch` to `ws`'s attention column fail, as
+/// Makes updates of a workspace's attention column matching `when` fail, as
 /// a full disk fails SQLite writes, until [`allow_attention_writes`].
-fn fail_attention_writes(db: &Path, ws: &str) {
+fn fail_attention_writes(db: &Path, when: &str) {
     let conn = rusqlite::Connection::open(db).unwrap();
     conn.busy_timeout(Duration::from_secs(10)).unwrap();
     conn.execute_batch(&format!(
         "CREATE TRIGGER failing_attention BEFORE UPDATE OF attention ON workspaces
-         WHEN NEW.id = '{ws}' AND NEW.attention = 'store-hash-mismatch'
+         WHEN {when}
          BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;"
     ))
     .unwrap();
@@ -1457,7 +1457,13 @@ async fn failed_store_mark_write_is_retried_at_the_next_snapshot() {
     let (daemon, repo) = two_store_fixture_with(no_automatic_snapshots).await;
     let ws = create_ok(&daemon, &repo).await;
     let db = daemon.state_dir().join("reef.sqlite3");
-    fail_attention_writes(&db, &ws.id);
+    fail_attention_writes(
+        &db,
+        &format!(
+            "NEW.id = '{}' AND NEW.attention = 'store-hash-mismatch'",
+            ws.id
+        ),
+    );
     std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
     let first = daemon
         .client
@@ -1503,6 +1509,98 @@ async fn failed_store_mark_write_is_retried_at_the_next_snapshot() {
     assert_eq!(
         verified_stores(&marked),
         [("deps".to_owned(), false), ("tools".to_owned(), true)]
+    );
+}
+
+// #650: a failed store-hash-mismatch clear records no check, so the next
+// snapshot at the same commit retries the clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_store_mark_clear_is_retried_at_the_next_snapshot() {
+    logs();
+    let (daemon, repo) = two_store_fixture_with(no_automatic_snapshots).await;
+    let ws = create_ok(&daemon, &repo).await;
+    let root = Path::new(&ws.path);
+    std::fs::write(root.join("deps.lock"), "v2\n").unwrap();
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let mismatched = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(mismatched.attention(), Attention::StoreHashMismatch);
+
+    // Restore the lockfile and record it with a failed finish, so the row's
+    // commit matches the mounted stores while the mark stays stale (#645).
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::write(root.join("deps.lock"), LOCKFILE).unwrap();
+    let failed = daemon.client.snapshot_workspace(&repo.id, &ws.id, "").await;
+    assert!(failed.is_err(), "the finish hook fails the snapshot");
+    scheduler.fail_finishes(false);
+    let stale = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(stale.attention(), Attention::StoreHashMismatch);
+
+    let db = daemon.state_dir().join("reef.sqlite3");
+    fail_attention_writes(
+        &db,
+        &format!("NEW.id = '{}' AND NEW.attention IS NULL", ws.id),
+    );
+    let attempted = daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    assert!(!attempted.changed, "nothing changed between the snapshots");
+    assert!(
+        logs().has_line(&[
+            "ERROR",
+            ws.id.as_str(),
+            "cannot mark the workspace",
+            "injected write failure",
+        ]),
+        "the failed mark clear is logged"
+    );
+    let still_marked = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(still_marked.commit_id, attempted.commit_id);
+    assert_eq!(still_marked.attention(), Attention::StoreHashMismatch);
+
+    allow_attention_writes(&db);
+    let retried = daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    assert_eq!(retried.commit_id, attempted.commit_id, "same commit");
+    assert!(!retried.changed, "nothing changed between the snapshots");
+    let cleared = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(cleared.attention(), Attention::Unspecified);
+    assert_eq!(
+        verified_stores(&cleared),
+        [("deps".to_owned(), true), ("tools".to_owned(), true)]
     );
 }
 
