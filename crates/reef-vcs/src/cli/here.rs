@@ -775,66 +775,36 @@ fn usable(ws: &Workspace) -> bool {
             .is_some_and(|lease| lease.state == "active" || lease.state == "in_grace")
 }
 
-/// Whether `ws` has an attention mark the agent must act on before going
-/// on (#579): one that blocks, or a `Detailed` one with no details, as
-/// from a daemon older than API revision 78. Or a mounted store whose
+/// Whether the agent must act on `ws`'s attention before the step's advice
+/// (#579): a mark that blocks, or a `Detailed` one with no details, as
+/// from a daemon older than API revision 78, or a mounted store whose
 /// lockfile changed: `store-missing` stays the mark then, and does not
-/// say so.
-fn blocked(ws: &Workspace) -> bool {
-    blocking_mark(ws) || ws.stores.iter().any(|store| !store.verified)
-}
-
-/// Whether `ws` has an attention mark that blocks on its own (#579): one
-/// that `Blocks`, or a `Detailed` one with no details, as from a daemon
-/// older than API revision 78.
-fn blocking_mark(ws: &Workspace) -> bool {
-    ws.attention.is_some_and(|mark| match mark.effect {
+/// say so. At `resolve` and `ask`, a block that only a store mismatch
+/// causes yields to the conflict advice instead (#634).
+fn blocked_before_step(ws: &Workspace) -> bool {
+    let blocked = ws.attention.is_some_and(|mark| match mark.effect {
         AttentionEffect::Blocks => true,
         AttentionEffect::Detailed => ws.missing_stores.is_empty(),
         AttentionEffect::Informs { .. } => false,
-    })
-}
-
-/// Whether the only reason `blocked` holds is a mounted store whose
-/// lockfile no longer matches: the mark is `store-hash-mismatch` or does
-/// not block, and the only other reason is a store with `verified` false
-/// (#634).
-fn blocked_only_by_store_mismatch(ws: &Workspace) -> bool {
-    let mark_is_mismatch = ws
-        .attention
-        .is_some_and(|mark| mark.name == "store-hash-mismatch");
-    if blocking_mark(ws) && !mark_is_mismatch {
-        return false;
-    }
-    mark_is_mismatch || ws.stores.iter().any(|store| !store.verified)
+    }) || ws.stores.iter().any(|store| !store.verified);
+    blocked && !store_mismatch_yields(ws)
 }
 
 /// Whether a block that only a store mismatch causes yields to the step:
-/// the change has a conflict to resolve or a person to ask about (#634).
-/// Every other mark and step keeps `ws inspect` first.
-fn conflict_outranks_store_mismatch(ws: &Workspace) -> bool {
-    matches!(ws.step.as_deref(), Some("resolve" | "ask")) && blocked_only_by_store_mismatch(ws)
-}
-
-/// Whether `blocked` holds and outranks the step's advice, as it does for
-/// every mark but the store mismatch that yields to `resolve` and `ask`
-/// (#634).
-fn blocked_before_step(ws: &Workspace) -> bool {
-    blocked(ws) && !conflict_outranks_store_mismatch(ws)
-}
-
-/// A step's advice followed by a sentence naming each store whose lockfile
-/// no longer matches when only that mismatch yields the block to the step
-/// (#634).
-fn with_mismatched_stores(
-    ws: &Workspace,
-    (mut hint, next): (String, Vec<String>),
-) -> (String, Vec<String>) {
-    if conflict_outranks_store_mismatch(ws) {
-        hint.push(' ');
-        hint.push_str(&mismatched_stores_text(ws));
-    }
-    (hint, next)
+/// `resolve` and `ask` get their conflict advice before it (#634). The
+/// mark is `store-hash-mismatch` or does not block, and the only other
+/// reason for the block is a store with `verified` false.
+fn store_mismatch_yields(ws: &Workspace) -> bool {
+    let mark = ws.attention;
+    let mark_is_mismatch = mark.is_some_and(|mark| mark.name == "store-hash-mismatch");
+    let other_mark_blocks = mark.is_some_and(|mark| match mark.effect {
+        AttentionEffect::Blocks => !mark_is_mismatch,
+        AttentionEffect::Detailed => ws.missing_stores.is_empty() && !mark_is_mismatch,
+        AttentionEffect::Informs { .. } => false,
+    });
+    !other_mark_blocks
+        && (mark_is_mismatch || ws.stores.iter().any(|store| !store.verified))
+        && matches!(ws.step.as_deref(), Some("resolve" | "ask"))
 }
 
 /// The sentence naming each store whose lockfile no longer matches, when
@@ -856,20 +826,6 @@ fn mismatched_stores_text(ws: &Workspace) -> String {
         ),
     };
     format!("{mismatched}; `reef here` gives its next step once the conflict is resolved.")
-}
-
-/// What a `resolve` step asks for: show the hunks, then combine the sides
-/// or ask a person.
-fn resolve_advice(ws: &Workspace) -> (String, Vec<String>) {
-    let files = files(ws.conflicted_path_count);
-    (
-        format!(
-            "Its change has conflicts in {files}; `reef conflict show --hunks` shows each side, who wrote it and for which task. If the sides want different behavior (a value, a rule, what a test expects, whether code should exist), that is a person's decision: do not pick one, ask with `reef ask --reason intent --tried \"<what each side does>\" -m \"<the choice to make>\"`. If one result can give both sides what they wanted, edit the files to combine them; a snapshot records the result."
-        ),
-        ["reef", "conflict", "show", "--hunks"]
-            .map(str::to_owned)
-            .to_vec(),
-    )
 }
 
 /// What to do in `ws`, by its state: release a healthy one when done (or
@@ -895,14 +851,28 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
                 .to_owned(),
             argv(&["reef", "ws", "renew", &ws.id]),
         ),
-        ("active", "active" | "in_grace") if ws.step.as_deref() == Some("ask") => {
-            with_mismatched_stores(ws, ask_advice(ws))
+        ("active", "active" | "in_grace")
+            if matches!(ws.step.as_deref(), Some("ask" | "resolve")) =>
+        {
+            let (mut hint, next) = if ws.step.as_deref() == Some("ask") {
+                ask_advice(ws)
+            } else {
+                let files = files(ws.conflicted_path_count);
+                (
+                    format!(
+                        "Its change has conflicts in {files}; `reef conflict show --hunks` shows each side, who wrote it and for which task. If the sides want different behavior (a value, a rule, what a test expects, whether code should exist), that is a person's decision: do not pick one, ask with `reef ask --reason intent --tried \"<what each side does>\" -m \"<the choice to make>\"`. If one result can give both sides what they wanted, edit the files to combine them; a snapshot records the result."
+                    ),
+                    argv(&["reef", "conflict", "show", "--hunks"]),
+                )
+            };
+            if store_mismatch_yields(ws) {
+                hint.push(' ');
+                hint.push_str(&mismatched_stores_text(ws));
+            }
+            (hint, next)
         }
         ("active", "active" | "in_grace") if ws.step.as_deref() == Some("dependency") => {
             dependency_step_advice(ws)
-        }
-        ("active", "active" | "in_grace") if ws.step.as_deref() == Some("resolve") => {
-            with_mismatched_stores(ws, resolve_advice(ws))
         }
         ("active", "active" | "in_grace") if behind_and_rebase_fits(ws) => {
             let behind = ws.behind_trunk.unwrap_or_default();
