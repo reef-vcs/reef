@@ -2728,8 +2728,8 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
         }
         let next = next_args(&here["next"]);
         assert!(next.len() >= 3, "{here}");
-        assert_ne!(next[..3], ["reef", "ws", "inspect"], "{here}");
-        followed.push(next.join(" "));
+        assert_ne!(next[..2], ["ws", "inspect"], "{here}");
+        followed.push(format!("reef {}", next.join(" ")));
         let output = run(reef(&daemon), &cmd_args(&next)).await;
         if !output.status.success() {
             failed(&output, 6, "unavailable");
@@ -2738,7 +2738,7 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
             assert!(!build_next.is_null(), "{error}");
             builds += 1;
             let build = next_args(&build_next);
-            assert_eq!(build[..3], ["reef", "store", "build"], "{error}");
+            assert_eq!(build[..2], ["store", "build"], "{error}");
             json(&run(reef(&daemon), &cmd_args(&build)).await);
         }
         here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
