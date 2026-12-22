@@ -289,9 +289,13 @@ async fn heartbeat_extends() {
 #[tokio::test(flavor = "multi_thread")]
 async fn expired_lease_is_reclaimed() {
     let (daemon, repo) = fixture().await;
+    // The write must land before an expiry tick reclaims a root that still
+    // exists; a loaded machine can spend the lease and grace here.
+    let pause = daemon.handle.state().manager.leases().pause_ticks();
     let ws = create(&daemon, &repo).await;
     let state_dir = state_dir_of(&daemon, &repo, &ws);
     std::fs::write(Path::new(&ws.path).join("last-words.txt"), "unsaved\n").unwrap();
+    drop(pause);
 
     wait_for_state(&daemon.client, &ws, v1::WorkspaceState::Reclaimed).await;
     assert!(!Path::new(&ws.path).exists(), "directory gone");
@@ -349,9 +353,13 @@ async fn expired_lease_is_reclaimed() {
 async fn expiry_with_a_gone_repository_says_it_waits() {
     let logs = common::logs();
     let (daemon, repo) = fixture().await;
+    // The daemon must stop while the workspace is still active; otherwise a
+    // tick reclaims it before the repository can be moved away.
+    let pause = daemon.handle.state().manager.leases().pause_ticks();
     let ws = create(&daemon, &repo).await;
 
     let stopped = daemon.stop_keeping().await;
+    drop(pause);
     std::fs::rename(&repo.root, repo.root.with_extension("gone")).unwrap();
     let daemon = stopped.start().await;
 
@@ -465,6 +473,8 @@ async fn too_long_is_invalid() {
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_applies_grace() {
     let (daemon, repo) = fixture().await;
+    // The daemon must stop before an expiry tick reclaims the workspace.
+    let pause = daemon.handle.state().manager.leases().pause_ticks();
     let ws = create(&daemon, &repo).await;
     let TestDaemon {
         handle,
@@ -475,6 +485,7 @@ async fn restart_applies_grace() {
     drop(client);
     handle.shutdown();
     handle.join().await.unwrap();
+    drop(pause);
     // Past expiry and grace while the daemon is down.
     tokio::time::sleep(LENGTH + GRACE + Duration::from_millis(500)).await;
 
@@ -505,13 +516,15 @@ async fn restart_applies_grace() {
         "restart grace: {expires_at} < {started} + 3 s"
     );
 
-    let elapsed = wait_for(RECLAIM_BOUND, "reclaimed after the grace", || async {
+    wait_for(RECLAIM_BOUND, "reclaimed after the grace", || async {
         inspect(&daemon.client, &ws).await.state() == v1::WorkspaceState::Reclaimed
     })
     .await;
+    let grace_ended_at = expires_at + i64::try_from(GRACE.as_millis()).unwrap();
+    let reclaimed_at = reclaims_of(&daemon, &ws)[0].at.0;
     assert!(
-        elapsed >= RESTART_GRACE.saturating_sub(Duration::from_millis(500)),
-        "reclaimed after {elapsed:?}, inside the restart grace"
+        reclaimed_at > grace_ended_at,
+        "reclaimed at {reclaimed_at}, before the lease's grace ended at {grace_ended_at} (expires_at {expires_at} + {GRACE:?})"
     );
 }
 
@@ -523,10 +536,14 @@ async fn final_snapshot_failure_keeps_directory() {
         return;
     }
     let (daemon, repo) = fixture_on_plain_directories().await;
+    // The directory must be locked before an expiry tick reclaims it with
+    // the root still readable.
+    let pause = daemon.handle.state().manager.leases().pause_ticks();
     let ws = create(&daemon, &repo).await;
     let root = Path::new(&ws.path);
     std::fs::write(root.join("last-words.txt"), "unsaved\n").unwrap();
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o000)).unwrap();
+    drop(pause);
 
     wait_for(RECLAIM_BOUND, "final-snapshot-failed", || async {
         inspect(&daemon.client, &ws).await.attention() == Attention::FinalSnapshotFailed
@@ -574,6 +591,9 @@ async fn final_snapshot_failure_keeps_directory() {
 #[tokio::test(flavor = "multi_thread")]
 async fn release_left_releasing_is_reclaimed() {
     let (daemon, repo) = fixture().await;
+    // The workspace must be stranded while active, not after a tick has
+    // already reclaimed it with its root intact.
+    let pause = daemon.handle.state().manager.leases().pause_ticks();
     let ws = create(&daemon, &repo).await;
     daemon
         .handle
@@ -586,6 +606,7 @@ async fn release_left_releasing_is_reclaimed() {
         inspect(&daemon.client, &ws).await.state(),
         v1::WorkspaceState::Releasing
     );
+    drop(pause);
 
     wait_for_state(&daemon.client, &ws, v1::WorkspaceState::Reclaimed).await;
     let reclaims = reclaims_of(&daemon, &ws);
@@ -599,8 +620,12 @@ async fn release_left_releasing_is_reclaimed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_root_is_reclaimed_without_snapshot() {
     let (daemon, repo) = fixture_on_plain_directories().await;
+    // Hold expiry until the root is gone, so a loaded machine cannot let a
+    // tick reclaim it while it still exists and take a final snapshot.
+    let pause = daemon.handle.state().manager.leases().pause_ticks();
     let ws = create(&daemon, &repo).await;
     std::fs::remove_dir_all(&ws.path).unwrap();
+    drop(pause);
 
     wait_for_state(&daemon.client, &ws, v1::WorkspaceState::Reclaimed).await;
     let reclaims = reclaims_of(&daemon, &ws);
