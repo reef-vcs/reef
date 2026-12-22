@@ -107,3 +107,9 @@ The #633 amendment left a restart's check to the first snapshot, so a workspace 
 
 - **When `load_stores` reads the lockfile ids at the row's commit and mounts at least one store again, that is a check, and it records the row's commit as the checked commit.** It applies the snapshot check's mark rule, shared by both places: a mismatch sets `store-hash-mismatch` unless the row already carries a mark that says more (divergent, a failed final snapshot, an overlay problem, a store missing), and matching mounted stores clear a `store-hash-mismatch` mark. The mark is written to the row's database record before the workspace is loaded; a failed write is logged, the restore goes on with the old mark, and no checked commit is recorded so the first snapshot checks again.
 - **When no store is mounted again, the restart leaves the row's mark and records no checked commit**, as the snapshot check returns early with no mounted stores; the first snapshot checks. The same fallback applies when the ids could not be read: the mark still decides each store's `verified` flag and no checked commit is recorded. Reads still answer from the change index without a snapshot; `owes_snapshot` is unchanged.
+
+## Amendment, 2026-12-22 (#650): a failed mark write records no snapshot check
+
+The #633 amendment had `verify_stores` record the commit it checked before writing the mark, so a failed `store-hash-mismatch` write left that commit checked; every later snapshot at the same commit returned early and the workspace stayed unmarked until its commit moved.
+
+- **A failed mark write records no check.** `set_store_attention` reports whether the row's mark is up to date, as the restart check does. When the write fails, the snapshot check clears the checked commit if it still holds the commit that check recorded, so a newer check's commit stays; a check that needs no mark write keeps its checked commit. The mark rule, the restart path and when the check runs are unchanged.

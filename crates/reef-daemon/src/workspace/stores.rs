@@ -676,8 +676,9 @@ impl Manager {
     /// were already checked at that commit. A lockfile path that is no
     /// regular file has no id and differs. A difference marks the workspace
     /// `store-hash-mismatch` and logs a warning; the mount stays. When every
-    /// lockfile matches again, the mark is cleared. A failed read records no
-    /// check, so the next snapshot tries again. Failures are logged.
+    /// lockfile matches again, the mark is cleared. A failed read or mark
+    /// write records no check, so the next snapshot tries again. Failures
+    /// are logged.
     pub(super) async fn verify_stores(
         &self,
         entry: &Arc<WorkspaceEntry>,
@@ -744,19 +745,35 @@ impl Manager {
                 "the workspace's lockfile no longer matches its mounted store; it needs a store build for the new lockfile and a ws move to remount"
             );
         }
-        if let MarkChange::Write(attention) =
-            mark_after_store_check(current, !mismatched.is_empty())
-        {
-            self.set_store_attention(entry, attention);
+        let MarkChange::Write(attention) = mark_after_store_check(current, !mismatched.is_empty())
+        else {
+            return;
+        };
+        if !self.set_store_attention(entry, attention) {
+            // The mark never reached the row: forget this check unless a
+            // newer one has already recorded its own commit (#650).
+            let mut stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
+            if stores.checked.as_ref() == Some(&outcome.commit_id) {
+                stores.checked = None;
+            }
         }
     }
 
-    fn set_store_attention(&self, entry: &WorkspaceEntry, attention: Option<Attention>) {
+    /// Sets the workspace's mark to `attention`, or clears it when `None`,
+    /// updating the loaded entry, and logs a failed write. Returns whether
+    /// the row's mark is up to date, false after a failed write so the
+    /// snapshot check is forgotten and the next snapshot checks again
+    /// (#650).
+    fn set_store_attention(&self, entry: &WorkspaceEntry, attention: Option<Attention>) -> bool {
         let id = entry.paths.id;
         match self.db.set_workspace_attention(id, attention, None) {
-            Ok(()) => entry.set_attention(attention),
+            Ok(()) => {
+                entry.set_attention(attention);
+                true
+            }
             Err(error) => {
                 tracing::error!(workspace_id = %id, error = %ErrorChain(&error), "cannot mark the workspace");
+                false
             }
         }
     }
