@@ -84,6 +84,17 @@ pub(crate) fn op_meta(
         .agent(agent)
 }
 
+/// The shared stores mounted in a workspace and the working-copy commit
+/// their lockfiles were last checked against (#633).
+#[derive(Clone, Debug, Default)]
+pub struct MountedStores {
+    /// The stores mounted in it (R1.20).
+    pub stores: Vec<MountedStore>,
+    /// The commit whose lockfiles the stores were last checked against;
+    /// `None` until they are checked after the list is replaced.
+    pub checked: Option<CommitIdHex>,
+}
+
 /// One loaded workspace: what the manager holds for every `active` row.
 pub struct WorkspaceEntry {
     /// The row as last written by the manager.
@@ -110,8 +121,9 @@ pub struct WorkspaceEntry {
     pub last_scan: Mutex<Option<ScanMark>>,
     /// What its snapshots exclude beyond git's ignore rules.
     pub spec: Mutex<SnapshotSpec>,
-    /// The shared stores mounted in it (R1.20).
-    pub stores: Mutex<Vec<MountedStore>>,
+    /// The shared stores mounted in it and the commit their lockfiles
+    /// were last checked against (R1.20, #633).
+    pub stores: Mutex<MountedStores>,
     /// Its last carried snapshot's commit, when the check-out of it failed
     /// (ADR 0039). Written and read by its own snapshots, under
     /// `scan_lock`; no other workspace or write touches it.
@@ -214,6 +226,16 @@ impl WorkspaceEntry {
 
     /// A copy of its mounted stores.
     pub fn stores(&self) -> Vec<MountedStore> {
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stores
+            .clone()
+    }
+
+    /// A copy of its mounted stores and the commit they were last checked
+    /// against.
+    pub(crate) fn store_state(&self) -> MountedStores {
         self.stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

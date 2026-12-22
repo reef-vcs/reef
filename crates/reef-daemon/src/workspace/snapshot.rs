@@ -686,7 +686,7 @@ impl Manager {
             self.check_misses(entry, &trigger, &outcome, ran.carried)
                 .await;
         }
-        self.verify_stores(entry, &outcome, &record.commit_id).await;
+        self.verify_stores(entry, &outcome).await;
         self.follow_moved(
             ran.moved,
             MovedBy {

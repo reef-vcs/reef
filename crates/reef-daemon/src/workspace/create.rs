@@ -75,7 +75,8 @@ use super::manager::{forget_jj_workspace, remove_state_dir};
 use super::stores::{StoreMounts, StorePlan, StoreTarget, TreeAt, store_targets};
 use super::{
     CreateSpec, CreateTimings, Created, LastCheck, MAX_OWNER_BYTES, MAX_PURPOSE_BYTES, Manager,
-    ManagerError, MissingStore, MissingStores, SnapshotSpec, Start, WorkspaceEntry, op_meta,
+    ManagerError, MissingStore, MissingStores, MountedStores, SnapshotSpec, Start, WorkspaceEntry,
+    op_meta,
 };
 use crate::backend::{Backend, BackendChoice, BackendError, BaseEntry, WorkspacePaths, select};
 use crate::model::{Attention, RepoId, Timestamp, WorkspaceId, WorkspaceRecord, WorkspaceState};
@@ -293,13 +294,21 @@ impl Manager {
         #[cfg(feature = "testing")]
         crate::testing::create_at(crate::testing::CreateHold::AfterRow, &spec.abandoned).await;
         progress.phase("watch", 7);
+        // The stores were mounted from `resolved.commit`'s lockfiles, and
+        // only that commit's lockfiles were checked.
+        let checked =
+            (resolved.commit.as_str() == record.commit_id).then(|| resolved.commit.clone());
+        let mounted_stores = MountedStores {
+            stores: mounted.clone(),
+            checked,
+        };
         self.load_created(
             &record,
             &mut undo,
             (ws, generation),
             handle,
             resolved.spec.snapshot.clone(),
-            mounted.clone(),
+            mounted_stores,
         )
         .await;
         timings.watch_ms = lap.next();
@@ -398,7 +407,7 @@ impl Manager {
         (ws, generation): (Repo, u64),
         handle: RepoHandle,
         spec: SnapshotSpec,
-        stores: Vec<MountedStore>,
+        stores: MountedStores,
     ) {
         let Some((backend, paths)) = undo.backend.take() else {
             unreachable!("set after step 4")
