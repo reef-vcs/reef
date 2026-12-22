@@ -3420,8 +3420,8 @@ mod tests {
 
     /// #646: advice that is not a store mismatch alone keeps main's answer:
     /// divergence, another blocking mark, a missing store or blocked mount,
-    /// a mark naming no unverified store, and a lease in its grace outside
-    /// `ws run` keep `ws inspect` or their own advice.
+    /// and a mark naming no unverified store keep `ws inspect` or their own
+    /// advice.
     #[test]
     fn other_blocks_keep_main_advice_beside_a_store_mismatch() {
         use v1::{ChangeStep as Step, LifecycleState as State};
@@ -3495,12 +3495,16 @@ mod tests {
         assert_eq!(hint, "It needs attention; inspect it before going on.");
         assert_eq!(next, inspect);
 
-        // A lease in its grace outside `ws run` keeps main's `ws inspect`.
+        // A lease in its grace outside `ws run` renews first, then gives
+        // the move (#652).
         let mut in_grace = marked.clone();
         in_grace.lease.as_mut().unwrap().state = "in_grace".into();
         let (hint, next) = advise_with_disk(&in_grace, false, false, None);
-        assert_eq!(hint, "It needs attention; inspect it before going on.");
-        assert_eq!(next, inspect);
+        assert_eq!(next, ["reef", "ws", "renew", "0123456789abcdef"]);
+        assert_eq!(
+            hint,
+            "Its lease ran out; renew it to keep working here, or release it. It is reclaimed when the grace period ends. The lockfile no longer matches mounted store deps; `reef here` gives the move that remounts it once the lease is renewed."
+        );
         // Inside `ws run` the lease's grace is no block, so the store
         // advice leads there.
         let (hint, next) = advise_with_disk(&in_grace, true, false, None);
@@ -3513,6 +3517,140 @@ mod tests {
             hint.starts_with("The lockfile no longer matches mounted store deps;"),
             "{hint}"
         );
+    }
+
+    /// #652: a workspace in its lease grace outside `ws run` whose only
+    /// block is a store mismatch renews first, naming each mismatched store
+    /// in the hint. Inside `ws run` the grace is no block and #646's move
+    /// advice leads, and on an overlay backend the grace still leads.
+    #[test]
+    fn a_store_mismatch_in_grace_renews_first() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let grace = "Its lease ran out; renew it to keep working here, or release it. It is reclaimed when the grace period ends.";
+        let renew = ["reef", "ws", "renew", "0123456789abcdef"];
+        let move_next = ["reef", "ws", "move", "0123456789abcdef", "--change", "@"];
+
+        let mut one = stepped(Step::Work, State::Draft, false);
+        one.commit_id = "c0ffee".into();
+        one.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+        one.stores = vec![mounted("deps", "vendor/deps", false)];
+        one.lease.as_mut().unwrap().state = "in_grace".into();
+        let (hint, next) = advise_with_disk(&one, false, false, None);
+        assert_eq!(next, renew, "{hint}");
+        assert_eq!(
+            hint,
+            format!(
+                "{grace} The lockfile no longer matches mounted store deps; `reef here` gives the move that remounts it once the lease is renewed."
+            )
+        );
+
+        let mut two = stepped(Step::Describe, State::Draft, false);
+        two.commit_id = "c0ffee".into();
+        two.stores = vec![
+            mounted("deps", "vendor/deps", false),
+            mounted("tools", "local/tools", true),
+            mounted("web", "other/web", false),
+        ];
+        two.lease.as_mut().unwrap().state = "in_grace".into();
+        let (hint, next) = advise_with_disk(&two, false, false, None);
+        assert_eq!(next, renew, "{hint}");
+        assert_eq!(
+            hint,
+            format!(
+                "{grace} The lockfiles no longer match mounted stores deps, web; `reef here` gives the move that remounts them once the lease is renewed."
+            )
+        );
+        assert!(!hint.contains("tools"), "{hint}");
+
+        // Inside `ws run` the grace is no block: #646's move advice leads.
+        let (hint, next) = advise_with_disk(&two, true, false, None);
+        assert_eq!(next, move_next, "{hint}");
+        assert!(
+            hint.starts_with(
+                "The lockfiles no longer match mounted stores deps, web; `reef ws move 0123456789abcdef --change @` remounts them, and if a store has no build for its new lockfile yet, the move names `reef store build deps --repo fedcba9876543210 --rev c0ffee` for deps, then `reef store build web --repo fedcba9876543210 --rev c0ffee` for web."
+            ),
+            "{hint}"
+        );
+
+        // On an overlay backend the grace still leads; the move replaces
+        // it once the lease is renewed (#646).
+        for backend in ["overlayfs", "fuse-overlayfs"] {
+            let mut ws = one.clone();
+            ws.backend = backend.into();
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(next, renew, "{backend}: {hint}");
+            assert_eq!(
+                hint,
+                format!(
+                    "{grace} The lockfile no longer matches mounted store deps; `reef here` gives the move that remounts it once the lease is renewed."
+                ),
+                "{backend}"
+            );
+            let (hint, next) = advise_with_disk(&ws, true, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "release", "0123456789abcdef"],
+                "{backend}: {hint}"
+            );
+            assert!(
+                hint.contains("also deletes ignored files"),
+                "{backend}: {hint}"
+            );
+        }
+    }
+
+    /// #652: in grace, a mark naming no unverified store and a missing
+    /// store beside the mismatch keep `ws inspect`, and `resolve`/`ask`
+    /// keep their conflict path's advice.
+    #[test]
+    fn a_store_mismatch_in_grace_keeps_other_advice() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let inspect = ["reef", "ws", "inspect", "0123456789abcdef"];
+        let grace = "Its lease ran out; renew it to keep working here, or release it. It is reclaimed when the grace period ends.";
+
+        let mut no_store = stepped(Step::Work, State::Draft, false);
+        no_store.commit_id = "c0ffee".into();
+        no_store.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+        no_store.stores = vec![mounted("deps", "vendor/deps", true)];
+        no_store.lease.as_mut().unwrap().state = "in_grace".into();
+        let (hint, next) = advise_with_disk(&no_store, false, false, None);
+        assert_eq!(hint, "It needs attention; inspect it before going on.");
+        assert_eq!(next, inspect);
+
+        let mut beside_missing = stepped(Step::Work, State::Draft, false);
+        beside_missing.commit_id = "c0ffee".into();
+        beside_missing.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+        beside_missing.stores = vec![mounted("deps", "vendor/deps", false)];
+        beside_missing.missing_stores = vec![MissingStore {
+            name: "tools".into(),
+            lockfile_hash: "cd".into(),
+            mount: "local/tools".into(),
+            commit_id: "beef".into(),
+            built: true,
+        }];
+        beside_missing.lease.as_mut().unwrap().state = "in_grace".into();
+        let (hint, next) = advise_with_disk(&beside_missing, false, false, None);
+        assert_eq!(hint, "It needs attention; inspect it before going on.");
+        assert_eq!(next, inspect);
+
+        for step in [Step::Resolve, Step::Ask] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            ws.lease.as_mut().unwrap().state = "in_grace".into();
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "renew", "0123456789abcdef"],
+                "{step:?}"
+            );
+            assert_eq!(hint, grace, "{step:?}");
+        }
     }
 
     /// #608 review: a daemon older than API revision 78 names no missing
