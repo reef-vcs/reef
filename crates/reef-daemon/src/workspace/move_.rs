@@ -55,7 +55,8 @@ use tracing::Instrument as _;
 use super::create::{import_meta, resolve_start};
 use super::stores::{StorePlan, StoreRules, StoreTarget};
 use super::{
-    Manager, ManagerError, MissingStores, Moved, Start, WorkspaceEntry, base_moves, op_meta,
+    Manager, ManagerError, MissingStores, MountedStores, Moved, Start, WorkspaceEntry, base_moves,
+    op_meta,
 };
 use crate::backend::{BaseEntry, SwapOutcome};
 use crate::model::{Attention, WorkspaceId, WorkspaceState};
@@ -182,7 +183,9 @@ impl Manager {
             // No backend reads `from`; it is there for one that would.
             Ok(None) | Err(_) => base.clone(),
         };
-        let old_stores = entry.stores();
+        let old = entry.store_state();
+        let old_checked = old.checked;
+        let old_stores = old.stores;
         let mut details = Vec::new();
         // A link the unmount left is the daemon's, not the workspace's.
         let stuck = self.unmount_stores(&entry, &mut details).await;
@@ -199,7 +202,11 @@ impl Manager {
                     .into_iter()
                     .filter(|store| !own.contains(&store.mount))
                     .collect();
-                self.roll_back(&entry, &handle, &pointer, abandon_left, old_stores, &agent)
+                let old = MountedStores {
+                    stores: old_stores,
+                    checked: old_checked,
+                };
+                self.roll_back(&entry, &handle, &pointer, abandon_left, old, &agent)
                     .await;
                 if failed.checkout_started {
                     restore_tree(&entry, &handle, &pointer).await;
@@ -207,7 +214,11 @@ impl Manager {
                 return Err(*failed.error);
             }
         };
-        let (mounted, stores_missing) = self.mount_target_stores(&entry, &plan, &own).await;
+        // The stores mounted from `resolved.commit`'s lockfiles; the row
+        // records `pointer.wc.commit_id`.
+        let checked = (pointer.wc.commit_id == resolved.commit).then(|| resolved.commit.clone());
+        let (mounted, stores_missing) =
+            self.mount_target_stores(&entry, &plan, &own, checked).await;
         drop(mounting);
 
         // 6. Read again: the final snapshot and the watcher may have marked
@@ -275,6 +286,7 @@ impl Manager {
         entry: &WorkspaceEntry,
         plan: &StorePlan,
         own: &[String],
+        checked: Option<CommitIdHex>,
     ) -> (Vec<MountedStore>, bool) {
         let kind = entry.backend.kind();
         let (mounted, failed) = match self
@@ -299,11 +311,11 @@ impl Manager {
             }
         };
         let missing = !plan.missing.is_empty() || failed;
-        entry
-            .stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone_from(&mounted);
+        {
+            let mut stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
+            stores.stores.clone_from(&mounted);
+            stores.checked = checked;
+        }
         (mounted, missing)
     }
 
@@ -372,9 +384,13 @@ impl Manager {
         handle: &RepoHandle,
         pointer: &PointerMove,
         abandon_left: bool,
-        old_stores: Vec<MountedStore>,
+        old: MountedStores,
         agent: &str,
     ) {
+        let MountedStores {
+            stores: old_stores,
+            checked: old_checked,
+        } = old;
         let id = entry.paths.id;
         if pointer.op_id.is_some() {
             let name = id.jj_workspace_name();
@@ -427,7 +443,10 @@ impl Manager {
                 for (store, old) in mounted.iter_mut().zip(&old_stores) {
                     store.verified = old.verified;
                 }
-                *entry.stores.lock().unwrap_or_else(PoisonError::into_inner) = mounted;
+                *entry.stores.lock().unwrap_or_else(PoisonError::into_inner) = MountedStores {
+                    stores: mounted,
+                    checked: old_checked,
+                };
             }
             Err(error) => {
                 tracing::error!(workspace_id = %id, error = %ErrorChain(&error), "cannot mount the stores again after a failed move");

@@ -223,12 +223,8 @@ impl Manager {
     pub fn stores_in_use(&self) -> HashMap<StoreKey, u32> {
         let mut counts: HashMap<StoreKey, u32> = HashMap::new();
         for entry in self.read_entries().values() {
-            for store in entry
-                .stores
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-            {
+            let stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
+            for store in &stores.stores {
                 *counts.entry(store.key.clone()).or_default() += 1;
             }
         }
@@ -464,8 +460,10 @@ impl Manager {
         entry: &Arc<WorkspaceEntry>,
         details: &mut Vec<String>,
     ) -> Vec<String> {
-        let mounted =
-            std::mem::take(&mut *entry.stores.lock().unwrap_or_else(PoisonError::into_inner));
+        let mounted = {
+            let mut stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *stores).stores
+        };
         if mounted.is_empty() {
             return Vec::new();
         }
@@ -578,29 +576,32 @@ impl Manager {
         })
     }
 
-    /// After a snapshot that moved the working-copy commit off `previous`
-    /// (a recorded change, an adopted rewrite, or a view that moved it):
-    /// compares each mounted store's lockfile in the new commit with the one
-    /// the store was chosen by, by blob id (no rehash). A lockfile path that
-    /// is no regular file has no id and differs. A difference marks the
-    /// workspace `store-hash-mismatch` and logs a warning; the mount stays.
-    /// When every lockfile matches again, the mark is cleared. Failures are
-    /// logged.
+    /// After a snapshot whose working-copy commit is `outcome.commit_id`:
+    /// compares each mounted store's lockfile in that commit with the one
+    /// the store was chosen by, by blob id (no rehash), unless the stores
+    /// were already checked at that commit. A lockfile path that is no
+    /// regular file has no id and differs. A difference marks the workspace
+    /// `store-hash-mismatch` and logs a warning; the mount stays. When every
+    /// lockfile matches again, the mark is cleared. A failed read records no
+    /// check, so the next snapshot tries again. Failures are logged.
     pub(super) async fn verify_stores(
         &self,
         entry: &Arc<WorkspaceEntry>,
         outcome: &SnapshotOutcome,
-        previous: &str,
     ) {
-        if outcome.commit_id.as_str() == previous {
+        let (mounted, checked) = {
+            let stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
+            (stores.stores.clone(), stores.checked.clone())
+        };
+        if checked.as_ref() == Some(&outcome.commit_id) {
             return;
         }
-        let mounted = entry.stores();
         if mounted.is_empty() {
             return;
         }
         let id = entry.paths.id;
         let commit = outcome.commit_id.clone();
+        let checked_commit = commit.clone();
         let lockfiles: Vec<String> = mounted.iter().map(|store| store.lockfile.clone()).collect();
         let read = entry
             .repo
@@ -622,13 +623,23 @@ impl Manager {
         let mut mismatched = Vec::new();
         {
             let mut stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
-            for (store, now) in stores.iter_mut().zip(&ids) {
+            let same_list = stores.stores.len() == mounted.len()
+                && stores.stores.iter().zip(&mounted).all(|(now, read)| {
+                    now.key == read.key
+                        && now.lockfile == read.lockfile
+                        && now.lockfile_id == read.lockfile_id
+                });
+            if !same_list {
+                return;
+            }
+            for (store, now) in stores.stores.iter_mut().zip(&ids) {
                 let verified = now.as_deref() == Some(store.lockfile_id.as_str());
                 if !verified {
                     mismatched.push(store.key.name.clone());
                 }
                 store.verified = verified;
             }
+            stores.checked = Some(checked_commit);
         }
         let current = entry.record().attention;
         if mismatched.is_empty() {

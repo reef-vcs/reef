@@ -1164,6 +1164,136 @@ async fn symlinked_lockfile_unverifies_only_its_own_store() {
     assert_eq!(verified_stores(&restored), both_verified);
 }
 
+// #633: a snapshot that records its commit and then fails before checking
+// the lockfiles leaves the new commit unchecked; the next snapshot checks it.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_snapshot_still_checks_the_new_commit() {
+    let (daemon, repo) = two_store_fixture().await;
+    let ws = create_ok(&daemon, &repo).await;
+    let both_verified = [("deps".to_owned(), true), ("tools".to_owned(), true)];
+    assert_eq!(verified_stores(&ws), both_verified);
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
+    let failed = daemon.client.snapshot_workspace(&repo.id, &ws.id, "").await;
+    assert!(failed.is_err(), "the finish hook fails the snapshot");
+    scheduler.fail_finishes(false);
+    let snapshot = daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    assert!(
+        !snapshot.changed,
+        "the failed snapshot had recorded the change"
+    );
+    let inspected = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(inspected.attention(), Attention::StoreHashMismatch);
+    assert_eq!(
+        verified_stores(&inspected),
+        [("deps".to_owned(), false), ("tools".to_owned(), true)]
+    );
+}
+
+// #633: a restart after the failed snapshot has no checked commit; the
+// first snapshot after restore checks the lockfiles and sets the mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_then_snapshot_marks_the_unchecked_lockfile() {
+    let (daemon, repo) = two_store_fixture().await;
+    let ws = create_ok(&daemon, &repo).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
+    let failed = daemon.client.snapshot_workspace(&repo.id, &ws.id, "").await;
+    assert!(failed.is_err(), "the finish hook fails the snapshot");
+
+    let daemon = daemon.restart().await;
+    let restored = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    let expected = [("deps".to_owned(), false), ("tools".to_owned(), true)];
+    assert_eq!(verified_stores(&restored), expected);
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let after = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after.attention(), Attention::StoreHashMismatch);
+    assert_eq!(verified_stores(&after), expected);
+}
+
+// #633: unchanged lockfiles stay verified and unmarked after a create and
+// after a move, including snapshots at the commit already checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_lockfiles_stay_verified_after_create_and_move() {
+    let (daemon, repo) = two_store_fixture().await;
+    let ws = create_ok(&daemon, &repo).await;
+    let both_verified = [("deps".to_owned(), true), ("tools".to_owned(), true)];
+    assert_eq!(verified_stores(&ws), both_verified);
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let after_create = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after_create.attention(), Attention::Unspecified);
+    assert_eq!(verified_stores(&after_create), both_verified);
+
+    let moved = daemon
+        .client
+        .move_workspace(v1::MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            target: Some(v1::move_workspace_request::Target::Change(
+                ws.change_id.clone(),
+            )),
+            ..v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(moved.attention(), Attention::Unspecified);
+    assert_eq!(verified_stores(&moved), both_verified);
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let after_move = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after_move.attention(), Attention::Unspecified);
+    assert_eq!(verified_stores(&after_move), both_verified);
+}
+
 // 14: GC removes a store nothing names or mounts, and keeps the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_removes_unused_stores() {
