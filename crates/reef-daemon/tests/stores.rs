@@ -28,6 +28,7 @@ use reef_api::v1::{
 };
 use reef_daemon::client::ClientError;
 use reef_daemon::store::hash_lockfile;
+use reef_daemon::testing::no_automatic_snapshots;
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::{CommitIdHex, Repo, StartPoint};
 use reef_testing::synth::Preset;
@@ -1239,6 +1240,195 @@ async fn restart_then_snapshot_marks_the_unchecked_lockfile() {
     assert_eq!(verified_stores(&after), expected);
 }
 
+// #645: a restart checks the lockfiles at the row's commit and sets
+// store-hash-mismatch at once; a workspace only read afterwards has the mark
+// without any snapshot running.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_marks_the_changed_lockfile_before_any_snapshot() {
+    let (daemon, repo) = two_store_fixture_with(no_automatic_snapshots).await;
+    let ws = create_ok(&daemon, &repo).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
+    let failed = daemon.client.snapshot_workspace(&repo.id, &ws.id, "").await;
+    assert!(failed.is_err(), "the finish hook fails the snapshot");
+
+    let daemon = daemon.restart().await;
+    let restored = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(restored.attention(), Attention::StoreHashMismatch);
+    assert_eq!(
+        verified_stores(&restored),
+        [("deps".to_owned(), false), ("tools".to_owned(), true)]
+    );
+}
+
+// #645: a restart whose lockfiles all match clears a stale
+// store-hash-mismatch mark on the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_clears_stale_store_hash_mismatch_when_lockfile_matches() {
+    let (daemon, repo) = two_store_fixture_with(no_automatic_snapshots).await;
+    let ws = create_ok(&daemon, &repo).await;
+    let root = Path::new(&ws.path);
+    std::fs::write(root.join("deps.lock"), "v2\n").unwrap();
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let mismatched = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(mismatched.attention(), Attention::StoreHashMismatch);
+
+    // Put the original lockfile back and record it with a failed finish, so
+    // the row's commit matches the mounted stores while the mark stays stale.
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::write(root.join("deps.lock"), LOCKFILE).unwrap();
+    let failed = daemon.client.snapshot_workspace(&repo.id, &ws.id, "").await;
+    assert!(failed.is_err(), "the finish hook fails the snapshot");
+    let stale = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(stale.attention(), Attention::StoreHashMismatch);
+
+    let daemon = daemon.restart().await;
+    let restored = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(restored.attention(), Attention::Unspecified);
+    assert_eq!(
+        verified_stores(&restored),
+        [("deps".to_owned(), true), ("tools".to_owned(), true)]
+    );
+}
+
+// #645: a restart's store check leaves a stronger mark in place when a
+// lockfile mismatches.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_keeps_a_stronger_mark_on_a_changed_lockfile() {
+    let (daemon, repo) = two_store_fixture_with(no_automatic_snapshots).await;
+    let ws = create_ok(&daemon, &repo).await;
+    let blocked_spec = TWO_STORES.replace(
+        "mount = \"vendor/tools\"",
+        "mount = \"vendor/blocked/tools\"",
+    );
+    commit_at_root(
+        &repo.root,
+        &[
+            ("reef.toml", &blocked_spec),
+            ("vendor/blocked", "blocked\n"),
+        ],
+    )
+    .await;
+    let moved = daemon
+        .client
+        .move_workspace(v1::MoveWorkspaceRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            ..v1::MoveWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(moved.attention(), Attention::StoreMissing);
+    assert_eq!(moved.stores.len(), 1, "{:?}", moved.stores);
+
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::write(Path::new(&moved.path).join("deps.lock"), "v2\n").unwrap();
+    let failed = daemon
+        .client
+        .snapshot_workspace(&repo.id, &moved.id, "")
+        .await;
+    assert!(failed.is_err(), "the finish hook fails the snapshot");
+
+    let daemon = daemon.restart().await;
+    let restored = daemon
+        .client
+        .inspect_workspace(&repo.id, &moved.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(restored.attention(), Attention::StoreMissing);
+    assert_eq!(restored.stores.len(), 1, "{:?}", restored.stores);
+    assert!(!restored.stores[0].verified);
+}
+
+// #645: a restart with no store mounted again keeps a real
+// store-hash-mismatch mark, as the snapshot check does.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_with_no_store_mounted_keeps_the_mark() {
+    let (daemon, repo) = fixture_with(no_automatic_snapshots).await;
+    build(&daemon, &repo).await;
+    let ws = create_ok(&daemon, &repo).await;
+    if expects_bind(&daemon, &ws) {
+        // A bind mount cannot be removed from inside the workspace.
+        return;
+    }
+    std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let marked = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(marked.attention(), Attention::StoreHashMismatch);
+
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::remove_file(mount_of(&ws)).unwrap();
+    let daemon = daemon.restart().await;
+    let restored = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert!(restored.stores.is_empty(), "{:?}", restored.stores);
+    assert_eq!(restored.attention(), Attention::StoreHashMismatch);
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let after = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after.attention(), Attention::StoreHashMismatch);
+}
+
 // #633: unchanged lockfiles stay verified and unmarked after a create and
 // after a move, including snapshots at the commit already checked.
 #[tokio::test(flavor = "multi_thread")]
@@ -1571,7 +1761,14 @@ async fn build_named(daemon: &TestDaemon, repo: &SyntheticRepo, name: &str) {
 
 /// The two-store fixture: both stores committed and built.
 async fn two_store_fixture() -> (TestDaemon, SyntheticRepo) {
-    let (daemon, repo) = fixture().await;
+    two_store_fixture_with(|_| {}).await
+}
+
+/// The two-store fixture on a daemon configured by `configure`.
+async fn two_store_fixture_with(
+    configure: impl FnOnce(&mut reef_daemon::config::Config),
+) -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) = fixture_with(configure).await;
     commit_at_root(
         &repo.root,
         &[("reef.toml", TWO_STORES), ("tools.lock", "t1\n")],

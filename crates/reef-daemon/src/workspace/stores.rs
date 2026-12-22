@@ -160,6 +160,46 @@ async fn load_targets(
     Ok((targets, ids))
 }
 
+/// What [`Manager::load_stores`] found at daemon start: the stores mounted
+/// again, the commit their lockfiles were checked at, and the workspace's
+/// mark change the check calls for (#645).
+pub(super) struct LoadedStores {
+    /// The stores mounted again, in target order.
+    pub stores: Vec<MountedStore>,
+    /// The row's commit when the lockfile ids were read there and a store
+    /// mounted again, else `None`.
+    pub checked: Option<CommitIdHex>,
+    /// The workspace's mark change the check calls for.
+    pub attention: MarkChange,
+}
+
+/// What a store check does to a workspace's attention mark (#645).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MarkChange {
+    /// Leave the workspace's mark as it is.
+    Keep,
+    /// Set the mark to `Attention`, or clear it when `None`.
+    Write(Option<Attention>),
+}
+
+/// The `store-hash-mismatch` mark rule shared by the snapshot check and
+/// the restart check (#645).
+fn mark_after_store_check(current: Option<Attention>, mismatched: bool) -> MarkChange {
+    if mismatched {
+        // A mark that says more (divergent, a failed final snapshot, an
+        // overlay problem, a store left out) stays; a watch failure yields.
+        if matches!(current, None | Some(Attention::WatchFailed)) {
+            MarkChange::Write(Some(Attention::StoreHashMismatch))
+        } else {
+            MarkChange::Keep
+        }
+    } else if current == Some(Attention::StoreHashMismatch) {
+        MarkChange::Write(None)
+    } else {
+        MarkChange::Keep
+    }
+}
+
 /// What a create or a move does about stores: the ones to mount, and
 /// whether one was skipped as missing.
 #[derive(Debug, Default)]
@@ -492,16 +532,26 @@ impl Manager {
     /// path is not mounted. Failures are logged; they mean no stores. Each
     /// mounted store is `verified` when its lockfile in the working-copy
     /// commit is still the one it was chosen by; a lockfile path that is no
-    /// regular file is not verified on its own, and a commit or tree that
-    /// cannot be read leaves the workspace's `store-hash-mismatch` mark to
-    /// decide (#610).
+    /// regular file is not verified on its own. When the lockfile ids at
+    /// the row's commit were read and at least one store mounted again,
+    /// that is a check at that commit: it records the checked commit and
+    /// the mark rule's change, if any (#645). When a commit or tree cannot
+    /// be read, or no store mounted again, the workspace's
+    /// `store-hash-mismatch` mark decides each store and no checked commit
+    /// is recorded, so the first snapshot checks (#610, #645).
     pub(super) async fn load_stores(
         &self,
         handle: &RepoHandle,
         record: &WorkspaceRecord,
-    ) -> Vec<MountedStore> {
+    ) -> LoadedStores {
+        let empty = LoadedStores {
+            stores: Vec::new(),
+            checked: None,
+            attention: MarkChange::Keep,
+        };
         let key = record.base_tree_id.clone();
         let commit = record.commit_id.parse::<CommitIdHex>().ok();
+        let checked = commit.clone();
         let commit_id = record.commit_id.clone();
         let id = record.id;
         let read = handle
@@ -514,16 +564,17 @@ impl Manager {
             Ok(Ok(read)) => read,
             Ok(Err(error)) => {
                 tracing::error!(workspace_id = %record.id, error = %ErrorChain(&error), "cannot read the workspace's stores");
-                return Vec::new();
+                return empty;
             }
             Err(error) => {
                 tracing::error!(workspace_id = %record.id, error = %ErrorChain(&error), "cannot read the workspace's stores");
-                return Vec::new();
+                return empty;
             }
         };
         if targets.is_empty() {
-            return Vec::new();
+            return empty;
         }
+        let ids_read = ids.is_some();
         let stores = Arc::clone(&self.stores);
         let root = record.path.clone();
         let mark_verified = record.attention != Some(Attention::StoreHashMismatch);
@@ -570,10 +621,53 @@ impl Manager {
             mounted
         })
         .await;
-        found.unwrap_or_else(|error| {
+        let stores = found.unwrap_or_else(|error| {
             tracing::error!(workspace_id = %record.id, %error, "the store mount task failed");
             Vec::new()
-        })
+        });
+        // As in the snapshot check, no mounted store means nothing was
+        // checked: keep the row's mark and let the first snapshot check.
+        if stores.is_empty() || !ids_read {
+            return LoadedStores {
+                stores,
+                checked: None,
+                attention: MarkChange::Keep,
+            };
+        }
+        let mismatched = stores.iter().any(|store| !store.verified);
+        LoadedStores {
+            stores,
+            checked,
+            attention: mark_after_store_check(record.attention, mismatched),
+        }
+    }
+
+    /// Applies `change`, the restart store check's mark change, to
+    /// `record`'s row, logging a failed write; the restore goes on with
+    /// the old mark. Returns whether the row's mark is up to date, false
+    /// after a failed write so the first snapshot checks again (#645).
+    pub(super) fn apply_restart_attention(
+        &self,
+        record: &mut WorkspaceRecord,
+        change: MarkChange,
+    ) -> bool {
+        let MarkChange::Write(attention) = change else {
+            return true;
+        };
+        match self.db.set_workspace_attention(record.id, attention, None) {
+            Ok(()) => {
+                record.attention = attention;
+                true
+            }
+            Err(error) => {
+                tracing::error!(
+                    workspace_id = %record.id,
+                    error = %ErrorChain(&error),
+                    "cannot mark the workspace"
+                );
+                false
+            }
+        }
     }
 
     /// After a snapshot whose working-copy commit is `outcome.commit_id`:
@@ -642,12 +736,6 @@ impl Manager {
             stores.checked = Some(checked_commit);
         }
         let current = entry.record().attention;
-        if mismatched.is_empty() {
-            if current == Some(Attention::StoreHashMismatch) {
-                self.set_store_attention(entry, None);
-            }
-            return;
-        }
         for name in &mismatched {
             tracing::warn!(
                 workspace_id = %id,
@@ -656,11 +744,10 @@ impl Manager {
                 "the workspace's lockfile no longer matches its mounted store; it needs a store build for the new lockfile and a ws move to remount"
             );
         }
-        // A mark that says more (divergent, a failed final snapshot, an
-        // overlay problem, a store left out) stays; a watch failure yields.
-        let replaceable = matches!(current, None | Some(Attention::WatchFailed));
-        if replaceable {
-            self.set_store_attention(entry, Some(Attention::StoreHashMismatch));
+        if let MarkChange::Write(attention) =
+            mark_after_store_check(current, !mismatched.is_empty())
+        {
+            self.set_store_attention(entry, attention);
         }
     }
 
