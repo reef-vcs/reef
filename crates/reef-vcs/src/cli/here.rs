@@ -499,20 +499,23 @@ fn blocked_unbuilt_removal(store: &MissingStore, path: &Path) -> String {
     )
 }
 
-/// The argv that builds `store` from the workspace's own change, after a
-/// snapshot. `reef store build --rev <commit_id>` would fail for ever on a
-/// tracked blocker, because that commit still has it; the change builds
-/// and the store is keyed by the lockfile's hash (#629).
-fn build_store_argv(ws: &Workspace, store: &MissingStore) -> Vec<String> {
+/// The argv that builds `name` from `rev`, after a snapshot. The
+/// blocked-mount advice builds the workspace's change (`ws.change_id`):
+/// `reef store build --rev <commit_id>` would fail for ever on a tracked
+/// blocker, because that commit still has it; the change builds and the
+/// store is keyed by the lockfile's hash (#629). A store mismatch builds
+/// the workspace's commit (`ws.commit_id`), as `reef ws move --change @`
+/// names it (#646).
+fn build_store_argv(ws: &Workspace, name: &str, rev: &str) -> Vec<String> {
     [
         "reef",
         "store",
         "build",
-        store.name.as_str(),
+        name,
         "--repo",
         ws.repo_id.as_str(),
         "--rev",
-        ws.change_id.as_str(),
+        rev,
     ]
     .map(str::to_owned)
     .to_vec()
@@ -526,7 +529,7 @@ fn blocked_unbuilt_sentences(ws: &Workspace, blocked: &[(MissingStore, PathBuf)]
     blocked
         .iter()
         .map(|(store, path)| {
-            let build = shell_line(&build_store_argv(ws, store));
+            let build = shell_line(&build_store_argv(ws, &store.name, &ws.change_id));
             let move_cmd = shell_line(&mount_move(ws, &[store.name.as_str()]));
             format!(
                 "{}, then run `{snapshot}`, `{build}`, and `{move_cmd}`.",
@@ -571,11 +574,12 @@ fn mixed_blocked_advice(
     let built_names: Vec<&str> = built.iter().map(|store| store.name.as_str()).collect();
     let snapshot = shell_line(&["reef", "ws", "snapshot"].map(str::to_owned));
     let mut steps: Vec<String> = vec![format!("`{snapshot}`")];
-    steps.extend(
-        built
-            .iter()
-            .map(|store| format!("`{}`", shell_line(&build_store_argv(ws, store)))),
-    );
+    steps.extend(built.iter().map(|store| {
+        format!(
+            "`{}`",
+            shell_line(&build_store_argv(ws, &store.name, &ws.change_id))
+        )
+    }));
     let move_cmd = shell_line(&mount_move(ws, &built_names));
     steps.push(format!("`{move_cmd}`"));
     format!(
@@ -790,11 +794,10 @@ fn blocked_before_step(ws: &Workspace) -> bool {
     blocked && !store_mismatch_yields(ws)
 }
 
-/// Whether a block that only a store mismatch causes yields to the step:
-/// `resolve` and `ask` get their conflict advice before it (#634). The
-/// mark is `store-hash-mismatch` or does not block, and the only other
-/// reason for the block is a store with `verified` false.
-fn store_mismatch_yields(ws: &Workspace) -> bool {
+/// Whether the only reason for a block is a store mismatch: the mark is
+/// `store-hash-mismatch` or does not block, and the only other reason is a
+/// store with `verified` false.
+fn store_mismatch_only(ws: &Workspace) -> bool {
     let mark = ws.attention;
     let mark_is_mismatch = mark.is_some_and(|mark| mark.name == "store-hash-mismatch");
     let other_mark_blocks = mark.is_some_and(|mark| match mark.effect {
@@ -802,35 +805,125 @@ fn store_mismatch_yields(ws: &Workspace) -> bool {
         AttentionEffect::Detailed => ws.missing_stores.is_empty() && !mark_is_mismatch,
         AttentionEffect::Informs { .. } => false,
     });
-    !other_mark_blocks
-        && (mark_is_mismatch || ws.stores.iter().any(|store| !store.verified))
-        && matches!(ws.step.as_deref(), Some("resolve" | "ask"))
+    !other_mark_blocks && (mark_is_mismatch || ws.stores.iter().any(|store| !store.verified))
 }
 
-/// The sentence naming each store whose lockfile no longer matches, when
-/// only that mismatch blocks a conflict step (#634). It promises no more
-/// than `reef here` again after the conflict is resolved.
-fn mismatched_stores_text(ws: &Workspace) -> String {
+/// Whether a block that only a store mismatch causes yields to the step:
+/// `resolve` and `ask` get their conflict advice before it (#634).
+fn store_mismatch_yields(ws: &Workspace) -> bool {
+    store_mismatch_only(ws) && matches!(ws.step.as_deref(), Some("resolve" | "ask"))
+}
+
+/// The sentence naming each store whose lockfile no longer matches.
+fn mismatched_stores(ws: &Workspace) -> String {
     let names: Vec<&str> = ws
         .stores
         .iter()
         .filter(|store| !store.verified)
         .map(|store| store.name.as_str())
         .collect();
-    let mismatched = match names.as_slice() {
+    match names.as_slice() {
         [] => "A mounted store's lockfile no longer matches".to_owned(),
         [name] => format!("The lockfile no longer matches mounted store {name}"),
         names => format!(
             "The lockfiles no longer match mounted stores {}",
             names.join(", ")
         ),
+    }
+}
+
+/// The sentence naming each store whose lockfile no longer matches, when
+/// only that mismatch blocks a conflict step (#634). It promises no more
+/// than `reef here` again after the conflict is resolved.
+fn mismatched_stores_text(ws: &Workspace) -> String {
+    format!(
+        "{}; `reef here` gives its next step once the conflict is resolved.",
+        mismatched_stores(ws)
+    )
+}
+
+/// #646: the way out of a store mismatch: make the move that remounts
+/// the store `next`, and name each mismatched store's build for its new
+/// lockfile in store order, as what the move asks for when a build is
+/// missing. The builds are named as `reef ws move --change @` names them
+/// for the same workspace. On an overlay backend the move empties the
+/// upper layer, ignored files with it, so it stays only in the hint with
+/// `overlay_note(ws)` and `next` is the step's, as for a missing store
+/// (#602, ADR 0022). Called only when `blocked_before_step` holds, which
+/// already leaves a sole mismatch at `resolve` and `ask` to their conflict
+/// advice (#634). Nothing when a store mismatch does not lead: a lease in
+/// its grace outside `ws run`, a missing store beside it (a blocked mount
+/// or a tracked file at the mount keeps main's `ws inspect`, #636),
+/// another blocking mark, or no unverified store named.
+fn store_mismatch_advice(
+    ws: &Workspace,
+    in_run: bool,
+    held: bool,
+    lease_state: &str,
+) -> Option<(String, Vec<String>)> {
+    if lease_state == "in_grace" && !in_run {
+        return None;
+    }
+    if !ws.missing_stores.is_empty() || !store_mismatch_only(ws) {
+        return None;
+    }
+    let mismatched: Vec<(&str, Vec<String>)> = ws
+        .stores
+        .iter()
+        .filter(|store| !store.verified)
+        .map(|store| {
+            (
+                store.name.as_str(),
+                build_store_argv(ws, &store.name, &ws.commit_id),
+            )
+        })
+        .collect();
+    let next = mount_move(ws, &[]);
+    let move_cmd = shell_line(&next);
+    let hint = match mismatched.as_slice() {
+        [] => return None,
+        [(_, build)] => format!(
+            "{}; `{move_cmd}` remounts it, and if its new lockfile has no build yet, the move names `{}`.",
+            mismatched_stores(ws),
+            shell_line(build),
+        ),
+        _ => {
+            let builds: Vec<String> = mismatched
+                .iter()
+                .map(|(name, build)| format!("`{}` for {name}", shell_line(build)))
+                .collect();
+            format!(
+                "{}; `{move_cmd}` remounts them, and if a store has no build for its new lockfile yet, the move names {}.",
+                mismatched_stores(ws),
+                builds.join(", then "),
+            )
+        }
     };
-    format!("{mismatched}; `reef here` gives its next step once the conflict is resolved.")
+    let overlay = overlay_note(ws);
+    if overlay.is_empty() {
+        return Some((hint, next));
+    }
+    let (step_hint, step_next) = step_advice(ws, in_run, held);
+    Some((
+        join_sentences(&step_hint, &join_sentences(&hint, &overlay)),
+        step_next,
+    ))
+}
+
+/// What to inspect when a mark blocks `ws` and no store advice leads.
+fn inspect_advice(ws: &Workspace) -> (String, Vec<String>) {
+    (
+        "It needs attention; inspect it before going on.".to_owned(),
+        ["reef", "ws", "inspect", ws.id.as_str()]
+            .map(str::to_owned)
+            .to_vec(),
+    )
 }
 
 /// What to do in `ws`, by its state: release a healthy one when done (or
 /// nothing, inside `ws run`), renew one in its grace period (R2.11), list a divergent one's commits (R2.27),
-/// inspect one with a mark that blocks the work, make another if it is gone.
+/// inspect one with a mark that blocks the work, give the move and its
+/// builds when only a store mismatch blocks, make another if it is gone.
 fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
     let argv = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     let lease_state = ws
@@ -842,10 +935,10 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             "Its change is divergent: two or more commits of one change. List them, then abandon the one to drop (reef abandon <commit id>).".to_owned(),
             divergent_log(&ws.id, &ws.change_id),
         ),
-        ("active", "active" | "in_grace") if blocked_before_step(ws) => (
-            "It needs attention; inspect it before going on.".to_owned(),
-            argv(&["reef", "ws", "inspect", &ws.id]),
-        ),
+        ("active", "active" | "in_grace") if blocked_before_step(ws) => {
+            store_mismatch_advice(ws, in_run, held, lease_state)
+                .unwrap_or_else(|| inspect_advice(ws))
+        }
         ("active", "in_grace") if !in_run => (
             "Its lease ran out; renew it to keep working here, or release it. It is reclaimed when the grace period ends."
                 .to_owned(),
@@ -871,24 +964,7 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             }
             (hint, next)
         }
-        ("active", "active" | "in_grace") if ws.step.as_deref() == Some("dependency") => {
-            dependency_step_advice(ws)
-        }
-        ("active", "active" | "in_grace") if behind_and_rebase_fits(ws) => {
-            let behind = ws.behind_trunk.unwrap_or_default();
-            let count = match behind {
-                1 => "1 commit".to_owned(),
-                1000.. => "over 1,000 commits".to_owned(),
-                n => format!("{n} commits"),
-            };
-            (
-                format!(
-                    "Its change is {count} behind trunk (as of Reef's last fetch); `reef rebase` fetches and brings it onto trunk's head, files included."
-                ),
-                argv(&["reef", "rebase", "--workspace", &ws.id]),
-            )
-        }
-        ("active", "active" | "in_grace") => lifecycle_advice(ws, in_run, held),
+        ("active", "active" | "in_grace") => step_advice(ws, in_run, held),
         ("releasing", _) => (
             "It is being released; its directory is about to go.".to_owned(),
             Vec::new(),
@@ -901,6 +977,31 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             argv(&["reef", "ws", "create", "--repo", &ws.repo_id]),
         ),
     }
+}
+
+/// The step's own advice for an active, usable workspace whose health
+/// asks for nothing first: a dependency step, a rebase when the change is
+/// behind trunk and one fits, else the step of its change.
+fn step_advice(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
+    let argv = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+    if ws.step.as_deref() == Some("dependency") {
+        return dependency_step_advice(ws);
+    }
+    if behind_and_rebase_fits(ws) {
+        let behind = ws.behind_trunk.unwrap_or_default();
+        let count = match behind {
+            1 => "1 commit".to_owned(),
+            1000.. => "over 1,000 commits".to_owned(),
+            n => format!("{n} commits"),
+        };
+        return (
+            format!(
+                "Its change is {count} behind trunk (as of Reef's last fetch); `reef rebase` fetches and brings it onto trunk's head, files included."
+            ),
+            argv(&["reef", "rebase", "--workspace", &ws.id]),
+        );
+    }
+    lifecycle_advice(ws, in_run, held)
 }
 
 /// What a conflict that waits for a person asks for (R3.28, R3.32): a help
@@ -3125,27 +3226,293 @@ mod tests {
         assert_eq!(next, ["reef", "ws", "inspect", "0123456789abcdef"]);
     }
 
-    /// #634: `work` and other steps with `store-hash-mismatch` keep
-    /// `ws inspect` first, unchanged.
+    /// #646: at `work` and `describe`, a store mismatch that is the only
+    /// block makes the move that remounts the store `next`, and names each
+    /// mismatched store's build for its new lockfile in order, as what the
+    /// move asks for if a build is missing, instead of `ws inspect`.
+    /// Checked with the mark over several stores and with only an
+    /// unverified store.
     #[test]
-    fn a_store_mismatch_still_blocks_work() {
+    fn a_store_mismatch_moves_and_names_the_build() {
         use v1::{ChangeStep as Step, LifecycleState as State};
+        let build_deps = [
+            "reef",
+            "store",
+            "build",
+            "deps",
+            "--repo",
+            "fedcba9876543210",
+            "--rev",
+            "c0ffee",
+        ];
+        let build_web = [
+            "reef",
+            "store",
+            "build",
+            "web",
+            "--repo",
+            "fedcba9876543210",
+            "--rev",
+            "c0ffee",
+        ];
         for step in [Step::Work, Step::Describe] {
+            let mut marked = stepped(step, State::Draft, false);
+            marked.commit_id = "c0ffee".into();
+            marked.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            marked.stores = vec![
+                mounted("deps", "vendor/deps", false),
+                mounted("tools", "local/tools", true),
+                mounted("web", "other/web", false),
+            ];
+            let (hint, next) = advise_with_disk(&marked, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?}: {hint}"
+            );
+            assert_eq!(
+                hint,
+                format!(
+                    "The lockfiles no longer match mounted stores deps, web; `reef ws move 0123456789abcdef --change @` remounts them, and if a store has no build for its new lockfile yet, the move names `{}` for deps, then `{}` for web.",
+                    build_deps.join(" "),
+                    build_web.join(" "),
+                ),
+                "{step:?}"
+            );
+
+            let mut unverified = stepped(step, State::Draft, false);
+            unverified.commit_id = "c0ffee".into();
+            unverified.stores = vec![
+                mounted("deps", "vendor/deps", false),
+                mounted("tools", "local/tools", true),
+            ];
+            let (hint, next) = advise_with_disk(&unverified, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?}: {hint}"
+            );
+            assert_eq!(
+                hint,
+                format!(
+                    "The lockfile no longer matches mounted store deps; `reef ws move 0123456789abcdef --change @` remounts it, and if its new lockfile has no build yet, the move names `{}`.",
+                    build_deps.join(" "),
+                ),
+                "{step:?}"
+            );
+        }
+    }
+
+    /// #646: every step other than `resolve` and `ask` gets the same move
+    /// as `next` and named build for a store mismatch that is the only
+    /// block.
+    #[test]
+    fn every_other_step_moves_and_names_the_build() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for step in [
+            Step::Work,
+            Step::Describe,
+            Step::Propose,
+            Step::Land,
+            Step::Wait,
+            Step::Revise,
+            Step::Publish,
+            Step::Done,
+            Step::AwaitHelp,
+            Step::Dependency,
+        ] {
             let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
             ws.attention =
                 reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
             ws.stores = vec![mounted("deps", "vendor/deps", false)];
             let (hint, next) = advise_with_disk(&ws, false, false, None);
             assert_eq!(
-                hint, "It needs attention; inspect it before going on.",
-                "{step:?}"
-            );
-            assert_eq!(
                 next,
-                ["reef", "ws", "inspect", "0123456789abcdef"],
-                "{step:?}"
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?}: {hint}"
+            );
+            assert!(!hint.contains("ws inspect"), "{step:?}: {hint}");
+            assert!(
+                hint.contains(
+                    "`reef ws move 0123456789abcdef --change @` remounts it, and if its new lockfile has no build yet, the move names `reef store build deps --repo fedcba9876543210 --rev c0ffee`."
+                ),
+                "{step:?}: {hint}"
             );
         }
+    }
+
+    /// #646 review 2: on an overlay backend the move empties the upper
+    /// layer, ignored files with it, so the move stays in the hint with the
+    /// warning and `next` is the step's, as for a missing store (#602,
+    /// ADR 0022).
+    #[test]
+    fn on_overlay_a_store_mismatch_names_the_move_and_leaves_next_to_the_step() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let store_hint = "The lockfiles no longer match mounted stores deps, web; `reef ws move 0123456789abcdef --change @` remounts them, and if a store has no build for its new lockfile yet, the move names `reef store build deps --repo fedcba9876543210 --rev c0ffee` for deps, then `reef store build web --repo fedcba9876543210 --rev c0ffee` for web.";
+        let cases = [
+            (
+                Step::Work,
+                "Work here; release it when done (a final snapshot is taken first).",
+                ["reef", "ws", "release", "0123456789abcdef"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            (
+                Step::Describe,
+                "3 files changed, and the change has no description: describe it.",
+                ["reef", "describe", "-m"].map(str::to_owned).to_vec(),
+            ),
+        ];
+        for backend in ["overlayfs", "fuse-overlayfs"] {
+            let overlay = format!(
+                "On {backend}, the move also deletes ignored files (build output, .env): copy out what you need first."
+            );
+            for (step, step_hint, step_next) in &cases {
+                let mut ws = stepped(*step, State::Draft, false);
+                ws.commit_id = "c0ffee".into();
+                ws.backend = backend.into();
+                ws.attention =
+                    reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+                ws.stores = vec![
+                    mounted("deps", "vendor/deps", false),
+                    mounted("tools", "local/tools", true),
+                    mounted("web", "other/web", false),
+                ];
+                let (hint, next) = advise_with_disk(&ws, false, false, None);
+                assert_eq!(&next, step_next, "{backend} {step:?}: {hint}");
+                assert_eq!(
+                    hint,
+                    format!("{step_hint} {store_hint} {overlay}"),
+                    "{backend} {step:?}"
+                );
+                assert_eq!(
+                    hint.matches("ignored files").count(),
+                    1,
+                    "{backend} {step:?}: {hint}"
+                );
+            }
+        }
+    }
+
+    /// #646 review 2: on a non-overlay backend the move stays `next` and
+    /// the hint carries no ignored-file warning.
+    #[test]
+    fn a_store_mismatch_moves_next_on_apfs_and_copy() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for backend in ["apfs", "copy"] {
+            let mut ws = stepped(Step::Work, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.backend = backend.into();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{backend}: {hint}"
+            );
+            assert!(!hint.contains("ignored files"), "{backend}: {hint}");
+        }
+    }
+
+    /// #646: advice that is not a store mismatch alone keeps main's answer:
+    /// divergence, another blocking mark, a missing store or blocked mount,
+    /// a mark naming no unverified store, and a lease in its grace outside
+    /// `ws run` keep `ws inspect` or their own advice.
+    #[test]
+    fn other_blocks_keep_main_advice_beside_a_store_mismatch() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let inspect = ["reef", "ws", "inspect", "0123456789abcdef"];
+        let mut marked = stepped(Step::Work, State::Draft, false);
+        marked.commit_id = "c0ffee".into();
+        marked.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+        marked.stores = vec![mounted("deps", "vendor/deps", false)];
+
+        // A divergent change lists its commits.
+        let mut divergent = marked.clone();
+        divergent.divergent = true;
+        divergent.change_id = "01".into();
+        let (hint, next) = advise_with_disk(&divergent, false, false, None);
+        assert!(hint.contains("reef abandon"), "{hint}");
+        assert_eq!(next[..3], ["reef", "log", "--workspace"], "{hint}");
+
+        // Any mark that blocks for another reason still sends to inspect.
+        for mark in [
+            v1::Attention::StaleRecovered,
+            v1::Attention::FinalSnapshotFailed,
+            v1::Attention::UpperMissing,
+            v1::Attention::MountFailed,
+        ] {
+            let mut ws = marked.clone();
+            ws.attention = reef_client::json::AttentionMark::of(mark.into());
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                hint, "It needs attention; inspect it before going on.",
+                "{mark:?}"
+            );
+            assert_eq!(next, inspect, "{mark:?}");
+        }
+
+        // A `Detailed` mark with no details still blocks (old daemon).
+        let mut missing_mark = marked.clone();
+        missing_mark.attention =
+            reef_client::json::AttentionMark::of(v1::Attention::StoreMissing.into());
+        let (hint, next) = advise_with_disk(&missing_mark, false, false, None);
+        assert_eq!(hint, "It needs attention; inspect it before going on.");
+        assert_eq!(next, inspect);
+
+        // A missing store beside the mismatch (a blocked mount or a store
+        // left out) keeps main's advice.
+        let mut beside_missing = marked.clone();
+        beside_missing.missing_stores = vec![MissingStore {
+            name: "tools".into(),
+            lockfile_hash: "cd".into(),
+            mount: "local/tools".into(),
+            commit_id: "beef".into(),
+            built: true,
+        }];
+        for step in [Step::Work, Step::Describe] {
+            beside_missing.step = Some(
+                match step {
+                    Step::Work => "work",
+                    _ => "describe",
+                }
+                .into(),
+            );
+            let (hint, next) = advise_with_disk(&beside_missing, false, false, None);
+            assert_eq!(hint, "It needs attention; inspect it before going on.");
+            assert_eq!(next, inspect);
+        }
+
+        // A mark naming no unverified store has no build to name.
+        let mut no_store = marked.clone();
+        no_store.stores = vec![mounted("deps", "vendor/deps", true)];
+        let (hint, next) = advise_with_disk(&no_store, false, false, None);
+        assert_eq!(hint, "It needs attention; inspect it before going on.");
+        assert_eq!(next, inspect);
+
+        // A lease in its grace outside `ws run` keeps main's `ws inspect`.
+        let mut in_grace = marked.clone();
+        in_grace.lease.as_mut().unwrap().state = "in_grace".into();
+        let (hint, next) = advise_with_disk(&in_grace, false, false, None);
+        assert_eq!(hint, "It needs attention; inspect it before going on.");
+        assert_eq!(next, inspect);
+        // Inside `ws run` the lease's grace is no block, so the store
+        // advice leads there.
+        let (hint, next) = advise_with_disk(&in_grace, true, false, None);
+        assert_eq!(
+            next,
+            ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+            "{hint}"
+        );
+        assert!(
+            hint.starts_with("The lockfile no longer matches mounted store deps;"),
+            "{hint}"
+        );
     }
 
     /// #608 review: a daemon older than API revision 78 names no missing
