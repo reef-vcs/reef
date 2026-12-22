@@ -6,7 +6,11 @@
 //! Every test runs on a `small` synthetic repository with the brief's short
 //! configuration: `lease.default = 3s`, `grace = 1s`, `restart_grace = 2s`,
 //! `heartbeat = 1s`, `tick = 500ms`, `watcher.debounce = 200ms`,
-//! `fallback_interval = 5s`.
+//! `fallback_interval = 5s`. `heartbeat_in_grace_revives` raises `grace` to
+//! 5 s for itself (and `default` with it, since config refuses a grace longer
+//! than the default; its workspace still asks for the 3 s length): it wakes
+//! 1 s into the grace, leaving 4 s to renew and at least 3.8 s of margin
+//! after its final check.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,8 +32,9 @@ use common::spawned::{
 use common::{SyntheticRepo, op_id, proto_millis, test_settings};
 use nix::sys::signal::{Signal, kill};
 use reef_api::v1::{
-    Attention, CreateWorkspaceRequest, ListWorkspacesRequest, MoveWorkspaceRequest, Workspace,
-    WorkspaceState, build_store_response, create_workspace_request, move_workspace_request,
+    Attention, CreateWorkspaceRequest, LeaseState, ListWorkspacesRequest, MoveWorkspaceRequest,
+    Workspace, WorkspaceState, build_store_response, create_workspace_request,
+    move_workspace_request,
 };
 use reef_daemon::client::Client;
 use reef_daemon::config::FileConfig;
@@ -42,6 +47,10 @@ use serde_json::Value;
 const OWNER: &str = "tester@host";
 const LENGTH: Duration = Duration::from_secs(3);
 const GRACE: Duration = Duration::from_secs(1);
+/// The grace `heartbeat_in_grace_revives` needs: it wakes 1 s into the
+/// grace, leaving 4 s to renew, and checks 200 ms past the grace with at
+/// least 3.8 s before the renewed lease's grace ends.
+const REVIVES_GRACE: Duration = Duration::from_secs(5);
 const RESTART_GRACE: Duration = Duration::from_secs(2);
 const FALLBACK: Duration = Duration::from_secs(5);
 /// How long a test waits for a reclaim it expects: length, grace, a tick,
@@ -65,6 +74,10 @@ fn configure(config: &mut FileConfig) {
 }
 
 async fn fixture() -> (SpawnedDaemon, SyntheticRepo) {
+    fixture_with(configure).await
+}
+
+async fn fixture_with(configure: impl FnOnce(&mut FileConfig)) -> (SpawnedDaemon, SyntheticRepo) {
     let daemon = SpawnedDaemon::spawn(configure).await;
     let repo = daemon.register_synth(Preset::Small).await;
     (daemon, repo)
@@ -354,21 +367,72 @@ async fn lease_expiry_without_heartbeat() {
 // 4
 #[tokio::test(flavor = "multi_thread")]
 async fn heartbeat_in_grace_revives() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon.client, &repo).await;
+    let (daemon, repo) = fixture_with(|config| {
+        configure(config);
+        // Config refuses a grace longer than the default; the workspace
+        // below asks for `LENGTH` itself.
+        config.lease.default = REVIVES_GRACE;
+        config.lease.grace = REVIVES_GRACE;
+    })
+    .await;
+    let ws = create_with(
+        &daemon.client,
+        &repo,
+        None,
+        u64::try_from(LENGTH.as_millis()).unwrap(),
+    )
+    .await;
     let lease = ws.lease.clone().unwrap();
     let expires = millis(lease.expires_at.as_ref());
-    // Just past the expiry, leaving most of the 1 s grace for the RPC.
-    let wait = u64::try_from(expires + 50 - now_ms()).unwrap_or(0);
+    // A second into the grace, so a slow machine still heartbeats inside
+    // it with 4 s left. A create slower than the lease (a loaded machine)
+    // is in the grace already: no wait.
+    let wait = u64::try_from(expires + 1_000 - now_ms()).unwrap_or(0);
     tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(
+        inspect(&daemon.client, &ws.id).await.lease.unwrap().state(),
+        LeaseState::InGrace
+    );
+    let before = now_ms();
     let beat = daemon
         .client
         .renew_lease("", &ws.id, &lease.id)
         .await
         .unwrap();
-    assert!(millis(beat.lease.unwrap().expires_at.as_ref()) > expires);
+    let after = now_ms();
+    let renewed_expires = millis(beat.lease.unwrap().expires_at.as_ref());
+    assert!(renewed_expires > expires);
+    // The renew extends by the lease's own length (`now + record.length`),
+    // not the fixture's 5 s default or its grace, with the daemon's clock
+    // between the RPC's send and its return.
+    let length = i64::try_from(LENGTH.as_millis()).unwrap();
+    assert!(
+        before + length <= renewed_expires && renewed_expires <= after + length,
+        "{renewed_expires} not in [{}, {}]",
+        before + length,
+        after + length
+    );
+
+    // Check 200 ms after the unrenewed lease's grace ends (`expires` +
+    // 5 s), still at least 3.8 s before the renewed lease's grace ends
+    // (`renew time` + 3 s + 5 s, at least 9 s after `expires`). A renew
+    // that did nothing is expired by the clock; a renewed lease still has
+    // that margin.
+    let check_at = expires + i64::try_from(REVIVES_GRACE.as_millis()).unwrap() + 200;
+    let wait = u64::try_from(check_at - now_ms()).unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(wait)).await;
     let revived = inspect(&daemon.client, &ws.id).await;
     assert_eq!(revived.state(), WorkspaceState::Active);
+    let revived_lease = revived.lease.unwrap();
+    assert!(
+        matches!(
+            revived_lease.state(),
+            LeaseState::Active | LeaseState::InGrace
+        ),
+        "{:?}",
+        revived_lease.state()
+    );
+    assert!(Path::new(&ws.path).is_dir());
     assert_eq!(reclaims_of(&daemon, &ws.id), []);
 
     // Then left to lapse: past the grace a heartbeat is refused.
