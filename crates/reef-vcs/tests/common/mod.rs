@@ -171,7 +171,8 @@ pub(crate) fn land(root: &Path, files: &[(&str, &str)]) -> String {
     commit.id().hex()
 }
 
-/// Points `main` at a new root commit holding `files` and nothing else.
+/// Points `main` at a new commit on the root commit holding `files` and
+/// nothing else.
 pub(crate) fn set_main_files(root: &Path, files: &[(&str, &str)]) {
     use jj_lib::op_store::RefTarget;
     use jj_lib::ref_name::RefName;
