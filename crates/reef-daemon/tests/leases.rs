@@ -398,11 +398,24 @@ async fn grace_revives() {
         inspect(&daemon.client, &ws).await.lease.unwrap().state(),
         LeaseState::InGrace
     );
-    daemon
+    let before = now_ms();
+    let beat = daemon
         .client
         .renew_lease("", &ws.id, &lease_id(&ws))
         .await
         .unwrap();
+    let after = now_ms();
+    // The renew extends by the lease's own length (`now + record.length`),
+    // not the fixture's grace, with the daemon's clock between the RPC's
+    // send and its return.
+    let length = i64::try_from(LENGTH.as_millis()).unwrap();
+    let renewed_expires = millis(beat.lease.unwrap().expires_at.as_ref());
+    assert!(
+        before + length <= renewed_expires && renewed_expires <= after + length,
+        "{renewed_expires} not in [{}, {}]",
+        before + length,
+        after + length
+    );
 
     // Check 200 ms after the unrenewed lease's grace ends (`expires_at +
     // 5 s`), still at least 2.8 s before the renewed lease's grace ends

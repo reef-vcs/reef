@@ -49,7 +49,7 @@ const LENGTH: Duration = Duration::from_secs(3);
 const GRACE: Duration = Duration::from_secs(1);
 /// The grace `heartbeat_in_grace_revives` needs: it wakes 1 s into the
 /// grace, leaving 4 s to renew, and checks 200 ms past the grace with at
-/// least 3.8 s left on the renewed lease.
+/// least 3.8 s before the renewed lease's grace ends.
 const REVIVES_GRACE: Duration = Duration::from_secs(5);
 const RESTART_GRACE: Duration = Duration::from_secs(2);
 const FALLBACK: Duration = Duration::from_secs(5);
@@ -393,12 +393,25 @@ async fn heartbeat_in_grace_revives() {
         inspect(&daemon.client, &ws.id).await.lease.unwrap().state(),
         LeaseState::InGrace
     );
+    let before = now_ms();
     let beat = daemon
         .client
         .renew_lease("", &ws.id, &lease.id)
         .await
         .unwrap();
-    assert!(millis(beat.lease.unwrap().expires_at.as_ref()) > expires);
+    let after = now_ms();
+    let renewed_expires = millis(beat.lease.unwrap().expires_at.as_ref());
+    assert!(renewed_expires > expires);
+    // The renew extends by the lease's own length (`now + record.length`),
+    // not the fixture's 5 s default or its grace, with the daemon's clock
+    // between the RPC's send and its return.
+    let length = i64::try_from(LENGTH.as_millis()).unwrap();
+    assert!(
+        before + length <= renewed_expires && renewed_expires <= after + length,
+        "{renewed_expires} not in [{}, {}]",
+        before + length,
+        after + length
+    );
 
     // Check 200 ms after the unrenewed lease's grace ends (`expires` +
     // 5 s), still at least 3.8 s before the renewed lease's grace ends
