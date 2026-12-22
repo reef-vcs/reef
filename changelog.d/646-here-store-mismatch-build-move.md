@@ -1,3 +1,3 @@
 section: Fixed
 
-- `reef here` gives a store build and a move, not `ws inspect`, when a changed lockfile is all that blocks a workspace (#646).
+- `reef here` gives `reef ws move` as `next` and names the `reef store build` commands a changed lockfile needs, not `ws inspect`, when a store mismatch is the only block at a step other than `resolve`/`ask`; a lease in its grace outside `ws run` still keeps `ws inspect` (#646).

@@ -842,24 +842,27 @@ fn mismatched_stores_text(ws: &Workspace) -> String {
     )
 }
 
-/// Whether a store mismatch leads the advice: it is the only block, the
-/// step is not one `store_mismatch_yields` leaves to its conflict advice,
-/// the daemon names an unverified store, and no missing store stands
-/// beside it (a blocked mount or a tracked file at the mount keeps main's
-/// `ws inspect`, #636). A lease in its grace outside `ws run` keeps it too.
-fn store_mismatch_leads(ws: &Workspace, in_run: bool, lease_state: &str) -> bool {
-    (in_run || lease_state != "in_grace")
-        && ws.missing_stores.is_empty()
-        && !matches!(ws.step.as_deref(), Some("resolve" | "ask"))
-        && ws.stores.iter().any(|store| !store.verified)
-        && store_mismatch_only(ws)
-}
-
-/// #646: the way out of a store mismatch: name each mismatched store,
-/// then give the build for its new lockfile and the move that remounts
-/// it, in that order. `next` is the first build. The build is named as
-/// `reef ws move --change @` names it for the same workspace.
-fn store_mismatch_advice(ws: &Workspace) -> Option<(String, Vec<String>)> {
+/// #646: the way out of a store mismatch: make the move that remounts
+/// the store `next`, and name each mismatched store's build for its new
+/// lockfile in store order, as what the move asks for when a build is
+/// missing. The builds are named as `reef ws move --change @` names them
+/// for the same workspace. Called only when `blocked_before_step` holds,
+/// which already leaves a sole mismatch at `resolve` and `ask` to their
+/// conflict advice (#634). Nothing when a store mismatch does not lead: a
+/// lease in its grace outside `ws run`, a missing store beside it (a
+/// blocked mount or a tracked file at the mount keeps main's `ws inspect`,
+/// #636), another blocking mark, or no unverified store named.
+fn store_mismatch_advice(
+    ws: &Workspace,
+    in_run: bool,
+    lease_state: &str,
+) -> Option<(String, Vec<String>)> {
+    if lease_state == "in_grace" && !in_run {
+        return None;
+    }
+    if !ws.missing_stores.is_empty() || !store_mismatch_only(ws) {
+        return None;
+    }
     let mismatched: Vec<(&str, Vec<String>)> = ws
         .stores
         .iter()
@@ -871,21 +874,27 @@ fn store_mismatch_advice(ws: &Workspace) -> Option<(String, Vec<String>)> {
             )
         })
         .collect();
-    if mismatched.is_empty() {
-        return None;
-    }
-    let move_cmd = shell_line(&["reef", "ws", "move", &ws.id, "--change", "@"].map(str::to_owned));
-    let remount = if mismatched.len() == 1 { "it" } else { "them" };
-    let builds: Vec<String> = mismatched
-        .iter()
-        .map(|(name, build)| format!("`{}` builds {name} for its new lockfile", shell_line(build)))
-        .collect();
-    let hint = format!(
-        "{}; {}, then `{move_cmd}` remounts {remount}.",
-        mismatched_stores(ws),
-        builds.join(", ")
-    );
-    let next = mismatched[0].1.clone();
+    let next = mount_move(ws, &[]);
+    let move_cmd = shell_line(&next);
+    let hint = match mismatched.as_slice() {
+        [] => return None,
+        [(_, build)] => format!(
+            "{}; `{move_cmd}` remounts it, and if its new lockfile has no build yet, the move names `{}`.",
+            mismatched_stores(ws),
+            shell_line(build),
+        ),
+        _ => {
+            let builds: Vec<String> = mismatched
+                .iter()
+                .map(|(name, build)| format!("`{}` for {name}", shell_line(build)))
+                .collect();
+            format!(
+                "{}; `{move_cmd}` remounts them, and if a store has no build for its new lockfile yet, the move names {}.",
+                mismatched_stores(ws),
+                builds.join(", then "),
+            )
+        }
+    };
     Some((hint, next))
 }
 
@@ -901,8 +910,8 @@ fn inspect_advice(ws: &Workspace) -> (String, Vec<String>) {
 
 /// What to do in `ws`, by its state: release a healthy one when done (or
 /// nothing, inside `ws run`), renew one in its grace period (R2.11), list a divergent one's commits (R2.27),
-/// inspect one with a mark that blocks the work, give the build and move
-/// when only a store mismatch blocks, make another if it is gone.
+/// inspect one with a mark that blocks the work, give the move and its
+/// builds when only a store mismatch blocks, make another if it is gone.
 fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
     let argv = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     let lease_state = ws
@@ -915,11 +924,7 @@ fn advise(ws: &Workspace, in_run: bool, held: bool) -> (String, Vec<String>) {
             divergent_log(&ws.id, &ws.change_id),
         ),
         ("active", "active" | "in_grace") if blocked_before_step(ws) => {
-            if store_mismatch_leads(ws, in_run, lease_state) {
-                store_mismatch_advice(ws).unwrap_or_else(|| inspect_advice(ws))
-            } else {
-                inspect_advice(ws)
-            }
+            store_mismatch_advice(ws, in_run, lease_state).unwrap_or_else(|| inspect_advice(ws))
         }
         ("active", "in_grace") if !in_run => (
             "Its lease ran out; renew it to keep working here, or release it. It is reclaimed when the grace period ends."
