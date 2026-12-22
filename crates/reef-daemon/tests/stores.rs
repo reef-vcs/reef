@@ -1375,6 +1375,60 @@ async fn restart_keeps_a_stronger_mark_on_a_changed_lockfile() {
     assert!(!restored.stores[0].verified);
 }
 
+// #645: a restart with no store mounted again keeps a real
+// store-hash-mismatch mark, as the snapshot check does.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_with_no_store_mounted_keeps_the_mark() {
+    let (daemon, repo) = fixture_with(no_automatic_snapshots).await;
+    build(&daemon, &repo).await;
+    let ws = create_ok(&daemon, &repo).await;
+    if expects_bind(&daemon, &ws) {
+        // A bind mount cannot be removed from inside the workspace.
+        return;
+    }
+    std::fs::write(Path::new(&ws.path).join("deps.lock"), "v2\n").unwrap();
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let marked = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(marked.attention(), Attention::StoreHashMismatch);
+
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.fail_finishes(true);
+    std::fs::remove_file(mount_of(&ws)).unwrap();
+    let daemon = daemon.restart().await;
+    let restored = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert!(restored.stores.is_empty(), "{:?}", restored.stores);
+    assert_eq!(restored.attention(), Attention::StoreHashMismatch);
+    daemon
+        .client
+        .snapshot_workspace(&repo.id, &ws.id, "")
+        .await
+        .unwrap();
+    let after = daemon
+        .client
+        .inspect_workspace(&repo.id, &ws.id, false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(after.attention(), Attention::StoreHashMismatch);
+}
+
 // #633: unchanged lockfiles stay verified and unmarked after a create and
 // after a move, including snapshots at the commit already checked.
 #[tokio::test(flavor = "multi_thread")]
