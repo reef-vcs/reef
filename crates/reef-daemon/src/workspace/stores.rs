@@ -879,3 +879,48 @@ fn unmount_all(
     }
     failures
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MarkChange, mark_after_store_check};
+    use crate::model::Attention;
+
+    /// Pins the `store-hash-mismatch` mark rule over every mark: a mismatch
+    /// writes the mark over no mark or a watch failure and leaves every other
+    /// mark alone; matching stores clear only `store-hash-mismatch` (#650).
+    #[test]
+    fn mark_after_store_check_pins_the_mark_rule() {
+        for &current in Attention::ALL {
+            let mismatched = match current {
+                Attention::WatchFailed => MarkChange::Write(Some(Attention::StoreHashMismatch)),
+                Attention::Divergent
+                | Attention::StaleRecovered
+                | Attention::FinalSnapshotFailed
+                | Attention::StoreHashMismatch
+                | Attention::StoreMissing
+                | Attention::UpperMissing
+                | Attention::MountFailed => MarkChange::Keep,
+            };
+            assert_eq!(
+                mark_after_store_check(Some(current), true),
+                mismatched,
+                "mismatched with {current:?}"
+            );
+            let matched = if current == Attention::StoreHashMismatch {
+                MarkChange::Write(None)
+            } else {
+                MarkChange::Keep
+            };
+            assert_eq!(
+                mark_after_store_check(Some(current), false),
+                matched,
+                "matching with {current:?}"
+            );
+        }
+        assert_eq!(
+            mark_after_store_check(None, true),
+            MarkChange::Write(Some(Attention::StoreHashMismatch))
+        );
+        assert_eq!(mark_after_store_check(None, false), MarkChange::Keep);
+    }
+}
