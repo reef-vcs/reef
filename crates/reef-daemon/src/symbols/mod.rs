@@ -528,6 +528,8 @@ impl SymbolIndex {
             let store = Arc::clone(&store);
             let commit = commit.clone();
             move |progress: Arc<Mutex<Counts>>| {
+                #[cfg(any(test, feature = "testing"))]
+                store.wait_if_pass_held();
                 index.passes_run.fetch_add(1, Ordering::Relaxed);
                 index::run(&index, &store, &loaded, &commit, &progress)
             }

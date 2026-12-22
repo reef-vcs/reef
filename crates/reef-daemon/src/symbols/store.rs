@@ -240,6 +240,12 @@ pub(crate) struct Store {
     /// [`SymbolIndex::hold_next_call_site_lookup`]: crate::symbols::SymbolIndex::hold_next_call_site_lookup
     #[cfg(any(test, feature = "testing"))]
     hold: Mutex<Option<testing::Hold>>,
+    /// Set by [`SymbolIndex::hold_next_pass`]: who hears that the next pass
+    /// waits, and what lets it go on.
+    ///
+    /// [`SymbolIndex::hold_next_pass`]: crate::symbols::SymbolIndex::hold_next_pass
+    #[cfg(any(test, feature = "testing"))]
+    pass_hold: Mutex<Option<testing::Hold>>,
 }
 
 fn opened(path: &Path) -> rusqlite::Result<Connection> {
@@ -322,6 +328,8 @@ impl Store {
             writes: AtomicU64::new(0),
             #[cfg(any(test, feature = "testing"))]
             hold: Mutex::new(None),
+            #[cfg(any(test, feature = "testing"))]
+            pass_hold: Mutex::new(None),
         })
     }
 
@@ -1493,6 +1501,19 @@ mod testing {
                 let _ = release.recv();
             }
         }
+
+        /// Waits for the release when a pass hold is set, once.
+        pub(in crate::symbols) fn wait_if_pass_held(&self) {
+            let held = self
+                .pass_hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((reached, release)) = held {
+                let _ = reached.send(());
+                let _ = release.recv();
+            }
+        }
     }
 
     impl SymbolIndex {
@@ -1514,6 +1535,23 @@ mod testing {
             repo: RepoId,
         ) -> Result<(Receiver<()>, SyncSender<()>), SymbolError> {
             self.hold_next(repo)
+        }
+
+        /// The next pass in `repo`'s store waits before it runs: the
+        /// receiver hears when it waits, and a send on (or a drop of) the
+        /// sender lets it go on.
+        pub fn hold_next_pass(
+            &self,
+            repo: RepoId,
+        ) -> Result<(Receiver<()>, SyncSender<()>), SymbolError> {
+            let (reached, held) = sync_channel(1);
+            let (release, released) = sync_channel(1);
+            *self
+                .store(repo)?
+                .pass_hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((reached, released));
+            Ok((held, release))
         }
 
         /// Arms a hold in `repo`'s store; see [`Store::wait_if_held`].
