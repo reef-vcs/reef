@@ -654,20 +654,11 @@ impl Manager {
         let MarkChange::Write(attention) = change else {
             return true;
         };
-        match self.db.set_workspace_attention(record.id, attention, None) {
-            Ok(()) => {
-                record.attention = attention;
-                true
-            }
-            Err(error) => {
-                tracing::error!(
-                    workspace_id = %record.id,
-                    error = %ErrorChain(&error),
-                    "cannot mark the workspace"
-                );
-                false
-            }
+        let written = self.set_store_attention(record.id, attention);
+        if written {
+            record.attention = attention;
         }
+        written
     }
 
     /// After a snapshot whose working-copy commit is `outcome.commit_id`:
@@ -676,8 +667,9 @@ impl Manager {
     /// were already checked at that commit. A lockfile path that is no
     /// regular file has no id and differs. A difference marks the workspace
     /// `store-hash-mismatch` and logs a warning; the mount stays. When every
-    /// lockfile matches again, the mark is cleared. A failed read records no
-    /// check, so the next snapshot tries again. Failures are logged.
+    /// lockfile matches again, the mark is cleared. A failed read or mark
+    /// write records no check, so the next snapshot tries again. Failures
+    /// are logged.
     pub(super) async fn verify_stores(
         &self,
         entry: &Arc<WorkspaceEntry>,
@@ -744,19 +736,32 @@ impl Manager {
                 "the workspace's lockfile no longer matches its mounted store; it needs a store build for the new lockfile and a ws move to remount"
             );
         }
-        if let MarkChange::Write(attention) =
-            mark_after_store_check(current, !mismatched.is_empty())
-        {
-            self.set_store_attention(entry, attention);
+        let MarkChange::Write(attention) = mark_after_store_check(current, !mismatched.is_empty())
+        else {
+            return;
+        };
+        if self.set_store_attention(id, attention) {
+            entry.set_attention(attention);
+        } else {
+            // The mark never reached the row: forget this check unless a
+            // newer one has already recorded its own commit (#650).
+            let mut stores = entry.stores.lock().unwrap_or_else(PoisonError::into_inner);
+            if stores.checked.as_ref() == Some(&outcome.commit_id) {
+                stores.checked = None;
+            }
         }
     }
 
-    fn set_store_attention(&self, entry: &WorkspaceEntry, attention: Option<Attention>) {
-        let id = entry.paths.id;
+    /// Writes `attention` (or clears it when `None`) to workspace `id`'s
+    /// row and logs a failed write. Returns whether the row's mark is up to
+    /// date, false after a failed write so the caller keeps its old
+    /// in-memory mark and the next snapshot checks again (#645, #650).
+    fn set_store_attention(&self, id: WorkspaceId, attention: Option<Attention>) -> bool {
         match self.db.set_workspace_attention(id, attention, None) {
-            Ok(()) => entry.set_attention(attention),
+            Ok(()) => true,
             Err(error) => {
                 tracing::error!(workspace_id = %id, error = %ErrorChain(&error), "cannot mark the workspace");
+                false
             }
         }
     }
@@ -878,4 +883,49 @@ fn unmount_all(
         }
     }
     failures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MarkChange, mark_after_store_check};
+    use crate::model::Attention;
+
+    /// Pins the `store-hash-mismatch` mark rule over every mark: a mismatch
+    /// writes the mark over no mark or a watch failure and leaves every other
+    /// mark alone; matching stores clear only `store-hash-mismatch` (#650).
+    #[test]
+    fn mark_after_store_check_pins_the_mark_rule() {
+        for &current in Attention::ALL {
+            let mismatched = match current {
+                Attention::WatchFailed => MarkChange::Write(Some(Attention::StoreHashMismatch)),
+                Attention::Divergent
+                | Attention::StaleRecovered
+                | Attention::FinalSnapshotFailed
+                | Attention::StoreHashMismatch
+                | Attention::StoreMissing
+                | Attention::UpperMissing
+                | Attention::MountFailed => MarkChange::Keep,
+            };
+            assert_eq!(
+                mark_after_store_check(Some(current), true),
+                mismatched,
+                "mismatched with {current:?}"
+            );
+            let matched = if current == Attention::StoreHashMismatch {
+                MarkChange::Write(None)
+            } else {
+                MarkChange::Keep
+            };
+            assert_eq!(
+                mark_after_store_check(Some(current), false),
+                matched,
+                "matching with {current:?}"
+            );
+        }
+        assert_eq!(
+            mark_after_store_check(None, true),
+            MarkChange::Write(Some(Attention::StoreHashMismatch))
+        );
+        assert_eq!(mark_after_store_check(None, false), MarkChange::Keep);
+    }
 }
