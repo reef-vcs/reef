@@ -473,8 +473,7 @@ async fn too_long_is_invalid() {
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_applies_grace() {
     let (daemon, repo) = fixture().await;
-    // The daemon must stop before an expiry tick reclaims the workspace
-    // while its root still exists.
+    // The daemon must stop before an expiry tick reclaims the workspace.
     let pause = daemon.handle.state().manager.leases().pause_ticks();
     let ws = create(&daemon, &repo).await;
     let TestDaemon {
@@ -517,13 +516,19 @@ async fn restart_applies_grace() {
         "restart grace: {expires_at} < {started} + 3 s"
     );
 
-    let elapsed = wait_for(RECLAIM_BOUND, "reclaimed after the grace", || async {
+    wait_for(RECLAIM_BOUND, "reclaimed after the grace", || async {
         inspect(&daemon.client, &ws).await.state() == v1::WorkspaceState::Reclaimed
     })
     .await;
+    // Measured from the restart, not from the wait: the grace starts in
+    // `Daemon::start`, and startup, connect, the first tick and the inspect
+    // above all spend it.
+    let reclaimed_at = now_ms();
+    let earliest = started + i64::try_from(RESTART_GRACE.as_millis()).unwrap() - 500;
     assert!(
-        elapsed >= RESTART_GRACE.saturating_sub(Duration::from_millis(500)),
-        "reclaimed after {elapsed:?}, inside the restart grace"
+        reclaimed_at >= earliest,
+        "reclaimed {} ms after the restart, inside the restart grace",
+        reclaimed_at - started
     );
 }
 
