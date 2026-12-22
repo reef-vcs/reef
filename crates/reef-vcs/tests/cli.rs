@@ -2633,10 +2633,10 @@ async fn here_follows_next_to_clean_for_two_mismatched_stores() {
 }
 
 /// #652: a workspace in its lease grace whose only block is a store
-/// mismatch renews first. Following `next` alone renews, then runs the
-/// move (and the build its refusal names), and reaches a workspace with no
-/// mark; it never reaches `ws inspect` and converges in a bounded number
-/// of steps.
+/// mismatch renews first. With a 15 s lease and 60 s grace, following
+/// `next` alone renews once, then runs the move (and the build its refusal
+/// names), and reaches a workspace with no mark; it never reaches
+/// `ws inspect` and converges in a bounded number of steps.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -2672,7 +2672,7 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
                 "--repo",
                 &repo.id,
                 "--lease",
-                "2s",
+                "15s",
                 "--hold-while",
                 "none",
             ],
@@ -2682,13 +2682,13 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
     let id = ws["id"].as_str().unwrap().to_owned();
     let path = PathBuf::from(ws["path"].as_str().unwrap());
     assert_eq!(ws["stores"][0]["verified"], true, "{ws}");
-    assert_eq!(ws["lease"]["length_ms"], 2000, "{ws}");
+    assert_eq!(ws["lease"]["length_ms"], 15_000, "{ws}");
     assert_eq!(ws["lease"]["grace_ms"], 60_000, "{ws}");
 
     std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
     json(&run(reef(&daemon), &["ws", "snapshot", &id]).await);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(75);
     let first = loop {
         let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
         if here["lease"]["state"] == "in_grace" {
@@ -2760,6 +2760,14 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
     );
     assert_eq!(builds, 1, "{followed:?}");
     assert_eq!(followed[0], format!("reef ws renew {id}"), "{followed:?}");
+    assert_eq!(
+        followed
+            .iter()
+            .filter(|command| command.starts_with(&format!("reef ws renew {id}")))
+            .count(),
+        1,
+        "{followed:?}"
+    );
     assert!(
         followed
             .iter()
