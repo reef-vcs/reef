@@ -751,7 +751,8 @@ impl Manager {
             let jj = self.reopen(&handle, &paths, settings).await;
             let spec = base_spec(&handle, &record).await;
             let loaded_stores = self.load_stores(&handle, &record).await;
-            self.apply_restart_attention(&mut record, loaded_stores.attention);
+            let mark_written = self.apply_restart_attention(&mut record, loaded_stores.attention);
+            let checked = loaded_stores.checked.filter(|_| mark_written);
             let entry = WorkspaceEntry {
                 record: Mutex::new(record),
                 paths,
@@ -763,11 +764,11 @@ impl Manager {
                 last_scan: Mutex::new(None),
                 spec: Mutex::new(spec),
                 // The restart check recorded the row's commit when it could
-                // read the lockfile ids there; otherwise the first snapshot
-                // checks them (#645).
+                // read the lockfile ids there, mounted a store and wrote its
+                // mark; otherwise the first snapshot checks them (#645).
                 stores: Mutex::new(MountedStores {
                     stores: loaded_stores.stores,
-                    checked: loaded_stores.checked,
+                    checked,
                 }),
                 unfinished: Mutex::new(None),
                 follow_pending: std::sync::atomic::AtomicBool::new(false),

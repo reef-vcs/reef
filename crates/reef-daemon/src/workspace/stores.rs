@@ -166,7 +166,8 @@ async fn load_targets(
 pub(super) struct LoadedStores {
     /// The stores mounted again, in target order.
     pub stores: Vec<MountedStore>,
-    /// The row's commit when the lockfile ids were read there, else `None`.
+    /// The row's commit when the lockfile ids were read there and a store
+    /// mounted again, else `None`.
     pub checked: Option<CommitIdHex>,
     /// The workspace's mark change the check calls for.
     pub attention: MarkChange,
@@ -532,11 +533,12 @@ impl Manager {
     /// mounted store is `verified` when its lockfile in the working-copy
     /// commit is still the one it was chosen by; a lockfile path that is no
     /// regular file is not verified on its own. When the lockfile ids at
-    /// the row's commit were read, that is a check at that commit: it
-    /// records the checked commit and the mark rule's change, if any
-    /// (#645). When a commit or tree cannot be read, the workspace's
+    /// the row's commit were read and at least one store mounted again,
+    /// that is a check at that commit: it records the checked commit and
+    /// the mark rule's change, if any (#645). When a commit or tree cannot
+    /// be read, or no store mounted again, the workspace's
     /// `store-hash-mismatch` mark decides each store and no checked commit
-    /// is recorded, so the first snapshot checks (#610).
+    /// is recorded, so the first snapshot checks (#610, #645).
     pub(super) async fn load_stores(
         &self,
         handle: &RepoHandle,
@@ -623,7 +625,9 @@ impl Manager {
             tracing::error!(workspace_id = %record.id, %error, "the store mount task failed");
             Vec::new()
         });
-        if !ids_read {
+        // As in the snapshot check, no mounted store means nothing was
+        // checked: keep the row's mark and let the first snapshot check.
+        if stores.is_empty() || !ids_read {
             return LoadedStores {
                 stores,
                 checked: None,
@@ -640,18 +644,29 @@ impl Manager {
 
     /// Applies `change`, the restart store check's mark change, to
     /// `record`'s row, logging a failed write; the restore goes on with
-    /// the old mark (#645).
-    pub(super) fn apply_restart_attention(&self, record: &mut WorkspaceRecord, change: MarkChange) {
+    /// the old mark. Returns whether the row's mark is up to date, false
+    /// after a failed write so the first snapshot checks again (#645).
+    pub(super) fn apply_restart_attention(
+        &self,
+        record: &mut WorkspaceRecord,
+        change: MarkChange,
+    ) -> bool {
         let MarkChange::Write(attention) = change else {
-            return;
+            return true;
         };
         match self.db.set_workspace_attention(record.id, attention, None) {
-            Ok(()) => record.attention = attention,
-            Err(error) => tracing::error!(
-                workspace_id = %record.id,
-                error = %ErrorChain(&error),
-                "cannot mark the workspace"
-            ),
+            Ok(()) => {
+                record.attention = attention;
+                true
+            }
+            Err(error) => {
+                tracing::error!(
+                    workspace_id = %record.id,
+                    error = %ErrorChain(&error),
+                    "cannot mark the workspace"
+                );
+                false
+            }
         }
     }
 
