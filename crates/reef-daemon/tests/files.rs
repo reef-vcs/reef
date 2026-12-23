@@ -2972,3 +2972,129 @@ async fn a_restart_between_a_move_and_its_follow_still_carries() {
     .await;
     daemon.stop().await;
 }
+
+// Issue #574: after a carried snapshot's check-out fails and the markers
+// stayed on disk, a later write that resolves the conflict is taken at the
+// next snapshot instead of being recorded as a nested conflict.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the unsaved carry, the failed check-out, the write and its snapshot in one scenario"
+)]
+async fn a_failed_check_out_after_a_read_back_takes_a_writes_resolution() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let x = create(client, &repo, "x@test", None).await;
+    write(&x, "x.txt", "x1\n");
+    snapshot(client, &repo, &x).await;
+    let x_row = get(client, &repo, &x).await;
+    let w = create(
+        client,
+        &repo,
+        "w@test",
+        Some(create_workspace_request::Start::NewOn(x_row.commit_id)),
+    )
+    .await;
+    write(&w, "a.txt", "one\n");
+    snapshot(client, &repo, &w).await;
+
+    // An unsaved conflicted carry: w's row is the carried commit, its
+    // working-copy state was not saved, and the markers are on disk.
+    let request = rewrite(&repo, Some(&w), "@", vec![content("a.txt", "two\n")]);
+    let rpc = {
+        let client = client.clone();
+        async move { client.edit_files(request).await.unwrap() }
+    };
+    at_follow_hold(&daemon, rpc, || {
+        write(&w, "a.txt", "three\n");
+        scheduler.fail_finishes(true);
+    })
+    .await;
+    scheduler.fail_finishes(false);
+    let carried = get(client, &repo, &w).await;
+    assert_conflicted(client, &repo, &w, &carried.commit_id).await;
+    let markers = read(&w, "a.txt").unwrap();
+
+    // X's snapshot rebases W's conflicted commit; W's carried follow reads
+    // the conflict back and its check-out fails, leaving Unfinished.
+    write(&w, "b.txt", "b\n");
+    write(&x, "x2.txt", "x2\n");
+    scheduler.fail_check_outs(true);
+    snapshot(client, &repo, &x).await;
+    let entry = daemon
+        .handle
+        .state()
+        .manager
+        .entry(w.id.parse().unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let failed_commit = loop {
+        if let Some(unfinished) = entry.unfinished.lock().unwrap().clone() {
+            break unfinished.commit;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "W never recorded an unfinished carried commit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    scheduler.fail_check_outs(false);
+    assert_eq!(read(&w, "a.txt").unwrap(), markers, "markers on disk");
+
+    // The write resolves a.txt in the failed commit; the markers stay on
+    // disk. A direct edit keeps the daemon from snapshotting W before it.
+    let mut direct = reef_lib::jj::Repo::open(&repo.root, &test_settings())
+        .await
+        .unwrap();
+    let edit = reef_lib::jj::files::Edit {
+        path: "a.txt".into(),
+        action: Some(reef_lib::jj::files::EditAction::Content(
+            b"resolved\n".to_vec(),
+        )),
+        executable: None,
+    };
+    let written = direct
+        .edit_commit(
+            &failed_commit,
+            &[edit],
+            None,
+            &reef_lib::jj::OpMeta::new(reef_lib::jj::OpKind::Edit, "reef: edit"),
+        )
+        .await
+        .unwrap()
+        .expect("the edit changed the tree")
+        .commit_id
+        .to_string();
+    assert_eq!(read(&w, "a.txt").unwrap(), markers, "markers still on disk");
+
+    // The next snapshot takes the write's resolution.
+    snapshot(client, &repo, &w).await;
+    let row = get(client, &repo, &w).await;
+    let change = client
+        .get_change(GetChangeRequest {
+            repo: repo.id.clone(),
+            revision: row.commit_id.clone(),
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert!(!change.conflict, "{change:?}");
+    assert_eq!(
+        file(client, &repo, &row.commit_id, "a.txt")
+            .await
+            .as_deref(),
+        Some("resolved\n")
+    );
+    assert_eq!(row.commit_id, written);
+    for path in ["a.txt", "b.txt", "x.txt", "x2.txt"] {
+        assert_eq!(
+            read(&w, path),
+            file(client, &repo, &row.commit_id, path).await,
+            "{path} on disk matches the commit"
+        );
+    }
+    daemon.stop().await;
+}
