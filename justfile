@@ -297,9 +297,11 @@ formal *ARGS:
 changelog:
     scripts/changelog-fold.sh
 
-# Checks changelog fragments and their fold without changing the checkout (#603).
+# Checks changelog fragments and their fold without changing the checkout (#603), and how
+# release notes are cut to fit a GitHub Release.
 changelog-check:
     scripts/test-changelog-fold.sh
+    scripts/test-release-notes.sh
     d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cp -R CHANGELOG.md changelog.d "$d"; scripts/changelog-fold.sh "$d"
 
 # Every relative link in the repository's Markdown resolves (R1.24).
