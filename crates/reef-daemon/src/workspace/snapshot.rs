@@ -1125,6 +1125,9 @@ impl Pipeline<'_> {
             Ok(committed) => committed,
             Err(error) => return (Err(error), None),
         };
+        if let Some(manager) = &self.manager {
+            manager.scheduler.record_hold_point(self.id);
+        }
         let conflict = carried.is_some() && committed.tree_id.is_none();
         let started_on = committed.started_on.clone();
         let new_head = Some(Arc::clone(&committed.repo));
