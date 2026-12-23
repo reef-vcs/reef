@@ -665,9 +665,9 @@ async fn resolve_conflict(
     (resolved, closed, fixer)
 }
 
-// Test 10: exit criterion 3. A land conflict resolved by its agent owner
-// within its cap enters the proposal flow marked as a resolution and lands
-// with no sign-off, passkey or go-ahead.
+// Test 10: Phase 3's sixth exit criterion. A land conflict resolved by its
+// agent owner within its cap enters the proposal flow marked as a
+// resolution and lands with no sign-off, passkey or go-ahead.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_land_resolution_lands() {
     let (daemon, repo) = fixture(&notes_policy("land")).await;
@@ -710,6 +710,10 @@ async fn a_land_resolution_lands() {
     assert_eq!(resolution.tier(), ConflictTier::Land);
     assert!(!resolution.approval);
     assert_eq!(resolution.resolved_actor, "agent");
+    assert_eq!(
+        resolution.resolved_agent,
+        open.owner.as_ref().unwrap().agent
+    );
     let transitions = client
         .list_transitions(
             v1::ListTransitionsRequest {
@@ -755,8 +759,10 @@ async fn a_land_resolution_lands() {
     assert_eq!(
         (summary.resolutions, summary.evidence),
         (1, 0),
-        "the gate judged the resolution with no sign-off"
+        "the resolution is in the gate's input with no evidence"
     );
+    // The sibling test pins that the rule blocks without a person's
+    // sign-off; here it is not applicable because none is needed.
     let rule = evaluation
         .rules
         .iter()
@@ -808,7 +814,7 @@ async fn an_approve_resolution_needs_a_signoff() {
     assert_eq!(
         evaluation.input.as_ref().unwrap().resolutions,
         1,
-        "the gate judged the resolution"
+        "the resolution is in the gate's input"
     );
     let rule = evaluation
         .rules
