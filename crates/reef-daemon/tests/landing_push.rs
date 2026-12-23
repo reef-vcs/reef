@@ -13,19 +13,26 @@
 )]
 #![allow(clippy::print_stderr, reason = "a skip note when git is missing")]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use jj_lib::backend::CommitId;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use reef_api::v1::{
-    self, EditFilesRequest, FileEdit, GetChangeRequest, IfNotJj, LandChangeRequest,
-    LandingOutcome as Outcome, ListOperationsRequest, OperationFilter, OperationKind,
-    PublishChangeRequest, PushLandedRequest, PushState, TransitionChangeRequest,
-    edit_files_request, file_edit,
+    self, AbandonChangeRequest, AddEvidenceRequest, CreateWorkspaceRequest, EditFilesRequest,
+    FileEdit, GetChangeRequest, GetProvenanceRequest, IfNotJj, LandChangeRequest,
+    LandingOutcome as Outcome, ListOperationsRequest, ListProvenanceRequest, OperationFilter,
+    OperationKind, PublishChangeRequest, PushLandedRequest, PushState, TransitionChangeRequest,
+    UploadArtifactRequest, create_workspace_request, edit_files_request, file_edit,
+    get_provenance_request,
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_evidence::{Artifact, Claim, Outcome as EvidenceOutcome, SigningKey, TreeDigest};
 use reef_lib::jj::settings::Identity;
 use reef_testing::git::init_repo;
 
@@ -40,6 +47,23 @@ identities = ["pat"]
 [landing]
 checks = "proposal"
 push = "origin"
+"#;
+
+/// `[history] message = "summary"` with only `change` and `landing`:
+/// docs/policy.md says the summarizer writes the change's own description
+/// and those trailers, and nothing else (no `agents` or `signoffs`).
+const HISTORY_POLICY: &str = r#"version = 1
+
+[owners]
+identities = ["pat"]
+
+[landing]
+checks = "proposal"
+push = "origin"
+
+[history]
+message = "summary"
+trailers = ["change", "landing"]
 "#;
 
 fn has_git() -> bool {
@@ -88,6 +112,52 @@ fn git_at(dir: &Path, index: Option<&Path>, args: &[&str], input: Option<&str>) 
 
 fn git(dir: &Path, args: &[&str]) -> String {
     git_at(dir, None, args, None)
+}
+
+fn git_lines(dir: &Path, args: &[&str]) -> Vec<String> {
+    git(dir, args)
+        .lines()
+        .map(|line| line.trim_end().to_owned())
+        .collect()
+}
+
+/// The repository at `root`, loaded at its head with jj-lib.
+fn load_jj(root: &Path) -> std::sync::Arc<ReadonlyRepo> {
+    use jj_lib::default_backend_factories::{
+        default_backend_factories, default_working_copy_factories,
+    };
+    let settings = reef_daemon::testing::test_settings();
+    let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+        .create(root)
+        .unwrap()
+        .load(
+            &settings,
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .unwrap();
+    pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap()
+}
+
+/// `commit` rebased onto `onto` outside the daemon, as `jj rebase -r`
+/// would; the new commit's id.
+fn rebase(root: &Path, commit: &str, onto: &str) -> String {
+    let repo = load_jj(root);
+    let mut tx = repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let old = pollster::block_on(store.get_commit_async(&CommitId::try_from_hex(commit).unwrap()))
+        .unwrap();
+    let new = pollster::block_on(jj_lib::rewrite::rebase_commit(
+        tx.repo_mut(),
+        old.clone(),
+        vec![CommitId::try_from_hex(onto).unwrap()],
+    ))
+    .unwrap();
+    tx.repo_mut()
+        .set_rewritten_commit(old.id().clone(), new.id().clone());
+    pollster::block_on(tx.repo_mut().rebase_descendants()).unwrap();
+    pollster::block_on(tx.commit("rebase")).unwrap();
+    new.id().hex()
 }
 
 /// A daemon with a real identity and no automatic snapshots.
@@ -228,16 +298,28 @@ impl Fixture {
 
     /// A new change on `on` writing `file`, described.
     async fn change(&self, on: &str, file: &str) -> v1::Change {
+        self.change_writing(on, file, "landed\n", &format!("Add {file}"))
+            .await
+    }
+
+    /// A new change on `on` writing `contents` to `file`, described.
+    async fn change_writing(
+        &self,
+        on: &str,
+        file: &str,
+        contents: &str,
+        description: &str,
+    ) -> v1::Change {
         self.client()
             .edit_files(EditFilesRequest {
                 repo: self.repo.id.clone(),
                 target: Some(edit_files_request::Target::NewOn(on.to_owned())),
                 edits: vec![FileEdit {
                     path: file.to_owned(),
-                    action: Some(file_edit::Action::Content(b"landed\n".to_vec())),
+                    action: Some(file_edit::Action::Content(contents.as_bytes().to_vec())),
                     executable: None,
                 }],
-                description: Some(format!("Add {file}")),
+                description: Some(description.to_owned()),
                 ..EditFilesRequest::default()
             })
             .await
@@ -830,5 +912,350 @@ async fn a_destination_is_not_published_to() {
             "force {force}: {refused:?}"
         );
         assert_eq!(release().await, fix.commit_id, "force {force}");
+    }
+}
+
+// #667: evidence, provenance and conflicts stay local when landed history
+// is pushed to an ordinary git remote.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scene holding all three local-only kinds, then every assertion on the remote"
+)]
+async fn a_push_carries_no_evidence_provenance_or_conflicts() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::with_policy(HISTORY_POLICY, with_identity).await;
+    let client = fx.client();
+
+    // An open conflict on a change that is never landed.
+    let left = fx
+        .change_writing(&fx.base, "open.txt", "one\nfrom left\nthree\n", "Left")
+        .await;
+    let right = fx
+        .change_writing(&fx.base, "open.txt", "one\nfrom right\nthree\n", "Right")
+        .await;
+    let open_conflict = rebase(&fx.repo.root, &right.commit_id, &left.commit_id);
+    let open_change = client
+        .get_change(GetChangeRequest {
+            repo: fx.repo.id.clone(),
+            revision: open_conflict.clone(),
+            skip_snapshot: true,
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert!(open_change.conflict, "{open_change:#?}");
+    assert_eq!(open_change.change_id, right.change_id);
+
+    // A conflicted commit in the landed change's history, later resolved by
+    // an edit: `resolved` is rewritten from `conflicted` (same change id).
+    let first = fx
+        .change_writing(
+            &fx.base,
+            "conflict.txt",
+            "one\nfrom first\nthree\n",
+            "First",
+        )
+        .await;
+    let second = fx
+        .change_writing(
+            &fx.base,
+            "conflict.txt",
+            "one\nfrom second\nthree\n",
+            "Second",
+        )
+        .await;
+    let conflicted = rebase(&fx.repo.root, &second.commit_id, &first.commit_id);
+    let resolved = client
+        .edit_files(EditFilesRequest {
+            repo: fx.repo.id.clone(),
+            target: Some(edit_files_request::Target::Revision(conflicted.clone())),
+            edits: vec![FileEdit {
+                path: "conflict.txt".to_owned(),
+                action: Some(file_edit::Action::Content(
+                    b"one\nresolved\nthree\n".to_vec(),
+                )),
+                executable: None,
+            }],
+            description: Some("Add resolved.txt".to_owned()),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(resolved.change_id, second.change_id);
+    assert!(!resolved.conflict, "{resolved:#?}");
+    assert_ne!(resolved.commit_id, conflicted);
+    // Abandon `first` so the landed change sits on `main`, not on a draft
+    // change below it in a stack; its rewrite conflicts and is resolved
+    // again, still leaving the conflicted commits in its history.
+    client
+        .abandon_change(AbandonChangeRequest {
+            repo: fx.repo.id.clone(),
+            revision: first.commit_id.clone(),
+            ..AbandonChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let resolved = client
+        .edit_files(EditFilesRequest {
+            repo: fx.repo.id.clone(),
+            target: Some(edit_files_request::Target::Revision(
+                resolved.change_id.clone(),
+            )),
+            edits: vec![FileEdit {
+                path: "conflict.txt".to_owned(),
+                action: Some(file_edit::Action::Content(
+                    b"one\nresolved\nthree\n".to_vec(),
+                )),
+                executable: None,
+            }],
+            description: Some("Add resolved.txt".to_owned()),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(resolved.change_id, second.change_id);
+    assert!(!resolved.conflict, "{resolved:#?}");
+    assert_eq!(resolved.parent_commit_ids, std::slice::from_ref(&fx.base));
+
+    // Provenance records for its snapshots: a workspace on the resolved
+    // change writes twice.
+    let ws = client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: fx.repo.id.clone(),
+            owner: "pat".to_owned(),
+            start: Some(create_workspace_request::Start::Change(
+                resolved.commit_id.clone(),
+            )),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::write(Path::new(&ws.path).join("a.txt"), "landed\n").unwrap();
+    let first_snapshot = client.snapshot_workspace("", &ws.id, "").await.unwrap();
+    assert!(first_snapshot.changed);
+    std::fs::write(Path::new(&ws.path).join("b.txt"), "second\n").unwrap();
+    let second_snapshot = client.snapshot_workspace("", &ws.id, "").await.unwrap();
+    assert!(second_snapshot.changed);
+    assert_ne!(first_snapshot.commit_id, second_snapshot.commit_id);
+    let change = client
+        .get_change(GetChangeRequest {
+            repo: fx.repo.id.clone(),
+            revision: second_snapshot.commit_id.clone(),
+            skip_snapshot: true,
+            ..GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(change.change_id, resolved.change_id);
+    assert_eq!(change.description.trim_end(), "Add resolved.txt");
+    assert!(!change.conflict, "{change:#?}");
+
+    let records = client
+        .list_provenance(
+            ListProvenanceRequest {
+                repo: fx.repo.id.clone(),
+                change_ids: vec![change.change_id.clone()],
+                ..ListProvenanceRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(records.len(), 2, "{records:#?}");
+    let recorded_commits: BTreeSet<&str> = records
+        .iter()
+        .map(|record| record.commit_id.as_str())
+        .collect();
+    assert!(
+        recorded_commits.contains(first_snapshot.commit_id.as_str()),
+        "{records:#?}"
+    );
+    assert!(
+        recorded_commits.contains(second_snapshot.commit_id.as_str()),
+        "{records:#?}"
+    );
+    let mut provenance_envelopes = Vec::new();
+    for record in &records {
+        let got = client
+            .get_provenance(GetProvenanceRequest {
+                repo: fx.repo.id.clone(),
+                target: Some(get_provenance_request::Target::Id(record.id.clone())),
+                ..GetProvenanceRequest::default()
+            })
+            .await
+            .unwrap()
+            .record
+            .unwrap();
+        assert_ne!(got.envelope, Vec::<u8>::new());
+        provenance_envelopes.push(got.envelope);
+    }
+
+    // Evidence on the change being landed, naming an uploaded artifact.
+    let artifact_bytes = b"reef issue 667 test log\n";
+    let artifact_sha = reef_evidence::sha256_hex(artifact_bytes);
+    let uploaded = client
+        .upload_artifact(UploadArtifactRequest {
+            repo: fx.repo.id.clone(),
+            sha256: artifact_sha.clone(),
+            size: u64::try_from(artifact_bytes.len()).unwrap(),
+            offset: 0,
+            data: artifact_bytes.to_vec(),
+        })
+        .await
+        .unwrap();
+    assert!(uploaded.artifact.is_some(), "{uploaded:?}");
+    let signer = SigningKey::from_seed(&[7; 32]).unwrap();
+    let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    let claim = Claim {
+        kind: "test".to_owned(),
+        result: EvidenceOutcome::Pass,
+        target: Some("unit".to_owned()),
+        started_on: at(1_793_872_800),
+        finished_on: at(1_793_872_872),
+        artifacts: vec![Artifact {
+            name: "test.log".to_owned(),
+            sha256: artifact_sha,
+            uri: None,
+            media_type: Some("text/plain".to_owned()),
+        }],
+        annotations: serde_json::Map::new(),
+    };
+    let envelope = claim
+        .sign(&TreeDigest::git(&change.tree_id).unwrap(), &signer)
+        .unwrap()
+        .to_bytes();
+    let added = client
+        .add_evidence(AddEvidenceRequest {
+            repo: fx.repo.id.clone(),
+            envelope,
+            public_key: signer.public_key().spki().to_vec(),
+            revision: change.commit_id.clone(),
+            ..AddEvidenceRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(added.created);
+    let evidence_id = added.evidence.unwrap().evidence_id;
+    let stored = client
+        .get_evidence(&fx.repo.id, &evidence_id)
+        .await
+        .unwrap()
+        .evidence
+        .unwrap();
+    assert_eq!(stored.change_ids, std::slice::from_ref(&change.change_id));
+    let stored_envelope = stored.envelope;
+    assert_ne!(stored_envelope, Vec::<u8>::new());
+
+    // Land and wait for the push.
+    let landing = fx.land(&change.commit_id).await.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let push = landing.push.clone().unwrap();
+    assert_eq!(push.state(), PushState::Pushed, "{landing:#?}");
+    let landed = fx.main().await.commit_id;
+    assert_eq!(fx.remote_main(), landed);
+
+    // Only the destination branch: no refs/jj/*, refs/notes/*, refs/reef/*.
+    let refs = git(
+        &fx.remote,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert_eq!(refs, format!("refs/heads/main {landed}"));
+
+    // [history] message = "summary", trailers = ["change", "landing"]:
+    // the change's description and those two trailers, nothing else.
+    let message = git(&fx.remote, &["show", "-s", "--format=%B", &landed]);
+    let expected = format!(
+        "Add resolved.txt\n\nReef-Change: {}\nReef-Landing: {}",
+        change.change_id, landing.id
+    );
+    assert_eq!(message, expected);
+
+    // The remote's object set is exactly what the landed commit reaches.
+    let remote_objects = git_lines(&fx.remote, &["rev-list", "--objects", "--all"]);
+    let landed_objects = git_lines(&fx.store, &["rev-list", "--objects", &landed]);
+    let remote_set: BTreeSet<&str> = remote_objects.iter().map(String::as_str).collect();
+    let landed_set: BTreeSet<&str> = landed_objects.iter().map(String::as_str).collect();
+    assert_eq!(remote_set, landed_set);
+    let remote_ids: BTreeSet<&str> = remote_objects
+        .iter()
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+
+    // jj 0.47 stores a conflicted commit's git tree with `.jjconflict-base-0`
+    // and `.jjconflict-side-0`/`-1` subtrees, `JJ-CONFLICT-README`, and the
+    // materialized file; its term trees live in the `jj:trees` header. Both
+    // conflict trees exist locally and neither may reach the remote.
+    for conflict_commit in [&open_conflict, &conflicted] {
+        let tree = git(
+            &fx.store,
+            &["rev-parse", &format!("{conflict_commit}^{{tree}}")],
+        );
+        assert_eq!(git(&fx.store, &["cat-file", "-t", &tree]), "tree");
+        assert!(
+            !remote_ids.contains(tree.as_str()),
+            "conflict tree {tree} reached the remote"
+        );
+        let local_objects = git_lines(&fx.store, &["rev-list", "--objects", conflict_commit]);
+        assert!(
+            local_objects
+                .iter()
+                .any(|line| line.contains(".jjconflict-side-0")),
+            "{local_objects:#?}"
+        );
+        assert!(
+            local_objects
+                .iter()
+                .any(|line| line.ends_with(" JJ-CONFLICT-README")),
+            "{local_objects:#?}"
+        );
+    }
+    for line in &remote_objects {
+        let path = line.split_once(' ').map_or("", |(_, path)| path);
+        assert!(
+            !path.starts_with(".jjconflict-"),
+            "conflict path on remote: {line}"
+        );
+        assert_ne!(
+            path, "JJ-CONFLICT-README",
+            "conflict readme on remote: {line}"
+        );
+    }
+
+    // The stored evidence envelope, the artifact's bytes, and every stored
+    // provenance envelope are absent from the remote by git blob id.
+    let git_blob = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).unwrap();
+        git_at(&fx.remote, None, &["hash-object", "--stdin"], Some(text))
+    };
+    let envelope_blob = git_blob(&stored_envelope);
+    assert!(
+        !remote_ids.contains(envelope_blob.as_str()),
+        "evidence envelope blob {envelope_blob} reached the remote"
+    );
+    let artifact_blob = git_blob(artifact_bytes);
+    assert!(
+        !remote_ids.contains(artifact_blob.as_str()),
+        "artifact blob {artifact_blob} reached the remote"
+    );
+    for envelope in &provenance_envelopes {
+        let blob = git_blob(envelope);
+        assert!(
+            !remote_ids.contains(blob.as_str()),
+            "provenance envelope blob {blob} reached the remote"
+        );
     }
 }
