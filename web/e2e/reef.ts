@@ -42,11 +42,13 @@ const sameBox = (a: Box, b: Box) =>
 
 /**
  * A screenshot of `target` once the page has settled: its fonts loaded, no
- * animation or transition still running, and two consecutive shots of the
- * same box equal, with `target` in the same place before and after each
- * shot. A live update can move a row between measuring its box and taking
- * the shot, so one shot can hold two states; two equal shots of one box
- * hold one. Other screenshot options (`mask`, `path`) pass through.
+ * finite animation or transition still running, and two consecutive shots
+ * of the same box equal, with `target` in the same place before and after
+ * each shot. A live update can move a row between measuring its box and
+ * taking the shot, so one shot can hold two states; two equal shots of one
+ * box hold one. An infinite animation outside the target is skipped; one
+ * inside it makes the two shots differ and the loop fails. Other screenshot
+ * options (`mask`, `path`) pass through.
  */
 export async function settledScreenshot(
   page: Page,
@@ -56,9 +58,24 @@ export async function settledScreenshot(
   await page.evaluate(async () => {
     await document.fonts.ready;
   });
-  await page.waitForFunction(() =>
-    document.getAnimations().every((animation) => animation.playState !== "running"),
-  );
+  await page
+    .waitForFunction(
+      () =>
+        document
+          .getAnimations()
+          .every(
+            (animation) =>
+              animation.playState !== "running" ||
+              animation.effect?.getComputedTiming().iterations === Infinity,
+          ),
+      undefined,
+      { timeout: 10_000 },
+    )
+    .catch((cause: unknown) => {
+      throw new Error("an animation on the page kept running: the screenshot cannot settle", {
+        cause,
+      });
+    });
   let previous: { clip: Box; pixels: Buffer } | undefined;
   for (let tries = 0; tries < 10; tries++) {
     const clip = await target.boundingBox();

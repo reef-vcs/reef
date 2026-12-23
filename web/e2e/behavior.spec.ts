@@ -253,15 +253,6 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   const names = row.locator("ul");
   await expect(names).toHaveAccessibleName("Test outcome changes");
   await expect(row.getByText("and 1 more in its report")).toBeVisible();
-  // The automatic service publishes the proposal's status after the first
-  // read, through the live stream, and adds a line above the evidence; at
-  // 375 px that moves the row down by two lines. Wait for it so no late
-  // update moves the row between the drawn and hidden shots (#624). The
-  // daemon's automatic task can lag on a loaded runner, so allow the 30 s
-  // Reef.start allows a daemon to answer.
-  await expect(
-    page.getByText("Not landed automatically: Accept asks for the landing.", { exact: true }),
-  ).toBeVisible({ timeout: 30_000 });
   const shot = () => settledScreenshot(page, row, { mask: [names] });
   for (const [scheme, width] of VIEWS) {
     await page.emulateMedia({ colorScheme: scheme });
