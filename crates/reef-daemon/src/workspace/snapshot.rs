@@ -1120,6 +1120,7 @@ impl Pipeline<'_> {
             commit: committed,
             moved,
             carried,
+            scanned,
         } = match self.commit(plan, meta) {
             Ok(committed) => committed,
             Err(error) => return (Err(error), None),
@@ -1130,7 +1131,8 @@ impl Pipeline<'_> {
         if carried.is_some() {
             // The commit has the write's changes, which are not on disk yet:
             // the row moves to it only once they are.
-            match self.check_out_carried(&mut pending, &committed, carried.clone()) {
+            match self.check_out_carried(&mut pending, &committed, carried.clone(), scanned.clone())
+            {
                 Ok(files) => updated_files = files,
                 Err(error) => return (Err(error), new_head),
             }
@@ -1169,6 +1171,9 @@ struct Committed {
     /// tree the scan read being `disk`: the scan was carried onto a write's
     /// commit, or merged onto an ancestor's rebase of its commit.
     carried: Option<ScannedTree>,
+    /// The tree the scan read on disk before reading conflicts back, when it
+    /// did: what [`Unfinished`] keeps beside `carried` (issue #574).
+    scanned: Option<ScannedTree>,
 }
 
 impl Pipeline<'_> {
@@ -1212,6 +1217,7 @@ impl Pipeline<'_> {
                     commit: committed,
                     moved,
                     carried: plan.carried,
+                    scanned: plan.scanned,
                 })
             }
             .boxed_local()
@@ -1271,6 +1277,7 @@ impl Pipeline<'_> {
         pending: &mut reef_lib::jj::PendingSnapshot<'_>,
         committed: &SnapshotCommit,
         base: Option<ScannedTree>,
+        scanned: Option<ScannedTree>,
     ) -> Result<u32, ManagerError> {
         let checked_out = if self.fail_check_out {
             Err(ManagerError::from(BackendError::Io {
@@ -1285,9 +1292,11 @@ impl Pipeline<'_> {
         if checked_out.is_err()
             && let Some(disk) = base
         {
+            let scanned = scanned.unwrap_or_else(|| disk.clone());
             self.entry.set_unfinished(Some(Unfinished {
                 commit: committed.commit_id.clone(),
                 disk,
+                scanned,
             }));
         }
         checked_out

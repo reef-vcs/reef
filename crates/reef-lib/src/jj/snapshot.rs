@@ -240,17 +240,22 @@ impl Classify for SnapshotError {
 }
 
 /// A carried snapshot's commit whose check-out failed: the commit holds
-/// `disk`, the tree that snapshot scanned, and the files do not hold the
-/// rest of the commit yet (ADR 0039). Kept by the workspace and given to
-/// its next [`Repo::begin_snapshot`], which measures its edits from `disk`
-/// rather than from the commit the working copy was checked out from, so
-/// they are not taken twice.
+/// `disk`, the tree that snapshot scanned (with any conflicts it read back),
+/// and the files do not hold the rest of the commit yet (ADR 0039). Kept by
+/// the workspace and given to its next [`Repo::begin_snapshot`], which
+/// measures its edits from `disk` rather than from the commit the working
+/// copy was checked out from, so they are not taken twice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unfinished {
     /// The commit that snapshot wrote.
     pub commit: CommitIdHex,
-    /// The tree it scanned.
+    /// The tree it scanned, with conflicts read back into it.
     pub disk: ScannedTree,
+    /// The tree it scanned on disk before it read conflicts back into `disk`.
+    /// A later scan that matches it at a path where `disk` differs still holds
+    /// the conflict as markers, so that path measures its edit from the
+    /// markers rather than from the conflict (issue #574).
+    pub scanned: ScannedTree,
 }
 
 /// A tree by its ids and conflict labels: plain data.
@@ -289,6 +294,10 @@ pub struct SnapshotPlan {
     /// and `disk` is the tree on disk it merged, to merge over again if the
     /// check-out fails ([`Unfinished`]).
     pub carried: Option<ScannedTree>,
+    /// `Some(scanned)`: the scan read conflicts back, and this is the tree it
+    /// read on disk before it did. The daemon keeps it beside `carried` in
+    /// [`Unfinished`] if the check-out fails (issue #574).
+    pub scanned: Option<ScannedTree>,
     /// `Some`: `rewrite_of` is immutable (on `trunk()` or under a tag), so
     /// the scanned tree is recorded as a new commit on it, with a new change
     /// id, and the working copy moves there, rather than rewriting a commit
@@ -842,6 +851,7 @@ pub async fn onto_moved(
             tree_ids: plan.tree_ids.clone(),
             labels: plan.labels.clone(),
         })),
+        scanned: plan.scanned.clone(),
         started_on: None,
     })
 }
@@ -1159,6 +1169,13 @@ impl Repo {
         let new_tree = reread
             .as_ref()
             .map_or_else(|| scanned.clone(), |reread| reread.tree.clone());
+        let read_back_scan = reread.as_ref().map(|_| {
+            let (tree_ids, labels) = scanned.tree_ids_and_labels();
+            ScannedTree {
+                tree_ids: tree_ids.clone(),
+                labels: labels.clone(),
+            }
+        });
         let (tree_ids, labels) = new_tree.tree_ids_and_labels();
         let (mut tree_ids, mut labels) = (tree_ids.clone(), labels.clone());
         let mut carried = None;
@@ -1206,7 +1223,7 @@ impl Repo {
                         &name,
                         (wc, &last),
                         unfinished,
-                        (&new_tree, checked_out),
+                        (&new_tree, &scanned, checked_out),
                     )
                     .await?
                 };
@@ -1296,6 +1313,7 @@ impl Repo {
                 divergent,
                 recover,
                 carried,
+                scanned: read_back_scan,
                 started_on,
             },
             changed,
@@ -1458,14 +1476,18 @@ async fn check_out(
 /// ([`followed`]): the merge of `wc`'s tree and the scanned `disk` over
 /// `last`'s tree, or over `unfinished`'s when the move includes its commit
 /// (ADR 0039). At each path a check-out of `wc` wrote ([`reread`]), the
-/// edits are measured from `wc`'s value instead. `None` otherwise, and when
-/// `wc` is `last`.
+/// edits are measured from `wc`'s value instead. `raw` is the scan before
+/// that read-back. `None` otherwise, and when `wc` is `last`.
 async fn carried_tree(
     repo: &ReadonlyRepo,
     name: &WorkspaceName,
     (wc, last): (&Commit, &Commit),
     unfinished: Option<&Unfinished>,
-    (disk, checked_out): (&MergedTree, Option<&BTreeMap<RepoPathBuf, MergedTreeValue>>),
+    (disk, raw, checked_out): (
+        &MergedTree,
+        &MergedTree,
+        Option<&BTreeMap<RepoPathBuf, MergedTreeValue>>,
+    ),
 ) -> Result<Option<MergedTree>, SnapshotError> {
     if wc.id() == last.id() {
         return Ok(None);
@@ -1474,7 +1496,13 @@ async fn carried_tree(
         return Ok(None);
     };
     let base = match followed.base {
-        Some(base) => MergedTree::new(Arc::clone(repo.store()), base.tree_ids, base.labels),
+        Some(base) => {
+            let base = MergedTree::new(Arc::clone(repo.store()), base.tree_ids, base.labels);
+            match unfinished {
+                Some(unfinished) => read_back_base(repo, base, unfinished, raw).await?,
+                None => base,
+            }
+        }
         None => last.tree(),
     };
     let base = match checked_out {
@@ -1490,6 +1518,50 @@ async fn carried_tree(
     ]))
     .await?;
     Ok(Some(merged))
+}
+
+/// `base`, the tree a failed snapshot read back, with each path that snapshot
+/// read back set to the current scan's value when the file on disk is
+/// unchanged since: the disk still holds the conflict as markers, so the base
+/// and the scan agree instead of the markers reading as an edit of the
+/// conflict (issue #574). A file the workspace changed keeps the read-back
+/// value as its base.
+async fn read_back_base(
+    repo: &ReadonlyRepo,
+    base: MergedTree,
+    unfinished: &Unfinished,
+    raw: &MergedTree,
+) -> Result<MergedTree, BackendError> {
+    let store = repo.store();
+    let scanned = MergedTree::new(
+        Arc::clone(store),
+        unfinished.scanned.tree_ids.clone(),
+        unfinished.scanned.labels.clone(),
+    );
+    let read_back = MergedTree::new(
+        Arc::clone(store),
+        unfinished.disk.tree_ids.clone(),
+        unfinished.disk.labels.clone(),
+    );
+    let mut diff = scanned.diff(&read_back, &EverythingMatcher);
+    let mut overrides = Vec::new();
+    while let Some(entry) = diff.next().await {
+        entry.values?;
+        let now = raw.path_value(&entry.path).await?;
+        if now == scanned.path_value(&entry.path).await?
+            && let Some(resolved) = now.as_resolved()
+        {
+            overrides.push((entry.path, resolved.clone()));
+        }
+    }
+    if overrides.is_empty() {
+        return Ok(base);
+    }
+    let mut builder = MergedTreeBuilder::new(base);
+    for (path, value) in overrides {
+        builder.set_or_remove(path, value);
+    }
+    builder.write_tree().await
 }
 
 /// The most operations since a commit that [`followed`] judges.
