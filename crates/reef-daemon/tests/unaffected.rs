@@ -1334,6 +1334,11 @@ async fn a_wider_open_job_counts() {
         .mark(repo.id.parse().unwrap(), [change.change_id.clone()]);
     let judged = rejudged(client, &repo.id, &change, &waiting).await;
     assert_eq!(
+        judged.state(),
+        AutomaticState::Waiting,
+        "the later judgment still waits: {judged:#?}"
+    );
+    assert_eq!(
         judged.job_ids, waiting.job_ids,
         "the wider job still covers the narrower need: {judged:#?}"
     );
