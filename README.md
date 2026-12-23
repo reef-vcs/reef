@@ -6,7 +6,7 @@
 
 Reef keeps git's content-addressed storage and replaces git's working model with one suited to many concurrent, speculative, token-constrained authors. The name is the metaphor: a durable structure built by countless small organisms.
 
-> Status: Phase 1 (leased copy-on-write workspaces) is complete and was released as 0.1.0 (2026-10-25). Phase 2 (typed API, MCP server, and live state) is complete and was released as 0.4.0 (2026-11-03); the latest release is [0.4.2](https://github.com/reef-vcs/reef/releases/tag/v0.4.2), with prebuilt binaries for macOS and Linux and Python and TypeScript SDKs. Phase 3 (evidence, proposals, and landing) is under way: signed evidence, its artifact store, operator identities with session keys, and provenance records are on `main`, not yet in a release. Start with the [quickstart](docs/quickstart.md). The CLI is not stable yet. The work is tracked in [docs/dev-tickets](docs/dev-tickets/phase-3/README.md); see [What runs today](#what-runs-today) and the roadmap below.
+> Status: Phase 1 (leased copy-on-write workspaces) is complete and was released as 0.1.0 (2026-10-25). Phase 2 (typed API, MCP server, and live state) is complete and was released as 0.4.0 (2026-11-03). Phase 3 (evidence, proposals, and landing) was released as [0.5.0](https://github.com/reef-vcs/reef/releases/tag/v0.5.0) (2026-12-23), the latest release, with prebuilt binaries for macOS and Linux, a desktop app, and Python and TypeScript SDKs; seven of its ten exit criteria are met, and [docs/dev-phases.md](docs/dev-phases.md#phase-3-evidence-proposals-and-landing) says what the other three lack. Start with the [quickstart](docs/quickstart.md). The CLI is not stable yet. The work is tracked in [docs/dev-tickets](docs/dev-tickets/phase-3/README.md); see [What runs today](#what-runs-today) and the roadmap below.
 
 ## Why
 
@@ -36,7 +36,7 @@ A **proposal** is the unit of review: a change or stack of changes, with its evi
 
 ## What runs today
 
-Reef works on existing git and [Jujutsu](https://github.com/jj-vcs/jj) repositories. Release 0.1.0 was Phase 1, which replaces git worktrees for agents, and 0.2.0 to 0.4.0 add Phase 2. Phase 3's first tickets are on `main` and in no release yet. Coming from 0.3, read [Upgrading from 0.3](CHANGELOG.md#upgrading-from-03); from 0.2, [Upgrading from 0.2](CHANGELOG.md#upgrading-from-02) as well, and from 0.1, [Upgrading from 0.1](CHANGELOG.md#upgrading-from-01) too.
+Reef works on existing git and [Jujutsu](https://github.com/jj-vcs/jj) repositories. Release 0.1.0 was Phase 1, which replaces git worktrees for agents, 0.2.0 to 0.4.0 add Phase 2, and 0.5.0 adds Phase 3. Coming from 0.4, read [Upgrading from 0.4](CHANGELOG.md#upgrading-from-04); from 0.3, [Upgrading from 0.3](CHANGELOG.md#upgrading-from-03) as well, from 0.2, [Upgrading from 0.2](CHANGELOG.md#upgrading-from-02) too, and from 0.1, [Upgrading from 0.1](CHANGELOG.md#upgrading-from-01) too.
 
 ### Phase 1 (0.1.0)
 
@@ -69,9 +69,9 @@ Reef works on existing git and [Jujutsu](https://github.com/jj-vcs/jj) repositor
 
 - **Python and TypeScript SDKs.** `pip install reef-vcs` (`import reef`) and `npm install reef-vcs`: every API call as a typed method, generated from the schema, with page iterators, streams, the daemon's errors by kind with `hint` and `next`, remote access with the daemon's key pinned, and a workspace block that holds a lease and reports presence as `reef ws run` does ([ADR 0054](docs/adr/0054-sdks.md), [Python](docs/python-sdk.md), [TypeScript](docs/typescript-sdk.md)).
 
-### Phase 3 so far (on `main`, unreleased)
+### Phase 3 (0.5.0)
 
-The groundwork for the landing gate: what a check claims, who signed it, where each commit came from, and what a repository requires. A build from `main` has it. Its daemon migrates the database to schema 41, which an older daemon then refuses, and serves API revision 72; [Unreleased](CHANGELOG.md#unreleased) has the upgrade notes.
+The landing gate and the people around it: what a check claims, who signed it, where each commit came from, what a repository requires, how a change lands, who resolves a conflict, and an inbox on the desktop and on a phone. 0.5.0's daemon migrates the database to schema 45, which a 0.4 daemon then refuses, and serves API revision 78; [Upgrading from 0.4](CHANGELOG.md#upgrading-from-04) has the procedure.
 
 - **A moved workspace is told (#424, [ADR 0117](docs/adr/0117-a-workspaces-base-moves.md)).** A write of the change below (a snapshot, describe, abandon, rebase or edit) rebases a workspace built on it, and the moved workspace carries a `base_move` naming who moved it, how many times and the `reef diff` that shows what changed under it, while `reef here` in the writer names who is built on its change; nothing is refused. API revision 72, schema 41.
 - **Intent conflict escalation (R3.29, [docs/conflicts.md](docs/conflicts.md#what-to-build-or-how), [ADR 0114](docs/adr/0114-intent-conflict-escalation.md)).** A resolver that finds the sides of its conflict want different behavior asks a person instead of picking a side: `reef ask --reason intent`, or MCP `ask_for_help` with `reason: "intent"`, blocks the conflict whatever its policy tier until a person answers, and that answer is the go-ahead. Only the resolver may escalate, an agent's answer or a write token's unblocks nothing, and an escalated resolution needs a person's sign-off. `reef here` and `reef conflict show` carry the test to apply, and `GetConflict` adds two advisory signals, a side removing what another changes and two sides changing the same assertion, that say where to look and never decide. API revision 71, schema 40: a paired phone verified within ten minutes answers as the go-ahead too.
@@ -139,7 +139,7 @@ Install Reef from https://github.com/reef-vcs/reef, then run `reef init` in this
 
 The agent finds the installer below and runs it. `reef init` then registers the repository, which adds `.jj/` beside git and starts Reef's daemon, and writes Reef's instructions to `AGENTS.md`, plus the files of each agent that reads its own instead: those the repository already has files for, and the agent running `reef init` when Reef recognizes it. Later agent sessions then start in a workspace without being told. In a team's repository, `reef init --local` sets Reef up for you alone and edits no file git tracks ([quickstart](docs/quickstart.md#try-reef-in-a-shared-repository)). In the [onboarding benchmark](docs/onboarding-benchmark.md), Claude Code agents that had never seen Reef, given only that link, installed it and finished a task in a workspace in a median of five or six tool calls (measured before 0.1.0, against a local copy of the installer).
 
-**Or install it yourself.** Prebuilt binaries of the latest release, 0.4.2, are available for macOS and Linux on arm64 and x86_64. The Linux binaries are static, so they run in any container.
+**Or install it yourself.** Prebuilt binaries of the latest release, 0.5.0, are available for macOS and Linux on arm64 and x86_64. The Linux binaries are static, so they run in any container.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/reef-vcs/reef/main/install.sh | sh   # ~/.local/bin, no sudo
@@ -149,7 +149,7 @@ cargo binstall --git https://github.com/reef-vcs/reef reef-vcs reef-daemon
 
 The installer checks the tarball against the release's `SHA256SUMS` and never prompts. The binaries are not signed or notarized yet (R4.17). The [quickstart](docs/quickstart.md#install) has the installer's options, the system requirements, and how to verify a tarball's provenance.
 
-To build from source, with Rust 1.97.1 or later: `cargo install --locked --git https://github.com/reef-vcs/reef reef-vcs reef-daemon` installs `reef` and `reef-daemon`, the daemon it runs. It builds `main`, which can be ahead of the release; `reef --version` names the commit. `main` now carries Phase 3's unreleased migrations: read [Unreleased](CHANGELOG.md#unreleased) before running its daemon on an existing state directory. From a checkout, `cargo build --release` builds both into `target/release`. A build from source has no web UI unless you run `just web-build` (Node 24) first; `reef ui` says so. Coming from 0.3, read [Upgrading from 0.3](CHANGELOG.md#upgrading-from-03) first; from 0.2, [Upgrading from 0.2](CHANGELOG.md#upgrading-from-02) as well, and from 0.1, [Upgrading from 0.1](CHANGELOG.md#upgrading-from-01) too.
+To build from source, with Rust 1.97.1 or later: `cargo install --locked --git https://github.com/reef-vcs/reef reef-vcs reef-daemon` installs `reef` and `reef-daemon`, the daemon it runs. It builds `main`, which can be ahead of the release; `reef --version` names the commit. From a checkout, `cargo build --release` builds both into `target/release`. A build from source has no web UI unless you run `just web-build` (Node 24) first; `reef ui` says so. Coming from 0.4, read [Upgrading from 0.4](CHANGELOG.md#upgrading-from-04) first; from 0.3, [Upgrading from 0.3](CHANGELOG.md#upgrading-from-03) as well, from 0.2, [Upgrading from 0.2](CHANGELOG.md#upgrading-from-02) too, and from 0.1, [Upgrading from 0.1](CHANGELOG.md#upgrading-from-01) too.
 
 Once installed, in a git or jj repository, `reef ws run -- <your agent command>` runs an agent in a fresh workspace. `reef` alone prints the [agent guide](docs/agent-guide.md), `reef here` says which workspace you are in and what to do next, and `reef --help` lists the rest. `reef init --check` in CI keeps the files `reef init` wrote current. Output is brief JSON when stdout is not a terminal (`-o json` for every field), and an error with a known fix carries it as `hint` and `next`, a command to run.
 
@@ -159,7 +159,7 @@ Reef builds on Jujutsu's data model and Rust crates rather than starting clean. 
 
 1. **Leased copy-on-write workspaces** (complete, released as 0.1.0). A daemon that creates workspaces via overlayfs or APFS clones, snapshots on a filesystem watcher, heartbeats leases, and reclaims expired workspaces with a final snapshot. Shared dependency store mounting. Ships as a standalone tool against existing git and jj repositories. This alone removes the worktree problem.
 2. **Typed API, MCP server, and live state** (complete, released as 0.4.0). Structured status, snapshot, diff, log, and undo over a local socket, with the CLI as a client. Live operation and presence streams. Symbol-level diffs for the first supported languages. A local web UI showing the fleet live.
-3. **Evidence objects and landing gate** (in progress: evidence, artifacts, identities and provenance are on `main`). The attestation format, trusted attestor policy, and a landing service that batches rebased proposals, runs checks on the batch head, and bisects on failure. The triage inbox ships here as a web UI, then as a desktop app and as iOS and Android apps, so a human can steer and approve agents from anywhere.
+3. **Evidence objects and landing gate** (released as 0.5.0). The attestation format, trusted attestor policy, and a landing service that batches rebased proposals, runs checks on the batch head, and bisects on failure. The triage inbox ships here as a web UI, a desktop app for macOS and Linux, and a web app on a phone, so a human can steer and approve agents from anywhere; the Windows desktop app waits on RX.05, and store-distributed phone apps on R4.17.
 4. **Shared lazy object store.** A store server speaking the native protocol, with lazy fetch into the local cache and federation between stores.
 5. **Structural merge.** Tree-sitter based merge, starting from [Mergiraf](https://mergiraf.org), for Python, TypeScript, Go, and Rust.
 6. **Protocol specification and conformance suite.** Published once the first four phases have stabilized, so alternative implementations can exist.
@@ -200,7 +200,7 @@ The [quickstart](docs/quickstart.md) takes you from installing Reef to an agent'
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, workflow, and the DCO sign-off every commit needs. Open work is the Phase 3 rows after R3.04 in [docs/dev-phases.md](docs/dev-phases.md#phase-3-evidence-proposals-and-landing), with briefs in [docs/dev-tickets/phase-3](docs/dev-tickets/phase-3/README.md), and the issues labeled [`phase-3`](https://github.com/reef-vcs/reef/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-3).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, workflow, and the DCO sign-off every commit needs. Open work is Phase 4's rows in [docs/dev-phases.md](docs/dev-phases.md#phase-4-shared-lazy-object-store), whose briefs are not written yet, and Phase 3's follow-ups, the issues labeled [`phase-3`](https://github.com/reef-vcs/reef/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-3).
 
 ## License
 

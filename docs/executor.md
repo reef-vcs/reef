@@ -181,7 +181,7 @@ Every object's annotations, which Reef never reads, say what produced it:
 
 ```json
 {
-  "executor": { "name": "reef-executor@ci-7", "version": "0.4.2" },
+  "executor": { "name": "reef-executor@ci-7", "version": "0.5.0" },
   "job": "job_8f3a2c...", "attempt": 1,
   "sandbox": { "kind": "bubblewrap" },
   "verify": "disk",
