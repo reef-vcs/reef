@@ -1492,6 +1492,7 @@ async fn an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk() {
     let unfinished = Unfinished {
         commit: second.commit_id.clone(),
         disk: plan.carried.unwrap(),
+        scanned: plan.scanned.unwrap(),
     };
     fx.main.set_head(Arc::clone(&second.repo));
 
@@ -3230,6 +3231,10 @@ async fn carry_is_idempotent() {
         let again = Unfinished {
             commit: committed.commit_id.clone(),
             disk: plan.carried.clone().unwrap(),
+            scanned: plan
+                .scanned
+                .clone()
+                .unwrap_or_else(|| plan.carried.clone().unwrap()),
         };
         let pending = y
             .begin_snapshot(
@@ -3307,6 +3312,10 @@ async fn carry_does_not_overwrite_an_edit_after_the_scan() {
     let again = Unfinished {
         commit: committed.commit_id.clone(),
         disk: plan.carried.clone().unwrap(),
+        scanned: plan
+            .scanned
+            .clone()
+            .unwrap_or_else(|| plan.carried.clone().unwrap()),
     };
     let (merged, _) = carry_snapshot(&fx, &mut y, (&c, &committed.commit_id), Some(&again)).await;
     assert_eq!(
@@ -3854,6 +3863,7 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution() {
     let unfinished = Unfinished {
         commit: second.commit_id.clone(),
         disk: plan.carried.unwrap(),
+        scanned: plan.scanned.unwrap(),
     };
     fx.main.set_head(Arc::clone(&second.repo));
 
@@ -3866,38 +3876,164 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution() {
     .await;
     assert_eq!(std::fs::read(y_root.join("a.txt")).unwrap(), markers);
 
+    snapshot_after_third_write(
+        &fx,
+        &mut y,
+        &y_root,
+        &first.commit_id,
+        &written,
+        &unfinished,
+        &["a.txt", "b.txt", "c.txt"],
+    )
+    .await;
+}
+
+// Issue #574: a read-back plan that is not carried, moved onto an ancestor's
+// rebase by `onto_moved`, keeps the tree it scanned before the read-back, so
+// its failed check-out's `Unfinished` has both trees and takes a write's
+// resolution instead of nesting a conflict.
+#[tokio::test]
+async fn an_onto_moved_read_back_plan_keeps_the_scanned_tree_for_unfinished() {
+    let mut fx = Fixture::new().await;
+    let (mut y, y_root, _, first) = unsaved_conflicted_carry(&mut fx).await;
+    write(&y_root, "b.txt", "b\n");
     y.set_head(Arc::clone(fx.main.head()));
     let mut pending = y
         .begin_snapshot(
             Some(&first.commit_id),
-            Some(&unfinished),
+            None,
             &IgnoreSources::default(),
             None,
             &Destinations::none(),
         )
         .await
         .unwrap();
-    assert!(pending.carried());
-    assert_eq!(pending.plan().rewrite_of, written);
-    let next = commit_snapshot(
+    assert!(pending.changed());
+    assert!(!pending.carried());
+    assert!(!pending.plan().divergent);
+    assert_eq!(pending.plan().rewrite_of, first.commit_id);
+    assert!(
+        pending.plan().scanned.is_some(),
+        "the scan read a conflict back"
+    );
+
+    // An ancestor's snapshot rebases the plan's commit after the scan.
+    let moved = write_on(&mut fx, &first.commit_id, &[content("d.txt", "d\n")]).await;
+    let moved_plan = reef_lib::jj::snapshot::onto_moved(fx.main.head(), pending.plan(), &moved)
+        .await
+        .unwrap();
+    assert_eq!(moved_plan.rewrite_of, moved);
+    assert!(moved_plan.carried.is_some());
+    assert!(
+        moved_plan.scanned.is_some(),
+        "onto_moved keeps the scanned tree beside the read-back tree"
+    );
+    let committed = commit_snapshot(
         fx.main.head(),
-        pending.plan(),
+        &moved_plan,
         &y_snapshot(),
         &Destinations::none(),
     )
     .await
     .unwrap();
-    pending
-        .check_out_carried(&next.repo, &next.commit_id)
+    // Fail the check-out as a failure hook would, with the markers on disk:
+    // the scan's file differs from disk only while the check-out runs.
+    let markers = std::fs::read(y_root.join("a.txt")).unwrap();
+    assert!(markers.windows(7).any(|w| w == b"<<<<<<<"));
+    std::fs::write(y_root.join("a.txt"), "resolved\n").unwrap();
+    let error = pending
+        .check_out_carried(&committed.repo, &committed.commit_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, reef_lib::jj::SnapshotError::ChangedAfterScan(_)),
+        "{error:?}"
+    );
+    drop(pending);
+    std::fs::write(y_root.join("a.txt"), &markers).unwrap();
+    let unfinished = Unfinished {
+        commit: committed.commit_id.clone(),
+        disk: moved_plan.carried.clone().unwrap(),
+        scanned: moved_plan.scanned.clone().unwrap(),
+    };
+    fx.main.set_head(Arc::clone(&committed.repo));
+
+    // The third write resolves a.txt in the commit; the markers stay on disk.
+    let written = write_on(
+        &mut fx,
+        &committed.commit_id,
+        &[content("a.txt", "resolved\n")],
+    )
+    .await;
+    assert_eq!(std::fs::read(y_root.join("a.txt")).unwrap(), markers);
+
+    snapshot_after_third_write(
+        &fx,
+        &mut y,
+        &y_root,
+        &first.commit_id,
+        &written,
+        &unfinished,
+        &["a.txt", "b.txt", "d.txt"],
+    )
+    .await;
+}
+
+/// Snapshots `y` after a failed carried check-out with `unfinished`, where
+/// `written` resolves `a.txt` while the markers stay on disk. Asserts the
+/// snapshot takes that resolution, either by adopting `written` or by
+/// committing a carried tree that matches it on disk, with no conflict.
+async fn snapshot_after_third_write(
+    fx: &Fixture,
+    y: &mut Repo,
+    y_root: &Path,
+    expected: &CommitIdHex,
+    written: &CommitIdHex,
+    unfinished: &Unfinished,
+    paths: &[&str],
+) {
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(expected),
+            Some(unfinished),
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
         .await
         .unwrap();
-    pending.finish(&next.op_id).await.unwrap();
+    let (next_repo, next_commit) = if pending.carried() {
+        assert_eq!(&pending.plan().rewrite_of, written);
+        let next = commit_snapshot(
+            fx.main.head(),
+            pending.plan(),
+            &y_snapshot(),
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+        pending
+            .check_out_carried(&next.repo, &next.commit_id)
+            .await
+            .unwrap();
+        pending.finish(&next.op_id).await.unwrap();
+        (next.repo, next.commit_id)
+    } else {
+        // The merge is the third write's commit: the snapshot adopts it.
+        assert!(pending.adopted(), "not carried and not adopted");
+        let commit = pending.wc_commit().cloned().unwrap();
+        assert_eq!(&commit, written);
+        let op_id = pending.head_op().clone();
+        pending.finish(&op_id).await.unwrap();
+        (Arc::clone(fx.main.head()), commit)
+    };
     assert_eq!(
-        conflicted_paths(&next.repo, &next.commit_id, 10).unwrap(),
+        conflicted_paths(&next_repo, &next_commit, 10).unwrap(),
         (Vec::new(), 0)
     );
-    for path in ["a.txt", "b.txt", "c.txt"] {
-        let in_commit = file_in(&next.repo, &next.commit_id, path).await;
+    for path in paths {
+        let in_commit = file_in(&next_repo, &next_commit, path).await;
         assert_eq!(
             std::fs::read_to_string(y_root.join(path)).ok(),
             in_commit,
@@ -3905,9 +4041,7 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution() {
         );
     }
     assert_eq!(
-        file_in(&next.repo, &next.commit_id, "a.txt")
-            .await
-            .as_deref(),
+        file_in(&next_repo, &next_commit, "a.txt").await.as_deref(),
         Some("resolved\n")
     );
 }
