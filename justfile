@@ -102,7 +102,8 @@ web-check:
 # `--headed`). Once: `cd web && npx playwright install chromium firefox webkit`.
 web-e2e *ARGS:
     cd web && npm run build
-    cargo build -p reef-vcs -p reef-daemon
+    cargo build -p reef-vcs
+    cargo build -p reef-daemon --features testing
     target=$(cargo metadata --no-deps --format-version 1 | node -p 'JSON.parse(require("fs").readFileSync(0)).target_directory'); \
         cd web && REEF_E2E_BIN_DIR="$target/debug" npx playwright test "$@"
 
