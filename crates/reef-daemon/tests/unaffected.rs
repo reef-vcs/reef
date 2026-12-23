@@ -1338,6 +1338,16 @@ async fn a_wider_open_job_counts() {
         AutomaticState::Waiting,
         "the later judgment still waits: {judged:#?}"
     );
+    let needed: Vec<&str> = judged
+        .missing
+        .iter()
+        .map(|need| need.target.as_str())
+        .collect();
+    assert_eq!(
+        needed,
+        ["crates/a"],
+        "the later judgment saw the index: {judged:#?}"
+    );
     assert_eq!(
         judged.job_ids, waiting.job_ids,
         "the wider job still covers the narrower need: {judged:#?}"

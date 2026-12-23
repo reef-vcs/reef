@@ -1485,7 +1485,7 @@ mod testing {
     use crate::model::RepoId;
     use crate::symbols::{SymbolError, SymbolIndex};
 
-    /// Who hears that a lookup waits, and what lets it go on.
+    /// Who hears that a lookup or pass waits, and what lets it go on.
     pub(super) type Hold = (SyncSender<()>, Receiver<()>);
 
     impl Store {
