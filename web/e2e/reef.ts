@@ -19,9 +19,82 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { test as base, expect, type Page } from "@playwright/test";
+import {
+  test as base,
+  expect,
+  type Locator,
+  type Page,
+  type PageScreenshotOptions,
+} from "@playwright/test";
 
 const run = promisify(execFile);
+
+/** A box in the page's CSS pixels. */
+interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const sameBox = (a: Box, b: Box) =>
+  a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
+/**
+ * A screenshot of `target` once the page has settled: its fonts loaded, no
+ * finite animation or transition still running, and two consecutive shots
+ * of the same box equal, with `target` in the same place before and after
+ * each shot. A live update can move a row between measuring its box and
+ * taking the shot, so one shot can hold two states; two equal shots of one
+ * box hold one. An infinite animation outside the target is skipped; one
+ * inside it makes the two shots differ and the loop fails. Other screenshot
+ * options (`mask`, `path`) pass through.
+ */
+export async function settledScreenshot(
+  page: Page,
+  target: Locator,
+  options: Omit<PageScreenshotOptions, "clip" | "fullPage"> = {},
+): Promise<Buffer> {
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+  });
+  await page
+    .waitForFunction(
+      () =>
+        document
+          .getAnimations()
+          .every(
+            (animation) =>
+              animation.playState !== "running" ||
+              animation.effect?.getComputedTiming().iterations === Infinity,
+          ),
+      undefined,
+      { timeout: 10_000 },
+    )
+    .catch((cause: unknown) => {
+      throw new Error("an animation on the page kept running: the screenshot cannot settle", {
+        cause,
+      });
+    });
+  let previous: { clip: Box; pixels: Buffer } | undefined;
+  for (let tries = 0; tries < 10; tries++) {
+    const clip = await target.boundingBox();
+    if (!clip) throw new Error("the target of the screenshot is not laid out");
+    const pixels = await page.screenshot({ ...options, clip });
+    const after = await target.boundingBox();
+    if (
+      after &&
+      sameBox(clip, after) &&
+      previous &&
+      sameBox(previous.clip, clip) &&
+      previous.pixels.equals(pixels)
+    ) {
+      return pixels;
+    }
+    previous = { clip, pixels };
+  }
+  throw new Error("the page did not settle: the screenshot target moved or its pixels changed");
+}
 
 /** Nothing scrolls sideways on `page`, scrolled as far right as it goes. */
 export async function noSidewaysScroll(page: Page, where: string) {

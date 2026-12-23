@@ -6,7 +6,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { expect, noSidewaysScroll, test, type Reef } from "./reef";
+import { expect, noSidewaysScroll, settledScreenshot, test, type Reef } from "./reef";
 
 const policy = (identity: string) =>
   `version = 1\n\n[owners]\nidentities = ["${identity}"]\n\n[landing]\nchecks = "proposal"\n`;
@@ -253,11 +253,7 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   const names = row.locator("ul");
   await expect(names).toHaveAccessibleName("Test outcome changes");
   await expect(row.getByText("and 1 more in its report")).toBeVisible();
-  const shot = async () => {
-    const clip = await row.boundingBox();
-    if (!clip) throw new Error("the row is not laid out");
-    return page.screenshot({ clip, mask: [names] });
-  };
+  const shot = () => settledScreenshot(page, row, { mask: [names] });
   for (const [scheme, width] of VIEWS) {
     await page.emulateMedia({ colorScheme: scheme });
     await page.setViewportSize({ width, height: 900 });
