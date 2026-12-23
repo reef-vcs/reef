@@ -19,6 +19,7 @@ import { expect, test, type Reef } from "./reef";
 
 const AGENT = "claude@e2e";
 const PUSH_ENDPOINT = "https://fcm.googleapis.com/wp/reef-e2e";
+const PUSH_PATH = new URL(PUSH_ENDPOINT).pathname;
 
 const reviewed = (identity: string) => `version = 1
 
@@ -412,10 +413,19 @@ test("a phone's needs-you-now push opens the proposal it then approves", async (
         .getByRole("switch", { name: "Notifications" });
       await expect(toggle).toBeEnabled();
       await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-checked", "true");
-      await expect.poll(() => push.requests.length).toBe(1);
-      const welcome = push.requests[0];
+      let welcome: CapturedPush | undefined;
+      try {
+        await expect.poll(() => push.requests.length, { timeout: 5_000 }).toBe(1);
+        welcome = push.requests[0];
+      } catch (error) {
+        throw new Error(
+          "no push reached the fixture server: reef-daemon must be built with its testing feature (`just web-e2e` does, or `cargo build -p reef-daemon --features testing`), not a plain `cargo build`.",
+          { cause: error },
+        );
+      }
       if (!welcome) throw new Error("the daemon sent no welcome");
+      expect(welcome.path).toBe(PUSH_PATH);
+      await expect(toggle).toHaveAttribute("aria-checked", "true");
       expect(welcome.headers["content-encoding"]).toBe("aes128gcm");
       const opened = JSON.parse(await decryptPush(welcome.body, keys)) as {
         web_push: number;
@@ -463,6 +473,7 @@ test("a phone's needs-you-now push opens the proposal it then approves", async (
       await expect.poll(() => push.requests.length, { timeout: 30_000 }).toBe(2);
       const request = push.requests[1];
       if (!request) throw new Error("the daemon sent no need push");
+      expect(request.path).toBe(PUSH_PATH);
       expect(request.headers["content-encoding"]).toBe("aes128gcm");
       plaintext = await decryptPush(request.body, keys);
       const message = JSON.parse(plaintext) as {
