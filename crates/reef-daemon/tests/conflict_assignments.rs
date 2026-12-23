@@ -1036,8 +1036,8 @@ async fn closes_changes_and_reopens() {
     daemon.stop().await;
 }
 
-// #496: a follower look between the snapshot's commit and its provenance
-// record still closes the assignment with the resolving session.
+// #496: a follower look while the snapshot waits before recording its row
+// still closes the assignment with the resolving session.
 #[tokio::test]
 async fn closes_with_its_resolver_when_the_follower_looks_before_the_record() {
     let (daemon, repo) = fixture().await;

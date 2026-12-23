@@ -348,7 +348,7 @@ struct Inner {
     held_commits: AtomicUsize,
     /// Test hook: while [`Scheduler::hold_records`]' guard holds the lock
     /// for writing, the workspace's snapshots wait after their commit and
-    /// before they record the commit's row and provenance.
+    /// before they record the commit's row.
     #[cfg(any(test, feature = "testing"))]
     record_hold: Mutex<Option<(WorkspaceId, Arc<tokio::sync::RwLock<()>>)>>,
     /// Test hook: snapshots waiting at the record hold now.
@@ -914,9 +914,9 @@ impl Scheduler {
     }
 
     /// Test hook: until the guard drops, every snapshot of `id` waits after
-    /// its commit is adopted and before it records the commit's row and
-    /// provenance, with its locks held: the repository thread announces the
-    /// operation in between (#496).
+    /// its commit is adopted and before it records the commit's row, with
+    /// its locks held: the repository thread has announced the operation in
+    /// between (#496).
     #[cfg(any(test, feature = "testing"))]
     pub async fn hold_records(&self, id: WorkspaceId) -> RecordHold {
         let lock = Arc::new(tokio::sync::RwLock::new(()));
@@ -1216,7 +1216,7 @@ pub struct CommitHold(
 );
 
 /// Holds a workspace's snapshots after their commit and before they record
-/// its row and provenance; see [`Scheduler::hold_records`].
+/// its row; see [`Scheduler::hold_records`].
 #[cfg(any(test, feature = "testing"))]
 #[must_use = "dropping the guard lets the held snapshots record at once"]
 #[derive(Debug)]

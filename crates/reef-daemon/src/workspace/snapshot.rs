@@ -12,9 +12,12 @@
 //!    `begin_snapshot`: lock the working copy, check freshness, scan. If the
 //!    working copy is ahead of the head (the `jj` CLI ran on the registered
 //!    root), reload the repository thread at head and try once more.
-//! 3. (repository thread) If the scan changed anything, `commit_snapshot`;
-//!    its result becomes the thread's head. The workspaces its rebase of
-//!    descendants moved are queued to follow (#91, #202, ADR 0084).
+//! 3. (repository thread) If the scan changed anything, `commit_snapshot` and
+//!    record its provenance (R3.04); its result becomes the thread's head.
+//!    The workspaces its rebase of descendants moved are queued to follow
+//!    (#91, #202, ADR 0084). Recording provenance before the head is adopted
+//!    keeps it in place before the operation's event wakes the assignment
+//!    follower (#496).
 //! 4. (blocking) Update the row and index the operation as a local snapshot
 //!    (R1.16), then save the working-copy state at the new operation (or at
 //!    the head, when nothing was committed). A snapshot carried onto a
@@ -102,7 +105,7 @@ pub struct ReadAnswer {
 }
 use crate::backend::BackendError;
 use crate::db::Db;
-use crate::model::{Attention, RepoId, Timestamp, WorkspaceId, WorkspaceState};
+use crate::model::{Attention, RepoId, Timestamp, WorkspaceId, WorkspaceRecord, WorkspaceState};
 use crate::snapshot::index::{self, SnapshotEntry};
 use crate::snapshot::journal::covered;
 use crate::snapshot::{
@@ -604,7 +607,7 @@ impl Manager {
                     unfinished,
                     fail_check_out,
                     fail_finish,
-                    provenance: provenance.as_deref(),
+                    provenance,
                     manager,
                     destinations: &destinations,
                 };
@@ -932,7 +935,7 @@ struct Pipeline<'a> {
     /// `Scheduler::fail_finishes` (a test hook).
     fail_finish: bool,
     /// Records each committed snapshot's provenance (R3.04).
-    provenance: Option<&'a crate::provenance::Provenance>,
+    provenance: Option<Arc<crate::provenance::Provenance>>,
     /// Queues the follows of the workspaces a commit's rebase of
     /// descendants moves (#91, #202).
     manager: Option<Arc<Manager>>,
@@ -1141,8 +1144,6 @@ impl Pipeline<'_> {
             }
         }
         let row = record_commit(self.db, self.entry, self.kind, &committed, recovered);
-        // The commit exists whether or not its row was written.
-        self.record_provenance(&committed);
         let finished = self.finish(pending, &committed.op_id);
         let ran = row.and(finished).map(|()| Ran {
             recorded: Recorded::Committed(committed),
@@ -1180,10 +1181,11 @@ struct Committed {
 }
 
 impl Pipeline<'_> {
-    /// Step 3: commits `plan` on the repository thread, which adopts the
-    /// new head, and hands carries to the workspaces it moved (#91, #202).
-    /// When an ancestor's snapshot rebased the commit the plan rewrites
-    /// after the scan, the plan is merged onto the rebased commit
+    /// Step 3: commits `plan` on the repository thread, which records its
+    /// provenance and adopts the new head, and hands carries to the
+    /// workspaces it moved (#91, #202). When an ancestor's snapshot rebased
+    /// the commit the plan rewrites after the scan, the plan is merged onto
+    /// the rebased commit
     /// ([`onto_moved`](reef_lib::jj::snapshot::onto_moved)) rather than
     /// diverging the change.
     fn commit(
@@ -1193,7 +1195,10 @@ impl Pipeline<'_> {
     ) -> Result<Committed, ManagerError> {
         let manager = self.manager.clone();
         let name = self.id.jj_workspace_name();
-        let (db, repo_id) = (Arc::clone(self.db), self.entry.record().repo_id);
+        let record = self.entry.record();
+        let (db, repo_id) = (Arc::clone(self.db), record.repo_id);
+        let provenance = self.provenance.clone();
+        let (workspace_id, kind) = (self.id, self.kind.as_str());
         let committed = pollster::block_on(self.entry.repo.call_async(move |head| {
             async move {
                 let before = Arc::clone(head.repo.head());
@@ -1206,6 +1211,16 @@ impl Pipeline<'_> {
                     None => plan,
                 };
                 let committed = commit_snapshot(&before, &plan, &meta, &destinations).await?;
+                // Before the head is adopted and the repository thread
+                // announces the operation: a follower woken by it finds the
+                // resolving session's record (#496).
+                record_provenance(
+                    provenance.as_deref(),
+                    &record,
+                    workspace_id,
+                    kind,
+                    &committed,
+                );
                 // The next job starts from this operation (R1.03). A reload
                 // is not needed: nothing else in the daemon writes, and
                 // `refresh` catches anything outside it.
@@ -1229,28 +1244,6 @@ impl Pipeline<'_> {
             Ok(committed) => committed,
             Err(error) => Err(error.into()),
         }
-    }
-
-    /// Records `committed`'s provenance (R3.04), which never fails the
-    /// snapshot.
-    fn record_provenance(&self, committed: &SnapshotCommit) {
-        let Some(provenance) = self.provenance else {
-            return;
-        };
-        let record = self.entry.record();
-        provenance.record(&crate::provenance::record::Commit {
-            at: crate::provenance::session::For {
-                repo_id: record.repo_id,
-                workspace_id: self.id,
-                owner: &record.owner,
-                remote_token_id: record.remote_token_id.as_deref(),
-            },
-            commit_id: committed.commit_id.as_str(),
-            change_id: committed.change_id.as_str(),
-            tree_id: committed.tree_id.as_deref(),
-            kind: self.kind.as_str(),
-            recorded_at: Timestamp::from(committed.end_time),
-        });
     }
 
     /// Saves the working-copy state at `op_id`, unless
@@ -1337,6 +1330,34 @@ fn refuse_symlinked_root(root: &Path) -> Result<(), BackendError> {
         return Err(BackendError::RootIsSymlink(root.to_owned()));
     }
     Ok(())
+}
+
+/// Records `committed`'s provenance (R3.04), which never fails the snapshot.
+/// Runs on the repository thread before the snapshot's head is adopted and
+/// announced, so a reader woken by the operation finds the record (#496).
+fn record_provenance(
+    provenance: Option<&crate::provenance::Provenance>,
+    record: &WorkspaceRecord,
+    workspace_id: WorkspaceId,
+    kind: &str,
+    committed: &SnapshotCommit,
+) {
+    let Some(provenance) = provenance else {
+        return;
+    };
+    provenance.record(&crate::provenance::record::Commit {
+        at: crate::provenance::session::For {
+            repo_id: record.repo_id,
+            workspace_id,
+            owner: &record.owner,
+            remote_token_id: record.remote_token_id.as_deref(),
+        },
+        commit_id: committed.commit_id.as_str(),
+        change_id: committed.change_id.as_str(),
+        tree_id: committed.tree_id.as_deref(),
+        kind,
+        recorded_at: Timestamp::from(committed.end_time),
+    });
 }
 
 /// Writes a committed snapshot to the workspace's row, in the database and
