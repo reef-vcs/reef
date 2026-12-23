@@ -105,6 +105,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
         Err(error) => return Err(error).context("start the daemon"),
     };
+    #[cfg(feature = "testing")]
+    crate::testing::push::install_test_transport(daemon.state())
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .context("install the test push transport")?;
     let signal = tokio::select! {
         _ = terminate.recv() => "SIGTERM",
         _ = interrupt.recv() => "SIGINT",

@@ -621,6 +621,43 @@ pub mod push {
         state.push.passes()
     }
 
+    /// The e2e fixture's push transport (R3.40, #668): when
+    /// `REEF_TEST_PUSH_CA` names a CA certificate and `REEF_TEST_PUSH_PORT`
+    /// a port, every push resolves to loopback and connects to that port
+    /// trusting that CA, so the fixture's TLS server sees the daemon's
+    /// request. No-op without both variables; only compiled with the
+    /// `testing` feature.
+    pub fn install_test_transport(state: &Arc<AppState>) -> Result<(), String> {
+        let (Ok(ca), Ok(port)) = (
+            std::env::var("REEF_TEST_PUSH_CA"),
+            std::env::var("REEF_TEST_PUSH_PORT"),
+        ) else {
+            return Ok(());
+        };
+        let text = std::fs::read_to_string(&ca)
+            .map_err(|error| format!("cannot read REEF_TEST_PUSH_CA {ca}: {error}"))?;
+        let der = reef_evidence::keys::pem_decode(&text, "CERTIFICATE")
+            .map_err(|error| format!("cannot read a certificate from {ca}: {error}"))?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
+            .map_err(|error| format!("cannot trust the certificate in {ca}: {error}"))?;
+        let roots = reef_client::http::config(roots)?;
+        let port: u16 = port
+            .parse()
+            .map_err(|error| format!("REEF_TEST_PUSH_PORT is not a port: {error}"))?;
+        set_transport(
+            state,
+            TestTransport {
+                resolver: Arc::new(|_| vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+                roots,
+                allow_private: true,
+                port,
+            },
+        );
+        Ok(())
+    }
+
     /// Stores a subscription as `SubscribePush` would, without the welcome:
     /// a test's way to a row.
     pub fn subscribe(
