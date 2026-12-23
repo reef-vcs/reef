@@ -149,6 +149,12 @@ export interface Session {
   token: string;
 }
 
+/** The fixture's test push server: a CA to trust and the TLS port it listens on. */
+export interface TestPush {
+  ca: string;
+  port: number;
+}
+
 /** A port nothing holds now, on either loopback family. */
 export async function freePort(): Promise<number> {
   const listen = (port: number, host: string) =>
@@ -189,6 +195,7 @@ export class Reef {
   /** The commands `started` left running, killed at teardown. */
   private readonly children: ChildProcess[] = [];
   private starts = 0;
+  private testPush: TestPush | null = null;
   private readonly transcript: string[] = [];
 
   constructor(readonly root: string) {
@@ -368,6 +375,15 @@ export class Reef {
     return origin;
   }
 
+  /**
+   * Routes the daemon's pushes to a test server on its next start. The
+   * daemon must be built with reef-daemon's `testing` feature (`just
+   * web-e2e` does), which reads these settings in `run.rs`.
+   */
+  useTestPush(push: TestPush) {
+    this.testPush = push;
+  }
+
   /** Restarts the daemon with its configuration file edited. */
   async reconfigure(edit: (text: string) => string) {
     await this.stop();
@@ -381,7 +397,13 @@ export class Reef {
     this.starts++;
     const log = openSync(join(this.root, `daemon-${String(this.starts)}.log`), "a");
     const daemon = spawn(join(this.bin, "reef-daemon"), ["--foreground"], {
-      env: this.env,
+      env: this.testPush
+        ? {
+            ...this.env,
+            REEF_TEST_PUSH_CA: this.testPush.ca,
+            REEF_TEST_PUSH_PORT: String(this.testPush.port),
+          }
+        : this.env,
       cwd: this.root,
       stdio: ["ignore", log, log],
     });
