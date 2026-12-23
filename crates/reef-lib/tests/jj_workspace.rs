@@ -3817,7 +3817,17 @@ async fn unsaved_conflicted_carry_with(
         .into_iter()
         .chain(files.iter().copied())
         .collect();
-    let (mut y, y_root, c) = busy_workspace(fx, &files).await;
+    let (y, y_root, c) = busy_workspace(fx, &files).await;
+    unsaved_conflicted_carry_after(fx, y, y_root, c).await
+}
+
+/// The unsaved conflicted check-out of `a.txt` after `y`'s commit `c`.
+async fn unsaved_conflicted_carry_after(
+    fx: &mut Fixture,
+    mut y: Repo,
+    y_root: PathBuf,
+    c: CommitIdHex,
+) -> (Repo, PathBuf, CommitIdHex, reef_lib::jj::SnapshotCommit) {
     write_on(fx, &c, &[content("a.txt", "two\n")]).await;
     write(&y_root, "a.txt", "three\n");
     y.set_head(Arc::clone(fx.main.head()));
@@ -3938,11 +3948,15 @@ async fn a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_sc
 #[tokio::test]
 async fn a_check_out_after_a_later_write_keeps_a_moved_submodule() {
     let mut fx = Fixture::new().await;
-    let base = fx.main.wc_change().unwrap().commit_id;
+    let files: Vec<_> = [("a.txt", "one\n"), ("d.txt", "d\n")].into_iter().collect();
+    let (mut y, y_root, c) = busy_workspace(&mut fx, &files).await;
     let root = Arc::clone(fx.main.head()).store().root_commit_id().clone();
-    point_submodule(&mut fx, &base, "sub", &root).await;
-    let (mut y, y_root, _, unsaved) =
-        unsaved_conflicted_carry_with(&mut fx, &[("d.txt", "d\n")]).await;
+    let c = point_submodule(&mut fx, &c, "sub", &root).await;
+    y.set_head(Arc::clone(fx.main.head()));
+    let adopted = y.snapshot("reef: snapshot workspace y").await.unwrap();
+    assert!(!adopted.changed);
+    assert!(y_root.join("sub").is_dir(), "submodule checked out");
+    let (mut y, y_root, _, unsaved) = unsaved_conflicted_carry_after(&mut fx, y, y_root, c).await;
     let target = CommitId::try_from_hex(unsaved.commit_id.as_str()).unwrap();
     let written = point_submodule(&mut fx, &unsaved.commit_id, "sub", &target).await;
     y.set_head(Arc::clone(fx.main.head()));
