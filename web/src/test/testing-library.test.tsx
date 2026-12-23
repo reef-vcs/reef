@@ -4,6 +4,7 @@
 // removed cancelAnimationFrame.
 import { useEffect, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import { settle } from "./fakes";
 import { cleanup, render } from "./testing-library";
 
 afterEach(() => {
@@ -29,8 +30,7 @@ it("drains a render's after-paint effects without leaving a timer", async () => 
   expect(effects).toBe(1);
 
   update();
-  await Promise.resolve();
-  await Promise.resolve();
+  await settle();
   expect(vi.getTimerCount()).toBe(0);
   expect(effects).toBe(2);
 });
