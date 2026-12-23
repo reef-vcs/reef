@@ -27,8 +27,9 @@ use reef_api::v1::{
     ConflictAssignmentState as State, ConflictTier, CreateCommentRequest, CreateIdentityRequest,
     CreateWorkspaceRequest, EditFilesRequest, EvaluatePolicyRequest, GetCommentRequest,
     GetConflictAssignmentRequest, GetConflictRequest, GetWorkspaceRequest, HelpInput, HelpReason,
-    HelpState, IdentityKind as Kind, InstructionCause, ListCommentsRequest,
-    ListConflictAssignmentsRequest, ListOperationsRequest, OperationFilter, OperationKind,
+    HelpState, IdentityKind as Kind, InstructionCause, LandChangeRequest,
+    LandingOutcome as Outcome, LandingReason, ListCommentsRequest, ListConflictAssignmentsRequest,
+    ListOperationsRequest, OperationFilter, OperationKind, PolicyDecision,
     PolicyRuleStatus as RuleStatus, ReleaseConflictRequest, SignedEvidence, TransitionActor,
     Workspace, edit_files_request, file_edit,
 };
@@ -539,6 +540,310 @@ async fn ask_blocks_until_a_person_allows() {
     assert!(!allowed.go_ahead_identity_id.is_empty() || allowed.go_ahead_at.is_some());
     assert_eq!(step(client, &s.b).await, ChangeStep::Resolve);
     let _ = s.rebased;
+    daemon.stop().await;
+}
+
+/// A policy whose permissive gate has no rules, with `notes/**` conflicts in
+/// `tier` (2 attempts) and `approve` (3 attempts) as the default.
+fn notes_policy(tier: &str) -> String {
+    format!(
+        "[conflicts]\n\
+         tier = \"approve\"\n\
+         attempts = 3\n\
+         [[conflicts.rule]]\n\
+         paths = [\"notes/**\"]\n\
+         tier = \"{tier}\"\n\
+         attempts = 2\n"
+    )
+}
+
+fn land(repo: &str, revision: &str) -> LandChangeRequest {
+    LandChangeRequest {
+        repo: repo.to_owned(),
+        revision: revision.to_owned(),
+        wait_ms: 60_000,
+        ..LandChangeRequest::default()
+    }
+}
+
+/// Proposes `change` as an agent, the actor `reef propose` declares under a
+/// harness.
+async fn propose_as_agent(client: &Client, repo: &str, change: &v1::Change, workspace: &Workspace) {
+    client
+        .transition_change(v1::TransitionChangeRequest {
+            repo: repo.to_owned(),
+            workspace: workspace.id.clone(),
+            revision: change.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            actor: TransitionActor::Agent.into(),
+            ..v1::TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+}
+
+async fn main_head(client: &Client, repo: &str) -> v1::Change {
+    client
+        .get_change(v1::GetChangeRequest {
+            repo: repo.to_owned(),
+            revision: "main".to_owned(),
+            skip_snapshot: true,
+            ..v1::GetChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// `a`'s change lands on `main`, then `b`'s change is rebased onto it
+/// outside the daemon and conflicts with it; the conflict opens on its
+/// owner, `b`'s agent workspace. Returns the open assignment, the
+/// conflicted commit and `main`'s head.
+async fn conflict_after_a_lands(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+    file: &str,
+) -> (ConflictAssignment, String, String) {
+    let client = &daemon.client;
+    let a = create(client, &repo.id, "agent-a@test", None).await;
+    let b = create(client, &repo.id, "agent-b@test", None).await;
+    let a_change = write(client, &a, file, "one\nfrom a\nthree\n").await;
+    let b_change = write(client, &b, file, "one\nfrom b\nthree\n").await;
+    propose_as_agent(client, &repo.id, &a_change, &a).await;
+    let landed = client
+        .land_change(land(&repo.id, &a_change.commit_id))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(landed.outcome(), Outcome::Landed, "{landed:#?}");
+    let main = landed.destination_after;
+    let rebased = rebase(&repo.root, &b_change.commit_id, &main);
+    let open = the_one(client, &repo.id).await;
+    let owner = open.owner.as_ref().unwrap();
+    assert_eq!(owner.workspace_id, b.id, "assigned to its owner");
+    assert_eq!(owner.actor, "agent", "an agent owns it");
+    (open, rebased, main)
+}
+
+/// Resolves the open conflict in a workspace of the owner's agent on the
+/// conflicted commit, as R3.27's tests do, and returns the resolved change,
+/// the closed assignment and its workspace.
+async fn resolve_conflict(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+    open: &ConflictAssignment,
+    rebased: &str,
+    file: &str,
+) -> (v1::Change, ConflictAssignment, Workspace) {
+    let client = &daemon.client;
+    assert_eq!(open.state(), State::Assigned);
+    let owner = open.owner.as_ref().unwrap();
+    let fixer = create(client, &repo.id, &owner.agent, Some(rebased)).await;
+    let resolved = write(client, &fixer, file, "one\nmerged\nthree\n").await;
+    assert!(!resolved.conflict);
+    let closed = client
+        .get_conflict_assignment(GetConflictAssignmentRequest {
+            repo: repo.id.clone(),
+            assignment: open.id.clone(),
+            ..GetConflictAssignmentRequest::default()
+        })
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(
+        (closed.state(), closed.reason()),
+        (State::Closed, Reason::Resolved)
+    );
+    assert_eq!(closed.closed_commit_id, resolved.commit_id);
+    assert_eq!(
+        closed.resolved_session_id,
+        fixer.provenance.as_ref().unwrap().session_id
+    );
+    (resolved, closed, fixer)
+}
+
+// Test 10: exit criterion 3. A land conflict resolved by its agent owner
+// within its cap enters the proposal flow marked as a resolution and lands
+// with no sign-off, passkey or go-ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_land_resolution_lands() {
+    let (daemon, repo) = fixture(&notes_policy("land")).await;
+    let client = &daemon.client;
+    let (open, rebased, main) = conflict_after_a_lands(&daemon, &repo, "notes/a.md").await;
+    let tier = open.tier.as_ref().unwrap();
+    assert_eq!(
+        (tier.tier(), open.attempts, open.attempt_limit),
+        (ConflictTier::Land, 1, 2),
+        "assigned to its owner within the cap"
+    );
+    let (resolved, closed, fixer) =
+        resolve_conflict(&daemon, &repo, &open, &rebased, "notes/a.md").await;
+    assert_eq!(
+        (closed.attempts, closed.attempt_limit),
+        (1, 2),
+        "resolved within the cap"
+    );
+    assert!(!closed.approval, "a land resolution needs no approval");
+
+    propose_as_agent(client, &repo.id, &resolved, &fixer).await;
+    let proposals = client
+        .list_proposals(
+            v1::ListProposalsRequest {
+                repo: repo.id.clone(),
+                ..v1::ListProposalsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    let entry = proposals
+        .iter()
+        .find(|entry| entry.change_id == resolved.change_id)
+        .unwrap();
+    let [resolution] = entry.resolutions.as_slice() else {
+        panic!("{entry:#?}");
+    };
+    assert_eq!(resolution.tier(), ConflictTier::Land);
+    assert!(!resolution.approval);
+    assert_eq!(resolution.resolved_actor, "agent");
+    let transitions = client
+        .list_transitions(
+            v1::ListTransitionsRequest {
+                repo: repo.id.clone(),
+                changes: vec![resolved.change_id.clone()],
+                ..v1::ListTransitionsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    let proposed = transitions
+        .iter()
+        .find(|transition| transition.to() == v1::LifecycleState::Proposed)
+        .expect("the proposal transition");
+    assert_eq!(
+        proposed.actor(),
+        TransitionActor::Agent,
+        "proposed as an agent"
+    );
+
+    let landing = client
+        .land_change(land(&repo.id, &resolved.commit_id))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    assert_eq!(landing.destination, "main");
+    assert_ne!(main, landing.destination_after);
+    let head = main_head(client, &repo.id).await;
+    assert_eq!(head.commit_id, landing.destination_after);
+    assert_eq!(head.tree_id, resolved.tree_id, "the resolution's tree");
+    assert!(!head.conflict, "{head:#?}");
+    let evaluation = landing.changes[0].evaluation.as_ref().unwrap();
+    assert_eq!(
+        evaluation.decision(),
+        PolicyDecision::Allow,
+        "{evaluation:#?}"
+    );
+    let summary = evaluation.input.as_ref().unwrap();
+    assert_eq!(
+        (summary.resolutions, summary.evidence),
+        (1, 0),
+        "the gate judged the resolution with no sign-off"
+    );
+    let rule = evaluation
+        .rules
+        .iter()
+        .find(|rule| rule.name == "builtin:resolution")
+        .expect("builtin:resolution");
+    assert_eq!(
+        rule.status(),
+        RuleStatus::NotApplicable,
+        "nothing to ask a person for: {rule:#?}"
+    );
+    daemon.stop().await;
+}
+
+// Test 9: the same scene with the rule at approve does not land without a
+// person's sign-off; an agent's does not count, a person's lands it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approve_resolution_needs_a_signoff() {
+    let (daemon, repo) = fixture(&notes_policy("approve")).await;
+    let client = &daemon.client;
+    let (open, rebased, main) = conflict_after_a_lands(&daemon, &repo, "notes/a.md").await;
+    let tier = open.tier.as_ref().unwrap();
+    assert_eq!(
+        (tier.tier(), open.attempts, open.attempt_limit),
+        (ConflictTier::Approve, 1, 2)
+    );
+    let (resolved, closed, fixer) =
+        resolve_conflict(&daemon, &repo, &open, &rebased, "notes/a.md").await;
+    assert_eq!(
+        (closed.attempts, closed.attempt_limit),
+        (1, 2),
+        "resolved within the cap"
+    );
+    assert!(closed.approval, "an approve resolution needs approval");
+    propose_as_agent(client, &repo.id, &resolved, &fixer).await;
+
+    let blocked = client
+        .land_change(land(&repo.id, &resolved.commit_id))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(
+        (blocked.outcome(), blocked.reason()),
+        (Outcome::Blocked, LandingReason::Policy),
+        "{blocked:#?}"
+    );
+    let evaluation = blocked.changes[0].evaluation.as_ref().unwrap();
+    assert_eq!(evaluation.decision(), PolicyDecision::Block);
+    assert_eq!(
+        evaluation.input.as_ref().unwrap().resolutions,
+        1,
+        "the gate judged the resolution"
+    );
+    let rule = evaluation
+        .rules
+        .iter()
+        .find(|rule| rule.name == "builtin:resolution")
+        .expect("builtin:resolution");
+    assert_eq!(rule.status(), RuleStatus::Unsatisfied);
+    assert!(
+        rule.message.contains("sign-off from a person"),
+        "{}",
+        rule.message
+    );
+    assert_eq!(main_head(client, &repo.id).await.commit_id, main);
+
+    sign_off(client, &repo.id, "alice", Actor::Agent, &resolved).await;
+    let still = client
+        .land_change(land(&repo.id, &resolved.commit_id))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(still.outcome(), Outcome::Blocked, "an agent's sign-off");
+    assert_eq!(main_head(client, &repo.id).await.commit_id, main);
+
+    sign_off(client, &repo.id, "alice", Actor::Human, &resolved).await;
+    let landing = client
+        .land_change(land(&repo.id, &resolved.commit_id))
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let head = main_head(client, &repo.id).await;
+    assert_eq!(head.commit_id, landing.destination_after);
+    assert_eq!(head.tree_id, resolved.tree_id);
     daemon.stop().await;
 }
 
