@@ -49,13 +49,21 @@ checks = "proposal"
 push = "origin"
 "#;
 
-/// `[history] message = "summary"` with only `change` and `landing`:
-/// docs/policy.md says the summarizer writes the change's own description
-/// and those trailers, and nothing else (no `agents` or `signoffs`).
+/// `[history] message = "summary"` with the default trailers `change` and
+/// `landing`: docs/policy.md says the summarizer writes the change's own
+/// description and those trailers, and nothing else. With `agents` or
+/// `signoffs` on, Reef writes `Reef-Agent` and `Reviewed-by` names into
+/// messages by design (landing/history.rs), though the records stay local.
+/// The conflict tier is `land`: this test does not exercise conflict
+/// approval, and the assignment follower may record the abandoned change's
+/// conflict before the next edit resolves it.
 const HISTORY_POLICY: &str = r#"version = 1
 
 [owners]
 identities = ["pat"]
+
+[conflicts]
+tier = "land"
 
 [landing]
 checks = "proposal"
@@ -916,7 +924,9 @@ async fn a_destination_is_not_published_to() {
 }
 
 // #667: evidence, provenance and conflicts stay local when landed history
-// is pushed to an ordinary git remote.
+// is pushed to an ordinary git remote. This holds under the default
+// `[history]` trailers; `agents` and `signoffs` put names into messages by
+// design, while the records stay local.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(
     clippy::too_many_lines,
@@ -1184,16 +1194,28 @@ async fn a_push_carries_no_evidence_provenance_or_conflicts() {
     );
     assert_eq!(message, expected);
 
-    // The remote's object set is exactly what the landed commit reaches.
-    let remote_objects = git_lines(&fx.remote, &["rev-list", "--objects", "--all"]);
+    // Compare every object id in the remote's store, reachable or not (a
+    // host still serves an unreferenced object by id), with the ids the
+    // landed commit reaches.
     let landed_objects = git_lines(&fx.store, &["rev-list", "--objects", &landed]);
-    let remote_set: BTreeSet<&str> = remote_objects.iter().map(String::as_str).collect();
-    let landed_set: BTreeSet<&str> = landed_objects.iter().map(String::as_str).collect();
-    assert_eq!(remote_set, landed_set);
-    let remote_ids: BTreeSet<&str> = remote_objects
+    let landed_ids: BTreeSet<&str> = landed_objects
         .iter()
         .filter_map(|line| line.split(' ').next())
         .collect();
+    let remote_store = git_lines(
+        &fx.remote,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    );
+    let remote_ids: BTreeSet<&str> = remote_store.iter().map(String::as_str).collect();
+    assert_eq!(
+        remote_ids, landed_ids,
+        "remote object store holds objects the landed commit does not reach"
+    );
+    let remote_objects = git_lines(&fx.remote, &["rev-list", "--objects", "--all"]);
 
     // jj 0.47 stores a conflicted commit's git tree with `.jjconflict-base-0`
     // and `.jjconflict-side-0`/`-1` subtrees, `JJ-CONFLICT-README`, and the
