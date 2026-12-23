@@ -415,7 +415,7 @@ test("a phone's needs-you-now push opens the proposal it then approves", async (
       await toggle.click();
       let welcome: CapturedPush | undefined;
       try {
-        await expect.poll(() => push.requests.length, { timeout: 5_000 }).toBe(1);
+        await expect.poll(() => push.requests.length).toBe(1);
         welcome = push.requests[0];
       } catch (error) {
         throw new Error(
