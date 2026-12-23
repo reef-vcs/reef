@@ -18,6 +18,17 @@ options.diffed = (vnode) => {
   diffed?.(vnode);
 };
 
+// Preact's hooks run after-paint effects through `requestAnimationFrame` with
+// a 35 ms `setTimeout` fallback. Renders that land during `waitFor` or a
+// `findBy*` query happen outside `act` (Preact's `act` holds renders until it
+// returns, so the library cannot wait inside it), and in jsdom their timer
+// could outlive the test file and call the removed `cancelAnimationFrame`
+// (#654). Run that work as a microtask, as `act` flushes it: it drains inside
+// the test that queued it, sooner than a browser would run it.
+options.requestAnimationFrame = (callback) => {
+  queueMicrotask(callback);
+};
+
 // From `node:timers`, which fake timers leave alone, as React's `act` does.
 const nextTask = () =>
   new Promise<void>((resolve) => {

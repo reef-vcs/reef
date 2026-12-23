@@ -6,8 +6,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { DaemonService } from "./gen/reef/api/v1/daemon_pb";
 import { leaveEndedSession } from "./session";
-import { daemonError, environment, FakeStreams, manualFrames } from "./test/fakes";
-import { cleanup, render, screen } from "./test/testing-library";
+import { daemonError, environment, FakeStreams, manualFrames, settle } from "./test/fakes";
+import { act, cleanup, render, screen } from "./test/testing-library";
 
 vi.mock("./session", async (original) => ({
   ...(await original<typeof import("./session")>()),
@@ -39,6 +39,9 @@ it("reports a session the daemon refused", async () => {
       environment={environment(manualFrames().frame)}
     />,
   );
-  await screen.findByRole("heading", { name: "Not connected" });
+  await act(async () => {
+    await settle(20);
+  });
+  expect(screen.getByRole("heading", { name: "Not connected" })).toBeTruthy();
   expect(leaveEndedSession).toHaveBeenCalled();
 });
