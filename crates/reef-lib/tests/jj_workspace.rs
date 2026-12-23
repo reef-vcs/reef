@@ -3807,3 +3807,107 @@ fn jj_cli_is_supported(version: &str) -> bool {
     };
     major == lib_major && (minor == lib_minor || minor + 1 == lib_minor)
 }
+
+// Issue #574: a carried snapshot that read a conflict back, and whose
+// check-out failed while the markers stayed on disk, is followed by a write
+// that resolves the conflict. The next snapshot takes the write's
+// resolution, instead of reading the markers as text and nesting a conflict.
+#[tokio::test]
+async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution() {
+    let mut fx = Fixture::new().await;
+    let (mut y, y_root, _, first) = unsaved_conflicted_carry(&mut fx).await;
+    write_on(&mut fx, &first.commit_id, &[content("c.txt", "c\n")]).await;
+    write(&y_root, "b.txt", "b\n");
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(&first.commit_id),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.carried());
+    let plan = pending.plan().clone();
+    let second = commit_snapshot(fx.main.head(), &plan, &y_snapshot(), &Destinations::none())
+        .await
+        .unwrap();
+    // Fail the check-out with the markers still on disk: replacing the file
+    // with the same bytes under a new inode changes the stamp the scan took.
+    let markers = std::fs::read(y_root.join("a.txt")).unwrap();
+    assert!(markers.windows(7).any(|w| w == b"<<<<<<<"));
+    let temp = y_root.join("a.txt.tmp");
+    std::fs::write(&temp, &markers).unwrap();
+    std::fs::rename(&temp, y_root.join("a.txt")).unwrap();
+    let error = pending
+        .check_out_carried(&second.repo, &second.commit_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, reef_lib::jj::SnapshotError::ChangedAfterScan(_)),
+        "{error:?}"
+    );
+    drop(pending);
+    assert_eq!(std::fs::read(y_root.join("a.txt")).unwrap(), markers);
+    let unfinished = Unfinished {
+        commit: second.commit_id.clone(),
+        disk: plan.carried.unwrap(),
+    };
+    fx.main.set_head(Arc::clone(&second.repo));
+
+    // The third write resolves a.txt in the commit; the markers stay on disk.
+    let written = write_on(
+        &mut fx,
+        &second.commit_id,
+        &[content("a.txt", "resolved\n")],
+    )
+    .await;
+    assert_eq!(std::fs::read(y_root.join("a.txt")).unwrap(), markers);
+
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(&first.commit_id),
+            Some(&unfinished),
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.carried());
+    assert_eq!(pending.plan().rewrite_of, written);
+    let next = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    pending
+        .check_out_carried(&next.repo, &next.commit_id)
+        .await
+        .unwrap();
+    pending.finish(&next.op_id).await.unwrap();
+    assert_eq!(
+        conflicted_paths(&next.repo, &next.commit_id, 10).unwrap(),
+        (Vec::new(), 0)
+    );
+    for path in ["a.txt", "b.txt", "c.txt"] {
+        let in_commit = file_in(&next.repo, &next.commit_id, path).await;
+        assert_eq!(
+            std::fs::read_to_string(y_root.join(path)).ok(),
+            in_commit,
+            "{path} on disk matches the commit"
+        );
+    }
+    assert_eq!(
+        file_in(&next.repo, &next.commit_id, "a.txt")
+            .await
+            .as_deref(),
+        Some("resolved\n")
+    );
+}
