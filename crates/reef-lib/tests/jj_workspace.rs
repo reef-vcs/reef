@@ -3817,6 +3817,178 @@ fn jj_cli_is_supported(version: &str) -> bool {
     major == lib_major && (minor == lib_minor || minor + 1 == lib_minor)
 }
 
+/// [`unsaved_conflicted_carry`] with `files` snapshotted beside `a.txt`.
+async fn unsaved_conflicted_carry_with(
+    fx: &mut Fixture,
+    files: &[(&str, &str)],
+) -> (Repo, PathBuf, CommitIdHex, reef_lib::jj::SnapshotCommit) {
+    let files: Vec<_> = [("a.txt", "one\n")]
+        .into_iter()
+        .chain(files.iter().copied())
+        .collect();
+    let (y, y_root, c) = busy_workspace(fx, &files).await;
+    unsaved_conflicted_carry_after(fx, y, y_root, c).await
+}
+
+/// The unsaved conflicted check-out of `a.txt` after `y`'s commit `c`.
+async fn unsaved_conflicted_carry_after(
+    fx: &mut Fixture,
+    mut y: Repo,
+    y_root: PathBuf,
+    c: CommitIdHex,
+) -> (Repo, PathBuf, CommitIdHex, reef_lib::jj::SnapshotCommit) {
+    write_on(fx, &c, &[content("a.txt", "two\n")]).await;
+    write(&y_root, "a.txt", "three\n");
+    y.set_head(Arc::clone(fx.main.head()));
+    let mut pending = y
+        .begin_snapshot(
+            Some(&c),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.carried());
+    let committed = commit_snapshot(
+        fx.main.head(),
+        pending.plan(),
+        &y_snapshot(),
+        &Destinations::none(),
+    )
+    .await
+    .unwrap();
+    pending
+        .check_out_carried(&committed.repo, &committed.commit_id)
+        .await
+        .unwrap();
+    drop(pending);
+    assert!(
+        std::fs::read_to_string(y_root.join("a.txt"))
+            .unwrap()
+            .contains("<<<<<<<")
+    );
+    fx.main.set_head(Arc::clone(&committed.repo));
+    y.set_head(Arc::clone(&committed.repo));
+    (y, y_root, c, committed)
+}
+
+/// Rewrites `commit` in `fx.main` with `path` set to a git submodule
+/// pointing at `target`, as a Reef edit moving workspaces on it.
+async fn point_submodule(
+    fx: &mut Fixture,
+    commit: &CommitIdHex,
+    path: &str,
+    target: &CommitId,
+) -> CommitIdHex {
+    use jj_lib::backend::TreeValue;
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use reef_lib::jj::oplog::ATTR_KIND;
+    let head = Arc::clone(fx.main.head());
+    let old = head
+        .store()
+        .get_commit_async(&CommitId::try_from_hex(commit.as_str()).unwrap())
+        .await
+        .unwrap();
+    let path = RepoPathBuf::from_internal_string(path).unwrap();
+    let mut builder = MergedTreeBuilder::new(old.tree());
+    builder.set_or_remove(path, Some(TreeValue::GitSubmodule(target.clone())));
+    let tree = builder.write_tree().await.unwrap();
+    let mut tx = head.start_transaction();
+    let new = tx
+        .repo_mut()
+        .rewrite_commit(&old)
+        .set_tree(tree)
+        .write()
+        .await
+        .unwrap();
+    tx.repo_mut().rebase_descendants().await.unwrap();
+    tx.set_attribute(ATTR_KIND.to_owned(), OpKind::Edit.as_str().to_owned());
+    let repo = tx.commit("reef: edit").await.unwrap();
+    fx.main.set_head(repo);
+    new.id().hex().parse().unwrap()
+}
+
+// Issue #583: the check-out after an unsaved conflicted check-out and a
+// later write writes the write's files as well as the conflict read back.
+// An edit of either that lands after the scan is not overwritten: the
+// state is not saved, and the edit stays on disk.
+#[tokio::test]
+async fn a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_scan() {
+    for path in ["d.txt", "a.txt"] {
+        let mut fx = Fixture::new().await;
+        let (mut y, y_root, _, unsaved) =
+            unsaved_conflicted_carry_with(&mut fx, &[("d.txt", "d\n")]).await;
+        let written = write_on(&mut fx, &unsaved.commit_id, &[content("d.txt", "d2\n")]).await;
+        y.set_head(Arc::clone(fx.main.head()));
+
+        let pending = y
+            .begin_snapshot(
+                Some(&unsaved.commit_id),
+                None,
+                &IgnoreSources::default(),
+                None,
+                &Destinations::none(),
+            )
+            .await
+            .unwrap();
+        assert!(pending.adopted(), "{path}");
+        assert_eq!(pending.wc_commit(), Some(&written), "{path}");
+        write(&y_root, path, "mine\n");
+        let op_id = pending.head_op().clone();
+
+        let error = pending.finish(&op_id).await.unwrap_err();
+        assert!(
+            matches!(&error, reef_lib::jj::SnapshotError::ChangedAfterScan(changed) if changed.ends_with(path)),
+            "{path}: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(y_root.join(path)).unwrap(),
+            "mine\n",
+            "{path}"
+        );
+    }
+}
+
+// Issue #583: a later write that moves a git submodule's pointer is still
+// adopted after an unsaved conflicted check-out: a submodule is not a file
+// the check-out writes, and cannot make the snapshot fail.
+#[tokio::test]
+async fn a_check_out_after_a_later_write_keeps_a_moved_submodule() {
+    let mut fx = Fixture::new().await;
+    let files: Vec<_> = [("a.txt", "one\n"), ("d.txt", "d\n")].into_iter().collect();
+    let (mut y, y_root, c) = busy_workspace(&mut fx, &files).await;
+    let root = Arc::clone(fx.main.head()).store().root_commit_id().clone();
+    let c = point_submodule(&mut fx, &c, "sub", &root).await;
+    y.set_head(Arc::clone(fx.main.head()));
+    let adopted = y.snapshot("reef: snapshot workspace y").await.unwrap();
+    assert!(!adopted.changed);
+    assert!(y_root.join("sub").is_dir(), "submodule checked out");
+    let (mut y, y_root, _, unsaved) = unsaved_conflicted_carry_after(&mut fx, y, y_root, c).await;
+    let target = CommitId::try_from_hex(unsaved.commit_id.as_str()).unwrap();
+    let written = point_submodule(&mut fx, &unsaved.commit_id, "sub", &target).await;
+    y.set_head(Arc::clone(fx.main.head()));
+
+    let pending = y
+        .begin_snapshot(
+            Some(&unsaved.commit_id),
+            None,
+            &IgnoreSources::default(),
+            None,
+            &Destinations::none(),
+        )
+        .await
+        .unwrap();
+    assert!(pending.adopted());
+    assert_eq!(pending.wc_commit(), Some(&written));
+    let op_id = pending.head_op().clone();
+    pending.finish(&op_id).await.unwrap();
+    assert!(y_root.join("sub").is_dir());
+    let again = y.snapshot("reef: snapshot workspace y").await.unwrap();
+    assert!(!again.changed);
+}
+
 // Issue #574: a carried snapshot that read a conflict back, and whose
 // check-out failed while the markers stayed on disk, is followed by a write
 // that resolves the conflict. The next snapshot takes the write's

@@ -1264,8 +1264,16 @@ impl Repo {
                 {
                     Record::Reset
                 } else {
+                    let paths: Vec<RepoPathBuf> = reread.checked_out.into_keys().collect();
                     stamps = conflicted(&root, &scanned).await?;
-                    Record::CheckOut(reread.checked_out.into_keys().collect())
+                    let overwritten = if changed {
+                        overwritten_not_read_back(&root, &scanned, &new_tree, &paths).await?
+                    } else {
+                        let view = wc.tree();
+                        overwritten_not_read_back(&root, &scanned, &view, &paths).await?
+                    };
+                    stamps.extend(overwritten);
+                    Record::CheckOut(paths)
                 };
                 Some(ReadBack {
                     repo: Arc::clone(&repo),
@@ -2553,6 +2561,40 @@ async fn overwritten(
             let stamp = Stamp::of(&path);
             stamps.push((path, stamp));
         }
+    }
+    Ok(stamps)
+}
+
+/// The files and symlinks of the scanned `disk` tree under `root` that a
+/// check-out of `merged` would overwrite or remove, with their stamps now,
+/// except those at `read_back`, whose bytes [`holds`] checks instead. Other
+/// paths, such as a git submodule, are not files a check-out writes to disk
+/// and are left out.
+async fn overwritten_not_read_back(
+    root: &Path,
+    disk: &MergedTree,
+    merged: &MergedTree,
+    read_back: &[RepoPathBuf],
+) -> Result<Vec<(PathBuf, Option<Stamp>)>, BackendError> {
+    use jj_lib::backend::TreeValue;
+    let mut diff = disk.diff(merged, &EverythingMatcher);
+    let mut stamps = Vec::new();
+    while let Some(entry) = diff.next().await {
+        let before = entry.values?.before;
+        // A path absent from the scan is not overwritten: jj's check-out
+        // skips a file it does not track.
+        if !before.is_present() || read_back.contains(&entry.path) {
+            continue;
+        }
+        if !matches!(
+            before.as_resolved(),
+            Some(Some(TreeValue::File { .. } | TreeValue::Symlink(_)))
+        ) {
+            continue;
+        }
+        let path = entry.path.to_fs_path_unchecked(root);
+        let stamp = Stamp::of(&path);
+        stamps.push((path, stamp));
     }
     Ok(stamps)
 }
