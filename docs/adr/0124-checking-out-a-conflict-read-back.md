@@ -47,3 +47,14 @@ A file that changed fails `finish` with `ChangedAfterScan`. Nothing is checked o
 **Stamp every file the check-out writes, as the carried check-out does.** An adopt checks out right after the scan, so a stamp taken there is compared at once and guards nothing. Comparing a read-back file with the bytes the scan read covers the time from the scan's read of the file to the check-out.
 
 **Keep the adopt's check-out in `begin_snapshot`.** No caller can act between the scan and the check-out, so no test can either, and a stamp on a conflicted file is useless there.
+
+## Amendment, 2026-12-23 (#574): a failed carried check-out keeps both trees
+
+A carried snapshot that read a conflict back and whose check-out failed left the next merge with one base, the tree it read back (`SnapshotPlan::carried`, then `Unfinished.disk`). A resolution the workspace made on disk was taken; a resolution a later write made met the markers on disk as an edit and became a nested conflict. The consequence above that says so is superseded.
+
+`Unfinished` now keeps the tree the failed snapshot scanned on disk before the read-back (`scanned`) beside the read-back tree (`disk`), and `SnapshotPlan.scanned` carries it through `onto_moved` to the daemon's `Pipeline::check_out_carried`, which builds `Unfinished`. A later carried snapshot over that `Unfinished` uses both trees at each path where `disk` differs from `scanned` (a path the failed snapshot read back):
+
+- The file on disk is unchanged since that scan (the new scan matches `scanned`): the disk still holds the conflict as markers, so the base at that path is the new scan's value and base and disk agree. A resolution a later write makes is taken, and the snapshot adopts the write's commit when its merge equals it.
+- The file changed on disk: the workspace edited the conflict, so the read-back value stays as the base and the resolution made on disk is taken, as before.
+
+At every other path the base is the read-back tree, as before. A path the failed snapshot did not read back has `disk` equal to `scanned` and takes the same base.
