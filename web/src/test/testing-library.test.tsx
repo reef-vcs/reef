@@ -17,7 +17,9 @@ it("drains a render's after-paint effects without leaving a timer", async () => 
   let update = () => undefined;
   function Counter() {
     const [count, setCount] = useState(0);
-    update = () => setCount(1);
+    update = () => {
+      setCount(1);
+    };
     useEffect(() => {
       effects += 1;
     }, [count]);
