@@ -361,6 +361,8 @@ describe("Fleet", () => {
     const daemon = withTwo();
     const first = daemon.workspaces[0];
     if (!first) throw new Error("no workspace");
+    const movedId = "0123456789abcdef";
+    first.id = movedId;
     const op = "a".repeat(32);
     const below = "b".repeat(32);
     const from = "d".repeat(64);
@@ -376,10 +378,14 @@ describe("Fleet", () => {
       firstAt: timestampFromMs(T),
       lastAt: timestampFromMs(T),
     });
-    setup(daemon, { query: `workspace=${first.id}` });
-    await flush();
-    await flush();
-    const pane = screen.getByRole("complementary", { name: "Selection" });
+    const select = async () => {
+      cleanup();
+      setup(daemon, { query: `workspace=${encodeURIComponent(first.id)}` });
+      await flush();
+      await flush();
+      return screen.getByRole("complementary", { name: "Selection" });
+    };
+    const pane = await select();
     expect(pane.textContent).toContain(
       "Workspace w1000000 (bob@host) moved this change once since",
     );
@@ -399,32 +405,44 @@ describe("Fleet", () => {
         .getByRole("link", { name: op.slice(0, 12) })
         .getAttribute("href"),
     ).toBe(`/repos/${REPO}/activity?op=${op}`);
-    expect(pane.textContent).toContain(`reef diff --from ${from.slice(0, 12)} --summary`);
+    const goodCommand = `reef diff --from ${from.slice(0, 12)} --summary --workspace ${movedId}`;
+    expect(within(pane).getByText(goodCommand).tagName).toBe("CODE");
 
-    cleanup();
     first.baseMove.moves = 3;
     first.baseMove.byWorkspaceId = "";
     first.baseMove.byOwner = "eve\u202e@host";
     first.baseMove.kind = OperationKind.UNSPECIFIED;
-    setup(daemon, { query: `workspace=${first.id}` });
-    await flush();
-    await flush();
-    const outside = screen.getByRole("complementary", { name: "Selection" });
+    const outside = await select();
     expect(outside.textContent).toContain(
       "A write outside a workspace (eve⟨U+202E⟩@host) moved this change 3 times since",
     );
     expect(outside.textContent).toContain(
       `(last op ${op.slice(0, 12)}); see what changed under you:`,
     );
+    expect(within(outside).getByText(goodCommand)).toBeTruthy();
 
-    cleanup();
     first.baseMove.fromCommitId = "$(touch${IFS}/tmp/pwned)";
-    setup(daemon, { query: `workspace=${first.id}` });
-    await flush();
-    await flush();
-    const unsafe = screen.getByRole("complementary", { name: "Selection" }).textContent;
-    expect(unsafe).toContain("reef diff --from <commit> --summary");
+    const unsafe = (await select()).textContent;
+    expect(unsafe).toContain(`reef diff --from <commit> --summary --workspace ${movedId}`);
     expect(unsafe).not.toContain("$(");
+
+    const fallback = `reef diff --from <commit> --summary --workspace ${movedId}`;
+    first.baseMove.fromCommitId = "D".repeat(64);
+    expect((await select()).textContent).toContain(fallback);
+
+    first.baseMove.fromCommitId = "d".repeat(12);
+    expect((await select()).textContent).toContain(fallback);
+
+    first.baseMove.fromCommitId = from;
+    first.baseMove.firstAt = undefined;
+    const noTime = (await select()).textContent;
+    expect(noTime).toContain("moved this change 3 times (last op ");
+    expect(noTime).not.toContain(" since ");
+
+    first.id = "0123456789abcde$(touch${IFS}/tmp/pwned)";
+    const hostile = await select();
+    const hostileCommand = `reef diff --from ${from.slice(0, 12)} --summary --workspace <workspace>`;
+    expect(within(hostile).getByText(hostileCommand).tagName).toBe("CODE");
   });
 
   it("shows the workspace pane with Measure again, and a message for an unknown selection", async () => {

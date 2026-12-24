@@ -109,11 +109,13 @@ function UndoneNote({ repo, undone }: { repo: string; undone: Undone }) {
 }
 
 const COMMIT_HEX = /^[0-9a-f]{40,64}$/;
+const WORKSPACE_ID = /^[0-9a-f]{16}$/;
 
-/** The commit id goes to a clipboard, so only plain hex goes into the command (S-246). */
-function diffFromCommand(moved: BaseMove): string {
+/** The ids go to a clipboard, so only plain ones go into the command (S-407). */
+function diffFromCommand(moved: BaseMove, workspaceId: string): string {
   const from = COMMIT_HEX.test(moved.fromCommitId) ? moved.fromCommitId.slice(0, 12) : "<commit>";
-  return `reef diff --from ${from} --summary`;
+  const workspace = WORKSPACE_ID.test(workspaceId) ? workspaceId : "<workspace>";
+  return `reef diff --from ${from} --summary --workspace ${workspace}`;
 }
 
 /** Who moved a workspace's change onto a new parent (#424, #530). */
@@ -142,9 +144,19 @@ function Mover({ repo, at, moved }: { repo: string; at: string; moved: BaseMove 
 }
 
 /** Another write moved this workspace's change onto a new parent (#424, #530). */
-function BaseMoveNote({ repo, at, moved }: { repo: string; at: string; moved: BaseMove }) {
+function BaseMoveNote({
+  repo,
+  at,
+  workspaceId,
+  moved,
+}: {
+  repo: string;
+  at: string;
+  workspaceId: string;
+  moved: BaseMove;
+}) {
   const times = moved.moves === 1 ? "once" : `${String(moved.moves)} times`;
-  const command = diffFromCommand(moved);
+  const command = diffFromCommand(moved, workspaceId);
   const operation = moved.operationId.slice(0, 12);
   const below = reverseHex(moved.belowChangeId).slice(0, 12);
   const kind =
@@ -591,7 +603,12 @@ export function WorkspaceDetail({
             <UndoneNote repo={repo} undone={response.workspace.undoneOperation} />
           )}
           {response.workspace?.baseMove && (
-            <BaseMoveNote repo={repo} at={at} moved={response.workspace.baseMove} />
+            <BaseMoveNote
+              repo={repo}
+              at={at}
+              workspaceId={response.workspace.id}
+              moved={response.workspace.baseMove}
+            />
           )}
           {(response.workspace?.behindTrunk ?? 0) > 0 && (
             <p>
