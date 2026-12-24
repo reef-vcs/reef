@@ -143,9 +143,10 @@ fn rpc(error: &CliError) -> Option<&reef_client::ClientError> {
 }
 
 /// The refusal for one id-prefix form: `resolved` is the commit `commit_id`
-/// or `change_id` named. A form that names nothing, or an offset that does
-/// not name the change's first commit, passes, as does a daemon error other
-/// than the two ambiguities.
+/// or `change_id` named. Any `/n` offset above 0 is refused once the change
+/// prefix resolves, because offsets count hidden commits too. A form that
+/// names nothing passes, as does a daemon error other than the two
+/// ambiguities.
 fn prefix_refusal(
     resolved: Result<String, CliError>,
     revision: &str,
@@ -154,31 +155,17 @@ fn prefix_refusal(
     change: bool,
 ) -> Option<CliError> {
     match resolved {
-        Ok(prefixed) if offset.is_none_or(|offset| offset == 0) => (prefixed != named)
-            .then(|| CliError::Usage(ambiguous(revision, named, &prefixed, change))),
-        Ok(_) => None,
+        Ok(prefixed) => {
+            let same = offset.is_none_or(|offset| offset == 0) && prefixed == named;
+            (!same).then(|| CliError::Usage(ambiguous(revision, named, &prefixed, change)))
+        }
         Err(error) => {
             let daemon = rpc(&error)?;
             match daemon.reason() {
                 reason::AMBIGUOUS_ID_PREFIX => {
                     Some(CliError::Usage(several(revision, named, change)))
                 }
-                reason::AMBIGUOUS_REVISION => {
-                    let by_offset = offset.and_then(|offset| {
-                        daemon
-                            .metadata()
-                            .get("commit_ids")
-                            .and_then(|ids| ids.split(',').nth(offset))
-                            .map(str::to_owned)
-                    });
-                    match by_offset {
-                        Some(commit) if commit == named => None,
-                        Some(commit) => {
-                            Some(CliError::Usage(ambiguous(revision, named, &commit, change)))
-                        }
-                        None => Some(CliError::Usage(divergent(revision, named))),
-                    }
-                }
+                reason::AMBIGUOUS_REVISION => Some(CliError::Usage(divergent(revision, named))),
                 _ => None,
             }
         }
@@ -188,7 +175,11 @@ fn prefix_refusal(
 /// The refusal for a revision that names one commit as a bookmark or tag
 /// and another as a commit id or change id prefix.
 fn ambiguous(revision: &str, named: &str, prefixed: &str, change: bool) -> String {
-    let prefix = if change { "change" } else { "commit" };
+    let prefix = if change {
+        "a change whose commit is"
+    } else {
+        "commit"
+    };
     format!(
         "{revision} names two commits: a bookmark or tag of that name points at {}, and it is a prefix of {prefix} {}; name the commit to revert by its full id",
         short(named),
@@ -344,7 +335,7 @@ mod tests {
         let refused = ambiguous("kpqx", &"ab".repeat(20), &"cd".repeat(20), true);
         assert_eq!(
             refused,
-            "kpqx names two commits: a bookmark or tag of that name points at abababababab, and it is a prefix of change cdcdcdcdcdcd; name the commit to revert by its full id"
+            "kpqx names two commits: a bookmark or tag of that name points at abababababab, and it is a prefix of a change whose commit is cdcdcdcdcdcd; name the commit to revert by its full id"
         );
         assert!(!is_full_id(&"AB".repeat(20)));
         assert!(
@@ -396,30 +387,31 @@ mod tests {
         assert_eq!(error.to_string(), divergent("kpqx", &named));
         assert!(error.to_string().contains("divergent change"));
 
-        let second = "ef".repeat(20);
-        let commits = format!("{},{}", "cd".repeat(20), second);
-        let offset = [("commit_ids", commits.as_str())];
-        let refused = prefix_refusal(
-            Err(detail(reason::AMBIGUOUS_REVISION, &offset)),
-            "kpqx/1",
-            &named,
-            Some(1),
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            refused.to_string(),
-            ambiguous("kpqx/1", &named, &second, true)
-        );
-        assert!(
-            prefix_refusal(
-                Err(detail(reason::AMBIGUOUS_REVISION, &offset)),
+        for offset in [None, Some(0), Some(1)] {
+            let refused = prefix_refusal(
+                Err(detail(reason::AMBIGUOUS_REVISION, &[])),
                 "kpqx/1",
-                &second,
-                Some(1),
+                &named,
+                offset,
                 true,
             )
-            .is_none()
+            .unwrap();
+            assert_eq!(
+                refused.to_string(),
+                divergent("kpqx/1", &named),
+                "{offset:?}"
+            );
+        }
+        assert_eq!(
+            prefix_refusal(Ok(named.clone()), "kpqx/1", &named, Some(1), true,)
+                .unwrap()
+                .to_string(),
+            ambiguous("kpqx/1", &named, &named, true),
+            "an offset above 0 is refused even when the visible commit matches"
+        );
+        assert!(
+            prefix_refusal(Ok(named.clone()), "kpqx/0", &named, Some(0), true).is_none(),
+            "/0 naming the bookmark's own commit passes"
         );
 
         let several_error = prefix_refusal(
