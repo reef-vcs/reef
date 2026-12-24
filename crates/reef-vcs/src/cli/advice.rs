@@ -147,9 +147,7 @@ impl AdviceCtx {
                         daemon_hint,
                         "Trunk and tags are immutable; describe or abandon a change on top of them.",
                     ),
-                    next: if head.is_empty() {
-                        Vec::new()
-                    } else {
+                    next: if is_bookmark_head(head) {
                         [
                             "reef",
                             "ws",
@@ -161,6 +159,8 @@ impl AdviceCtx {
                         ]
                         .map(str::to_owned)
                         .to_vec()
+                    } else {
+                        Vec::new()
                     },
                 }
             }
@@ -469,6 +469,14 @@ fn or(hint: String, default: &str) -> String {
     } else {
         hint
     }
+}
+
+/// Whether an `IMMUTABLE_REVISION` `head` names a bookmark rather than a
+/// tag. A tag's `head` is `tag <name>` (the daemon's `ImmutableHead`
+/// display), and bookmarks have no whitespace; `tag v1` would be a broken
+/// revset in `next`.
+fn is_bookmark_head(head: &str) -> bool {
+    !head.is_empty() && !head.chars().any(char::is_whitespace)
 }
 
 fn short(id: &str) -> String {
@@ -831,6 +839,27 @@ mod tests {
                 "reef", "ws", "create", "--new-on", "release", "--repo", REPO,
             ])
         );
+    }
+
+    /// #564 review: a refusal under a tag has `head` `tag <name>`, which is
+    /// not a bookmark, so it gets no `next` rather than a broken revset.
+    #[test]
+    fn a_tag_refusal_gets_no_next() {
+        let ctx = ctx();
+        let error = ctx.refine(daemon_error(
+            ErrorKind::Conflict,
+            reason::IMMUTABLE_REVISION,
+            &[("commit_id", COMMIT), ("head", "tag v1")],
+            Some(Advice::hint(
+                "That commit is already on tag v1; it cannot move.",
+            )),
+        ));
+        let advice = error.advice().unwrap();
+        assert_eq!(
+            advice.hint,
+            "That commit is already on tag v1; it cannot move."
+        );
+        assert_eq!(advice.next, Vec::<String>::new());
     }
 
     /// R2.27 test 18: a page error, or a missing operation the command was
