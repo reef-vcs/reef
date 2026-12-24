@@ -319,6 +319,28 @@ describe("Revert", () => {
     expect(button("Revert this change")).toBeNull();
   });
 
+  it("a moved destination offers again once a new head is read", async () => {
+    installAuthenticator();
+    const daemon = withPasskey(history());
+    daemon.revert = daemonError(Code.FailedPrecondition, { reason: "EXPECTED_COMMIT_MISMATCH" });
+    await setup(daemon, 0);
+    const moved = change(5, { description: "Retry the fetch", bookmarks: ["main"] });
+    daemon.history = [
+      moved,
+      change(4, { description: "Retry the fetch" }),
+      ...daemon.history.slice(1),
+    ];
+    daemon.explained.set(moved.changeId, explanation(moved, landing("op5")));
+    const reads = daemon.listCalls.length;
+    await click("Revert this change");
+    await waitFor(() => {
+      expect(daemon.listCalls.length).toBeGreaterThan(reads);
+    });
+    await flush();
+    expect(within(section()).getByText(/It reads again now; revert again\.$/)).toBeTruthy();
+    expect(button("Revert this change")).toBeTruthy();
+  });
+
   it("at a past point, nothing to click", async () => {
     installAuthenticator();
     const daemon = withPasskey(history());
