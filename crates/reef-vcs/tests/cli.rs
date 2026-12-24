@@ -2782,6 +2782,74 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
     );
 }
 
+/// #653: a workspace whose only block is a store mismatch gets a `low`
+/// disk's release advice first and keeps a `warn` disk's sentence before
+/// the move's hint, as a missing store does; with the disk ok again, the
+/// move's own advice is back unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_puts_a_low_disk_before_a_store_mismatchs_move() {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+        config.file.disk.floor =
+            reef_daemon::config::DiskAmount::Bytes(reef_daemon::config::ByteSize(1 << 30));
+    })
+    .await;
+    let disk = daemon.handle.state().manager.disk();
+    disk.set_free_for_tests(Some(1 << 43));
+    let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
+    commit_at_root(&repo.root, &[("reef.toml", &spec), ("deps.lock", "v1\n")]).await;
+    json(
+        &run(
+            reef(&daemon),
+            &["store", "build", "deps", "--repo", &repo.id],
+        )
+        .await,
+    );
+    let ws = json(&run(reef(&daemon), &["ws", "create", "--repo", &repo.id]).await);
+    let id = ws["id"].as_str().unwrap();
+    let path = PathBuf::from(ws["path"].as_str().unwrap());
+    std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
+    json(&run(reef(&daemon), &["ws", "snapshot", id]).await);
+
+    let alone = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(alone["attention"], "store-hash-mismatch", "{alone}");
+    let alone_hint = alone["hint"].as_str().unwrap();
+    assert!(
+        alone_hint.starts_with("The lockfile no longer matches mounted store deps;"),
+        "{alone}"
+    );
+
+    disk.set_free_for_tests(Some(1 << 20));
+    let low = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(low["disk_status"]["level"], "low", "{low}");
+    assert_eq!(
+        low["next"],
+        serde_json::json!(["reef", "ws", "list"]),
+        "{low}"
+    );
+    let hint = low["hint"].as_str().unwrap();
+    assert!(hint.starts_with("The disk is nearly full"), "{hint}");
+    assert!(
+        hint.contains(
+            "The lockfile no longer matches mounted store deps; `reef here` gives the move that remounts it once space is freed."
+        ),
+        "{hint}"
+    );
+    assert!(!hint.contains("--change @"), "{hint}");
+
+    disk.set_free_for_tests(Some(3 << 29));
+    let warn = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(warn["disk_status"]["level"], "warn", "{warn}");
+    assert_eq!(warn["next"], alone["next"], "{warn}");
+    let hint = warn["hint"].as_str().unwrap();
+    assert!(hint.starts_with("Free disk space is getting low"), "{hint}");
+    assert!(hint.ends_with(alone_hint), "{hint}");
+
+    disk.set_free_for_tests(Some(1 << 43));
+    let ok = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(ok["hint"], alone["hint"], "{ok}");
+    assert_eq!(ok["next"], alone["next"], "{ok}");
+}
+
 /// #278: `ws run`'s in-run way out installs with each store's own `build`
 /// from `reef.toml`, run from the workspace root as the daemon runs it, so a
 /// store mounted below the root or built by something other than npm gets

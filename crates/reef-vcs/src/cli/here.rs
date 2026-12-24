@@ -254,30 +254,47 @@ fn overlap_hint(ws: &Workspace) -> Option<String> {
 }
 
 /// [`advise`], with the disk's word where it matters (#272): a `low` disk
-/// after divergence, a mark that blocks the work and an expiring lease;
-/// then a conflict to resolve or a person to wait for (steps `resolve`,
-/// `ask`, `await_help`), or being behind trunk; then missing dependencies
-/// while the step is `work`, where the agent is about to build: a missing
+/// after divergence, a mark that blocks the work and an expiring lease,
+/// but before a block that only a store mismatch causes (#653); then a
+/// conflict to resolve or a person to wait for (steps `resolve`, `ask`,
+/// `await_help`), or being behind trunk; then missing dependencies while
+/// the step is `work`, where the agent is about to build: a missing
 /// store's build or mount (#602), else an install (#195); then a `warn`
-/// disk. At the steps that may still build, the dependencies are a
-/// sentence after the hint; at the rest they are left out (#333).
+/// disk. A sole store mismatch takes a `warn` disk's sentence before its
+/// hint and skips the dependency arms, as a missing store takes a `low`
+/// disk first (#653). At the steps that may still build, the dependencies
+/// are a sentence after the hint; at the rest they are left out (#333).
 fn advise_with_disk(
     ws: &Workspace,
     in_run: bool,
     held: bool,
     disk: Option<&DiskStatus>,
 ) -> (String, Vec<String>) {
-    let urgent = ws.divergent
-        || blocked_before_step(ws)
-        || ws
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.state == "in_grace" && !in_run);
+    let grace = ws
+        .lease
+        .as_ref()
+        .is_some_and(|lease| lease.state == "in_grace" && !in_run);
+    let mismatch = store_mismatch_leads(ws);
+    let urgent = ws.divergent || grace || (blocked_before_step(ws) && !mismatch);
     if !usable(ws) || urgent {
         return advise(ws, in_run, held);
     }
     if let Some(disk) = disk.filter(|disk| disk.level == "low") {
-        return disk_advice(ws, disk, true);
+        let (hint, next) = disk_advice(ws, disk, true);
+        if mismatch {
+            return (
+                format!(
+                    "{hint} {}",
+                    mismatched_stores_remounts(ws, "space is freed")
+                ),
+                next,
+            );
+        }
+        return (hint, next);
+    }
+    // A missing install must not replace a sole store mismatch's move.
+    if mismatch {
+        return advise_with_warn_disk(ws, in_run, held, disk);
     }
     // A conflict, and a person the change waits for, come before
     // dependencies and a `warn` disk, and alone.
@@ -818,6 +835,17 @@ fn store_mismatch_yields(ws: &Workspace) -> bool {
     store_mismatch_only(ws) && matches!(ws.step.as_deref(), Some("resolve" | "ask"))
 }
 
+/// Whether `store_mismatch_advice` would lead: a sole store mismatch with
+/// no missing store beside it, at a step other than `resolve` and `ask`,
+/// naming at least one unverified store. Such a block takes a `low` disk
+/// and a `warn` disk's sentence as a missing store does (#653).
+fn store_mismatch_leads(ws: &Workspace) -> bool {
+    ws.missing_stores.is_empty()
+        && store_mismatch_only(ws)
+        && !store_mismatch_yields(ws)
+        && ws.stores.iter().any(|store| !store.verified)
+}
+
 /// The sentence naming each store whose lockfile no longer matches.
 fn mismatched_stores(ws: &Workspace) -> String {
     let names: Vec<&str> = ws
@@ -846,6 +874,21 @@ fn mismatched_stores_text(ws: &Workspace) -> String {
     )
 }
 
+/// The sentence naming each mismatched store and saying `reef here` gives
+/// the move that remounts it once the lease is renewed (#652) or space is
+/// freed (#653).
+fn mismatched_stores_remounts(ws: &Workspace, then: &str) -> String {
+    let remounts = if ws.stores.iter().filter(|store| !store.verified).count() == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    format!(
+        "{}; `reef here` gives the move that remounts {remounts} once {then}.",
+        mismatched_stores(ws)
+    )
+}
+
 /// #646: the way out of a store mismatch: make the move that remounts
 /// the store `next`, and name each mismatched store's build for its new
 /// lockfile in store order, as what the move asks for when a build is
@@ -860,14 +903,17 @@ fn mismatched_stores_text(ws: &Workspace) -> String {
 /// main's `ws inspect`, #636), another blocking mark, or no unverified
 /// store named. A lease in its grace outside `ws run` renews first
 /// (#652): `next` is the renew, and the hint names each mismatched store
-/// and says `reef here` gives the move once the lease is renewed.
+/// and says `reef here` gives the move once the lease is renewed. Outside
+/// grace, `advise_with_disk` puts a `low` disk's release and a `warn`
+/// disk's sentence before this advice, as a missing store does, and never
+/// lets a missing install replace the move (#653).
 fn store_mismatch_advice(
     ws: &Workspace,
     in_run: bool,
     held: bool,
     lease_state: &str,
 ) -> Option<(String, Vec<String>)> {
-    if !ws.missing_stores.is_empty() || !store_mismatch_only(ws) {
+    if !store_mismatch_leads(ws) {
         return None;
     }
     let mismatched: Vec<(&str, Vec<String>)> = ws
@@ -881,16 +927,12 @@ fn store_mismatch_advice(
             )
         })
         .collect();
-    if mismatched.is_empty() {
-        return None;
-    }
     if lease_state == "in_grace" && !in_run {
         let (grace, renew) = grace_advice(ws);
-        let remounts = if mismatched.len() == 1 { "it" } else { "them" };
         return Some((
             format!(
-                "{grace} {}; `reef here` gives the move that remounts {remounts} once the lease is renewed.",
-                mismatched_stores(ws)
+                "{grace} {}",
+                mismatched_stores_remounts(ws, "the lease is renewed")
             ),
             renew,
         ));
@@ -3323,6 +3365,228 @@ mod tests {
                     build_deps.join(" "),
                 ),
                 "{step:?}"
+            );
+        }
+    }
+
+    /// #653: a sole store mismatch takes a `low` disk's release first, as
+    /// a missing store does, on every backend and at `work` and `describe`,
+    /// whether the mismatch comes from the mark or only an unverified
+    /// store.
+    #[test]
+    fn a_low_disk_releases_before_a_store_mismatchs_move() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for backend in ["apfs", "overlayfs"] {
+            for step in [Step::Work, Step::Describe] {
+                for marked in [true, false] {
+                    let mut ws = stepped(step, State::Draft, false);
+                    ws.commit_id = "c0ffee".into();
+                    ws.backend = backend.into();
+                    if marked {
+                        ws.attention = reef_client::json::AttentionMark::of(
+                            v1::Attention::StoreHashMismatch.into(),
+                        );
+                    }
+                    ws.stores = vec![mounted("deps", "vendor/deps", false)];
+                    let (hint, next) =
+                        advise_with_disk(&ws, false, false, Some(&low_disk(Some("idle1"))));
+                    assert_eq!(
+                        next,
+                        ["reef", "ws", "release", "idle1"],
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.starts_with(
+                            "The disk is nearly full (18 GiB free, floor 24 GiB): new workspaces are refused."
+                        ),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.ends_with(
+                            "The lockfile no longer matches mounted store deps; `reef here` gives the move that remounts it once space is freed."
+                        ),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #653: a `warn` disk's sentence comes before a sole store mismatch's
+    /// advice and leaves `next` as it was without a disk, on every backend
+    /// and at `work` and `describe`.
+    #[test]
+    fn a_warn_disk_prefixes_a_store_mismatchs_advice() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let warn = DiskStatus {
+            level: "warn".into(),
+            reasons: vec!["free_near_floor".into()],
+            ..low_disk(Some("idle1"))
+        };
+        for backend in ["apfs", "overlayfs"] {
+            for step in [Step::Work, Step::Describe] {
+                for marked in [true, false] {
+                    let mut ws = stepped(step, State::Draft, false);
+                    ws.commit_id = "c0ffee".into();
+                    ws.backend = backend.into();
+                    if marked {
+                        ws.attention = reef_client::json::AttentionMark::of(
+                            v1::Attention::StoreHashMismatch.into(),
+                        );
+                    }
+                    ws.stores = vec![mounted("deps", "vendor/deps", false)];
+                    let alone = advise_with_disk(&ws, false, false, None);
+                    let (hint, next) = advise_with_disk(&ws, false, false, Some(&warn));
+                    assert_eq!(next, alone.1, "{backend} {step:?} marked={marked}: {hint}");
+                    assert!(
+                        hint.starts_with(
+                            "Free disk space is getting low (18 GiB free, floor 24 GiB)."
+                        ),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.contains("`reef ws release idle1` frees it"),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.ends_with(&alone.0),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #653: a missing install beside a sole store mismatch does not
+    /// replace the move with the install's lead at `work`, nor add its
+    /// sentence after the mismatch's hint at `describe`.
+    #[test]
+    fn a_missing_install_does_not_replace_a_store_mismatchs_move() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("package-lock.json"), "{}").unwrap();
+        let missing = Some(reef_client::json::WorkspaceDisk {
+            tracked_bytes: 0,
+            build_bytes: 0,
+            unshared_bytes: Some(0),
+            files: 1,
+            measured_at: None,
+            incomplete: false,
+            largest: Vec::new(),
+            missing_dependencies: vec![".".into()],
+        });
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.path = temp.path().display().to_string();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            ws.disk = missing.clone();
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?}: {hint}"
+            );
+            assert!(
+                hint.starts_with("The lockfile no longer matches mounted store deps;"),
+                "{step:?}: {hint}"
+            );
+            assert!(
+                !hint.contains("package-lock.json") && !hint.contains("npm"),
+                "{step:?}: {hint}"
+            );
+        }
+    }
+
+    /// #653 review: a `store-hash-mismatch` mark with every store verified
+    /// is not a sole store mismatch, so a `low` disk does not hide
+    /// `ws inspect`.
+    #[test]
+    fn a_verified_mark_keeps_ws_inspect_before_a_low_disk() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let inspect = ["reef", "ws", "inspect", "0123456789abcdef"];
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", true)];
+            let (hint, next) = advise_with_disk(&ws, false, false, Some(&low_disk(Some("idle1"))));
+            assert_eq!(next, inspect, "{step:?}: {hint}");
+            assert_eq!(
+                hint, "It needs attention; inspect it before going on.",
+                "{step:?}"
+            );
+        }
+    }
+
+    /// #653 review: at `resolve` and `ask` a sole store mismatch still
+    /// yields to the conflict advice (#634), so a `low` disk keeps its own
+    /// advice without the mismatch sentence, as main gives it.
+    #[test]
+    fn a_low_disk_leaves_resolve_and_ask_as_main_does() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let disk = low_disk(Some("idle1"));
+        for step in [Step::Resolve, Step::Ask] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            let (hint, next) = advise_with_disk(&ws, false, false, Some(&disk));
+            assert_eq!(next, ["reef", "ws", "release", "idle1"], "{step:?}: {hint}");
+            assert!(
+                hint.starts_with(
+                    "The disk is nearly full (18 GiB free, floor 24 GiB): new workspaces are refused."
+                ),
+                "{step:?}: {hint}"
+            );
+            assert!(!hint.contains("no longer matches"), "{step:?}: {hint}");
+            assert!(!hint.contains("space is freed"), "{step:?}: {hint}");
+        }
+    }
+
+    /// #653 review: a `warn` disk's sentence and idle release prefix a sole
+    /// store mismatch's move at `await_help`, at the `dependency` step and
+    /// while behind trunk, through the early return before those arms.
+    #[test]
+    fn a_warn_disk_prefixes_a_store_mismatch_before_early_return_arms() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let warn = DiskStatus {
+            level: "warn".into(),
+            reasons: vec!["free_near_floor".into()],
+            ..low_disk(Some("idle1"))
+        };
+        let cases: [(Step, State, Option<u32>); 3] = [
+            (Step::AwaitHelp, State::Proposed, None),
+            (Step::Dependency, State::Draft, None),
+            (Step::Work, State::Draft, Some(4)),
+        ];
+        for (step, state, behind) in cases {
+            let mut ws = stepped(step, state, false);
+            ws.commit_id = "c0ffee".into();
+            ws.behind_trunk = behind;
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            let alone = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                alone.1,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?} behind={behind:?}: {}",
+                alone.0
+            );
+            let (hint, next) = advise_with_disk(&ws, false, false, Some(&warn));
+            assert_eq!(next, alone.1, "{step:?} behind={behind:?}: {hint}");
+            assert_eq!(
+                hint,
+                format!(
+                    "Free disk space is getting low (18 GiB free, floor 24 GiB). The largest idle workspace is idle1 (bot, 5.0 GiB); `reef ws release idle1` frees it. {}",
+                    alone.0
+                ),
+                "{step:?} behind={behind:?}"
             );
         }
     }
