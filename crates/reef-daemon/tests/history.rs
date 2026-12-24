@@ -432,6 +432,7 @@ async fn fetched_and_registered_commits_are_dated_by_their_commits() {
     let day = 24 * 60 * 60;
     let old_at = now - 200 * day;
     let recent_at = now - 10 * day;
+    let future_at = now + day;
     for (file, at) in [("old.txt", old_at), ("recent.txt", recent_at)] {
         std::fs::write(root.join(file), format!("{file}\n")).unwrap();
         git_in_at(&root, &["add", "-A"], at);
@@ -471,25 +472,50 @@ async fn fetched_and_registered_commits_are_dated_by_their_commits() {
     for (file, at) in [
         ("fetched-old.txt", old_at),
         ("fetched-recent.txt", recent_at),
+        ("fetched-future.txt", future_at),
     ] {
         std::fs::write(other.join(file), format!("{file}\n")).unwrap();
         git_in_at(&other, &["add", "-A"], at);
         git_in_at(&other, &["commit", "--quiet", "-m", file], at);
     }
     git_in(&other, &["push", "--quiet", "origin", "main"]);
-    fx.as_agent("bot-fetch")
+    let fetched = fx
+        .as_agent("bot-fetch")
         .fetch_git_remote(FetchGitRemoteRequest {
             repo: fx.repo.clone(),
             ..FetchGitRemoteRequest::default()
         })
         .await
         .unwrap();
+    let fetch_at = fetched
+        .operation
+        .expect("a fetch operation")
+        .ended_at
+        .expect("an end time");
     let recent = fx
         .wait_for(by_path("fetched-recent.txt"), |a| !a.changes.is_empty())
         .await;
     dated(&recent, recent_at);
     let old = fx.query(by_path("fetched-old.txt")).await.unwrap();
     assert!(old.changes.is_empty(), "{old:#?}");
+    // A future commit's touches are not computed until its date, so find it
+    // without a path filter.
+    let future = fx
+        .wait_for(QueryChangesRequest::default(), |a| {
+            a.changes.iter().any(|c| c.subject == "fetched-future.txt")
+        })
+        .await;
+    let change = future
+        .changes
+        .iter()
+        .find(|c| c.subject == "fetched-future.txt")
+        .unwrap();
+    assert!(!change.activity.is_empty(), "{future:#?}");
+    let first_at = change.activity[0].first_at.unwrap();
+    assert_eq!(
+        first_at.seconds, fetch_at.seconds,
+        "a future commit is dated at the fetch: {future:#?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -309,8 +309,8 @@ fn apply(
             let mut written_at = at;
             if brings_in && effect_kind == ChangeEffectKind::Created {
                 // Commits an operation brings in from outside Reef are dated
-                // by their own commit time, and those older than the
-                // retention are left out.
+                // by their own commit time, never after the operation's, and
+                // those older than the retention are left out.
                 let committed = read
                     .states
                     .get(&effect.change_id)
@@ -318,7 +318,7 @@ fn apply(
                 if committed < retention_cutoff {
                     continue;
                 }
-                written_at = committed;
+                written_at = committed.min(at);
             }
             let row = match store::change_row(tx, &effect.change_id)? {
                 Some(row) => row,
