@@ -4041,6 +4041,63 @@ async fn here_accepts_a_cargo_target_dir_inside_the_workspace() {
     assert_eq!(value["next"], baseline["next"], "{value}");
 }
 
+/// #559: `reef here` warns for a shared cargo build directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_warns_when_cargo_build_dir_is_outside_the_workspace() {
+    let (daemon, repo) = with_repo().await;
+    let created = create(&daemon, &repo).await;
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let baseline = json(&run(reef_at(&daemon, &path), &["here", "-o", "json"]).await);
+
+    let shared = new_dir(&daemon, "shared-cargo-build");
+    let mut command = reef_at(&daemon, &path);
+    command.env("CARGO_BUILD_BUILD_DIR", &shared);
+    let value = json(&run(command, &["here", "-o", "json"]).await);
+    let hint = value["hint"].as_str().unwrap();
+    assert!(hint.contains("build directory"), "{value}");
+    assert!(hint.contains("CARGO_BUILD_BUILD_DIR"), "{value}");
+    assert!(hint.contains(shared.to_str().unwrap()), "{value}");
+    assert!(
+        hint.contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{value}"
+    );
+    assert_eq!(value["next"], baseline["next"], "{value}");
+}
+
+/// #559: `reef here` reads `.cargo/config.toml` from the directory it runs
+/// in when that directory is inside the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_searches_cargo_config_from_the_current_directory() {
+    let (daemon, repo) = with_repo().await;
+    let created = create(&daemon, &repo).await;
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let shared = new_dir(&daemon, "config-shared-cargo-target");
+    let sub = path.join("sub");
+    std::fs::create_dir_all(sub.join(".cargo")).unwrap();
+    std::fs::write(
+        sub.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"{}\"\n", shared.display()),
+    )
+    .unwrap();
+
+    let root = json(&run(reef_at(&daemon, &path), &["here", "-o", "json"]).await);
+    assert!(
+        !root["hint"]
+            .as_str()
+            .unwrap()
+            .contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{root}"
+    );
+    let value = json(&run(reef_at(&daemon, &sub), &["here", "-o", "json"]).await);
+    let hint = value["hint"].as_str().unwrap();
+    assert!(hint.contains(shared.to_str().unwrap()), "{value}");
+    assert!(
+        hint.contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{value}"
+    );
+    assert_eq!(value["next"], root["next"], "{value}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn here_by_path() {
     let (daemon, repo) = with_repo().await;
