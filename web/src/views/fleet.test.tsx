@@ -5,6 +5,7 @@ import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   Attention,
+  BaseMoveSchema,
   DiskLevel,
   DiskStatusSchema,
   DiskVolumeSchema,
@@ -353,6 +354,70 @@ describe("Fleet", () => {
     await flush();
     const unsafe = screen.getByRole("complementary", { name: "Selection" }).textContent;
     expect(unsafe).toContain("--source --onto <destination>");
+    expect(unsafe).not.toContain("$(");
+  });
+
+  it("says who moved a workspace's base and how to see it (#530)", async () => {
+    const daemon = withTwo();
+    const first = daemon.workspaces[0];
+    if (!first) throw new Error("no workspace");
+    const op = "a".repeat(32);
+    const below = "b".repeat(32);
+    const from = "d".repeat(64);
+    first.baseMove = create(BaseMoveSchema, {
+      byWorkspaceId: "w1000000",
+      byOwner: "bob@host",
+      kind: OperationKind.ABANDON,
+      operationId: op,
+      belowChangeId: below,
+      fromCommitId: from,
+      toCommitId: "e".repeat(64),
+      moves: 1,
+      firstAt: timestampFromMs(T),
+      lastAt: timestampFromMs(T),
+    });
+    setup(daemon, { query: `workspace=${first.id}` });
+    await flush();
+    await flush();
+    const pane = screen.getByRole("complementary", { name: "Selection" });
+    expect(pane.textContent).toContain(
+      "Workspace w1000000 (bob@host) moved this change once since",
+    );
+    expect(pane.textContent).toContain(
+      `(last: abandon of change ${reverseHex(below).slice(0, 12)}, op ${op.slice(0, 12)}); see what changed under you:`,
+    );
+    expect(within(pane).getByRole("link", { name: "w1000000" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/workspaces?workspace=w1000000`,
+    );
+    expect(
+      within(pane)
+        .getByRole("link", { name: reverseHex(below).slice(0, 12) })
+        .getAttribute("href"),
+    ).toBe(`/repos/${REPO}/smartlog?change=${reverseHex(below)}`);
+    expect(
+      within(pane).getByRole("link", { name: op.slice(0, 12) }).getAttribute("href"),
+    ).toBe(`/repos/${REPO}/activity?op=${op}`);
+    expect(pane.textContent).toContain(`reef diff --from ${from.slice(0, 12)} --summary`);
+
+    cleanup();
+    first.baseMove.moves = 3;
+    first.baseMove.byWorkspaceId = "";
+    first.baseMove.byOwner = "eve\u202e@host";
+    setup(daemon, { query: `workspace=${first.id}` });
+    await flush();
+    await flush();
+    const outside = screen.getByRole("complementary", { name: "Selection" });
+    expect(outside.textContent).toContain(
+      "A write outside a workspace (eve⟨U+202E⟩@host) moved this change 3 times since",
+    );
+
+    cleanup();
+    first.baseMove.fromCommitId = "$(touch${IFS}/tmp/pwned)";
+    setup(daemon, { query: `workspace=${first.id}` });
+    await flush();
+    await flush();
+    const unsafe = screen.getByRole("complementary", { name: "Selection" }).textContent;
+    expect(unsafe).toContain("reef diff --from <commit> --summary");
     expect(unsafe).not.toContain("$(");
   });
 
