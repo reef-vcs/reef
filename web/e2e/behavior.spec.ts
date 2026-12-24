@@ -261,6 +261,9 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
     await page.setViewportSize({ width, height: height + 400 });
     const where = `${scheme}-${String(width)}`;
     const drawn = await shot();
+    // The same DOM change a minute tick makes when the evidence is at least a
+    // minute old: the shot comparison must not depend on the relative time.
+    await row.locator("time").evaluate((t) => (t.textContent = "59 min ago"));
     await names.evaluate((list) => (list.style.visibility = "hidden"));
     const hidden = await shot();
     await names.evaluate((list) => (list.style.visibility = ""));
