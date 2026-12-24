@@ -365,6 +365,86 @@ mod tests {
     }
 
     #[test]
+    fn a_divergent_change_prefix_is_refused_as_divergent() {
+        let named = "ab".repeat(20);
+        let detail = |reason_name: &str, metadata: &[(&str, &str)]| {
+            let detail = reef_api::v1::ErrorDetail {
+                kind: reef_client::error::proto_kind(reef_error::ErrorKind::InvalidArgument).into(),
+                reason: reason_name.to_owned(),
+                chain: vec!["refused".to_owned()],
+                hint: String::new(),
+                next: Vec::new(),
+                metadata: metadata
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            };
+            CliError::Daemon(reef_client::ClientError::from(reef_api::error::status(
+                reef_client::error::code_of(reef_error::ErrorKind::InvalidArgument),
+                "refused".to_owned(),
+                &detail,
+            )))
+        };
+        let error = prefix_refusal(
+            Err(detail(reason::AMBIGUOUS_REVISION, &[])),
+            "kpqx",
+            &named,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(error.to_string(), divergent("kpqx", &named));
+        assert!(error.to_string().contains("divergent change"));
+
+        let second = "ef".repeat(20);
+        let commits = format!("{},{}", "cd".repeat(20), second);
+        let offset = [("commit_ids", commits.as_str())];
+        let refused = prefix_refusal(
+            Err(detail(reason::AMBIGUOUS_REVISION, &offset)),
+            "kpqx/1",
+            &named,
+            Some(1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            refused.to_string(),
+            ambiguous("kpqx/1", &named, &second, true)
+        );
+        assert!(
+            prefix_refusal(
+                Err(detail(reason::AMBIGUOUS_REVISION, &offset)),
+                "kpqx/1",
+                &second,
+                Some(1),
+                true,
+            )
+            .is_none()
+        );
+
+        let several_error = prefix_refusal(
+            Err(detail(reason::AMBIGUOUS_ID_PREFIX, &[])),
+            "kpqx",
+            &named,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(several_error.to_string(), several("kpqx", &named, true));
+        assert!(
+            prefix_refusal(
+                Err(detail(reason::REVISION_NOT_FOUND, &[])),
+                "trunk",
+                &named,
+                None,
+                true,
+            )
+            .is_none(),
+            "other daemon errors still pass, unchanged before this PR"
+        );
+    }
+
+    #[test]
     fn only_a_full_id_is_sent_unresolved() {
         assert!(is_full_id(&"ab".repeat(20)));
         assert!(is_full_id(&"0f".repeat(32)));
