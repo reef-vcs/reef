@@ -333,6 +333,11 @@ async fn imports_credit_no_agent() {
     let root = daemon.tmp.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root, &[("README.md", "# fixture\n")]);
+    // `init_repo`'s commit is dated 2023, outside the history retention; a
+    // fresh commit keeps registration's imported change inside it.
+    std::fs::write(root.join("README.md"), "# fixture, edited\n").unwrap();
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "--quiet", "-m", "fresh readme"]);
     let registered = daemon
         .client
         .clone()
