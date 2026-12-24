@@ -4723,6 +4723,42 @@ async fn abandon_prints_the_workspaces_it_moved() {
     assert!(moved[0]["from_commit_id"].is_string(), "{value}");
 }
 
+/// #531: `reef describe` names the workspaces it moved, in text and JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_prints_the_workspaces_it_moved() {
+    let (daemon, repo) = with_repo().await;
+    let (w1, _, _, w2_id) = moved_workspaces(&daemon, &repo).await;
+    let output = run(
+        reef_at(&daemon, &w1),
+        &["-o", "text", "describe", "-m", "described again"],
+    )
+    .await;
+    output.clone().assert().success();
+    let text = stderr(&output);
+    assert!(text.contains("moved workspace"), "{text}");
+    assert!(
+        text.contains(&w2_id.chars().take(12).collect::<String>()),
+        "{text}"
+    );
+    assert!(text.contains("bob@host"), "{text}");
+    assert!(text.contains(" from ") && text.contains(" to "), "{text}");
+    // The JSON carries them too.
+    let (daemon, repo) = with_repo().await;
+    let (w1, _, _, w2_id) = moved_workspaces(&daemon, &repo).await;
+    let value = json(
+        &run(
+            reef_at(&daemon, &w1),
+            &["-o", "json", "describe", "-m", "described again"],
+        )
+        .await,
+    );
+    let moved = value["moved_workspaces"].as_array().unwrap();
+    assert_eq!(moved.len(), 1, "{value}");
+    assert_eq!(moved[0]["id"], w2_id.as_str(), "{value}");
+    assert_eq!(moved[0]["owner"], "bob@host");
+    assert!(moved[0]["from_commit_id"].is_string(), "{value}");
+}
+
 /// #424: `reef here` in the writer names who is built on its change, before
 /// any edit.
 #[tokio::test(flavor = "multi_thread")]
