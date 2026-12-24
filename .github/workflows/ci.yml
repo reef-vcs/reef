@@ -453,28 +453,13 @@ jobs:
           cargo nextest run -p reef-daemon --features privileged-tests --no-run
           cargo build -p reef-vcs --bin reef
           cargo nextest run -p reef-vcs --test cli --no-run
-      # With fuse-overlayfs installed, `auto` picks it, so these daemon tests also run on overlay
-      # workspaces. Unfiltered on main and on a manual run: every daemon test. A pull request runs
-      # the unit tests and the binaries whose subject is a workspace's files (materializing,
-      # snapshots and their watchers, stores, file reads and writes, leases' final snapshots, GC,
-      # backups, restarts); the others (API pages, policy, evidence, landing, subscriptions and the
-      # like) passed through the same daemon on the `check` job's backend, and took about 12 of this
-      # step's 26 minutes. To run them all
-      # on a branch, start the workflow by hand: `gh workflow run ci.yml --ref <branch>`.
-      - name: Daemon tests on fuse-overlayfs (unprivileged)
-        env:
-          FILTER: ${{ github.event_name == 'pull_request' && 'kind(lib) | binary(/^(backend_conformance|base_cache|backup|disk|disk_full|files|gc|hostile_repo|inotify_instances|integration|leases|narrowed|overlay_restart|reads|snapshots|status_index|stores|watchman|workspace_root|workspaces|writes)$/)' || 'all()' }}
-        run: cargo nextest run -p reef-daemon --features privileged-tests -E "$FILTER"
-      - name: Flaky tests (fuse-overlayfs)
-        if: always()
-        run: python3 scripts/ci-flaky-tests.py fuse-overlayfs
       # `reef here`'s overlay advice end to end (#684): a store mismatch's hint names the move while
       # `next` stays the step's (#646, #658), and a low disk comes first (#653). `auto` picks
       # fuse-overlayfs here, and REEF_TEST_EXPECT_OVERLAY fails a test whose workspace is on another
       # backend. A missing or blocked store's build-then-mount advice runs too. #652's grace test pins
       # the copy backend, so it does not run here. Kernel overlay gives the same advice, so not as root.
+      # It runs before the full daemon tests, which can leave the runner at FUSE's `mount_max` (#690).
       - name: reef here on fuse-overlayfs (unprivileged)
-        if: always()
         env:
           REEF_TEST_EXPECT_OVERLAY: "1"
         run: |
@@ -484,6 +469,26 @@ jobs:
       - name: Flaky tests (reef here on fuse-overlayfs)
         if: always()
         run: python3 scripts/ci-flaky-tests.py "reef here on fuse-overlayfs"
+      # With fuse-overlayfs installed, `auto` picks it, so these daemon tests also run on overlay
+      # workspaces. Unfiltered on main and on a manual run: every daemon test. A pull request runs
+      # the unit tests and the binaries whose subject is a workspace's files (materializing,
+      # snapshots and their watchers, stores, file reads and writes, leases' final snapshots, GC,
+      # backups, restarts); the others (API pages, policy, evidence, landing, subscriptions and the
+      # like) passed through the same daemon on the `check` job's backend, and took about 12 of this
+      # step's 26 minutes. To run them all
+      # on a branch, start the workflow by hand: `gh workflow run ci.yml --ref <branch>`.
+      - name: Daemon tests on fuse-overlayfs (unprivileged)
+        if: ${{ !cancelled() }}
+        env:
+          FILTER: ${{ github.event_name == 'pull_request' && 'kind(lib) | binary(/^(backend_conformance|base_cache|backup|disk|disk_full|files|gc|hostile_repo|inotify_instances|integration|leases|narrowed|overlay_restart|reads|snapshots|status_index|stores|watchman|workspace_root|workspaces|writes)$/)' || 'all()' }}
+        run: cargo nextest run -p reef-daemon --features privileged-tests -E "$FILTER"
+      - name: Flaky tests (fuse-overlayfs)
+        if: always()
+        run: python3 scripts/ci-flaky-tests.py fuse-overlayfs
+      - name: FUSE mounts left by the daemon tests (#690)
+        if: always()
+        run: |
+          echo "FUSE mounts left: $(grep -c ' fuse.fuse-overlayfs ' /proc/self/mounts || true)"
       # The runner's disk is ext4, which cannot reflink, so the reflink backend (R1.10) runs on
       # loop-mounted btrfs and XFS images. Mounting needs root; the tests do not. Both run even
       # if the first fails.
