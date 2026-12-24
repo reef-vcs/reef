@@ -25,6 +25,7 @@
 
 use std::io::{self, IsTerminal as _};
 use std::os::unix::process::ExitStatusExt as _;
+use std::path::Path;
 use std::process::{ExitCode, ExitStatus};
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,6 +207,20 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<ExitCo
         ),
         None => create(ctx, global, &args).await?,
     };
+    if !super::remote_mode() {
+        let env = |name: &str| {
+            args.env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok())
+        };
+        let cwd = Path::new(&ws.path);
+        if let Some(sentence) = super::cargo_target::warning_in(cwd, cwd, env) {
+            ctx.out.note(&format!("reef: {sentence}"));
+        }
+    }
     // The workspace exists from here on: a failure before the command runs
     // still releases it (or, with `--keep`, snapshots it).
     let (heartbeater, mut signals) = match prepare(ctx, &ws) {

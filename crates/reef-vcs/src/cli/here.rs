@@ -165,7 +165,12 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<(), Cl
                 .call(ctx.client.list_pushes(&ws.repo_id))
                 .await
                 .unwrap_or_default();
-            let mut here = inside(&ws, from_env.is_some(), held, disk.as_ref());
+            let target_warning = if super::remote_mode() {
+                None
+            } else {
+                super::cargo_target::warning(Path::new(&ws.path))
+            };
+            let mut here = inside(&ws, from_env.is_some(), held, disk.as_ref(), target_warning);
             here.push = PushAttention::first(&pushes);
             ctx.out.object_with(&here, BriefInside::from)
         }
@@ -181,7 +186,14 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<(), Cl
 /// `held` when a `ws provider` holder holds it: both release it
 /// themselves. `disk` is the machine's disk status, shown (with the
 /// workspace's own figure) only when its level is not `ok` (#272).
-fn inside(ws: &v1::Workspace, in_run: bool, held: bool, disk: Option<&DiskStatus>) -> Inside {
+/// `target_warning` is the cargo shared-target-dir sentence, if any (#559).
+fn inside(
+    ws: &v1::Workspace,
+    in_run: bool,
+    held: bool,
+    disk: Option<&DiskStatus>,
+    target_warning: Option<String>,
+) -> Inside {
     let mut workspace = Workspace::from(ws);
     let disk = disk.filter(|disk| disk.level != "ok").cloned();
     let (mut hint, next) = advise_with_disk(&workspace, in_run, held, disk.as_ref());
@@ -214,6 +226,10 @@ fn inside(ws: &v1::Workspace, in_run: bool, held: bool, disk: Option<&DiskStatus
     ) {
         hint.push(' ');
         hint.push_str(&built_on);
+    }
+    if let Some(target) = target_warning {
+        hint.push(' ');
+        hint.push_str(&target);
     }
     if disk.is_none() {
         workspace.disk = None;
@@ -2231,7 +2247,7 @@ mod tests {
             state: v1::LeaseState::Active.into(),
             ..v1::Lease::default()
         });
-        let quiet = inside(&v1_ws, false, false, Some(&ok));
+        let quiet = inside(&v1_ws, false, false, Some(&ok), None);
         let json = serde_json::to_value(&quiet).unwrap();
         assert!(
             json.get("disk").is_none() && json.get("disk_status").is_none(),
@@ -2251,7 +2267,7 @@ mod tests {
         divergent.divergent = true;
         let (hint, _) = advise_with_disk(&divergent, false, false, Some(&low_disk(None)));
         assert!(hint.contains("divergent"), "{hint}");
-        let loud = inside(&v1_ws, false, false, Some(&low_disk(None)));
+        let loud = inside(&v1_ws, false, false, Some(&low_disk(None)), None);
         let json = serde_json::to_value(&loud).unwrap();
         assert_eq!(json["disk_status"]["level"], "low", "{json}");
         assert!(json.get("disk").is_some(), "{json}");
@@ -2271,7 +2287,7 @@ mod tests {
             }),
             ..v1::Workspace::default()
         };
-        let held = serde_json::to_value(inside(&ws, false, true, None)).unwrap();
+        let held = serde_json::to_value(inside(&ws, false, true, None, None)).unwrap();
         assert_eq!(held["held"], true, "{held}");
         assert_eq!(held["next"], serde_json::json!([]), "{held}");
         assert!(
@@ -2281,7 +2297,7 @@ mod tests {
                 .contains("program that created"),
             "{held}"
         );
-        let free = serde_json::to_value(inside(&ws, false, false, None)).unwrap();
+        let free = serde_json::to_value(inside(&ws, false, false, None, None)).unwrap();
         assert_eq!(
             free["next"],
             serde_json::json!(["reef", "ws", "release", "0123456789abcdef"]),
@@ -2306,7 +2322,13 @@ mod tests {
             attention: attention.into(),
             ..v1::Workspace::default()
         };
-        let lagging = inside(&marked(v1::Attention::WatchFailed), false, false, None);
+        let lagging = inside(
+            &marked(v1::Attention::WatchFailed),
+            false,
+            false,
+            None,
+            None,
+        );
         assert_eq!(lagging.next, ["reef", "describe", "-m"]);
         assert!(
             lagging.hint.starts_with("3 files changed")
@@ -2315,7 +2337,13 @@ mod tests {
             "{}",
             lagging.hint
         );
-        let blocked = inside(&marked(v1::Attention::UpperMissing), false, false, None);
+        let blocked = inside(
+            &marked(v1::Attention::UpperMissing),
+            false,
+            false,
+            None,
+            None,
+        );
         assert_eq!(blocked.next, ["reef", "ws", "inspect", "0123456789abcdef"]);
         assert!(!blocked.hint.contains("fallback"), "{}", blocked.hint);
         // One that cannot be worked in is not told to snapshot.
@@ -2324,7 +2352,7 @@ mod tests {
         let mut releasing = marked(v1::Attention::WatchFailed);
         releasing.state = v1::WorkspaceState::Releasing.into();
         for ws in [expired, releasing] {
-            let gone = inside(&ws, false, false, None);
+            let gone = inside(&ws, false, false, None, None);
             assert!(!gone.hint.contains("fallback"), "{}", gone.hint);
         }
     }

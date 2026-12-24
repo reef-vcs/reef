@@ -18,6 +18,7 @@ pub(crate) mod ambient;
 pub(crate) mod ask;
 mod autostart;
 mod backup;
+mod cargo_target;
 pub(crate) mod changes;
 pub(crate) mod comment;
 mod config;

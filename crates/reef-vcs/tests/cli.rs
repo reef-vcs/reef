@@ -2915,6 +2915,74 @@ async fn ws_run_names_each_stores_own_build() {
     }
 }
 
+/// #559: `reef ws run` notes a cargo target directory outside the
+/// workspace on stderr, before the command starts, on create and attach.
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_run_warns_when_cargo_target_dir_is_outside_the_workspace() {
+    let (daemon, repo) = with_repo().await;
+    let shared = new_dir(&daemon, "shared-cargo-target");
+    let anchor = "docs/disk.md#one-target-directory-per-workspace";
+
+    let mut command = reef(&daemon);
+    command.env("CARGO_TARGET_DIR", &shared);
+    let output = run(command, &["ws", "run", "--repo", &repo.id, "--", "true"]).await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(
+        note.contains(&format!(
+            "reef: Cargo's target directory {}",
+            shared.display()
+        )),
+        "{note}"
+    );
+    assert!(note.contains(anchor), "{note}");
+
+    let created = create(&daemon, &repo).await;
+    let id = created["id"].as_str().unwrap();
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+
+    let mut command = reef(&daemon);
+    command.env("CARGO_TARGET_DIR", &shared);
+    let output = run(
+        command,
+        &["ws", "run", "--workspace", id, "--keep", "--", "true"],
+    )
+    .await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(note.contains(anchor), "{note}");
+
+    let mut command = reef(&daemon);
+    command.env("CARGO_TARGET_DIR", path.join("target"));
+    let output = run(
+        command,
+        &["ws", "run", "--workspace", id, "--keep", "--", "true"],
+    )
+    .await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(!note.contains(anchor), "{note}");
+
+    let env_arg = format!("--env=CARGO_TARGET_DIR={}", shared.display());
+    let output = run(
+        reef(&daemon),
+        &[
+            "ws",
+            "run",
+            "--workspace",
+            id,
+            "--keep",
+            &env_arg,
+            "--",
+            "true",
+        ],
+    )
+    .await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(note.contains(anchor), "{note}");
+}
+
 /// `reef` against `daemon`, run from `dir`.
 fn reef_at(daemon: &TestDaemon, dir: &Path) -> Command {
     let mut command = reef(daemon);

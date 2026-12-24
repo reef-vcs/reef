@@ -65,3 +65,9 @@ This ADR records how that cost is measured, and the designs four follow-on ticke
 - Each follow-on has a baseline to beat and a gate it turns on: #271 G5 to G8, #272 G1, G2 and G4, #273 G3, #274 builds on #272's figures and #273's declarations.
 - Cargo's checksum-based freshness, once stable, would remove the sibling hazard; it is the thing to revisit.
 - The executor's sandbox does not get the jobserver yet, and Linux gets no cgroup enforcement: both are follow-ups.
+
+## Amendment, 2026-12-24 (#559): `reef here` and `reef ws run` warn on a shared target directory
+
+Decision 5 stands. Its rule is no longer prose only: `reef here` and `reef ws run` now warn when cargo's target directory resolves outside the workspace. Reef resolves it in cargo's order: `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR` (relative to the directory cargo runs in: `reef here`'s current directory, or the workspace for `reef ws run`); else `build.target-dir` in the nearest `.cargo/config.toml` (or legacy `.cargo/config`) from the workspace root up to `/`, relative to the parent of that `.cargo` directory; else `$CARGO_HOME/config.toml` (default `~/.cargo`), relative to `$CARGO_HOME`'s parent. A directory inside the workspace, an unreadable or invalid config, or remote mode (where the workspace path is not on this machine) gives no warning.
+
+`reef here` appends one sentence to its hint, naming the directory and `docs/disk.md#one-target-directory-per-workspace` and saying other workspaces' builds there can make this workspace's tests pass or fail wrongly; its `next` is unchanged. `reef ws run` prints the same sentence as a `reef:` note on stderr before the command starts, on both the create and the attach path.
