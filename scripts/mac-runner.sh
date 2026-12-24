@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Installs or removes the self-hosted macOS runner that CI's macOS legs use when the repository
-# variable MACOS_RUNNER is `self-hosted` (see the `plan` job in .github/workflows/ci.yml), and that
-# release.yml's macOS arm64 jobs use when RELEASE_MACOS_RUNNER is `self-hosted`.
+# variable MACOS_RUNNER is `self-hosted` (see the `plan` job in .github/workflows/ci.yml).
 #
 #   sudo scripts/mac-runner.sh install [TOKEN]   TOKEN from: gh api -X POST repos/reef-vcs/reef/actions/runners/registration-token --jq .token
 #   sudo scripts/mac-runner.sh uninstall TOKEN   TOKEN from: gh api -X POST repos/reef-vcs/reef/actions/runners/remove-token --jq .token
@@ -13,11 +12,10 @@
 # and the job hook kills everything a job started once it ends. The repository is public. ci.yml
 # sends pull requests from forks, and Dependabot's, to GitHub's runners, and since a pull
 # request's workflow file comes from its own branch, the job hook (mac-runner-hook.sh) refuses
-# them here too, and refuses release.yml except on a tag push or manual run, sweeping target/ and
-# the tool cache before it. Root writes only outside reefci's home (the hooks, the sandbox
-# profile, the LaunchDaemon, the log), so a job cannot redirect those writes. Running `install`
-# again (no token needed once registered) updates all of those, stopping a job that is running;
-# the runner updates itself. `uninstall` keeps the user and its home (target/ and toolchains):
+# them here too. Root writes only outside reefci's home (the hooks, the sandbox profile, the
+# LaunchDaemon, the log), so a job cannot redirect those writes. Running `install` again (no
+# token needed once registered) updates all of those, stopping a job that is running; the
+# runner updates itself. `uninstall` keeps the user and its home (target/ and toolchains):
 # `sysadminctl -deleteUser reefci` and `dscl . delete /Groups/reefci` remove them.
 set -euo pipefail
 

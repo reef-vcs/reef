@@ -167,8 +167,7 @@ jobs:
   # other untracked file before the job), and rustup installs the toolchain in place of
   # setup-rust-toolchain, whose macOS step needs Homebrew's bash and whose Rust cache would only
   # restore main's build over a target/ that is already warm. The same goes for `python` and
-  # `typescript`. Its macOS is the Mac's, not 15's; release.yml builds the binaries on macos-15,
-  # or on this Mac when RELEASE_MACOS_RUNNER is `self-hosted`.
+  # `typescript`. Its macOS is the Mac's, not 15's; release.yml builds the binaries on macos-15.
   check:
     name: ${{ matrix.os }}
     needs: plan

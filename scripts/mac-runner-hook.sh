@@ -6,8 +6,7 @@
 # The runner runs a hook as `bash -e`, and a started hook that exits non-zero fails the job before
 # it runs: hence `set +e`, and only the event check below exits 1. The runner is persistent and
 # takes one job at a time, so everything of reefci's under _work and in its scratch directories is
-# a previous job's leftovers; target/ stays, warm, which is the point of the runner, except that a
-# release.yml job sweeps it and the tool cache first.
+# a previous job's leftovers; target/ stays, warm, which is the point of the runner.
 set +e
 
 repo=reef-vcs/reef
@@ -17,27 +16,11 @@ uid=$(id -u)
 min_free_gb=50
 
 if [[ $(basename "$0") == job-started.sh ]]; then
-    # ci.yml's `plan` job sends only these here, and release.yml only reaches the Mac when the
-    # operator sets RELEASE_MACOS_RUNNER; but a pull request's workflow file comes from its own
-    # branch, so a fork could name this runner's labels: the runner's side checks too.
+    # ci.yml's `plan` job sends only these here, but a pull request's workflow file comes from its
+    # own branch, so a fork could name this runner's labels: the runner's side checks too.
     allowed=false
     workflow_ok=false
-    case "${GITHUB_WORKFLOW_REF:-}" in
-        "$repo/.github/workflows/ci.yml@"*)
-            workflow_ok=true
-            ;;
-        "$repo/.github/workflows/release.yml@"*)
-            # A tag's release, or a manual run (a dry run); never a pull request.
-            case "${GITHUB_EVENT_NAME:-}" in
-                push)
-                    [[ ${GITHUB_REF:-} == refs/tags/v* ]] && workflow_ok=true
-                    ;;
-                workflow_dispatch)
-                    workflow_ok=true
-                    ;;
-            esac
-            ;;
-    esac
+    [[ ${GITHUB_WORKFLOW_REF:-} == "$repo/.github/workflows/ci.yml@"* ]] && workflow_ok=true
     case "${GITHUB_EVENT_NAME:-}" in
         push | workflow_dispatch)
             [[ ${GITHUB_REPOSITORY:-} == "$repo" ]] && allowed=true
@@ -50,7 +33,7 @@ if [[ $(basename "$0") == job-started.sh ]]; then
     esac
     [[ ${GITHUB_ACTOR:-} == "dependabot[bot]" ]] && allowed=false
     if [[ $allowed != true || $workflow_ok != true ]]; then
-        echo "::error::this runner takes $repo's ci.yml on pushes, manual runs and its own branches' pull requests, and release.yml on tag pushes and manual runs, not ${GITHUB_EVENT_NAME:-?} from ${head:-${GITHUB_REPOSITORY:-?}} by ${GITHUB_ACTOR:-?} (${GITHUB_WORKFLOW_REF:-?})"
+        echo "::error::this runner takes $repo's ci.yml on pushes, manual runs and its own branches' pull requests, not ${GITHUB_EVENT_NAME:-?} from ${head:-${GITHUB_REPOSITORY:-?}} by ${GITHUB_ACTOR:-?} (${GITHUB_WORKFLOW_REF:-?})"
         exit 1
     fi
 fi
@@ -114,10 +97,6 @@ if (( before < min_free_gb )); then
 fi
 
 if [[ $(basename "$0") == job-started.sh ]]; then
-    # A release builds from scratch: no target/ or setup-node tool cache a pull request left behind.
-    if [[ ${GITHUB_WORKFLOW_REF:-} == "$repo/.github/workflows/release.yml@"* ]]; then
-        sweep "$work"/*/*/target "$work/_tool"
-    fi
     # The sandbox's canary: a port it blocks that answers means the runner is running outside it.
     grep -o 'localhost:[0-9]*' "$(dirname "$0")/runner.sb" 2>/dev/null | cut -d: -f2 | while read -r port; do
         if /usr/bin/nc -z -G 1 127.0.0.1 "$port" >/dev/null 2>&1; then
