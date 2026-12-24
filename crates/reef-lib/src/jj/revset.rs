@@ -230,8 +230,20 @@ impl Destinations {
 
 /// Each side of each bookmark of `names` in `repo`'s view, local and on
 /// every remote but git's, with its label (`release`, `release@origin`),
-/// one per commit, in the order of `names`.
+/// one per commit, in the order of `names`. Undo protects what every remote
+/// holds (S-348); [`destination_head`] counts only `origin` (#564).
 pub(crate) fn destination_heads(repo: &ReadonlyRepo, names: &[String]) -> Vec<(String, CommitId)> {
+    destination_heads_on(repo, names, |remote| remote.as_str() != GIT_REMOTE)
+}
+
+/// Each side of each bookmark of `names` in `repo`'s view, local and on
+/// the remotes `wanted` accepts, with its label (`release`,
+/// `release@origin`), one per commit, in the order of `names`.
+fn destination_heads_on(
+    repo: &ReadonlyRepo,
+    names: &[String],
+    wanted: impl Fn(&RemoteName) -> bool,
+) -> Vec<(String, CommitId)> {
     let view = repo.view();
     let mut heads: Vec<(String, CommitId)> = Vec::new();
     for name in names {
@@ -240,7 +252,7 @@ pub(crate) fn destination_heads(repo: &ReadonlyRepo, names: &[String]) -> Vec<(S
             heads.push((name.clone(), id.clone()));
         }
         for (remote, _) in view.remote_views() {
-            if remote.as_str() == GIT_REMOTE {
+            if !wanted(remote) {
                 continue;
             }
             let target = &view
@@ -291,15 +303,19 @@ async fn holding(
 }
 
 /// The side of a landing destination `commit` is, or is an ancestor of, in
-/// `repo`'s view (#479): `release`, or `release@origin` for a remote's.
-/// A local bookmark `trunk()` picks is left to [`immutable_head`]'s own
-/// rule; a conflicted candidate it skips is not, nor a local bookmark
-/// whose remote side it fell back to.
+/// `repo`'s view (#479): `release`, or `release@origin` for `origin`'s.
+/// Another remote's bookmark of the same name, such as a fork's, is not a
+/// side (#564). A local bookmark `trunk()` picks is left to
+/// [`immutable_head`]'s own rule; a conflicted candidate it skips is not,
+/// nor a local bookmark whose remote side it fell back to.
 pub async fn destination_head(
     repo: &ReadonlyRepo,
     destinations: &Destinations,
     commit: &CommitIdHex,
 ) -> Result<Option<String>, RevisionError> {
+    if destinations.names().is_empty() {
+        return Ok(None);
+    }
     let trunk = present_candidates(repo)
         .find(|(_, _, target)| target.as_normal().is_some())
         .and_then(|(name, remote, _)| remote.is_none().then_some(name));
@@ -309,7 +325,8 @@ pub async fn destination_head(
         .filter(|name| trunk.as_ref() != Some(*name))
         .cloned()
         .collect();
-    holding(repo, &commit.to_id(), destination_heads(repo, &names)).await
+    let heads = destination_heads_on(repo, &names, |remote| remote.as_str() == DEFAULT_REMOTE);
+    holding(repo, &commit.to_id(), heads).await
 }
 
 /// What makes a commit immutable: the head of `immutable()` it is under.

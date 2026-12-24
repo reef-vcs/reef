@@ -63,9 +63,12 @@ impl AdviceCtx {
             return error;
         };
         let daemon = error.advice();
-        if daemon
-            .as_ref()
-            .is_some_and(|advice| !advice.next.is_empty())
+        // The `IMMUTABLE_REVISION` row rebuilds the daemon's `next` with the
+        // scope's `--repo`, so it runs from outside the checkout (#564).
+        if error.reason() != reason::IMMUTABLE_REVISION
+            && daemon
+                .as_ref()
+                .is_some_and(|advice| !advice.next.is_empty())
         {
             return CliError::Daemon(error);
         }
@@ -137,9 +140,30 @@ impl AdviceCtx {
                 ),
                 next: self.scoped(&["show", get("commit_id")]),
             },
-            reason::IMMUTABLE_REVISION => Advice::hint(
-                "Trunk and tags are immutable; describe or abandon a change on top of them.",
-            ),
+            reason::IMMUTABLE_REVISION => {
+                let head = get("head");
+                Advice {
+                    hint: or(
+                        daemon_hint,
+                        "Trunk and tags are immutable; describe or abandon a change on top of them.",
+                    ),
+                    next: if is_bookmark_head(head) {
+                        [
+                            "reef",
+                            "ws",
+                            "create",
+                            "--new-on",
+                            head,
+                            "--repo",
+                            self.scope.repo_id.as_str(),
+                        ]
+                        .map(str::to_owned)
+                        .to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }
             reason::HIDDEN_REVISION => Advice::hint(
                 "That commit was rewritten since it was read (a snapshot, or another write); name the change, or its current commit from `reef log`.",
             ),
@@ -445,6 +469,14 @@ fn or(hint: String, default: &str) -> String {
     } else {
         hint
     }
+}
+
+/// Whether an `IMMUTABLE_REVISION` `head` names a bookmark rather than a
+/// tag. A tag's `head` is `tag <name>` (the daemon's `ImmutableHead`
+/// display), and bookmarks have no whitespace; `tag v1` would be a broken
+/// revset in `next`.
+fn is_bookmark_head(head: &str) -> bool {
+    !head.is_empty() && !head.chars().any(char::is_whitespace)
 }
 
 fn short(id: &str) -> String {
@@ -761,12 +793,73 @@ mod tests {
             &[("commit_id", COMMIT), ("head", "release")],
             Some(landed.clone()),
         ));
-        assert_eq!(error.advice(), Some(landed.clone()));
+        let advice = error.advice().unwrap();
+        assert_eq!(advice.hint, landed.hint);
+        assert_eq!(
+            advice.next,
+            argv(&[
+                "reef", "ws", "create", "--new-on", "release", "--repo", REPO,
+            ])
+        );
         assert_eq!(error.metadata().get("head").unwrap(), "release");
-        crate::cli::Cli::try_parse_from(&landed.next).unwrap();
-        let trunk = refined(&ctx, reason::IMMUTABLE_REVISION, &[("commit_id", COMMIT)]);
+        crate::cli::Cli::try_parse_from(&advice.next).unwrap();
+        let trunk = ctx.refine(daemon_error(
+            ErrorKind::Conflict,
+            reason::IMMUTABLE_REVISION,
+            &[("commit_id", COMMIT)],
+            None,
+        ));
+        let trunk = trunk.advice().unwrap();
         assert!(trunk.hint.starts_with("Trunk and tags"), "{trunk:?}");
         assert_eq!(trunk.next, Vec::<String>::new());
+    }
+
+    /// #564: a refusal on a landing destination other than trunk keeps the
+    /// daemon's hint naming the destination, and its `next` carries `--repo`
+    /// so it runs from outside the checkout (#561).
+    #[test]
+    fn a_destination_refusal_names_the_destination_and_carries_the_repo() {
+        let ctx = ctx();
+        let error = ctx.refine(daemon_error(
+            ErrorKind::Conflict,
+            reason::IMMUTABLE_REVISION,
+            &[("commit_id", COMMIT), ("head", "release")],
+            Some(Advice::hint(
+                "That commit is already on release; it cannot move.",
+            )),
+        ));
+        let advice = error.advice().unwrap();
+        assert_eq!(
+            advice.hint,
+            "That commit is already on release; it cannot move."
+        );
+        assert_eq!(
+            advice.next,
+            argv(&[
+                "reef", "ws", "create", "--new-on", "release", "--repo", REPO,
+            ])
+        );
+    }
+
+    /// #564 review: a refusal under a tag has `head` `tag <name>`, which is
+    /// not a bookmark, so it gets no `next` rather than a broken revset.
+    #[test]
+    fn a_tag_refusal_gets_no_next() {
+        let ctx = ctx();
+        let error = ctx.refine(daemon_error(
+            ErrorKind::Conflict,
+            reason::IMMUTABLE_REVISION,
+            &[("commit_id", COMMIT), ("head", "tag v1")],
+            Some(Advice::hint(
+                "That commit is already on tag v1; it cannot move.",
+            )),
+        ));
+        let advice = error.advice().unwrap();
+        assert_eq!(
+            advice.hint,
+            "That commit is already on tag v1; it cannot move."
+        );
+        assert_eq!(advice.next, Vec::<String>::new());
     }
 
     /// R2.27 test 18: a page error, or a missing operation the command was
