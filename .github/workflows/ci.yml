@@ -447,10 +447,12 @@ jobs:
       # btrfs-progs and xfsprogs make the reflink tests' filesystems (R1.10).
       - run: sudo apt-get update && sudo apt-get install -y fuse-overlayfs btrfs-progs xfsprogs
       # `reef` too: R1.23's integration tests run it, and `-p reef-daemon` does not build it.
+      # And reef-vcs's `cli` tests, for `reef here` on fuse-overlayfs below.
       - name: Build the privileged tests
         run: |
           cargo nextest run -p reef-daemon --features privileged-tests --no-run
           cargo build -p reef-vcs --bin reef
+          cargo nextest run -p reef-vcs --test cli --no-run
       # With fuse-overlayfs installed, `auto` picks it, so these daemon tests also run on overlay
       # workspaces. Unfiltered on main and on a manual run: every daemon test. A pull request runs
       # the unit tests and the binaries whose subject is a workspace's files (materializing,
@@ -466,6 +468,18 @@ jobs:
       - name: Flaky tests (fuse-overlayfs)
         if: always()
         run: python3 scripts/ci-flaky-tests.py fuse-overlayfs
+      # `reef here`'s overlay advice end to end (#684): a store mismatch's hint names the move while
+      # `next` stays the step's (#646, #658), and a low disk comes first (#653). `auto` picks
+      # fuse-overlayfs here, and REEF_TEST_EXPECT_OVERLAY fails a test whose workspace is on another
+      # backend. A missing or blocked store's build-then-mount advice runs too. #652's grace test pins
+      # the copy backend, so it does not run here. Kernel overlay gives the same advice, so not as root.
+      - name: reef here on fuse-overlayfs (unprivileged)
+        env:
+          REEF_TEST_EXPECT_OVERLAY: "1"
+        run: cargo nextest run -p reef-vcs --test cli -E 'test(/^here_(advises_the_build_and_move_for_a_store_mismatch|follows_next_to_clean_for_two_mismatched_stores|puts_a_low_disk_before_a_store_mismatchs_move|names_a_missing_store_and_its_build|names_a_blocked_store_mount_instead_of_looping_to_the_move|blocked_unbuilt_beside_built_mounts_and_stops|blocked_unbuilt_store_advises_a_build_that_works_after_removal|unblocked_unbuilt_beside_blocked_built_follows_the_sentence)$/)'
+      - name: Flaky tests (reef here on fuse-overlayfs)
+        if: always()
+        run: python3 scripts/ci-flaky-tests.py "reef here on fuse-overlayfs"
       # The runner's disk is ext4, which cannot reflink, so the reflink backend (R1.10) runs on
       # loop-mounted btrfs and XFS images. Mounting needs root; the tests do not. Both run even
       # if the first fails.
