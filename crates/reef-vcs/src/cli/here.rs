@@ -927,9 +927,6 @@ fn store_mismatch_advice(
             )
         })
         .collect();
-    if mismatched.is_empty() {
-        return None;
-    }
     if lease_state == "in_grace" && !in_run {
         let (grace, renew) = grace_advice(ws);
         return Some((
