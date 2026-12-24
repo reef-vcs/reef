@@ -129,12 +129,19 @@ fn cmd_args(argv: &[String]) -> Vec<&str> {
     argv.iter().map(String::as_str).collect()
 }
 
-/// Whether a `reef here` answer is on an overlay backend.
+/// Whether a `reef here` answer is on an overlay backend. With
+/// `REEF_TEST_EXPECT_OVERLAY` set (the overlayfs CI job), a workspace on
+/// another backend fails the test instead of taking its non-overlay path.
 fn is_overlay(here: &Value) -> bool {
-    matches!(
-        here["backend"].as_str(),
-        Some("overlayfs" | "fuse-overlayfs")
-    )
+    let backend = here["backend"].as_str().unwrap_or("<missing>");
+    let overlay = matches!(backend, "overlayfs" | "fuse-overlayfs");
+    if std::env::var_os("REEF_TEST_EXPECT_OVERLAY").is_some() {
+        assert!(
+            overlay,
+            "REEF_TEST_EXPECT_OVERLAY is set, but the workspace backend is {backend}: {here}"
+        );
+    }
+    overlay
 }
 
 /// Asserts the first `reef here` of a store-mismatch workspace names the
@@ -1636,11 +1643,18 @@ async fn here_names_a_missing_store_and_its_build() {
     let id = ws["id"].as_str().unwrap();
     let path = PathBuf::from(ws["path"].as_str().unwrap());
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let overlay = is_overlay(&here);
     let hint = here["hint"].as_str().unwrap();
     assert!(
         hint.contains("No build of store deps for this lockfile, so vendor/deps is not mounted"),
         "{hint}"
     );
+    if overlay {
+        assert!(
+            hint.contains("the move also deletes ignored files"),
+            "{hint}"
+        );
+    }
     let next: Vec<&str> = here["next"]
         .as_array()
         .unwrap()
@@ -1661,11 +1675,30 @@ async fn here_names_a_missing_store_and_its_build() {
     build.remove(0);
     json(&run(reef(&daemon), &build).await);
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
-    assert_eq!(
-        here["next"],
-        serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
-        "{here}"
-    );
+    if overlay {
+        assert_eq!(
+            here["next"],
+            serde_json::json!(["reef", "ws", "release", id]),
+            "{here}"
+        );
+        let hint = here["hint"].as_str().unwrap();
+        assert!(
+            hint.contains(&format!(
+                "`reef ws move {id} --change @` mounts it at vendor/deps."
+            )),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("the move also deletes ignored files"),
+            "{hint}"
+        );
+    } else {
+        assert_eq!(
+            here["next"],
+            serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
+            "{here}"
+        );
+    }
     let moved = json(&run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await);
     assert_eq!(moved["attention"], Value::Null, "{moved}");
 
@@ -1727,12 +1760,25 @@ async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
     };
 
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let overlay = is_overlay(&here);
     let hint = here["hint"].as_str().unwrap();
-    assert_eq!(
-        here["next"],
-        serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
-        "{here}"
-    );
+    if overlay {
+        assert_eq!(
+            here["next"],
+            serde_json::json!(["reef", "ws", "release", id]),
+            "{here}"
+        );
+        assert!(
+            hint.contains("the move also deletes ignored files"),
+            "{hint}"
+        );
+    } else {
+        assert_eq!(
+            here["next"],
+            serde_json::json!(["reef", "ws", "move", id, "--change", "@"]),
+            "{here}"
+        );
+    }
     assert!(
         hint.contains(&format!(
             "Store tools now has a build for this lockfile; `reef ws move {id} --change @` mounts it at local/tools."
@@ -1748,7 +1794,11 @@ async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
         .iter()
         .map(|word| word.as_str().unwrap().to_owned())
         .collect();
-    json(&run(reef(&daemon), &words(&next[1..])).await);
+    if overlay {
+        json(&run(reef(&daemon), &["ws", "move", id, "--change", "@"]).await);
+    } else {
+        json(&run(reef(&daemon), &words(&next[1..])).await);
+    }
 
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
     let hint = here["hint"].as_str().unwrap();
@@ -2071,13 +2121,22 @@ async fn here_blocked_unbuilt_store_advises_a_build_that_works_after_removal() {
     );
 
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let overlay = is_overlay(&here);
     let hint = here["hint"].as_str().unwrap();
     assert_eq!(
         here["next"],
         serde_json::json!(["reef", "ws", "release", id]),
         "{here}"
     );
-    assert!(hint.ends_with(&blocked), "{hint}");
+    if overlay {
+        let note = format!(
+            "On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+            here["backend"].as_str().unwrap()
+        );
+        assert!(hint.ends_with(&format!("{blocked} {note}")), "{hint}");
+    } else {
+        assert!(hint.ends_with(&blocked), "{hint}");
+    }
 
     let commands: Vec<&str> = hint
         .split('`')
@@ -2121,6 +2180,10 @@ async fn here_blocked_unbuilt_store_advises_a_build_that_works_after_removal() {
 /// `reef here` gives the step's own command instead of looping on a move
 /// the daemon refuses.
 #[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup and next-only loop on both backends"
+)]
 async fn here_blocked_unbuilt_beside_built_mounts_and_stops() {
     let (daemon, repo) = with_repo().await;
     let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"local/tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n";
@@ -2155,6 +2218,7 @@ async fn here_blocked_unbuilt_beside_built_mounts_and_stops() {
 
     let mut rounds = 0;
     let mut final_here = Value::Null;
+    let mut overlay = false;
     loop {
         rounds += 1;
         assert!(
@@ -2171,19 +2235,28 @@ async fn here_blocked_unbuilt_beside_built_mounts_and_stops() {
             .collect();
         let next_refs: Vec<&str> = next.iter().map(String::as_str).collect();
         if rounds == 1 {
-            assert_eq!(
-                next_refs,
-                [
-                    "reef",
-                    "ws",
-                    "move",
-                    id,
-                    "--change",
-                    "@",
-                    "--skip-missing-stores"
-                ],
-                "{here}"
-            );
+            if is_overlay(&here) {
+                overlay = true;
+                assert_eq!(next_refs, ["reef", "ws", "release", id], "{here}");
+                assert!(
+                    hint.contains("the move also deletes ignored files"),
+                    "{hint}"
+                );
+            } else {
+                assert_eq!(
+                    next_refs,
+                    [
+                        "reef",
+                        "ws",
+                        "move",
+                        id,
+                        "--change",
+                        "@",
+                        "--skip-missing-stores"
+                    ],
+                    "{here}"
+                );
+            }
             assert!(
                 hint.contains(&format!(
                     "Store tools now has a build for this lockfile; `reef ws move {id} --change @ --skip-missing-stores` mounts it at local/tools."
@@ -2191,6 +2264,17 @@ async fn here_blocked_unbuilt_beside_built_mounts_and_stops() {
                 "{hint}"
             );
             assert!(hint.contains(&blocked), "{hint}");
+            if overlay {
+                // The step's `next` releases; follow the move the hint names.
+                json(
+                    &run(
+                        reef_at(&daemon, &path),
+                        &["ws", "move", id, "--change", "@", "--skip-missing-stores"],
+                    )
+                    .await,
+                );
+                continue;
+            }
         }
         if next_refs == ["reef", "ws", "release", id] {
             final_here = here;
@@ -2293,13 +2377,22 @@ async fn here_unblocked_unbuilt_beside_blocked_built_follows_the_sentence() {
         repo.id
     );
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    let overlay = is_overlay(&here);
     let hint = here["hint"].as_str().unwrap();
     assert_eq!(
         here["next"],
         serde_json::json!(["reef", "ws", "release", id]),
         "{here}"
     );
-    assert!(hint.ends_with(&sentence), "{hint}");
+    if overlay {
+        let note = format!(
+            "On {}, the move also deletes ignored files (build output, .env): copy out what you need first.",
+            here["backend"].as_str().unwrap()
+        );
+        assert!(hint.ends_with(&format!("{sentence} {note}")), "{hint}");
+    } else {
+        assert!(hint.ends_with(&sentence), "{hint}");
+    }
 
     let commands: Vec<&str> = hint
         .split('`')
@@ -2824,10 +2917,30 @@ async fn here_puts_a_low_disk_before_a_store_mismatchs_move() {
     let alone = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
     assert_eq!(alone["attention"], "store-hash-mismatch", "{alone}");
     let alone_hint = alone["hint"].as_str().unwrap();
-    assert!(
-        alone_hint.starts_with("The lockfile no longer matches mounted store deps;"),
-        "{alone}"
-    );
+    if is_overlay(&alone) {
+        assert_eq!(
+            alone["next"],
+            serde_json::json!(["reef", "describe", "-m"]),
+            "{alone}"
+        );
+        let commit = alone["commit_id"].as_str().unwrap();
+        assert!(
+            alone_hint.contains(&format!(
+                "The lockfile no longer matches mounted store deps; `reef ws move {id} --change @` remounts it, and if its new lockfile has no build yet, the move names `reef store build deps --repo {} --rev {commit}`.",
+                repo.id
+            )),
+            "{alone}"
+        );
+        assert!(
+            alone_hint.contains("the move also deletes ignored files"),
+            "{alone}"
+        );
+    } else {
+        assert!(
+            alone_hint.starts_with("The lockfile no longer matches mounted store deps;"),
+            "{alone}"
+        );
+    }
 
     disk.set_free_for_tests(Some(1 << 20));
     let low = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
