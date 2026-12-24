@@ -9,6 +9,7 @@ import {
   type MissingDependency as Missing,
   type UndoneOperation as Undone,
 } from "../gen/reef/api/v1/lifecycle_pb";
+import { OperationKind, SnapshotKind } from "../gen/reef/api/v1/operations_pb";
 import type { Presence } from "../gen/reef/api/v1/presence_pb";
 import {
   Backend,
@@ -16,6 +17,7 @@ import {
   WatchState,
   WatcherKind,
   WorkspaceState,
+  type BaseMove,
   type GetWorkspaceResponse,
   type Lease,
   type Overlap,
@@ -102,6 +104,97 @@ function UndoneNote({ repo, undone }: { repo: string; undone: Undone }) {
       </Link>{" "}
       without what the operation did
       {undone.conflicted ? ", and it no longer applies" : ""}. Propose it again to clear this.
+    </p>
+  );
+}
+
+const COMMIT_HEX = /^[0-9a-f]{40,64}$/;
+const WORKSPACE_ID = /^[0-9a-f]{16}$/;
+
+/** The ids go to a clipboard, so only plain ones go into the command (S-407). */
+function diffFromCommand(moved: BaseMove, workspaceId: string): string {
+  const from = COMMIT_HEX.test(moved.fromCommitId) ? moved.fromCommitId.slice(0, 12) : "<commit>";
+  const workspace = WORKSPACE_ID.test(workspaceId) ? workspaceId : "<workspace>";
+  return `reef diff --from ${from} --summary --workspace ${workspace}`;
+}
+
+/** Who moved a workspace's change onto a new parent (#424, #530). */
+function Mover({ repo, at, moved }: { repo: string; at: string; moved: BaseMove }) {
+  return (
+    <>
+      {moved.byWorkspaceId === "" ? (
+        "A write outside a workspace"
+      ) : (
+        <>
+          Workspace{" "}
+          <Link to={fleetHref({ repo, at, workspace: moved.byWorkspaceId })} replace>
+            <span className="mono">{moved.byWorkspaceId}</span>
+          </Link>
+        </>
+      )}
+      {moved.byOwner !== "" && (
+        <>
+          {" ("}
+          <Visible text={moved.byOwner} />
+          {")"}
+        </>
+      )}
+    </>
+  );
+}
+
+/** Another write moved this workspace's change onto a new parent (#424, #530). */
+function BaseMoveNote({
+  repo,
+  at,
+  workspaceId,
+  moved,
+}: {
+  repo: string;
+  at: string;
+  workspaceId: string;
+  moved: BaseMove;
+}) {
+  const times = moved.moves === 1 ? "once" : `${String(moved.moves)} times`;
+  const command = diffFromCommand(moved, workspaceId);
+  const operation = moved.operationId.slice(0, 12);
+  const below = reverseHex(moved.belowChangeId).slice(0, 12);
+  const kind =
+    moved.kind === OperationKind.UNSPECIFIED
+      ? undefined
+      : operationLabel({ kind: moved.kind, snapshotKind: SnapshotKind.UNSPECIFIED });
+  return (
+    <p>
+      <Mover repo={repo} at={at} moved={moved} /> moved this change {times}
+      {moved.firstAt ? (
+        <>
+          {" since "}
+          <Time at={moved.firstAt} />
+        </>
+      ) : null}
+      {kind === undefined ? (
+        <>
+          {" (last op "}
+          <Link to={activityHref({ repo, op: moved.operationId, at })}>
+            <span className="mono">{operation}</span>
+          </Link>
+          {")"}
+        </>
+      ) : (
+        <>
+          {" (last: "}
+          {kind} of change{" "}
+          <Link to={smartlogHref({ repo, change: moved.belowChangeId, at })}>
+            <span className="mono">{below}</span>
+          </Link>
+          {", op "}
+          <Link to={activityHref({ repo, op: moved.operationId, at })}>
+            <span className="mono">{operation}</span>
+          </Link>
+          {")"}
+        </>
+      )}
+      ; see what changed under you: <code>{command}</code> <Copy text={command} />
     </p>
   );
 }
@@ -508,6 +601,14 @@ export function WorkspaceDetail({
           )}
           {response.workspace?.undoneOperation && (
             <UndoneNote repo={repo} undone={response.workspace.undoneOperation} />
+          )}
+          {response.workspace?.baseMove && (
+            <BaseMoveNote
+              repo={repo}
+              at={at}
+              workspaceId={response.workspace.id}
+              moved={response.workspace.baseMove}
+            />
           )}
           {(response.workspace?.behindTrunk ?? 0) > 0 && (
             <p>

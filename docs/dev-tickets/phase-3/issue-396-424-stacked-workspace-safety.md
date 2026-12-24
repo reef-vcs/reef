@@ -277,5 +277,5 @@ The watcher and snapshot paths are hot; neither pull request adds work to a snap
 - **A pinned review workspace** (#424's third option): not possible without making the owner's change divergent (ADR 0110). A follow-up could start the review on `jj duplicate`'s copy; file it if reviewers ask.
 - **Another jj client's move of the base** gets no notice: it names no workspace. ADR 0092 keeps the files where nobody decided.
 - **`jj parallelize` of the change below through a merge** (#396 names it): untested; the rule covers it when the head put the workspace on a change other than the merge's. Add a test if it shows up.
-- **The web's Workspaces page** does not show `base_move` yet.
+- **The web's Workspaces page** shows `base_move` since #530; it does not show `workspaces_above` yet.
 - #382 is unchanged.

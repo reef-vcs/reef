@@ -5,6 +5,7 @@ import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   Attention,
+  BaseMoveSchema,
   DiskLevel,
   DiskStatusSchema,
   DiskVolumeSchema,
@@ -354,6 +355,94 @@ describe("Fleet", () => {
     const unsafe = screen.getByRole("complementary", { name: "Selection" }).textContent;
     expect(unsafe).toContain("--source --onto <destination>");
     expect(unsafe).not.toContain("$(");
+  });
+
+  it("says who moved a workspace's base and how to see it (#530)", async () => {
+    const daemon = withTwo();
+    const first = daemon.workspaces[0];
+    if (!first) throw new Error("no workspace");
+    const movedId = "0123456789abcdef";
+    first.id = movedId;
+    const op = "a".repeat(32);
+    const below = "b".repeat(32);
+    const from = "d".repeat(64);
+    first.baseMove = create(BaseMoveSchema, {
+      byWorkspaceId: "w1000000",
+      byOwner: "bob@host",
+      kind: OperationKind.ABANDON,
+      operationId: op,
+      belowChangeId: below,
+      fromCommitId: from,
+      toCommitId: "e".repeat(64),
+      moves: 1,
+      firstAt: timestampFromMs(T),
+      lastAt: timestampFromMs(T),
+    });
+    const select = async () => {
+      cleanup();
+      setup(daemon, { query: `workspace=${encodeURIComponent(first.id)}` });
+      await flush();
+      await flush();
+      return screen.getByRole("complementary", { name: "Selection" });
+    };
+    const pane = await select();
+    expect(pane.textContent).toContain(
+      "Workspace w1000000 (bob@host) moved this change once since",
+    );
+    expect(pane.textContent).toContain(
+      `(last: abandon of change ${reverseHex(below).slice(0, 12)}, op ${op.slice(0, 12)}); see what changed under you:`,
+    );
+    expect(within(pane).getByRole("link", { name: "w1000000" }).getAttribute("href")).toBe(
+      `/repos/${REPO}/workspaces?workspace=w1000000`,
+    );
+    expect(
+      within(pane)
+        .getByRole("link", { name: reverseHex(below).slice(0, 12) })
+        .getAttribute("href"),
+    ).toBe(`/repos/${REPO}/smartlog?change=${reverseHex(below)}`);
+    expect(
+      within(pane)
+        .getByRole("link", { name: op.slice(0, 12) })
+        .getAttribute("href"),
+    ).toBe(`/repos/${REPO}/activity?op=${op}`);
+    const goodCommand = `reef diff --from ${from.slice(0, 12)} --summary --workspace ${movedId}`;
+    expect(within(pane).getByText(goodCommand).tagName).toBe("CODE");
+
+    first.baseMove.moves = 3;
+    first.baseMove.byWorkspaceId = "";
+    first.baseMove.byOwner = "eve\u202e@host";
+    first.baseMove.kind = OperationKind.UNSPECIFIED;
+    const outside = await select();
+    expect(outside.textContent).toContain(
+      "A write outside a workspace (eve⟨U+202E⟩@host) moved this change 3 times since",
+    );
+    expect(outside.textContent).toContain(
+      `(last op ${op.slice(0, 12)}); see what changed under you:`,
+    );
+    expect(within(outside).getByText(goodCommand)).toBeTruthy();
+
+    first.baseMove.fromCommitId = "$(touch${IFS}/tmp/pwned)";
+    const unsafe = (await select()).textContent;
+    expect(unsafe).toContain(`reef diff --from <commit> --summary --workspace ${movedId}`);
+    expect(unsafe).not.toContain("$(");
+
+    const fallback = `reef diff --from <commit> --summary --workspace ${movedId}`;
+    first.baseMove.fromCommitId = "D".repeat(64);
+    expect((await select()).textContent).toContain(fallback);
+
+    first.baseMove.fromCommitId = "d".repeat(12);
+    expect((await select()).textContent).toContain(fallback);
+
+    first.baseMove.fromCommitId = from;
+    first.baseMove.firstAt = undefined;
+    const noTime = (await select()).textContent;
+    expect(noTime).toContain("moved this change 3 times (last op ");
+    expect(noTime).not.toContain(" since ");
+
+    first.id = "0123456789abcde$(touch${IFS}/tmp/pwned)";
+    const hostile = await select();
+    const hostileCommand = `reef diff --from ${from.slice(0, 12)} --summary --workspace <workspace>`;
+    expect(within(hostile).getByText(hostileCommand).tagName).toBe("CODE");
   });
 
   it("shows the workspace pane with Measure again, and a message for an unknown selection", async () => {
