@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reef_api::v1::{
     self, AbandonChangeRequest, ChangeDimension, ChangeOutcome, CreateWorkspaceRequest,
@@ -152,20 +152,37 @@ impl Fixture {
 
 /// Runs git in `dir` with an identity: CI runners have none.
 fn git_in(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    run_git(dir, args, None);
+}
+
+/// Runs git in `dir` at `at` (whole seconds since the epoch), so a commit
+/// it makes has that committer time.
+fn git_in_at(dir: &Path, args: &[&str], at: i64) {
+    run_git(dir, args, Some(at));
+}
+
+fn run_git(dir: &Path, args: &[&str], at: Option<i64>) {
+    let mut command = Command::new("git");
+    command
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Pat Example")
         .env("GIT_AUTHOR_EMAIL", "pat@example.com")
         .env("GIT_COMMITTER_NAME", "Pat Example")
-        .env("GIT_COMMITTER_EMAIL", "pat@example.com")
-        .status()
-        .unwrap();
+        .env("GIT_COMMITTER_EMAIL", "pat@example.com");
+    if let Some(at) = at {
+        command
+            .env("GIT_AUTHOR_DATE", format!("{at} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("{at} +0000"));
+    }
+    let status = command.status().unwrap();
     assert!(status.success(), "git {args:?}");
 }
 
-fn push_upstream(fx: &Fixture, file: &str) {
+/// Makes a bare remote of `fx.root`'s main and returns a clone of it where
+/// commits to fetch are made.
+fn upstream_clone(fx: &Fixture) -> PathBuf {
     let tmp = fx.daemon.tmp.path();
     let remote = tmp.join("remote.git");
     let other = tmp.join("other");
@@ -180,6 +197,11 @@ fn push_upstream(fx: &Fixture, file: &str) {
     git_in(&fx.root, &["push", "--quiet", "origin", "main"]);
     git_in(&fx.root, &["fetch", "--quiet", "origin"]);
     git_in(tmp, &["clone", "--quiet", "remote.git", "other"]);
+    other
+}
+
+fn push_upstream(fx: &Fixture, file: &str) {
+    let other = upstream_clone(fx);
     std::fs::write(other.join(file), "upstream\n").unwrap();
     git_in(&other, &["add", "-A"]);
     git_in(&other, &["commit", "--quiet", "-m", "upstream"]);
@@ -311,6 +333,11 @@ async fn imports_credit_no_agent() {
     let root = daemon.tmp.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root, &[("README.md", "# fixture\n")]);
+    // `init_repo`'s commit is dated 2023, outside the history retention; a
+    // fresh commit keeps registration's imported change inside it.
+    std::fs::write(root.join("README.md"), "# fixture, edited\n").unwrap();
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "--quiet", "-m", "fresh readme"]);
     let registered = daemon
         .client
         .clone()
@@ -382,6 +409,113 @@ async fn imports_credit_no_agent() {
         .wait_for(by_path("fetched.txt"), |a| !a.changes.is_empty())
         .await;
     written_by_nobody(&fetched);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetched_and_registered_commits_are_dated_by_their_commits() {
+    let daemon = TestDaemon::start_with(no_automatic_snapshots).await;
+    daemon
+        .handle
+        .state()
+        .history
+        .set_throttle(Duration::ZERO, Duration::ZERO);
+    let root = daemon.tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root, &[("README.md", "# fixture\n")]);
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let day = 24 * 60 * 60;
+    let old_at = now - 200 * day;
+    let recent_at = now - 10 * day;
+    let future_at = now + day;
+    for (file, at) in [("old.txt", old_at), ("recent.txt", recent_at)] {
+        std::fs::write(root.join(file), format!("{file}\n")).unwrap();
+        git_in_at(&root, &["add", "-A"], at);
+        git_in_at(&root, &["commit", "--quiet", "-m", file], at);
+    }
+    let registered = daemon
+        .client
+        .register_repository(&root, IfNotJj::InitAlongsideGit)
+        .await
+        .unwrap();
+    let fx = Fixture {
+        repo: registered.repository.unwrap().id,
+        root: root.canonicalize().unwrap(),
+        daemon,
+    };
+    let by_path = |path: &str| QueryChangesRequest {
+        paths: vec![path.to_owned()],
+        ..QueryChangesRequest::default()
+    };
+    let dated = |answer: &QueryChangesResponse, at: i64| {
+        assert_eq!(answer.changes.len(), 1, "{answer:#?}");
+        let activity = &answer.changes[0].activity;
+        assert!(!activity.is_empty(), "{answer:#?}");
+        let first_at = activity[0].first_at.unwrap();
+        assert_eq!(first_at.seconds, at, "{answer:#?}");
+        assert_eq!(first_at.nanos, 0, "{answer:#?}");
+    };
+
+    let recent = fx
+        .wait_for(by_path("recent.txt"), |a| !a.changes.is_empty())
+        .await;
+    dated(&recent, recent_at);
+    let old = fx.query(by_path("old.txt")).await.unwrap();
+    assert!(old.changes.is_empty(), "{old:#?}");
+
+    let other = upstream_clone(&fx);
+    for (file, at) in [
+        ("fetched-old.txt", old_at),
+        ("fetched-recent.txt", recent_at),
+        ("fetched-future.txt", future_at),
+    ] {
+        std::fs::write(other.join(file), format!("{file}\n")).unwrap();
+        git_in_at(&other, &["add", "-A"], at);
+        git_in_at(&other, &["commit", "--quiet", "-m", file], at);
+    }
+    git_in(&other, &["push", "--quiet", "origin", "main"]);
+    let fetched = fx
+        .as_agent("bot-fetch")
+        .fetch_git_remote(FetchGitRemoteRequest {
+            repo: fx.repo.clone(),
+            ..FetchGitRemoteRequest::default()
+        })
+        .await
+        .unwrap();
+    let fetch_at = fetched
+        .operation
+        .expect("a fetch operation")
+        .ended_at
+        .expect("an end time");
+    let recent = fx
+        .wait_for(by_path("fetched-recent.txt"), |a| !a.changes.is_empty())
+        .await;
+    dated(&recent, recent_at);
+    let old = fx.query(by_path("fetched-old.txt")).await.unwrap();
+    assert!(old.changes.is_empty(), "{old:#?}");
+    // A future commit's touches are not computed until its date, so find it
+    // without a path filter.
+    let future = fx
+        .wait_for(QueryChangesRequest::default(), |a| {
+            a.changes.iter().any(|c| c.subject == "fetched-future.txt")
+        })
+        .await;
+    let change = future
+        .changes
+        .iter()
+        .find(|c| c.subject == "fetched-future.txt")
+        .unwrap();
+    assert!(!change.activity.is_empty(), "{future:#?}");
+    let first_at = change.activity[0].first_at.unwrap();
+    assert_eq!(
+        first_at.seconds, fetch_at.seconds,
+        "a future commit is dated at the fetch: {future:#?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

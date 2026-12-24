@@ -2515,15 +2515,31 @@ async fn history_text_names_authors() {
     let plain = daemon.tmp.path().join("plain-git");
     std::fs::create_dir_all(&plain).unwrap();
     let plain = plain.canonicalize().unwrap();
-    let first = reef_testing::git::init_repo(&plain, &[("README", "plain git\n")]);
+    reef_testing::git::init_repo(&plain, &[("README", "plain git\n")]);
     // A commit nobody wrote through Reef, which registering imports, as the
-    // token benchmark's fixture lands its history.
-    reef_testing::git::commit(
-        &plain,
-        "refs/heads/main",
-        Some(&first),
-        &[("README", "plain git\n"), ("landed.txt", "landed\n")],
-    );
+    // token benchmark's fixture lands its history. `init_repo` dates its
+    // commit in 2023, outside the history retention, so this one is made
+    // now.
+    std::fs::write(plain.join("landed.txt"), "landed\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&plain)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Reef Test")
+            .env("GIT_AUTHOR_EMAIL", "reef-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Reef Test")
+            .env("GIT_COMMITTER_EMAIL", "reef-test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["add", "-A"]);
+    git(&["commit", "--quiet", "-m", "landed"]);
     ok(&daemon, &plain, &["repo", "register", "-o", "json"]).await;
 
     let created = ok(&daemon, &plain, &["ws", "create", "-o", "json"]).await;

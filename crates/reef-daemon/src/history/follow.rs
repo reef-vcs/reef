@@ -275,8 +275,8 @@ fn apply(
         batch_end = batch_end.max(at);
         let kind = op.kind();
         let external = matches!(kind, OperationKind::External | OperationKind::Other);
-        let import = kind == OperationKind::ImportRefs;
-        let (agent, workspace) = if brings_in_commits(op) {
+        let brings_in = brings_in_commits(op);
+        let (agent, workspace) = if brings_in {
             ("", "")
         } else {
             (op.agent.as_str(), op.workspace_id.as_str())
@@ -307,9 +307,10 @@ fn apply(
                 store::record_end(tx, &effect.change_id, kind == OperationKind::Undo, at)?;
             }
             let mut written_at = at;
-            if import && effect_kind == ChangeEffectKind::Created {
-                // A fetch of old commits is dated by them, and those older
-                // than the retention are left out.
+            if brings_in && effect_kind == ChangeEffectKind::Created {
+                // Commits an operation brings in from outside Reef are dated
+                // by their own commit time, never after the operation's, and
+                // those older than the retention are left out.
                 let committed = read
                     .states
                     .get(&effect.change_id)
@@ -317,7 +318,7 @@ fn apply(
                 if committed < retention_cutoff {
                     continue;
                 }
-                written_at = committed;
+                written_at = committed.min(at);
             }
             let row = match store::change_row(tx, &effect.change_id)? {
                 Some(row) => row,

@@ -41,3 +41,9 @@ The [design](../design.md) says "history is a database. Agents ask structured qu
 - **Extending `ListOperations` or `ListChanges`.** Neither is an index read, and both carry a revision or a walk the history has no use for.
 - **Windows by operation range.** GC rewrites operation ids; times survive it.
 - **No MCP tool.** The question R2.17 measures would stay a loop of calls.
+
+## Amendment, 2026-12-23 (#557): fetched and registration-imported commits are dated by their commit
+
+Decision 5's imported commits are the commits an operation brings in from outside Reef: an import of git refs, a fetch, and registration's import of git's HEAD (`import git head`, of kind `other`). All three date the changes they create by the commit's committer time, capped at the operation's time so a commit is never dated after the operation that brought it in, and leave out commits older than `[history] retention`; as before, only `Created` effects are dated and a change with no tip state is left out. An outside jj command's new commits keep the operation's time, because they are written now. Registration's import keeps kind `other` and its description; no operation kind is added.
+
+Consequently, a fresh registration of an old repository shows only the commits inside the retention in `reef history`, not every imported commit dated at registration.
