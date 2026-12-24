@@ -57,3 +57,8 @@ This ADR adds to [0023](0023-watchman-as-the-large-repository-watcher.md)'s R1.2
 - **A quiet-window deferral for notify**, as Watchman has. On Linux the create's remaining steps are milliseconds, so there is nothing to protect from the attach. A quiet window would only delay the first snapshot further.
 - **For the overflow loop: a larger kernel queue** (`sysctl fs.inotify.max_queued_events`). It needs root, it is the user's machine, and a large enough burst overflows any size. **Patching notify's mask** to drop `IN_OPEN` would remove the events at the source, but a `[patch]` fork does not reach `cargo install` from crates.io ([0026](0026-narrowed-notify-snapshots.md)). **Reef's own inotify watcher** is the real fix, and Phase 2 work.
 - **Doing nothing and rerunning the bench.** The miss was 6 ms. A rerun might pass by as little, and the next scheduled run miss again.
+
+## Amendment, 2026-12-24 (#675): a failed notify watch is retried
+
+A notify watch that fails to attach or goes down (the macOS first cookie, a Linux attach, a watch limit) is retried inline by the scheduler, first after `fallback_interval`, doubling up to `max(watched_fallback_interval, fallback_interval)`, one retry at a time daemon-wide, for as long as the workspace is tracked. A successful retry clears `watch-failed`. Watchman keeps its own reconnect.
+

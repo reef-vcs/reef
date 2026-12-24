@@ -24,6 +24,12 @@
 //! for every workspace, the full scans of 200 idle 100,000-file workspaces
 //! outran the scan pool (R1.23, `docs/load-tests.md`).
 //!
+//! A failed notify watch is retried on the fallback timer with backoff, first
+//! after `watcher.fallback_interval` and doubling up to
+//! `watcher.watched_fallback_interval.max(watcher.fallback_interval)`, one
+//! retry at a time daemon-wide, for as long as the workspace is tracked.
+//! Watchman keeps its own reconnect.
+//!
 //! Explicit snapshots ([`Scheduler::snapshot_now`], the `Snapshot` RPC,
 //! release) wait for one in flight and then run, so they always see the
 //! files as they are when they start. A read's snapshot
@@ -261,6 +267,9 @@ pub enum TrackReason {
     /// Its skip list or mount changed: a move (R1.06), or a test setting
     /// its spec.
     Rewatched,
+    /// A failed notify watch is being retried on the fallback timer with
+    /// backoff; it attaches inline on both platforms.
+    Retried,
 }
 
 /// A post-snapshot hook; see [`Scheduler::on_snapshot`].
@@ -314,6 +323,10 @@ struct Inner {
     drop_events: AtomicBool,
     /// Test hook: fail every watch, as if no watcher could start.
     refuse_watches: AtomicBool,
+    /// A notify watch retry is in flight daemon-wide. One at a time keeps a
+    /// stalled macOS attach from holding the debouncer's lock for several
+    /// workspaces at once.
+    rewatching: AtomicBool,
     /// Test hook: while [`Scheduler::hold_scans`]' guard holds it for
     /// writing, every snapshot waits after taking its trigger.
     #[cfg(any(test, feature = "testing"))]
@@ -385,6 +398,44 @@ struct Entry {
     paused: usize,
     /// Untracked paths already warned about.
     untracked_reported: HashSet<String>,
+    /// A notify watch that is down, and when its next retry is due.
+    retry: Option<Retry>,
+    /// Bumped on every track; a retry whose value changed no longer owns
+    /// the watch's outcome.
+    generation: u64,
+}
+
+/// A failed notify watch waiting for its next retry.
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    /// Failed attempts so far; the first retry waits `fallback_interval`.
+    attempt: u32,
+    /// When the next retry may start.
+    due: Instant,
+}
+
+impl Entry {
+    /// Sets or bumps this entry's retry after its notify watch failed.
+    /// Watchman retries its own subscriptions.
+    fn watch_down(&mut self, config: &WatcherSection, now: Instant) {
+        if self.watcher != WatcherKind::Notify {
+            return;
+        }
+        let attempt = self
+            .retry
+            .map_or(0, |retry| retry.attempt.saturating_add(1));
+        let cap = config
+            .watched_fallback_interval
+            .max(config.fallback_interval);
+        let delay = config
+            .fallback_interval
+            .saturating_mul(2u32.saturating_pow(attempt))
+            .min(cap);
+        self.retry = Some(Retry {
+            attempt,
+            due: now + delay,
+        });
+    }
 }
 
 #[derive(Debug, Default)]
@@ -485,6 +536,7 @@ impl Scheduler {
                 paused_all: AtomicUsize::new(0),
                 drop_events: AtomicBool::new(false),
                 refuse_watches: AtomicBool::new(false),
+                rewatching: AtomicBool::new(false),
                 #[cfg(any(test, feature = "testing"))]
                 scan_hold: Arc::new(tokio::sync::RwLock::new(())),
                 #[cfg(any(test, feature = "testing"))]
@@ -554,9 +606,10 @@ impl Scheduler {
     /// records, and scheduling its snapshots: on create, at daemon start for
     /// each active workspace, and after an aborted release. If its root
     /// cannot be watched, it is marked `attention = 'watch-failed'` and
-    /// snapshotted on the fallback timer alone; a Watchman workspace is
-    /// marked (and cleared) as its subscription goes down and comes up.
-    /// Tracking a tracked workspace again re-reads its skip list.
+    /// snapshotted on the fallback timer; a failed notify watch is retried
+    /// on that timer with backoff, while a Watchman workspace is marked (and
+    /// cleared) as its subscription goes down and comes up. Tracking a
+    /// tracked workspace again re-reads its skip list.
     ///
     /// The watch is set up on the blocking pool, so whatever a watcher does
     /// to attach never holds a runtime worker (R1.29), and this returns once
@@ -1356,9 +1409,12 @@ impl Inner {
                     None
                 }
             });
-        {
+        let generation = {
             let mut entries = self.lock_entries();
-            entries.entry(ws).or_insert_with(|| Entry {
+            if reason == TrackReason::Retried && !entries.contains_key(&ws) {
+                return;
+            }
+            let entry = entries.entry(ws).or_insert_with(|| Entry {
                 watcher: kind,
                 dirty_since: None,
                 task: false,
@@ -1366,7 +1422,11 @@ impl Inner {
                 last_full_completed: Instant::now(),
                 paused: 0,
                 untracked_reported: HashSet::new(),
+                retry: None,
+                generation: 0,
             });
+            entry.generation += 1;
+            let generation = entry.generation;
             // Writes made before a restart, between a release's untrack and
             // its abort, or while a move rewatched were never reported. jj
             // keeps a Watchman workspace's clock in its tree state, so its
@@ -1380,7 +1440,8 @@ impl Inner {
                 sync_dir,
                 stale,
             );
-        }
+            generation
+        };
         let spec = entry.spec();
         let skip = skip_prefixes(&root, &spec.excludes, &spec.mounts);
         let watcher = self.watcher(kind);
@@ -1389,17 +1450,31 @@ impl Inner {
         } else {
             watcher.watch(ws, &root, skip, defer)
         };
+        if reason == TrackReason::Retried {
+            let current = self.lock_entries().get(&ws).map(|entry| entry.generation);
+            match current {
+                // An untrack raced the retry: leave the workspace alone.
+                None => {
+                    let _ = watcher.unwatch(ws);
+                    return;
+                }
+                // A newer track owns the outcome; re-tracking is idempotent.
+                Some(current) if current != generation => {
+                    self.track(ws, TrackReason::Rewatched);
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
         match outcome {
             Err(error) => {
-                tracing::warn!(
-                    workspace_id = %ws,
-                    path = %root.display(),
-                    watcher = kind.as_str(),
-                    error = %ErrorChain(&error),
-                    "cannot watch the workspace; it is snapshotted on the fallback timer only"
-                );
+                log_watch_failure(ws, &root, kind, &error, reason == TrackReason::Retried);
                 self.set_watched(ws, false);
                 manager.mark_watch_failed(&entry);
+                let now = Instant::now();
+                if let Some(entry) = self.lock_entries().get_mut(&ws) {
+                    entry.watch_down(&self.config, now);
+                }
             }
             // The health hook reports the outcome, and a full scan follows.
             // Until it has run, writes made before the watch was up are
@@ -1409,8 +1484,18 @@ impl Inner {
             // and said so.
             Ok(Attach::Pending) => self.journals.pending(ws),
             Ok(Attach::Attached) => {
+                if let Some(entry) = self.lock_entries().get_mut(&ws) {
+                    entry.retry = None;
+                }
                 self.set_watched(ws, true);
                 manager.clear_watch_failed(&entry);
+                if reason == TrackReason::Retried {
+                    tracing::info!(
+                        workspace_id = %ws,
+                        watcher = kind.as_str(),
+                        "workspace watch re-attached"
+                    );
+                }
             }
         }
     }
@@ -1570,7 +1655,17 @@ impl Inner {
             .max(self.config.fallback_interval);
         let stale = self.journals.stale_set();
         let mut due = Vec::new();
+        let can_retry = !self.rewatching.load(Ordering::Acquire);
+        let mut retry = None;
         for (ws, entry) in self.lock_entries().iter_mut() {
+            if can_retry
+                && entry.paused == 0
+                && let Some(candidate) = entry.retry
+                && candidate.due <= now
+                && retry.is_none_or(|(_, due): (WorkspaceId, Instant)| candidate.due < due)
+            {
+                retry = Some((*ws, candidate.due));
+            }
             if entry.task || entry.paused > 0 {
                 continue;
             }
@@ -1598,6 +1693,29 @@ impl Inner {
         for (ws, fallback) in due {
             let inner = Arc::clone(self);
             tasks.spawn(async move { inner.run_task(ws, fallback).await });
+        }
+        if let Some((ws, _)) = retry
+            && can_retry
+            && !self.rewatching.swap(true, Ordering::AcqRel)
+        {
+            let inner = Arc::clone(self);
+            tasks.spawn(async move {
+                /// Clears the daemon-wide retry flag however the retry ends.
+                struct RetryDone<'a>(&'a Inner);
+                impl Drop for RetryDone<'_> {
+                    fn drop(&mut self) {
+                        self.0.rewatching.store(false, Ordering::Release);
+                    }
+                }
+                let _done = RetryDone(&inner);
+                let retry_inner = Arc::clone(&inner);
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || retry_inner.track(ws, TrackReason::Retried))
+                        .await
+                {
+                    tracing::error!(workspace_id = %ws, %error, "watch retry task failed");
+                }
+            });
         }
     }
 
@@ -1648,6 +1766,34 @@ impl Inner {
     }
 }
 
+/// Logs a watch that failed to attach: a retry at `debug`, a first attach at
+/// `warn`.
+fn log_watch_failure(
+    ws: WorkspaceId,
+    root: &Path,
+    kind: WatcherKind,
+    error: &WatchError,
+    retried: bool,
+) {
+    if retried {
+        tracing::debug!(
+            workspace_id = %ws,
+            path = %root.display(),
+            watcher = kind.as_str(),
+            error = %ErrorChain(error),
+            "cannot watch the workspace; it is snapshotted on the fallback timer only"
+        );
+    } else {
+        tracing::warn!(
+            workspace_id = %ws,
+            path = %root.display(),
+            watcher = kind.as_str(),
+            error = %ErrorChain(error),
+            "cannot watch the workspace; it is snapshotted on the fallback timer only"
+        );
+    }
+}
+
 /// The scheduler's [`HealthHook`]: marks or clears `watch-failed` on a
 /// tracked workspace, and its entry's `watched`, as its watch goes down or
 /// comes up.
@@ -1656,8 +1802,16 @@ fn health_hook(inner: Weak<Inner>) -> HealthHook {
         let Some(inner) = inner.upgrade() else {
             return;
         };
-        if !inner.lock_entries().contains_key(&ws) {
-            return;
+        {
+            let mut entries = inner.lock_entries();
+            let Some(entry) = entries.get_mut(&ws) else {
+                return;
+            };
+            if healthy {
+                entry.retry = None;
+            } else {
+                entry.watch_down(&inner.config, Instant::now());
+            }
         }
         inner.journals.set_watch(ws, healthy);
         let Some(manager) = inner.manager.upgrade() else {
