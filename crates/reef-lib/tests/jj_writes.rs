@@ -795,6 +795,50 @@ async fn a_destination_holds_what_landed_on_it() {
     writable(&fetched).await.unwrap();
 }
 
+// #564: a branch of a destination's name on a remote other than origin,
+// such as a fork's, is not a side the write check protects: a fork's
+// `release@alice` above the local `release` leaves that work writable,
+// while `release@origin` still refuses.
+#[tokio::test]
+async fn a_fork_remotes_branch_of_a_destination_does_not_lock_its_work() {
+    let mut fx = Fixture::new().await;
+    let mut tx = fx.tx();
+    let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
+    let landed = new_commit(&mut tx, &[&base], &[("a", "2")], "landed").await;
+    let ahead = new_commit(&mut tx, &[&landed], &[("a", "3")], "ahead").await;
+    let forked = new_commit(&mut tx, &[&landed], &[("f", "1")], "forked").await;
+    bookmark(&mut tx, "release", &landed);
+    set_remote(
+        &mut tx,
+        "release",
+        "origin",
+        RefTarget::normal(ahead.id().clone()),
+    );
+    set_remote(
+        &mut tx,
+        "release",
+        "alice",
+        RefTarget::normal(forked.id().clone()),
+    );
+    fx.commit(tx, "setup").await;
+    let head = fx.head();
+    let release = Destinations::new(["release".to_owned()]);
+    let landed_head = revset::immutable_head(&head, &release, &hex(&forked))
+        .await
+        .unwrap();
+    assert_eq!(landed_head, None);
+    rewrite::writable(&head, &forked.id().hex(), None, &fx.scope(), &release)
+        .await
+        .unwrap();
+    let error = rewrite::writable(&head, &ahead.id().hex(), None, &fx.scope(), &release)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, RewriteError::Landed { head, .. } if head == "release@origin"),
+        "{error:?}"
+    );
+}
+
 // #479, review: `trunk()` skips a conflicted `main` and picks `master`;
 // what landed on `main` as a destination is still landed, every side.
 #[tokio::test]

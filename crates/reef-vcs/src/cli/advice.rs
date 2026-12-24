@@ -769,6 +769,33 @@ mod tests {
         assert_eq!(trunk.next, Vec::<String>::new());
     }
 
+    /// #564: a refusal on a landing destination other than trunk keeps the
+    /// daemon's hint naming the destination, and its `next` carries `--repo`
+    /// so it runs from outside the checkout (#561).
+    #[test]
+    fn a_destination_refusal_names_the_destination_and_carries_the_repo() {
+        let ctx = ctx();
+        let error = ctx.refine(daemon_error(
+            ErrorKind::Conflict,
+            reason::IMMUTABLE_REVISION,
+            &[("commit_id", COMMIT), ("head", "release")],
+            Some(Advice::hint(
+                "That commit is already on release; it cannot move.",
+            )),
+        ));
+        let advice = error.advice().unwrap();
+        assert_eq!(
+            advice.hint,
+            "That commit is already on release; it cannot move."
+        );
+        assert_eq!(
+            advice.next,
+            argv(&[
+                "reef", "ws", "create", "--new-on", "release", "--repo", REPO,
+            ])
+        );
+    }
+
     /// R2.27 test 18: a page error, or a missing operation the command was
     /// not given, runs the command again; one it was given lists them.
     #[test]
