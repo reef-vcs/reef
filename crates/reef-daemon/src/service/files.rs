@@ -251,11 +251,23 @@ impl FileService for FilesHandler {
             )
             .await?;
         }
+        // An edit naming an active workspace is its work (R3.04) unless it
+        // writes another change, which the repository thread checks, or,
+        // through the remote listener, another token's workspace
+        // (`Rule::OwnWorkspace`'s test).
+        let provenance = target
+            .active()
+            .filter(|workspace| {
+                crate::remote::rules::check_owned(remote.as_ref(), workspace).is_ok()
+            })
+            .cloned()
+            .map(Box::new);
         let write = Write::Edit {
             target: edit_target,
             expected: request.expected_commit_id,
             edits: request.edits.into_iter().map(edit_of).collect(),
             description: request.description,
+            provenance,
         };
         let (rewritten, operation) = write_change(
             &self.state,
@@ -270,39 +282,6 @@ impl FileService for FilesHandler {
             self.state
                 .symbols
                 .notice(target.repo.id, None, change.commit_id.clone());
-        }
-        // An edit naming a workspace that wrote the workspace's own change
-        // is its work (R3.04): its record, signed in the workspace's
-        // session. An edit of another change only names the workspace, and
-        // through the remote listener only the workspace's own token's edits
-        // are its work (`Rule::OwnWorkspace`'s test).
-        let own = |workspace: &&crate::model::WorkspaceRecord| {
-            rewritten
-                .change
-                .as_ref()
-                .is_some_and(|change| change.change_id.as_str() == workspace.change_id)
-                && crate::remote::rules::check_owned(remote.as_ref(), workspace).is_ok()
-        };
-        if let (Some(change), Some(workspace)) = (&rewritten.change, target.active().filter(own)) {
-            let provenance = Arc::clone(&self.state.provenance);
-            let (workspace, change) = (workspace.clone(), change.clone());
-            let recorded_at = crate::model::Timestamp::now();
-            let _ = tokio::task::spawn_blocking(move || {
-                provenance.record(&crate::provenance::record::Commit {
-                    at: crate::provenance::session::For {
-                        repo_id: workspace.repo_id,
-                        workspace_id: workspace.id,
-                        owner: &workspace.owner,
-                        remote_token_id: workspace.remote_token_id.as_deref(),
-                    },
-                    commit_id: change.commit_id.as_str(),
-                    change_id: change.change_id.as_str(),
-                    tree_id: change.tree_id.as_deref(),
-                    kind: "edit",
-                    recorded_at,
-                });
-            })
-            .await;
         }
         let mut change = rewritten.change.as_ref().map(convert::change);
         crate::lifecycle::messages::fill(&self.state, target.repo.id, change.iter_mut(), None)

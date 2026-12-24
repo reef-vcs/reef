@@ -1098,6 +1098,79 @@ async fn closes_with_its_resolver_when_the_follower_looks_before_the_record() {
     daemon.stop().await;
 }
 
+// #673: a follower look while an edit waits before its follow-ups still
+// closes the assignment with the resolving session.
+#[tokio::test]
+async fn closes_with_its_resolver_when_an_edit_resolves_before_its_record() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let s = scene(&daemon, &repo).await;
+    let first = the_one(client, &repo.id).await;
+    let resolver = create_as(
+        client,
+        &repo.id,
+        "resolver@test",
+        None,
+        Some(&s.b.change_id),
+    )
+    .await;
+    let resolving_session = resolver.provenance.as_ref().unwrap().session_id.clone();
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_follows().await;
+    let edit = {
+        let (client, repo_id, workspace_id) =
+            (client.clone(), repo.id.clone(), resolver.id.clone());
+        tokio::spawn(async move {
+            client
+                .edit_files(v1::EditFilesRequest {
+                    repo: repo_id,
+                    workspace: workspace_id,
+                    target: Some(v1::edit_files_request::Target::Revision("@".into())),
+                    edits: vec![v1::FileEdit {
+                        path: "conflict.txt".into(),
+                        action: Some(v1::file_edit::Action::Content(
+                            b"one\nmerged\nthree\n".to_vec(),
+                        )),
+                        ..v1::FileEdit::default()
+                    }],
+                    ..v1::EditFilesRequest::default()
+                })
+                .await
+        })
+    };
+    let begun = Instant::now();
+    while scheduler.held_follows() == 0 {
+        assert!(
+            begun.elapsed() < Duration::from_secs(30),
+            "the edit never reached its follow-ups"
+        );
+        tokio::task::yield_now().await;
+    }
+    let state = std::sync::Arc::downgrade(daemon.handle.state());
+    let repo_id = repo.id.parse().unwrap();
+    reef_daemon::assign::follow::look_now(&state, repo_id)
+        .await
+        .unwrap();
+    drop(hold);
+    let resolving = edit.await.unwrap().unwrap().change.unwrap().commit_id;
+    let closed = client
+        .get_conflict_assignment(GetConflictAssignmentRequest {
+            repo: repo.id.clone(),
+            assignment: first.id.clone(),
+            ..GetConflictAssignmentRequest::default()
+        })
+        .await
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(closed.state(), State::Closed);
+    assert_eq!(closed.reason(), Reason::Resolved);
+    assert_eq!(closed.closed_commit_id, resolving);
+    assert_eq!(closed.resolved_session_id, resolving_session);
+    let _ = s.a;
+    daemon.stop().await;
+}
+
 // 12: undo refuses an assignment's operation.
 #[tokio::test]
 async fn undo_refuses_assignment_operations() {

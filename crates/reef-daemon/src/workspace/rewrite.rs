@@ -21,7 +21,9 @@
 //!    anything is written. Describe changes no tree and takes none: its
 //!    service has already synced a workspace whose `@` it names (#327).
 //! 4. Write, on the repository thread: resolve and check again, then one
-//!    operation with the request's [`OpMeta`].
+//!    operation with the request's [`OpMeta`]. An edit that wrote the named
+//!    workspace's own change records its provenance before the operation is
+//!    announced (#673).
 //! 5. Follow: each locked workspace whose working-copy commit moved takes
 //!    the new commit, descendants first: a row update when its row was on
 //!    the moved commit and the tree is the same, else a snapshot, which
@@ -56,7 +58,7 @@ use super::create::{import_meta, refresh_for_resolve};
 use super::last_snapshots::LastSnapshots;
 use super::{Manager, ManagerError, MovedWorkspace, WorkspaceEntry, base_moves};
 use crate::db::Db;
-use crate::model::{Attention, RepoId, WorkspaceId, WorkspaceState};
+use crate::model::{Attention, RepoId, Timestamp, WorkspaceId, WorkspaceRecord, WorkspaceState};
 use crate::remote::tokens::Use;
 use crate::repo::{RepoHandle, RepoHead};
 use crate::snapshot::{SnapshotKind, description};
@@ -184,6 +186,11 @@ pub enum Write {
         /// The new description; `None` keeps the target's (empty for a new
         /// change).
         description: Option<String>,
+        /// The workspace whose provenance the edit records, when it names an
+        /// active workspace whose own token makes the request (R3.04); boxed
+        /// to keep the enum small. The edit records only when it wrote that
+        /// workspace's own change.
+        provenance: Option<Box<WorkspaceRecord>>,
     },
 }
 
@@ -1250,6 +1257,48 @@ async fn commit_edit(
     })
 }
 
+/// Records an edit's provenance (R3.04) for `workspace` when the edit wrote
+/// the workspace's own change, which never fails the edit. Runs on the
+/// repository thread before the operation is announced, so a reader woken by
+/// it finds the record (#673).
+async fn record_edit_provenance(
+    head: &RepoHead,
+    target: &Target,
+    workspace: &WorkspaceRecord,
+    commit: &CommitIdHex,
+) {
+    let Some(provenance) = target.manager.provenance() else {
+        return;
+    };
+    let repo = head.repo.readonly();
+    let (change_id, tree_id) = match files::commit_tree_id(&repo, commit).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!(
+                error = %ErrorChain(&error),
+                "cannot read the edited commit to record its provenance"
+            );
+            return;
+        }
+    };
+    if change_id.as_str() != workspace.change_id {
+        return;
+    }
+    provenance.record(&crate::provenance::record::Commit {
+        at: crate::provenance::session::For {
+            repo_id: workspace.repo_id,
+            workspace_id: workspace.id,
+            owner: &workspace.owner,
+            remote_token_id: workspace.remote_token_id.as_deref(),
+        },
+        commit_id: commit.as_str(),
+        change_id: change_id.as_str(),
+        tree_id: tree_id.as_deref(),
+        kind: "edit",
+        recorded_at: Timestamp::now(),
+    });
+}
+
 /// Step 4, on the repository thread: resolve and check again, then write.
 /// Reads after the commit only degrade the answer: the write has happened.
 #[expect(clippy::too_many_lines, reason = "one arm per write")]
@@ -1497,6 +1546,7 @@ async fn commit(
             expected,
             edits,
             description,
+            provenance,
         } => {
             let (op_id, commit) = commit_edit(
                 head,
@@ -1508,6 +1558,9 @@ async fn commit(
                 &destinations,
             )
             .await?;
+            if let Some(workspace) = provenance {
+                record_edit_provenance(head, &target, workspace, &commit).await;
+            }
             changed_commit = Some(commit);
             written.op_id = op_id;
         }
