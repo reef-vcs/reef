@@ -1,0 +1,55 @@
+name: Release retry
+
+# A tag's Release run that GitHub cancelled for lack of hosted macOS arm64 capacity needed a
+# person to run `gh run rerun --failed` once the run had ended (0.5.0 needed 11 attempts). This
+# reruns only hosted-capacity cancellations and never touches a real failure. It runs from main,
+# so a pull request's dry run of release.yml cannot change it, and the job's `if` ignores
+# pull_request runs: only a tag push's failed run passes. To stop it, cancel its run. It is safe
+# to run twice on one run: concurrency serializes it, and it re-reads the run each pass.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Failed Release run id to retry
+        required: true
+        type: string
+      treat_cancelled_as_capacity:
+        description: Count every cancelled job as a capacity cancellation
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: release-retry-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: retry Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'failure' &&
+       startsWith(github.event.workflow_run.head_branch, 'v') &&
+       github.event.workflow_run.repository.full_name == github.repository)
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Retry capacity cancellations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          TREAT_CANCELLED_AS_CAPACITY: ${{ inputs.treat_cancelled_as_capacity && '1' || '' }}
+        run: scripts/release-retry.sh "$RUN_ID"
