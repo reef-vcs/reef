@@ -583,8 +583,9 @@ fn attach(
             source,
         })
         .inspect_err(|error| {
-            // A failed re-attach keeps the live route of the watches that
-            // still exist, so their events keep reaching the scheduler.
+            // On Linux, a failed re-attach keeps the route of the inotify
+            // watches that survive. On macOS the old stream is already gone,
+            // and the route is inert until the next attach or unwatch.
             if !had_route {
                 lock(demux).remove(workspace);
             }
@@ -1669,9 +1670,9 @@ mod attach_tests {
         assert!(fx.health.try_recv().is_err(), "B was never attached");
     }
 
-    /// A failed re-attach keeps the route of a watch whose root was already
-    /// routed, so surviving partial watches still deliver events after an
-    /// inotify limit hit; a first attach that fails removes its route.
+    /// A failed re-attach keeps the route of a root that was already routed
+    /// (the surviving inotify watches on Linux; inert on macOS), while a
+    /// first attach that fails removes its route.
     #[test]
     fn failed_reattach_keeps_an_existing_route() {
         let fx = fixture();

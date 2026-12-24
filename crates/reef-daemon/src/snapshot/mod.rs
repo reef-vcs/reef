@@ -417,7 +417,7 @@ struct Entry {
 }
 
 /// A failed notify watch waiting for its next retry.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Retry {
     /// The next retry's attempt index; the first retry is 0.
     attempt: u32,
@@ -455,6 +455,28 @@ fn retry_due(config: &WatcherSection, attempt: u32, now: Instant) -> Instant {
         .min(cap);
     now.checked_add(delay)
         .unwrap_or_else(|| now.checked_add(cap.min(MAX_RETRY_DELAY)).unwrap_or(now))
+}
+
+/// Starts the earliest due retry among `entries`, pushing only its due time
+/// forward so a retry that ends without an outcome is not picked again every
+/// tick and no other due workspace is starved.
+fn pick_retry(
+    entries: &mut HashMap<WorkspaceId, Entry>,
+    config: &WatcherSection,
+    now: Instant,
+) -> Option<WorkspaceId> {
+    let ws = entries
+        .iter()
+        .filter(|(_, entry)| entry.paused == 0 && entry.retry.is_some_and(|retry| retry.due <= now))
+        .min_by_key(|(_, entry)| entry.retry.map(|retry| retry.due))
+        .map(|(ws, _)| *ws)?;
+    let entry = entries.get_mut(&ws)?;
+    let attempt = entry.retry?.attempt.saturating_add(1);
+    entry.retry = Some(Retry {
+        attempt,
+        due: retry_due(config, attempt, now),
+    });
+    Some(ws)
 }
 
 #[derive(Debug, Default)]
@@ -1476,7 +1498,7 @@ impl Inner {
         let spec = entry.spec();
         let skip = skip_prefixes(&root, &spec.excludes, &spec.mounts);
         let watcher = self.watcher(kind);
-        if reason == TrackReason::Retried && self.stop.is_cancelled() {
+        if still_tracked && self.stop.is_cancelled() {
             return;
         }
         let outcome = if self.refuse_watches.load(Ordering::Relaxed) {
@@ -1484,7 +1506,7 @@ impl Inner {
         } else {
             watcher.watch(ws, &root, skip, defer)
         };
-        if reason == TrackReason::Retried && !self.settle_retry(ws, &watcher, generation) {
+        if still_tracked && !self.settle_watch(ws, &watcher, generation, reason) {
             return;
         }
         match outcome {
@@ -1521,26 +1543,38 @@ impl Inner {
         }
     }
 
-    /// After a retry's watch returned, whether it still owns the outcome. A
-    /// racing untrack is unwatched; a newer track owns the outcome and a
-    /// restore that re-tracked meanwhile gets its watch put back.
-    fn settle_retry(&self, ws: WorkspaceId, watcher: &Arc<dyn Watcher>, generation: u64) -> bool {
+    /// After a retried or rewatched watch returned, whether it still owns
+    /// the outcome. A racing untrack is unwatched; a newer track owns the
+    /// outcome, and for a retry a restore that re-tracked meanwhile gets its
+    /// watch put back.
+    fn settle_watch(
+        &self,
+        ws: WorkspaceId,
+        watcher: &Arc<dyn Watcher>,
+        generation: u64,
+        reason: TrackReason,
+    ) -> bool {
         let current = self.lock_entries().get(&ws).map(|entry| entry.generation);
         match current {
-            // An untrack raced the retry: leave the workspace alone.
+            // An untrack raced the track: leave the workspace alone.
             None => {
                 let _ = watcher.unwatch(ws);
-                // A restore may have re-tracked ws while unwatch waited: the
-                // check is under the lock so it cannot miss a fresh watch.
-                let restored = self.lock_entries().contains_key(&ws);
-                if restored {
-                    self.track(ws, TrackReason::Rewatched);
+                if reason == TrackReason::Retried {
+                    // A restore may have re-tracked ws while unwatch waited:
+                    // the check is under the lock so it cannot miss a fresh
+                    // watch.
+                    let restored = self.lock_entries().contains_key(&ws);
+                    if restored {
+                        self.track(ws, TrackReason::Rewatched);
+                    }
                 }
                 false
             }
-            // A newer track owns the outcome; re-tracking is idempotent.
+            // A newer track owns the outcome; a retry re-tracks once.
             Some(current) if current != generation => {
-                self.track(ws, TrackReason::Rewatched);
+                if reason == TrackReason::Retried {
+                    self.track(ws, TrackReason::Rewatched);
+                }
                 false
             }
             Some(_) => true,
@@ -1708,48 +1742,39 @@ impl Inner {
             .max(self.config.fallback_interval);
         let stale = self.journals.stale_set();
         let mut due = Vec::new();
-        let retry_ready = self
-            .lock_last_retry()
-            .is_none_or(|(end, took)| end.checked_add(took).is_none_or(|ready| now >= ready));
-        let can_retry = retry_ready && !self.rewatching.load(Ordering::Acquire);
+        let can_retry = !self.rewatching.load(Ordering::Acquire)
+            && self
+                .lock_last_retry()
+                .is_none_or(|(end, took)| end.checked_add(took).is_none_or(|ready| now >= ready));
         let mut retry = None;
-        for (ws, entry) in self.lock_entries().iter_mut() {
-            if can_retry
-                && entry.paused == 0
-                && let Some(candidate) = entry.retry
-                && candidate.due <= now
-                && retry.is_none_or(|(_, due): (WorkspaceId, Instant)| candidate.due < due)
-            {
-                // Push the due time forward as the retry starts, so one that
-                // ends without an outcome is not picked again every tick.
-                let attempt = candidate.attempt.saturating_add(1);
-                entry.retry = Some(Retry {
-                    attempt,
-                    due: retry_due(&self.config, attempt, now),
-                });
-                retry = Some((*ws, candidate.due));
-            }
-            if entry.task || entry.paused > 0 {
-                continue;
-            }
-            let since = now.saturating_duration_since(entry.last_completed);
-            let since_full = now.saturating_duration_since(entry.last_full_completed);
-            let fresh = !stale.contains(ws);
-            let idle_due = if fresh {
-                since_full >= watched_fallback && since >= self.config.min_interval
-            } else {
-                since >= self.config.fallback_interval
-            };
-            let fallback = match entry.dirty_since {
-                // A busy notify workspace still gets the timer's full scan.
-                Some(_) if since >= self.config.min_interval => {
-                    entry.watcher == WatcherKind::Notify && since_full >= watched_fallback
+        {
+            let mut entries = self.lock_entries();
+            for (ws, entry) in entries.iter_mut() {
+                if entry.task || entry.paused > 0 {
+                    continue;
                 }
-                None if idle_due => true,
-                _ => continue,
-            };
-            entry.task = true;
-            due.push((*ws, fallback));
+                let since = now.saturating_duration_since(entry.last_completed);
+                let since_full = now.saturating_duration_since(entry.last_full_completed);
+                let fresh = !stale.contains(ws);
+                let idle_due = if fresh {
+                    since_full >= watched_fallback && since >= self.config.min_interval
+                } else {
+                    since >= self.config.fallback_interval
+                };
+                let fallback = match entry.dirty_since {
+                    // A busy notify workspace still gets the timer's full scan.
+                    Some(_) if since >= self.config.min_interval => {
+                        entry.watcher == WatcherKind::Notify && since_full >= watched_fallback
+                    }
+                    None if idle_due => true,
+                    _ => continue,
+                };
+                entry.task = true;
+                due.push((*ws, fallback));
+            }
+            if can_retry {
+                retry = pick_retry(&mut entries, &self.config, now);
+            }
         }
         let mut tasks = self.lock_tasks();
         while tasks.try_join_next().is_some() {}
@@ -1757,8 +1782,7 @@ impl Inner {
             let inner = Arc::clone(self);
             tasks.spawn(async move { inner.run_task(ws, fallback).await });
         }
-        if let Some((ws, _)) = retry
-            && can_retry
+        if let Some(ws) = retry
             && !self.rewatching.swap(true, Ordering::AcqRel)
         {
             let inner = Arc::clone(self);
@@ -1970,6 +1994,81 @@ impl Manager {
             Ok(()) => entry.set_attention(attention),
             Err(error) => {
                 tracing::error!(workspace_id = %id, error = %ErrorChain(&error), "cannot mark the workspace");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace(n: u8) -> WorkspaceId {
+        format!("{n:016x}").parse().expect("workspace id")
+    }
+
+    /// Several due retries: `start_due` starts only the earliest due one and
+    /// bumps only its attempt and due time, leaving every other due entry
+    /// untouched so a stable map order cannot starve any workspace.
+    #[tokio::test]
+    async fn start_due_bumps_only_the_retry_it_starts() {
+        let config = WatcherSection {
+            backend: WatcherBackend::Watchman,
+            fallback_interval: Duration::from_secs(2),
+            watched_fallback_interval: Duration::from_hours(1),
+            ..WatcherSection::default()
+        };
+        let scheduler = Scheduler::new(&config, 1, Weak::new());
+        let test_now = Instant::now();
+        let mut originals = HashMap::new();
+        let winner = {
+            let mut entries = scheduler.inner.lock_entries();
+            for n in 1..=6 {
+                entries.insert(
+                    workspace(n),
+                    Entry {
+                        watcher: WatcherKind::Notify,
+                        dirty_since: None,
+                        task: false,
+                        last_completed: test_now,
+                        last_full_completed: test_now,
+                        paused: 0,
+                        untracked_reported: HashSet::new(),
+                        retry: None,
+                        generation: 1,
+                    },
+                );
+            }
+            // The earliest due is last in iteration order, so every entry
+            // before it is a provisional candidate that must not be bumped.
+            let keys: Vec<_> = entries.keys().copied().collect();
+            let mut winner = None;
+            for (i, ws) in keys.iter().enumerate() {
+                let offset = u64::try_from(i + 1).expect("small index") * 10;
+                let due = test_now
+                    .checked_sub(Duration::from_millis(offset))
+                    .unwrap_or(test_now);
+                let retry = Retry { attempt: 0, due };
+                entries.get_mut(ws).expect("entry").retry = Some(retry);
+                originals.insert(*ws, retry);
+                winner = Some(*ws);
+            }
+            winner.expect("a winner")
+        };
+        let before = Instant::now();
+        scheduler.inner.start_due();
+        let entries = scheduler.inner.lock_entries();
+        for (ws, entry) in entries.iter() {
+            let retry = entry.retry.expect("retry");
+            if *ws == winner {
+                assert_eq!(retry.attempt, 1, "the earliest due retry started");
+                assert!(retry.due > before, "only the winner's due moved forward");
+            } else {
+                assert_eq!(
+                    Some(&retry),
+                    originals.get(ws),
+                    "{ws} was not started or bumped"
+                );
             }
         }
     }
