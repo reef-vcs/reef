@@ -3327,6 +3327,137 @@ mod tests {
         }
     }
 
+    /// #653: a sole store mismatch takes a `low` disk's release first, as
+    /// a missing store does, on every backend and at `work` and `describe`,
+    /// whether the mismatch comes from the mark or only an unverified
+    /// store.
+    #[test]
+    fn a_low_disk_releases_before_a_store_mismatchs_move() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        for backend in ["apfs", "overlayfs"] {
+            for step in [Step::Work, Step::Describe] {
+                for marked in [true, false] {
+                    let mut ws = stepped(step, State::Draft, false);
+                    ws.commit_id = "c0ffee".into();
+                    ws.backend = backend.into();
+                    if marked {
+                        ws.attention = reef_client::json::AttentionMark::of(
+                            v1::Attention::StoreHashMismatch.into(),
+                        );
+                    }
+                    ws.stores = vec![mounted("deps", "vendor/deps", false)];
+                    let (hint, next) =
+                        advise_with_disk(&ws, false, false, Some(&low_disk(Some("idle1"))));
+                    assert_eq!(
+                        next,
+                        ["reef", "ws", "release", "idle1"],
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.starts_with(
+                            "The disk is nearly full (18 GiB free, floor 24 GiB): new workspaces are refused."
+                        ),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.ends_with(
+                            "The lockfile no longer matches mounted store deps; `reef here` gives the move that remounts it once space is freed."
+                        ),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #653: a `warn` disk's sentence comes before a sole store mismatch's
+    /// advice and leaves `next` as it was without a disk, on every backend
+    /// and at `work` and `describe`.
+    #[test]
+    fn a_warn_disk_prefixes_a_store_mismatchs_advice() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let warn = DiskStatus {
+            level: "warn".into(),
+            reasons: vec!["free_near_floor".into()],
+            ..low_disk(Some("idle1"))
+        };
+        for backend in ["apfs", "overlayfs"] {
+            for step in [Step::Work, Step::Describe] {
+                for marked in [true, false] {
+                    let mut ws = stepped(step, State::Draft, false);
+                    ws.commit_id = "c0ffee".into();
+                    ws.backend = backend.into();
+                    if marked {
+                        ws.attention = reef_client::json::AttentionMark::of(
+                            v1::Attention::StoreHashMismatch.into(),
+                        );
+                    }
+                    ws.stores = vec![mounted("deps", "vendor/deps", false)];
+                    let alone = advise_with_disk(&ws, false, false, None);
+                    let (hint, next) = advise_with_disk(&ws, false, false, Some(&warn));
+                    assert_eq!(next, alone.1, "{backend} {step:?} marked={marked}: {hint}");
+                    assert!(
+                        hint.starts_with(
+                            "Free disk space is getting low (18 GiB free, floor 24 GiB)."
+                        ),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.contains("`reef ws release idle1` frees it"),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                    assert!(
+                        hint.ends_with(&alone.0),
+                        "{backend} {step:?} marked={marked}: {hint}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #653: a missing install beside a sole store mismatch does not
+    /// replace the move with the install's lead at `work`, nor add its
+    /// sentence after the mismatch's hint at `describe`.
+    #[test]
+    fn a_missing_install_does_not_replace_a_store_mismatchs_move() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("package-lock.json"), "{}").unwrap();
+        let missing = Some(reef_client::json::WorkspaceDisk {
+            tracked_bytes: 0,
+            build_bytes: 0,
+            unshared_bytes: Some(0),
+            files: 1,
+            measured_at: None,
+            incomplete: false,
+            largest: Vec::new(),
+            missing_dependencies: vec![".".into()],
+        });
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.path = temp.path().display().to_string();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            ws.disk = missing.clone();
+            let (hint, next) = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                next,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?}: {hint}"
+            );
+            assert!(
+                hint.starts_with("The lockfile no longer matches mounted store deps;"),
+                "{step:?}: {hint}"
+            );
+            assert!(
+                !hint.contains("package-lock.json") && !hint.contains("npm"),
+                "{step:?}: {hint}"
+            );
+        }
+    }
+
     /// #646: every step other than `resolve` and `ask` gets the same move
     /// as `next` and named build for a store mismatch that is the only
     /// block.
