@@ -273,6 +273,7 @@ The details below list each migration and API revision since 0.4, and each chang
 
 ### Fixed
 
+- A conflict resolved by a snapshot of a Reef workspace no longer sometimes closes with no resolver in `reef conflict assignment` and on the conflict page (#496).
 - After a carried snapshot that read a conflict back fails to check out, a later write that resolves that conflict, while its markers are unchanged on disk, is taken instead of being recorded as a nested conflict (#574).
 - A snapshot that adopts a later write after an unsaved conflicted check-out no longer overwrites an edit made to that write's files during the snapshot. It now refuses, keeps the edit, and the next snapshot takes it (#583).
 - Policy evaluation now verifies each provenance record's signature once instead of on every call (#591): `EvaluatePolicy` over a change with many snapshots stays faster as its records grow, accepting and refusing the same records as before. A verified signature is cached in memory keyed by the BLAKE3 digests of the envelope and the public key; index columns are compared with the verified payload and key status and revocations are read again on every evaluation. No API revision or migration.
