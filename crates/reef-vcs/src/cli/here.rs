@@ -3503,6 +3503,97 @@ mod tests {
         }
     }
 
+    /// #653 review: a `store-hash-mismatch` mark with every store verified
+    /// is not a sole store mismatch, so a `low` disk does not hide
+    /// `ws inspect`.
+    #[test]
+    fn a_verified_mark_keeps_ws_inspect_before_a_low_disk() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let inspect = ["reef", "ws", "inspect", "0123456789abcdef"];
+        for step in [Step::Work, Step::Describe] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", true)];
+            let (hint, next) = advise_with_disk(&ws, false, false, Some(&low_disk(Some("idle1"))));
+            assert_eq!(next, inspect, "{step:?}: {hint}");
+            assert_eq!(
+                hint, "It needs attention; inspect it before going on.",
+                "{step:?}"
+            );
+        }
+    }
+
+    /// #653 review: at `resolve` and `ask` a sole store mismatch still
+    /// yields to the conflict advice (#634), so a `low` disk keeps its own
+    /// advice without the mismatch sentence, as main gives it.
+    #[test]
+    fn a_low_disk_leaves_resolve_and_ask_as_main_does() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let disk = low_disk(Some("idle1"));
+        for step in [Step::Resolve, Step::Ask] {
+            let mut ws = stepped(step, State::Draft, false);
+            ws.commit_id = "c0ffee".into();
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            let (hint, next) = advise_with_disk(&ws, false, false, Some(&disk));
+            assert_eq!(next, ["reef", "ws", "release", "idle1"], "{step:?}: {hint}");
+            assert!(
+                hint.starts_with(
+                    "The disk is nearly full (18 GiB free, floor 24 GiB): new workspaces are refused."
+                ),
+                "{step:?}: {hint}"
+            );
+            assert!(!hint.contains("no longer matches"), "{step:?}: {hint}");
+            assert!(!hint.contains("space is freed"), "{step:?}: {hint}");
+        }
+    }
+
+    /// #653 review: a `warn` disk's sentence and idle release prefix a sole
+    /// store mismatch's move at `await_help`, at the `dependency` step and
+    /// while behind trunk, through the early return before those arms.
+    #[test]
+    fn a_warn_disk_prefixes_a_store_mismatch_before_early_return_arms() {
+        use v1::{ChangeStep as Step, LifecycleState as State};
+        let warn = DiskStatus {
+            level: "warn".into(),
+            reasons: vec!["free_near_floor".into()],
+            ..low_disk(Some("idle1"))
+        };
+        let cases: [(Step, State, Option<u32>); 3] = [
+            (Step::AwaitHelp, State::Proposed, None),
+            (Step::Dependency, State::Draft, None),
+            (Step::Work, State::Draft, Some(4)),
+        ];
+        for (step, state, behind) in cases {
+            let mut ws = stepped(step, state, false);
+            ws.commit_id = "c0ffee".into();
+            ws.behind_trunk = behind;
+            ws.attention =
+                reef_client::json::AttentionMark::of(v1::Attention::StoreHashMismatch.into());
+            ws.stores = vec![mounted("deps", "vendor/deps", false)];
+            let alone = advise_with_disk(&ws, false, false, None);
+            assert_eq!(
+                alone.1,
+                ["reef", "ws", "move", "0123456789abcdef", "--change", "@"],
+                "{step:?} behind={behind:?}: {}",
+                alone.0
+            );
+            let (hint, next) = advise_with_disk(&ws, false, false, Some(&warn));
+            assert_eq!(next, alone.1, "{step:?} behind={behind:?}: {hint}");
+            assert_eq!(
+                hint,
+                format!(
+                    "Free disk space is getting low (18 GiB free, floor 24 GiB). The largest idle workspace is idle1 (bot, 5.0 GiB); `reef ws release idle1` frees it. {}",
+                    alone.0
+                ),
+                "{step:?} behind={behind:?}"
+            );
+        }
+    }
+
     /// #646: every step other than `resolve` and `ask` gets the same move
     /// as `next` and named build for a store mismatch that is the only
     /// block.
