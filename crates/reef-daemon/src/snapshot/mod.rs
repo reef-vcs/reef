@@ -723,6 +723,13 @@ impl Scheduler {
         self.inner.refuse_watches.store(true, Ordering::Relaxed);
     }
 
+    /// Test hook: undoes [`Scheduler::refuse_watches`]; watches from now on
+    /// attach again.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn allow_watches(&self) {
+        self.inner.refuse_watches.store(false, Ordering::Relaxed);
+    }
+
     /// Test hook: undoes [`Scheduler::pause_watcher`]; events from now on
     /// are delivered again. Those dropped meanwhile stay lost.
     #[cfg(any(test, feature = "testing"))]

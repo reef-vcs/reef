@@ -26,6 +26,7 @@ use reef_api::v1::{
 #[cfg(target_os = "linux")]
 use reef_api::v1::{Backend, WatchState};
 use reef_daemon::model::WorkspaceId;
+use reef_daemon::presence::DaemonKey;
 use reef_daemon::snapshot::PauseGuard;
 use reef_daemon::workspace::SnapshotSpec;
 
@@ -3014,6 +3015,61 @@ async fn no_watcher_falls_back_to_the_timer() {
     .await;
     let row = inspect(&daemon, &repo, &ws).await;
     assert!(tree_has(&repo.root, &row.commit_id, "unwatched.txt").await);
+}
+
+// A failed notify watch is retried on the fallback timer with backoff; a
+// successful retry clears the mark and its inbox item.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_watch_is_retried_and_clears() {
+    let (daemon, repo) = fixture().await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    scheduler.refuse_watches();
+    let ws = create(&daemon, &repo, None).await;
+    assert_eq!(
+        inspect(&daemon, &repo, &ws).await.attention(),
+        Attention::WatchFailed
+    );
+    let id = id_of(&ws);
+    let state = daemon.handle.state();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state
+        .presence
+        .daemon_entry(DaemonKey::Attention(id))
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "no ATTENTION entry");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    scheduler.allow_watches();
+    wait_for(
+        FALLBACK * 3 + Duration::from_secs(10),
+        "the retried watch to attach",
+        || async { inspect(&daemon, &repo, &ws).await.attention() == Attention::Unspecified },
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state
+        .presence
+        .daemon_entry(DaemonKey::Attention(id))
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "the ATTENTION entry never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    write(&ws, "reattached.txt", "x\n");
+    wait_for(
+        FALLBACK * 3 + Duration::from_secs(10),
+        "a snapshot after the retried watch attached",
+        || async {
+            !inspect(&daemon, &repo, &ws)
+                .await
+                .last_snapshot_operation_id
+                .is_empty()
+        },
+    )
+    .await;
+    let row = inspect(&daemon, &repo, &ws).await;
+    assert!(tree_has(&repo.root, &row.commit_id, "reattached.txt").await);
 }
 
 // A workspace whose watch works waits `watched_fallback_interval` for a
