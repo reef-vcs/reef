@@ -251,6 +251,7 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
   const row = page.getByRole("listitem").filter({ has: sentence });
   // By its tag: a hidden list leaves the accessibility tree.
   const names = row.locator("ul");
+  const times = row.locator("time");
   await expect(names).toHaveAccessibleName("Test outcome changes");
   await expect(row.getByText("and 1 more in its report")).toBeVisible();
   const shot = () => settledScreenshot(page, row, { mask: [names] });
@@ -260,13 +261,33 @@ test("a test name cannot hide a removed test or paint over the counts, nor a dif
     const height = await page.evaluate(() => document.documentElement.scrollHeight);
     await page.setViewportSize({ width, height: height + 400 });
     const where = `${scheme}-${String(width)}`;
+    // Hide the relative time's glyphs inside a box as wide as they are, so a
+    // minute tick's longer label neither paints nor reflows the line. A mask
+    // would follow the new label's width instead of keeping the box, and a
+    // mark from a hostile name that paints over the box still shows.
+    await times.evaluateAll((els) => {
+      for (const el of els) {
+        el.style.whiteSpace = "nowrap";
+        el.style.display = "inline-block";
+        el.style.width = `${el.getBoundingClientRect().width}px`;
+        el.style.visibility = "hidden";
+      }
+    });
     const drawn = await shot();
     // The same DOM change a minute tick makes when the evidence is at least a
     // minute old: the shot comparison must not depend on the relative time.
-    await row.locator("time").evaluate((t) => (t.textContent = "59 min ago"));
+    await times.evaluate((t) => (t.textContent = "59 min ago"));
     await names.evaluate((list) => (list.style.visibility = "hidden"));
     const hidden = await shot();
     await names.evaluate((list) => (list.style.visibility = ""));
+    await times.evaluateAll((els) => {
+      for (const el of els) {
+        el.style.whiteSpace = "";
+        el.style.display = "";
+        el.style.width = "";
+        el.style.visibility = "";
+      }
+    });
     if (!drawn.equals(hidden)) {
       await writeFile(testInfo.outputPath(`row-drawn-${where}.png`), drawn);
       await writeFile(testInfo.outputPath(`row-hidden-${where}.png`), hidden);
