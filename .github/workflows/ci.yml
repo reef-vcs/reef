@@ -478,6 +478,7 @@ jobs:
       # step's 26 minutes. To run them all
       # on a branch, start the workflow by hand: `gh workflow run ci.yml --ref <branch>`.
       - name: Daemon tests on fuse-overlayfs (unprivileged)
+        if: ${{ !cancelled() }}
         env:
           FILTER: ${{ github.event_name == 'pull_request' && 'kind(lib) | binary(/^(backend_conformance|base_cache|backup|disk|disk_full|files|gc|hostile_repo|inotify_instances|integration|leases|narrowed|overlay_restart|reads|snapshots|status_index|stores|watchman|workspace_root|workspaces|writes)$/)' || 'all()' }}
         run: cargo nextest run -p reef-daemon --features privileged-tests -E "$FILTER"
