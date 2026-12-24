@@ -16,6 +16,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
@@ -50,11 +51,21 @@ fn reef_in(state_dir: &Path) -> Command {
         "AI_AGENT",
         "CLAUDECODE",
         "CLAUDE_CODE_SESSION_ID",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
     ] {
         command.env_remove(var);
     }
     command.env("REEF_STATE_DIR", state_dir);
+    command.env("CARGO_HOME", empty_cargo_home());
     command
+}
+
+/// An empty directory for `CARGO_HOME`, so no test reads the user's
+/// `~/.cargo/config.toml`.
+fn empty_cargo_home() -> &'static Path {
+    static DIR: OnceLock<TempDir> = OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().unwrap()).path()
 }
 
 /// `reef --no-autostart` against `daemon`.
@@ -2904,6 +2915,74 @@ async fn ws_run_names_each_stores_own_build() {
     }
 }
 
+/// #559: `reef ws run` notes a cargo target directory outside the
+/// workspace on stderr, before the command starts, on create and attach.
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_run_warns_when_cargo_target_dir_is_outside_the_workspace() {
+    let (daemon, repo) = with_repo().await;
+    let shared = new_dir(&daemon, "shared-cargo-target");
+    let anchor = "docs/disk.md#one-target-directory-per-workspace";
+
+    let mut command = reef(&daemon);
+    command.env("CARGO_TARGET_DIR", &shared);
+    let output = run(command, &["ws", "run", "--repo", &repo.id, "--", "true"]).await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(
+        note.contains(&format!(
+            "reef: Cargo's target directory {}",
+            shared.display()
+        )),
+        "{note}"
+    );
+    assert!(note.contains(anchor), "{note}");
+
+    let created = create(&daemon, &repo).await;
+    let id = created["id"].as_str().unwrap();
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+
+    let mut command = reef(&daemon);
+    command.env("CARGO_TARGET_DIR", &shared);
+    let output = run(
+        command,
+        &["ws", "run", "--workspace", id, "--keep", "--", "true"],
+    )
+    .await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(note.contains(anchor), "{note}");
+
+    let mut command = reef(&daemon);
+    command.env("CARGO_TARGET_DIR", path.join("target"));
+    let output = run(
+        command,
+        &["ws", "run", "--workspace", id, "--keep", "--", "true"],
+    )
+    .await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(!note.contains(anchor), "{note}");
+
+    let env_arg = format!("--env=CARGO_TARGET_DIR={}", shared.display());
+    let output = run(
+        reef(&daemon),
+        &[
+            "ws",
+            "run",
+            "--workspace",
+            id,
+            "--keep",
+            &env_arg,
+            "--",
+            "true",
+        ],
+    )
+    .await;
+    output.clone().assert().success();
+    let note = stderr(&output);
+    assert!(note.contains(anchor), "{note}");
+}
+
 /// `reef` against `daemon`, run from `dir`.
 fn reef_at(daemon: &TestDaemon, dir: &Path) -> Command {
     let mut command = reef(daemon);
@@ -3916,6 +3995,107 @@ async fn here_inside_ws_run() {
         "{text}"
     );
     assert!(text.contains("\nlease:         active, "), "{text}");
+}
+
+/// #559: `reef here` names a cargo target directory outside the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_warns_when_cargo_target_dir_is_outside_the_workspace() {
+    let (daemon, repo) = with_repo().await;
+    let created = create(&daemon, &repo).await;
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let baseline = json(&run(reef_at(&daemon, &path), &["here", "-o", "json"]).await);
+    let plain_hint = baseline["hint"].as_str().unwrap();
+    assert!(
+        !plain_hint.contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{baseline}"
+    );
+
+    let shared = new_dir(&daemon, "shared-cargo-target");
+    let mut command = reef_at(&daemon, &path);
+    command.env("CARGO_TARGET_DIR", &shared);
+    let value = json(&run(command, &["here", "-o", "json"]).await);
+    let hint = value["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{value}"
+    );
+    assert!(
+        hint.contains(shared.to_str().unwrap()),
+        "the hint names the target directory: {value}"
+    );
+    assert_eq!(value["next"], baseline["next"], "{value}");
+}
+
+/// #559: a cargo target directory inside the workspace gets no warning.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_accepts_a_cargo_target_dir_inside_the_workspace() {
+    let (daemon, repo) = with_repo().await;
+    let created = create(&daemon, &repo).await;
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let baseline = json(&run(reef_at(&daemon, &path), &["here", "-o", "json"]).await);
+
+    let mut command = reef_at(&daemon, &path);
+    command.env("CARGO_TARGET_DIR", path.join("target"));
+    let value = json(&run(command, &["here", "-o", "json"]).await);
+    assert_eq!(value["hint"], baseline["hint"], "{value}");
+    assert_eq!(value["next"], baseline["next"], "{value}");
+}
+
+/// #559: `reef here` warns for a shared cargo build directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_warns_when_cargo_build_dir_is_outside_the_workspace() {
+    let (daemon, repo) = with_repo().await;
+    let created = create(&daemon, &repo).await;
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let baseline = json(&run(reef_at(&daemon, &path), &["here", "-o", "json"]).await);
+
+    let shared = new_dir(&daemon, "shared-cargo-build");
+    let mut command = reef_at(&daemon, &path);
+    command.env("CARGO_BUILD_BUILD_DIR", &shared);
+    let value = json(&run(command, &["here", "-o", "json"]).await);
+    let hint = value["hint"].as_str().unwrap();
+    assert!(hint.contains("build directory"), "{value}");
+    assert!(hint.contains("CARGO_BUILD_BUILD_DIR"), "{value}");
+    assert!(hint.contains(shared.to_str().unwrap()), "{value}");
+    assert!(
+        hint.contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{value}"
+    );
+    assert_eq!(value["next"], baseline["next"], "{value}");
+}
+
+/// #559: `reef here` reads `.cargo/config.toml` from the directory it runs
+/// in when that directory is inside the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn here_searches_cargo_config_from_the_current_directory() {
+    let (daemon, repo) = with_repo().await;
+    let created = create(&daemon, &repo).await;
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let shared = new_dir(&daemon, "config-shared-cargo-target");
+    let sub = path.join("sub");
+    std::fs::create_dir_all(sub.join(".cargo")).unwrap();
+    std::fs::write(
+        sub.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"{}\"\n", shared.display()),
+    )
+    .unwrap();
+
+    let root = json(&run(reef_at(&daemon, &path), &["here", "-o", "json"]).await);
+    assert!(
+        !root["hint"]
+            .as_str()
+            .unwrap()
+            .contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{root}"
+    );
+    let value = json(&run(reef_at(&daemon, &sub), &["here", "-o", "json"]).await);
+    let hint = value["hint"].as_str().unwrap();
+    assert!(hint.contains(shared.to_str().unwrap()), "{value}");
+    assert!(
+        hint.contains("docs/disk.md#one-target-directory-per-workspace"),
+        "{value}"
+    );
+    assert_eq!(value["next"], root["next"], "{value}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
