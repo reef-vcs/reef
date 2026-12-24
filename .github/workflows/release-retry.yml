@@ -1,11 +1,16 @@
 name: Release retry
 
-# A tag's Release run that GitHub cancelled for lack of hosted macOS arm64 capacity needed a
-# person to run `gh run rerun --failed` once the run had ended (0.5.0 needed 11 attempts). This
-# reruns only hosted-capacity cancellations and never touches a real failure. It runs from main,
-# so a pull request's dry run of release.yml cannot change it, and the job's `if` ignores
-# pull_request runs: only a tag push's failed run passes. To stop it, cancel its run. It is safe
-# to run twice on one run: concurrency serializes it, and it re-reads the run each pass.
+# A tag's Release run cancelled by lack of hosted macOS arm64 capacity needed a person to run
+# `gh run rerun --failed`: 0.5.0 needed 11 reruns (12 attempts). This workflow handles one
+# completed attempt per event and asks for at most one rerun; the next attempt's completion
+# event drives the next pass. It retries only jobs cancelled with the hosted-capacity check-run
+# annotation, never a real failure or another cancellation. It runs from main, so a pull
+# request's dry run of release.yml cannot change it, and its `if` drops pull_request runs. To
+# stop it, set the repository variable RELEASE_RETRY to off (`gh variable set RELEASE_RETRY
+# --body off --repo reef-vcs/reef`), disable the workflow (`gh workflow disable
+# release-retry.yml`), or cancel the Release run itself (a cancelled run's conclusion matches no
+# trigger). Concurrency serializes passes for one run; a duplicate event sees the newer attempt
+# and exits as stale.
 
 on:
   workflow_run:
@@ -35,13 +40,14 @@ jobs:
   retry:
     name: retry Release
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 10
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.conclusion == 'failure' &&
-       startsWith(github.event.workflow_run.head_branch, 'v') &&
-       github.event.workflow_run.repository.full_name == github.repository)
+      vars.RELEASE_RETRY != 'off' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'failure' &&
+        startsWith(github.event.workflow_run.head_branch, 'v') &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,5 +57,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          EVENT_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           TREAT_CANCELLED_AS_CAPACITY: ${{ inputs.treat_cancelled_as_capacity && '1' || '' }}
         run: scripts/release-retry.sh "$RUN_ID"
