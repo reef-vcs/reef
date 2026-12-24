@@ -146,8 +146,14 @@ jobs:
             fi
           fi
           # Fail now, not after the builds, if the release would have no
-          # notes; a dry run checks them too.
-          scripts/release-notes.sh "$version" >/dev/null
+          # notes or notes GitHub refuses (over 125,000 characters, which
+          # release-notes.sh cuts to 120,000); a dry run checks them too.
+          notes="$(scripts/release-notes.sh "$version")"
+          chars="$(perl -CI -0777 -ne 'print length' <<<"$notes")"
+          if (( chars > 125000 )); then
+            echo "::error file=CHANGELOG.md::the release notes for $version are $chars characters; GitHub refuses over 125,000"
+            exit 1
+          fi
           # The packages name this version and pin its tag (R2.25): a release
           # pull request that bumped the version without `just packages`
           # fails here.

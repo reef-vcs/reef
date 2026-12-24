@@ -1,3 +1,0 @@
-section: Fixed
-
-- A remote token's request limit (`max_requests_per_token`) now counts a reset request's snapshot and rewrite (`DescribeChange`, `AbandonChange`, `EditFiles`, `RebaseChange`, `UndoOperation`, `TransitionChange` or `RevertChange`) until that work ends (#614). Before, resetting freed the token's slot while the snapshot or spawned rewrite kept running, so a token could run more work at once than its limit allows. A `LandChange`'s judged task holds its slot through decide, write and the worker wake; the landing worker's later rewrite holds none. Local calls are unchanged. No API revision.

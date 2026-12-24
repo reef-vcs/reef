@@ -6,7 +6,7 @@ Reef.app puts the triage inbox ([inbox](inbox.md)) in your Mac's menu bar or Lin
 
 On Linux, the release carries `Reef-<version>-<target>.deb` and `Reef-<version>-<target>.rpm` for `x86_64` and `aarch64`, built on Ubuntu 22.04 for Ubuntu 22.04 and later, Debian 12 and later, and Fedora 40 and later. Download the package for your architecture, `Reef-<version>-<target>.deb.asc` for the `.deb`, `SHA256SUMS`, `SHA256SUMS.asc` and `reef-release.asc` from the release. The package is signed with the release GPG key (R3.41, [ADR 0121](adr/0121-the-desktop-shell-on-linux.md#signing)); `apt` and `dnf` do not check these signatures on a file installed by path, so check before installing. There are no apt or dnf repositories yet (R4.17).
 
-Check the key once: `gpg --show-keys reef-release.asc` prints its fingerprint, which must match the fingerprint of the committed `packaging/linux/reef-release.asc` (the release's `reef-release.asc` is a copy of that file).
+Check the key once: `gpg --show-keys reef-release.asc` prints its fingerprint, which must be `B561 CFE8 E0F1 3A60 7C54  4DB4 C3A1 A1BB 91BD FF43`, the fingerprint of the committed `packaging/linux/reef-release.asc` (the release's `reef-release.asc` is a copy of that file).
 
 For the `.deb`:
 

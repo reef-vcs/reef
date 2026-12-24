@@ -10,7 +10,7 @@
         "source": "git-subdir",
         "url": "https://github.com/reef-vcs/reef.git",
         "path": "plugins/agent-plugins",
-        "ref": "v0.4.2"
+        "ref": "v0.5.0"
       },
       "policy": {
         "installation": "AVAILABLE",

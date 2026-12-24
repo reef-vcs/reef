@@ -2,6 +2,8 @@
 
 Source of truth for scope: [`docs/dev-phases.md`](../../dev-phases.md) (Phase 3 tables) and [`docs/design.md`](../../design.md) (Data model, Landing, What evidence proves, CI load, Provenance, Durability and backup, Human interface). These files expand each Phase 3 row into an implementation brief. They are written for an implementing agent, not for humans: every decision that could be made in advance has been made here, and the brief says so. If a brief and `dev-phases.md` disagree on scope, the brief wins for the implementation and the disagreement is fixed in `dev-phases.md` in the same PR. Where a brief departs from `dev-phases.md`, the departure is listed under "Departures from dev-phases.md" below, and `dev-phases.md` was edited to match when the brief was written. Briefs are added as each ticket starts, so the table below fills in with them.
 
+Phase 3 was released as 0.5.0 (2026-12-23). Its ten exit criteria are met, each with the test that proves it, in [`docs/dev-phases.md`](../../dev-phases.md#phase-3-evidence-proposals-and-landing). R3.49, the Windows desktop app, left the phase for the cross-cutting tickets: it waits on RX.05, and no exit criterion needs it.
+
 Phase 2 is complete and released as 0.2.0 to 0.4.0 (0.4.2 on jj-lib 0.47.0, 2026-11-05). What it left behind, and what every Phase 3 brief builds on:
 
 - **The v1 API** (`reef.api.v1`, ADR 0029): every RPC classified `READ`, `WRITE` or `ADMIN`; `API_REVISION` and `API_DIGESTS` bumped on every schema change; the review checklist; `buf` lint and breaking checks. Writes coordinate with live workspaces (ADR 0031) and record `reef.*` attributes and the caller's `reef-agent` on every operation. Errors carry `ErrorDetail { kind, chain, hint, next }` and a reason constant documented on each RPC.
@@ -65,7 +67,7 @@ Phase 2 is complete and released as 0.2.0 to 0.4.0 (0.4.2 on jj-lib 0.47.0, 2026
 | R3.46 | [R3.46-instruction-webhooks.md](R3.46-instruction-webhooks.md) (three pull requests) | L | R3.12, R3.40 | none listed; closes R3.12's and R3.32's ended session (a runner wakes it) |
 | R3.47 | [R3.47-landed-history-and-revert.md](R3.47-landed-history-and-revert.md) | L | R3.37, R2.21, R3.43 | none listed |
 | R3.48 | [R3.48-evidence-across-edits.md](R3.48-evidence-across-edits.md) | M | R3.15, R3.11 | none listed |
-| R3.49 | not yet briefed (Desktop shell on Windows) | L | RX.05, R3.41 | none listed |
+| R3.49 | not yet briefed (Desktop shell on Windows; cross-cutting since 0.5.0) | L | RX.05, R3.41 | none listed |
 | #258 | [issue-258-reef-publish.md](issue-258-reef-publish.md) | M | R3.09, R1.16, R2.08, R2.13 | R3.17 (pushes through its push path); through it R4.14 |
 | #259, #248 | [issue-259-reef-rebase.md](issue-259-reef-rebase.md) | L | R3.09, R3.13, R3.25, R3.27, #258 | #262, #261, R3.10, R3.11, R3.17 (fetches through its fetch path); through it R4.14 |
 | #260 | [issue-260-macos-workspace-path.md](issue-260-macos-workspace-path.md) | S | R1.04, RX.01 | none listed |
