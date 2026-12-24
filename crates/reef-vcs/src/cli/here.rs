@@ -254,30 +254,47 @@ fn overlap_hint(ws: &Workspace) -> Option<String> {
 }
 
 /// [`advise`], with the disk's word where it matters (#272): a `low` disk
-/// after divergence, a mark that blocks the work and an expiring lease;
-/// then a conflict to resolve or a person to wait for (steps `resolve`,
-/// `ask`, `await_help`), or being behind trunk; then missing dependencies
-/// while the step is `work`, where the agent is about to build: a missing
+/// after divergence, a mark that blocks the work and an expiring lease,
+/// but before a block that only a store mismatch causes (#653); then a
+/// conflict to resolve or a person to wait for (steps `resolve`, `ask`,
+/// `await_help`), or being behind trunk; then missing dependencies while
+/// the step is `work`, where the agent is about to build: a missing
 /// store's build or mount (#602), else an install (#195); then a `warn`
-/// disk. At the steps that may still build, the dependencies are a
-/// sentence after the hint; at the rest they are left out (#333).
+/// disk. A sole store mismatch takes a `warn` disk's sentence before its
+/// hint and skips the dependency arms, as a missing store takes a `low`
+/// disk first (#653). At the steps that may still build, the dependencies
+/// are a sentence after the hint; at the rest they are left out (#333).
 fn advise_with_disk(
     ws: &Workspace,
     in_run: bool,
     held: bool,
     disk: Option<&DiskStatus>,
 ) -> (String, Vec<String>) {
-    let urgent = ws.divergent
-        || blocked_before_step(ws)
-        || ws
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.state == "in_grace" && !in_run);
+    let grace = ws
+        .lease
+        .as_ref()
+        .is_some_and(|lease| lease.state == "in_grace" && !in_run);
+    let mismatch = store_mismatch_leads(ws);
+    let urgent = ws.divergent || grace || (blocked_before_step(ws) && !mismatch);
     if !usable(ws) || urgent {
         return advise(ws, in_run, held);
     }
     if let Some(disk) = disk.filter(|disk| disk.level == "low") {
-        return disk_advice(ws, disk, true);
+        let (hint, next) = disk_advice(ws, disk, true);
+        if mismatch {
+            return (
+                format!(
+                    "{hint} {}",
+                    mismatched_stores_remounts(ws, "space is freed")
+                ),
+                next,
+            );
+        }
+        return (hint, next);
+    }
+    // A missing install must not replace a sole store mismatch's move.
+    if mismatch {
+        return advise_with_warn_disk(ws, in_run, held, disk);
     }
     // A conflict, and a person the change waits for, come before
     // dependencies and a `warn` disk, and alone.
@@ -818,6 +835,17 @@ fn store_mismatch_yields(ws: &Workspace) -> bool {
     store_mismatch_only(ws) && matches!(ws.step.as_deref(), Some("resolve" | "ask"))
 }
 
+/// Whether `store_mismatch_advice` would lead: a sole store mismatch with
+/// no missing store beside it, at a step other than `resolve` and `ask`,
+/// naming at least one unverified store. Such a block takes a `low` disk
+/// and a `warn` disk's sentence as a missing store does (#653).
+fn store_mismatch_leads(ws: &Workspace) -> bool {
+    ws.missing_stores.is_empty()
+        && store_mismatch_only(ws)
+        && !store_mismatch_yields(ws)
+        && ws.stores.iter().any(|store| !store.verified)
+}
+
 /// The sentence naming each store whose lockfile no longer matches.
 fn mismatched_stores(ws: &Workspace) -> String {
     let names: Vec<&str> = ws
@@ -846,6 +874,21 @@ fn mismatched_stores_text(ws: &Workspace) -> String {
     )
 }
 
+/// The sentence naming each mismatched store and saying `reef here` gives
+/// the move that remounts it once the lease is renewed (#652) or space is
+/// freed (#653).
+fn mismatched_stores_remounts(ws: &Workspace, then: &str) -> String {
+    let remounts = if ws.stores.iter().filter(|store| !store.verified).count() == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    format!(
+        "{}; `reef here` gives the move that remounts {remounts} once {then}.",
+        mismatched_stores(ws)
+    )
+}
+
 /// #646: the way out of a store mismatch: make the move that remounts
 /// the store `next`, and name each mismatched store's build for its new
 /// lockfile in store order, as what the move asks for when a build is
@@ -860,14 +903,17 @@ fn mismatched_stores_text(ws: &Workspace) -> String {
 /// main's `ws inspect`, #636), another blocking mark, or no unverified
 /// store named. A lease in its grace outside `ws run` renews first
 /// (#652): `next` is the renew, and the hint names each mismatched store
-/// and says `reef here` gives the move once the lease is renewed.
+/// and says `reef here` gives the move once the lease is renewed. Outside
+/// grace, `advise_with_disk` puts a `low` disk's release and a `warn`
+/// disk's sentence before this advice, as a missing store does, and never
+/// lets a missing install replace the move (#653).
 fn store_mismatch_advice(
     ws: &Workspace,
     in_run: bool,
     held: bool,
     lease_state: &str,
 ) -> Option<(String, Vec<String>)> {
-    if !ws.missing_stores.is_empty() || !store_mismatch_only(ws) {
+    if !store_mismatch_leads(ws) {
         return None;
     }
     let mismatched: Vec<(&str, Vec<String>)> = ws
@@ -886,11 +932,10 @@ fn store_mismatch_advice(
     }
     if lease_state == "in_grace" && !in_run {
         let (grace, renew) = grace_advice(ws);
-        let remounts = if mismatched.len() == 1 { "it" } else { "them" };
         return Some((
             format!(
-                "{grace} {}; `reef here` gives the move that remounts {remounts} once the lease is renewed.",
-                mismatched_stores(ws)
+                "{grace} {}",
+                mismatched_stores_remounts(ws, "the lease is renewed")
             ),
             renew,
         ));
