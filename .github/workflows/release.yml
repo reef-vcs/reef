@@ -230,7 +230,9 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: [check-version, web]
-    runs-on: ${{ matrix.os }}
+    # A tag's arm64 leg can move to the maintainers' Mac with RELEASE_MACOS_RUNNER
+    # (CONTRIBUTING.md); a pull request never reaches it.
+    runs-on: ${{ matrix.os == 'macos-15' && github.event_name != 'pull_request' && vars.RELEASE_MACOS_RUNNER == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64","reef-mac"]') || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -249,10 +251,28 @@ jobs:
           persist-credentials: false
       # A release builds from scratch; dry runs reuse a cache.
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        if: runner.environment == 'github-hosted'
         with:
           target: ${{ matrix.target }}
           cache: ${{ needs.check-version.outputs.publish != 'true' }}
           cache-key: ${{ matrix.target }}
+      # A fresh toolchain on the runner's scratch disk, not reefci's ~/.rustup that same-repo pull
+      # requests can write; setup-rust-toolchain's macOS step needs Homebrew's bash.
+      - name: Rust toolchain (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "npm_config_cache=$RUNNER_TEMP/npm"
+            echo "CARGO_BUILD_WARNINGS=deny"
+          } >>"$GITHUB_ENV"
+          echo "$CARGO_HOME/bin" >>"$GITHUB_PATH"
+          export PATH="$CARGO_HOME/bin:$PATH"
+          rustup toolchain install
+          rustc --version
       - name: Install musl tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -565,7 +585,7 @@ jobs:
   install:
     name: install.sh on ${{ matrix.os }}
     needs: checksums
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-15' && github.event_name != 'pull_request' && vars.RELEASE_MACOS_RUNNER == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64","reef-mac"]') || matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -623,7 +643,7 @@ jobs:
   homebrew-test:
     name: brew install
     needs: [check-version, checksums]
-    runs-on: macos-15
+    runs-on: ${{ github.event_name != 'pull_request' && vars.RELEASE_MACOS_RUNNER == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64","reef-mac"]') || 'macos-15' }}
     timeout-minutes: 15
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
@@ -641,6 +661,23 @@ jobs:
         with:
           name: SHA256SUMS
           path: dist
+      # reefci has no Homebrew, and a release job must not use the owner's: a scratch clone of
+      # Homebrew's current release, on the runner's temporary disk.
+      - name: Homebrew
+        if: runner.environment == 'self-hosted'
+        run: |
+          # reefci's PATH has no Homebrew, so gh may be absent; the public API answers either way.
+          if command -v gh >/dev/null; then
+            tag=$(gh release view --repo Homebrew/brew --json tagName --jq .tagName)
+          else
+            tag=$(curl -fsSL https://api.github.com/repos/Homebrew/brew/releases/latest | jq -r .tag_name)
+          fi
+          git clone --depth 1 --branch "$tag" https://github.com/Homebrew/brew "$RUNNER_TEMP/homebrew"
+          {
+            echo "HOMEBREW_CACHE=$RUNNER_TEMP/homebrew-cache"
+            echo "HOMEBREW_NO_ANALYTICS=1"
+          } >>"$GITHUB_ENV"
+          echo "$RUNNER_TEMP/homebrew/bin" >>"$GITHUB_PATH"
       - run: |
           scripts/update-tap.sh "$VERSION" dist/SHA256SUMS --base-url "file://$PWD/dist" --out reef.rb
           brew tap-new --no-git reef-vcs/scratch
@@ -843,6 +880,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      # Which jobs ran on the self-hosted Mac, for the release notes' disclosure.
+      actions: read
       # Build provenance (RX.01, S-06): the OIDC token the attestation is signed with, and the
       # repository's attestation store. This job only: dry runs attest nothing.
       id-token: write
@@ -912,6 +951,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           scripts/release-notes.sh "$VERSION" >notes.md
+          self_hosted=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" --jq '[.jobs[] | select(.labels | index("reef-mac")) | .name] | join(", ")')
+          if [[ -n "$self_hosted" ]]; then
+            printf "\nThese jobs ran on the maintainers' self-hosted Mac, not GitHub's runners: %s. The provenance attestation records the publish job's runner either way.\n" "$self_hosted" >>notes.md
+          fi
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Reef $VERSION" --notes-file notes.md \
             dist/*.tar.gz dist/*.mcpb dist/*.dmg dist/*.deb dist/*.rpm dist/*.deb.asc \
