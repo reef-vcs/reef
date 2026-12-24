@@ -3041,11 +3041,12 @@ async fn a_failed_watch_is_retried_and_clears() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     scheduler.allow_watches();
-    wait_for(
-        FALLBACK * 3 + Duration::from_secs(10),
-        "the retried watch to attach",
-        || async { inspect(&daemon, &repo, &ws).await.attention() == Attention::Unspecified },
-    )
+    // Two failed macOS first-cookie confirms (`CONFIRM_TIMEOUT`, 10 s each)
+    // can come before a retry attaches.
+    let bound = FALLBACK * 3 + 2 * Duration::from_secs(10) + Duration::from_secs(10);
+    wait_for(bound, "the retried watch to attach", || async {
+        inspect(&daemon, &repo, &ws).await.attention() == Attention::Unspecified
+    })
     .await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while state
@@ -3056,20 +3057,40 @@ async fn a_failed_watch_is_retried_and_clears() {
         assert!(Instant::now() < deadline, "the ATTENTION entry never ended");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    write(&ws, "reattached.txt", "x\n");
+    // Wait for the first full scan after the retry to finish taking the
+    // journal, so a snapshot already in flight cannot take the write below.
+    let journals = scheduler.journals();
+    wait_for(bound, "the first full scan after the retry", || async {
+        journals
+            .journal_of(id)
+            .is_some_and(|(_, stale)| stale.is_none())
+    })
+    .await;
+    // Automatic snapshots paused: only the re-attached watch can mark the
+    // workspace dirty, so the fallback timer cannot stand in for it. FSEvents
+    // may not report a write made the instant a stream starts, so write
+    // again until the watch reports one.
+    let hold = scheduler.pause(id);
+    let begun = Instant::now();
+    while !scheduler.dirty().contains(&id) {
+        write(&ws, "reattached.txt", "x\n");
+        assert!(
+            begun.elapsed() < bound,
+            "the re-attached watch to report a write"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(hold);
     wait_for(
-        FALLBACK * 3 + Duration::from_secs(10),
+        bound,
         "a snapshot after the retried watch attached",
         || async {
-            !inspect(&daemon, &repo, &ws)
-                .await
-                .last_snapshot_operation_id
-                .is_empty()
+            let row = inspect(&daemon, &repo, &ws).await;
+            !row.last_snapshot_operation_id.is_empty()
+                && tree_has(&repo.root, &row.commit_id, "reattached.txt").await
         },
     )
     .await;
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert!(tree_has(&repo.root, &row.commit_id, "reattached.txt").await);
 }
 
 // A workspace whose watch works waits `watched_fallback_interval` for a

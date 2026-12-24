@@ -27,7 +27,9 @@
 //! A failed notify watch is retried on the fallback timer with backoff, first
 //! after `watcher.fallback_interval` and doubling up to
 //! `watcher.watched_fallback_interval.max(watcher.fallback_interval)`, one
-//! retry at a time daemon-wide, for as long as the workspace is tracked.
+//! retry at a time daemon-wide, with at least as much idle time after each
+//! retry as it took, for as long as the workspace is tracked. A watcher that
+//! failed to start is retried too, but cannot succeed until a daemon restart.
 //! Watchman keeps its own reconnect.
 //!
 //! Explicit snapshots ([`Scheduler::snapshot_now`], the `Snapshot` RPC,
@@ -102,6 +104,9 @@ const SUMMARY_INTERVAL: Duration = Duration::from_mins(1);
 
 /// The longest the scheduler waits between checks for due snapshots.
 const MAX_TICK: Duration = Duration::from_millis(100);
+
+/// The longest delay a retry falls back to when `now + delay` overflows.
+const MAX_RETRY_DELAY: Duration = Duration::from_hours(24);
 
 /// Why a snapshot was taken, as R1.16's `snapshots.kind` records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +273,9 @@ pub enum TrackReason {
     /// its spec.
     Rewatched,
     /// A failed notify watch is being retried on the fallback timer with
-    /// backoff; it attaches inline on both platforms.
+    /// backoff; it attaches inline on both platforms. A watcher that failed
+    /// to start is cached as a dummy that always fails, so its retries only
+    /// succeed after a daemon restart.
     Retried,
 }
 
@@ -327,6 +334,10 @@ struct Inner {
     /// stalled macOS attach from holding the debouncer's lock for several
     /// workspaces at once.
     rewatching: AtomicBool,
+    /// When the last retry ended and how long it took: `start_due` waits at
+    /// least that long before the next retry, so retries hold the
+    /// debouncer's lock at most half the time.
+    last_retry: Mutex<Option<(Instant, Duration)>>,
     /// Test hook: while [`Scheduler::hold_scans`]' guard holds it for
     /// writing, every snapshot waits after taking its trigger.
     #[cfg(any(test, feature = "testing"))]
@@ -408,34 +419,42 @@ struct Entry {
 /// A failed notify watch waiting for its next retry.
 #[derive(Clone, Copy, Debug)]
 struct Retry {
-    /// Failed attempts so far; the first retry waits `fallback_interval`.
+    /// The next retry's attempt index; the first retry is 0.
     attempt: u32,
     /// When the next retry may start.
     due: Instant,
 }
 
 impl Entry {
-    /// Sets or bumps this entry's retry after its notify watch failed.
-    /// Watchman retries its own subscriptions.
+    /// Schedules or pushes back this entry's retry after its notify watch
+    /// failed. Watchman retries its own subscriptions.
     fn watch_down(&mut self, config: &WatcherSection, now: Instant) {
         if self.watcher != WatcherKind::Notify {
             return;
         }
-        let attempt = self
-            .retry
-            .map_or(0, |retry| retry.attempt.saturating_add(1));
-        let cap = config
-            .watched_fallback_interval
-            .max(config.fallback_interval);
-        let delay = config
-            .fallback_interval
-            .saturating_mul(2u32.saturating_pow(attempt))
-            .min(cap);
+        // `start_due` bumps the attempt when it starts a retry, so a failure
+        // waits that attempt's delay.
+        let attempt = self.retry.map_or(0, |retry| retry.attempt);
         self.retry = Some(Retry {
             attempt,
-            due: now + delay,
+            due: retry_due(config, attempt, now),
         });
     }
+}
+
+/// When the retry at `attempt` is due after a failure at `now`. An absurd
+/// configured interval falls back to the cap clamped to a day instead of
+/// overflowing `Instant`.
+fn retry_due(config: &WatcherSection, attempt: u32, now: Instant) -> Instant {
+    let cap = config
+        .watched_fallback_interval
+        .max(config.fallback_interval);
+    let delay = config
+        .fallback_interval
+        .saturating_mul(2u32.saturating_pow(attempt))
+        .min(cap);
+    now.checked_add(delay)
+        .unwrap_or_else(|| now.checked_add(cap.min(MAX_RETRY_DELAY)).unwrap_or(now))
 }
 
 #[derive(Debug, Default)]
@@ -537,6 +556,7 @@ impl Scheduler {
                 drop_events: AtomicBool::new(false),
                 refuse_watches: AtomicBool::new(false),
                 rewatching: AtomicBool::new(false),
+                last_retry: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 scan_hold: Arc::new(tokio::sync::RwLock::new(())),
                 #[cfg(any(test, feature = "testing"))]
@@ -1396,6 +1416,12 @@ impl Inner {
         let record = entry.record();
         let kind = record.watcher;
         let defer = reason == TrackReason::Created;
+        // A retried or rewatched workspace that was released stays released.
+        let still_tracked = matches!(reason, TrackReason::Retried | TrackReason::Rewatched);
+        let tracked = self.lock_entries().contains_key(&ws);
+        if still_tracked && !tracked {
+            return;
+        }
         // Events carry real paths (`/private/tmp` on macOS for `/tmp`).
         let root =
             std::fs::canonicalize(&entry.paths.root).unwrap_or_else(|_| entry.paths.root.clone());
@@ -1411,7 +1437,7 @@ impl Inner {
             });
         let generation = {
             let mut entries = self.lock_entries();
-            if reason == TrackReason::Retried && !entries.contains_key(&ws) {
+            if still_tracked && !entries.contains_key(&ws) {
                 return;
             }
             let entry = entries.entry(ws).or_insert_with(|| Entry {
@@ -1430,9 +1456,14 @@ impl Inner {
             // Writes made before a restart, between a release's untrack and
             // its abort, or while a move rewatched were never reported. jj
             // keeps a Watchman workspace's clock in its tree state, so its
-            // next scan is narrowed by jj anyway.
-            let stale = (reason != TrackReason::Created && kind == WatcherKind::Notify)
-                .then_some(WalkReason::WatchRestarted);
+            // next scan is narrowed by jj anyway. A retry leaves the journal
+            // `not-watched`, which already makes its first successful scan
+            // full, and a failed retry must not look like a restart.
+            let stale = match reason {
+                TrackReason::Created | TrackReason::Retried => None,
+                _ if kind == WatcherKind::Notify => Some(WalkReason::WatchRestarted),
+                _ => None,
+            };
             self.journals.track(
                 ws,
                 root.clone(),
@@ -1445,26 +1476,16 @@ impl Inner {
         let spec = entry.spec();
         let skip = skip_prefixes(&root, &spec.excludes, &spec.mounts);
         let watcher = self.watcher(kind);
+        if reason == TrackReason::Retried && self.stop.is_cancelled() {
+            return;
+        }
         let outcome = if self.refuse_watches.load(Ordering::Relaxed) {
             Err(WatchError::Unavailable(kind.as_str()))
         } else {
             watcher.watch(ws, &root, skip, defer)
         };
-        if reason == TrackReason::Retried {
-            let current = self.lock_entries().get(&ws).map(|entry| entry.generation);
-            match current {
-                // An untrack raced the retry: leave the workspace alone.
-                None => {
-                    let _ = watcher.unwatch(ws);
-                    return;
-                }
-                // A newer track owns the outcome; re-tracking is idempotent.
-                Some(current) if current != generation => {
-                    self.track(ws, TrackReason::Rewatched);
-                    return;
-                }
-                Some(_) => {}
-            }
+        if reason == TrackReason::Retried && !self.settle_retry(ws, &watcher, generation) {
+            return;
         }
         match outcome {
             Err(error) => {
@@ -1500,6 +1521,32 @@ impl Inner {
         }
     }
 
+    /// After a retry's watch returned, whether it still owns the outcome. A
+    /// racing untrack is unwatched; a newer track owns the outcome and a
+    /// restore that re-tracked meanwhile gets its watch put back.
+    fn settle_retry(&self, ws: WorkspaceId, watcher: &Arc<dyn Watcher>, generation: u64) -> bool {
+        let current = self.lock_entries().get(&ws).map(|entry| entry.generation);
+        match current {
+            // An untrack raced the retry: leave the workspace alone.
+            None => {
+                let _ = watcher.unwatch(ws);
+                // A restore may have re-tracked ws while unwatch waited: the
+                // check is under the lock so it cannot miss a fresh watch.
+                let restored = self.lock_entries().contains_key(&ws);
+                if restored {
+                    self.track(ws, TrackReason::Rewatched);
+                }
+                false
+            }
+            // A newer track owns the outcome; re-tracking is idempotent.
+            Some(current) if current != generation => {
+                self.track(ws, TrackReason::Rewatched);
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
     /// Records whether `ws`'s watch is working.
     fn set_watched(&self, ws: WorkspaceId, watched: bool) {
         self.journals.set_watch(ws, watched);
@@ -1511,6 +1558,12 @@ impl Inner {
 
     fn lock_stats(&self) -> std::sync::MutexGuard<'_, Stats> {
         self.stats.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_last_retry(&self) -> std::sync::MutexGuard<'_, Option<(Instant, Duration)>> {
+        self.last_retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_tasks(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
@@ -1655,7 +1708,10 @@ impl Inner {
             .max(self.config.fallback_interval);
         let stale = self.journals.stale_set();
         let mut due = Vec::new();
-        let can_retry = !self.rewatching.load(Ordering::Acquire);
+        let retry_ready = self
+            .lock_last_retry()
+            .is_none_or(|(end, took)| end.checked_add(took).is_none_or(|ready| now >= ready));
+        let can_retry = retry_ready && !self.rewatching.load(Ordering::Acquire);
         let mut retry = None;
         for (ws, entry) in self.lock_entries().iter_mut() {
             if can_retry
@@ -1664,6 +1720,13 @@ impl Inner {
                 && candidate.due <= now
                 && retry.is_none_or(|(_, due): (WorkspaceId, Instant)| candidate.due < due)
             {
+                // Push the due time forward as the retry starts, so one that
+                // ends without an outcome is not picked again every tick.
+                let attempt = candidate.attempt.saturating_add(1);
+                entry.retry = Some(Retry {
+                    attempt,
+                    due: retry_due(&self.config, attempt, now),
+                });
                 retry = Some((*ws, candidate.due));
             }
             if entry.task || entry.paused > 0 {
@@ -1700,14 +1763,24 @@ impl Inner {
         {
             let inner = Arc::clone(self);
             tasks.spawn(async move {
-                /// Clears the daemon-wide retry flag however the retry ends.
-                struct RetryDone<'a>(&'a Inner);
+                /// Clears the daemon-wide retry flag and records the retry's
+                /// duty cycle however the retry ends.
+                struct RetryDone<'a> {
+                    inner: &'a Inner,
+                    begun: Instant,
+                }
                 impl Drop for RetryDone<'_> {
                     fn drop(&mut self) {
-                        self.0.rewatching.store(false, Ordering::Release);
+                        let ended = Instant::now();
+                        *self.inner.lock_last_retry() =
+                            Some((ended, ended.duration_since(self.begun)));
+                        self.inner.rewatching.store(false, Ordering::Release);
                     }
                 }
-                let _done = RetryDone(&inner);
+                let _done = RetryDone {
+                    inner: &inner,
+                    begun: Instant::now(),
+                };
                 let retry_inner = Arc::clone(&inner);
                 if let Err(error) =
                     tokio::task::spawn_blocking(move || retry_inner.track(ws, TrackReason::Retried))

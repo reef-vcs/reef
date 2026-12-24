@@ -572,6 +572,7 @@ fn attach(
 ) -> Result<(), WatchError> {
     let sync = journals.sync_dir(workspace);
     let old = lock(demux).insert(workspace, root.to_owned(), skip, sync);
+    let had_route = old.as_deref() == Some(root);
     if let Some(old) = old.filter(|old| old != root) {
         let _ = debouncer.unwatch(&old);
     }
@@ -582,7 +583,11 @@ fn attach(
             source,
         })
         .inspect_err(|error| {
-            lock(demux).remove(workspace);
+            // A failed re-attach keeps the live route of the watches that
+            // still exist, so their events keep reaching the scheduler.
+            if !had_route {
+                lock(demux).remove(workspace);
+            }
             if error.is_limit() {
                 log_limit_hit(workspace, root);
             }
@@ -1662,6 +1667,41 @@ mod attach_tests {
         let event = fx.next_event(BOUND, |event| event.everything).unwrap();
         assert_eq!(event.workspace, id(1));
         assert!(fx.health.try_recv().is_err(), "B was never attached");
+    }
+
+    /// A failed re-attach keeps the route of a watch whose root was already
+    /// routed, so surviving partial watches still deliver events after an
+    /// inotify limit hit; a first attach that fails removes its route.
+    #[test]
+    fn failed_reattach_keeps_an_existing_route() {
+        let fx = fixture();
+        let kept = fx.mkroot("kept");
+        let ws = id(6);
+        assert_eq!(
+            fx.watcher.watch(ws, &kept, Vec::new(), false).unwrap(),
+            Attach::Attached
+        );
+        assert!(lock(&fx.watcher.shared.demux).has(ws));
+        std::fs::remove_dir_all(&kept).unwrap();
+        assert!(fx.watcher.watch(ws, &kept, Vec::new(), false).is_err());
+        assert!(
+            lock(&fx.watcher.shared.demux).has(ws),
+            "a failed re-attach kept the live route"
+        );
+
+        let fresh = fx.mkroot("fresh");
+        let gone = fx.mkroot("gone");
+        let other = id(7);
+        std::fs::remove_dir_all(&gone).unwrap();
+        assert!(fx.watcher.watch(other, &gone, Vec::new(), false).is_err());
+        assert!(
+            !lock(&fx.watcher.shared.demux).has(other),
+            "a failed first attach left no route"
+        );
+        assert_eq!(
+            fx.watcher.watch(other, &fresh, Vec::new(), false).unwrap(),
+            Attach::Attached
+        );
     }
 
     /// R1.32, 5: a root gone by the time its attach runs is reported down, with
