@@ -4849,3 +4849,14 @@ async fn revert_refuses_an_offset_change_id_bookmark_name() {
     let name = format!("{}/0", &reverse[..4]);
     revert_bookmark_is_refused(&daemon, &repo, &x, &y, &name).await;
 }
+
+/// #536 review round 2: jj counts a landed change's hidden pre-land commit
+/// at offset 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_refuses_a_second_commit_offset_bookmark_name() {
+    let (daemon, repo) = with_repo().await;
+    let (x, y) = land_two_on_main(&daemon, &repo).await;
+    let reverse = x["change_id_reverse_hex"].as_str().unwrap();
+    let name = format!("{}/1", &reverse[..4]);
+    revert_bookmark_is_refused(&daemon, &repo, &x, &y, &name).await;
+}
