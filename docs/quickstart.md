@@ -8,7 +8,7 @@ This page takes about ten minutes. The example repository is [`pillarjs/path-to-
 
 ## Install
 
-If you already run 0.3, read [Upgrading from 0.3](../CHANGELOG.md#upgrading-from-03) first; from 0.2, [Upgrading from 0.2](../CHANGELOG.md#upgrading-from-02) as well, and from 0.1, [Upgrading from 0.1](../CHANGELOG.md#upgrading-from-01) too.
+If you already run 0.4, read [Upgrading from 0.4](../CHANGELOG.md#upgrading-from-04) first; from 0.3, [Upgrading from 0.3](../CHANGELOG.md#upgrading-from-03) as well, from 0.2, [Upgrading from 0.2](../CHANGELOG.md#upgrading-from-02) too, and from 0.1, [Upgrading from 0.1](../CHANGELOG.md#upgrading-from-01) too.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/reef-vcs/reef/main/install.sh | sh

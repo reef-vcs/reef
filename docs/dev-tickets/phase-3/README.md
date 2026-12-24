@@ -2,7 +2,7 @@
 
 Source of truth for scope: [`docs/dev-phases.md`](../../dev-phases.md) (Phase 3 tables) and [`docs/design.md`](../../design.md) (Data model, Landing, What evidence proves, CI load, Provenance, Durability and backup, Human interface). These files expand each Phase 3 row into an implementation brief. They are written for an implementing agent, not for humans: every decision that could be made in advance has been made here, and the brief says so. If a brief and `dev-phases.md` disagree on scope, the brief wins for the implementation and the disagreement is fixed in `dev-phases.md` in the same PR. Where a brief departs from `dev-phases.md`, the departure is listed under "Departures from dev-phases.md" below, and `dev-phases.md` was edited to match when the brief was written. Briefs are added as each ticket starts, so the table below fills in with them.
 
-Phase 3 was released as 0.5.0 (2026-12-23). Its exit criteria, each with the test that proves it or what no test proves yet, are in [`docs/dev-phases.md`](../../dev-phases.md#phase-3-evidence-proposals-and-landing). R3.49, the Windows desktop app, left the phase for the cross-cutting tickets: it waits on RX.05, and no exit criterion needs it.
+Phase 3 was released as 0.5.0 (2026-12-23). Its ten exit criteria are met, each with the test that proves it, in [`docs/dev-phases.md`](../../dev-phases.md#phase-3-evidence-proposals-and-landing). R3.49, the Windows desktop app, left the phase for the cross-cutting tickets: it waits on RX.05, and no exit criterion needs it.
 
 Phase 2 is complete and released as 0.2.0 to 0.4.0 (0.4.2 on jj-lib 0.47.0, 2026-11-05). What it left behind, and what every Phase 3 brief builds on:
 
