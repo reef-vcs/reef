@@ -9,6 +9,7 @@ use reef_api::error as reason;
 use reef_api::v1::{GetChangeRequest, RevertChangeRequest};
 use reef_client::json::Reverted;
 use reef_error::Advice;
+use reef_error::id_prefix::{IdPrefix, id_prefixes};
 
 use super::advice::AdviceCtx;
 use super::changes::short;
@@ -88,24 +89,20 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
         }
         let named = Box::pin(commit_of(revision.clone())).await?;
         // A bookmark or tag named like an id prefix wins over it as a
-        // revision: refuse rather than revert what the name points at. jj
-        // reads a commit prefix in either case, and a change prefix in
-        // reverse hex.
-        if let Some(revset) = prefix_revset(revision) {
-            let change = is_reverse_hex(revision);
-            match Box::pin(read(revset)).await {
-                Ok(prefixed) if prefixed.commit_id != named => {
-                    return Err(CliError::Usage(ambiguous(
-                        revision,
-                        &named,
-                        &prefixed.commit_id,
-                        change,
-                    )));
+        // revision: refuse rather than revert what the name points at. The
+        // resolver reads commit prefixes in hex and change prefixes in
+        // either alphabet, either case, with an optional /<n> offset.
+        for form in id_prefixes(revision) {
+            let change = matches!(form, IdPrefix::Change(_));
+            let (revset, offset) = match form {
+                IdPrefix::Commit(hex) => (format!("commit_id({hex})"), None),
+                IdPrefix::Change(prefix) => {
+                    (format!("change_id({})", prefix.reverse), prefix.offset)
                 }
-                Err(error) if several_commits(&error) => {
-                    return Err(CliError::Usage(several(revision, &named, change)));
-                }
-                _ => {}
+            };
+            let resolved = Box::pin(read(revset)).await.map(|change| change.commit_id);
+            if let Some(refusal) = prefix_refusal(resolved, revision, &named, offset, change) {
+                return Err(refusal);
             }
         }
         commits.push(named);
@@ -137,40 +134,55 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
     ctx.out.done(&reverted, &text)
 }
 
-/// Hex digits only, in either case: text a commit id prefix may be.
-fn is_hex(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Reverse hex only: jj spells change-id digits as `k` to `z`.
-fn is_reverse_hex(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| (b'k'..=b'z').contains(&byte))
-}
-
-/// The revset that resolves `text` as an id prefix rather than as a name:
-/// `commit_id` for hex, `change_id` for reverse hex, and none otherwise. A
-/// plain name of reverse-hex letters is checked too and resolves to nothing.
-fn prefix_revset(text: &str) -> Option<String> {
-    if is_hex(text) {
-        Some(format!("commit_id({})", text.to_ascii_lowercase()))
-    } else if is_reverse_hex(text) {
-        Some(format!("change_id({text})"))
-    } else {
-        None
+/// `error`'s daemon refusal, when it is one.
+fn rpc(error: &CliError) -> Option<&reef_client::ClientError> {
+    match error {
+        CliError::Daemon(daemon) => Some(daemon),
+        _ => None,
     }
 }
 
-/// Whether resolving an id prefix named several commits: an ambiguous
-/// prefix, or a divergent change's several commits.
-fn several_commits(error: &CliError) -> bool {
-    matches!(
-        error,
-        CliError::Daemon(daemon)
-            if matches!(
-                daemon.reason(),
-                reason::AMBIGUOUS_ID_PREFIX | reason::AMBIGUOUS_REVISION
-            )
-    )
+/// The refusal for one id-prefix form: `resolved` is the commit `commit_id`
+/// or `change_id` named. A form that names nothing, or an offset that does
+/// not name the change's first commit, passes, as does a daemon error other
+/// than the two ambiguities.
+fn prefix_refusal(
+    resolved: Result<String, CliError>,
+    revision: &str,
+    named: &str,
+    offset: Option<usize>,
+    change: bool,
+) -> Option<CliError> {
+    match resolved {
+        Ok(prefixed) if offset.is_none_or(|offset| offset == 0) => (prefixed != named)
+            .then(|| CliError::Usage(ambiguous(revision, named, &prefixed, change))),
+        Ok(_) => None,
+        Err(error) => {
+            let daemon = rpc(&error)?;
+            match daemon.reason() {
+                reason::AMBIGUOUS_ID_PREFIX => {
+                    Some(CliError::Usage(several(revision, named, change)))
+                }
+                reason::AMBIGUOUS_REVISION => {
+                    let by_offset = offset.and_then(|offset| {
+                        daemon
+                            .metadata()
+                            .get("commit_ids")
+                            .and_then(|ids| ids.split(',').nth(offset))
+                            .map(str::to_owned)
+                    });
+                    match by_offset {
+                        Some(commit) if commit == named => None,
+                        Some(commit) => {
+                            Some(CliError::Usage(ambiguous(revision, named, &commit, change)))
+                        }
+                        None => Some(CliError::Usage(divergent(revision, named))),
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
 }
 
 /// The refusal for a revision that names one commit as a bookmark or tag
@@ -190,6 +202,15 @@ fn several(revision: &str, named: &str, change: bool) -> String {
     let prefixes = if change { "changes" } else { "commits" };
     format!(
         "{revision} names two commits or more: a bookmark or tag of that name points at {}, and it is a prefix of several {prefixes}; name the commit to revert by its full id",
+        short(named)
+    )
+}
+
+/// The refusal for a revision that names a commit as a bookmark or tag and
+/// a divergent change with several commits as its id prefix.
+fn divergent(revision: &str, named: &str) -> String {
+    format!(
+        "{revision} names two commits or more: a bookmark or tag of that name points at {}, and it is a prefix of a divergent change, one change with several commits; name the commit to revert by its full id",
         short(named)
     )
 }
@@ -325,10 +346,6 @@ mod tests {
             refused,
             "kpqx names two commits: a bookmark or tag of that name points at abababababab, and it is a prefix of change cdcdcdcdcdcd; name the commit to revert by its full id"
         );
-        assert!(is_hex("336e08"));
-        assert!(!is_hex("main"));
-        assert!(!is_hex(""));
-        assert!(is_hex("336E08"), "jj reads either case");
         assert!(!is_full_id(&"AB".repeat(20)));
         assert!(
             several("336e", &"ab".repeat(20), false).starts_with("336e names two commits or more"),
@@ -339,45 +356,12 @@ mod tests {
             several("kpqx", &"ab".repeat(20), true),
             "kpqx names two commits or more: a bookmark or tag of that name points at abababababab, and it is a prefix of several changes; name the commit to revert by its full id"
         );
+        assert_eq!(
+            divergent("kpqx", &"ab".repeat(20)),
+            "kpqx names two commits or more: a bookmark or tag of that name points at abababababab, and it is a prefix of a divergent change, one change with several commits; name the commit to revert by its full id"
+        );
         assert_eq!(subject_of("Fix the parser\n\nBody"), "Fix the parser");
         assert_eq!(subject_of(""), "(no description)");
-    }
-
-    #[test]
-    fn a_divergent_change_is_several_commits() {
-        for reason_name in [reason::AMBIGUOUS_ID_PREFIX, reason::AMBIGUOUS_REVISION] {
-            let detail = reef_api::v1::ErrorDetail {
-                kind: reef_client::error::proto_kind(reef_error::ErrorKind::InvalidArgument).into(),
-                reason: reason_name.to_owned(),
-                chain: vec!["refused".to_owned()],
-                hint: String::new(),
-                next: Vec::new(),
-                metadata: std::collections::BTreeMap::new(),
-            };
-            let error = CliError::Daemon(reef_client::ClientError::from(reef_api::error::status(
-                reef_client::error::code_of(reef_error::ErrorKind::InvalidArgument),
-                "refused".to_owned(),
-                &detail,
-            )));
-            assert!(several_commits(&error), "{reason_name}");
-        }
-    }
-
-    #[test]
-    fn prefix_revset_tells_commit_ids_from_change_ids() {
-        assert_eq!(
-            prefix_revset("336E08").as_deref(),
-            Some("commit_id(336e08)")
-        );
-        assert_eq!(prefix_revset("kpqx").as_deref(), Some("change_id(kpqx)"));
-        assert_eq!(
-            prefix_revset("trunk").as_deref(),
-            Some("change_id(trunk)"),
-            "a plain name of reverse-hex letters is checked and resolves to nothing"
-        );
-        for text in ["main", "test", "", "KPQX", "kpqx-1"] {
-            assert_eq!(prefix_revset(text), None, "{text}");
-        }
     }
 
     #[test]

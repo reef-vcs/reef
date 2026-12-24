@@ -29,6 +29,8 @@ use jj_lib::revset::{
 };
 use jj_lib::ui_path::RepoPathUiConverter;
 
+use reef_error::id_prefix::{self, IdPrefix};
+
 use super::oplog;
 use super::repo::{ChangeIdHex, CommitIdHex};
 use super::workspace::Resolved;
@@ -541,16 +543,16 @@ impl PartialSymbolResolver for HexChangeResolver {
         repo: &dyn jj_lib::repo::Repo,
         symbol: &str,
     ) -> Result<Option<CommitId>, RevsetResolutionError> {
-        let (text, offset) = match symbol.split_once('/') {
-            Some((prefix, suffix)) => {
-                let Ok(offset) = suffix.parse::<usize>() else {
-                    return Ok(None);
-                };
-                (prefix, Some(offset))
-            }
-            None => (symbol, None),
+        let Some(change) = id_prefix::id_prefixes(symbol)
+            .into_iter()
+            .find_map(|form| match form {
+                IdPrefix::Change(change) => Some(change),
+                IdPrefix::Commit(_) => None,
+            })
+        else {
+            return Ok(None);
         };
-        let Some(prefix) = HexPrefix::try_from_hex(text) else {
+        let Some(prefix) = HexPrefix::try_from_hex(&change.hex) else {
             return Ok(None);
         };
         // jj's own resolvers block on the index the same way; this never
@@ -560,13 +562,11 @@ impl PartialSymbolResolver for HexChangeResolver {
         {
             PrefixResolution::NoMatch => return Ok(None),
             PrefixResolution::AmbiguousMatch => {
-                return Err(RevsetResolutionError::AmbiguousChangeIdPrefix(
-                    text.to_owned(),
-                ));
+                return Err(RevsetResolutionError::AmbiguousChangeIdPrefix(change.hex));
             }
             PrefixResolution::SingleMatch(targets) => targets,
         };
-        if let Some(offset) = offset {
+        if let Some(offset) = change.offset {
             return Ok(targets.at_offset(offset).cloned());
         }
         let visible: Vec<(usize, CommitId)> = targets
@@ -577,7 +577,7 @@ impl PartialSymbolResolver for HexChangeResolver {
             [] => Ok(None),
             [(_, id)] => Ok(Some(id.clone())),
             _ => Err(RevsetResolutionError::DivergentChangeId {
-                symbol: text.to_owned(),
+                symbol: change.hex,
                 visible_targets: visible,
             }),
         }
@@ -766,13 +766,7 @@ fn counts_the_index(parsed: &ParsedRevset) -> bool {
     if expression.contains("ChangeId(") || expression.contains("CommitId(") {
         return true;
     }
-    let id_like = |token: &str| {
-        (1..32).contains(&token.len())
-            && (token
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                || token.bytes().all(|b| matches!(b, b'k'..=b'z')))
-    };
+    let id_like = |token: &str| (1..32).contains(&token.len()) && id_prefix::is_id_prefix(token);
     parsed
         .text
         .split(|c: char| !c.is_ascii_alphanumeric())

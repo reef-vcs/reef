@@ -14,6 +14,8 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+pub mod id_prefix;
+
 /// Coarse classification shared by every error type in the workspace.
 /// Maps to gRPC status codes and CLI exit codes at the edges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

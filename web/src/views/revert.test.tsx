@@ -348,7 +348,9 @@ describe("Revert", () => {
     await setup(daemon, 0);
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => {
-      release = () => resolve();
+      release = () => {
+        resolve();
+      };
     });
     daemon.holdList = held;
     const reads = daemon.listCalls.length;
