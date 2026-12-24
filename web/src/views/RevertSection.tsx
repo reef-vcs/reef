@@ -4,7 +4,7 @@
 // it never lands by itself: it lands only on a person's Accept on its own
 // proposal page, a second touch, even when its tree passed before (S-354).
 // Agent text is rendered as text (S-351).
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Connection } from "../api/connection";
 import { isSessionInvalid } from "../api/errors";
 import { device, DEVICE_READS } from "../device";
@@ -34,7 +34,8 @@ type State =
   | { kind: "idle" }
   | { kind: "busy"; step: RevertStep }
   | { kind: "done"; response: RevertChangeResponse }
-  | { kind: "failed"; failure: Failure };
+  | { kind: "failed"; failure: Failure }
+  | { kind: "moved"; head: string; failure: Failure };
 
 const STEP_WORDS: Record<RevertStep, string> = {
   touching: "Touch your passkey to revert it.",
@@ -63,6 +64,14 @@ export function RevertSection({
 }) {
   const signer = useSigner(connection, onSessionInvalid);
   const [state, setState] = useState<State>({ kind: "idle" });
+  const seenRead = useRef(read);
+  useEffect(() => {
+    if (seenRead.current === read) return;
+    seenRead.current = read;
+    setState((current) =>
+      current.kind === "moved" ? { kind: "failed", failure: current.failure } : current,
+    );
+  }, [read]);
   const offered = revertOffers(read, params);
   const label = params.dest || read.label;
   // The person has no passkey here, or the start found none: the same words
@@ -123,6 +132,7 @@ export function RevertSection({
     );
   } else {
     const busy = state.kind === "busy";
+    const moved = state.kind === "moved" && state.head === offered.head;
     const start = async (commits: string[]) => {
       if (busy) return;
       try {
@@ -137,11 +147,11 @@ export function RevertSection({
       } catch (thrown) {
         const failed = failure(thrown);
         if (failed.kind === "daemon" && isSessionInvalid(failed.error)) onSessionInvalid();
-        else {
+        else if (failed.kind === "daemon" && failed.error.reason === EXPECTED_COMMIT_MISMATCH) {
+          setState({ kind: "moved", head: offered.head, failure: failed });
+          onMoved();
+        } else {
           setState({ kind: "failed", failure: failed });
-          if (failed.kind === "daemon" && failed.error.reason === EXPECTED_COMMIT_MISMATCH) {
-            onMoved();
-          }
         }
       }
     };
@@ -172,6 +182,13 @@ export function RevertSection({
       );
     } else if (refused?.reason === REVERT_EMPTY) {
       outcome = <p className="error">Nothing to revert: {label} no longer has these edits.</p>;
+    } else if (state.kind === "moved") {
+      outcome = (
+        <p className="error">
+          {label} moved since this page read it.{" "}
+          {moved ? "It is being read again." : "It reads again now; revert again."}
+        </p>
+      );
     } else if (refused?.reason === EXPECTED_COMMIT_MISMATCH) {
       outcome = (
         <p className="error">
@@ -188,19 +205,21 @@ export function RevertSection({
         </p>
         {busy && <p role="status">{STEP_WORDS[state.step]}</p>}
         {outcome}
-        <p className="actions">
-          {offered.offers.map((offer) => (
-            <button
-              key={offer.words}
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => void start(offer.commits)}
-            >
-              {offer.words}
-            </button>
-          ))}
-        </p>
+        {!moved && (
+          <p className="actions">
+            {offered.offers.map((offer) => (
+              <button
+                key={offer.words}
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void start(offer.commits)}
+              >
+                {offer.words}
+              </button>
+            ))}
+          </p>
+        )}
       </>
     );
   }
