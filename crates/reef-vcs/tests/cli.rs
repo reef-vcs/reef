@@ -209,7 +209,7 @@ async fn follow_store_advice(daemon: &TestDaemon, path: &Path) -> (Vec<Value>, V
     let mut asked: Vec<Value> = Vec::new();
     while here["attention"] == "store-hash-mismatch" && rounds < 4 {
         let next: Vec<String> = if overlay {
-            overlay_move.split(' ').map(str::to_owned).collect()
+            overlay_move.split(' ').skip(1).map(str::to_owned).collect()
         } else {
             next_args(&here["next"])
         };
@@ -1717,6 +1717,10 @@ async fn here_names_a_missing_store_and_its_build() {
 /// that can mount and reading `reef here` again never sends the blocked
 /// store to the move in a loop.
 #[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup and per-backend checks of the move"
+)]
 async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
     let (daemon, repo) = with_repo().await;
     let spec = "[[store]]\nname = \"deps\"\nlockfile = \"deps.lock\"\nmount = \"vendor/deps\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n\n[[store]]\nname = \"tools\"\nlockfile = \"tools.lock\"\nmount = \"local/tools\"\nbuild = [\"sh\", \"-c\", \"mkdir -p \\\"$REEF_STORE_DIR\\\"\"]\n";
@@ -1803,17 +1807,54 @@ async fn here_names_a_blocked_store_mount_instead_of_looping_to_the_move() {
     let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
     let hint = here["hint"].as_str().unwrap();
     assert!(!is_move(&here["next"]), "{here}");
-    assert!(hint.contains(&blocked), "{hint}");
-    assert!(!hint.contains("mounts it at vendor/deps"), "{hint}");
+    if overlay {
+        assert!(
+            !path.join("vendor").is_file(),
+            "the move deleted the ignored blocker"
+        );
+        assert!(here.get("missing_stores").is_none(), "{here}");
+        assert_eq!(here["attention"], Value::Null, "{here}");
+        assert_eq!(
+            here["next"],
+            serde_json::json!(["reef", "ws", "release", id]),
+            "{here}"
+        );
+        let stores = here["stores"].as_array().unwrap();
+        for (name, mount) in [("deps", "vendor/deps"), ("tools", "local/tools")] {
+            assert!(
+                stores.iter().any(|store| {
+                    store["name"] == name && store["mount"] == mount && store["verified"] == true
+                }),
+                "{name}: {here}"
+            );
+            assert!(path.join(mount).is_dir(), "{name}: {here}");
+        }
+        assert!(
+            hint.starts_with("Work here; release it when done (a final snapshot is taken first)."),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("vendor/deps is the read-only store deps, installed from its lockfile"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("local/tools is the read-only store tools, installed from its lockfile"),
+            "{hint}"
+        );
+        assert!(!hint.contains("is blocked"), "{hint}");
+    } else {
+        assert!(hint.contains(&blocked), "{hint}");
+        assert!(!hint.contains("mounts it at vendor/deps"), "{hint}");
 
-    let inspect = run(reef(&daemon), &["-o", "text", "ws", "inspect", id]).await;
-    assert!(
-        stdout(&inspect).contains(&format!(
-            "deps at vendor/deps (not mounted, built, blocked by {blocking})"
-        )),
-        "{}",
-        stdout(&inspect)
-    );
+        let inspect = run(reef(&daemon), &["-o", "text", "ws", "inspect", id]).await;
+        assert!(
+            stdout(&inspect).contains(&format!(
+                "deps at vendor/deps (not mounted, built, blocked by {blocking})"
+            )),
+            "{}",
+            stdout(&inspect)
+        );
+    }
 }
 
 /// #639: once a build exists for trunk's lockfile, a create and `ws run` on
@@ -2182,7 +2223,7 @@ async fn here_blocked_unbuilt_store_advises_a_build_that_works_after_removal() {
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
-    reason = "one setup and next-only loop on both backends"
+    reason = "one setup and a loop; overlay runs the hint's move in round 1"
 )]
 async fn here_blocked_unbuilt_beside_built_mounts_and_stops() {
     let (daemon, repo) = with_repo().await;
@@ -2921,6 +2962,11 @@ async fn here_puts_a_low_disk_before_a_store_mismatchs_move() {
         assert_eq!(
             alone["next"],
             serde_json::json!(["reef", "describe", "-m"]),
+            "{alone}"
+        );
+        assert!(
+            alone_hint
+                .starts_with("1 file changed, and the change has no description: describe it."),
             "{alone}"
         );
         let commit = alone["commit_id"].as_str().unwrap();

@@ -474,9 +474,13 @@ jobs:
       # backend. A missing or blocked store's build-then-mount advice runs too. #652's grace test pins
       # the copy backend, so it does not run here. Kernel overlay gives the same advice, so not as root.
       - name: reef here on fuse-overlayfs (unprivileged)
+        if: always()
         env:
           REEF_TEST_EXPECT_OVERLAY: "1"
-        run: cargo nextest run -p reef-vcs --test cli -E 'test(/^here_(advises_the_build_and_move_for_a_store_mismatch|follows_next_to_clean_for_two_mismatched_stores|puts_a_low_disk_before_a_store_mismatchs_move|names_a_missing_store_and_its_build|names_a_blocked_store_mount_instead_of_looping_to_the_move|blocked_unbuilt_beside_built_mounts_and_stops|blocked_unbuilt_store_advises_a_build_that_works_after_removal|unblocked_unbuilt_beside_blocked_built_follows_the_sentence)$/)'
+        run: |
+          set -o pipefail
+          cargo nextest run -p reef-vcs --test cli -E 'test(/^here_(advises_the_build_and_move_for_a_store_mismatch|follows_next_to_clean_for_two_mismatched_stores|puts_a_low_disk_before_a_store_mismatchs_move|names_a_missing_store_and_its_build|names_a_blocked_store_mount_instead_of_looping_to_the_move|blocked_unbuilt_beside_built_mounts_and_stops|blocked_unbuilt_store_advises_a_build_that_works_after_removal|unblocked_unbuilt_beside_blocked_built_follows_the_sentence)$/)' 2>&1 | tee "$RUNNER_TEMP/reef-here-overlay.log"
+          grep -q '8 tests run: 8 passed' "$RUNNER_TEMP/reef-here-overlay.log"
       - name: Flaky tests (reef here on fuse-overlayfs)
         if: always()
         run: python3 scripts/ci-flaky-tests.py "reef here on fuse-overlayfs"
@@ -484,6 +488,7 @@ jobs:
       # loop-mounted btrfs and XFS images. Mounting needs root; the tests do not. Both run even
       # if the first fails.
       - name: Reflink backend on btrfs and XFS
+        if: ${{ !cancelled() }}
         run: |
           failed=""
           for fs in btrfs xfs; do
@@ -511,6 +516,7 @@ jobs:
       # workspaces. R2.02: a status read that snapshots a kernel overlay workspace first. R2.03: an
       # abandon whose follow-up checks the new tree out into an overlay's upper layer.
       - name: Kernel overlayfs and store bind mounts (root)
+        if: ${{ !cancelled() }}
         run: sudo -E env "PATH=$PATH" cargo nextest run -p reef-daemon --features privileged-tests -E 'test(/overlay/) | binary(stores) | binary(disk_full) | (binary(integration) & test(/restart|store_shared/)) | test(/another_user|owned_root|sudo_user|root_daemon/) | binary(hostile_repo) | test(/before_the_watch_attaches|during_a_pending_attach|attach_inline/) | (binary(reads) & test(/status_snapshots_first/)) | (binary(writes) & test(/abandon_change/)) | (binary(files) & test(/edit_files_moves_workspaces/)) | test(/carries|late_overlap/)'
       - name: Give target/ back to the runner user
         if: always()
