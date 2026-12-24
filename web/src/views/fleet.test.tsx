@@ -395,7 +395,9 @@ describe("Fleet", () => {
         .getAttribute("href"),
     ).toBe(`/repos/${REPO}/smartlog?change=${reverseHex(below)}`);
     expect(
-      within(pane).getByRole("link", { name: op.slice(0, 12) }).getAttribute("href"),
+      within(pane)
+        .getByRole("link", { name: op.slice(0, 12) })
+        .getAttribute("href"),
     ).toBe(`/repos/${REPO}/activity?op=${op}`);
     expect(pane.textContent).toContain(`reef diff --from ${from.slice(0, 12)} --summary`);
 
@@ -403,12 +405,16 @@ describe("Fleet", () => {
     first.baseMove.moves = 3;
     first.baseMove.byWorkspaceId = "";
     first.baseMove.byOwner = "eve\u202e@host";
+    first.baseMove.kind = OperationKind.UNSPECIFIED;
     setup(daemon, { query: `workspace=${first.id}` });
     await flush();
     await flush();
     const outside = screen.getByRole("complementary", { name: "Selection" });
     expect(outside.textContent).toContain(
       "A write outside a workspace (eve⟨U+202E⟩@host) moved this change 3 times since",
+    );
+    expect(outside.textContent).toContain(
+      `(last op ${op.slice(0, 12)}); see what changed under you:`,
     );
 
     cleanup();
