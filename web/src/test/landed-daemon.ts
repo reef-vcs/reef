@@ -137,6 +137,8 @@ export class FakeLandedDaemon {
   readonly operations = new Map<string, Operation>();
   failList: Error | undefined;
   failLandings: Error | undefined;
+  /** Holds each list answer until it resolves. */
+  holdList: Promise<void> | undefined;
   /** Holds each later page's answer, read when the request arrived, until it resolves. */
   holdOlder: Promise<void> | undefined;
   readonly listCalls: ListChangesRequest[] = [];
@@ -164,6 +166,7 @@ export class FakeLandedDaemon {
         listChanges: async (request) => {
           this.listCalls.push(request);
           if (this.failList) throw this.failList;
+          await this.holdList;
           const token: Token = request.pageToken
             ? (JSON.parse(request.pageToken) as Token)
             : { skip: 0, at: request.atOperation || HEAD_OP };

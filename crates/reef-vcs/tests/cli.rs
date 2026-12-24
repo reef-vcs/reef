@@ -4756,18 +4756,15 @@ fn set_bookmark(root: &Path, name: &str, commit: &str) {
     pollster::block_on(tx.commit("bookmark set")).unwrap();
 }
 
-/// #536: `reef revert` refuses a bookmark named like a prefix of a different
-/// change's id, as it does for a commit-id prefix, instead of reverting what
-/// the name points at.
-#[tokio::test(flavor = "multi_thread")]
-async fn revert_refuses_a_bookmark_named_like_a_change_prefix() {
-    let (daemon, repo) = with_repo().await;
+/// Lands `x.txt` then `y.txt` on `main` through the CLI; their `reef show`
+/// answers, newest second.
+async fn land_two_on_main(daemon: &TestDaemon, repo: &SyntheticRepo) -> (Value, Value) {
     common::set_main_with_policy(&repo.root);
     let mut landed = Vec::new();
     for file in ["x.txt", "y.txt"] {
         let created = json(
             &run(
-                reef(&daemon),
+                reef(daemon),
                 &["ws", "create", "--repo", &repo.id, "--new-on", "main"],
             )
             .await,
@@ -4775,29 +4772,35 @@ async fn revert_refuses_a_bookmark_named_like_a_change_prefix() {
         let path = PathBuf::from(created["path"].as_str().unwrap());
         std::fs::write(path.join(file), "landed\n").unwrap();
         let in_workspace = || {
-            let mut command = reef(&daemon);
+            let mut command = reef(daemon);
             command.current_dir(&path);
             command
         };
         json(&run(in_workspace(), &["propose"]).await);
         json(&run(in_workspace(), &["land", "--wait", "60s"]).await);
         landed.push(json(
-            &run(
-                reef_at(&daemon, &repo.root),
-                &["-o", "json", "show", "main"],
-            )
-            .await,
+            &run(reef_at(daemon, &repo.root), &["-o", "json", "show", "main"]).await,
         ));
     }
-    let x = &landed[0];
-    let y = &landed[1];
-    let change = x["change_id_reverse_hex"].as_str().unwrap();
-    let name = &change[..4];
+    let y = landed.pop().unwrap();
+    let x = landed.pop().unwrap();
+    (x, y)
+}
+
+/// Sets `name` on `y` and checks `reef revert <name>` refuses it as an id
+/// prefix of `x`, naming both.
+async fn revert_bookmark_is_refused(
+    daemon: &TestDaemon,
+    repo: &SyntheticRepo,
+    x: &Value,
+    y: &Value,
+    name: &str,
+) {
     let x_commit = x["commit_id"].as_str().unwrap();
     let y_commit = y["commit_id"].as_str().unwrap();
     set_bookmark(&repo.root, name, y_commit);
     let output = run(
-        reef_at(&daemon, &repo.root),
+        reef_at(daemon, &repo.root),
         &["revert", name, "--to", "main", "--propose"],
     )
     .await;
@@ -4805,4 +4808,44 @@ async fn revert_refuses_a_bookmark_named_like_a_change_prefix() {
     assert!(message.contains(&x_commit[..12]), "{message}");
     assert!(message.contains(&y_commit[..12]), "{message}");
     assert!(message.contains("change"), "{message}");
+}
+
+/// #536: `reef revert` refuses a bookmark named like a prefix of a different
+/// change's id, as it does for a commit-id prefix, instead of reverting what
+/// the name points at.
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_refuses_a_bookmark_named_like_a_change_prefix() {
+    let (daemon, repo) = with_repo().await;
+    let (x, y) = land_two_on_main(&daemon, &repo).await;
+    let reverse = x["change_id_reverse_hex"].as_str().unwrap();
+    revert_bookmark_is_refused(&daemon, &repo, &x, &y, &reverse[..4]).await;
+}
+
+/// #536 review: jj accepts uppercase reverse hex too.
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_refuses_an_uppercase_reverse_hex_bookmark_name() {
+    let (daemon, repo) = with_repo().await;
+    let (x, y) = land_two_on_main(&daemon, &repo).await;
+    let reverse = x["change_id_reverse_hex"].as_str().unwrap();
+    let name = reverse[..4].to_ascii_uppercase();
+    revert_bookmark_is_refused(&daemon, &repo, &x, &y, &name).await;
+}
+
+/// #536 review: Reef's resolver also reads a change id prefix in hex.
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_refuses_a_hex_change_id_bookmark_name() {
+    let (daemon, repo) = with_repo().await;
+    let (x, y) = land_two_on_main(&daemon, &repo).await;
+    let hex = x["change_id"].as_str().unwrap();
+    revert_bookmark_is_refused(&daemon, &repo, &x, &y, &hex[..8]).await;
+}
+
+/// #536 review: `<prefix>/<n>` names the nth commit of a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_refuses_an_offset_change_id_bookmark_name() {
+    let (daemon, repo) = with_repo().await;
+    let (x, y) = land_two_on_main(&daemon, &repo).await;
+    let reverse = x["change_id_reverse_hex"].as_str().unwrap();
+    let name = format!("{}/0", &reverse[..4]);
+    revert_bookmark_is_refused(&daemon, &repo, &x, &y, &name).await;
 }

@@ -341,6 +341,32 @@ describe("Revert", () => {
     expect(button("Revert this change")).toBeTruthy();
   });
 
+  it("a moved destination offers again when the reread returns the same head", async () => {
+    installAuthenticator();
+    const daemon = withPasskey(history());
+    daemon.revert = daemonError(Code.FailedPrecondition, { reason: "EXPECTED_COMMIT_MISMATCH" });
+    await setup(daemon, 0);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = () => resolve();
+    });
+    daemon.holdList = held;
+    const reads = daemon.listCalls.length;
+    fireEvent.click(button("Revert this change")!);
+    await waitFor(() => {
+      expect(daemon.listCalls.length).toBeGreaterThan(reads);
+    });
+    await flush();
+    expect(within(section()).getByText(/It is being read again\.$/)).toBeTruthy();
+    expect(button("Revert this change")).toBeNull();
+    release();
+    await flush();
+    await waitFor(() => {
+      expect(within(section()).getByText(/It reads again now; revert again\.$/)).toBeTruthy();
+    });
+    expect(button("Revert this change")).toBeTruthy();
+  });
+
   it("at a past point, nothing to click", async () => {
     installAuthenticator();
     const daemon = withPasskey(history());
