@@ -22,7 +22,14 @@ import {
   settle,
 } from "../test/fakes";
 import { passkey } from "../test/identity-daemon";
-import { FakeLandedDaemon, REPO, change, explanation, landing } from "../test/landed-daemon";
+import {
+  FakeLandedDaemon,
+  REPO,
+  change,
+  explanation,
+  landing,
+  unavailable,
+} from "../test/landed-daemon";
 import { ASSERTION_CHALLENGE } from "../test/oplog-daemon";
 import { paired } from "../test/paired";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/testing-library";
@@ -294,6 +301,22 @@ describe("Revert", () => {
     await waitFor(() => {
       expect(daemon.listCalls.length).toBeGreaterThan(reads);
     });
+  });
+
+  it("a moved destination whose reread fails offers no revert", async () => {
+    installAuthenticator();
+    const daemon = withPasskey(history());
+    daemon.revert = daemonError(Code.FailedPrecondition, { reason: "EXPECTED_COMMIT_MISMATCH" });
+    await setup(daemon, 0);
+    daemon.failList = unavailable();
+    const reads = daemon.listCalls.length;
+    await click("Revert this change");
+    await waitFor(() => {
+      expect(daemon.listCalls.length).toBeGreaterThan(reads);
+    });
+    await flush();
+    expect(within(section()).getByText(/^main moved since this page read it/)).toBeTruthy();
+    expect(button("Revert this change")).toBeNull();
   });
 
   it("at a past point, nothing to click", async () => {

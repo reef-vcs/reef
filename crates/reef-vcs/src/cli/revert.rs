@@ -91,8 +91,8 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
         // revision: refuse rather than revert what the name points at.
         // jj reads a commit prefix in either case.
         if is_hex(revision) {
-            let lower = revision.to_ascii_lowercase();
-            match Box::pin(read(format!("commit_id({lower})"))).await {
+            let revset = prefix_revset(revision).unwrap_or_default();
+            match Box::pin(read(revset)).await {
                 Ok(prefixed) if prefixed.commit_id != named => {
                     return Err(CliError::Usage(ambiguous(
                         revision,
@@ -138,6 +138,24 @@ pub(crate) async fn revert(ctx: &Ctx, args: RevertArgs) -> Result<(), CliError> 
 /// Hex digits only, in either case: text a commit id prefix may be.
 fn is_hex(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Reverse hex only: jj spells change-id digits as `k` to `z`.
+fn is_reverse_hex(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| (b'k'..=b'z').contains(&byte))
+}
+
+/// The revset that resolves `text` as an id prefix rather than as a name:
+/// `commit_id` for hex, `change_id` for reverse hex, and none otherwise. A
+/// plain name of reverse-hex letters is checked too and resolves to nothing.
+fn prefix_revset(text: &str) -> Option<String> {
+    if is_hex(text) {
+        Some(format!("commit_id({})", text.to_ascii_lowercase()))
+    } else if is_reverse_hex(text) {
+        Some(format!("change_id({text})"))
+    } else {
+        None
+    }
 }
 
 /// The refusal for a revision that names one commit as a bookmark or tag
@@ -297,6 +315,23 @@ mod tests {
         );
         assert_eq!(subject_of("Fix the parser\n\nBody"), "Fix the parser");
         assert_eq!(subject_of(""), "(no description)");
+    }
+
+    #[test]
+    fn prefix_revset_tells_commit_ids_from_change_ids() {
+        assert_eq!(
+            prefix_revset("336E08").as_deref(),
+            Some("commit_id(336e08)")
+        );
+        assert_eq!(prefix_revset("kpqx").as_deref(), Some("change_id(kpqx)"));
+        assert_eq!(
+            prefix_revset("trunk").as_deref(),
+            Some("change_id(trunk)"),
+            "a plain name of reverse-hex letters is checked and resolves to nothing"
+        );
+        for text in ["main", "test", "", "KPQX", "kpqx-1"] {
+            assert_eq!(prefix_revset(text), None, "{text}");
+        }
     }
 
     #[test]

@@ -4740,3 +4740,69 @@ async fn here_prints_who_is_built_on_the_change() {
     assert!(status.contains("Built on by: "), "{status}");
     assert!(status.contains(&w2_id), "{status}");
 }
+
+/// Sets a local bookmark from outside the daemon, as `jj bookmark set`
+/// would.
+fn set_bookmark(root: &Path, name: &str, commit: &str) {
+    use jj_lib::backend::CommitId;
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::RefName;
+    let repo = common::load_repo(root);
+    let mut tx = repo.start_transaction();
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new(name),
+        RefTarget::normal(CommitId::try_from_hex(commit).unwrap()),
+    );
+    pollster::block_on(tx.commit("bookmark set")).unwrap();
+}
+
+/// #536: `reef revert` refuses a bookmark named like a prefix of a different
+/// change's id, as it does for a commit-id prefix, instead of reverting what
+/// the name points at.
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_refuses_a_bookmark_named_like_a_change_prefix() {
+    let (daemon, repo) = with_repo().await;
+    common::set_main_with_policy(&repo.root);
+    let mut landed = Vec::new();
+    for file in ["x.txt", "y.txt"] {
+        let created = json(
+            &run(
+                reef(&daemon),
+                &["ws", "create", "--repo", &repo.id, "--new-on", "main"],
+            )
+            .await,
+        );
+        let path = PathBuf::from(created["path"].as_str().unwrap());
+        std::fs::write(path.join(file), "landed\n").unwrap();
+        let in_workspace = || {
+            let mut command = reef(&daemon);
+            command.current_dir(&path);
+            command
+        };
+        json(&run(in_workspace(), &["propose"]).await);
+        json(&run(in_workspace(), &["land", "--wait", "60s"]).await);
+        landed.push(json(
+            &run(
+                reef_at(&daemon, &repo.root),
+                &["-o", "json", "show", "main"],
+            )
+            .await,
+        ));
+    }
+    let x = &landed[0];
+    let y = &landed[1];
+    let change = x["change_id_reverse_hex"].as_str().unwrap();
+    let name = &change[..4];
+    let x_commit = x["commit_id"].as_str().unwrap();
+    let y_commit = y["commit_id"].as_str().unwrap();
+    set_bookmark(&repo.root, name, y_commit);
+    let output = run(
+        reef_at(&daemon, &repo.root),
+        &["revert", name, "--to", "main", "--propose"],
+    )
+    .await;
+    let message = failed(&output, 2, "invalid_argument");
+    assert!(message.contains(&x_commit[..12]), "{message}");
+    assert!(message.contains(&y_commit[..12]), "{message}");
+    assert!(message.contains("change"), "{message}");
+}
