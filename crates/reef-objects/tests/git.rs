@@ -3,13 +3,18 @@
 //! 2.54 from the same fixture bytes.
 
 #![cfg(feature = "git")]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "test binary: a failed expectation is the failure report"
+)]
 
 use reef_objects::git::{
     GitEntry, GitHash, blob_id, commit_id, hex, origin_signature, origin_tree, tree_id,
 };
 
 fn unhex(text: &str) -> Vec<u8> {
-    assert!(text.len() % 2 == 0);
+    assert!(text.len().is_multiple_of(2));
     (0..text.len() / 2)
         .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).expect("hex"))
         .collect()
@@ -96,7 +101,7 @@ fn check(kind: GitHash, expected: &Expected) {
         kind,
         &[GitEntry {
             name: b"b.txt",
-            mode: 0o100644,
+            mode: 0o100_644,
             id: &ids[2],
         }],
     )
@@ -106,32 +111,32 @@ fn check(kind: GitHash, expected: &Expected) {
     let root_entries = [
         GitEntry {
             name: b"dir",
-            mode: 0o40000,
+            mode: 0o40_000,
             id: &subtree,
         },
         GitEntry {
             name: b"file.txt",
-            mode: 0o100644,
+            mode: 0o100_644,
             id: &ids[1],
         },
         GitEntry {
             name: b"link",
-            mode: 0o120000,
+            mode: 0o120_000,
             id: &ids[4],
         },
         GitEntry {
             name: b"odd.txt",
-            mode: 0o100664,
+            mode: 0o100_664,
             id: &ids[5],
         },
         GitEntry {
             name: b"run.sh",
-            mode: 0o100755,
+            mode: 0o100_755,
             id: &ids[3],
         },
         GitEntry {
             name: b"sub",
-            mode: 0o160000,
+            mode: 0o160_000,
             id: &submodule,
         },
     ];

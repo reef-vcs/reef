@@ -112,40 +112,46 @@ fn the_twelve_chunk_vectors() {
     assert_eq!(empty.chunks.len(), 1);
     assert_eq!(empty.chunks[0].length, 0);
     assert_eq!(empty.chunks[0].id, EMPTY_FILE_HEX);
-    assert!(empty.lists.is_empty());
+    assert_eq!(empty.lists.len(), 0);
     assert_eq!(empty.file_id, EMPTY_FILE_HEX);
     assert_eq!(empty.file_size, 0);
 
     // 100 KiB (seed 1): one chunk above MIN with no cut, so a blob.
-    let hundred_kib = load("seeded-100kib");
-    assert_eq!(hundred_kib.chunks.len(), 1);
-    assert_eq!(hundred_kib.chunks[0].length, 102_400);
-    assert!(hundred_kib.lists.is_empty());
-    assert_eq!(hundred_kib.file_id, hundred_kib.chunks[0].id);
+    let small_seeded = load("seeded-100kib");
+    assert_eq!(small_seeded.chunks.len(), 1);
+    assert_eq!(small_seeded.chunks[0].length, 102_400);
+    assert_eq!(small_seeded.lists.len(), 0);
+    assert_eq!(small_seeded.file_id, small_seeded.chunks[0].id);
 
     // 100 MiB (seed 4): 1,304 chunks under three lists on two levels.
-    let hundred_mib = load("seeded-100mib");
-    assert_eq!(hundred_mib.length, 100 * 1024 * 1024);
-    assert_eq!(hundred_mib.file_id, HUNDRED_MIB_FILE_HEX);
+    let largest_seeded = load("seeded-100mib");
+    assert_eq!(largest_seeded.length, 100 * 1024 * 1024);
+    assert_eq!(largest_seeded.file_id, HUNDRED_MIB_FILE_HEX);
     assert_eq!(
         HUNDRED_MIB_FILE_HEX,
         "b1c77527fecde86d465a60d8dcc985ba1b755290a49498690da8275d75d49aec"
     );
-    assert_eq!(hundred_mib.chunks.len(), 1_304);
-    assert_eq!(hundred_mib.lists.len(), 3);
-    let levels: BTreeSet<u8> = hundred_mib.lists.iter().map(|l| l.level).collect();
+    assert_eq!(largest_seeded.chunks.len(), 1_304);
+    assert_eq!(largest_seeded.lists.len(), 3);
+    let levels: BTreeSet<u8> = largest_seeded.lists.iter().map(|l| l.level).collect();
     assert_eq!(levels, BTreeSet::from([0, 1]));
-    assert_eq!(hundred_mib.lists.iter().filter(|l| l.level == 0).count(), 2);
-    assert_eq!(hundred_mib.lists.iter().filter(|l| l.level == 1).count(), 1);
-    assert_eq!(hundred_mib.lists.last().expect("lists").level, 1);
-    assert_eq!(hundred_mib.file_size, 100 * 1024 * 1024);
+    assert_eq!(
+        largest_seeded.lists.iter().filter(|l| l.level == 0).count(),
+        2
+    );
+    assert_eq!(
+        largest_seeded.lists.iter().filter(|l| l.level == 1).count(),
+        1
+    );
+    assert_eq!(largest_seeded.lists.last().expect("lists").level, 1);
+    assert_eq!(largest_seeded.file_size, 100 * 1024 * 1024);
 
     // The pair shares 64 chunks, 97.2% of M.
     let pair_a = load("pair-a");
     let pair_b = load("pair-b");
-    let ids_a: BTreeSet<&str> = pair_a.chunks.iter().map(|c| c.id.as_str()).collect();
-    let ids_b: BTreeSet<&str> = pair_b.chunks.iter().map(|c| c.id.as_str()).collect();
-    let shared: BTreeSet<&str> = ids_a.intersection(&ids_b).copied().collect();
+    let first_ids: BTreeSet<&str> = pair_a.chunks.iter().map(|c| c.id.as_str()).collect();
+    let second_ids: BTreeSet<&str> = pair_b.chunks.iter().map(|c| c.id.as_str()).collect();
+    let shared: BTreeSet<&str> = first_ids.intersection(&second_ids).copied().collect();
     assert_eq!(shared.len(), 64);
     let shared_bytes: u64 = pair_a
         .chunks

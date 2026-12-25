@@ -22,8 +22,9 @@ use futures::StreamExt as _;
 use reef_api::v1::{self, EntryType};
 use reef_client::{Client, ClientError};
 
+use reef_objects::git::{self, BlobHasher, GitHash, Mode, ObjectId, TreeBuilder};
+
 use crate::config::Verify;
-use crate::githash::{self, BlobHasher, Mode, ObjectId, TreeBuilder};
 
 /// Blobs read at once.
 const CONCURRENT_READS: usize = 8;
@@ -81,7 +82,7 @@ impl BlobCache {
     }
 
     fn path(&self, id: &ObjectId) -> PathBuf {
-        let hex = githash::hex(id);
+        let hex = git::hex(id);
         self.dir.join(&hex[..2]).join(&hex[2..])
     }
 
@@ -186,7 +187,7 @@ pub async fn materialize(
         )));
     }
     let mut entries = Vec::with_capacity(listing.entries.len());
-    let mut builder = TreeBuilder::new();
+    let mut builder = TreeBuilder::new(GitHash::Sha1);
     for entry in listing.entries {
         let mode = match entry.r#type() {
             EntryType::File => Mode::File,
@@ -207,10 +208,10 @@ pub async fn materialize(
                 )));
             }
         };
-        let id = githash::parse_hex(&entry.file_id)
+        let id = git::parse_hex(&entry.file_id)
             .map_err(|error| MaterializeError::Listing(format!("{}: {error}", entry.path)))?;
         builder
-            .add(&entry.path, mode, id)
+            .add(&entry.path, mode, id.clone())
             .map_err(|error| MaterializeError::Listing(error.to_string()))?;
         entries.push(Entry {
             path: entry.path,
@@ -221,10 +222,10 @@ pub async fn materialize(
     let listed = builder
         .finish()
         .map_err(|error| MaterializeError::Listing(error.to_string()))?;
-    if githash::hex(&listed) != spec.tree_id {
+    if git::hex(&listed) != spec.tree_id {
         return Err(MaterializeError::Listing(format!(
             "the entries hash to tree {}, not the job's {}",
-            githash::hex(&listed),
+            git::hex(&listed),
             spec.tree_id
         )));
     }
@@ -235,7 +236,9 @@ pub async fn materialize(
     let mut wanted: BTreeMap<ObjectId, String> = BTreeMap::new();
     for entry in &entries {
         if entry.mode != Mode::Submodule && !cache.path(&entry.id).exists() {
-            wanted.entry(entry.id).or_insert_with(|| entry.path.clone());
+            wanted
+                .entry(entry.id.clone())
+                .or_insert_with(|| entry.path.clone());
         }
     }
     let total = wanted.len() as u64;
@@ -245,7 +248,7 @@ pub async fn materialize(
     let commit = spec.commit_id.as_str();
     let fetches: Vec<_> = wanted
         .iter()
-        .map(|(id, path)| fetch(client, repo, commit, path, *id, cache))
+        .map(|(id, path)| fetch(client, repo, commit, path, id.clone(), cache))
         .collect();
     let mut reads = futures::stream::iter(fetches).buffer_unordered(CONCURRENT_READS);
     while let Some(read) = reads.next().await {
@@ -260,7 +263,7 @@ pub async fn materialize(
     let dir = into.clone();
     let blob_paths: Vec<(String, Mode, ObjectId, PathBuf)> = entries
         .iter()
-        .map(|e| (e.path.clone(), e.mode, e.id, cache.path(&e.id)))
+        .map(|e| (e.path.clone(), e.mode, e.id.clone(), cache.path(&e.id)))
         .collect();
     let tree_id = spec.tree_id.clone();
     let (bytes, checks_file) =
@@ -270,14 +273,14 @@ pub async fn materialize(
                 let submodules: Vec<(String, ObjectId)> = blob_paths
                     .iter()
                     .filter(|(_, mode, _, _)| *mode == Mode::Submodule)
-                    .map(|(path, _, id, _)| (path.clone(), *id))
+                    .map(|(path, _, id, _)| (path.clone(), id.clone()))
                     .collect();
-                let disk = githash::disk_tree_id(&dir, &submodules)?
+                let disk = git::disk_tree_id(GitHash::Sha1, &dir, &submodules)?
                     .map_err(|error| MaterializeError::Disk(error.to_string()))?;
-                if githash::hex(&disk) != tree_id {
+                if git::hex(&disk) != tree_id {
                     return Err(MaterializeError::Disk(format!(
                         "the laid-out directory hashes to tree {}, not the job's {tree_id}",
-                        githash::hex(&disk)
+                        git::hex(&disk)
                     )));
                 }
             }
@@ -305,7 +308,7 @@ async fn fetch(
     id: ObjectId,
     cache: &BlobCache,
 ) -> Result<u64, MaterializeError> {
-    let hex = githash::hex(&id);
+    let hex = git::hex(&id);
     let mut file = tempfile::NamedTempFile::new_in(cache.dir.join("tmp"))?;
     let mut hasher: Option<BlobHasher> = None;
     let mut offset = 0u64;
@@ -338,7 +341,7 @@ async fn fetch(
         }
         let hasher = hasher.get_or_insert_with(|| {
             size = read.size;
-            BlobHasher::new(read.size)
+            BlobHasher::new(GitHash::Sha1, read.size)
         });
         hasher.update(&read.content);
         file.write_all(&read.content)?;
@@ -353,13 +356,13 @@ async fn fetch(
         )));
     }
     let got = hasher
-        .unwrap_or_else(|| BlobHasher::new(0))
+        .unwrap_or_else(|| BlobHasher::new(GitHash::Sha1, 0))
         .finish(path)
         .map_err(|error| MaterializeError::Blob(error.to_string()))?;
     if got != id {
         return Err(MaterializeError::Blob(format!(
             "{path}: the bytes read hash to {}, not the listed {hex}",
-            githash::hex(&got)
+            git::hex(&got)
         )));
     }
     let target = cache.path(&id);

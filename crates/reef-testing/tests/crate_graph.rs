@@ -265,10 +265,17 @@ fn crate_edges() {
         reef_dependencies(&metadata, "reef-shell", &shipped),
         ["reef-api", "reef-client"]
     );
-    // R3.06: the reference executor is a client of the daemon.
+    // R3.06: the reference executor is a client of the daemon; R4.03 moves its git object
+    // hashing to `reef-objects`.
     assert_eq!(
         reef_dependencies(&metadata, "reef-executor", &shipped),
-        ["reef-api", "reef-client", "reef-error", "reef-evidence"]
+        [
+            "reef-api",
+            "reef-client",
+            "reef-error",
+            "reef-evidence",
+            "reef-objects"
+        ]
     );
     assert_eq!(
         reef_dependencies(&metadata, "reef-broker", &shipped),

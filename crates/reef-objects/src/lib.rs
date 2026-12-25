@@ -1,5 +1,6 @@
 //! Reef's object format (ADR 0128): the five object kinds and their canonical encodings,
-//! BLAKE3 identities, the FastCDC chunker and its gear table, and git object id recomputation.
+//! `BLAKE3` identities, the `FastCDC` chunker and its gear table, and git object id
+//! recomputation.
 //!
 //! The format record is [docs/object-format.md](../../docs/object-format.md). The crate links
 //! no jj-lib, tokio, gRPC, protobuf or SQLite, so the executor and the store use it alike.

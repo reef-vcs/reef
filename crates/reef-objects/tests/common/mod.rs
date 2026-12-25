@@ -1,10 +1,12 @@
 //! The pinned vector definitions shared by the tests and `examples/write_vectors.rs`.
 
 #![allow(
+    dead_code,
+    unreachable_pub,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::too_many_lines,
-    reason = "test and vector-generator helpers; a panic is the failure report"
+    reason = "shared by several test binaries and the vector generator, each using part of it"
 )]
 
 use std::path::Path;
@@ -17,6 +19,9 @@ use reef_objects::object::{
     ChunkList, Commit, Entry, EntryValue, Object, Person, Tree, decode, kind_of,
 };
 use serde::{Deserialize, Serialize};
+
+static SUBMODULE20: [u8; 20] = [0x22; 20];
+static SUBMODULE32: [u8; 32] = [0x33; 32];
 
 /// The BLAKE3 derive-key context of the test vectors' XOF (ADR 0128 decision 3).
 pub const XOF_CONTEXT: &str = "reef-vcs 2026-12-24 test vectors v1";
@@ -256,8 +261,13 @@ pub fn seeded(seed: u64, length: usize) -> Vec<u8> {
 /// The bytes of a content rule.
 pub fn content(rule: &ContentRule) -> Vec<u8> {
     match rule {
-        ContentRule::Zeros { length } => vec![0u8; *length as usize],
-        ContentRule::Seeded { seed, length } => seeded(*seed, *length as usize),
+        ContentRule::Zeros { length } => {
+            vec![0u8; usize::try_from(*length).expect("length fits in usize")]
+        }
+        ContentRule::Seeded { seed, length } => seeded(
+            *seed,
+            usize::try_from(*length).expect("length fits in usize"),
+        ),
         ContentRule::Pair {
             first_seed,
             first_len,
@@ -266,9 +276,18 @@ pub fn content(rule: &ContentRule) -> Vec<u8> {
             last_seed,
             last_len,
         } => {
-            let mut out = seeded(*first_seed, *first_len as usize);
-            out.extend_from_slice(&seeded(*middle_seed, *middle_len as usize));
-            out.extend_from_slice(&seeded(*last_seed, *last_len as usize));
+            let mut out = seeded(
+                *first_seed,
+                usize::try_from(*first_len).expect("length fits in usize"),
+            );
+            out.extend_from_slice(&seeded(
+                *middle_seed,
+                usize::try_from(*middle_len).expect("length fits in usize"),
+            ));
+            out.extend_from_slice(&seeded(
+                *last_seed,
+                usize::try_from(*last_len).expect("length fits in usize"),
+            ));
             out
         }
     }
@@ -437,8 +456,6 @@ pub fn object_corpus() -> Vec<(&'static str, Object<'static>)> {
     let tree_c = fixed_id(0x63);
     let tree_d = fixed_id(0x64);
     let tree_e = fixed_id(0x65);
-    static SUBMODULE20: [u8; 20] = [0x22; 20];
-    static SUBMODULE32: [u8; 32] = [0x33; 32];
     let signature: &'static [u8] =
         b"-----BEGIN SIGNATURE-----\r\nabc123\r\n-----END SIGNATURE-----\r\n";
     let git_origin: &'static [u8] =
@@ -497,7 +514,7 @@ pub fn object_corpus() -> Vec<(&'static str, Object<'static>)> {
                     Entry {
                         name: "dirmode",
                         value: EntryValue::Tree(fixed_id(0x24)),
-                        git_mode: Some(0o40755),
+                        git_mode: Some(0o40_755),
                     },
                     Entry {
                         name: "link",
@@ -511,7 +528,7 @@ pub fn object_corpus() -> Vec<(&'static str, Object<'static>)> {
                             executable: false,
                             size: 4,
                         },
-                        git_mode: Some(0o100664),
+                        git_mode: Some(0o100_664),
                     },
                     Entry {
                         name: "sub",
@@ -677,7 +694,7 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Decodes hex text of arbitrary length.
 pub fn unhex(text: &str) -> Vec<u8> {
-    assert!(text.len() % 2 == 0, "even hex length");
+    assert!(text.len().is_multiple_of(2), "even hex length");
     let mut out = Vec::with_capacity(text.len() / 2);
     for pair in text.as_bytes().chunks(2) {
         let pair = std::str::from_utf8(pair).expect("ascii hex");

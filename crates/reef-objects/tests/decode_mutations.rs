@@ -2,6 +2,12 @@
 //! the round-trip corpus, asserting that `decode` never panics and that every accepted input
 //! re-encodes to itself.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test binary: a panic is the failure report"
+)]
+
 mod common;
 
 use common::{compute_content, content, load_objects_json, object_corpus, unhex, vector_specs};

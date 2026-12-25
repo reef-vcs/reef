@@ -1,7 +1,16 @@
 //! Git object ids, computed by Reef itself (ADR 0128 decision 15): moved from
 //! `reef-executor/src/githash.rs` and generalized over SHA-1 and SHA-256.
+//!
+//! SHA-1 ids are computed with collision detection (`sha1dc`), as git's own SHA-1 is; a
+//! detected collision is [`TreeError::Collision`], never a digest. SHA-256 ids use `sha2`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::Path;
 
 use reef_error::{Classify, ErrorKind};
+use sha2::Digest as _;
 
 use crate::object::FormatError;
 
@@ -14,10 +23,62 @@ pub enum GitHash {
     Sha256,
 }
 
+impl GitHash {
+    /// The length of this kind's object ids in bytes.
+    pub fn id_len(self) -> usize {
+        match self {
+            GitHash::Sha1 => 20,
+            GitHash::Sha256 => 32,
+        }
+    }
+
+    /// A hex id of this kind's length as bytes.
+    pub fn parse_hex(self, text: &str) -> Result<ObjectId, TreeError> {
+        if text.len() != self.id_len() * 2 {
+            return Err(TreeError::BadId(text.to_owned()));
+        }
+        decode_hex(text).ok_or_else(|| TreeError::BadId(text.to_owned()))
+    }
+}
+
 /// A git object id: 20 bytes for SHA-1, 32 for SHA-256.
 pub type ObjectId = Vec<u8>;
 
-/// Why entries do not form a tree.
+/// What a tree entry is, by its git mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// `100644`.
+    File,
+    /// `100755`.
+    Executable,
+    /// `120000`: the blob is the link's target.
+    Symlink,
+    /// `160000`: the id is a commit's, and nothing is checked out.
+    Submodule,
+}
+
+impl Mode {
+    fn text(self) -> &'static [u8] {
+        match self {
+            Mode::File => b"100644",
+            Mode::Executable => b"100755",
+            Mode::Symlink => b"120000",
+            Mode::Submodule => b"160000",
+        }
+    }
+
+    /// The mode as the octal number git stores in a tree entry.
+    pub fn octal(self) -> u32 {
+        match self {
+            Mode::File => 0o100_644,
+            Mode::Executable => 0o100_755,
+            Mode::Symlink => 0o120_000,
+            Mode::Submodule => 0o160_000,
+        }
+    }
+}
+
+/// Why entries do not form a tree, or why a git id could not be computed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TreeError {
@@ -46,9 +107,136 @@ impl Classify for TreeError {
     }
 }
 
-/// A `hex` of a git object id.
-pub fn hex(_id: &ObjectId) -> String {
-    String::new()
+/// Lowercase hex of a git object id (or any bytes).
+pub fn hex(id: &[u8]) -> String {
+    let mut out = String::with_capacity(id.len() * 2);
+    for byte in id {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    Some(out)
+}
+
+/// 40 hex digits as a SHA-1 id.
+pub fn parse_hex(text: &str) -> Result<ObjectId, TreeError> {
+    GitHash::Sha1.parse_hex(text)
+}
+
+enum HasherState {
+    Sha1(sha1dc::Hasher),
+    Sha256(sha2::Sha256),
+}
+
+impl HasherState {
+    fn new(kind: GitHash) -> HasherState {
+        match kind {
+            GitHash::Sha1 => HasherState::Sha1(sha1dc::Hasher::default()),
+            GitHash::Sha256 => HasherState::Sha256(sha2::Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            HasherState::Sha1(hasher) => hasher.update(bytes),
+            HasherState::Sha256(hasher) => sha2::Digest::update(hasher, bytes),
+        }
+    }
+
+    fn finish(self, what: &str) -> Result<ObjectId, TreeError> {
+        match self {
+            HasherState::Sha1(hasher) => hasher
+                .finalize()
+                .map(|id| {
+                    let bytes: [u8; 20] = id.into();
+                    bytes.to_vec()
+                })
+                .map_err(|_| TreeError::Collision(what.to_owned())),
+            HasherState::Sha256(hasher) => Ok(hasher.finalize().to_vec()),
+        }
+    }
+}
+
+/// Hashes `object_type`, `size` and `body` with git's `<type> <size>\0` header.
+fn hash_object(
+    kind: GitHash,
+    object_type: &str,
+    size: usize,
+    body: &[u8],
+    what: &str,
+) -> Result<ObjectId, TreeError> {
+    let mut hasher = HasherState::new(kind);
+    hasher.update(format!("{object_type} {size}\0").as_bytes());
+    hasher.update(body);
+    hasher.finish(what)
+}
+
+/// A blob's id over bytes given in pieces; the size must be known first.
+pub struct BlobHasher(HasherState);
+
+impl BlobHasher {
+    /// A blob of `size` bytes.
+    pub fn new(kind: GitHash, size: u64) -> BlobHasher {
+        let mut hasher = HasherState::new(kind);
+        hasher.update(format!("blob {size}\0").as_bytes());
+        BlobHasher(hasher)
+    }
+
+    /// More of the blob.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The id, or an error naming `what` on a detected collision.
+    pub fn finish(self, what: &str) -> Result<ObjectId, TreeError> {
+        self.0.finish(what)
+    }
+}
+
+fn blob_of_bytes(kind: GitHash, bytes: &[u8]) -> Result<ObjectId, TreeError> {
+    hash_object(kind, "blob", bytes.len(), bytes, "a blob")
+}
+
+/// The id of a blob holding the bytes of `content`.
+pub fn blob_id(kind: GitHash, mut content: impl std::io::Read) -> std::io::Result<ObjectId> {
+    let mut bytes = Vec::new();
+    content.read_to_end(&mut bytes)?;
+    blob_of_bytes(kind, &bytes).map_err(std::io::Error::other)
+}
+
+/// The id of the blob in the file at `path`, read once.
+pub fn file_blob_id(kind: GitHash, path: &Path) -> std::io::Result<Result<ObjectId, TreeError>> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut hasher = BlobHasher::new(kind, size);
+    let mut buffer = vec![0u8; 1 << 16];
+    let mut read = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        hasher.update(&buffer[..n]);
+    }
+    if read != size {
+        return Err(std::io::Error::other(format!(
+            "{} changed size while it was hashed",
+            path.display()
+        )));
+    }
+    Ok(hasher.finish(&path.display().to_string()))
 }
 
 /// A tree entry for [`tree_id`]: a name, an octal mode and the entry's git id.
@@ -62,27 +250,290 @@ pub struct GitEntry<'a> {
     pub id: &'a [u8],
 }
 
-/// The id of a blob holding the bytes of `content`.
-pub fn blob_id(_kind: GitHash, _content: impl std::io::Read) -> std::io::Result<ObjectId> {
-    Ok(ObjectId::new())
-}
-
 /// The id of a tree with `entries`, in git's order and with git's mode spelling.
-pub fn tree_id(_kind: GitHash, _entries: &[GitEntry<'_>]) -> Result<ObjectId, TreeError> {
-    Ok(ObjectId::new())
+pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, TreeError> {
+    let id_len = kind.id_len();
+    let mut ordered: Vec<(Vec<u8>, &GitEntry<'_>)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.id.len() != id_len {
+            return Err(TreeError::BadId(format!(
+                "{} bytes is not a {} id",
+                entry.id.len(),
+                id_len * 8
+            )));
+        }
+        let mut key = entry.name.to_vec();
+        if entry.mode == 0o40_000 {
+            key.push(b'/');
+        }
+        ordered.push((key, entry));
+    }
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut body = Vec::new();
+    for (_, entry) in ordered {
+        body.extend_from_slice(format!("{:o}", entry.mode).as_bytes());
+        body.push(b' ');
+        body.extend_from_slice(entry.name);
+        body.push(0);
+        body.extend_from_slice(entry.id);
+    }
+    hash_object(kind, "tree", body.len(), &body, "a tree")
 }
 
 /// The git commit id of a raw commit body, with git's `commit <len>\0` header.
-pub fn commit_id(_kind: GitHash, _git_origin: &[u8]) -> Result<ObjectId, TreeError> {
-    Ok(ObjectId::new())
+pub fn commit_id(kind: GitHash, git_origin: &[u8]) -> Result<ObjectId, TreeError> {
+    hash_object(kind, "commit", git_origin.len(), git_origin, "a commit")
+}
+
+/// Builds tree ids from `(path, mode, id)` entries: every non-directory entry of the tree,
+/// slash-separated, in any order.
+pub struct TreeBuilder {
+    kind: GitHash,
+    root: Dir,
+}
+
+#[derive(Default)]
+struct Dir {
+    entries: BTreeMap<Vec<u8>, Node>,
+}
+
+enum Node {
+    Leaf(Mode, ObjectId),
+    Dir(Dir),
+}
+
+impl TreeBuilder {
+    /// An empty tree of `kind`.
+    pub fn new(kind: GitHash) -> TreeBuilder {
+        TreeBuilder {
+            kind,
+            root: Dir::default(),
+        }
+    }
+
+    /// Adds an entry.
+    pub fn add(&mut self, path: &str, mode: Mode, id: ObjectId) -> Result<(), TreeError> {
+        let components = components(path)?;
+        let (last, parents) = components
+            .split_last()
+            .ok_or_else(|| TreeError::BadPath(path.to_owned()))?;
+        let mut dir = &mut self.root;
+        for component in parents {
+            let node = dir
+                .entries
+                .entry(component.as_bytes().to_vec())
+                .or_insert_with(|| Node::Dir(Dir::default()));
+            dir = match node {
+                Node::Dir(dir) => dir,
+                Node::Leaf(..) => return Err(TreeError::Clash(path.to_owned())),
+            };
+        }
+        match dir.entries.entry(last.as_bytes().to_vec()) {
+            std::collections::btree_map::Entry::Occupied(_) => {
+                Err(TreeError::Clash(path.to_owned()))
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(Node::Leaf(mode, id));
+                Ok(())
+            }
+        }
+    }
+
+    /// The root tree's id.
+    pub fn finish(&self) -> Result<ObjectId, TreeError> {
+        hash_dir(self.kind, &self.root, "")
+    }
+}
+
+fn hash_dir(kind: GitHash, dir: &Dir, path: &str) -> Result<ObjectId, TreeError> {
+    // Git sorts entries by name as bytes, a directory's name compared as if it ended in `/`.
+    let mut entries: Vec<(Vec<u8>, &[u8], ObjectId)> = Vec::with_capacity(dir.entries.len());
+    for (name, node) in &dir.entries {
+        let child = if path.is_empty() {
+            String::from_utf8_lossy(name).into_owned()
+        } else {
+            format!("{path}/{}", String::from_utf8_lossy(name))
+        };
+        match node {
+            Node::Leaf(mode, id) => entries.push((name.clone(), mode.text(), id.clone())),
+            Node::Dir(sub) => {
+                let id = hash_dir(kind, sub, &child)?;
+                let mut key = name.clone();
+                key.push(b'/');
+                entries.push((key, b"40000", id));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut body = Vec::new();
+    for (key, mode, id) in &entries {
+        let name = key.strip_suffix(b"/").unwrap_or(key);
+        body.extend_from_slice(mode);
+        body.push(b' ');
+        body.extend_from_slice(name);
+        body.push(0);
+        body.extend_from_slice(id);
+    }
+    let what = if path.is_empty() {
+        "the root tree".to_owned()
+    } else {
+        path.to_owned()
+    };
+    hash_object(kind, "tree", body.len(), &body, &what)
+}
+
+/// A path's components: refused when one is empty, `.`, `..`, `.git` in any case, or holds a
+/// NUL.
+pub fn components(path: &str) -> Result<Vec<&str>, TreeError> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let bad = parts.iter().any(|component| {
+        component.is_empty()
+            || *component == "."
+            || *component == ".."
+            || component.eq_ignore_ascii_case(".git")
+            || component.contains('\0')
+    });
+    if bad || path.is_empty() {
+        return Err(TreeError::BadPath(path.to_owned()));
+    }
+    Ok(parts)
+}
+
+/// The tree id of the directory at `root` as it is on disk: regular files by their executable
+/// bit, symlinks by their target, with the `submodules` (paths and commit ids) added as git
+/// leaves them, empty directories ignored. Nothing is followed through a link.
+pub fn disk_tree_id(
+    kind: GitHash,
+    root: &Path,
+    submodules: &[(String, ObjectId)],
+) -> std::io::Result<Result<ObjectId, TreeError>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut builder = TreeBuilder::new(kind);
+    let skip: std::collections::BTreeSet<&str> =
+        submodules.iter().map(|(path, _)| path.as_str()).collect();
+    let mut stack = vec![(root.to_owned(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Ok(name) = std::str::from_utf8(name.as_bytes()) else {
+                return Ok(Err(TreeError::BadPath(name.to_string_lossy().into_owned())));
+            };
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if !skip.contains(path.as_str()) {
+                    stack.push((entry.path(), path));
+                }
+            } else if file_type.is_symlink() {
+                let target = std::fs::read_link(entry.path())?;
+                let id = match blob_of_bytes(kind, target.as_os_str().as_bytes()) {
+                    Ok(id) => id,
+                    Err(error) => return Ok(Err(error)),
+                };
+                if let Err(error) = builder.add(&path, Mode::Symlink, id) {
+                    return Ok(Err(error));
+                }
+            } else if file_type.is_file() {
+                let mode = if entry.metadata()?.permissions().mode() & 0o111 != 0 {
+                    Mode::Executable
+                } else {
+                    Mode::File
+                };
+                let id = match file_blob_id(kind, &entry.path())? {
+                    Ok(id) => id,
+                    Err(error) => return Ok(Err(error)),
+                };
+                if let Err(error) = builder.add(&path, mode, id) {
+                    return Ok(Err(error));
+                }
+            } else {
+                return Ok(Err(TreeError::BadPath(path)));
+            }
+        }
+    }
+    for (path, id) in submodules {
+        if let Err(error) = builder.add(path, Mode::Submodule, id.clone()) {
+            return Ok(Err(error));
+        }
+    }
+    Ok(builder.finish())
 }
 
 /// The raw object id in a git commit body's `tree` header (20 or 32 bytes).
-pub fn origin_tree(_git_origin: &[u8]) -> Result<ObjectId, FormatError> {
-    Err(FormatError::MalformedOrigin("not implemented"))
+pub fn origin_tree(git_origin: &[u8]) -> Result<ObjectId, FormatError> {
+    let mut pos = 0;
+    while pos < git_origin.len() {
+        let end = git_origin[pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(git_origin.len(), |offset| pos + offset);
+        let line = &git_origin[pos..end];
+        if line.is_empty() {
+            break;
+        }
+        if let Some(hex) = line.strip_prefix(b"tree ") {
+            let text = std::str::from_utf8(hex)
+                .map_err(|_| FormatError::MalformedOrigin("the tree header is not ASCII"))?;
+            return decode_hex(text)
+                .filter(|id| id.len() == 20 || id.len() == 32)
+                .ok_or(FormatError::MalformedOrigin(
+                    "the tree header is not a 40 or 64 hex id",
+                ));
+        }
+        pos = (end + 1).min(git_origin.len());
+    }
+    Err(FormatError::MalformedOrigin("no tree header"))
 }
 
 /// A git commit body's `gpgsig` signature and the body without that header.
-pub fn origin_signature(_git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    None
+pub fn origin_signature(git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut signed = Vec::with_capacity(git_origin.len());
+    let mut signature: Option<Vec<u8>> = None;
+    let mut pos = 0;
+    while pos < git_origin.len() {
+        let end = git_origin[pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(git_origin.len(), |offset| pos + offset + 1);
+        let line = &git_origin[pos..end];
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        if signature.is_none()
+            && let Some(rest) = body.strip_prefix(b"gpgsig ")
+        {
+            let mut sig = rest.to_vec();
+            pos = end;
+            while pos < git_origin.len() {
+                let next_end = git_origin[pos..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(git_origin.len(), |offset| pos + offset + 1);
+                let next_line = &git_origin[pos..next_end];
+                let next_body = next_line.strip_suffix(b"\n").unwrap_or(next_line);
+                if let Some(rest) = next_body.strip_prefix(b" ") {
+                    sig.push(b'\n');
+                    sig.extend_from_slice(rest);
+                    pos = next_end;
+                } else {
+                    break;
+                }
+            }
+            signature = Some(sig);
+            continue;
+        }
+        signed.extend_from_slice(line);
+        pos = end;
+        if body.is_empty() {
+            if pos < git_origin.len() {
+                signed.extend_from_slice(&git_origin[pos..]);
+            }
+            break;
+        }
+    }
+    signature.map(|sig| (sig, signed))
 }

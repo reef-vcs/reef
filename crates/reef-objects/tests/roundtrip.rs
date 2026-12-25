@@ -216,8 +216,8 @@ fn encode_decode() {
         ]
     );
     assert_eq!(refs("chunk-list-level0"), vec![fixed(0x11), fixed(0x12)]);
-    assert!(refs("blob-hello").is_empty());
-    assert!(refs("symlink").is_empty());
+    assert_eq!(refs("blob-hello").len(), 0);
+    assert_eq!(refs("symlink").len(), 0);
 
     // The signed commit's signature field is last and the signed data is its prefix.
     let (_, signed) = corpus
@@ -275,15 +275,30 @@ fn non_canonical_is_refused() {
         Err(FormatError::Varint(_))
     ));
 
-    // Trailing bytes after every kind.
+    // Trailing bytes after a structured object; a blob or symlink is all content, so the
+    // appended byte is part of its content.
     for (name, object) in object_corpus() {
         let mut encoding = Vec::new();
         object.encode(&mut encoding);
         encoding.push(0);
-        assert!(
-            matches!(decode(&encoding), Err(FormatError::TrailingBytes)),
-            "{name} with a trailing byte"
-        );
+        match &object {
+            Object::Blob(content) => {
+                let Object::Blob(decoded) = decode(&encoding).expect("a longer blob") else {
+                    panic!("{name} decoded as another kind");
+                };
+                assert_eq!(decoded.len(), content.len() + 1);
+            }
+            Object::Symlink(target) => {
+                let Object::Symlink(decoded) = decode(&encoding).expect("a longer symlink") else {
+                    panic!("{name} decoded as another kind");
+                };
+                assert_eq!(decoded.len(), target.len() + 1);
+            }
+            _ => assert!(
+                matches!(decode(&encoding), Err(FormatError::TrailingBytes)),
+                "{name} with a trailing byte"
+            ),
+        }
     }
 
     // Tree names: unsorted, duplicate, empty, dot, dot-dot, slash, NUL, non-UTF-8.
@@ -302,10 +317,12 @@ fn non_canonical_is_refused() {
     assert!(decode(&tree_of(&[b"a", b"b"])).is_ok());
 
     // git_mode: canonical modes are not encoded; an over-u32 mode is refused; non-canonical ok.
-    assert!(decode(&tree_with_mode(Some(0o100644))).is_err());
-    assert!(decode(&tree_with_mode(Some(0o100755))).is_err());
-    assert!(decode(&tree_with_mode(Some(0o100664))).is_ok());
-    assert!(decode(&tree_with_mode(Some(0o40755))).is_ok());
+    assert!(decode(&tree_with_mode(Some(0o100_644))).is_err());
+    // 0o100_755 is the executable type's canonical mode, not the regular file's: it is a
+    // non-canonical mode on a regular file entry.
+    assert!(decode(&tree_with_mode(Some(0o100_755))).is_ok());
+    assert!(decode(&tree_with_mode(Some(0o100_664))).is_ok());
+    assert!(decode(&tree_with_mode(Some(0o40_755))).is_ok());
     assert!(decode(&tree_with_mode(Some(1 << 32))).is_err());
 
     // Submodule ids are 20 or 32 bytes.
