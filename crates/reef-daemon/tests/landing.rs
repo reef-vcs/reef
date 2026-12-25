@@ -12,8 +12,10 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use reef_api::v1::landing_service_server::LandingService as _;
 use reef_api::v1::{
     self, AddEvidenceRequest, CreateIdentityRequest, CreateWorkspaceRequest, EditFilesRequest,
     FileEdit, GetChangeRequest, GetLandingRequest, IdentityKind as Kind, LandChangeRequest,
@@ -23,7 +25,11 @@ use reef_api::v1::{
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
+use reef_daemon::service::landing::LandingHandler;
+use reef_daemon::testing::{
+    SyntheticRepo, TestDaemon, hold_landing_enqueue, landing_enqueue_reached,
+    no_automatic_snapshots, test_settings,
+};
 use reef_evidence::session::Actor;
 use reef_evidence::{Claim, Outcome as Result_, SigningKey, TreeDigest};
 use reef_testing::synth::Preset;
@@ -1219,11 +1225,11 @@ async fn concurrent_calls_with_one_request_id_record_one_landing() {
         request_id: REQUEST_ID.to_owned(),
         ..land(&repo.id, &change.commit_id)
     };
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let mut handles = Vec::new();
     for _ in 0..2 {
         let client = daemon.client.clone();
-        let barrier = std::sync::Arc::clone(&barrier);
+        let barrier = Arc::clone(&barrier);
         let request = request.clone();
         handles.push(tokio::spawn(async move {
             barrier.wait().await;
@@ -1255,4 +1261,168 @@ async fn concurrent_calls_with_one_request_id_record_one_landing() {
         )
         .unwrap();
     assert_eq!(landings, 1, "one landing recorded");
+}
+
+// R4.01 PR 1 review B1: the request lock outlives the cancelled handler
+// until the detached task writes its row, so a retry with the same id waits
+// and returns the first call's landing instead of judging again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+    propose(client, &repo.id, &change.commit_id, "").await;
+    let state = daemon.handle.state();
+    let hold = hold_landing_enqueue().await;
+    let request = LandChangeRequest {
+        request_id: REQUEST_ID.to_owned(),
+        ..land(&repo.id, &change.commit_id)
+    };
+    let first_handler = LandingHandler::new(Arc::clone(state));
+    let first_request = request.clone();
+    let first = tokio::spawn(async move {
+        first_handler
+            .land_change(tonic::Request::new(first_request))
+            .await
+    });
+    landing_enqueue_reached().await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    // The first call's judged task is still inside `enqueue`; a retry with
+    // the same id must wait for its row. With the lock held by the dropped
+    // handler it would run the gate again and reach `enqueue` too.
+    let retry_handler = LandingHandler::new(Arc::clone(state));
+    let mut retry = Box::pin(async move {
+        retry_handler
+            .land_change(tonic::Request::new(request))
+            .await
+    });
+    tokio::select! {
+        biased;
+        result = &mut retry => {
+            panic!("retry completed while the first call's row was not yet written: {result:?}")
+        }
+        _ = tokio::task::yield_now() => {}
+    }
+    drop(hold);
+    let response = retry.await.unwrap().into_inner();
+    let landing = response.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let rows = reef_daemon::testing::landing_requests(state, &repo.id);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].request_id, REQUEST_ID);
+    assert_eq!(rows[0].landing_id, landing.id);
+    let landings = client
+        .list_landings(
+            ListLandingsRequest {
+                repo: repo.id.clone(),
+                ..ListLandingsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(landings.len(), 1, "one landing recorded");
+    assert_eq!(
+        head_of(client, &repo.id, "main").await,
+        landing.changes[0].landed_commit_id
+    );
+}
+
+// R4.01 PR 1 brief's replacement rule: a row older than 24 hours does not
+// dedupe a call with its key, and the call replaces it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_request_id_older_than_a_day_is_judged_again() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+    let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
+    propose(client, &repo.id, &change.commit_id, "").await;
+    propose(client, &repo.id, &other.commit_id, "").await;
+    let request = LandChangeRequest {
+        request_id: REQUEST_ID.to_owned(),
+        ..land(&repo.id, &change.commit_id)
+    };
+    let first = client
+        .land_change(request.clone())
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(first.outcome(), Outcome::Landed, "{first:#?}");
+    {
+        let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+        conn.execute(
+            "UPDATE landing_requests SET created_at = ?1 WHERE request_id = ?2",
+            rusqlite::params![ms_ago(25 * Duration::from_hours(1)), REQUEST_ID],
+        )
+        .unwrap();
+    }
+    let reused = client
+        .land_change(LandChangeRequest {
+            revision: other.commit_id.clone(),
+            ..request
+        })
+        .await
+        .unwrap();
+    let landing = reused.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    assert_ne!(landing.id, first.id);
+    assert_eq!(
+        head_of(client, &repo.id, "main").await,
+        landing.changes[0].landed_commit_id
+    );
+    let rows = reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].request_id, REQUEST_ID);
+    assert_eq!(rows[0].commit_id, other.commit_id);
+    assert_eq!(rows[0].landing_id, landing.id);
+}
+
+// R4.01 PR 1 review N3: a request_id that is not empty or 16 to 64
+// characters of [A-Za-z0-9_-] is INVALID_ARGUMENT naming the field.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_request_id_is_refused() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+    propose(client, &repo.id, &change.commit_id, "").await;
+    let cases = [
+        "a".repeat(15),
+        "a".repeat(65),
+        format!("request-{}!", "0".repeat(8)),
+        format!("request {}", "0".repeat(9)),
+    ];
+    for bad in cases {
+        let error = client
+            .land_change(LandChangeRequest {
+                request_id: bad.clone(),
+                wait_ms: 0,
+                ..land(&repo.id, &change.commit_id)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&error),
+            (Code::InvalidArgument, String::new()),
+            "{bad:?}"
+        );
+        let ClientError::Rpc {
+            metadata, message, ..
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            metadata.get("field").map(String::as_str),
+            Some("request_id"),
+            "{bad:?}"
+        );
+        assert!(message.contains("request_id"), "{bad:?}: {message}");
+    }
+    let still = change_at(client, &repo.id, &change.commit_id).await;
+    assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
+    assert!(reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).is_empty());
 }

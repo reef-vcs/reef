@@ -5334,6 +5334,20 @@ async fn land_sends_one_request_id_per_invocation() {
     let first = json(&run(land, &["-o", "json", "land", "--wait", "60s"]).await);
     let landing = first["id"].as_str().unwrap().to_owned();
     assert_eq!(first["outcome"], "landed", "{first}");
+    // First half: one request id reached the daemon, generated for this
+    // invocation: 22 base64url characters, and the row names the landing.
+    let rows = reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let generated = rows[0].request_id.clone();
+    assert_eq!(generated.len(), 22, "{generated:?}");
+    assert!(
+        generated
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'),
+        "{generated:?}"
+    );
+    assert_eq!(rows[0].caller, "");
+    assert_eq!(rows[0].landing_id, landing);
 
     // The same invocation again, on the workspace's new empty change: a new
     // request id, so `@` is judged anew and refused as not proposed. (With
@@ -5344,6 +5358,11 @@ async fn land_sends_one_request_id_per_invocation() {
     failed(&repeat, 5, "conflict");
     let refused: Value = serde_json::from_str(&stdout(&repeat)).unwrap();
     assert_eq!(refused["error"]["reason"], "NOT_PROPOSED", "{refused}");
+    assert_eq!(
+        reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
+        1,
+        "a refused call records no request row"
+    );
 
     // With `--request-id`, the same id returns the first landing, even
     // though `@` now names another commit.
@@ -5369,6 +5388,13 @@ async fn land_sends_one_request_id_per_invocation() {
     let landed_id = landed["id"].as_str().unwrap().to_owned();
     assert_eq!(landed["outcome"], "landed", "{landed}");
     assert_ne!(landed_id, landing);
+    let rows = reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let explicit_row = rows
+        .iter()
+        .find(|row| row.request_id == explicit)
+        .unwrap_or_else(|| panic!("no row for {explicit}: {rows:?}"));
+    assert_eq!(explicit_row.landing_id, landed_id);
     let mut repeat_land = reef(&daemon);
     repeat_land.current_dir(&w2);
     let same = json(
@@ -5388,4 +5414,9 @@ async fn land_sends_one_request_id_per_invocation() {
     );
     assert_eq!(same["id"], landed_id, "{same}");
     assert_eq!(same["outcome"], "landed", "{same}");
+    assert_eq!(
+        reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
+        2,
+        "a repeated request id records no second row"
+    );
 }

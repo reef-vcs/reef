@@ -112,3 +112,104 @@ impl Db {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::repositories::tests::repo;
+
+    fn row(
+        repo_id: RepoId,
+        request_id: &str,
+        landing_id: &str,
+        created_at: Timestamp,
+    ) -> LandingRequestRow {
+        LandingRequestRow {
+            caller: String::new(),
+            request_id: request_id.to_owned(),
+            repo_id,
+            workspace: String::new(),
+            revision: "@".to_owned(),
+            commit_id: "c".repeat(64),
+            landing_id: landing_id.to_owned(),
+            created_at,
+        }
+    }
+
+    // R4.01 PR 1 review N1: the table keeps about one day of requests, so an
+    // insert prunes that repository's rows older than 24 hours.
+    #[test]
+    fn an_old_landing_request_row_is_pruned_by_the_next_insert() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        let now = Timestamp::now();
+        let day_ms = 24 * 60 * 60 * 1000;
+        db.record_landing_request(&row(
+            record.id,
+            "request-00000000old",
+            "lnd_0000000000000001",
+            Timestamp(now.0 - day_ms - 60_000),
+        ))
+        .unwrap();
+        db.record_landing_request(&row(
+            record.id,
+            "request-0000000recent",
+            "lnd_0000000000000002",
+            Timestamp(now.0 - 60_000),
+        ))
+        .unwrap();
+        db.record_landing_request(&row(
+            record.id,
+            "request-00000000new",
+            "lnd_0000000000000003",
+            now,
+        ))
+        .unwrap();
+        assert_eq!(
+            db.landing_request("", "request-00000000old").unwrap(),
+            None,
+            "a row older than 24 hours is gone after the next insert"
+        );
+        assert!(
+            db.landing_request("", "request-0000000recent")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.landing_request("", "request-00000000new")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // R4.01 PR 1: a row exactly 24 hours old is still kept; the next insert
+    // past the cutoff replaces it by key.
+    #[test]
+    fn a_stale_row_with_the_same_key_is_replaced() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        let now = Timestamp::now();
+        let day_ms = 24 * 60 * 60 * 1000;
+        db.record_landing_request(&row(
+            record.id,
+            "request-0000000001",
+            "lnd_0000000000000001",
+            Timestamp(now.0 - day_ms - 60_000),
+        ))
+        .unwrap();
+        db.record_landing_request(&row(
+            record.id,
+            "request-0000000001",
+            "lnd_0000000000000002",
+            now,
+        ))
+        .unwrap();
+        let stored = db
+            .landing_request("", "request-0000000001")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.landing_id, "lnd_0000000000000002");
+    }
+}

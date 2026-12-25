@@ -2694,6 +2694,8 @@ async fn enqueue(
     let _shared = create_lock.read().await;
     let lifecycle_lock = state.lifecycle.lock(repo);
     let _held = lifecycle_lock.lock().await;
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::landing_enqueue_step().await;
     // Read again under the lock: another request may have queued a change.
     let checked = recheck(state, repo, decided)?;
     // A person's request raises each member queued, including one another

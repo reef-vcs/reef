@@ -353,6 +353,70 @@ pub(crate) fn transition_caller() -> TransitionCaller {
     TransitionCaller(())
 }
 
+/// Holds every landing `enqueue` right after it takes the repository's
+/// lifecycle lock while the guard lives, so a test can cancel the caller
+/// there (R4.01 PR 1 review: the request lock must outlive the handler).
+static LANDING_ENQUEUE_HOLD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Taken when a landing enqueue reaches [`hold_landing_enqueue`]'s hold.
+static LANDING_ENQUEUE_REACHED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Holds every landing enqueue in its spawned task while the guard lives.
+pub async fn hold_landing_enqueue() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    LANDING_ENQUEUE_HOLD.write().await
+}
+
+/// Waits until a landing enqueue reaches [`hold_landing_enqueue`]'s hold.
+pub async fn landing_enqueue_reached() {
+    let _permit = LANDING_ENQUEUE_REACHED
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Holds a landing enqueue while a test holds [`hold_landing_enqueue`].
+pub(crate) async fn landing_enqueue_step() {
+    if LANDING_ENQUEUE_HOLD.try_read().is_ok() {
+        return;
+    }
+    LANDING_ENQUEUE_REACHED.add_permits(1);
+    let _held = LANDING_ENQUEUE_HOLD.read().await;
+}
+
+/// The `landing_requests` rows of `repo`, oldest first, for tests that check
+/// the request ids a landing recorded (R4.01 PR 1).
+pub fn landing_requests(
+    state: &crate::daemon::AppState,
+    repo: &str,
+) -> Vec<crate::db::LandingRequestRow> {
+    state
+        .db
+        .with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT request_caller, request_id, repo_id, workspace, revision, commit_id,
+                   landing_id, created_at
+                 FROM landing_requests WHERE repo_id = ?1
+                 ORDER BY created_at, request_id",
+            )?;
+            let rows = stmt
+                .query_map([repo], |row| {
+                    Ok(crate::db::LandingRequestRow {
+                        caller: row.get(0)?,
+                        request_id: row.get(1)?,
+                        repo_id: row.get(2)?,
+                        workspace: row.get(3)?,
+                        revision: row.get(4)?,
+                        commit_id: row.get(5)?,
+                        landing_id: row.get(6)?,
+                        created_at: crate::model::Timestamp(row.get(7)?),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("the test database is open")
+}
+
 /// Unmounts everything under `path`, deepest first: the overlay workspaces
 /// and store bind mounts a stopped or killed daemon leaves behind (ADR 0016;
 /// R1.18 found that a stopped daemon's directory cannot be removed
