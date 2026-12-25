@@ -1,6 +1,8 @@
 //! The five object kinds, their canonical encodings and the decoder (ADR 0128 decisions 1
 //! and 2).
 
+use reef_error::{Classify, ErrorKind};
+
 use crate::id::{ID_LEN, Kind, ObjectId};
 
 /// The largest encoding any object may have: 16 MiB (ADR 0128 decision 2).
@@ -41,6 +43,13 @@ pub enum FormatError {
     /// An object id is not 32 bytes.
     #[error("an object id is {0} bytes, not 32")]
     BadIdLength(usize),
+}
+
+/// The classification of a format error: an encoding that does not decode is invalid input.
+impl Classify for FormatError {
+    fn kind(&self) -> ErrorKind {
+        ErrorKind::InvalidArgument
+    }
 }
 
 /// A chunk list (ADR 0128 decision 2): a level, the total size of the content it covers, and

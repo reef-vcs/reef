@@ -3,8 +3,6 @@
 
 use std::fmt;
 
-use reef_error::{Classify, ErrorKind};
-
 use crate::object::FormatError;
 
 /// Length of an object id in bytes.
@@ -97,12 +95,5 @@ impl Kind {
     /// The kind byte.
     pub fn byte(self) -> u8 {
         self as u8
-    }
-}
-
-/// The classification of a format error: an encoding that does not decode is invalid input.
-impl Classify for FormatError {
-    fn kind(&self) -> ErrorKind {
-        ErrorKind::InvalidArgument
     }
 }

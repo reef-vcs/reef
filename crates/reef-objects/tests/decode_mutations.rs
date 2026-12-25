@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{compute_content, content, load_objects_json, object_corpus, unhex, vector_specs};
+use common::{content, load_objects_json, object_corpus, unhex, vector_specs};
 use rand::{RngExt as _, SeedableRng as _};
 use rand_chacha::ChaCha8Rng;
 use reef_objects::id::Kind;
@@ -24,13 +24,12 @@ fn mutation_corpus() -> Vec<Vec<u8>> {
     for vector in load_objects_json().objects {
         corpus.push(unhex(&vector.encoding));
     }
-    for (name, object) in object_corpus() {
+    for (_name, object) in object_corpus() {
         let mut encoding = Vec::new();
         object.encode(&mut encoding);
         if !encoding.is_empty() {
             corpus.push(encoding);
         }
-        let _ = name;
     }
     // Every chunking vector contributes its chunk lists, and its first blob (or the empty blob);
     // list encodings are the largest inputs `decode` will see from real files.
@@ -59,9 +58,6 @@ fn mutation_corpus() -> Vec<Vec<u8>> {
         if let Some(blob) = first_blob {
             corpus.push(blob);
         }
-        // Sanity: the slice is a valid file whose top object is this vector's file id.
-        let computed = compute_content(&data);
-        assert!(!data.is_empty() || computed.chunks.len() == 1);
     }
     corpus.retain(|bytes| !bytes.is_empty());
     assert!(

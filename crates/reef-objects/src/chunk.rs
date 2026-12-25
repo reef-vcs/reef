@@ -49,9 +49,10 @@ pub fn cut(data: &[u8]) -> usize {
     end
 }
 
-/// Feeds content in, emitting every object of the file as it is known: blobs, then the chunk
-/// lists bottom-up. It calls `cut` only with at least `CHUNK_MAX` bytes buffered or at the
-/// end, so any slicing of the input produces the same objects.
+/// Feeds content in, emitting each chunk blob as it is cut and each chunk list as soon as its
+/// run closes, bottom-up, so every list follows its children and memory holds at most one
+/// pending run per level. It calls `cut` only with at least `CHUNK_MAX` bytes buffered or at
+/// the end, so any slicing of the input produces the same objects.
 pub struct FileWriter<F, E> {
     emit: F,
     /// Unconsumed bytes, always shorter than `CHUNK_MAX` once `write` returns.
@@ -107,7 +108,7 @@ where
     /// Finishes the file and returns its `FileId` and size.
     #[allow(
         clippy::expect_used,
-        reason = "a file always emits at least one object; `chunks == 0` emits the empty blob"
+        reason = "a file always emits at least one object, and a chunk list level is 0 to 4"
     )]
     pub fn finish(mut self) -> Result<(ObjectId, u64), E> {
         let mut remaining = std::mem::take(&mut self.buffer);
@@ -136,7 +137,7 @@ where
                 _ => {
                     let total: u64 = entries.iter().map(|(_, size)| *size).sum();
                     let list = ChunkList {
-                        level: u8::try_from(level).unwrap_or(4),
+                        level: u8::try_from(level).expect("a chunk list level is 0 to 4"),
                         total_size: total,
                         children: entries,
                     };
@@ -163,6 +164,10 @@ where
         self.push_entry(0, (id, bytes.len() as u64))
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "a file of u64 bytes has fewer than 2^50 chunks, so a level is 0 to 4"
+    )]
     fn push_entry(&mut self, level: usize, entry: (ObjectId, u64)) -> Result<(), E> {
         let mut level = level;
         let mut entry = entry;
@@ -174,7 +179,7 @@ where
             let children = std::mem::take(&mut self.levels[level]);
             let total: u64 = children.iter().map(|(_, size)| *size).sum();
             let list = ChunkList {
-                level: u8::try_from(level).unwrap_or(4),
+                level: u8::try_from(level).expect("a chunk list level is 0 to 4"),
                 total_size: total,
                 children,
             };

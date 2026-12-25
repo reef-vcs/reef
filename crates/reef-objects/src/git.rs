@@ -537,3 +537,209 @@ pub fn origin_signature(git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     }
     signature.map(|sig| (sig, signed))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ids from git itself: `git hash-object`, `git mktree`, `git write-tree`.
+    const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    const HELLO_BLOB: &str = "ce013625030ba8dba906f756967f9e9ca394464a"; // "hello\n"
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    fn hello() -> ObjectId {
+        parse_hex(HELLO_BLOB).expect("hello blob id")
+    }
+
+    #[test]
+    fn blob_ids_are_git_s() {
+        assert_eq!(
+            hex(&blob_of_bytes(GitHash::Sha1, b"").expect("empty blob")),
+            EMPTY_BLOB
+        );
+        assert_eq!(
+            hex(&blob_of_bytes(GitHash::Sha1, b"hello\n").expect("hello")),
+            HELLO_BLOB
+        );
+        assert_eq!(
+            hex(&blob_id(GitHash::Sha1, &b"hello\n"[..]).expect("hello by reader")),
+            HELLO_BLOB
+        );
+    }
+
+    #[test]
+    fn the_empty_tree() {
+        assert_eq!(
+            hex(&TreeBuilder::new(GitHash::Sha1)
+                .finish()
+                .expect("empty tree")),
+            EMPTY_TREE
+        );
+        assert_eq!(
+            hex(&tree_id(GitHash::Sha1, &[]).expect("empty tree entries")),
+            EMPTY_TREE
+        );
+    }
+
+    #[test]
+    fn a_tree_with_one_file() {
+        // printf 'hello\n' > hello; git add hello; git write-tree
+        let mut builder = TreeBuilder::new(GitHash::Sha1);
+        builder
+            .add("hello", Mode::File, hello())
+            .expect("add hello");
+        assert_eq!(
+            hex(&builder.finish().expect("tree")),
+            "b4d01e9b0c4a9356736dfddf8830ba9a54f5271c"
+        );
+        let entry = GitEntry {
+            name: b"hello",
+            mode: 0o100_644,
+            id: &hello(),
+        };
+        assert_eq!(
+            hex(&tree_id(GitHash::Sha1, &[entry]).expect("tree id")),
+            "b4d01e9b0c4a9356736dfddf8830ba9a54f5271c"
+        );
+    }
+
+    #[test]
+    fn directories_sort_with_a_trailing_slash() {
+        // `a.b` (file) sorts before `a/` (directory), though `a` < `a.b`.
+        // git: mkdir a; echo hello > a/x; echo hello > a.b; git add .; git write-tree
+        let hello = hello();
+        let mut builder = TreeBuilder::new(GitHash::Sha1);
+        builder.add("a/x", Mode::File, hello.clone()).expect("a/x");
+        builder.add("a.b", Mode::File, hello.clone()).expect("a.b");
+        let mut reversed = TreeBuilder::new(GitHash::Sha1);
+        reversed.add("a.b", Mode::File, hello.clone()).expect("a.b");
+        reversed.add("a/x", Mode::File, hello.clone()).expect("a/x");
+        assert_eq!(
+            builder.finish().expect("tree"),
+            reversed.finish().expect("tree")
+        );
+        assert_eq!(
+            hex(&builder.finish().expect("tree")),
+            "ae079d5d2fecf69af67f09002152cd6cbbbd6ef8",
+        );
+
+        // The same root from GitEntry: a directory's name sorts as `a/`.
+        let subtree = tree_id(
+            GitHash::Sha1,
+            &[GitEntry {
+                name: b"x",
+                mode: 0o100_644,
+                id: &hello,
+            }],
+        )
+        .expect("subtree");
+        let root = tree_id(
+            GitHash::Sha1,
+            &[
+                GitEntry {
+                    name: b"a",
+                    mode: 0o40_000,
+                    id: &subtree,
+                },
+                GitEntry {
+                    name: b"a.b",
+                    mode: 0o100_644,
+                    id: &hello,
+                },
+            ],
+        )
+        .expect("root");
+        assert_eq!(root, builder.finish().expect("tree"));
+    }
+
+    #[test]
+    fn symlinks_and_executables() {
+        // ...then: ln -s a/x link; printf '#!/bin/sh\n' > run.sh; chmod +x run.sh
+        let hello = hello();
+        let mut builder = TreeBuilder::new(GitHash::Sha1);
+        builder.add("a/x", Mode::File, hello.clone()).expect("a/x");
+        builder.add("a.b", Mode::File, hello).expect("a.b");
+        builder
+            .add(
+                "link",
+                Mode::Symlink,
+                blob_of_bytes(GitHash::Sha1, b"a/x").expect("link blob"),
+            )
+            .expect("link");
+        builder
+            .add(
+                "run.sh",
+                Mode::Executable,
+                blob_of_bytes(GitHash::Sha1, b"#!/bin/sh\n").expect("script blob"),
+            )
+            .expect("run.sh");
+        assert_eq!(
+            hex(&builder.finish().expect("tree")),
+            "407930139bf3da5238a5541597ded586ed1d8909",
+        );
+    }
+
+    #[test]
+    fn the_disk_hashes_as_the_listing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir(root.join("a")).expect("dir a");
+        std::fs::write(root.join("a/x"), "hello\n").expect("write a/x");
+        std::fs::write(root.join("a.b"), "hello\n").expect("write a.b");
+        std::os::unix::fs::symlink("a/x", root.join("link")).expect("symlink");
+        std::fs::write(root.join("run.sh"), "#!/bin/sh\n").expect("write run.sh");
+        std::fs::set_permissions(
+            root.join("run.sh"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("chmod");
+        std::fs::create_dir(root.join("empty")).expect("empty dir");
+        assert_eq!(
+            hex(&disk_tree_id(GitHash::Sha1, root, &[])
+                .expect("read disk")
+                .expect("disk tree")),
+            "407930139bf3da5238a5541597ded586ed1d8909",
+        );
+        std::fs::write(root.join("a/x"), "changed\n").expect("rewrite a/x");
+        assert_ne!(
+            hex(&disk_tree_id(GitHash::Sha1, root, &[])
+                .expect("read disk")
+                .expect("disk tree")),
+            "407930139bf3da5238a5541597ded586ed1d8909",
+        );
+    }
+
+    #[test]
+    fn clashes_and_bad_paths_are_refused() {
+        let id = vec![0u8; 20];
+        let mut builder = TreeBuilder::new(GitHash::Sha1);
+        builder.add("a", Mode::Symlink, id.clone()).expect("add a");
+        assert!(matches!(
+            builder.add("a/b", Mode::File, id.clone()),
+            Err(TreeError::Clash(_))
+        ));
+        assert!(matches!(
+            builder.add("a", Mode::File, id.clone()),
+            Err(TreeError::Clash(_))
+        ));
+        for bad in ["", "/a", "a//b", "a/./b", "a/../b", ".git/config", "x/.GIT"] {
+            assert!(
+                matches!(
+                    builder.add(bad, Mode::File, id.clone()),
+                    Err(TreeError::BadPath(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        let id = parse_hex(HELLO_BLOB).expect("parse");
+        assert_eq!(hex(&id), HELLO_BLOB);
+        assert!(parse_hex("xyz").is_err());
+        assert!(parse_hex(&"g".repeat(40)).is_err());
+        assert!(parse_hex(&"a".repeat(39)).is_err());
+        assert_eq!(GitHash::Sha256.id_len(), 32);
+    }
+}
