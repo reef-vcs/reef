@@ -770,6 +770,37 @@ async fn remote_repo_with(
     (daemon, repo, addr, fingerprint)
 }
 
+// R4.01 PR 1 test 6: ResetStorePosition is ADMIN, so the remote gate refuses
+// it to every token, naming the method and its access, before the handler
+// can answer NOT_IMPLEMENTED.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_store_position_is_refused_remotely() {
+    let (daemon, addr, fingerprint) = daemon_with(|_| {}).await;
+    for scope in [RemoteScope::Read, RemoteScope::Write] {
+        let secret = token(&daemon, &format!("t{}", scope as i32), scope).await;
+        let remote = connect(addr, &fingerprint, &secret).await;
+        let error = remote
+            .reset_store_position(v1::ResetStorePositionRequest {
+                repo: String::new(),
+                remote: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&error),
+            reef_api::error::REMOTE_ACCESS_DENIED,
+            "{scope:?}"
+        );
+        assert_eq!(meta(&error, "access"), "admin", "{scope:?}");
+        assert_eq!(
+            meta(&error, "method"),
+            "/reef.api.v1.RepositoryService/ResetStorePosition",
+            "{scope:?}"
+        );
+    }
+    daemon.stop().await;
+}
+
 // R2.08 9.
 #[tokio::test(flavor = "multi_thread")]
 async fn field_and_ownership_rules() {

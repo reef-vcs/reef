@@ -1,0 +1,23 @@
+// R4.01 PR 1 test 2: a `reef.store.v1` fixture whose methods each miss one
+// option the build requires.
+syntax = "proto3";
+
+package reef.store.v1;
+
+import "reef/api/v1/options.proto";
+
+// Two methods that each miss an option the store package requires.
+service MissingIdempotencyService {
+  // Sets an access level and no idempotency level.
+  rpc HasAccess(FixtureRequest) returns (FixtureResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+  }
+  // Sets no access level.
+  rpc NoAccess(FixtureRequest) returns (FixtureResponse) {}
+}
+
+// A fixture request.
+message FixtureRequest {}
+
+// A fixture response.
+message FixtureResponse {}

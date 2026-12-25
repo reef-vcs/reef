@@ -10,8 +10,9 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+use std::net::SocketAddr;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use reef_api::v1::{
     self, AddEvidenceRequest, CreateIdentityRequest, CreateWorkspaceRequest, EditFilesRequest,
@@ -20,6 +21,7 @@ use reef_api::v1::{
     ListLandingsRequest, ListTransitionsRequest, OperationKind, PolicyDecision, TransitionCause,
     TransitionChangeRequest, UndoOperationRequest, edit_files_request, file_edit,
 };
+use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
 use reef_evidence::session::Actor;
@@ -914,4 +916,346 @@ async fn queue_order_and_restart() {
         resumed.changes[0].landed_commit_id
     );
     daemon.stop().await;
+}
+
+// ---- R4.01 PR 1 test 4: landing request ids (ADR 0127 decision 14) ----
+
+/// A request id of 16 to 64 characters of `[A-Za-z0-9_-]`.
+const REQUEST_ID: &str = "request-0000000001";
+
+/// A daemon with its remote listener on, a synthetic repository, and the
+/// listener's address and certificate fingerprint.
+async fn remote_fixture() -> (TestDaemon, SyntheticRepo, SocketAddr, String) {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+        no_automatic_snapshots(config);
+        config.file.history.enabled = false;
+        config.file.remote.enabled = true;
+        "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
+        config.file.remote.names = vec!["localhost".to_owned()];
+    })
+    .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr = loop {
+        if let Some(addr) = daemon.handle.state().remote.bound_addr() {
+            break addr;
+        }
+        assert!(Instant::now() < deadline, "the remote listener never bound");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let status = daemon.client.daemon_status(true).await.unwrap();
+    let fingerprint = status.remote.unwrap().certificate.unwrap().fingerprint;
+    (daemon, repo, addr, fingerprint)
+}
+
+/// A write token's remote client, and the token's id.
+async fn remote_client(
+    daemon: &TestDaemon,
+    addr: SocketAddr,
+    fingerprint: &str,
+    name: &str,
+) -> (Client, String) {
+    let created = daemon
+        .client
+        .create_remote_token(name, v1::RemoteScope::Write, Some(Duration::from_hours(1)))
+        .await
+        .unwrap();
+    let id = created.token.unwrap().id;
+    let target = RemoteTarget {
+        name: None,
+        url: RemoteUrl {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+        fingerprint: Some(fingerprint.to_owned()),
+        token: Some(Token::new(&created.secret)),
+    };
+    let client = Client::connect_remote(&target).await.unwrap();
+    (client, id)
+}
+
+/// A workspace on `base` with one file written, proposed for `trunk()`.
+async fn proposed_workspace(
+    client: &Client,
+    repo: &SyntheticRepo,
+    base: &str,
+    owner: &str,
+    file: &str,
+) -> v1::Workspace {
+    let ws = client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.id.clone(),
+            owner: owner.to_owned(),
+            start: Some(v1::create_workspace_request::Start::NewOn(base.to_owned())),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    std::fs::write(Path::new(&ws.path).join(file), "w\n").unwrap();
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            workspace: ws.id.clone(),
+            revision: "@".to_owned(),
+            to: State::Proposed.into(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    ws
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_request_id_returns_the_landed_landing() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+    propose(client, &repo.id, &change.commit_id, "").await;
+    let request = LandChangeRequest {
+        request_id: REQUEST_ID.to_owned(),
+        ..land(&repo.id, &change.commit_id)
+    };
+    let first = client.land_change(request.clone()).await.unwrap();
+    let landed_landing = first.landing.clone().unwrap();
+    assert_eq!(
+        landed_landing.outcome(),
+        Outcome::Landed,
+        "{landed_landing:#?}"
+    );
+    let head = head_of(client, &repo.id, "main").await;
+    assert_eq!(head, landed_landing.changes[0].landed_commit_id);
+
+    let again = client.land_change(request).await.unwrap();
+    let repeat = again.landing.clone().unwrap();
+    assert_eq!(repeat.id, landed_landing.id);
+    assert_eq!(repeat.outcome(), Outcome::Landed, "{repeat:#?}");
+    assert_eq!(
+        repeat.changes[0].landed_commit_id,
+        landed_landing.changes[0].landed_commit_id
+    );
+    assert!(again.operation.is_none(), "{again:?}");
+    assert!(again.enqueue.is_none(), "{again:?}");
+    assert!(again.snapshot.is_none(), "{again:?}");
+    assert!(again.stack.is_empty(), "{again:?}");
+    assert_eq!(head_of(client, &repo.id, "main").await, head);
+    let listed = client
+        .list_landings(
+            ListLandingsRequest {
+                repo: repo.id.clone(),
+                ..ListLandingsRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(listed.len(), 1, "one landing in all");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_request_id_is_not_judged_again() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
+    propose(client, &repo.id, &change.commit_id, "").await;
+    let request = LandChangeRequest {
+        request_id: REQUEST_ID.to_owned(),
+        ..land(&repo.id, &change.commit_id)
+    };
+    let first = client.land_change(request.clone()).await.unwrap();
+    let blocked = first.landing.clone().unwrap();
+    assert_eq!(blocked.outcome(), Outcome::Blocked, "{blocked:#?}");
+    assert_eq!(blocked.reason(), Reason::Policy);
+
+    // Evidence that would land it now.
+    let key = trusted_key(client).await;
+    add(client, &repo.id, &change.tree_id, &key).await;
+    let again = client.land_change(request).await.unwrap();
+    let repeat = again.landing.clone().unwrap();
+    assert_eq!(repeat.id, blocked.id);
+    assert_eq!(repeat.outcome(), Outcome::Blocked, "{repeat:#?}");
+    assert_eq!(repeat.reason(), Reason::Policy);
+    assert_eq!(repeat.attempts, blocked.attempts);
+    assert_eq!(repeat.finished_at, blocked.finished_at);
+    assert!(again.operation.is_none(), "{again:?}");
+    assert!(again.enqueue.is_none(), "{again:?}");
+    let still = change_at(client, &repo.id, &change.commit_id).await;
+    assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
+    assert_eq!(head_of(client, &repo.id, "main").await, main.commit_id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_request_id_with_another_revision_is_refused() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+    let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
+    propose(client, &repo.id, &change.commit_id, "").await;
+    propose(client, &repo.id, &other.commit_id, "").await;
+    let request = LandChangeRequest {
+        request_id: REQUEST_ID.to_owned(),
+        ..land(&repo.id, &change.commit_id)
+    };
+    let first = client.land_change(request.clone()).await.unwrap();
+    let landing = first.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let head = head_of(client, &repo.id, "main").await;
+
+    // Reused for another change.
+    let another = client
+        .land_change(LandChangeRequest {
+            revision: other.commit_id.clone(),
+            ..request.clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reason(&another),
+        (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
+    );
+    // Reused with an expected commit other than the stored one.
+    let wrong = client
+        .land_change(LandChangeRequest {
+            expected_commit_id: main.commit_id.clone(),
+            ..request.clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reason(&wrong),
+        (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
+    );
+    // With the stored commit it is the same request.
+    let same = client
+        .land_change(LandChangeRequest {
+            expected_commit_id: change.commit_id.clone(),
+            ..request
+        })
+        .await
+        .unwrap();
+    assert_eq!(same.landing.unwrap().id, landing.id);
+    assert_eq!(head_of(client, &repo.id, "main").await, head);
+    let still = change_at(client, &repo.id, &other.commit_id).await;
+    assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_request_id_from_another_workspace_is_refused() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let Setup { main, .. } = setup(&daemon, &repo, OPEN).await;
+    let w1 = proposed_workspace(client, &repo, &main.commit_id, OWNER, "w1.txt").await;
+    let w2 = proposed_workspace(client, &repo, &main.commit_id, OWNER, "w2.txt").await;
+    let first = client
+        .land_change(LandChangeRequest {
+            workspace: w1.id.clone(),
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, "@")
+        })
+        .await
+        .unwrap();
+    let landing = first.landing.unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let reused = client
+        .land_change(LandChangeRequest {
+            workspace: w2.id.clone(),
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, "@")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reason(&reused),
+        (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
+    );
+    assert_eq!(
+        head_of(client, &repo.id, "main").await,
+        landing.changes[0].landed_commit_id
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_request_id_is_per_caller() {
+    let (daemon, repo, addr, fingerprint) = remote_fixture().await;
+    let client = &daemon.client;
+    let Setup { change, .. } = setup(&daemon, &repo, POLICY).await;
+    propose(client, &repo.id, &change.commit_id, "").await;
+    let (token_a, _id_a) = remote_client(&daemon, addr, &fingerprint, "caller-a").await;
+    let (token_b, id_b) = remote_client(&daemon, addr, &fingerprint, "caller-b").await;
+    let request = LandChangeRequest {
+        request_id: REQUEST_ID.to_owned(),
+        ..land(&repo.id, &change.commit_id)
+    };
+    let blocked = token_a
+        .land_change(request.clone())
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+    assert_eq!(blocked.outcome(), Outcome::Blocked, "{blocked:#?}");
+
+    // Evidence that would land it now; token B's call is judged anew.
+    let key = trusted_key(client).await;
+    add(client, &repo.id, &change.tree_id, &key).await;
+    let response = token_b.land_change(request).await.unwrap();
+    let landing = response.landing.clone().unwrap();
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    assert_ne!(landing.id, blocked.id);
+    let remote = landing.remote.clone().unwrap();
+    assert_eq!(remote.token_id, id_b);
+    assert_eq!(remote.token_name, "caller-b");
+    assert_eq!(response.enqueue.is_some(), true);
+    assert_eq!(
+        head_of(client, &repo.id, "main").await,
+        landing.changes[0].landed_commit_id
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_calls_with_one_request_id_record_one_landing() {
+    let (daemon, repo) = fixture().await;
+    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+    propose(&daemon.client, &repo.id, &change.commit_id, "").await;
+    let request = LandChangeRequest {
+        request_id: REQUEST_ID.to_owned(),
+        ..land(&repo.id, &change.commit_id)
+    };
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let client = daemon.client.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        let request = request.clone();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            client.land_change(request).await
+        }));
+    }
+    let first = handles.remove(0).await.unwrap().unwrap();
+    let second = handles.remove(0).await.unwrap().unwrap();
+    let first = first.landing.unwrap();
+    let second = second.landing.unwrap();
+    assert_eq!(first.outcome(), Outcome::Landed, "{first:#?}");
+    assert_eq!(first.id, second.id);
+
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    let (rows, landing_id): (i64, String) = conn
+        .query_row(
+            "SELECT COUNT(*), MAX(landing_id) FROM landing_requests WHERE request_id = ?1",
+            [REQUEST_ID],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "one request id row");
+    assert_eq!(landing_id, first.id);
+    let landings: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM landings WHERE repo_id = ?1",
+            [&repo.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(landings, 1, "one landing recorded");
 }

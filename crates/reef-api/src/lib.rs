@@ -1561,4 +1561,83 @@ mod tests {
         let raw = tonic::Status::with_details(tonic::Code::NotFound, "x", vec![0xff, 0x01].into());
         assert_eq!(error::detail(&raw), None);
     }
+
+    // R4.01 PR 1 test 1: the store package has its own revision and digest.
+    #[test]
+    fn store_digest_matches_revision() {
+        let revisions = STORE_DIGESTS.len();
+        assert_eq!(
+            STORE_DIGESTS[usize::try_from(STORE_REVISION).unwrap() - 1],
+            BUILT_STORE_DIGEST,
+            "the store schema changed: append {BUILT_STORE_DIGEST:?} to STORE_DIGESTS and bump \
+             STORE_REVISION to {} (ADR 0127 decision 2)",
+            revisions + 1
+        );
+        assert_eq!(
+            usize::try_from(STORE_REVISION).unwrap(),
+            revisions,
+            "STORE_DIGESTS has {revisions} entries: STORE_REVISION must be {revisions}"
+        );
+    }
+
+    // R4.01 PR 1 test 3: the store package has tables of its own, beside
+    // v1's, never merged into them.
+    #[test]
+    fn store_methods_are_not_v1_methods() {
+        assert!(
+            methods().all(|path| !path.starts_with("/reef.store.v1.")),
+            "a /reef.store.v1. path is in the v1 access table"
+        );
+        let mut store: Vec<&str> = store_methods().collect();
+        assert_eq!(store.len(), 13, "{store:?}");
+        assert!(store.windows(2).all(|pair| pair[0] < pair[1]), "sorted");
+        for path in &store {
+            assert!(path.starts_with("/reef.store.v1."), "{path}");
+            let access = store_access(path).unwrap_or_else(|| panic!("{path} has no access"));
+            assert_ne!(access, v1::Access::Unspecified, "{path}");
+            assert_eq!(access(path), None, "{path} is in the v1 access table");
+        }
+        let mut expected = vec![
+            "/reef.store.v1.RepositoryService/GetStoreInfo",
+            "/reef.store.v1.RepositoryService/CreateRepository",
+            "/reef.store.v1.RepositoryService/GetRepository",
+            "/reef.store.v1.ObjectService/CheckObjects",
+            "/reef.store.v1.ObjectService/PutObjects",
+            "/reef.store.v1.ObjectService/FetchObjects",
+            "/reef.store.v1.ObjectService/FetchCommits",
+            "/reef.store.v1.RefService/ListRefs",
+            "/reef.store.v1.RefService/UpdateRefs",
+            "/reef.store.v1.LogService/ListStoreOperations",
+            "/reef.store.v1.LogService/SubscribeStoreOperations",
+            "/reef.store.v1.AttestationService/PutAttestations",
+            "/reef.store.v1.AttestationService/ListAttestations",
+        ];
+        expected.sort_unstable();
+        assert_eq!(store, expected);
+        let store_pool = DescriptorPool::decode(STORE_FILE_DESCRIPTOR_SET).unwrap();
+        let services: Vec<String> = store_pool
+            .services()
+            .map(|service| service.full_name())
+            .collect();
+        assert_eq!(services.len(), 5, "{services:?}");
+        assert!(
+            services
+                .iter()
+                .all(|service| service.starts_with("reef.store.v1.")),
+            "{services:?}"
+        );
+        assert!(
+            !store_pool
+                .get_service_by_name("reef.store.v1.StoreService")
+                .is_some(),
+            "the store package names no service StoreService"
+        );
+        let v1_pool = pool();
+        assert!(
+            v1_pool
+                .services()
+                .all(|service| service.package_name() == "reef.api.v1"),
+            "FILE_DESCRIPTOR_SET stays v1 only"
+        );
+    }
 }
