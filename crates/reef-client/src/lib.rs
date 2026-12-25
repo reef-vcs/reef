@@ -2464,9 +2464,11 @@ impl Client {
 
     /// `LandingService.LandChange` (R3.13): judges a proposed change, queues
     /// it, and waits up to `request.wait_ms` for its landing. Sends a
-    /// `request_id` (R4.01, ADR 0127 decision 14): the caller's, or 22
-    /// characters of base64url over 16 random bytes made once per call and
-    /// reused for that call's retries.
+    /// `request_id` (R4.01, ADR 0127 decision 14): the caller's, or a fresh
+    /// 22-character base64url id over 16 random bytes for this call. The id
+    /// is there so a caller that retries a landing request (a script using
+    /// `reef land --request-id`, or an SDK) gets the first answer; this
+    /// client makes no retry itself.
     pub async fn land_change(
         &self,
         mut request: v1::LandChangeRequest,

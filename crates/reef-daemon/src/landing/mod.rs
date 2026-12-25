@@ -599,6 +599,7 @@ impl LandingError {
                 reason::REQUEST_ID_REUSED,
                 vec![("request_id", request_id.clone())],
             ),
+            Self::InvalidRequestId => ("", vec![("field", "request_id".to_owned())]),
             Self::BatchNotFound(what) => (
                 reason::BATCH_NOT_FOUND,
                 vec![(
@@ -1718,11 +1719,15 @@ pub enum Landed {
 /// and it still waits only if refused. Runs as its own task, so a caller that
 /// stops waiting cannot cut it between its enqueue's operation and its row.
 /// `slot` is a remote request's token slot, held until its judged task
-/// ends (#614); `None` for a local caller.
+/// ends (#614); `None` for a local caller. `request_lock` is the (caller,
+/// request id) lock the caller holds from its lookup until the judged task
+/// writes the `landing_requests` row (R4.01, ADR 0127 decision 14); it is
+/// held inside that task so a cancelled handler does not release it early.
 pub async fn land_change(
     state: &Arc<AppState>,
     request: LandRequest,
     slot: Option<crate::remote::tokens::Use>,
+    request_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<Landed, LandingError> {
     if request.wait > MAX_WAIT {
         return Err(LandingError::InvalidWait);
@@ -1768,8 +1773,11 @@ pub async fn land_change(
     let judged = tokio::spawn(
         async move {
             // A remote request's token slot stays held until its judged
-            // landing work ends (#614).
+            // landing work ends (#614), and so does the request id's lock
+            // until the judged task writes the row or fails (R4.01 review
+            // B1).
             let _slot = slot;
+            let _request_lock = request_lock;
             let outcome = match decide(&task_state, &request).await? {
                 Gate::Queued(outcome) => {
                     if let Some(row) = &record {

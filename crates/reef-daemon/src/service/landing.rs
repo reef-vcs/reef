@@ -89,8 +89,10 @@ impl LandingService for LandingHandler {
             return Err(status(LandingError::InvalidRequestId));
         }
         // Held from the lookup until the row is written, so concurrent calls
-        // with one key run one after the other.
-        let _request_lock = if request_id.is_empty() {
+        // with one key run one after the other. It is moved into the judged
+        // task below, as the token slot is, so a cancelled handler cannot
+        // release it while that task still judges and writes (review B1).
+        let request_lock = if request_id.is_empty() {
             None
         } else {
             Some(
@@ -162,6 +164,7 @@ impl LandingService for LandingHandler {
                 }),
             },
             slot,
+            request_lock,
         )
         .await
         .map_err(status)?;

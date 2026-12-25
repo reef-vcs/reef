@@ -49,21 +49,22 @@ fn request_from_row(row: &Row<'_>) -> rusqlite::Result<LandingRequestRow> {
     })
 }
 
-/// Records `row` in `tx`: removes the same key's row if it is more than 24
-/// hours older than `row`, then inserts `row`. A fresh row for the same key is an
-/// invariant violation and fails the insert.
+/// Records `row` in `tx`: removes any of the repository's rows older than 24
+/// hours and the same key's stale row, then inserts `row`. A fresh row for
+/// the same key is an invariant violation and fails the insert.
 pub(crate) fn record_landing_request_in(
     tx: &Transaction<'_>,
     row: &LandingRequestRow,
 ) -> rusqlite::Result<()> {
+    let cutoff = row.created_at.0.saturating_sub(LANDING_REQUEST_TTL_MS);
+    tx.execute(
+        "DELETE FROM landing_requests WHERE repo_id = ?1 AND created_at < ?2",
+        params![row.repo_id, cutoff],
+    )?;
     tx.execute(
         "DELETE FROM landing_requests
          WHERE request_caller = ?1 AND request_id = ?2 AND created_at < ?3",
-        params![
-            row.caller,
-            row.request_id,
-            row.created_at.0.saturating_sub(LANDING_REQUEST_TTL_MS)
-        ],
+        params![row.caller, row.request_id, cutoff],
     )?;
     tx.execute(
         "INSERT INTO landing_requests(request_caller, request_id, repo_id, workspace, revision,

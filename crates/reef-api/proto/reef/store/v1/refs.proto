@@ -211,6 +211,6 @@ message StoreOperation {
   // The refs it changed, in order.
   repeated RefChange ref_changes = 10;
   // String attributes: `reef.lifecycle` (a lifecycle record as compact
-  // JSON), `reef.landing` (a landing's id), `reef.store-operation`.
+  // JSON) and `reef.landing` (a landing's id).
   map<string, string> attributes = 11;
 }

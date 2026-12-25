@@ -1293,9 +1293,11 @@ async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
     // the same id must wait for its row. With the lock held by the dropped
     // handler it would run the gate again and reach `enqueue` too.
     let retry_handler = LandingHandler::new(Arc::clone(state));
+    let final_request = request;
+    let retry_request = final_request.clone();
     let mut retry = Box::pin(async move {
         retry_handler
-            .land_change(tonic::Request::new(request))
+            .land_change(tonic::Request::new(retry_request))
             .await
     });
     tokio::select! {
@@ -1303,16 +1305,28 @@ async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
         result = &mut retry => {
             panic!("retry completed while the first call's row was not yet written: {result:?}")
         }
-        _ = tokio::task::yield_now() => {}
+        () = tokio::task::yield_now() => {}
     }
     drop(hold);
     let response = retry.await.unwrap().into_inner();
     let landing = response.landing.unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    assert!(
+        matches!(landing.outcome(), Outcome::Queued | Outcome::Landed),
+        "{landing:#?}"
+    );
     let rows = reef_daemon::testing::landing_requests(state, &repo.id);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].request_id, REQUEST_ID);
     assert_eq!(rows[0].landing_id, landing.id);
+    let finished_landing = finished(client, &repo.id, &change.change_id).await;
+    assert_eq!(finished_landing.id, landing.id);
+    assert_eq!(
+        finished_landing.outcome(),
+        Outcome::Landed,
+        "{finished_landing:#?}"
+    );
+    let again = client.land_change(final_request).await.unwrap();
+    assert_eq!(again.landing.unwrap().id, landing.id);
     let landings = client
         .list_landings(
             ListLandingsRequest {
@@ -1327,7 +1341,7 @@ async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
     assert_eq!(landings.len(), 1, "one landing recorded");
     assert_eq!(
         head_of(client, &repo.id, "main").await,
-        landing.changes[0].landed_commit_id
+        finished_landing.changes[0].landed_commit_id
     );
 }
 
@@ -1424,5 +1438,8 @@ async fn a_malformed_request_id_is_refused() {
     }
     let still = change_at(client, &repo.id, &change.commit_id).await;
     assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
-    assert!(reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).is_empty());
+    assert_eq!(
+        reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
+        0
+    );
 }

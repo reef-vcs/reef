@@ -98,13 +98,15 @@ service LandingService {
   // `change_id`, `destination`), STACK_TOO_LARGE (metadata `size`, `max`),
   // DESTINATION_NOT_LOCAL, DESTINATION_NOT_FOUND or DESTINATION_CONFLICTED
   // (metadata `destination`); UNAVAILABLE with reason QUEUE_FULL (metadata
-  // `max`); INVALID_ARGUMENT with reason INVALID_WAIT (metadata `max`), or
-  // with reason REQUEST_ID_REUSED when `request_id` names an earlier request
-  // with other arguments (see `request_id`: it names one landing request,
-  // and a repeat returns the first landing without judging anything again;
-  // this RPC declares no idempotency_level, so a client retries it only with
-  // a request id); a failed snapshot's own error, with reason
-  // SNAPSHOT_FAILED (metadata `workspace_id`).
+  // `max`); INVALID_ARGUMENT with reason INVALID_WAIT (metadata `max`), with
+  // reason REQUEST_ID_REUSED when `request_id` names an earlier request with
+  // other arguments (see `request_id`: it names one landing request, and a
+  // repeat returns the first landing without judging anything again; this
+  // RPC declares no idempotency_level, so a client retries it only with a
+  // request id), or with metadata `field` (`request_id`) for a `request_id`
+  // that is not empty or 16 to 64 characters of `[A-Za-z0-9_-]`; a failed
+  // snapshot's own error, with reason SNAPSHOT_FAILED (metadata
+  // `workspace_id`).
   rpc LandChange(LandChangeRequest) returns (LandChangeResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }
