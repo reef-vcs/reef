@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-10-15
 - Ticket: R0.07
+- Amended by: [0128](0128-reef-object-backend.md) (fills in phase four)
 
 Backfilled from design.md; decision predates this record.
 

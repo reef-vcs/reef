@@ -1,6 +1,6 @@
 # 0127. Store protocol
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-24
 - Ticket: R4.01
 - Amends: [0029](0029-daemon-api-v1.md) (decision 1: the daemon-to-store protocol is a second package in `reef-api`, with its own revision; decision 7: object ids are `bytes` in one service; `LandChangeRequest.request_id` and `Landing.receipt` added to `reef.api.v1`), [0036](0036-operation-log-subscriptions.md) and [0038](0038-subscription-broker.md) (on a store a position is a sequence number, not a frontier), [0055](0055-evidence-object-format.md) (a fifth predicate type, `urn:reef-vcs:witness:v1`), [0057](0057-operator-identities-and-session-keys.md) (decision 2: the authority key also signs witness statements, one per attestation row when the row is added; decision 6: a row is judged at its witness time, computed at each judgement from its stored witnesses and the keys' current status), [0063](0063-change-lifecycle.md) (the consequence "per daemon until a store reconciles": the store's record wins for a change that has a ref on it), [0064](0064-landing-service-local.md) (a landing request is deduplicated by its request id)

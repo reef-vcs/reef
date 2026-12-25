@@ -2,7 +2,7 @@
 
 Source of truth for scope: [`docs/dev-phases.md`](../../dev-phases.md#phase-4-shared-lazy-object-store) (the Phase 4 table) and [`docs/design.md`](../../design.md) (Data model, Durability and backup, Open ecosystem), with [ADR 0011](../../adr/0011-hash-and-object-backend-by-phase.md) for the object format by phase. These files expand each Phase 4 row into an implementation brief. They are written for an implementing agent, not for humans: every decision that could be made in advance has been made here or in the ADR the brief implements, and the brief says which. If a brief and `dev-phases.md` disagree on scope, the brief wins for the implementation and the disagreement is fixed in `dev-phases.md` in the same PR. Where a brief departs from `dev-phases.md`, the departure is listed under "Departures from dev-phases.md" below, and `dev-phases.md` was edited to match when the brief was written. Briefs are added as each ticket starts, so the table below fills in with them.
 
-R4.01 (store protocol) and R4.03 (Reef object backend) are the foundation: every other Phase 4 row builds on one of them. Their designs are [ADR 0127](../../adr/0127-store-protocol.md) and [ADR 0128](../../adr/0128-reef-object-backend.md), both `proposed` until the operator accepts them. The briefs implement those records decision by decision and add what the code needed that the records did not say.
+R4.01 (store protocol) and R4.03 (Reef object backend) are the foundation: every other Phase 4 row builds on one of them. Their designs are [ADR 0127](../../adr/0127-store-protocol.md) and [ADR 0128](../../adr/0128-reef-object-backend.md), both accepted on 2026-12-25. The briefs implement those records decision by decision and add what the code needed that the records did not say.
 
 ## What Phase 3 left behind and what every Phase 4 brief builds on
 
@@ -83,9 +83,9 @@ These were decided while writing the briefs (2026-12-24), from ADRs 0127 and 012
 
 Not scope changes, but fixed by the foundation, so each later brief starts from them: R4.02 implements five services and chooses nothing about the wire (ADR 0127, Consequences); R4.08's ephemeral journal starts from opaque per-daemon operation blobs that the restoring client verifies itself (0127 decision 17); R4.09 replaces `ScopeAuthorizer` behind `reef_api::store::auth` and decides who may add a witness later; R4.12 is a store acting as a client of another with the same RPCs; R4.14's import is the migrator's converter fed by gitoxide, R4.15 derives change ids from `git_origin`, and R4.16 exports `git_origin` verbatim only for a pairing in `git_map` (0128 decision 17). Each ADR's "Open questions" names the ticket that owns it.
 
-## Acceptance checklist
+## Amended records
 
-ADR 0127 and ADR 0128 are `proposed`. The pull request that accepts them also adds the back-references this repository keeps for an amendment (as for 0029 and 0090): an `Amended by` line in each amended record's header, and `accepted (amended by …)` in the [ADR index](../../adr/README.md). Thirteen accepted records are amended, 0055 by both:
+ADR 0127 and ADR 0128 amend thirteen accepted records, 0055 by both. Each amended record names its amendment in an `Amended by` line in its header and in the [ADR index](../../adr/README.md), as for 0029 and 0090:
 
 | ADR | Amended by | What |
 | --- | --- | --- |
@@ -102,5 +102,3 @@ ADR 0127 and ADR 0128 are `proposed`. The pull request that accepts them also ad
 | [0059](../../adr/0059-executor-protocol.md) | 0128 | executor protocol 2 |
 | [0063](../../adr/0063-change-lifecycle.md) | 0127 | the store's record wins for a change with a ref on it |
 | [0064](../../adr/0064-landing-service-local.md) | 0127 | a landing request is deduplicated by its request id |
-
-None of them is edited before then.

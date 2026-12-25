@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-10-27
 - Ticket: R2.22
+- Amended by: [0127](0127-store-protocol.md) (on a store a position is a sequence)
 
 ## Context
 
