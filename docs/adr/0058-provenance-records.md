@@ -4,7 +4,7 @@
 - Date: 2026-11-06
 - Ticket: R3.04
 - Amends: [0055](0055-evidence-object-format.md) (a third predicate type in the format crate; `evidence_keys` also holds the keys that sign provenance), [0057](0057-operator-identities-and-session-keys.md) (daemon-held keys issued internally, without a proof of possession, for `max_lifetime`; records pin their keys; revocation drops held keys)
-- Amended by: [#591](https://github.com/reef-vcs/reef/issues/591) (decision 8: a successful signature check is cached in memory keyed by the exact envelope and key bytes; every other check still runs per read)
+- Amended by: [#591](https://github.com/reef-vcs/reef/issues/591) (decision 8: a successful signature check is cached in memory keyed by the exact envelope and key bytes; every other check still runs per read), [0128](0128-reef-object-backend.md) (the `reefCommit` key)
 
 ## Context
 

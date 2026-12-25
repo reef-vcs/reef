@@ -1,6 +1,6 @@
 # 0128. Reef object backend
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-24
 - Ticket: R4.03
 - Amends: [0003](0003-sqlite-for-daemon-metadata.md) (a second SQLite file, the object index, inside the repository), [0011](0011-hash-and-object-backend-by-phase.md) (fills in phase four), [0020](0020-local-backup-format.md) (what a backup copies for a Reef-backend repository), [0024](0024-repository-onboarding.md) (a repository may be created with no git repository), [0055](0055-evidence-object-format.md) (decision 1: a second digest key, `reefTree`), [0058](0058-provenance-records.md) (decision 2: `reefCommit`), [0059](0059-executor-protocol.md) (decision 8: protocol version 2 for jobs that name a Reef tree)

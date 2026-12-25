@@ -14,7 +14,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | accepted |
 | [0002](0002-build-on-jj-lib.md) | Build on jj-lib rather than forking jj or starting clean | accepted |
-| [0003](0003-sqlite-for-daemon-metadata.md) | SQLite for daemon metadata, leases, and indexes | accepted |
+| [0003](0003-sqlite-for-daemon-metadata.md) | SQLite for daemon metadata, leases, and indexes | accepted (amended by [0128](0128-reef-object-backend.md)) |
 | [0004](0004-grpc-over-unix-socket.md) | gRPC with tonic over a Unix socket for the daemon API | accepted |
 | [0005](0005-tauri-desktop-shell.md) | Tauri 2 for the desktop shell | accepted (amended by [0095](0095-paired-devices.md)) |
 | [0006](0006-cel-for-policy.md) | CEL for repository policy | accepted |
@@ -22,7 +22,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0008](0008-jj-lib-embedding-findings.md) | jj-lib embedding findings | accepted |
 | [0009](0009-error-and-logging-conventions.md) | Error and logging conventions | accepted |
 | [0010](0010-dco-instead-of-cla.md) | DCO instead of CLA | accepted |
-| [0011](0011-hash-and-object-backend-by-phase.md) | Hash function and object backend by phase | accepted |
+| [0011](0011-hash-and-object-backend-by-phase.md) | Hash function and object backend by phase | accepted (amended by [0128](0128-reef-object-backend.md)) |
 | [0012](0012-daemon-process-model-and-threading.md) | Daemon process model and threading | accepted |
 | [0013](0013-daemon-state-directory-and-configuration.md) | Daemon state directory and configuration | accepted |
 | [0014](0014-workspace-model-on-jj.md) | Workspace model on jj | accepted |
@@ -31,25 +31,25 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0017](0017-daemon-api-v0-and-error-mapping.md) | Daemon API v0 and error mapping | superseded by [0029](0029-daemon-api-v1.md) |
 | [0018](0018-snapshot-staleness-and-divergence.md) | Snapshot staleness and divergence | accepted |
 | [0019](0019-leases-and-reclaim.md) | Leases and reclaim | accepted |
-| [0020](0020-local-backup-format.md) | Local backup format | accepted |
+| [0020](0020-local-backup-format.md) | Local backup format | accepted (amended by [0128](0128-reef-object-backend.md)) |
 | [0021](0021-workspace-spec-file.md) | Workspace spec file | accepted |
 | [0022](0022-shared-dependency-stores.md) | Shared dependency stores | accepted |
 | [0023](0023-watchman-as-the-large-repository-watcher.md) | Watchman as the large-repository watcher | accepted |
-| [0024](0024-repository-onboarding.md) | Repository onboarding: implicit registration and jj alongside git | accepted |
+| [0024](0024-repository-onboarding.md) | Repository onboarding: implicit registration and jj alongside git | accepted (amended by [0128](0128-reef-object-backend.md)) |
 | [0025](0025-agent-facing-cli-contract.md) | Agent-facing CLI contract | accepted |
 | [0026](0026-narrowed-notify-snapshots.md) | Narrowed notify snapshots | accepted |
 | [0027](0027-trust-boundaries-in-phase-1.md) | Trust boundaries in Phase 1 | accepted |
 | [0028](0028-watch-attachment-off-the-create-path.md) | Watch attachment off the create path | accepted |
-| [0029](0029-daemon-api-v1.md) | Daemon API v1 | accepted |
+| [0029](0029-daemon-api-v1.md) | Daemon API v1 | accepted (amended by [0127](0127-store-protocol.md)) |
 | [0030](0030-reads-over-jj-state.md) | Reads over jj state | accepted |
 | [0031](0031-writes-over-jj-state.md) | Writes over jj state | accepted |
 | [0032](0032-files-without-a-workspace.md) | Files without a workspace | accepted |
 | [0033](0033-thin-client.md) | Thin client | accepted |
 | [0034](0034-cli-over-the-vcs-services.md) | CLI over the VCS services | accepted |
 | [0035](0035-mcp-server.md) | MCP server | accepted |
-| [0036](0036-operation-log-subscriptions.md) | Operation log subscriptions | accepted |
+| [0036](0036-operation-log-subscriptions.md) | Operation log subscriptions | accepted (amended by [0127](0127-store-protocol.md)) |
 | [0037](0037-presence-channel.md) | Presence channel | accepted |
-| [0038](0038-subscription-broker.md) | Subscription broker | accepted |
+| [0038](0038-subscription-broker.md) | Subscription broker | accepted (amended by [0127](0127-store-protocol.md)) |
 | [0039](0039-carrying-edits-through-a-write.md) | Carrying edits through a write | accepted (amended by [0123](0123-reading-back-a-conflicted-check-out-whose-state-was-not-saved.md)) |
 | [0040](0040-gc-and-the-users-jj-workspaces.md) | GC and the user's jj workspaces | accepted |
 | [0041](0041-gc-on-a-timer.md) | GC on a timer | accepted |
@@ -66,16 +66,16 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0052](0052-harness-packages.md) | Harness packages | accepted (amended by [0126](0126-init-local.md)) |
 | [0053](0053-workspace-provider-contract.md) | Workspace provider contract | accepted (amended by [0122](0122-ws-create-holds-its-lease.md)) |
 | [0054](0054-sdks.md) | SDKs | accepted |
-| [0055](0055-evidence-object-format.md) | Evidence object format | accepted |
+| [0055](0055-evidence-object-format.md) | Evidence object format | accepted (amended by [0127](0127-store-protocol.md), [0128](0128-reef-object-backend.md)) |
 | [0056](0056-evidence-artifact-store-and-retention.md) | Evidence artifact store and retention | accepted |
-| [0057](0057-operator-identities-and-session-keys.md) | Operator identities and session keys | accepted |
-| [0058](0058-provenance-records.md) | Provenance records | accepted |
-| [0059](0059-executor-protocol.md) | Executor protocol | accepted |
+| [0057](0057-operator-identities-and-session-keys.md) | Operator identities and session keys | accepted (amended by [0127](0127-store-protocol.md)) |
+| [0058](0058-provenance-records.md) | Provenance records | accepted (amended by [0128](0128-reef-object-backend.md)) |
+| [0059](0059-executor-protocol.md) | Executor protocol | accepted (amended by [0128](0128-reef-object-backend.md)) |
 | [0060](0060-reference-executor.md) | Reference executor | accepted |
 | [0061](0061-repository-policy-file.md) | Repository policy file | accepted (amended by [0094](0094-the-pinned-web-origin.md), [0097](0097-independent-test-authorship.md)) |
 | [0062](0062-policy-simulation.md) | Policy simulation | accepted |
-| [0063](0063-change-lifecycle.md) | Change lifecycle | accepted |
-| [0064](0064-landing-service-local.md) | Landing service, local | accepted |
+| [0063](0063-change-lifecycle.md) | Change lifecycle | accepted (amended by [0127](0127-store-protocol.md)) |
+| [0064](0064-landing-service-local.md) | Landing service, local | accepted (amended by [0127](0127-store-protocol.md)) |
 | [0065](0065-conflict-objects.md) | Conflict objects | accepted |
 | [0066](0066-sigstore-keyless-session-keys.md) | Sigstore keyless session keys | accepted |
 | [0067](0067-batching-and-bisect.md) | Batching and bisect | accepted |
@@ -138,5 +138,5 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0124](0124-checking-out-a-conflict-read-back.md) | Checking out a conflict read back | accepted |
 | [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md) | The selection's reference lookup reads only the judged tree's file versions | accepted |
 | [0126](0126-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
-| [0127](0127-store-protocol.md) | Store protocol | proposed |
-| [0128](0128-reef-object-backend.md) | Reef object backend | proposed |
+| [0127](0127-store-protocol.md) | Store protocol | accepted |
+| [0128](0128-reef-object-backend.md) | Reef object backend | accepted |

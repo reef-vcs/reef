@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-11-08
 - Ticket: R3.09
+- Amended by: [0127](0127-store-protocol.md) (the store's record wins for a change with a ref on it)
 
 ## Context
 

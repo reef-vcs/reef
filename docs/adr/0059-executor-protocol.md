@@ -4,6 +4,7 @@
 - Date: 2026-11-07
 - Ticket: R3.05
 - Amends: [0029](0029-daemon-api-v1.md) (decision 12's exceptions gain `SubmitJob`, `CancelJob`, `ClaimJob`, `UpdateJob` and `CompleteJob`), [0037](0037-presence-channel.md) (a daemon-only kind, `JOB`, bounded by `[executor] max_open_jobs`)
+- Amended by: [0128](0128-reef-object-backend.md) (executor protocol 2)
 
 ## Context
 

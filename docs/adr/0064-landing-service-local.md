@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-11-08
 - Ticket: R3.13
+- Amended by: [0127](0127-store-protocol.md) (a landing request is deduplicated by its request id)
 
 ## Context
 

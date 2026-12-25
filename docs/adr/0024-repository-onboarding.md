@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-10-21
 - Ticket: R1.25
+- Amended by: [0128](0128-reef-object-backend.md) (a repository may be created with no git repository)
 
 ## Context
 
