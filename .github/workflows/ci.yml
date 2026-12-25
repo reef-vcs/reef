@@ -458,7 +458,7 @@ jobs:
       # fuse-overlayfs here, and REEF_TEST_EXPECT_OVERLAY fails a test whose workspace is on another
       # backend. A missing or blocked store's build-then-mount advice runs too. #652's grace test pins
       # the copy backend, so it does not run here. Kernel overlay gives the same advice, so not as root.
-      # It runs before the full daemon tests, which can leave the runner at FUSE's `mount_max` (#690).
+      # It runs first, on a clean runner, before the full daemon tests.
       - name: reef here on fuse-overlayfs (unprivileged)
         env:
           REEF_TEST_EXPECT_OVERLAY: "1"
@@ -485,12 +485,13 @@ jobs:
       - name: Flaky tests (fuse-overlayfs)
         if: always()
         run: python3 scripts/ci-flaky-tests.py fuse-overlayfs
+      # The count was 1000 before #690 and is 0 after; any leftover fails.
       - name: FUSE mounts left by the daemon tests (#690)
         if: always()
         run: |
           left=$(grep -c ' fuse.fuse-overlayfs ' /proc/self/mounts || true)
           echo "FUSE mounts left: $left"
-          if (( left > 20 )); then
+          if (( left > 0 )); then
             grep ' fuse.fuse-overlayfs ' /proc/self/mounts | cut -d' ' -f2 | head -20
             echo "::error::the daemon tests left $left FUSE mounts (#690)"
             exit 1

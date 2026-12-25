@@ -292,4 +292,6 @@ async fn build_limit_waits_for_the_workspace_base() {
         }
     }
     daemon.stop().await;
+    // The workspace is under `home`, outside the daemon's `TestDir`.
+    unmount_under(home.path());
 }

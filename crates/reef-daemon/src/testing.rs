@@ -354,8 +354,9 @@ pub(crate) fn transition_caller() -> TransitionCaller {
 }
 
 /// Unmounts everything under `path`, deepest first: the overlay workspaces
-/// and store bind mounts a killed daemon leaves behind (R1.18 found that a
-/// stopped daemon's directory cannot be removed otherwise).
+/// and store bind mounts a stopped or killed daemon leaves behind (ADR 0016;
+/// R1.18 found that a stopped daemon's directory cannot be removed
+/// otherwise).
 pub fn unmount_under(path: &Path) {
     unmount_below(path, true);
 }
