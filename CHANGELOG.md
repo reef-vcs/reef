@@ -2,6 +2,30 @@
 
 All notable changes to Reef. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) once a release exists.
 
+## [0.5.1] - 2026-12-24
+
+A patch release of fixes found after 0.5.0, with the API revision (78) and the database schema (45) unchanged. A workspace's file watch that could not be attached now retries in the background and clears its inbox item on its own, a conflict resolved through MCP's `edit` tool keeps its resolver, `reef revert` no longer reverts a bookmark or tag named like a prefix of another change's id, and `reef history` dates fetched commits by their commit time. `reef here` and `reef ws run` warn about a cargo target directory shared across workspaces, and the web UI shows when a workspace's change moved onto a new parent.
+
+### Added
+
+- The web UI's Workspaces page shows when another write moved a workspace's change onto a new parent, who did it, and the `reef diff --from … --summary` command that shows what changed (#530).
+- `reef here` and `reef ws run` now warn when cargo's target directory (`CARGO_TARGET_DIR` or `build.target-dir`) or build directory (`CARGO_BUILD_BUILD_DIR` or `build.build-dir`) is outside the workspace, where another workspace's build can make its tests pass or fail wrongly (#559).
+
+### Changed
+
+- When GitHub has no hosted macOS arm64 capacity, the new `Release retry` workflow reruns a tag's Release run's jobs cancelled for that reason, and only those, with no person rerunning them by hand ([CONTRIBUTING.md](CONTRIBUTING.md#release-process), #686). Setting the repository variable `RELEASE_RETRY` to `off` stops it.
+
+### Fixed
+
+- `reef revert` refuses a bookmark or tag named like a prefix of a different change's id, as it already does for commit-id prefixes, instead of reverting what the name points at (#536).
+- The web UI's landed pane no longer offers a revert on a destination head that moved, while it cannot read the new head (#536).
+- `reef history` now dates commits that `reef fetch` or `reef repo register` brings in by their commit time, and leaves out those older than `[history] retention`, as it already did for an import of git refs. Before, every such commit showed as first written at the fetch or the registration (#557).
+- `reef rebase` refused on a landing destination other than trunk now says which destination holds the commit. The suggested `reef ws create --new-on <head>` carries `--repo`, so it runs from outside the checkout (#564, #561).
+- A branch of the same name on a remote other than `origin`, such as a fork's, no longer stops agents from describing, abandoning, rebasing or proposing the work it points at (#564).
+- When a workspace's only block is a lockfile that no longer matches a mounted store, `reef here` now asks to free disk space first when the disk is nearly full, and keeps the low-space warning, instead of sending the agent to a build the disk refuses (#653).
+- A conflict resolved through MCP's `edit` tool no longer sometimes closes its assignment with no resolver in `reef conflict assignment` and on the conflict page (#673).
+- When a workspace's file watch cannot be attached at first, for example while macOS's file-event service is stalled, Reef now keeps retrying it in the background, and the "its file watch could not be attached" inbox item clears on its own, with no daemon restart or workspace move (#675).
+
 ## [0.5.0] - 2026-12-23
 
 Phase 3: evidence, proposals, landing, conflicts, and a triage inbox on the desktop and on a phone. Checks sign evidence with session keys the daemon certifies for an operator identity, or keyless keys from Sigstore, and every commit the daemon records carries its provenance: the agent, identity, model, harness, task and instruction behind it. A repository's `reef-policy.toml` says what a change needs before it lands. `reef propose` puts a change or a stack into review, and the landing service asks executors for the checks it lacks, lands queued changes in batches, bisects a failing batch to its culprit, and can push landed history to an ordinary git remote. Conflicts are objects with an assigned resolver, a tier and an attempt cap, and an agent asks a person with `reef ask`. People work from the web UI's inbox, with proposal, conflict, landing, map, file and landed-history views, sign-offs, undo and revert behind a passkey touch. A desktop app for macOS and Linux announces what needs you, and a paired phone reads, decides and gets push notifications. The daemon's database moves from schema 6 to 45 and the API from revision 14 to 78, one way only: read Upgrading from 0.4 before you upgrade.
