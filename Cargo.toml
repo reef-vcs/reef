@@ -9,6 +9,7 @@ default-members = [
     "crates/reef-broker",
     "crates/reef-symbols",
     "crates/reef-evidence",
+    "crates/reef-objects",
     "crates/reef-policy",
     "crates/reef-web",
     "crates/reef-daemon",
@@ -34,6 +35,7 @@ reef-client = { path = "crates/reef-client", version = "0.5.1" }
 reef-broker = { path = "crates/reef-broker", version = "0.5.1" }
 reef-symbols = { path = "crates/reef-symbols", version = "0.5.1" }
 reef-evidence = { path = "crates/reef-evidence", version = "0.5.1" }
+reef-objects = { path = "crates/reef-objects", version = "0.5.1" }
 reef-policy = { path = "crates/reef-policy", version = "0.5.1" }
 reef-web = { path = "crates/reef-web", version = "0.5.1" }
 reef-daemon = { path = "crates/reef-daemon", version = "0.5.1" }

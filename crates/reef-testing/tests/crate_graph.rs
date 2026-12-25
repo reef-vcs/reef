@@ -29,7 +29,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const MEMBERS: [&str; 14] = [
+const MEMBERS: [&str; 15] = [
     "reef-api",
     "reef-broker",
     "reef-client",
@@ -38,6 +38,7 @@ const MEMBERS: [&str; 14] = [
     "reef-evidence",
     "reef-executor",
     "reef-lib",
+    "reef-objects",
     "reef-policy",
     "reef-shell",
     "reef-symbols",
@@ -187,6 +188,23 @@ const NOT_IN_EVIDENCE: [&str; 13] = [
     "hyper",
     "tokio",
     "reef-api",
+];
+
+/// What the object format must not link (R4.03, ADR 0128): the executor and the store read
+/// and write objects without jj, gRPC, tokio or SQLite.
+const NOT_IN_OBJECTS: [&str; 12] = [
+    "jj-lib",
+    "jj-core",
+    "jj-default-index",
+    "jj-dsl",
+    "jj-git-backend",
+    "jj-local-util",
+    "tonic",
+    "prost",
+    "rusqlite",
+    "gix",
+    "hyper",
+    "tokio",
 ];
 
 #[test]
@@ -364,6 +382,16 @@ fn reef_evidence_links_no_jj_grpc_or_sqlite() {
 
 /// R3.07: the policy evaluator links nothing of jj, gRPC, tokio or SQLite,
 /// and no Reef crate but `reef-error`.
+/// R4.03: the object format links nothing of jj, gRPC, tokio or SQLite, and no Reef crate
+/// but `reef-error`, its `git` feature included.
+#[test]
+fn reef_objects_links_no_jj_grpc_tokio_or_sqlite() {
+    let metadata = resolved_metadata();
+    let reached =
+        assert_unreachable_but(&metadata, "reef-objects", &NOT_IN_OBJECTS, &["reef-error"]);
+    assert!(reached > 1, "reef-objects: only {reached} packages reached");
+}
+
 #[test]
 fn reef_policy_links_no_jj_grpc_or_sqlite() {
     let metadata = resolved_metadata();

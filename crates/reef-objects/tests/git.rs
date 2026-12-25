@@ -1,0 +1,196 @@
+//! Test 9 of R4.03 PR 4: git ids for SHA-1 and SHA-256 equal `git hash-object`'s for a fixture
+//! committed as bytes (no `git` binary at test time). The expected ids were produced by git
+//! 2.54 from the same fixture bytes.
+
+#![cfg(feature = "git")]
+
+use reef_objects::git::{
+    GitEntry, GitHash, blob_id, commit_id, hex, origin_signature, origin_tree, tree_id,
+};
+
+fn unhex(text: &str) -> Vec<u8> {
+    assert!(text.len() % 2 == 0);
+    (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).expect("hex"))
+        .collect()
+}
+
+fn read(bytes: &[u8]) -> impl std::io::Read + '_ {
+    std::io::Cursor::new(bytes)
+}
+
+const ROOT_COMMIT_BODY_SHA1: &[u8] = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\nroot commit\n";
+
+const ROOT_COMMIT_BODY_SHA256: &[u8] =
+    b"tree 26b302c107f0bbf87ba998fb23d39934e449ce3c8fcb1b65edf1152e9956f09b\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\nroot commit\n";
+
+struct Expected {
+    hello: &'static str,
+    world: &'static str,
+    script: &'static str,
+    link: &'static str,
+    odd: &'static str,
+    subtree: &'static str,
+    root_tree: &'static str,
+    root_commit: &'static str,
+    child_commit: &'static str,
+    commit_body: &'static [u8],
+}
+
+const SHA1: Expected = Expected {
+    hello: "ce013625030ba8dba906f756967f9e9ca394464a",
+    world: "cc628ccd10742baea8241c5924df992b5c019f71",
+    script: "4163036efa65bd4a469e752267498f01ea36a55c",
+    link: "1de565933b05f74c75ff9a6520af5f9f8a5a2f1d",
+    odd: "994e126d270f6ab080f20051254741652e2bc726",
+    subtree: "721eea743f274b162a059c0032155c36a62cd740",
+    root_tree: "81b4bbd2786da91739f452417516181ba7a54e93",
+    root_commit: "f71c95c548099388ca7f700262a1668730b0eb1f",
+    child_commit: "b9160532886943b8059725394fea754a9f3e2677",
+    commit_body: ROOT_COMMIT_BODY_SHA1,
+};
+
+const SHA256: Expected = Expected {
+    hello: "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4",
+    world: "e00c50e16a2df38f8d6bf809e181ad0248da6e6719f35f9f7e65d6f606199f7f",
+    script: "55832c1f0df1086af83cc3c15359e9537e7dd5c52fbe1a772a3d96583b04d2dd",
+    link: "fed183069fe19669f65384b7a5d87b447abf0a29591abf6800df208a55af5b02",
+    odd: "5c309e17df27a32f1e9d870a19d4ea71faff46749a6c1d15035e591087f96eaa",
+    subtree: "863b36268aa83c8864ed84a1b45785e70fb8fec24a95a36fde2f8f9c61afa5ca",
+    root_tree: "26b302c107f0bbf87ba998fb23d39934e449ce3c8fcb1b65edf1152e9956f09b",
+    root_commit: "abed4001755127026c707cd389b88ce5c74a3b4013409988e02668dd5c91fe41",
+    child_commit: "0606d219ab5fe9c1f02d4acc78d543a4d371fd1c1f14c1101f63395046ba91ec",
+    commit_body: ROOT_COMMIT_BODY_SHA256,
+};
+
+fn check(kind: GitHash, expected: &Expected) {
+    let ids = [
+        blob_id(kind, read(b"")).expect("empty blob"),
+        blob_id(kind, read(b"hello\n")).expect("hello"),
+        blob_id(kind, read(b"world\n")).expect("world"),
+        blob_id(kind, read(b"#!/bin/sh\necho hi\n")).expect("script"),
+        blob_id(kind, read(b"target")).expect("link"),
+        blob_id(kind, read(b"odd\n")).expect("odd"),
+    ];
+    let empty_blob = if kind == GitHash::Sha1 {
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    } else {
+        "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+    };
+    assert_eq!(hex(&ids[0]), empty_blob);
+    assert_eq!(hex(&ids[1]), expected.hello);
+    assert_eq!(hex(&ids[2]), expected.world);
+    assert_eq!(hex(&ids[3]), expected.script);
+    assert_eq!(hex(&ids[4]), expected.link);
+    assert_eq!(hex(&ids[5]), expected.odd);
+
+    let submodule: Vec<u8> = match kind {
+        GitHash::Sha1 => vec![0x11; 20],
+        GitHash::Sha256 => vec![0x11; 32],
+    };
+    let subtree = tree_id(
+        kind,
+        &[GitEntry {
+            name: b"b.txt",
+            mode: 0o100644,
+            id: &ids[2],
+        }],
+    )
+    .expect("subtree");
+    assert_eq!(hex(&subtree), expected.subtree);
+
+    let root_entries = [
+        GitEntry {
+            name: b"dir",
+            mode: 0o40000,
+            id: &subtree,
+        },
+        GitEntry {
+            name: b"file.txt",
+            mode: 0o100644,
+            id: &ids[1],
+        },
+        GitEntry {
+            name: b"link",
+            mode: 0o120000,
+            id: &ids[4],
+        },
+        GitEntry {
+            name: b"odd.txt",
+            mode: 0o100664,
+            id: &ids[5],
+        },
+        GitEntry {
+            name: b"run.sh",
+            mode: 0o100755,
+            id: &ids[3],
+        },
+        GitEntry {
+            name: b"sub",
+            mode: 0o160000,
+            id: &submodule,
+        },
+    ];
+    let root = tree_id(kind, &root_entries).expect("root tree");
+    assert_eq!(hex(&root), expected.root_tree);
+    // Tree order is git's: a submitted permutation gives the same id.
+    let mut reversed = root_entries;
+    reversed.reverse();
+    assert_eq!(tree_id(kind, &reversed).expect("root tree"), root);
+
+    let root_commit = commit_id(kind, expected.commit_body).expect("root commit");
+    assert_eq!(hex(&root_commit), expected.root_commit);
+    let child_body = {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"tree ");
+        body.extend_from_slice(expected.root_tree.as_bytes());
+        body.extend_from_slice(b"\nparent ");
+        body.extend_from_slice(hex(&root_commit).as_bytes());
+        body.extend_from_slice(
+            b"\nauthor Test Author <author@example.com> 1700000000 +0000\n\
+              committer Test Committer <committer@example.com> 1700000001 -0500\n\nchild commit\n",
+        );
+        body
+    };
+    let child_commit = commit_id(kind, &child_body).expect("child commit");
+    assert_eq!(hex(&child_commit), expected.child_commit);
+
+    // origin_tree reads the raw id from the `tree` header.
+    assert_eq!(
+        origin_tree(expected.commit_body).expect("origin tree"),
+        unhex(expected.root_tree)
+    );
+}
+
+#[test]
+fn ids_match_git() {
+    check(GitHash::Sha1, &SHA1);
+    check(GitHash::Sha256, &SHA256);
+}
+
+#[test]
+fn origin_parses_the_tree_and_gpgsig_headers() {
+    let body = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+parent f71c95c548099388ca7f700262a1668730b0eb1f\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\
+gpgsig -----BEGIN PGP SIGNATURE-----\n \n abcdef\n -----END PGP SIGNATURE-----\n\nroot commit\n";
+    let (signature, signed_data) = origin_signature(body).expect("a gpgsig header");
+    assert_eq!(
+        signature,
+        b"-----BEGIN PGP SIGNATURE-----\n\nabcdef\n-----END PGP SIGNATURE-----"
+    );
+    assert_eq!(
+        signed_data,
+        b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+parent f71c95c548099388ca7f700262a1668730b0eb1f\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\nroot commit\n"
+    );
+    assert_eq!(origin_signature(ROOT_COMMIT_BODY_SHA1), None);
+    assert!(origin_tree(b"no tree header\n").is_err());
+}
