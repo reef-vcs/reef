@@ -504,9 +504,22 @@ pub fn origin_tree(git_origin: &[u8]) -> Result<ObjectId, FormatError> {
         ))
 }
 
+/// The line starting at `pos`, with its `\n` if it has one, and the position after it.
+fn next_line(data: &[u8], pos: usize) -> (&[u8], usize) {
+    let end = data[pos..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(data.len(), |offset| pos + offset + 1);
+    (&data[pos..end], end)
+}
+
 /// A git commit body's signature and the body without that header: `gpgsig` for SHA-1 and
-/// `gpgsig-sha256` for SHA-256, as `GitBackend` reads them. Each line's terminator stays in
-/// the signature value, as gix's `any_header_field_multi_line` keeps it.
+/// `gpgsig-sha256` for SHA-256, as `GitBackend` (gix) reads them.
+///
+/// A multi-line value keeps every line's terminator, including the first line's `\n` and the
+/// last continuation line's; a single-line value has no trailing `\n`, as gix's
+/// `any_header_field` drops it. Only newline-terminated continuation lines belong to the
+/// header, so an unterminated final continuation line stays in the signed data.
 pub fn origin_signature(kind: GitHash, git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let header: &[u8] = match kind {
         GitHash::Sha1 => b"gpgsig ",
@@ -516,45 +529,45 @@ pub fn origin_signature(kind: GitHash, git_origin: &[u8]) -> Option<(Vec<u8>, Ve
     let mut signature: Option<Vec<u8>> = None;
     let mut pos = 0;
     while pos < git_origin.len() {
-        let end = git_origin[pos..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(git_origin.len(), |offset| pos + offset + 1);
-        let line = &git_origin[pos..end];
+        let (line, end) = next_line(git_origin, pos);
         let terminated = line.ends_with(b"\n");
         let body = line.strip_suffix(b"\n").unwrap_or(line);
         if signature.is_none()
+            && terminated
             && let Some(rest) = body.strip_prefix(header)
         {
-            let mut sig = rest.to_vec();
-            if terminated {
-                sig.push(b'\n');
-            }
-            pos = end;
-            while pos < git_origin.len() {
-                let next_end = git_origin[pos..]
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .map_or(git_origin.len(), |offset| pos + offset + 1);
-                let next_line = &git_origin[pos..next_end];
-                let next_terminated = next_line.ends_with(b"\n");
-                let next_body = next_line.strip_suffix(b"\n").unwrap_or(next_line);
+            let mut continuations: Vec<&[u8]> = Vec::new();
+            let mut scan = end;
+            while scan < git_origin.len() {
+                let (next, next_end) = next_line(git_origin, scan);
+                if !next.ends_with(b"\n") {
+                    break;
+                }
+                let next_body = next.strip_suffix(b"\n").unwrap_or(next);
                 if let Some(rest) = next_body.strip_prefix(b" ") {
-                    sig.extend_from_slice(rest);
-                    if next_terminated {
-                        sig.push(b'\n');
-                    }
-                    pos = next_end;
+                    continuations.push(rest);
+                    scan = next_end;
                 } else {
                     break;
                 }
+            }
+            let mut sig = rest.to_vec();
+            if continuations.is_empty() {
+                pos = end;
+            } else {
+                sig.push(b'\n');
+                for continuation in continuations {
+                    sig.extend_from_slice(continuation);
+                    sig.push(b'\n');
+                }
+                pos = scan;
             }
             signature = Some(sig);
             continue;
         }
         signed.extend_from_slice(line);
         pos = end;
-        if body.is_empty() {
+        if body.is_empty() && terminated {
             if pos < git_origin.len() {
                 signed.extend_from_slice(&git_origin[pos..]);
             }

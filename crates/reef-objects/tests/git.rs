@@ -226,6 +226,71 @@ committer Test Committer <committer@example.com> 1700000001 -0500\n\nroot commit
 }
 
 #[test]
+fn origin_signature_edge_cases_match_gix() {
+    // A single-line gpgsig value has no trailing newline, as gix's any_header_field returns it.
+    let single = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\
+gpgsig single-line-sig\n\nmsg\n";
+    let (signature, signed_data) = origin_signature(GitHash::Sha1, single).expect("single line");
+    assert_eq!(signature, b"single-line-sig");
+    assert_eq!(
+        signed_data,
+        b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\nmsg\n"
+    );
+
+    // A body whose message has no final newline keeps it that way in the signed data.
+    let unterminated_message = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\
+gpgsig sig\n line2\n\nmsg without newline";
+    let (signature, signed_data) =
+        origin_signature(GitHash::Sha1, unterminated_message).expect("unterminated message");
+    assert_eq!(signature, b"sig\nline2\n");
+    assert_eq!(
+        signed_data,
+        b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\nmsg without newline"
+    );
+
+    // A body that ends inside an unterminated continuation line, with no blank line and no
+    // message: the unterminated line stays in the signed data.
+    let unterminated_continuation = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\
+gpgsig sig\n cont1\n cont2";
+    let (signature, signed_data) = origin_signature(GitHash::Sha1, unterminated_continuation)
+        .expect("unterminated continuation");
+    assert_eq!(signature, b"sig\ncont1\n");
+    assert_eq!(
+        signed_data,
+        b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n cont2"
+    );
+
+    // CRLF lines keep their \r\n terminators in both the signature and the signed data.
+    let crlf = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\r\n\
+author Test Author <author@example.com> 1700000000 +0000\r\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\r\n\
+gpgsig -----BEGIN PGP SIGNATURE-----\r\n \r\n abcdef\r\n -----END PGP SIGNATURE-----\r\n\r\nroot commit\r\n";
+    let (signature, signed_data) = origin_signature(GitHash::Sha1, crlf).expect("crlf");
+    assert_eq!(
+        signature,
+        b"-----BEGIN PGP SIGNATURE-----\r\n\r\nabcdef\r\n-----END PGP SIGNATURE-----\r\n"
+    );
+    assert_eq!(
+        signed_data,
+        b"tree 81b4bbd2786da91739f452417516181ba7a54e93\r\n\
+author Test Author <author@example.com> 1700000000 +0000\r\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\r\n\r\nroot commit\r\n"
+    );
+}
+
+#[test]
 fn origin_signature_reads_gpgsig_sha256_for_sha256() {
     let body = b"tree 26b302c107f0bbf87ba998fb23d39934e449ce3c8fcb1b65edf1152e9956f09b\n\
 parent abed4001755127026c707cd389b88ce5c74a3b4013409988e02668dd5c91fe41\n\
