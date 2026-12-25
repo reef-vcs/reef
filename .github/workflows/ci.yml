@@ -488,7 +488,13 @@ jobs:
       - name: FUSE mounts left by the daemon tests (#690)
         if: always()
         run: |
-          echo "FUSE mounts left: $(grep -c ' fuse.fuse-overlayfs ' /proc/self/mounts || true)"
+          left=$(grep -c ' fuse.fuse-overlayfs ' /proc/self/mounts || true)
+          echo "FUSE mounts left: $left"
+          if (( left > 20 )); then
+            grep ' fuse.fuse-overlayfs ' /proc/self/mounts | cut -d' ' -f2 | head -20
+            echo "::error::the daemon tests left $left FUSE mounts (#690)"
+            exit 1
+          fi
       # The runner's disk is ext4, which cannot reflink, so the reflink backend (R1.10) runs on
       # loop-mounted btrfs and XFS images. Mounting needs root; the tests do not. Both run even
       # if the first fails.

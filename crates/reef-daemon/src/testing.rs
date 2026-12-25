@@ -8,6 +8,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -352,6 +353,61 @@ pub(crate) fn transition_caller() -> TransitionCaller {
     TransitionCaller(())
 }
 
+/// Unmounts everything under `path`, deepest first: the overlay workspaces
+/// and store bind mounts a killed daemon leaves behind (R1.18 found that a
+/// stopped daemon's directory cannot be removed otherwise).
+pub fn unmount_under(path: &Path) {
+    unmount_below(path, true);
+}
+
+/// [`unmount_under`], leaving a mount at `path` itself unless `itself`.
+pub fn unmount_below(path: &Path, itself: bool) {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+        return;
+    };
+    let mut under: Vec<(String, String)> = mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (point, fstype) = (fields.nth(1)?, fields.next()?);
+            (Path::new(point).starts_with(&path) && (itself || Path::new(point) != path))
+                .then(|| (point.to_owned(), fstype.to_owned()))
+        })
+        .collect();
+    under.sort_by_key(|(point, _)| std::cmp::Reverse(point.len()));
+    for (point, fstype) in under {
+        let (program, args) = if fstype.starts_with("fuse") {
+            ("fusermount3", ["-uz", point.as_str()])
+        } else {
+            ("umount", ["-l", point.as_str()])
+        };
+        // Best effort: a failure leaves the directory for the OS to clean.
+        let _ = Command::new(program).args(args).output();
+    }
+}
+
+/// A temporary directory that unmounts every mount under it and then removes
+/// it (#690): overlay workspaces stay mounted after their daemon stops
+/// (ADR 0016).
+#[derive(Debug)]
+pub struct TestDir(TempDir);
+
+impl TestDir {
+    /// The directory's path.
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        unmount_under(self.0.path());
+    }
+}
+
 /// A running daemon with its own state directory and a connected client.
 #[derive(Debug)]
 pub struct TestDaemon {
@@ -361,8 +417,8 @@ pub struct TestDaemon {
     pub client: Client,
     /// The temporary directory holding `state/`, the daemon's state
     /// directory, and `repo/` for [`TestDaemon::with_synthetic_repo`].
-    /// Removed on drop.
-    pub tmp: TempDir,
+    /// Unmounted and removed on drop.
+    pub tmp: TestDir,
     /// The configuration it was started with.
     pub config: Config,
 }
@@ -377,10 +433,12 @@ impl TestDaemon {
     /// [`TestDaemon::start`] with the default configuration changed by
     /// `configure` first, such as shorter watcher intervals.
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> TestDaemon {
-        let tmp = tempfile::Builder::new()
-            .prefix("reef-")
-            .tempdir_in(short_tmp())
-            .expect("create a temporary directory");
+        let tmp = TestDir(
+            tempfile::Builder::new()
+                .prefix("reef-")
+                .tempdir_in(short_tmp())
+                .expect("create a temporary directory"),
+        );
         let paths = Paths::in_state_dir(&tmp.path().join("state")).expect("resolve paths");
         let mut config = Config::with_defaults(paths);
         // No timed GC partway through a long test; a test turns it on.
@@ -503,7 +561,7 @@ impl TestDaemon {
 #[derive(Debug)]
 pub struct StoppedDaemon {
     /// The temporary directory, as [`TestDaemon::tmp`].
-    pub tmp: TempDir,
+    pub tmp: TestDir,
     /// The configuration it ran with.
     pub config: Config,
 }

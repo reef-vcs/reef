@@ -36,6 +36,7 @@ use reef_daemon::db::META_REMATERIALIZE_PENDING;
 use reef_daemon::maintenance::backup::{HEADS_FILE, MANIFEST_FILE, Manifest, read_op_heads};
 use reef_daemon::maintenance::restore::{RestoreError, RestoreOptions, RestoreReport, restore};
 use reef_daemon::model::{RepoId, Timestamp};
+use reef_daemon::testing::unmount_under;
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::{CommitIdHex, Repo, RepoPath};
 use reef_testing::synth::Preset;
@@ -206,7 +207,6 @@ fn live_heads(root: &Path) -> Vec<String> {
 /// stay mounted after their daemon stops (R1.09), so the mounts under it go
 /// first, as a reboot would take them.
 fn remove(path: &Path) {
-    #[cfg(target_os = "linux")]
     unmount_under(path);
     match std::fs::remove_dir_all(path) {
         Ok(()) => {}
@@ -215,42 +215,6 @@ fn remove(path: &Path) {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("remove {}: {error}", path.display()),
-    }
-}
-
-/// Unmounts every mount at or under `path`, deepest first.
-#[cfg(target_os = "linux")]
-fn unmount_under(path: &Path) {
-    let Ok(path) = std::fs::canonicalize(path) else {
-        return;
-    };
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
-    let mut under: Vec<(String, String)> = mounts
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ');
-            let (point, fstype) = (fields.nth(1)?, fields.next()?);
-            Path::new(point)
-                .starts_with(&path)
-                .then(|| (point.to_owned(), fstype.to_owned()))
-        })
-        .collect();
-    under.sort_by_key(|(point, _)| std::cmp::Reverse(point.len()));
-    for (point, fstype) in under {
-        let (program, args) = if fstype.starts_with("fuse") {
-            ("fusermount3", vec!["-uz", point.as_str()])
-        } else {
-            ("umount", vec!["-l", point.as_str()])
-        };
-        let output = std::process::Command::new(program)
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{program} {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }
 

@@ -117,8 +117,7 @@ impl Drop for SmallVolume {
                 let _ = detach(true);
             }
         } else {
-            #[cfg(target_os = "linux")]
-            common::spawned::unmount_under(&self.mountpoint);
+            reef_daemon::testing::unmount_under(&self.mountpoint);
         }
     }
 }
