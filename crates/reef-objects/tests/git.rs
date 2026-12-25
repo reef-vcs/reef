@@ -256,27 +256,47 @@ author Test Author <author@example.com> 1700000000 +0000\n\
 committer Test Committer <committer@example.com> 1700000001 -0500\n\nmsg without newline"
     );
 
-    // A body that ends inside an unterminated continuation line, with no blank line and no
-    // message: the unterminated line stays in the signed data.
-    let unterminated_continuation = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
-author Test Author <author@example.com> 1700000000 +0000\n\
-committer Test Committer <committer@example.com> 1700000001 -0500\n\
-gpgsig sig\n cont1\n cont2";
+    // A gpgsig run whose last continuation line lacks a newline falls back to single-line
+    // handling: the signature is the first line's value and every continuation line stays in
+    // the signed data, as gix's any_header_field_multi_line fails and falls back.
+    let unterminated_continuation = concat!(
+        "tree 81b4bbd2786da91739f452417516181ba7a54e93\n",
+        "author Test Author <author@example.com> 1700000000 +0000\n",
+        "committer Test Committer <committer@example.com> 1700000001 -0500\n",
+        "gpgsig sig\n",
+        " cont1\n",
+        " cont2",
+    )
+    .as_bytes();
     let (signature, signed_data) = origin_signature(GitHash::Sha1, unterminated_continuation)
         .expect("unterminated continuation");
-    assert_eq!(signature, b"sig\ncont1\n");
+    assert_eq!(signature, b"sig");
     assert_eq!(
         signed_data,
-        b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
-author Test Author <author@example.com> 1700000000 +0000\n\
-committer Test Committer <committer@example.com> 1700000001 -0500\n cont2"
+        concat!(
+            "tree 81b4bbd2786da91739f452417516181ba7a54e93\n",
+            "author Test Author <author@example.com> 1700000000 +0000\n",
+            "committer Test Committer <committer@example.com> 1700000001 -0500\n",
+            " cont1\n",
+            " cont2",
+        )
+        .as_bytes()
     );
 
-    // CRLF lines keep their \r\n terminators in both the signature and the signed data.
-    let crlf = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\r\n\
-author Test Author <author@example.com> 1700000000 +0000\r\n\
-committer Test Committer <committer@example.com> 1700000001 -0500\r\n\
-gpgsig -----BEGIN PGP SIGNATURE-----\r\n \r\n abcdef\r\n -----END PGP SIGNATURE-----\r\n\r\nroot commit\r\n";
+    // CRLF terminators on the gpgsig lines (the tree, author and committer lines are LF)
+    // stay in the signature and the signed data as they are.
+    let crlf = concat!(
+        "tree 81b4bbd2786da91739f452417516181ba7a54e93\n",
+        "author Test Author <author@example.com> 1700000000 +0000\n",
+        "committer Test Committer <committer@example.com> 1700000001 -0500\n",
+        "gpgsig -----BEGIN PGP SIGNATURE-----\r\n",
+        " \r\n",
+        " abcdef\r\n",
+        " -----END PGP SIGNATURE-----\r\n",
+        "\n",
+        "root commit\n",
+    )
+    .as_bytes();
     let (signature, signed_data) = origin_signature(GitHash::Sha1, crlf).expect("crlf");
     assert_eq!(
         signature,
@@ -284,9 +304,14 @@ gpgsig -----BEGIN PGP SIGNATURE-----\r\n \r\n abcdef\r\n -----END PGP SIGNATURE-
     );
     assert_eq!(
         signed_data,
-        b"tree 81b4bbd2786da91739f452417516181ba7a54e93\r\n\
-author Test Author <author@example.com> 1700000000 +0000\r\n\
-committer Test Committer <committer@example.com> 1700000001 -0500\r\n\r\nroot commit\r\n"
+        concat!(
+            "tree 81b4bbd2786da91739f452417516181ba7a54e93\n",
+            "author Test Author <author@example.com> 1700000000 +0000\n",
+            "committer Test Committer <committer@example.com> 1700000001 -0500\n",
+            "\n",
+            "root commit\n",
+        )
+        .as_bytes()
     );
 }
 

@@ -518,8 +518,9 @@ fn next_line(data: &[u8], pos: usize) -> (&[u8], usize) {
 ///
 /// A multi-line value keeps every line's terminator, including the first line's `\n` and the
 /// last continuation line's; a single-line value has no trailing `\n`, as gix's
-/// `any_header_field` drops it. Only newline-terminated continuation lines belong to the
-/// header, so an unterminated final continuation line stays in the signed data.
+/// `any_header_field` drops it. A run of continuation lines is multi-line only when every
+/// line ends with `\n`: if one does not, gix's multi-line parse fails and the value is the
+/// first line alone, with every continuation line staying in the signed data.
 pub fn origin_signature(kind: GitHash, git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let header: &[u8] = match kind {
         GitHash::Sha1 => b"gpgsig ",
@@ -538,21 +539,23 @@ pub fn origin_signature(kind: GitHash, git_origin: &[u8]) -> Option<(Vec<u8>, Ve
         {
             let mut continuations: Vec<&[u8]> = Vec::new();
             let mut scan = end;
+            let mut split_run = false;
             while scan < git_origin.len() {
                 let (next, next_end) = next_line(git_origin, scan);
-                if !next.ends_with(b"\n") {
-                    break;
-                }
+                let next_terminated = next.ends_with(b"\n");
                 let next_body = next.strip_suffix(b"\n").unwrap_or(next);
-                if let Some(rest) = next_body.strip_prefix(b" ") {
-                    continuations.push(rest);
-                    scan = next_end;
-                } else {
+                let Some(rest) = next_body.strip_prefix(b" ") else {
+                    break;
+                };
+                if !next_terminated {
+                    split_run = true;
                     break;
                 }
+                continuations.push(rest);
+                scan = next_end;
             }
             let mut sig = rest.to_vec();
-            if continuations.is_empty() {
+            if split_run || continuations.is_empty() {
                 pos = end;
             } else {
                 sig.push(b'\n');
