@@ -668,6 +668,10 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
     ),
     ("/reef.api.v1.RepositoryService/ForgetRepository", "ADMIN"),
     (
+        "/reef.api.v1.RepositoryService/ResetStorePosition",
+        "store administration, through `reef repo store-reset`",
+    ),
+    (
         "/reef.api.v1.WorkspaceService/RenewLease",
         "the server heartbeats",
     ),

@@ -3,6 +3,12 @@
 //! `idempotency_level` of `NO_SIDE_EFFECTS` or `IDEMPOTENT` (ADR 0127
 //! decision 4), and names every offending method.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside #[test] fns; a panic is the failure report"
+)]
+
 include!("../build_support.rs");
 
 fn fixture() -> prost_reflect::DescriptorPool {

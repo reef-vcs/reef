@@ -39,9 +39,9 @@ service LogService {
   // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; FAILED_PRECONDITION
   // with reason STORE_RESTORED when `epoch` is set and differs from the
   // store's; FAILED_PRECONDITION with reason TOO_FAR_BEHIND beyond 10,000
-  // operations; RESOURCE_EXHAUSTED when the reader holds its limit of
-  // subscriptions (TOO_MANY_SUBSCRIPTIONS); INVALID_ARGUMENT when `epoch` is
-  // set without `after_sequence`.
+  // operations; UNAVAILABLE with reason TOO_MANY_SUBSCRIPTIONS when the store
+  // holds its limit of subscriptions; INVALID_ARGUMENT when `epoch` is set
+  // without `after_sequence`.
   rpc SubscribeStoreOperations(SubscribeStoreOperationsRequest) returns (stream SubscribeStoreOperationsResponse) {
     option (reef.api.v1.access) = ACCESS_READ;
     option idempotency_level = NO_SIDE_EFFECTS;

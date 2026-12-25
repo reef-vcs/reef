@@ -115,6 +115,7 @@ impl Judging<'_> {
             needs_touch: false,
             device: false,
             person_waits: self.state.automatic.person_waits(self.repo, &names),
+            request_key: None,
         })
     }
 
@@ -325,7 +326,7 @@ impl Judging<'_> {
                     }
                 }
             } else {
-                match crate::landing::write(self.state, request, *judgment).await {
+                match crate::landing::write(self.state, request, *judgment, None).await {
                     Ok(outcome) => {
                         crate::landing::worker::wake(self.state, self.repo);
                         for landing in std::iter::once(&outcome.landing).chain(&outcome.stack) {

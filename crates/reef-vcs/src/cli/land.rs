@@ -49,6 +49,9 @@ pub(crate) struct LandArgs {
     /// Who you are, as recorded [default: agent when an agent name is set or a coding agent runs this, else human].
     #[arg(long, value_enum)]
     actor: Option<ActorArg>,
+    /// A request id (16 to 64 of A-Z, a-z, 0-9, _ and -): repeating the call with the same id and arguments returns the first landing.
+    #[arg(long, value_name = "ID")]
+    request_id: Option<String>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -648,6 +651,7 @@ pub(crate) async fn land(ctx: &Ctx, args: LandArgs) -> Result<(), CliError> {
         wait_ms: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
         actor: declared_actor(args.actor, ctx.agent.is_some()).into(),
         skip_snapshot: false,
+        request_id: args.request_id.unwrap_or_default(),
     };
     let response = Box::pin(ctx.call_within(wait + ctx.timeout, ctx.client.land_change(request)))
         .await

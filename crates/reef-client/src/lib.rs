@@ -308,6 +308,10 @@ pub enum ClientError {
     /// [`Client::with_agent`] was given a value the daemon would refuse.
     #[error("an agent must be visible ASCII of at most {max} bytes: {0:?}", max = reef_api::AGENT_MAX_BYTES)]
     InvalidAgent(String),
+    /// The system's random number generator failed while making a landing
+    /// request id (R4.01).
+    #[error("the system's random number generator failed")]
+    Random,
     /// The daemon is another version and cannot serve the call: a 0.1 daemon
     /// (API v0), or a v1 daemon that does not have the method.
     #[error(
@@ -354,7 +358,10 @@ impl ClientError {
     /// `next`, R1.26), if any.
     pub fn advice(&self) -> Option<Advice> {
         match self {
-            Self::Connect { .. } | Self::Incompatible { .. } | Self::InvalidAgent(_) => None,
+            Self::Connect { .. }
+            | Self::Incompatible { .. }
+            | Self::InvalidAgent(_)
+            | Self::Random => None,
             Self::RemoteConnect { .. } => Some(Advice::hint(
                 "Nothing answered there: is the daemon running with its remote listener (`reef daemon status` on that machine says `remote: listening`), and is the port open to this machine?",
             )),
@@ -391,7 +398,8 @@ impl ClientError {
             | Self::RemoteConnect { .. }
             | Self::RemoteTls { .. }
             | Self::RemoteMisdirected { .. }
-            | Self::InvalidToken => "",
+            | Self::InvalidToken
+            | Self::Random => "",
             Self::InvalidAgent(_) => reef_api::error::INVALID_AGENT,
             Self::Rpc { reason, .. } => reason,
             Self::Incompatible { .. } => reef_api::error::API_VERSION_MISMATCH,
@@ -408,6 +416,7 @@ impl Classify for ClientError {
             Self::InvalidToken | Self::InvalidAgent(_) | Self::TooLarge { .. } => {
                 ErrorKind::InvalidArgument
             }
+            Self::Random => ErrorKind::Internal,
             Self::Rpc { kind, .. } => *kind,
             Self::Incompatible { .. } => ErrorKind::Unsupported,
         }
@@ -426,6 +435,19 @@ fn is_unserved(status: &tonic::Status) -> bool {
         detail.reason == reef_api::error::UNKNOWN_METHOD
             || detail.reason == reef_api::error::NOT_IMPLEMENTED
     })
+}
+
+/// A new landing request id: 22 characters of base64url over 16 random
+/// bytes (R4.01, ADR 0127 decision 14).
+fn new_landing_request_id() -> Result<String, ClientError> {
+    use base64::Engine as _;
+    use ring::rand::SecureRandom as _;
+
+    let mut bytes = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| ClientError::Random)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// A failed remote connection as a [`ClientError`].
@@ -915,6 +937,20 @@ impl Client {
         self.call(
             "ForgetRepository",
             self.repositories().forget_repository(request),
+        )
+        .await
+    }
+
+    /// `RepositoryService.ResetStorePosition` (R4.01, ADR 0127 decision 13):
+    /// answers UNIMPLEMENTED, reason `NOT_IMPLEMENTED`, until R4.03's PR 11
+    /// implements it.
+    pub async fn reset_store_position(
+        &self,
+        request: v1::ResetStorePositionRequest,
+    ) -> Result<v1::ResetStorePositionResponse, ClientError> {
+        self.call(
+            "ResetStorePosition",
+            self.repositories().reset_store_position(request),
         )
         .await
     }
@@ -2427,11 +2463,17 @@ impl Client {
     }
 
     /// `LandingService.LandChange` (R3.13): judges a proposed change, queues
-    /// it, and waits up to `request.wait_ms` for its landing.
+    /// it, and waits up to `request.wait_ms` for its landing. Sends a
+    /// `request_id` (R4.01, ADR 0127 decision 14): the caller's, or 22
+    /// characters of base64url over 16 random bytes made once per call and
+    /// reused for that call's retries.
     pub async fn land_change(
         &self,
-        request: v1::LandChangeRequest,
+        mut request: v1::LandChangeRequest,
     ) -> Result<v1::LandChangeResponse, ClientError> {
+        if request.request_id.is_empty() {
+            request.request_id = new_landing_request_id()?;
+        }
         let named = Named::of(&request.repo, &request.workspace, &request.revision);
         let mut client = self.landing();
         let mut response: v1::LandChangeResponse =

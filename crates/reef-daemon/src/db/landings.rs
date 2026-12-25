@@ -19,6 +19,7 @@ use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::revset::Destinations;
 use reef_lib::jj::undo::Landings;
 
+use super::landing_requests::{LandingRequestRow, record_landing_request_in};
 use super::{Db, DbError};
 use crate::model::{RepoId, Timestamp};
 
@@ -379,29 +380,40 @@ fn push_in(sql: &mut String, args: &mut Vec<SqlValue>, expr: &str, values: &[Str
 
 impl Db {
     /// Writes `row` and its `changes`, replacing any row with its id.
+    /// `request`, when given, is the `landing_requests` row written in the
+    /// same transaction (R4.01, ADR 0127 decision 14).
     pub fn write_landing(
         &self,
         row: &LandingRow,
         changes: &[LandingChangeRow],
+        request: Option<&LandingRequestRow>,
     ) -> Result<(), DbError> {
         self.in_transaction(|tx| {
             write_landing_in(tx, row)?;
             write_changes_in(tx, row.repo_id, &row.id, changes)?;
+            if let Some(request) = request {
+                record_landing_request_in(tx, request)?;
+            }
             Ok(())
         })
     }
 
     /// Writes every landing of `landings` and its changes in one
     /// transaction (R3.10: a stack's landings are seen together or not at
-    /// all).
+    /// all), with `request` in the same transaction when given (R4.01, ADR
+    /// 0127 decision 14).
     pub fn write_landings(
         &self,
         landings: &[(LandingRow, Vec<LandingChangeRow>)],
+        request: Option<&LandingRequestRow>,
     ) -> Result<(), DbError> {
         self.in_transaction(|tx| {
             for (row, changes) in landings {
                 write_landing_in(tx, row)?;
                 write_changes_in(tx, row.repo_id, &row.id, changes)?;
+            }
+            if let Some(request) = request {
+                record_landing_request_in(tx, request)?;
             }
             Ok(())
         })
@@ -487,19 +499,25 @@ impl Db {
         })
     }
 
-    /// Counts one more identical blocked request on landing `id`.
+    /// Counts one more identical blocked request on landing `id`, with
+    /// `request` in the same transaction when given (R4.01, ADR 0127
+    /// decision 14).
     pub fn bump_landing_attempts(
         &self,
         repo: RepoId,
         id: &str,
         at: Timestamp,
+        request: Option<&LandingRequestRow>,
     ) -> Result<(), DbError> {
-        self.with(|conn| {
-            conn.execute(
+        self.in_transaction(|tx| {
+            tx.execute(
                 "UPDATE landings SET attempts = attempts + 1, finished_at = ?3
                  WHERE repo_id = ?1 AND id = ?2",
                 params![repo, id, at],
             )?;
+            if let Some(request) = request {
+                record_landing_request_in(tx, request)?;
+            }
             Ok(())
         })
     }

@@ -48,7 +48,9 @@ use reef_lib::jj::{ChangeIdHex, CommitIdHex, OpKind, OperationIdHex, files};
 use reef_policy::{Decision, Evaluation};
 
 use crate::daemon::AppState;
-use crate::db::{DbError, LandingChangeRow, LandingRow, StoredLanding, TransitionRow};
+use crate::db::{
+    DbError, LandingChangeRow, LandingRequestRow, LandingRow, StoredLanding, TransitionRow,
+};
 use crate::error::{Advice, Advise};
 use crate::lifecycle::{Actor, LifecycleError};
 use crate::model::{RepoId, Timestamp, WorkspaceRecord};
@@ -78,6 +80,10 @@ pub const MAX_WAIT: Duration = Duration::from_mins(10);
 /// before it gives up (`busy`).
 pub const MAX_ATTEMPTS: usize = 3;
 
+/// The locks of in-flight `LandChange` request ids, keyed by (caller, request
+/// id): weak, so a key's lock is freed once nobody holds it.
+type RequestLocks = HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
+
 /// The landing service's state; one in [`AppState`].
 #[derive(Debug, Default)]
 pub struct Landings {
@@ -86,6 +92,11 @@ pub struct Landings {
     running: Mutex<HashMap<RepoId, bool>>,
     /// Woken whenever a landing finishes.
     finished: tokio::sync::Notify,
+    /// Locks per (caller, request id), held from a `LandChange` lookup until
+    /// its `landing_requests` row is written, so concurrent calls with one
+    /// key run one after the other (R4.01, ADR 0127 decision 14). Weak, so a
+    /// key's lock is freed once nobody holds it.
+    request_locks: Mutex<RequestLocks>,
 }
 
 impl Landings {
@@ -297,6 +308,17 @@ pub enum LandingError {
     /// takes (R3.34).
     #[error("queue_order lists only queued landings: leave {0} unset")]
     QueueOrder(&'static str),
+    /// A `request_id` reused with another repository, workspace, revision or
+    /// expected commit (R4.01, ADR 0127 decision 14).
+    #[error("request id {request_id} already named another landing request")]
+    RequestIdReused {
+        /// The reused request id.
+        request_id: String,
+    },
+    /// A `request_id` that is not empty or 16 to 64 characters of
+    /// `[A-Za-z0-9_-]` (R4.01, ADR 0127 decision 14).
+    #[error("request_id must be empty or 16 to 64 characters of A-Z, a-z, 0-9, _ and -")]
+    InvalidRequestId,
     /// No landing has the id, or the change has none.
     #[error("no landing {0}")]
     NotFound(String),
@@ -359,7 +381,11 @@ impl Classify for LandingError {
             | Self::StackDestinationMismatch { .. }
             | Self::IdentityUnset { .. } => ErrorKind::Conflict,
             Self::QueueFull => ErrorKind::Unavailable,
-            Self::InvalidWait | Self::Selector | Self::QueueOrder(_) => ErrorKind::InvalidArgument,
+            Self::InvalidWait
+            | Self::Selector
+            | Self::QueueOrder(_)
+            | Self::RequestIdReused { .. }
+            | Self::InvalidRequestId => ErrorKind::InvalidArgument,
             Self::NotFound(_) | Self::BatchNotFound(_) => ErrorKind::NotFound,
             Self::Revision(error) => error.kind(),
             Self::Rewrite(error) => error.kind(),
@@ -374,6 +400,10 @@ impl Classify for LandingError {
 }
 
 impl Advise for LandingError {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per error variant's advice, in error order"
+    )]
     fn advice(&self) -> Option<Advice> {
         match self {
             Self::NotProposed {
@@ -471,6 +501,12 @@ impl Advise for LandingError {
                 "Landed commits on this branch reach its git remote, so the daemon's identity must be yours: set [identity] name and email in {}, then restart the daemon (`reef daemon stop`; the next reef command starts it).",
                 config.display()
             ))),
+            Self::RequestIdReused { .. } => Some(Advice::hint(
+                "Use a request id again only with the same repository, workspace, revision and expected commit, or choose a new id.",
+            )),
+            Self::InvalidRequestId => Some(Advice::hint(
+                "Leave request_id empty, or give 16 to 64 characters of A-Z, a-z, 0-9, _ and -.",
+            )),
             _ => None,
         }
     }
@@ -478,6 +514,10 @@ impl Advise for LandingError {
 
 impl LandingError {
     /// Its reason and metadata, as `crate::error` reports them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per error variant's reason, in error order"
+    )]
     pub(crate) fn reason(&self) -> Option<(&'static str, Vec<(&'static str, String)>)> {
         use reef_api::error as reason;
         Some(match self {
@@ -555,6 +595,10 @@ impl LandingError {
                 reason::INVALID_QUEUE_ORDER,
                 vec![("field", (*field).to_owned())],
             ),
+            Self::RequestIdReused { request_id } => (
+                reason::REQUEST_ID_REUSED,
+                vec![("request_id", request_id.clone())],
+            ),
             Self::BatchNotFound(what) => (
                 reason::BATCH_NOT_FOUND,
                 vec![(
@@ -580,6 +624,21 @@ impl LandingError {
             _ => return None,
         })
     }
+}
+
+/// The caller and id of a `LandChange` request, with its `workspace` and
+/// `revision` as given (R4.01, ADR 0127 decision 14).
+#[derive(Clone, Debug)]
+pub struct LandingRequestKey {
+    /// Empty on the socket, the token id through the remote listener,
+    /// `web:<session id>` through the web listener.
+    pub caller: String,
+    /// The client-chosen request id.
+    pub request_id: String,
+    /// The request's `workspace` as given; empty for none.
+    pub workspace: String,
+    /// The request's `revision` as given.
+    pub revision: String,
 }
 
 /// A client's request to land, resolved by the service.
@@ -620,6 +679,9 @@ pub struct LandRequest {
     /// the automatic service's mark for a person's `reef land` waiting on
     /// its evidence.
     pub person_waits: bool,
+    /// The landing request id the call carries, when it has one (R4.01, ADR
+    /// 0127 decision 14).
+    pub request_key: Option<LandingRequestKey>,
 }
 
 /// What [`land_change`] did.
@@ -1678,6 +1740,16 @@ pub async fn land_change(
             })
             .await??
     };
+    let record = request.request_key.as_ref().map(|key| LandingRequestRow {
+        caller: key.caller.clone(),
+        request_id: key.request_id.clone(),
+        repo_id: request.repo,
+        workspace: key.workspace.clone(),
+        revision: key.revision.clone(),
+        commit_id: info.commit_id.as_str().to_owned(),
+        landing_id: String::new(),
+        created_at: Timestamp::now(),
+    });
     let waiting = automatic::wait_for_evidence(
         state,
         request.repo,
@@ -1699,13 +1771,23 @@ pub async fn land_change(
             // landing work ends (#614).
             let _slot = slot;
             let outcome = match decide(&task_state, &request).await? {
-                Gate::Queued(outcome) => *outcome,
+                Gate::Queued(outcome) => {
+                    if let Some(row) = &record {
+                        let row = LandingRequestRow {
+                            landing_id: outcome.landing.row.id.clone(),
+                            created_at: Timestamp::now(),
+                            ..row.clone()
+                        };
+                        task_state.db.record_landing_request(&row)?;
+                    }
+                    *outcome
+                }
                 Gate::Judged(judgment) => match waiting {
                     // The status may predate evidence that meets what it
                     // waits for (#467), so the gate judges now; a refusal
                     // still waits for the jobs and records nothing.
                     Some(status) if judgment.refuses() => return Ok(Err(Box::new(status))),
-                    _ => write(&task_state, request, *judgment).await?,
+                    _ => write(&task_state, request, *judgment, record.as_ref()).await?,
                 },
             };
             // Woken here, so a caller that goes away cannot leave a queued
@@ -2151,6 +2233,7 @@ pub(crate) async fn write(
     state: &AppState,
     request: LandRequest,
     judgment: Judgment,
+    record: Option<&LandingRequestRow>,
 ) -> Result<LandOutcome, LandingError> {
     let Judgment {
         info,
@@ -2182,7 +2265,7 @@ pub(crate) async fn write(
     // latest identical row (S-125); a stack's rows are the request's own.
     if !stacked && let Some(Decided::Block { target, row, .. }) = decided.last() {
         let (row, changes) = &**row;
-        let landing = blocked(state, repo, target, row, &changes[0])?;
+        let landing = blocked(state, repo, target, row, &changes[0], record)?;
         return Ok(LandOutcome {
             landing,
             stack: Vec::new(),
@@ -2190,7 +2273,8 @@ pub(crate) async fn write(
             change: Some(info),
         });
     }
-    let (enqueue, mut written) = enqueue(state, &request, &who, &destination, decided).await?;
+    let (enqueue, mut written) =
+        enqueue(state, &request, &who, &destination, decided, record).await?;
     let landing = written
         .pop()
         .ok_or_else(|| LandingError::Input("no change to land".to_owned()))?;
@@ -2592,6 +2676,7 @@ async fn enqueue(
     who: &Requester,
     destination: &str,
     decided: Vec<Decided>,
+    record: Option<&LandingRequestRow>,
 ) -> Result<(Option<OperationIdHex>, Vec<StoredLanding>), LandingError> {
     let repo = request.repo;
     let create_lock = state.manager.repo_lock(repo);
@@ -2666,7 +2751,13 @@ async fn enqueue(
             }
         }
     }
-    state.db.write_landings(&fresh)?;
+    // The landing the call returns is the last: the stack's head (R3.10).
+    let request_row = record.map(|row| LandingRequestRow {
+        landing_id: ids.last().cloned().unwrap_or_default(),
+        created_at: Timestamp::now(),
+        ..row.clone()
+    });
+    state.db.write_landings(&fresh, request_row.as_ref())?;
     if let Some(op) = &op {
         tracing::info!(repo = %repo, op_id = %op, queued = fresh.iter().filter(|(row, _)| row.outcome == Outcome::Queued.as_str()).count(), "queued for landing");
     }
@@ -2690,8 +2781,16 @@ fn blocked(
     target: &LandTarget,
     row: &LandingRow,
     change: &LandingChangeRow,
+    record: Option<&LandingRequestRow>,
 ) -> Result<StoredLanding, LandingError> {
     let now = Timestamp::now();
+    let request_row = |landing_id: &str| {
+        record.map(|row| LandingRequestRow {
+            landing_id: landing_id.to_owned(),
+            created_at: Timestamp::now(),
+            ..row.clone()
+        })
+    };
     if let Some(latest) = state.db.latest_landing_of(repo, target.change.as_str())?
         && latest.row.outcome == Outcome::Blocked.as_str()
         && latest.row.reason == row.reason
@@ -2704,13 +2803,19 @@ fn blocked(
                 && first.conflicts == change.conflicts
         })
     {
-        state.db.bump_landing_attempts(repo, &latest.row.id, now)?;
+        let request = request_row(&latest.row.id);
+        state
+            .db
+            .bump_landing_attempts(repo, &latest.row.id, now, request.as_ref())?;
         return state
             .db
             .landing(repo, &latest.row.id)?
             .ok_or_else(|| LandingError::NotFound(latest.row.id.clone()));
     }
-    state.db.write_landing(row, std::slice::from_ref(change))?;
+    let request = request_row(&row.id);
+    state
+        .db
+        .write_landing(row, std::slice::from_ref(change), request.as_ref())?;
     tracing::info!(change_id = %target.change, landing_id = %row.id, reason = row.reason.as_deref().unwrap_or_default(), "landing blocked at the gate");
     state
         .db
@@ -2741,6 +2846,32 @@ pub(crate) fn commit_hex(text: &str) -> Option<CommitIdHex> {
 }
 
 impl Landings {
+    /// Locks one (caller, request id) pair from a `LandChange` lookup until
+    /// its `landing_requests` row is written (R4.01, ADR 0127 decision 14).
+    /// Different keys never contend, across repositories too.
+    pub(crate) async fn lock_request(
+        &self,
+        caller: String,
+        request_id: String,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = (caller, request_id);
+        let mutex = {
+            let mut locks = self
+                .request_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(mutex) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+                mutex
+            } else {
+                locks.retain(|_, weak| weak.strong_count() > 0);
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&mutex));
+                mutex
+            }
+        };
+        mutex.lock_owned().await
+    }
+
     /// Marks `repo`'s worker running; `false` when it already was (it is
     /// then woken to look again).
     fn claim(&self, repo: RepoId) -> bool {

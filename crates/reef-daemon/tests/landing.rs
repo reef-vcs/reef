@@ -836,7 +836,7 @@ async fn evaluate_policy_previews_the_landing() {
 
 /// The change's latest landing, once it is no longer queued.
 async fn finished(client: &Client, repo: &str, change: &str) -> v1::Landing {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(response) = client
             .get_landing(GetLandingRequest {
@@ -851,10 +851,7 @@ async fn finished(client: &Client, repo: &str, change: &str) -> v1::Landing {
                 return landing;
             }
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the landing never finished"
-        );
+        assert!(Instant::now() < deadline, "the landing never finished");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -1206,7 +1203,7 @@ async fn a_repeated_request_id_is_per_caller() {
     let remote = landing.remote.clone().unwrap();
     assert_eq!(remote.token_id, id_b);
     assert_eq!(remote.token_name, "caller-b");
-    assert_eq!(response.enqueue.is_some(), true);
+    assert!(response.enqueue.is_some());
     assert_eq!(
         head_of(client, &repo.id, "main").await,
         landing.changes[0].landed_commit_id

@@ -1746,9 +1746,9 @@ mod tests {
             "{services:?}"
         );
         assert!(
-            !store_pool
+            store_pool
                 .get_service_by_name("reef.store.v1.StoreService")
-                .is_some(),
+                .is_none(),
             "the store package names no service StoreService"
         );
         let v1_pool = pool();
