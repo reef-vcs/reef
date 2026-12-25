@@ -62,7 +62,7 @@ pub(crate) fn record_landing_request_in(
         params![
             row.caller,
             row.request_id,
-            row.created_at.0 - LANDING_REQUEST_TTL_MS
+            row.created_at.0.saturating_sub(LANDING_REQUEST_TTL_MS)
         ],
     )?;
     tx.execute(

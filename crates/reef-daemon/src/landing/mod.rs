@@ -1774,6 +1774,10 @@ pub async fn land_change(
                 Gate::Queued(outcome) => {
                     if let Some(row) = &record {
                         let row = LandingRequestRow {
+                            commit_id: outcome.change.as_ref().map_or_else(
+                                || row.commit_id.clone(),
+                                |info| info.commit_id.as_str().to_owned(),
+                            ),
                             landing_id: outcome.landing.row.id.clone(),
                             created_at: Timestamp::now(),
                             ..row.clone()
@@ -2244,6 +2248,13 @@ pub(crate) async fn write(
         who,
     } = judgment;
     let repo = request.repo;
+    // The commit stored is the one this resolve of the revision named
+    // (ADR 0127 decision 14).
+    let record = record.map(|row| LandingRequestRow {
+        commit_id: info.commit_id.as_str().to_owned(),
+        ..row.clone()
+    });
+    let record = record.as_ref();
     if let Some(key) = &request.automatic_key {
         for decision in &mut decided {
             if let Decided::Pass { row, .. } = decision {
