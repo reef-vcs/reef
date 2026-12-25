@@ -116,15 +116,23 @@ pub fn hex(id: &[u8]) -> String {
     out
 }
 
+fn nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Lowercase hex only, digit by digit: no `+`, no whitespace, no uppercase.
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks(2) {
-        let pair = std::str::from_utf8(pair).ok()?;
-        out.push(u8::from_str_radix(pair, 16).ok()?);
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
     Some(out)
 }
@@ -315,6 +323,13 @@ impl TreeBuilder {
 
     /// Adds an entry.
     pub fn add(&mut self, path: &str, mode: Mode, id: ObjectId) -> Result<(), TreeError> {
+        if id.len() != self.kind.id_len() {
+            return Err(TreeError::BadId(format!(
+                "{} bytes is not a {} id",
+                id.len(),
+                self.kind.id_len() * 8
+            )));
+        }
         let components = components(path)?;
         let (last, parents) = components
             .split_last()
@@ -467,34 +482,36 @@ pub fn disk_tree_id(
     Ok(builder.finish())
 }
 
-/// The raw object id in a git commit body's `tree` header (20 or 32 bytes).
+/// The raw object id in a git commit body's `tree` header (20 or 32 bytes). Git requires
+/// that header on the first line, in lowercase hex.
 pub fn origin_tree(git_origin: &[u8]) -> Result<ObjectId, FormatError> {
-    let mut pos = 0;
-    while pos < git_origin.len() {
-        let end = git_origin[pos..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(git_origin.len(), |offset| pos + offset);
-        let line = &git_origin[pos..end];
-        if line.is_empty() {
-            break;
-        }
-        if let Some(hex) = line.strip_prefix(b"tree ") {
-            let text = std::str::from_utf8(hex)
-                .map_err(|_| FormatError::MalformedOrigin("the tree header is not ASCII"))?;
-            return decode_hex(text)
-                .filter(|id| id.len() == 20 || id.len() == 32)
-                .ok_or(FormatError::MalformedOrigin(
-                    "the tree header is not a 40 or 64 hex id",
-                ));
-        }
-        pos = (end + 1).min(git_origin.len());
-    }
-    Err(FormatError::MalformedOrigin("no tree header"))
+    let end = git_origin
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(git_origin.len());
+    let first = &git_origin[..end];
+    let hex = first
+        .strip_prefix(b"tree ")
+        .ok_or(FormatError::MalformedOrigin(
+            "no tree header on the first line",
+        ))?;
+    let text = std::str::from_utf8(hex)
+        .map_err(|_| FormatError::MalformedOrigin("the tree header is not ASCII"))?;
+    decode_hex(text)
+        .filter(|id| id.len() == 20 || id.len() == 32)
+        .ok_or(FormatError::MalformedOrigin(
+            "the tree header is not a 40 or 64 lowercase hex id",
+        ))
 }
 
-/// A git commit body's `gpgsig` signature and the body without that header.
-pub fn origin_signature(git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+/// A git commit body's signature and the body without that header: `gpgsig` for SHA-1 and
+/// `gpgsig-sha256` for SHA-256, as `GitBackend` reads them. Each line's terminator stays in
+/// the signature value, as gix's `any_header_field_multi_line` keeps it.
+pub fn origin_signature(kind: GitHash, git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let header: &[u8] = match kind {
+        GitHash::Sha1 => b"gpgsig ",
+        GitHash::Sha256 => b"gpgsig-sha256 ",
+    };
     let mut signed = Vec::with_capacity(git_origin.len());
     let mut signature: Option<Vec<u8>> = None;
     let mut pos = 0;
@@ -504,11 +521,15 @@ pub fn origin_signature(git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
             .position(|&byte| byte == b'\n')
             .map_or(git_origin.len(), |offset| pos + offset + 1);
         let line = &git_origin[pos..end];
+        let terminated = line.ends_with(b"\n");
         let body = line.strip_suffix(b"\n").unwrap_or(line);
         if signature.is_none()
-            && let Some(rest) = body.strip_prefix(b"gpgsig ")
+            && let Some(rest) = body.strip_prefix(header)
         {
             let mut sig = rest.to_vec();
+            if terminated {
+                sig.push(b'\n');
+            }
             pos = end;
             while pos < git_origin.len() {
                 let next_end = git_origin[pos..]
@@ -516,10 +537,13 @@ pub fn origin_signature(git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
                     .position(|&byte| byte == b'\n')
                     .map_or(git_origin.len(), |offset| pos + offset + 1);
                 let next_line = &git_origin[pos..next_end];
+                let next_terminated = next_line.ends_with(b"\n");
                 let next_body = next_line.strip_suffix(b"\n").unwrap_or(next_line);
                 if let Some(rest) = next_body.strip_prefix(b" ") {
-                    sig.push(b'\n');
                     sig.extend_from_slice(rest);
+                    if next_terminated {
+                        sig.push(b'\n');
+                    }
                     pos = next_end;
                 } else {
                     break;
@@ -742,6 +766,24 @@ mod tests {
         assert!(parse_hex("xyz").is_err());
         assert!(parse_hex(&"g".repeat(40)).is_err());
         assert!(parse_hex(&"a".repeat(39)).is_err());
+        assert!(parse_hex(&"+0".repeat(20)).is_err());
+        assert!(parse_hex(&"A".repeat(40)).is_err());
         assert_eq!(GitHash::Sha256.id_len(), 32);
+    }
+
+    #[test]
+    fn tree_builder_checks_the_id_width() {
+        let mut sha1 = TreeBuilder::new(GitHash::Sha1);
+        assert!(matches!(
+            sha1.add("a", Mode::File, vec![0; 32]),
+            Err(TreeError::BadId(_))
+        ));
+        assert!(sha1.add("a", Mode::File, vec![0; 20]).is_ok());
+        let mut sha256 = TreeBuilder::new(GitHash::Sha256);
+        assert!(matches!(
+            sha256.add("a", Mode::File, vec![0; 20]),
+            Err(TreeError::BadId(_))
+        ));
+        assert!(sha256.add("a", Mode::File, vec![0; 32]).is_ok());
     }
 }

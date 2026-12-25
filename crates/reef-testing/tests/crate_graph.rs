@@ -387,8 +387,6 @@ fn reef_evidence_links_no_jj_grpc_or_sqlite() {
     );
 }
 
-/// R3.07: the policy evaluator links nothing of jj, gRPC, tokio or SQLite,
-/// and no Reef crate but `reef-error`.
 /// R4.03: the object format links nothing of jj, gRPC, tokio or SQLite, and no Reef crate
 /// but `reef-error`, its `git` feature included.
 #[test]
@@ -399,6 +397,8 @@ fn reef_objects_links_no_jj_grpc_tokio_or_sqlite() {
     assert!(reached > 1, "reef-objects: only {reached} packages reached");
 }
 
+/// R3.07: the policy evaluator links nothing of jj, gRPC, tokio or SQLite,
+/// and no Reef crate but `reef-error`.
 #[test]
 fn reef_policy_links_no_jj_grpc_or_sqlite() {
     let metadata = resolved_metadata();

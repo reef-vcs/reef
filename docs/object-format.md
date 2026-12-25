@@ -32,7 +32,7 @@ A decoder refuses a non-minimal `uvarint`, trailing bytes, and any rule below th
 | Tree | `0x04` | `count:uvarint`, then `count` entries: `name:lbytes`, `type:u8`, payload, and `git_mode:uvarint` when the type's high bit is set | names UTF-8, non-empty, not `.` or `..`, without `/` or NUL, strictly ascending by bytes |
 | Commit | `0x05` | `parents`: `uvarint` count and ids; `predecessors`: count and ids; `trees`: count and ids; `labels`: count and `lbytes` each; `change_id`: 16 bytes; `description:lbytes`; `author`; `committer`; `git_origin:lbytes`; `signature:lbytes` | at least one parent; `trees` count odd; `labels` count 0, or equal to `trees` count when that is above 1; text fields UTF-8 |
 
-A tree entry's type is `0x01` regular file (payload `id`, then `size:uvarint`, the content's length in bytes), `0x02` executable file (the same), `0x03` symlink (`id`), `0x04` tree (`id`), or `0x05` git submodule (payload `lbytes`, 20 or 32 bytes, the commit id jj holds in `TreeValue::GitSubmodule`).
+A tree entry's type is `0x01` regular file (payload `id`, then `size:uvarint`, the content's length in bytes), `0x02` executable file (the same), `0x03` symlink (`id`, of the symlink object), `0x04` tree (`id`), or `0x05` git submodule (payload `lbytes`, 20 or 32 bytes, the commit id jj holds in `TreeValue::GitSubmodule`).
 
 `type | 0x80` adds `git_mode`, the entry's mode in the git tree it was imported from, present only when that mode is not the canonical one for the type: `0o100644` (file), `0o100755` (executable), `0o120000` (symlink), `0o40000` (tree), `0o160000` (submodule). The value is the numeric value of git's octal mode. jj-lib never sees or writes it.
 
@@ -101,7 +101,7 @@ The seeded vectors use `Sn` with seed `n`: 100 KiB seed 1 (one chunk above `MIN`
 
 ## References and conflicts
 
-A commit references its parents and its trees; a tree references its file, symlink and tree entries; a chunk list references its children. Predecessors and submodule ids are not references. Conflicts are not objects: a conflicted commit lists its tree terms and labels, which is all jj 0.47 stores, and a conflicted tree has no evidence.
+A commit references its parents and its trees; a tree references its file, symlink and tree entries; a chunk list references its children. Predecessors and submodule ids are not references. A commit's references can name `ROOT_COMMIT` (a root commit's parent) or `EMPTY_TREE`; neither is stored or sent, so walks skip them. Conflicts are not objects: a conflicted commit lists its tree terms and labels, which is all jj 0.47 stores, and a conflicted tree has no evidence.
 
 ## Git ids
 
@@ -111,4 +111,4 @@ A commit references its parents and its trees; a tree references its file, symli
 - a tree's id is git's `tree <len>\0` hash of its entries in git's order (a directory sorted as its name plus `/`), with modes in git's octal spelling;
 - a commit's id is git's `commit <len>\0` hash of `git_origin`.
 
-`origin_tree` reads the raw object id from a commit body's `tree` header; `origin_signature` returns a commit body's `gpgsig` signature and the body without that header. `reef_objects::git::tree_id` recomputes git's id for any Reef tree from its content, including `git_mode` entries such as `100664`.
+`origin_tree` reads the raw object id from the first line of a commit body, its lowercase-hex `tree` header. `origin_signature(kind, git_origin)` returns a commit body's signature and the body without that header, reading `gpgsig` for SHA-1 and `gpgsig-sha256` for SHA-256 and keeping each line's terminator in the signature. `reef_objects::git::tree_id` recomputes git's id for any Reef tree from its content, including `git_mode` entries such as `100664`; a directory is sorted as `name/` by its file type, not only at the canonical `40000` mode.

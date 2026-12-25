@@ -111,7 +111,7 @@ pub fn blob_id(kind: GitHash, content: impl std::io::Read) -> std::io::Result<Ob
 pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, TreeError>; // git order and modes
 pub fn commit_id(kind: GitHash, git_origin: &[u8]) -> Result<ObjectId, TreeError>;
 pub fn origin_tree(git_origin: &[u8]) -> Result<Vec<u8>, FormatError>;    // the `tree` header
-pub fn origin_signature(git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>; // (sig, data without gpgsig)
+pub fn origin_signature(kind: GitHash, git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>; // (sig with line ends, data without gpgsig/gpgsig-sha256)
 // The streaming helpers the executor uses, kept from githash.rs:
 pub struct GitEntry<'a> { pub name: &'a [u8], pub mode: u32, pub id: &'a [u8] }
 pub struct BlobHasher;

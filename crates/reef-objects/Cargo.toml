@@ -33,6 +33,9 @@ sha1dc = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Turns the `git` feature on for this crate's own test builds, so `cargo nextest run -p reef-objects`
+# runs the git tests by default; the executor turns it on as a normal dependency.
+reef-objects = { path = ".", features = ["git"] }
 rand.workspace = true
 rand_chacha.workspace = true
 serde.workspace = true

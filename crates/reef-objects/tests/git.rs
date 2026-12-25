@@ -10,7 +10,7 @@
 )]
 
 use reef_objects::git::{
-    GitEntry, GitHash, blob_id, commit_id, hex, origin_signature, origin_tree, tree_id,
+    GitEntry, GitHash, blob_id, commit_id, hex, origin_signature, origin_tree, parse_hex, tree_id,
 };
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -208,10 +208,10 @@ parent f71c95c548099388ca7f700262a1668730b0eb1f\n\
 author Test Author <author@example.com> 1700000000 +0000\n\
 committer Test Committer <committer@example.com> 1700000001 -0500\n\
 gpgsig -----BEGIN PGP SIGNATURE-----\n \n abcdef\n -----END PGP SIGNATURE-----\n\nroot commit\n";
-    let (signature, signed_data) = origin_signature(body).expect("a gpgsig header");
+    let (signature, signed_data) = origin_signature(GitHash::Sha1, body).expect("a gpgsig header");
     assert_eq!(
         signature,
-        b"-----BEGIN PGP SIGNATURE-----\n\nabcdef\n-----END PGP SIGNATURE-----"
+        b"-----BEGIN PGP SIGNATURE-----\n\nabcdef\n-----END PGP SIGNATURE-----\n"
     );
     assert_eq!(
         signed_data,
@@ -220,6 +220,44 @@ parent f71c95c548099388ca7f700262a1668730b0eb1f\n\
 author Test Author <author@example.com> 1700000000 +0000\n\
 committer Test Committer <committer@example.com> 1700000001 -0500\n\nroot commit\n"
     );
-    assert_eq!(origin_signature(ROOT_COMMIT_BODY_SHA1), None);
+    assert_eq!(origin_signature(GitHash::Sha1, ROOT_COMMIT_BODY_SHA1), None);
+    assert_eq!(origin_signature(GitHash::Sha256, body), None);
     assert!(origin_tree(b"no tree header\n").is_err());
+}
+
+#[test]
+fn origin_signature_reads_gpgsig_sha256_for_sha256() {
+    let body = b"tree 26b302c107f0bbf87ba998fb23d39934e449ce3c8fcb1b65edf1152e9956f09b\n\
+parent abed4001755127026c707cd389b88ce5c74a3b4013409988e02668dd5c91fe41\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\
+gpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n line2\n -----END SSH SIGNATURE-----\n\nsha256 commit\n";
+    let (signature, signed_data) =
+        origin_signature(GitHash::Sha256, body).expect("a gpgsig-sha256 header");
+    assert_eq!(
+        signature,
+        b"-----BEGIN SSH SIGNATURE-----\nline2\n-----END SSH SIGNATURE-----\n"
+    );
+    assert_eq!(
+        signed_data,
+        b"tree 26b302c107f0bbf87ba998fb23d39934e449ce3c8fcb1b65edf1152e9956f09b\n\
+parent abed4001755127026c707cd389b88ce5c74a3b4013409988e02668dd5c91fe41\n\
+author Test Author <author@example.com> 1700000000 +0000\n\
+committer Test Committer <committer@example.com> 1700000001 -0500\n\nsha256 commit\n"
+    );
+    assert_eq!(origin_signature(GitHash::Sha1, body), None);
+}
+
+#[test]
+fn hex_and_tree_header_are_strict() {
+    assert!(parse_hex(&"+0".repeat(20)).is_err());
+    assert!(parse_hex(&"A".repeat(40)).is_err());
+    let plus_tree = format!("tree {}", "+0".repeat(20));
+    assert!(origin_tree(plus_tree.as_bytes()).is_err());
+    let uppercase_tree = format!("tree {}", "A".repeat(40));
+    assert!(origin_tree(uppercase_tree.as_bytes()).is_err());
+    let later_tree = b"parent f71c95c548099388ca7f700262a1668730b0eb1f\n\
+tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nlate tree header\n";
+    assert!(origin_tree(later_tree).is_err());
+    assert!(origin_tree(ROOT_COMMIT_BODY_SHA1).is_ok());
 }

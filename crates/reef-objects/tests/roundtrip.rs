@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use common::{load_objects_json, object_corpus, objects_file};
 use reef_objects::id::{Kind, ObjectId};
 use reef_objects::object::{
-    Commit, EntryValue, FormatError, MAX_BLOB, MAX_OBJECT, Object, decode, kind_of,
+    Commit, EntryValue, FormatError, MAX_BLOB, MAX_OBJECT, Object, Person, decode, kind_of,
 };
 
 fn uvarint(mut value: u64, out: &mut Vec<u8>) {
@@ -437,47 +437,68 @@ fn non_canonical_is_refused() {
     );
 
     // Chunk lists: count 1, 0 or 1,025; level above 4; child size 0; sizes not summing; overflow.
-    assert!(
-        decode(&chunk_list_raw(
-            0,
-            5,
-            &[(ObjectId::from_bytes(&[1; 32]).unwrap(), 5)]
+    let one_entry = chunk_list_raw(0, 5, &[(ObjectId::from_bytes(&[1; 32]).unwrap(), 5)]);
+    assert!(matches!(
+        decode(&one_entry),
+        Err(FormatError::Invalid(
+            "a chunk list's count is outside 2..=1,024"
         ))
-        .is_err()
-    );
-    let mut zero_count = vec![0x02, 0, 1, 0];
-    assert!(decode(&zero_count).is_err());
-    zero_count = vec![0x02, 0, 1];
-    uvarint(1025, &mut zero_count);
-    assert!(decode(&zero_count).is_err());
+    ));
+    let zero_count = vec![0x02, 0, 1, 0];
+    assert!(matches!(
+        decode(&zero_count),
+        Err(FormatError::Invalid(
+            "a chunk list's count is outside 2..=1,024"
+        ))
+    ));
+    let too_many_children: Vec<(ObjectId, u64)> =
+        vec![(ObjectId::from_bytes(&[1; 32]).unwrap(), 1); 1_025];
+    let too_many = chunk_list_raw(0, 1_025, &too_many_children);
+    assert_eq!(too_many_children.len(), 1_025);
+    assert!(matches!(
+        decode(&too_many),
+        Err(FormatError::Invalid(
+            "a chunk list's count is outside 2..=1,024"
+        ))
+    ));
     let mut high_level = valid_list.clone();
     high_level[1] = 5;
-    assert!(decode(&high_level).is_err());
-    assert!(
-        decode(&chunk_list_raw(
-            0,
-            7,
-            &[
-                (ObjectId::from_bytes(&[1; 32]).unwrap(), 0),
-                (ObjectId::from_bytes(&[2; 32]).unwrap(), 7)
-            ]
-        ))
-        .is_err()
+    assert!(matches!(
+        decode(&high_level),
+        Err(FormatError::Invalid("a chunk list level is above 4"))
+    ));
+    let zero_child = chunk_list_raw(
+        0,
+        7,
+        &[
+            (ObjectId::from_bytes(&[1; 32]).unwrap(), 0),
+            (ObjectId::from_bytes(&[2; 32]).unwrap(), 7),
+        ],
     );
-    assert!(decode(&chunk_list_raw(0, 11, &children)).is_err());
-    assert!(
-        decode(&chunk_list_raw(
-            0,
-            0,
-            &[
-                (ObjectId::from_bytes(&[1; 32]).unwrap(), u64::MAX >> 1),
-                (ObjectId::from_bytes(&[2; 32]).unwrap(), u64::MAX >> 1),
-                (ObjectId::from_bytes(&[3; 32]).unwrap(), 1),
-                (ObjectId::from_bytes(&[4; 32]).unwrap(), 1),
-            ]
+    assert!(matches!(
+        decode(&zero_child),
+        Err(FormatError::Invalid("a chunk list child size is zero"))
+    ));
+    assert!(matches!(
+        decode(&chunk_list_raw(0, 11, &children)),
+        Err(FormatError::Invalid(
+            "chunk list sizes do not sum to total_size"
         ))
-        .is_err()
+    ));
+    let overflow = chunk_list_raw(
+        0,
+        0,
+        &[
+            (ObjectId::from_bytes(&[1; 32]).unwrap(), u64::MAX >> 1),
+            (ObjectId::from_bytes(&[2; 32]).unwrap(), u64::MAX >> 1),
+            (ObjectId::from_bytes(&[3; 32]).unwrap(), 1),
+            (ObjectId::from_bytes(&[4; 32]).unwrap(), 1),
+        ],
     );
+    assert!(matches!(
+        decode(&overflow),
+        Err(FormatError::Invalid("chunk list sizes overflow u64"))
+    ));
 
     // Length limits.
     let mut max_blob = vec![0x01];
@@ -511,7 +532,44 @@ fn non_canonical_is_refused() {
         b"e",
     );
     assert!(over.len() > MAX_OBJECT);
-    assert!(decode(&over).is_err());
+    assert!(matches!(
+        decode(&over),
+        Err(FormatError::Invalid("an object encoding exceeds 16 MiB"))
+    ));
+
+    // An encoding of exactly 16 MiB is accepted.
+    let encode_commit = |description: &str| -> Vec<u8> {
+        let person = Person {
+            name: "a",
+            email: "b",
+            millis: 0,
+            tz_minutes: 0,
+        };
+        let mut out = Vec::new();
+        Object::Commit(Commit {
+            parents: vec![ObjectId::from_bytes(&[1; 32]).unwrap()],
+            predecessors: vec![],
+            trees: vec![ObjectId::from_bytes(&[2; 32]).unwrap()],
+            labels: vec![],
+            change_id: [0x44; 16],
+            description,
+            author: person.clone(),
+            committer: person,
+            git_origin: &[],
+            signature: &[],
+        })
+        .encode(&mut out);
+        out
+    };
+    let base_len = encode_commit("").len();
+    let overhead = base_len - 1;
+    // The description's length takes a four-byte uvarint at this size.
+    let description_len = MAX_OBJECT - overhead - 4;
+    assert!((1 << 21..1 << 28).contains(&description_len));
+    let description = "x".repeat(description_len);
+    let exact = encode_commit(&description);
+    assert_eq!(exact.len(), MAX_OBJECT);
+    assert!(matches!(decode(&exact), Ok(Object::Commit(_))));
     assert!(decode(&[]).is_err());
     assert!(decode(&[0x00]).is_err());
     assert!(decode(&[0x06]).is_err());

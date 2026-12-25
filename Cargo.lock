@@ -3815,6 +3815,7 @@ dependencies = [
  "rand",
  "rand_chacha",
  "reef-error",
+ "reef-objects",
  "serde",
  "serde_json",
  "sha1dc",

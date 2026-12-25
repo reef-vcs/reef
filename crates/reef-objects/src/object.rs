@@ -94,7 +94,7 @@ pub enum EntryValue<'a> {
         /// The content's length in bytes.
         size: u64,
     },
-    /// A symlink: the id of the blob holding its target.
+    /// A symlink: the id of its symlink object (kind `0x03`), whose bytes are the target.
     Symlink(ObjectId),
     /// A subdirectory: the id of its tree.
     Tree(ObjectId),
@@ -203,7 +203,12 @@ pub fn kind_of(encoding: &[u8]) -> Result<Kind, FormatError> {
 
 impl Object<'_> {
     /// Appends the object's canonical encoding to `out`.
+    ///
+    /// Callers must build only valid values: `encode` cannot fail and writes the fields as
+    /// they are, while `decode` refuses an invalid encoding. Debug builds assert that the
+    /// appended bytes decode to an object.
     pub fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
         match self {
             Object::Blob(content) => {
                 out.push(Kind::Blob.byte());
@@ -284,11 +289,19 @@ impl Object<'_> {
                 put_lbytes(commit.signature, out);
             }
         }
+        debug_assert!(
+            decode(&out[start..]).is_ok(),
+            "an encoded object must decode; callers build only valid values"
+        );
     }
 
     /// The ids this object references (ADR 0128 decision 5): a commit's parents and trees, a
     /// tree's file, symlink and tree entries, and a chunk list's children. Predecessors and
     /// submodule ids are not references.
+    ///
+    /// A returned id can be [`ObjectId::ROOT_COMMIT`] (a root commit's parent) or
+    /// [`ObjectId::EMPTY_TREE`]; neither is stored or sent (ADR 0128 decision 5), so walks
+    /// must skip them.
     pub fn references(&self) -> impl Iterator<Item = ObjectId> + '_ {
         let mut ids = Vec::new();
         match self {
