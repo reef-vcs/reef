@@ -8,6 +8,8 @@
 //! The FUSE test runs wherever `fuse-overlayfs` is installed and prints
 //! `skipped: ...` elsewhere; the kernel test needs
 //! `--features privileged-tests`, run as root (CI's `overlayfs` job).
+//!
+//! Dropping a test daemon's temporary directory unmounts its workspaces (#690).
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -223,6 +225,47 @@ async fn survives_restart(kind: BackendKind) {
     handle.shutdown();
     handle.join().await.unwrap();
     drop(tmp);
+}
+
+async fn unmounts_when_the_test_daemon_goes(kind: BackendKind) {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |c| {
+        c.file.workspace.backend = BackendChoice::Named(kind);
+    })
+    .await;
+    let ws = create(&daemon, &repo).await;
+    assert!(is_mounted(Path::new(&ws.path)));
+    drop(daemon);
+    assert!(!is_mounted(Path::new(&ws.path)), "dropped daemon");
+
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |c| {
+        c.file.workspace.backend = BackendChoice::Named(kind);
+    })
+    .await;
+    let ws = create(&daemon, &repo).await;
+    assert!(is_mounted(Path::new(&ws.path)));
+    daemon.stop().await;
+    assert!(!is_mounted(Path::new(&ws.path)), "stopped daemon");
+
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |c| {
+        c.file.workspace.backend = BackendChoice::Named(kind);
+    })
+    .await;
+    let ws = create(&daemon, &repo).await;
+    assert!(is_mounted(Path::new(&ws.path)));
+    let stopped = daemon.stop_keeping().await;
+    assert!(is_mounted(Path::new(&ws.path)), "kept by stop_keeping");
+    drop(stopped);
+    assert!(!is_mounted(Path::new(&ws.path)), "dropped StoppedDaemon");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fuse_overlayfs_workspaces_are_unmounted_when_a_test_daemon_goes() {
+    if available(BackendKind::FuseOverlayfs) {
+        Box::pin(unmounts_when_the_test_daemon_goes(
+            BackendKind::FuseOverlayfs,
+        ))
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

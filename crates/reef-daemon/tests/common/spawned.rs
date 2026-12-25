@@ -15,6 +15,7 @@ use reef_api::v1::IfNotJj;
 use reef_daemon::client::Client;
 use reef_daemon::config::FileConfig;
 use reef_daemon::db::Db;
+use reef_daemon::testing::unmount_below;
 use reef_testing::synth::Preset;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -330,7 +331,6 @@ impl Drop for SpawnedDaemon {
     fn drop(&mut self) {
         self.kill();
         // A root the caller owns (a volume) is the caller's to unmount.
-        #[cfg(target_os = "linux")]
         if !self.respawned {
             unmount_below(&self.root, self.dirs.root.is_some());
         }
@@ -350,42 +350,6 @@ fn json_lines(file: &Path, pattern: &str) -> Vec<Value> {
 /// `id` as a nix pid.
 pub fn pid(id: u32) -> Pid {
     Pid::from_raw(i32::try_from(id).unwrap())
-}
-
-/// Unmounts everything under `path`, deepest first: the overlay workspaces
-/// and store bind mounts a killed daemon leaves behind (R1.18 found that a
-/// stopped daemon's directory cannot be removed otherwise).
-#[cfg(target_os = "linux")]
-pub fn unmount_under(path: &Path) {
-    unmount_below(path, true);
-}
-
-/// [`unmount_under`], leaving a mount at `path` itself unless `itself`.
-#[cfg(target_os = "linux")]
-fn unmount_below(path: &Path, itself: bool) {
-    let Ok(path) = std::fs::canonicalize(path) else {
-        return;
-    };
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
-    let mut under: Vec<(String, String)> = mounts
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ');
-            let (point, fstype) = (fields.nth(1)?, fields.next()?);
-            (Path::new(point).starts_with(&path) && (itself || Path::new(point) != path))
-                .then(|| (point.to_owned(), fstype.to_owned()))
-        })
-        .collect();
-    under.sort_by_key(|(point, _)| std::cmp::Reverse(point.len()));
-    for (point, fstype) in under {
-        let (program, args) = if fstype.starts_with("fuse") {
-            ("fusermount3", ["-uz", point.as_str()])
-        } else {
-            ("umount", ["-l", point.as_str()])
-        };
-        // Best effort: a failure leaves the directory for the OS to clean.
-        let _ = Command::new(program).args(args).output();
-    }
 }
 
 /// Kills a process on drop: the agents and their children the tests start.
