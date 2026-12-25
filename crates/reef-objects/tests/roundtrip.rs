@@ -490,6 +490,16 @@ fn non_canonical_is_refused() {
     assert!(decode(&max_symlink).is_ok());
     max_symlink.push(0);
     assert!(decode(&max_symlink).is_err());
+    // A hostile 16 MiB tree claiming a huge entry count is refused before any reservation.
+    let mut hostile_tree = vec![0x04];
+    uvarint(16_777_208, &mut hostile_tree);
+    hostile_tree.resize(MAX_OBJECT, 0);
+    assert!(matches!(
+        decode(&hostile_tree),
+        Err(FormatError::Invalid(
+            "tree entry count exceeds the encoding"
+        ))
+    ));
     let huge_description = vec![b'x'; MAX_OBJECT];
     let over = commit_raw(
         &[id_bytes(1)],

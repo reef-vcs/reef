@@ -491,13 +491,16 @@ fn decode_chunk_list(encoding: &[u8]) -> Result<Object<'_>, FormatError> {
 fn decode_tree(encoding: &[u8]) -> Result<Object<'_>, FormatError> {
     let mut r = Reader::new(encoding);
     let count = r.uvarint("the entry count")?;
-    if count > r.remaining() as u64 {
+    let count = usize::try_from(count)
+        .map_err(|_| FormatError::Invalid("tree entry count exceeds usize"))?;
+    // The smallest valid entry is 24 bytes: a one-byte name, a type byte, and a 20-byte
+    // submodule id with its length. Refusing before reserving keeps a hostile 16 MiB tree
+    // from asking for about 1.1 GiB.
+    if count > r.remaining() / 24 {
         return Err(FormatError::Invalid(
             "tree entry count exceeds the encoding",
         ));
     }
-    let count = usize::try_from(count)
-        .map_err(|_| FormatError::Invalid("tree entry count exceeds usize"))?;
     let mut entries = Vec::with_capacity(count);
     let mut previous: Option<&[u8]> = None;
     for _ in 0..count {

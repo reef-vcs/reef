@@ -178,6 +178,30 @@ fn ids_match_git() {
 }
 
 #[test]
+fn non_canonical_directory_mode_sorts_like_git() {
+    // git mktree of `a` (mode 40755, the empty tree) and `a.txt` (mode 100644, "hello\n").
+    let empty_tree = unhex("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    let hello = unhex("ce013625030ba8dba906f756967f9e9ca394464a");
+    let entries = [
+        GitEntry {
+            name: b"a",
+            mode: 0o40_755,
+            id: &empty_tree,
+        },
+        GitEntry {
+            name: b"a.txt",
+            mode: 0o100_644,
+            id: &hello,
+        },
+    ];
+    let id = tree_id(GitHash::Sha1, &entries).expect("tree id");
+    assert_eq!(hex(&id), "3435fbaec96bb7ef694c4fc1796a0cd25ab44d72");
+    let mut reversed = entries;
+    reversed.reverse();
+    assert_eq!(tree_id(GitHash::Sha1, &reversed).expect("tree id"), id);
+}
+
+#[test]
 fn origin_parses_the_tree_and_gpgsig_headers() {
     let body = b"tree 81b4bbd2786da91739f452417516181ba7a54e93\n\
 parent f71c95c548099388ca7f700262a1668730b0eb1f\n\

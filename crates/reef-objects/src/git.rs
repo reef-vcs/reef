@@ -263,7 +263,9 @@ pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, Tree
             )));
         }
         let mut key = entry.name.to_vec();
-        if entry.mode == 0o40_000 {
+        // Git treats every entry whose file type is a directory as a directory for sorting,
+        // not only the canonical mode (fsck's verify_ordered); a git_mode may be 0o40755.
+        if entry.mode & 0o170_000 == 0o040_000 {
             key.push(b'/');
         }
         ordered.push((key, entry));
