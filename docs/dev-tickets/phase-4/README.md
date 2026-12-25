@@ -49,7 +49,7 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 
 ## The order the foundation lands in
 
-Twelve pull requests, numbered as in the design's sketch so the arena record and the briefs agree. R4.01 is PRs 1 to 3; R4.03 is PRs 4 to 12. Each ends green and is useful alone.
+Twelve pull requests, numbered as in the design record so the arena record and the briefs agree; the crates and signatures they build are in the [sketch](sketch.md). R4.01 is PRs 1 to 3; R4.03 is PRs 4 to 12. Each ends green and is useful alone.
 
 | PR | Ticket | What | Waits for |
 | --- | --- | --- | --- |
@@ -66,18 +66,41 @@ Twelve pull requests, numbered as in the design's sketch so the arena record and
 | 11 | R4.03 | Clone, the follower, `StoreSource`, `reef repo store-reset` | 10 |
 | 12 | R4.03 | `reef repo migrate --store`, `reef fsck`, the end-to-end test | 9, 11 |
 
-So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → 10 → 11, meeting at 12. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11) takes the next.
+So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → 10 → 11, meeting at 12. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11, 12) takes the next.
 
 ## Departures from dev-phases.md
 
-These were decided while writing the briefs (2026-12-24), from ADRs 0127 and 0128. `dev-phases.md` was edited to match in the same change.
+These were decided while writing the briefs (2026-12-24), from ADRs 0127 and 0128. `dev-phases.md` was edited to match in the same change, including R4.09's row below.
 
 - **R4.01's store package only synchronizes; landing, lifecycle, jobs and artifacts stay in `reef.api.v1`, which gains two fields and one RPC.** "Protobuf services for objects, changes, evidence, subscriptions, and landing" is a new package, `reef.store.v1`, of 13 RPCs in five services (repositories, objects, refs, attestations, the store's log), with its own `STORE_REVISION`; changes and bookmarks move as refs, evidence, provenance and certificates as attestations with their signatures intact, and subscriptions over a linear store log (ADR 0127 decisions 1 to 13). Landing on a store is `reef.api.v1`'s `LandingService`, which a store serves; restating it in the store package would make two schemas for one call. `reef.api.v1` gains `LandChangeRequest.request_id`, `Landing.receipt` and `RepositoryService.ResetStorePosition` at API revision 79 (decisions 13 and 14). R4.01 also adds a fifth predicate type, `urn:reef-vcs:witness:v1`, so "when a trusted clock first saw it" crosses machines (decision 11, amending ADR 0055 and 0057), and so it builds on R3.01 and R3.03 as well as R2.01. "Documented" is `docs/store-protocol.md`, written for R6.02, and an in-memory reference server with a conformance suite that R6.04 grows (decision 16).
 - **R4.03's repositories opt in by clone or migration, migration keeps the operation log, and evidence, provenance and jobs gain Reef digest keys.** "Repositories that opt in or that are created against a store" are `reef repo migrate` and `reef repo clone`, both ADMIN; nothing in `reef.toml` selects a backend (ADR 0128 decision 12). "Rewrites commit identities once and records the mapping": every commit the operation log reaches is converted and every operation rewritten, so undo and replay cross it; the mapping is the git commit's raw body in each converted commit (`git_origin`) and an index of pairings this machine checked (`git_map`), apart from unchecked claims (`git_claims`) (decisions 14 and 15). New evidence names `reefTree` and new provenance `reefCommit`, old evidence counts through a checked pairing, and a job on a Reef-backend repository needs executor protocol 2 (decision 16, amending ADR 0055, 0058 and 0059). Local backup copies the index and packs (decision 11, amending ADR 0020). A Reef-backend repository has no git object store: publishing, fetching from git and pushing landed history answer `NO_GIT_BACKEND` until R4.14 to R4.16 (decision 17). R4.03 ships the first fetch on a miss (`StoreSource`) and `reef fsck`.
 - **R4.04 replaces the fetch policy behind R4.03's `ObjectSource`; commits are never lazy, and only objects the store holds are evicted.** "Fetches trees on demand and blobs on first read" already happens in R4.03, one `FetchObjects` per miss. R4.04 adds coalescing, tree closures on checkout, read-ahead, an access table and eviction, and keeps one rule: only a cache row with `on_store` set may be evicted. Commits are always fetched whole, because jj's index reads every commit a view reaches; shallow history is not supported (ADR 0128 decision 13). R4.04 also decides whether checking a git-id claim on a lazy clone, which can fetch one snapshot's files, needs consent or a bound (ADR 0128, open questions).
 - **R4.11 serves `reef.api.v1`'s landing calls on the store and writes the landed commit with jj-lib over `ReefBackend`.** The calls it needs are listed in ADR 0127 decision 14, with the request id and the receipt R4.01 added; the receipt's predicate and which bookmarks are protected are R4.11's. Until R4.09 lets a repository pin a daemon's authority, the store's gate counts no daemon's witness, so evidence must reach the store within its session key's life or be produced on the store (decision 17).
+- **R4.09 pins whose witnesses count.** A daemon counts only its own authority's witnesses until a repository can pin other authorities and stores; R4.09 adds that pinning, under ADR 0127 decision 11's rule, and decides who may add a witness to an attestation that already exists (0127, open questions).
 - **R4.18's restore raises the store's epoch.** A daemon that sees a higher epoch, or a lower sequence in the same epoch, imports nothing and stops following that store until an operator runs `reef repo store-reset` (ADR 0127 decision 13). The store's signing key, which R4.18 already backs up for landing receipts, also signs witnesses (decision 11).
 
 ## Seams later rows inherit
 
 Not scope changes, but fixed by the foundation, so each later brief starts from them: R4.02 implements five services and chooses nothing about the wire (ADR 0127, Consequences); R4.08's ephemeral journal starts from opaque per-daemon operation blobs that the restoring client verifies itself (0127 decision 17); R4.09 replaces `ScopeAuthorizer` behind `reef_api::store::auth` and decides who may add a witness later; R4.12 is a store acting as a client of another with the same RPCs; R4.14's import is the migrator's converter fed by gitoxide, R4.15 derives change ids from `git_origin`, and R4.16 exports `git_origin` verbatim only for a pairing in `git_map` (0128 decision 17). Each ADR's "Open questions" names the ticket that owns it.
+
+## Acceptance checklist
+
+ADR 0127 and ADR 0128 are `proposed`. The pull request that accepts them also adds the back-references this repository keeps for an amendment (as for 0029 and 0090): an `Amended by` line in each amended record's header, and `accepted (amended by …)` in the [ADR index](../../adr/README.md). Thirteen accepted records are amended, 0055 by both:
+
+| ADR | Amended by | What |
+| --- | --- | --- |
+| [0003](../../adr/0003-sqlite-for-daemon-metadata.md) | 0128 | a second SQLite file, the object index, inside the repository |
+| [0011](../../adr/0011-hash-and-object-backend-by-phase.md) | 0128 | fills in phase four |
+| [0020](../../adr/0020-local-backup-format.md) | 0128 | what a backup copies for a Reef-backend repository |
+| [0024](../../adr/0024-repository-onboarding.md) | 0128 | a repository may be created with no git repository |
+| [0029](../../adr/0029-daemon-api-v1.md) | 0127 | a second package with its own revision; `bytes` ids in one service; `request_id` and `receipt` |
+| [0036](../../adr/0036-operation-log-subscriptions.md) | 0127 | on a store a position is a sequence |
+| [0038](../../adr/0038-subscription-broker.md) | 0127 | on a store a position is a sequence |
+| [0055](../../adr/0055-evidence-object-format.md) | 0127, 0128 | the witness predicate; the `reefTree` key |
+| [0057](../../adr/0057-operator-identities-and-session-keys.md) | 0127 | the authority key signs witnesses; a row is judged at its witness time |
+| [0058](../../adr/0058-provenance-records.md) | 0128 | the `reefCommit` key |
+| [0059](../../adr/0059-executor-protocol.md) | 0128 | executor protocol 2 |
+| [0063](../../adr/0063-change-lifecycle.md) | 0127 | the store's record wins for a change with a ref on it |
+| [0064](../../adr/0064-landing-service-local.md) | 0127 | a landing request is deduplicated by its request id |
+
+None of them is edited before then.
