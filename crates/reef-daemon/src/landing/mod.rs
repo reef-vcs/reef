@@ -1773,11 +1773,13 @@ pub async fn land_change(
     let judged = tokio::spawn(
         async move {
             // A remote request's token slot stays held until its judged
-            // landing work ends (#614), and so does the request id's lock
-            // until the judged task writes the row or fails (R4.01 review
-            // B1).
+            // landing work ends (#614). The request id's lock is handed back
+            // with the result: a live caller keeps it through its wait for
+            // the landing (the whole call, ADR 0127 decision 14), and when
+            // the caller is gone the join's result is dropped, so the task
+            // itself drops the lock after writing the row (R4.01 review B1
+            // and B2).
             let _slot = slot;
-            let _request_lock = request_lock;
             let outcome = match decide(&task_state, &request).await? {
                 Gate::Queued(outcome) => {
                     if let Some(row) = &record {
@@ -1798,7 +1800,9 @@ pub async fn land_change(
                     // The status may predate evidence that meets what it
                     // waits for (#467), so the gate judges now; a refusal
                     // still waits for the jobs and records nothing.
-                    Some(status) if judgment.refuses() => return Ok(Err(Box::new(status))),
+                    Some(status) if judgment.refuses() => {
+                        return Ok((Err(Box::new(status)), request_lock));
+                    }
                     _ => write(&task_state, request, *judgment, record.as_ref()).await?,
                 },
             };
@@ -1810,12 +1814,15 @@ pub async fn land_change(
             {
                 worker::wake(&task_state, outcome.landing.row.repo_id);
             }
-            Ok::<_, LandingError>(Ok(outcome))
+            Ok::<_, LandingError>((Ok(outcome), request_lock))
         }
         .instrument_with(span),
     )
     .await
     .map_err(|_| LandingError::Thread(RepoThreadError::Panicked { id: repo }))??;
+    let (judged, request_lock) = judged;
+    // Held through `wait_for` and dropped only when this call returns.
+    let _request_lock = request_lock;
     let mut outcome = match judged {
         Ok(outcome) => outcome,
         Err(status) => {
