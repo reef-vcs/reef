@@ -8,8 +8,7 @@ A client of the daemon like `reef-vcs`: it reaches the daemon only through `reef
 | --- | --- |
 | `config` | `executor.toml` and `reef-checks.toml`, parsed strictly; checks, targets as argv data |
 | `declare` | each requested pair matched to checks, the executor's first |
-| `githash` | git blob and tree ids with collision-detecting SHA-1, from entries or from a directory |
-| `materialize` | the tree through `FileService`, a verified blob cache, the layout, and the three checks |
+| `materialize` | the tree through `FileService`, a verified blob cache, the layout, and the three checks; git object ids come from `reef-objects`'s `git` module |
 | `sandbox` | `Policy` and `Backend`: Seatbelt profiles, bubblewrap arguments, or none; no job knowledge, so `reef ws run --sandbox` (#62) can use it |
 | `run` | one check as a process: its session, its capped log, `wait4`'s CPU time, kills and the sweep |
 | `result` | exit statuses to results, summaries and finer objects, annotations |

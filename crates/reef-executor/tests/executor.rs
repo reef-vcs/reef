@@ -339,8 +339,9 @@ async fn materialize_checks_the_tree() {
     assert_eq!(*counted.lock().unwrap(), 1);
 
     // A cache file changed after it was verified: the disk check fails.
-    let blob_id = reef_executor::githash::blob_id(b"changed\n").unwrap();
-    let hex = reef_executor::githash::hex(&blob_id);
+    let blob_id =
+        reef_objects::git::blob_id(reef_objects::git::GitHash::Sha1, &b"changed\n"[..]).unwrap();
+    let hex = reef_objects::git::hex(&blob_id);
     let cached = work.path().join("blobs").join(&hex[..2]).join(&hex[2..]);
     std::fs::write(&cached, b"tampered\n").unwrap();
     let error = materialize::materialize(

@@ -69,7 +69,7 @@ impl Mark {
 
     /// A mark for every check of the executor whose work directory is
     /// `work`: `dev.reef.work.<the first 16 hex digits of SHA-1 of its real
-    /// path>` (`sha1dc`, as `githash.rs` uses it).
+    /// path>` (`sha1dc`, as `reef_objects::git` uses it).
     pub fn for_work_dir(work: &Path) -> Mark {
         let real = real_path(work);
         let mut hasher = sha1dc::Hasher::default();

@@ -97,13 +97,30 @@ impl<F, E> FileWriter<F, E> {
 }
 pub fn file_id(content: impl std::io::Read) -> std::io::Result<(ObjectId, u64)>; // executor, fsck
 
-// git.rs (feature "git") — moved from reef-executor/src/githash.rs, generalized over the hash kind
+// git.rs (feature "git") — moved from reef-executor/src/githash.rs, generalized over the hash kind.
+// tree_id and commit_id are fallible as in githash.rs: a detected SHA-1 collision is an error,
+// never a digest (brief decision 2; the sketch's first draft dropped the error).
 pub enum GitHash { Sha1, Sha256 }
-pub fn blob_id(kind: GitHash, content: impl std::io::Read) -> std::io::Result<Vec<u8>>;
-pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Vec<u8>;       // git order and modes
-pub fn commit_id(kind: GitHash, git_origin: &[u8]) -> Vec<u8>;
+pub type ObjectId = Vec<u8>;                    // 20 bytes for SHA-1, 32 for SHA-256
+pub enum Mode { File, Executable, Symlink, Submodule }
+pub enum TreeError { BadPath(String), Clash(String), Collision(String), BadId(String) } // + Classify
+impl GitHash { pub fn id_len(self) -> usize; pub fn parse_hex(self, text: &str) -> Result<ObjectId, TreeError>; }
+pub fn hex(id: &[u8]) -> String;
+pub fn parse_hex(text: &str) -> Result<ObjectId, TreeError>;             // 40 hex, SHA-1
+pub fn blob_id(kind: GitHash, content: impl std::io::Read) -> std::io::Result<ObjectId>;
+pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, TreeError>; // git order and modes
+pub fn commit_id(kind: GitHash, git_origin: &[u8]) -> Result<ObjectId, TreeError>;
 pub fn origin_tree(git_origin: &[u8]) -> Result<Vec<u8>, FormatError>;    // the `tree` header
-pub fn origin_signature(git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>; // (sig, data without gpgsig)
+pub fn origin_signature(kind: GitHash, git_origin: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>; // (sig with line ends, data without gpgsig/gpgsig-sha256)
+// The streaming helpers the executor uses, kept from githash.rs:
+pub struct GitEntry<'a> { pub name: &'a [u8], pub mode: u32, pub id: &'a [u8] }
+pub struct BlobHasher;
+impl BlobHasher { pub fn new(kind: GitHash, size: u64) -> Self; pub fn update(&mut self, bytes: &[u8]); pub fn finish(self, what: &str) -> Result<ObjectId, TreeError>; }
+pub fn file_blob_id(kind: GitHash, path: &Path) -> std::io::Result<Result<ObjectId, TreeError>>;
+pub struct TreeBuilder;
+impl TreeBuilder { pub fn new(kind: GitHash) -> Self; pub fn add(&mut self, path: &str, mode: Mode, id: ObjectId) -> Result<(), TreeError>; pub fn finish(&self) -> Result<ObjectId, TreeError>; }
+pub fn disk_tree_id(kind: GitHash, root: &Path, submodules: &[(String, ObjectId)]) -> std::io::Result<Result<ObjectId, TreeError>>;
+pub fn components(path: &str) -> Result<Vec<&str>, TreeError>;
 ```
 
 ## `reef-pack`

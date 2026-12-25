@@ -22,6 +22,7 @@ reef-api.workspace = true
 reef-client.workspace = true
 reef-error.workspace = true
 reef-evidence.workspace = true
+reef-objects = { workspace = true, features = ["git"] }
 prost-types.workspace = true     # google.protobuf.Duration in the claim
 tokio = { workspace = true, features = ["process"] }
 futures.workspace = true         # blobs fetched eight at a time
@@ -34,7 +35,7 @@ humantime-serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 etcetera.workspace = true        # the platform cache directory
-sha1dc.workspace = true          # git object ids, with collision detection
+sha1dc.workspace = true          # the sandbox probe hashes a path (git object ids live in reef-objects)
 globset.workspace = true         # check targets
 regex.workspace = true           # the executor's target pattern
 zeroize.workspace = true         # the remote token read from a file

@@ -7,7 +7,7 @@
 //!    `executor`;
 //! 2. reads the job's tree through `FileService` into a private directory,
 //!    and checks the listing, every blob and the laid-out disk against git
-//!    object ids ([`materialize`], [`githash`]);
+//!    object ids ([`materialize`], `reef_objects::git`);
 //! 3. matches each requested kind and target to a declared check, from the
 //!    executor's own `executor.toml` or the tree's `reef-checks.toml`
 //!    ([`config`], [`declare`]);
@@ -26,7 +26,6 @@ pub mod behavior;
 pub mod config;
 pub mod declare;
 mod error;
-pub mod githash;
 pub mod job;
 pub mod junit;
 pub mod materialize;

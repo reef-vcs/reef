@@ -3764,6 +3764,7 @@ dependencies = [
  "reef-daemon",
  "reef-error",
  "reef-evidence",
+ "reef-objects",
  "reef-testing",
  "regex",
  "schemars",
@@ -3804,6 +3805,23 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "watchman_client",
+]
+
+[[package]]
+name = "reef-objects"
+version = "0.5.1"
+dependencies = [
+ "blake3",
+ "rand",
+ "rand_chacha",
+ "reef-error",
+ "reef-objects",
+ "serde",
+ "serde_json",
+ "sha1dc",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

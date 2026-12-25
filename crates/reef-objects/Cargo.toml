@@ -1,0 +1,46 @@
+[package]
+name = "reef-objects"
+description = "Reef's object format (ADR 0128): canonical encodings, BLAKE3 identities, the FastCDC chunker and its gear table, and git id recomputation. Reef is version control for fleets of coding agents."
+readme = "README.md"
+keywords = ["vcs", "version-control", "agents", "objects"]
+categories = ["development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = []
+# Git object id recomputation (`reef_objects::git`): collision-detecting SHA-1 and SHA-256.
+git = ["dep:sha1dc", "dep:sha2"]
+
+# The executor and the store read and write objects without jj-lib, tokio, gRPC, protobuf or
+# SQLite; `reef-testing`'s crate_graph test keeps it that way (ADR 0128 decision 1).
+[dependencies]
+blake3.workspace = true
+reef-error.workspace = true
+thiserror.workspace = true
+sha1dc = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Turns the `git` feature on for this crate's own test builds, so `cargo nextest run -p reef-objects`
+# runs the git tests by default; the executor turns it on as a normal dependency.
+reef-objects = { path = ".", features = ["git"] }
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[build-dependencies]
+blake3.workspace = true
