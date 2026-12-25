@@ -174,7 +174,7 @@ Benchmarks, what they measure, and their baseline numbers are in [docs/benchmark
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, workflow, and the DCO sign-off every commit needs. Open work is Phase 4's rows in [docs/dev-phases.md](docs/dev-phases.md#phase-4-shared-lazy-object-store), whose briefs are not written yet, and Phase 3's follow-ups, the issues labeled [`phase-3`](https://github.com/reef-vcs/reef/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-3).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, workflow, and the DCO sign-off every commit needs. Open work is Phase 4's rows in [docs/dev-phases.md](docs/dev-phases.md#phase-4-shared-lazy-object-store); the foundation's briefs, R4.01 and R4.03, are in [docs/dev-tickets/phase-4/](docs/dev-tickets/phase-4/README.md), and Phase 3's follow-ups are the issues labeled [`phase-3`](https://github.com/reef-vcs/reef/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-3).
 
 ## License
 
