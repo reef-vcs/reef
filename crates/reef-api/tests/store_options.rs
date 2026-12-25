@@ -3,11 +3,9 @@
 //! `idempotency_level` of `NO_SIDE_EFFECTS` or `IDEMPOTENT` (ADR 0127
 //! decision 4), and names every offending method.
 
-use prost_reflect::DescriptorPool;
-
 include!("../build_support.rs");
 
-fn fixture() -> DescriptorPool {
+fn fixture() -> prost_reflect::DescriptorPool {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixtures = root.join("tests/fixtures");
     let mut compiler = protox::Compiler::new([root.join("proto"), fixtures]).unwrap();

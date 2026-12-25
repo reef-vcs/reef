@@ -1,0 +1,157 @@
+// Evidence, provenance and certificates as attestations (R4.01, ADR 0127
+// decision 11). An attestation is a DSSE envelope's canonical bytes by value,
+// with the key that verifies it and who witnessed it: nothing is re-signed,
+// re-encoded or summarized, so its SHA-256 id and signature are the same on
+// every store. The store checks each with `reef-evidence` and decides no
+// trust. An attestation records no store operation; the subscription reports
+// its sequence instead. Artifact bytes stay `reef.api.v1.ArtifactService`.
+syntax = "proto3";
+
+package reef.store.v1;
+
+import "google/protobuf/timestamp.proto";
+import "reef/api/v1/options.proto";
+
+// Store and list attestations: evidence, provenance, certificates and their
+// witnesses.
+service AttestationService {
+  // Stores attestations, all or nothing, optionally linking them to change
+  // ids. The store checks each envelope, key, signature, payload,
+  // certificate and witness as ADR 0055 decision 7 defines "valid", stamps
+  // its own receipt time `added_at` and a per-repository sequence, and
+  // decides no trust. An attestation sent again with a witness the store did
+  // not hold gains it and gets a new sequence. Idempotent by content
+  // address: IDEMPOTENT.
+  //
+  // Limits: 1 to 50 `attestations`; at most 3,145,728 bytes of their bytes
+  // fields together; an envelope at most 65,536 bytes; a witness envelope
+  // at most 4,096 bytes; up to 4 witnesses in a response and at most 16
+  // stored per attestation.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // with reason BATCH_TOO_LARGE for more than 50 attestations or more than
+  // 3 MiB of bytes fields, or with reason ATTESTATION_INVALID (metadata
+  // `index`, `witness` and `why`) for an invalid attestation or witness,
+  // including a 17th witness (`why` `witnesses`), which refuses the whole
+  // call.
+  rpc PutAttestations(PutAttestationsRequest) returns (PutAttestationsResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // Lists attestations in sequence order, filtered by subject digest,
+  // predicate type, change ids and ids after `after_sequence`; this is how a
+  // daemon fetches others' evidence and how a tracking store replicates all
+  // of it. Idempotent: NO_SIDE_EFFECTS.
+  //
+  // Limits: `page_size` 0 means 100, more than 1,000 means 1,000; a page is
+  // also cut at 3,145,728 bytes. A response carries at most 4 witnesses per
+  // attestation: those whose key ids `witness_key_ids` names, then the
+  // earliest stored.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // with reason INVALID_PAGE_TOKEN for a token that does not decode or was
+  // issued for other filters; INVALID_ARGUMENT for a negative `page_size`.
+  rpc ListAttestations(ListAttestationsRequest) returns (ListAttestationsResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// A witness statement: when a trusted clock first saw an attestation.
+message Witness {
+  // The `urn:reef-vcs:witness:v1` predicate's canonical DSSE envelope, at
+  // most 4,096 bytes.
+  bytes envelope = 1;
+  // DER SubjectPublicKeyInfo of its signer.
+  bytes public_key = 2;
+}
+
+// An attestation by value: its envelope, what verifies it and who witnessed
+// it.
+message Attestation {
+  // ADR 0055's canonical DSSE envelope, at most 65,536 bytes.
+  bytes envelope = 1;
+  // DER SubjectPublicKeyInfo of the signer.
+  bytes public_key = 2;
+  // A canonical envelope binding the key; empty when the key is uncertified.
+  bytes certificate = 3;
+  // DER SubjectPublicKeyInfo of the certificate's signer.
+  bytes issuer_public_key = 4;
+  // At most 4 in a response: `witness_key_ids`' first, then the earliest
+  // stored.
+  repeated Witness witnesses = 5;
+}
+
+// An attestation as a store holds it.
+message StoredAttestation {
+  // The attestation.
+  Attestation attestation = 1;
+  // SHA-256 hex of the envelope; a client recomputes it and ignores this
+  // when they differ.
+  string id = 2;
+  // The store's sequence for it; new when the attestation gains a witness.
+  uint64 sequence = 3;
+  // The store's receipt time.
+  google.protobuf.Timestamp added_at = 4;
+  // The change ids it is linked to.
+  repeated string change_ids = 5;
+}
+
+// One subject digest filter.
+message SubjectDigest {
+  // The key: `gitTree`, `reefTree`, `gitCommit`, `reefCommit` or `sha256`.
+  string key = 1;
+  // The digest in lowercase hex.
+  string hex = 2;
+}
+
+// Put a batch of attestations.
+message PutAttestationsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // 1 to 50 attestations; at most 3,145,728 bytes of their bytes fields
+  // together.
+  repeated Attestation attestations = 2;
+  // Links for every attestation in the call.
+  repeated string change_ids = 3;
+}
+
+// The stored attestations, in request order. An existing one keeps its
+// sequence unless it gains a witness.
+message PutAttestationsResponse {
+  // One per attestation of the request, in order.
+  repeated StoredAttestation stored = 1;
+}
+
+// Filter a page of attestations.
+message ListAttestationsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // Only attestations with a matching subject digest; empty for all.
+  repeated SubjectDigest subjects = 2;
+  // Only attestations of these predicate types; empty for all.
+  repeated string predicate_types = 3;
+  // Only attestations linked to these change ids; empty for all.
+  repeated string change_ids = 4;
+  // Only attestations with these ids; empty for all.
+  repeated string ids = 5;
+  // Only attestations with a sequence after this; 0 from the first.
+  uint64 after_sequence = 6;
+  // At most this many attestations per page: 0 means 100, more than 1,000
+  // means 1,000; a page is also cut at 3,145,728 bytes.
+  int32 page_size = 7;
+  // A previous response's `next_page_token`; empty for the first page.
+  string page_token = 8;
+  // Witnesses under these key ids are returned first in each response
+  // attestation, at most 4.
+  repeated string witness_key_ids = 9;
+}
+
+// A page of attestations.
+message ListAttestationsResponse {
+  // The attestations, in sequence order.
+  repeated StoredAttestation attestations = 1;
+  // The next page's token; empty on the last page.
+  string next_page_token = 2;
+}

@@ -35,6 +35,20 @@ service RepositoryService {
   rpc ForgetRepository(ForgetRepositoryRequest) returns (ForgetRepositoryResponse) {
     option (reef.api.v1.access) = ACCESS_ADMIN;
   }
+  // Resets a repository's position for a store remote (ADR 0127 decision
+  // 13): calls the store's ListRefs, accepts its `epoch` and
+  // `head_sequence` as the new baseline, sets `applied_sequence` to the
+  // `head_sequence` and `attestation_sequence` to 0, and pushes again every
+  // local bookmark or change ref the store no longer has. ADMIN, socket
+  // only. It answers UNIMPLEMENTED, reason NOT_IMPLEMENTED, until R4.03's
+  // PR 11 implements it.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; FAILED_PRECONDITION
+  // with reason NOT_FOLLOWING_A_STORE when the repository has no
+  // `store_remotes` row of that name.
+  rpc ResetStorePosition(ResetStorePositionRequest) returns (ResetStorePositionResponse) {
+    option (reef.api.v1.access) = ACCESS_ADMIN;
+  }
 }
 
 // A registered repository.
@@ -121,4 +135,22 @@ message ForgetRepositoryRequest {
 message ForgetRepositoryResponse {
   // The repository forgotten.
   Repository repository = 1;
+}
+
+// Reset a repository's position for a store remote.
+message ResetStorePositionRequest {
+  // The repository, by id or path, as every reef.api.v1 request.
+  string repo = 1;
+  // The `store_remotes` name; empty for "origin".
+  string remote = 2;
+}
+
+// The new baseline accepted from the store.
+message ResetStorePositionResponse {
+  // The store's epoch, accepted as the new baseline.
+  uint64 epoch = 1;
+  // `applied_sequence` is set to it.
+  uint64 head_sequence = 2;
+  // The bookmarks and change ids pushed again, as given to `UpdateRefs`.
+  repeated string repushed_refs = 3;
 }

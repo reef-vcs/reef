@@ -1,0 +1,264 @@
+// Moving objects between a daemon and a store (R4.01, ADR 0127 decisions 6 to
+// 8 and 12). Objects travel as their canonical encoding (ADR 0128 decision
+// 2), never compressed inside the message; the receiver computes every id,
+// so no whole object travels beside one. An object over 1 MiB travels as
+// parts, each naming its id, total size and offset only so the receiver can
+// reassemble it. Ids in this service are 32 raw bytes, not hex; every other
+// id in the package is lowercase hex.
+//
+// gRPC compression `zstd` is offered on this service; the 4 MiB message limit
+// applies to the decompressed message.
+syntax = "proto3";
+
+package reef.store.v1;
+
+import "google/protobuf/timestamp.proto";
+import "reef/api/v1/options.proto";
+
+// Object upload and download: check, put, and the two download streams.
+service ObjectService {
+  // Reports each object's state, in request order: it is the have/want
+  // negotiation, and a client asks about its roots first and stops
+  // descending at every COMPLETE answer.
+  //
+  // Limits: at most 10,000 ids (`max_check_ids`), each 32 bytes. Object
+  // existence is per repository. Idempotent: IDEMPOTENT.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // for more than 10,000 ids or an id that is not 32 bytes.
+  rpc CheckObjects(CheckObjectsRequest) returns (CheckObjectsResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // Uploads whole objects of at most 1 MiB in `objects`, and parts of larger
+  // objects in `parts`. The store verifies the hash and decodes every object
+  // before storing it.
+  //
+  // Limits: at most 4,096 entries and 3,145,728 bytes of object bytes
+  // together (`BATCH_TOO_LARGE` otherwise); each whole object at most
+  // 1,048,576 bytes and each part's `data` at most 1,048,576 bytes; each
+  // object's total size at most 16,777,216 bytes. The received bytes of a
+  // partial object belong to the caller's token in that repository. A part
+  // that does not start at the caller's `received` is ignored and the
+  // result's `received` says where to resume; an empty part at offset 0 is
+  // a probe. A client uploads children before parents and makes at most 8
+  // calls at once. Idempotent: IDEMPOTENT.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // with reason BATCH_TOO_LARGE, OBJECT_TOO_LARGE, or OBJECT_INVALID
+  // (metadata `index` or `id`, and `why`) for bytes that do not hash or
+  // decode, which refuses the whole call.
+  rpc PutObjects(PutObjectsRequest) returns (PutObjectsResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // Streams objects: with CLOSURE_UNSPECIFIED exactly the named ids; with
+  // CLOSURE_TREES each id is a root tree and the stream carries every tree
+  // under it; with CLOSURE_FILES also every chunk list, blob and symlink.
+  // `path_prefixes` limit a closure to those repository paths and their
+  // ancestors' trees; `have_ids` are root trees the client holds with the
+  // same closure. The walk is depth first, a tree before its children,
+  // entries in tree order.
+  //
+  // Limits: at most 10,000 ids and at most 16 `have_ids`. A frame carries
+  // whole objects of at most 1 MiB each, at most 3,145,728 bytes of them,
+  // with `complete` for each; or parts of one larger object in offset order,
+  // and nothing else, filling consecutive frames. A frame also carries
+  // `missing_ids` and an opaque `resume_token`; the same request with the
+  // token continues after the last frame received (a cut-off object's parts
+  // are sent again whole). Idempotent: NO_SIDE_EFFECTS.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // with reason INVALID_RESUME_TOKEN for a token the store cannot use, after
+  // which the client asks again for what it still lacks; INVALID_ARGUMENT
+  // for more than 10,000 ids or more than 16 `have_ids`.
+  rpc FetchObjects(FetchObjectsRequest) returns (stream FetchObjectsResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Streams every commit that is an ancestor of a want and not of a have,
+  // parents first, ordered by (generation, id), where generation is the
+  // longest path from the root. A have is a commit whose whole ancestry the
+  // client holds; a have the store does not know is ignored and reported.
+  // Commits are fetched whole because jj's index reads every commit a view
+  // reaches (ADR 0128 decision 13).
+  //
+  // Limits: at most 1,024 `want_ids` and 1,024 `have_ids`. A frame carries
+  // whole commits of at most 1 MiB each, at most 3,145,728 bytes together,
+  // with `complete` for each; or parts of one larger commit. Idempotent:
+  // NO_SIDE_EFFECTS.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // with reason INVALID_RESUME_TOKEN for a token the store cannot use;
+  // INVALID_ARGUMENT for more than 1,024 wants or haves.
+  rpc FetchCommits(FetchCommitsRequest) returns (stream FetchCommitsResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// What a store holds of an object.
+enum ObjectState {
+  // Never sent.
+  OBJECT_STATE_UNSPECIFIED = 0;
+  // The store does not hold the object.
+  OBJECT_STATE_MISSING = 1;
+  // The store holds the object; something it references may be missing.
+  OBJECT_STATE_PRESENT = 2;
+  // The store holds the object and everything reachable from it along ADR
+  // 0128 decision 5's references, with each reference's kind and recorded
+  // size checked.
+  OBJECT_STATE_COMPLETE = 3;
+}
+
+// Bytes [offset, offset + len(data)) of an encoding of `size` bytes, over
+// 1 MiB, whose id is `id`. `offset` is a multiple of 1,048,576; `data` is
+// 1,048,576 bytes except in the part that ends at `size`.
+message ObjectPart {
+  // The object's id: 32 raw bytes.
+  bytes id = 1;
+  // The object's total size in bytes: 1,048,577 to 16,777,216.
+  uint64 size = 2;
+  // The first byte's offset in the encoding; a multiple of 1,048,576.
+  uint64 offset = 3;
+  // The bytes of this part: 1,048,576 bytes, except in the last part.
+  bytes data = 4;
+  // Responses only: whether the store holds the assembled object COMPLETE.
+  bool complete = 5;
+}
+
+// What the store holds of one partial upload.
+message PartResult {
+  // The object's id: 32 raw bytes.
+  bytes id = 1;
+  // How many bytes of the object the store now holds for the caller.
+  uint64 received = 2;
+  // Set once `received == size`: the assembled object's state.
+  ObjectState state = 3;
+}
+
+// Ask what the store holds of some objects.
+message CheckObjectsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // At most 10,000 ids, each 32 raw bytes.
+  repeated bytes ids = 2;
+}
+
+// The state of each object asked about, and the retention time.
+message CheckObjectsResponse {
+  // One state per id, in request order.
+  repeated ObjectState states = 1;
+  // The store will not collect any object it reported present before this
+  // time, at least 24 hours ahead.
+  google.protobuf.Timestamp retained_until = 2;
+}
+
+// Put whole objects and the parts of larger ones.
+message PutObjectsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // Whole canonical encodings, each at most 1,048,576 bytes; at most 4,096
+  // entries with `parts` and 3,145,728 object bytes together.
+  repeated bytes objects = 2;
+  // Parts of objects over 1 MiB, in offset order; at most 4,096 entries with
+  // `objects` and 3,145,728 object bytes together.
+  repeated ObjectPart parts = 3;
+}
+
+// The state of each whole object and part put, and the retention time.
+message PutObjectsResponse {
+  // One id per entry of `objects`, in order: the id the store computed.
+  repeated bytes ids = 1;
+  // One state per entry of `objects`, in order.
+  repeated ObjectState states = 2;
+  // One result per entry of `parts`, in order.
+  repeated PartResult parts = 3;
+  // The store will not collect any object it reported present or accepted,
+  // nor the received bytes of a partial object, before this time, at least
+  // 24 hours ahead.
+  google.protobuf.Timestamp retained_until = 4;
+}
+
+// How much of a closure a download carries.
+enum Closure {
+  // Exactly the ids named.
+  CLOSURE_UNSPECIFIED = 0;
+  // The ids are root trees; every tree under them.
+  CLOSURE_TREES = 1;
+  // Also every chunk list, blob and symlink.
+  CLOSURE_FILES = 2;
+}
+
+// Ask for objects by id or closure.
+message FetchObjectsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // At most 10,000 ids, each 32 raw bytes.
+  repeated bytes ids = 2;
+  // How much of each id's closure to send.
+  Closure closure = 3;
+  // Repository paths, `/` separated, that limit a closure to themselves and
+  // their ancestors' trees; empty for everything.
+  repeated string path_prefixes = 4;
+  // Root trees the client holds with the same closure, at most 16; the
+  // store skips a subtree whose id equals the have's at the same path.
+  repeated bytes have_ids = 5;
+  // A previous frame's `resume_token`; empty for a new download.
+  string resume_token = 6;
+}
+
+// One frame of a `FetchObjects` stream: whole objects with `complete`, or
+// parts of one object, never both.
+message FetchObjectsResponse {
+  // Whole canonical encodings, each at most 1,048,576 bytes and at most
+  // 3,145,728 bytes together.
+  repeated bytes objects = 1;
+  // Ids of objects the store lacks.
+  repeated bytes missing_ids = 2;
+  // An opaque token that continues after this frame; pass it as
+  // `resume_token`.
+  string resume_token = 3;
+  // True on the last frame only.
+  bool done = 4;
+  // One per entry of `objects`: whether the store holds it COMPLETE.
+  repeated bool complete = 5;
+  // Parts of one object over 1 MiB, in offset order; nothing else is in a
+  // frame of parts.
+  repeated ObjectPart parts = 6;
+}
+
+// Ask for every commit an ancestor of a want and not of a have.
+message FetchCommitsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // At most 1,024 commit ids, each 32 raw bytes.
+  repeated bytes want_ids = 2;
+  // At most 1,024 commit ids the client holds with their whole ancestry.
+  repeated bytes have_ids = 3;
+  // A previous frame's `resume_token`; empty for a new download.
+  string resume_token = 4;
+}
+
+// One frame of a `FetchCommits` stream.
+message FetchCommitsResponse {
+  // Whole canonical commit encodings, each at most 1,048,576 bytes and at
+  // most 3,145,728 bytes together.
+  repeated bytes commits = 1;
+  // Wants the store lacks.
+  repeated bytes missing_ids = 2;
+  // First frame only: haves the store does not know, ignored.
+  repeated bytes unknown_have_ids = 3;
+  // An opaque token that continues after this frame; pass it as
+  // `resume_token`.
+  string resume_token = 4;
+  // True on the last frame only.
+  bool done = 5;
+  // One per entry of `commits`: whether the store holds it COMPLETE.
+  repeated bool complete = 6;
+  // Parts of one commit over 1 MiB, in offset order.
+  repeated ObjectPart parts = 7;
+}
