@@ -53,7 +53,7 @@ Three RPCs:
 
 `CreateRepositoryRequest` has `name`, `object_format` (1) and `default_bookmark`. A name is one to four segments joined by `/`, each matching `[a-z0-9][a-z0-9._-]{0,62}`; a name that breaks the pattern or a `default_bookmark` that is not a bookmark name is `INVALID_ARGUMENT`. A repeat with an existing name and the same format returns that repository with `already_existed` set and no `operation`; another format is `ALREADY_EXISTS`, reason `REPOSITORY_EXISTS`. An `object_format` other than 1 is `UNIMPLEMENTED`, reason `FORMAT_UNSUPPORTED`. `CreateRepositoryResponse` holds `repository`, `operation` (a `StoreOperation` of kind `REPOSITORY`, unset when `already_existed`) and `already_existed`.
 
-`GetRepositoryRequest` holds `repository`; `GetRepositoryResponse` holds `repository`. An unknown repository is `NOT_FOUND`, reason `REPOSITORY_NOT_FOUND`; every RPC in the package except `CreateRepository` returns that for an unknown repository.
+`GetRepositoryRequest` holds `repository`; `GetRepositoryResponse` holds `repository`. An unknown repository is `NOT_FOUND`, reason `REPOSITORY_NOT_FOUND`; every RPC in the package except `GetStoreInfo` and `CreateRepository` returns that for an unknown repository.
 
 ### ObjectService (`objects.proto`)
 

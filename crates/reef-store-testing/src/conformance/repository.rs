@@ -667,12 +667,16 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
                         reef_api::v1::ErrorKind::Unavailable,
                         reef_api::error::TOO_MANY_SUBSCRIPTIONS,
                     )?;
+                    // The subscription limit is store-wide, so another
+                    // caller or a just-dropped stream may hold some of it
+                    // while this case runs; the limit must be present, at
+                    // least the subscriptions this case opened, and positive.
                     let limit = detail
                         .metadata
                         .get("limit")
                         .and_then(|value| value.parse::<usize>().ok());
                     ensure(
-                        limit == Some(open.len()),
+                        limit.is_some_and(|limit| limit >= open.len() && limit > 0),
                         format!(
                             "TOO_MANY_SUBSCRIPTIONS names limit {:?}, with {} subscriptions held",
                             detail.metadata.get("limit"),
