@@ -888,9 +888,9 @@ pub struct Identities {
     dir: PathBuf,
     /// This machine's hostname, for new authorities.
     host: String,
-    /// The current authority key; issuance holds it read only for the
-    /// signature, and rotation swaps it.
-    authority: Arc<RwLock<Current>>,
+    /// The current authority key; issuance holds it read only long enough
+    /// to clone the `Arc` for a signature, and rotation swaps it.
+    authority: Arc<RwLock<Arc<Current>>>,
     /// The default identity's id: `[session_keys] default_identity`'s, else
     /// the one created at the first start.
     default_id: Option<String>,
@@ -992,7 +992,7 @@ impl Identities {
             db,
             dir,
             host,
-            authority: Arc::new(RwLock::new(current)),
+            authority: Arc::new(RwLock::new(Arc::new(current))),
             default_id,
             default_problem,
             settings: config.file.session_keys.clone(),
@@ -1017,6 +1017,77 @@ impl Identities {
             .unwrap_or_else(PoisonError::into_inner)
             .row
             .clone()
+    }
+
+    /// Signs this daemon's witness for `attestation_id` first seen at `at`,
+    /// with the current authority key (R4.01, ADR 0127 decision 11).
+    pub(crate) fn witness_row(
+        &self,
+        attestation_id: &str,
+        at: Timestamp,
+    ) -> Option<crate::evidence::witness::WitnessRow> {
+        let current = self
+            .authority
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        crate::evidence::witness::sign(attestation_id, at, &current.key)
+    }
+
+    /// Runs the upgrade backfill (R4.01 brief decision 7) in the background,
+    /// cloning the current authority key per batch so a rotation can swap it
+    /// while the pass runs; stops between batches when `shutdown` is
+    /// cancelled, leaving the marker unset for the next start.
+    pub(crate) fn backfill_witnesses(
+        &self,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<u64, DbError> {
+        crate::evidence::witness::backfill(&self.db, shutdown, || {
+            let current = self
+                .authority
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&current)
+        })
+    }
+
+    /// Test helper: moves an evidence row's `added_at` to `at` and re-signs
+    /// this daemon's witness for it at `at`, as a clock or a re-import would.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn age_evidence(
+        &self,
+        repo: crate::model::RepoId,
+        id: &str,
+        at: Timestamp,
+    ) -> Result<(), DbError> {
+        let current = self
+            .authority
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key_id = current.row.id.clone();
+        let witness = crate::evidence::witness::sign(id, at, &current.key);
+        self.db.in_transaction(|tx| {
+            tx.execute(
+                "UPDATE evidence SET added_at = ?3 WHERE repo_id = ?1 AND id = ?2",
+                rusqlite::params![repo, id, at],
+            )?;
+            if let Some(witness) = &witness {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attestation_witnesses
+                                   WHERE repo_id = ?1 AND attestation_id = ?2 AND key_id = ?3)",
+                    rusqlite::params![repo, id, key_id],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    tx.execute(
+                        "UPDATE attestation_witnesses SET witnessed_on = ?4, envelope = ?5
+                         WHERE repo_id = ?1 AND attestation_id = ?2 AND key_id = ?3",
+                        rusqlite::params![repo, id, key_id, witness.witnessed_on, witness.envelope],
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// `<state>/identity`.

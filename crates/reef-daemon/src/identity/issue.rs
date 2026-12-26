@@ -1090,7 +1090,7 @@ impl Identities {
             });
             let made = super::authority::rotate(&dir, &db, &host, &old, revocation.as_ref())?;
             let row = made.row.clone();
-            *slot = made;
+            *slot = Arc::new(made);
             if let Some(revocation) = &revocation {
                 audit::revoked(
                     "authority",

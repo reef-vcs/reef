@@ -773,8 +773,9 @@ message KeyIdentity {
   // The certified key; unset when UNBOUND. Without the certificate's
   // bytes.
   SessionKey key = 2;
-  // When the daemon first witnessed the evidence (its `added_at`), which
-  // the status is judged at.
+  // The row's witness time: when the daemon first witnessed the evidence,
+  // its `added_at` unless a counting witness is earlier. The status is
+  // judged at this time.
   google.protobuf.Timestamp witnessed_at = 3;
 }
 

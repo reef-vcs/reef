@@ -117,7 +117,7 @@ The OIDC token comes from the first of these that applies; nothing opens a brows
 
 A person gets a Sigstore-audience token from a tool they run, such as `gcloud auth print-identity-token --audiences=sigstore` for a Google account. Fulcio and Rekor are the public-good instances (`https://fulcio.sigstore.dev`, `https://rekor.sigstore.dev`); `REEF_SIGSTORE_FULCIO_URL` and `REEF_SIGSTORE_REKOR_URL` name others. In Rust, `reef_client::Client::issue_keyless_session_key`. The reference executor signs keyless with `[executor] keyless = true` ([docs/executor.md](executor.md)).
 
-Registration (`IdentityService.RegisterSigstoreKey`) goes through the socket or any `write` remote token: the OIDC identity decides, not the channel, so a `ci` identity's keyless key is accepted over the socket. A key's window is its certificate's, 10 minutes on the public-good instance, judged at the time the daemon first witnessed the evidence; `human` is never bound to a `ci` identity, and `presence` is always `none`: an OIDC login says who logged in recently, not who is at the keyboard.
+Registration (`IdentityService.RegisterSigstoreKey`) goes through the socket or any `write` remote token: the OIDC identity decides, not the channel, so a `ci` identity's keyless key is accepted over the socket. A key's window is its certificate's, 10 minutes on the public-good instance, judged at the row's witness time; `human` is never bound to a `ci` identity, and `presence` is always `none`: an OIDC login says who logged in recently, not who is at the keyboard.
 
 ### The binding statement
 
@@ -250,17 +250,19 @@ A `user_verified` certificate's predicate carries the assertion beside `presence
 
 ## What a verifier sees
 
-Every evidence read reports `identity` beside `signature`: the certified key (identity, kind, actor, agent, session, presence, issuer, window; for a `user_verified` key also its passkey, the origin its touch ran at, what it approved, the approval and the web UI session) and a status, judged at the time the daemon first witnessed the evidence (its `added_at`), never at a time the claim states:
+Every evidence and provenance read reports `identity` beside `signature`: the certified key (identity, kind, actor, agent, session, presence, issuer, window; for a `user_verified` key also its passkey, the origin its touch ran at, what it approved, the approval and the web UI session) and a status, judged at the row's **witness time**, never at a time the claim states. A row's witness time is the earlier of its receipt time (`added_at` for evidence, `recorded_at` for provenance) and the earliest `witnessedOn` among the witnesses it carries whose key is a trusted authority that is unrevoked now and whose life contains that time; the daemon witnesses each evidence and provenance row with its current authority key when the row is added ([docs/evidence.md](evidence.md#witnesses)). A session-key certificate has no witness of its own: it is judged at the witness time of the evidence or provenance row that carries it.
 
 | Status | Meaning |
 | --- | --- |
 | `unbound` | No certificate for the key: a bare key (`--key`, `--envelope`) |
-| `bound` | The certificate verifies, the evidence was witnessed within the key's window and before every revocation that applies |
-| `expired` | The certificate verifies, but the evidence was witnessed outside the window |
-| `revoked` | The evidence was witnessed at or after a revocation's `invalid_from` |
+| `bound` | The certificate verifies, the row's witness time is within the key's window and before every revocation that applies |
+| `expired` | The certificate verifies, but the row's witness time is outside the window |
+| `revoked` | The row's witness time is at or after a revocation's `invalid_from` |
 | `invalid` | The certificate does not verify: a stored row was changed, or its authority is unknown |
 
-A keyless key reports `issuer_kind: sigstore` and `sigstore` (the OIDC issuer and subject, the match, the log index, Fulcio's CI claims). A revocation made after the evidence was witnessed is still reported, beside `bound`. Evidence whose own signature does not verify reads `invalid` with no key: its key id is not believed. A key whose certificate does not verify reports only its id and the daemon's records of it, and never matches an identity filter. The same envelope added to a second repository after its key expired reads `expired` there: each repository's row has its own `added_at`.
+A keyless key reports `issuer_kind: sigstore` and `sigstore` (the OIDC issuer and subject, the match, the log index, Fulcio's CI claims). A revocation made after the row's witness time is still reported, beside `bound`. Evidence whose own signature does not verify reads `invalid` with no key: its key id is not believed. A key whose certificate does not verify reports only its id and the daemon's records of it, and never matches an identity filter. The same envelope added to a second repository after its key expired reads `expired` there: each repository's row has its own receipt time and witnesses.
+
+Rotation keeps witnesses: `RotateAuthority` retires the current authority key, and its retired, unrevoked life still contains every witness it made before the rotation, so evidence it witnessed keeps its status; a new key witnesses rows added after it. Revocation removes them: a key with an `invalid_from` never counts as a witness, whatever time it claims, because a witness's time is only claimed and could be backdated before the revocation. A revocation recorded later and backdated with `--since` to a compromise therefore removes every witness the stolen key made, and each row it witnessed falls back to its own receipt time.
 
 A `user_verified` key's presence is printed with its passkey's label and the origin its touch ran at. `reef evidence show` also says whether the policy at `trunk()` pins them: `presence user_verified (passkey "MacBook Touch ID" at http://5f3a9c0e1b7d2468.reef.localhost:17333, pinned here)`, `(… at http://5f3a9c0e1b7d2468.reef.localhost:17333, not pinned by this repository's policy)`, or `(… at http://5f3a9c0e1b7d2468.reef.localhost:49953, an origin this repository's policy does not pin)`. With no policy at `trunk()`, and in `reef identity session show`, the line names the passkey and the origin only. `EvaluatePolicy` reports the same per signer, and `reef policy eval` prints it. A read that finds the key on evidence other than the statement and change it approved, which only a database changed behind the daemon can hold, reports that object's presence as `none`.
 

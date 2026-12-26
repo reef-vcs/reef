@@ -1028,7 +1028,7 @@ async fn evidence_reports_identity() {
         daemon
             .handle
             .state()
-            .db
+            .identity
             .age_evidence(
                 repo.id.parse().unwrap(),
                 &late.evidence_id,

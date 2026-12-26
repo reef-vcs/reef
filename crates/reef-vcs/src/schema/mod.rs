@@ -112,6 +112,7 @@ fn evidence_part(defs: &mut Map<String, Value>) -> Value {
         SessionKeyPredicate, SessionKeyStatement, SigstoreBindingPredicate,
         SigstoreBindingStatement,
     };
+    use reef_client::evidence::witness::{WitnessPredicateDocument, WitnessStatementDocument};
     use reef_client::evidence::{self as format, Envelope, Predicate, Statement};
     // The deserialize contract: what a producer writes and Reef reads.
     let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
@@ -127,9 +128,13 @@ fn evidence_part(defs: &mut Map<String, Value>) -> Value {
     // R3.42: a keyless session key's binding statement, logged in Rekor.
     let sigstore_binding_statement = generator.subschema_for::<SigstoreBindingStatement>();
     let sigstore_binding_predicate = generator.subschema_for::<SigstoreBindingPredicate>();
+    // R4.01: a witness statement, a daemon's or store's claim of when it
+    // first saw an attestation.
+    let witness_statement = generator.subschema_for::<WitnessStatementDocument>();
+    let witness_predicate = generator.subschema_for::<WitnessPredicateDocument>();
     defs.extend(generator.take_definitions(true));
     json!({
-        "description": "Evidence objects (ADR 0055): an in-toto Statement v1 about one git tree, with Reef's predicate, signed once with ed25519 in a DSSE envelope. The evidence id is the SHA-256 of the envelope in canonical form; a key id is the SHA-256 of the signer's DER SubjectPublicKeyInfo. docs/evidence.md has the rules these schemas cannot state: the checking order, the canonical form, and the bounds. A session key's certificate (ADR 0057, docs/identity.md) is a second predicate type, urn:reef-vcs:session-key:v1, in the same envelope, signed by an issuing authority. A provenance record (ADR 0058, docs/provenance.md) is a third, urn:reef-vcs:provenance:v1, about one git commit (gitCommit), signed by a key the daemon holds for a workspace's session. A keyless session key's binding statement (ADR 0066), urn:reef-vcs:sigstore-session-key:v1, is signed by the key Sigstore's Fulcio certified and logged in Rekor; its Sigstore bundle is the key's certificate.",
+        "description": "Evidence objects (ADR 0055): an in-toto Statement v1 about one git tree, with Reef's predicate, signed once with ed25519 in a DSSE envelope. The evidence id is the SHA-256 of the envelope in canonical form; a key id is the SHA-256 of the signer's DER SubjectPublicKeyInfo. docs/evidence.md has the rules these schemas cannot state: the checking order, the canonical form, and the bounds. A session key's certificate (ADR 0057, docs/identity.md) is a second predicate type, urn:reef-vcs:session-key:v1, in the same envelope, signed by an issuing authority. A provenance record (ADR 0058, docs/provenance.md) is a third, urn:reef-vcs:provenance:v1, about one git commit (gitCommit), signed by a key the daemon holds for a workspace's session. A keyless session key's binding statement (ADR 0066), urn:reef-vcs:sigstore-session-key:v1, is signed by the key Sigstore's Fulcio certified and logged in Rekor; its Sigstore bundle is the key's certificate. A witness statement (ADR 0127 decision 11), urn:reef-vcs:witness:v1, is a fifth predicate type: a daemon's or store's claim of when it first saw an attestation, signed by its authority or store key.",
         "format": format::FORMAT,
         "payload_type": format::PAYLOAD_TYPE,
         "statement_type": format::STATEMENT_TYPE,
@@ -147,12 +152,15 @@ fn evidence_part(defs: &mut Map<String, Value>) -> Value {
         "sigstore_binding_predicate_type": format::session::SIGSTORE_BINDING_PREDICATE_TYPE,
         "sigstore_binding_statement": Value::from(sigstore_binding_statement),
         "sigstore_binding_predicate": Value::from(sigstore_binding_predicate),
+        "witness_predicate_type": format::witness::WITNESS_PREDICATE_TYPE,
+        "witness_statement": Value::from(witness_statement),
+        "witness_predicate": Value::from(witness_predicate),
     })
 }
 
 /// The `evidence` part's schema members, which `reef schema evidence
 /// <member>` selects one of.
-const EVIDENCE_MEMBERS: [&str; 9] = [
+const EVIDENCE_MEMBERS: [&str; 11] = [
     "statement",
     "predicate",
     "envelope",
@@ -162,14 +170,17 @@ const EVIDENCE_MEMBERS: [&str; 9] = [
     "provenance_predicate",
     "sigstore_binding_statement",
     "sigstore_binding_predicate",
+    "witness_statement",
+    "witness_predicate",
 ];
 
 /// Keeps one member of the `evidence` part: `statement`, `predicate`,
 /// `envelope`, a session key certificate's `session_key_statement` or
 /// `session_key_predicate` (R3.03), a provenance record's
-/// `provenance_statement` or `provenance_predicate` (R3.04), or a keyless
+/// `provenance_statement` or `provenance_predicate` (R3.04), a keyless
 /// key's `sigstore_binding_statement` or `sigstore_binding_predicate`
-/// (R3.42).
+/// (R3.42), or a witness statement's `witness_statement` or
+/// `witness_predicate` (R4.01).
 fn keep_evidence(evidence: &mut Value, name: &[String]) -> Option<()> {
     let [name] = name else {
         return None;

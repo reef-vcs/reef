@@ -470,6 +470,7 @@ impl Daemon {
             Arc::clone(&db),
             Arc::clone(manager.presence()),
             config.file.executor.clone(),
+            Arc::clone(&identity),
         ));
         // The build limit's jobserver and cargo file (#271), after the
         // state directory's checks and before anything can start a build.
@@ -592,6 +593,33 @@ impl Daemon {
             state_dir = %paths.state_dir.display(),
             "daemon started"
         );
+        // The upgrade witness backfill (R4.01 brief decision 7) runs once,
+        // in the background after the socket serves: its witnesses are at
+        // each row's receipt time, so no judgement waits on it, and the
+        // meta marker resumes it after a crash.
+        let backfill_identity = Arc::clone(&state.identity);
+        let backfill_shutdown = state.shutdown.clone();
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || {
+                backfill_identity.backfill_witnesses(&backfill_shutdown)
+            })
+            .await
+            {
+                Ok(Ok(count)) => {
+                    if count > 0 {
+                        tracing::info!(count, "witnessed stored attestation rows at upgrade");
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(
+                    error = %error,
+                    "the witness backfill failed; it resumes at the next start"
+                ),
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "the witness backfill task failed; it resumes at the next start"
+                ),
+            }
+        });
         // 11. The remote listener, after the socket serves.
         crate::remote::RemoteListener::start(&state);
         // A subscription that outlived a restart resumes its news.

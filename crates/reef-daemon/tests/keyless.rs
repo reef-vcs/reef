@@ -440,7 +440,7 @@ async fn expiry_revocation_and_tampering() {
     daemon
         .handle
         .state()
-        .db
+        .identity
         .age_evidence(
             repo.id.parse().unwrap(),
             &late.evidence_id,

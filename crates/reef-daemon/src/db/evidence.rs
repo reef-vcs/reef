@@ -378,9 +378,15 @@ pub fn add_evidence_in(
     row: &EvidenceRow,
     link: Option<&EvidenceLinkRow>,
     artifacts: &[String],
+    witness: Option<&crate::evidence::witness::WitnessRow>,
 ) -> Result<Inserted, DbError> {
     let inserted = insert_evidence_in(tx, key, row, link)?;
     super::artifacts::index_artifacts_in(tx, row.repo_id, &row.id, artifacts, row.added_at)?;
+    if inserted.created
+        && let Some(witness) = witness
+    {
+        crate::evidence::witness::insert_in(tx, row.repo_id, &row.id, witness)?;
+    }
     Ok(inserted)
 }
 
@@ -425,6 +431,7 @@ impl Db {
         link: Option<&EvidenceLinkRow>,
         artifacts: &[String],
         spend: bool,
+        witness: Option<&crate::evidence::witness::WitnessRow>,
     ) -> Result<AddedEvidence, DbError> {
         self.in_transaction(|tx| {
             if spend {
@@ -456,7 +463,7 @@ impl Db {
                     });
                 }
             }
-            let inserted = add_evidence_in(tx, key, row, link, artifacts)?;
+            let inserted = add_evidence_in(tx, key, row, link, artifacts, witness)?;
             let stored =
                 evidence_in(tx, row.repo_id, &row.id)?.ok_or_else(|| DbError::NotFound {
                     what: WHAT,
@@ -557,11 +564,16 @@ impl Db {
                 )?;
                 let mut evidence =
                     tx.prepare_cached("DELETE FROM evidence WHERE repo_id = ?1 AND id = ?2")?;
+                let mut witnesses = tx.prepare_cached(
+                    "DELETE FROM attestation_witnesses
+                     WHERE repo_id = ?1 AND attestation_id = ?2",
+                )?;
                 let mut doomed = tx.prepare_cached("DELETE FROM temp.gc_doomed WHERE id = ?1")?;
                 for id in &ids {
                     artifacts.execute(params![repo, id])?;
                     links.execute(params![repo, id])?;
                     evidence.execute(params![repo, id])?;
+                    witnesses.execute(params![repo, id])?;
                     doomed.execute([id])?;
                 }
                 Ok(ids.len())
@@ -573,18 +585,6 @@ impl Db {
         }
         self.with(|conn| conn.execute("DELETE FROM temp.gc_doomed", []).map(drop))?;
         Ok(deleted)
-    }
-
-    /// Sets the `added_at` of `repo`'s evidence `id`, for tests that age it.
-    #[doc(hidden)]
-    pub fn age_evidence(&self, repo: RepoId, id: &str, at: Timestamp) -> Result<(), DbError> {
-        self.with(|conn| {
-            conn.execute(
-                "UPDATE evidence SET added_at = ?3 WHERE repo_id = ?1 AND id = ?2",
-                params![repo, id, at],
-            )
-            .map(drop)
-        })
     }
 
     /// The evidence of `repo` whose id starts with `prefix` (4 to 64 hex
@@ -988,7 +988,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         let add = |repo_id, id: &str| {
-            db.add_evidence(&key("k1"), &row(repo_id, id, 100), None, &[], true)
+            db.add_evidence(&key("k1"), &row(repo_id, id, 100), None, &[], true, None)
                 .unwrap()
         };
         assert!(matches!(

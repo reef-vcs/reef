@@ -225,9 +225,24 @@ pub fn read_records(
             .map(|read| (read.row.key_id.clone(), read))
             .collect()
     };
+    let entries: Vec<(crate::model::RepoId, String)> = checked
+        .iter()
+        .map(|(stored, _)| (stored.row.repo_id, stored.row.id.clone()))
+        .collect();
+    let judgement = crate::evidence::witness::Judgement::load(db, &entries)?;
     Ok(checked
         .into_iter()
-        .map(|(stored, checked)| record_message(&stored, checked.as_deref(), &keys, with_envelope))
+        .map(|(stored, checked)| {
+            let witnessed_at =
+                judgement.time(stored.row.repo_id, &stored.row.id, stored.row.recorded_at);
+            record_message(
+                &stored,
+                checked.as_deref(),
+                &keys,
+                witnessed_at,
+                with_envelope,
+            )
+        })
         .collect())
 }
 
@@ -235,6 +250,7 @@ fn record_message(
     stored: &StoredProvenance,
     checked: Option<&Verified>,
     keys: &HashMap<String, ReadKey>,
+    witnessed_at: Timestamp,
     with_envelope: bool,
 ) -> v1::ProvenanceRecord {
     let row = &stored.row;
@@ -263,7 +279,7 @@ fn record_message(
         }
         message.commit_id.clone_from(&row.commit_id);
         message.recorded_at = Some(timestamp(recorded_at));
-        message.identity = Some(unverified_identity(recorded_at));
+        message.identity = Some(unverified_identity(witnessed_at));
         return message;
     };
     let record = &checked.record;
@@ -294,11 +310,11 @@ fn record_message(
             provenance_id = %row.id,
             "a stored provenance record's index differs from its payload; it reads as invalid"
         );
-        message.identity = Some(unverified_identity(recorded_at));
+        message.identity = Some(unverified_identity(witnessed_at));
         return message;
     }
     let read = keys.get(checked.key_id());
-    let mut identity = key_identity(read, recorded_at);
+    let mut identity = key_identity(read, witnessed_at);
     let foreign = read
         .and_then(|read| read.certified.as_ref())
         .is_some_and(|certified| {

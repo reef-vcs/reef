@@ -466,6 +466,17 @@ impl Db {
         key: &EvidenceKeyRow,
         row: &ProvenanceRow,
     ) -> Result<bool, DbError> {
+        self.insert_provenance_witnessed(key, row, None)
+    }
+
+    /// [`Db::insert_provenance`] with the daemon's witness written in the
+    /// same transaction (R4.01, ADR 0127 decision 11).
+    pub(crate) fn insert_provenance_witnessed(
+        &self,
+        key: &EvidenceKeyRow,
+        row: &ProvenanceRow,
+        witness: Option<&crate::evidence::witness::WitnessRow>,
+    ) -> Result<bool, DbError> {
         self.in_transaction(|tx| {
             tx.execute(
                 "INSERT INTO evidence_keys(id, algorithm, public_key, first_seen_at)
@@ -506,6 +517,9 @@ impl Db {
             )?;
             if inserted == 0 {
                 return Ok(false);
+            }
+            if let Some(witness) = witness {
+                crate::evidence::witness::insert_in(tx, row.repo_id, &row.id, witness)?;
             }
             tx.execute(
                 "UPDATE provenance_sessions SET next_sequence = max(next_sequence, ?2 + 1)
@@ -758,9 +772,14 @@ impl Db {
             deleted += self.in_transaction(|tx| {
                 let mut stmt =
                     tx.prepare("DELETE FROM provenance WHERE repo_id = ?1 AND id = ?2")?;
+                let mut witnesses = tx.prepare(
+                    "DELETE FROM attestation_witnesses
+                     WHERE repo_id = ?1 AND attestation_id = ?2",
+                )?;
                 let mut n = 0_u64;
                 for id in batch {
                     n += u64::try_from(stmt.execute(params![repo, id])?).unwrap_or(0);
+                    witnesses.execute(params![repo, id])?;
                 }
                 Ok(n)
             })?;

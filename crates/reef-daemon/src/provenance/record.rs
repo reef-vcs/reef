@@ -175,7 +175,11 @@ impl Provenance {
             context_digest: context_digest(&record.context),
             recorded_at,
         };
-        if !self.db.insert_provenance(&key_row, &row)? {
+        let witness = self.identities.witness_row(&row.id, recorded_at);
+        if !self
+            .db
+            .insert_provenance_witnessed(&key_row, &row, witness.as_ref())?
+        {
             tracing::info!(
                 target: "reef_daemon::provenance",
                 commit_id = commit.commit_id,
