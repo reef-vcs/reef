@@ -13,6 +13,14 @@
 //! embedder that exposes the trait over a test channel), or accepts that its
 //! hook-free assertions pass and the hook-dependent parts are reported skipped
 //! until it supplies a `Control` bridge.
+//!
+//! The protocol's `AuthLayer` fails closed: a gRPC health, reflection or
+//! metrics service, or any other non-store service, must be declared in the
+//! access tables or mounted outside `AuthLayer`. The store serves no
+//! `reef.api.v1` service yet: declared `reef.api.v1` methods pass the layer
+//! and answer `UNIMPLEMENTED` until R4.11 and R4.13 serve them (with reason
+//! `NOT_IMPLEMENTED`), and undeclared methods answer `UNIMPLEMENTED` with
+//! reason `UNKNOWN_METHOD`.
 
 #![allow(
     clippy::expect_used,
@@ -119,7 +127,10 @@ impl Clone for Snapshot {
 /// hook-dependent parts in-process or bridges this trait from its test
 /// harness.
 pub trait Control: Send + Sync {
-    /// Moves the store's clock forward by `by`; `false` when declined.
+    /// Moves the store's clock forward by `by`; `false` when declined. The
+    /// keepalive check advances this clock, so a store with a real-time
+    /// keepalive timer must base the keepalive on this clock or decline the
+    /// hook.
     fn advance_clock(&self, _by: Duration) -> bool {
         false
     }

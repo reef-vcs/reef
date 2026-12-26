@@ -341,12 +341,13 @@ pub(crate) fn subscribe_store_operations(
         if *shutdown.borrow() {
             return;
         }
+        let mut last_keepalive_ms = start_ms;
         for frame in frames {
             if tx.send(Ok(frame)).await.is_err() {
                 return;
             }
+            last_keepalive_ms = shared.now_ms();
         }
-        let mut last_keepalive_ms = start_ms;
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + crate::memory::KEEPALIVE,
             crate::memory::KEEPALIVE,
@@ -388,12 +389,18 @@ pub(crate) fn subscribe_store_operations(
                     };
                     match result {
                         Ok(out) => {
+                            // A bump from another repository, an upload or a
+                            // filtered-out ref move produces no frame for this
+                            // subscriber and must not reset its keepalive.
+                            let sent = !out.is_empty();
                             for frame in out {
                                 if tx.send(Ok(frame)).await.is_err() {
                                     return;
                                 }
                             }
-                            last_keepalive_ms = shared.now_ms();
+                            if sent {
+                                last_keepalive_ms = shared.now_ms();
+                            }
                         }
                         Err(status) => {
                             let _ = tx.send(Err(status)).await;

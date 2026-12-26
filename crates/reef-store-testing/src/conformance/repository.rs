@@ -264,22 +264,58 @@ pub(crate) async fn every_rpc_answers(suite: &Suite) -> Result<(), CaseError> {
         }
     }
     // An unknown method under the store package is UNIMPLEMENTED with reason
-    // UNKNOWN_METHOD, before any handler, with and without a token.
+    // UNKNOWN_METHOD before any handler. The ADR does not fix whether
+    // authentication or method lookup comes first, so without a token either
+    // UNKNOWN_METHOD or STORE_TOKEN_INVALID is accepted; with a valid token
+    // it must be UNKNOWN_METHOD.
     let unknown = "/reef.store.v1.RepositoryService/NoSuchMethod";
-    for token in [None, Some(suite.tokens.write.as_str())] {
-        let result = suite.call_unknown(unknown, token.unwrap_or("")).await;
-        let detail = expect_error(
-            "an unknown store method",
-            result,
-            tonic::Code::Unimplemented,
-            reef_api::v1::ErrorKind::Unsupported,
-            reef_api::error::UNKNOWN_METHOD,
-        )?;
+    let status = match suite.call_unknown(unknown, "").await {
+        Ok(()) => {
+            return Err(CaseError::failed(
+                "an unknown store method without a token succeeded",
+            ));
+        }
+        Err(status) => status,
+    };
+    let detail = need(
+        reef_api::error::detail(&status),
+        "an unknown store method without a token: status carries no ErrorDetail",
+    )?;
+    let unknown_method = status.code() == tonic::Code::Unimplemented
+        && detail.kind == i32::from(reef_api::v1::ErrorKind::Unsupported)
+        && detail.reason == reef_api::error::UNKNOWN_METHOD;
+    let token_invalid = status.code() == tonic::Code::PermissionDenied
+        && detail.kind == i32::from(reef_api::v1::ErrorKind::PermissionDenied)
+        && detail.reason == reef_api::error::STORE_TOKEN_INVALID;
+    ensure(
+        unknown_method || token_invalid,
+        format!(
+            "an unknown store method without a token answered code={:?} kind={:?} reason={:?}",
+            status.code(),
+            reef_api::v1::ErrorKind::try_from(detail.kind).ok(),
+            detail.reason
+        ),
+    )?;
+    if unknown_method {
         ensure(
             detail.metadata.get("method").map(String::as_str) == Some(unknown),
-            format!("UNKNOWN_METHOD metadata: {:?}", detail.metadata),
+            format!(
+                "UNKNOWN_METHOD metadata without a token: {:?}",
+                detail.metadata
+            ),
         )?;
     }
+    let detail = expect_error(
+        "an unknown store method with a valid token",
+        suite.call_unknown(unknown, &suite.tokens.write).await,
+        tonic::Code::Unimplemented,
+        reef_api::v1::ErrorKind::Unsupported,
+        reef_api::error::UNKNOWN_METHOD,
+    )?;
+    ensure(
+        detail.metadata.get("method").map(String::as_str) == Some(unknown),
+        format!("UNKNOWN_METHOD metadata: {:?}", detail.metadata),
+    )?;
     Ok(())
 }
 

@@ -11,6 +11,13 @@
 //! token's scope with the method's `(reef.api.v1.access)` and nothing else.
 //! R4.09 replaces it with per-repository roles and links tokens to
 //! identities; neither changes a message.
+//!
+//! The layer fails closed: a gRPC health, reflection or metrics service, or
+//! any other non-store service, must be declared in the access tables or
+//! mounted outside `AuthLayer`. Declared `reef.api.v1` methods pass the
+//! layer even though the store serves none yet; they answer `UNIMPLEMENTED`
+//! until R4.11 and R4.13 serve them (with reason `NOT_IMPLEMENTED`), and
+//! undeclared methods answer `UNIMPLEMENTED` with reason `UNKNOWN_METHOD`.
 
 use std::fmt;
 use std::future::Future;

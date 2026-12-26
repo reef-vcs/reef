@@ -249,6 +249,66 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
         }
     }
 
+    // A busy store: writing to another repository must not reset this
+    // subscriber's keepalive clock. Advance 10 s, write repository B, then
+    // advance 5 s; A's stream still sends its keepalive at the 15 s boundary.
+    {
+        let other = suite.fresh_repo("subs-other", "").await?;
+        let mut stream = ok(
+            "SubscribeStoreOperations on A while B is busy",
+            suite
+                .subscribe_store_operations(
+                    read,
+                    v1::SubscribeStoreOperationsRequest {
+                        repository: repo.id.clone(),
+                        after_sequence: None,
+                        change_ids: Vec::new(),
+                        bookmarks: Vec::new(),
+                        epoch: None,
+                    },
+                )
+                .await,
+        )?;
+        let mut advanced = control.advance_clock(Duration::from_secs(10));
+        if advanced {
+            let (_, blob_enc) = fixtures::blob(b"another repository");
+            ok(
+                "PutObjects into another repository",
+                suite
+                    .put_objects(write, &other.id, vec![blob_enc], Vec::new())
+                    .await,
+            )?;
+            advanced = control.advance_clock(Duration::from_secs(5));
+        }
+        if advanced {
+            match timeout(Duration::from_secs(5), suite.next_frame(&mut stream)).await {
+                Ok(Ok(Some(frame))) => {
+                    ensure(
+                        frame.operations.is_empty(),
+                        format!(
+                            "the busy-store keepalive carried {} operations",
+                            frame.operations.len()
+                        ),
+                    )?;
+                    ensure(frame.live, "the busy-store keepalive has live=false")?;
+                }
+                Ok(Ok(None)) => {
+                    return Err(CaseError::failed(
+                        "the busy-store keepalive subscription ended before a frame",
+                    ));
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(CaseError::failed(
+                        "no keepalive frame on an idle repository while another repository was written",
+                    ));
+                }
+            }
+        } else {
+            skips.push("the store declined advance_clock for the busy keepalive".to_owned());
+        }
+    }
+
     let Some(snapshot) = control.snapshot() else {
         skips.push("the store declined snapshot".to_owned());
         return finish(&skips);

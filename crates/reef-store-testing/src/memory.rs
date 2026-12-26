@@ -1025,6 +1025,7 @@ mod tests {
     use crate::conformance::Tokens;
     use crate::conformance::fixtures;
     use crate::conformance::suite::Suite;
+    use crate::memory::objects::object_state;
 
     const READ: &str = "reef_0000000000000001_SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS";
     const WRITE: &str = "reef_0000000000000002_WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
@@ -1075,6 +1076,50 @@ mod tests {
         assert!(
             matches!(ended, Ok(None) | Err(_)),
             "the live subscription did not close: {ended:?}"
+        );
+    }
+
+    #[test]
+    fn collector_clears_complete_cache() {
+        let mut repo = Repo::default();
+        let (blob_id, blob_enc) = fixtures::blob(b"child");
+        let (tree_id, tree_enc) =
+            fixtures::tree(vec![fixtures::file_entry("a", blob_id, false, 5)]);
+        let (commit_id, commit_enc) =
+            fixtures::commit(vec![ObjectId::ROOT_COMMIT], tree_id, [0x33; 16]);
+        for (id, encoding, retained_until_ms) in [
+            (blob_id, blob_enc, 500),
+            (tree_id, tree_enc, 500),
+            (commit_id, commit_enc, 1000),
+        ] {
+            repo.objects.insert(
+                id,
+                StoredObject {
+                    encoding: Arc::from(encoding),
+                    retained_until_ms,
+                },
+            );
+        }
+        assert_eq!(
+            object_state(&repo, &commit_id),
+            v1::ObjectState::Complete,
+            "the commit's closure is complete before collection"
+        );
+        let mut data = Data {
+            epoch: 1,
+            next_repo: 1,
+            repos: BTreeMap::from([("repo".to_owned(), repo)]),
+            clock_offset: Duration::ZERO,
+        };
+        // At 600 the child tree and blob expire; the commit stays retained,
+        // and its cached completion must be cleared.
+        collect(&mut data, 600);
+        let repo = &data.repos["repo"];
+        assert!(repo.objects.contains_key(&commit_id));
+        assert_eq!(
+            object_state(repo, &commit_id),
+            v1::ObjectState::Present,
+            "a commit whose child the collector removed is PRESENT"
         );
     }
 
@@ -1153,6 +1198,43 @@ mod tests {
             )
             .await
             .expect_err("a malformed bundle is refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let detail = reef_api::error::detail(&status).expect("ErrorDetail");
+        assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
+        assert_eq!(
+            detail.metadata.get("why").map(String::as_str),
+            Some("certificate")
+        );
+
+        // A valid bundle whose certified key differs from the attestation's
+        // public_key is refused: the certificate binds another key.
+        let other_signer = fixtures::key(78);
+        let other_payload = binding_payload(
+            other_signer.public_key().id(),
+            Actor::Executor,
+            Some("ci-7"),
+            "ses_0123456789abcdef",
+        );
+        let other_bundle = kit.keyless_bundle(
+            other_signer.public_key().spki(),
+            &|message| other_signer.sign_bytes(message),
+            &other_payload,
+            &leaf,
+            Entry::default(),
+        );
+        let mut mismatched = att.clone();
+        mismatched.certificate = other_bundle.into_bytes();
+        let status = suite
+            .put_attestations(
+                ADMIN,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: vec![mismatched],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a bundle certifying another key is refused");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         let detail = reef_api::error::detail(&status).expect("ErrorDetail");
         assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
