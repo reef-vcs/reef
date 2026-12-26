@@ -20,6 +20,7 @@ pub mod comments;
 pub mod conflict;
 pub mod diff;
 pub mod effects;
+pub mod factories;
 pub mod fetch;
 pub mod files;
 pub mod gc;
@@ -35,6 +36,7 @@ pub mod overlap;
 pub mod projection;
 pub mod push;
 pub mod rebase;
+pub mod reef_backend;
 pub mod repo;
 pub mod restore;
 pub mod revert;
@@ -47,6 +49,7 @@ pub mod tree_names;
 pub mod undo;
 pub mod workspace;
 
+pub use factories::{BackendKind, NoSources, RemoteConfig, SourceResolver, store_factories};
 pub use gc::{
     AbandonBlocked, CHECKOUT_LOCK_WAIT, CheckoutMove, CheckoutOutcome, GcError, GcOutcome,
     WorkingCopyCheckError,
@@ -55,6 +58,7 @@ pub use git::{ImportRefsError, ImportRefsOutcome};
 pub use ignore::IgnoreSources;
 pub use materialize::{MaterializeError, MaterializeStats, TreeStateEntry, TreeStateReadError};
 pub use oplog::{OpKind, OpMeta};
+pub use reef_backend::ReefBackend;
 pub use repo::{
     ChangeIdHex, ChangeSummary, CommitIdHex, InitError, OpenError, OperationIdHex, ParseHexIdError,
     Repo, view_wc_commit,

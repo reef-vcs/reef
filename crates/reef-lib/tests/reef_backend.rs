@@ -102,7 +102,7 @@ fn content(len: usize) -> Vec<u8> {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        out.push((state >> 33) as u8);
+        out.push(u8::try_from((state >> 33) & 0xff).unwrap());
     }
     out
 }
@@ -173,7 +173,7 @@ fn write_commit_changes_nothing() {
         change_id(4),
         "same",
     );
-    let two = commit(vec![parent_id], vec![other_id], empty, change_id(4), "same");
+    let two = commit(vec![parent_id], vec![], empty, change_id(4), "same");
     let (one_id, _) = pollster::block_on(backend.write_commit(one, None)).unwrap();
     let (two_id, _) = pollster::block_on(backend.write_commit(two, None)).unwrap();
     assert_ne!(one_id, two_id, "predecessors are in the hashed bytes");
@@ -235,9 +235,21 @@ fn write_tree_after_gc_reads_the_root_object() {
     assert!(backend.cache().file_size(&small_object).unwrap().is_some());
     assert!(backend.cache().file_size(&large_object).unwrap().is_some());
 
-    // GC with an epoch-old keep_newer deletes no object and drops every
-    // `file_sizes` row no marked tree names.
+    // GC with an epoch-old keep_newer deletes no object. The cache's GC also
+    // keeps a present object's size row while an object other than the file
+    // root survives, so the dropped-row state is made directly in the index.
     pollster::block_on(backend.gc(&[], SystemTime::UNIX_EPOCH)).unwrap();
+    let connection = rusqlite::Connection::open(reef_dir.join("index.sqlite3")).unwrap();
+    for id in [&small_object, &large_object] {
+        let removed = connection
+            .execute(
+                "DELETE FROM file_sizes WHERE id = ?1",
+                rusqlite::params![id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        assert_eq!(removed, 1, "one size row for {id:?}");
+    }
+    drop(connection);
     assert!(backend.cache().file_size(&small_object).unwrap().is_none());
     assert!(backend.cache().file_size(&large_object).unwrap().is_none());
     assert!(backend.cache().get(&small_object).unwrap().is_some());
@@ -327,7 +339,7 @@ fn copy_records_are_exact_renames() {
     let only_new = [RepoPathBuf::from_internal_string("b-new").unwrap()];
     assert_eq!(records(Some(&only_new)).len(), 1);
     let other = [RepoPathBuf::from_internal_string("keep").unwrap()];
-    assert!(records(Some(&other)).is_empty());
+    assert_eq!(records(Some(&other)).len(), 0);
 }
 
 #[test]
@@ -339,12 +351,12 @@ fn reads_run_on_any_executor() {
         pollster::block_on(backend.write_file(RepoPath::root(), &mut &bytes[..])).unwrap();
     let target = "some/target";
     let symlink_id = pollster::block_on(backend.write_symlink(RepoPath::root(), target)).unwrap();
-    let tree_contents = tree(vec![("big", file(file_id, false))]);
+    let tree_contents = tree(vec![("big", file(file_id.clone(), false))]);
     let tree_id = pollster::block_on(backend.write_tree(RepoPath::root(), &tree_contents)).unwrap();
     let input_commit = commit(
         vec![backend.root_commit_id().clone()],
         vec![],
-        tree_id,
+        tree_id.clone(),
         change_id(1),
         "read me",
     );

@@ -1,0 +1,89 @@
+//! jj-lib store factories with the `reef` backend (ADR 0128 decisions 6, 12 and 13).
+//!
+//! jj's operation store, operation heads store, index and working copy stay jj's;
+//! only the object backend is added. A store remote is resolved from
+//! `.jj/repo/store/reef/remote.toml` through a [`SourceResolver`].
+
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use jj_lib::backend::{Backend, BackendLoadError};
+use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::repo::StoreFactories;
+use reef_pack::ObjectSource;
+use serde::{Deserialize, Serialize};
+
+use super::reef_backend::ReefBackend;
+
+/// A repository's store remote, as `.jj/repo/store/reef/remote.toml` records it
+/// (ADR 0128 decision 12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    /// The remote's name, such as `origin`.
+    pub name: String,
+    /// The store endpoint URL.
+    pub url: String,
+    /// The store repository id the remote serves.
+    pub repository: String,
+    /// The store's pinned certificate fingerprint, when one is configured.
+    pub fingerprint: Option<String>,
+}
+
+/// Turns a store remote's configuration into an object source (ADR 0128
+/// decision 13). The daemon implements this in R4.03 PR 10 and later.
+pub trait SourceResolver: Send + Sync {
+    /// The source for `remote`, or `None` when no source can reach it.
+    fn resolve(&self, remote: &RemoteConfig) -> Option<Arc<dyn ObjectSource>>;
+}
+
+/// The resolver of a local-only repository: it has no remote sources.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSources;
+
+impl SourceResolver for NoSources {
+    fn resolve(&self, _remote: &RemoteConfig) -> Option<Arc<dyn ObjectSource>> {
+        None
+    }
+}
+
+/// Which object backend a loaded repository uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendKind {
+    /// jj's git backend.
+    Git,
+    /// [`ReefBackend`], over Reef objects and the local cache.
+    Reef,
+}
+
+/// jj-lib's default store factories plus the `reef` backend. Its factory reads
+/// `remote.toml` under the store directory and resolves the source through
+/// `sources`; a repository without `remote.toml` resolves to no remote.
+pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
+    let mut factories = default_backend_factories();
+    factories.add_backend(
+        ReefBackend::NAME,
+        Box::new(move |_settings, store_path| {
+            let dir = store_path.join("reef");
+            let source = remote_source(&dir, sources.as_ref())?;
+            let backend = ReefBackend::load(&dir, source)?;
+            Ok(Box::new(backend) as Box<dyn Backend>)
+        }),
+    );
+    factories
+}
+
+/// The source for the remote in `reef_dir/remote.toml`, if there is one.
+fn remote_source(
+    reef_dir: &Path,
+    sources: &dyn SourceResolver,
+) -> Result<Option<Arc<dyn ObjectSource>>, BackendLoadError> {
+    let path = reef_dir.join("remote.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(BackendLoadError::new(error)),
+    };
+    let remote: RemoteConfig = toml::from_str(&text).map_err(BackendLoadError::new)?;
+    Ok(sources.resolve(&remote))
+}

@@ -261,7 +261,7 @@ fn crate_edges() {
     );
     assert_eq!(
         reef_dependencies(&metadata, "reef-lib", &shipped),
-        ["reef-error"]
+        ["reef-error", "reef-objects", "reef-pack"]
     );
     assert_eq!(
         reef_dependencies(&metadata, "reef-vcs", &shipped),

@@ -1060,16 +1060,14 @@ mod tests {
 
     /// The repository at `root`, loaded at its head with jj-lib.
     fn load(root: &Path) -> Arc<ReadonlyRepo> {
-        use jj_lib::default_backend_factories::{
-            default_backend_factories, default_working_copy_factories,
-        };
+        use jj_lib::default_backend_factories::default_working_copy_factories;
         let settings = crate::testing::test_settings();
         let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
             .create(root)
             .unwrap()
             .load(
                 &settings,
-                &default_backend_factories(),
+                &jj::store_factories(Arc::new(jj::NoSources)),
                 &default_working_copy_factories(),
             )
             .unwrap();

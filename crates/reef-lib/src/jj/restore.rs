@@ -6,9 +6,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use jj_lib::backend::BackendError;
-use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::file_util::PathError;
 use jj_lib::local_working_copy::LocalWorkingCopy;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
@@ -18,6 +18,7 @@ use jj_lib::working_copy::{CheckoutError, WorkingCopy as _, WorkingCopyStateErro
 use jj_lib::workspace::Workspace;
 use jj_lib::workspace_store::WorkspaceStoreError;
 
+use super::factories::{NoSources, store_factories};
 use super::repo::{ChangeIdHex, ChangeSummary, CommitIdHex, OperationIdHex, Repo};
 use super::workspace::{CheckoutSummary, CreateWorkspaceError};
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -114,8 +115,11 @@ impl Repo {
                 source,
             }
         })?;
-        let loader =
-            RepoLoader::init_from_file_system(settings, &repo_path, &default_backend_factories())?;
+        let loader = RepoLoader::init_from_file_system(
+            settings,
+            &repo_path,
+            &store_factories(Arc::new(NoSources)),
+        )?;
         let repo = loader.load_at_head(None).await?;
         let io_error = |path: &Path| {
             let path = path.to_owned();
