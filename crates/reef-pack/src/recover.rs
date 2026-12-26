@@ -3,6 +3,7 @@
 
 use std::fs::{OpenOptions, TryLockError};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use reef_objects::{Kind, ObjectId, kind_of};
@@ -237,8 +238,21 @@ fn recover_pack(index: &Index, packs_dir: &Path, name: &str) -> Result<(), Cache
         Ok(())
     })?;
     if new_length < file_len {
-        file.set_len(u64::try_from(new_length).unwrap_or(0))?;
-        file.sync_data()?;
+        // A crashed rebuild can leave `.pack.damaged` hard-linked to this pack; truncating the
+        // shared inode would shorten that evidence, so leave the unindexed tail in place.
+        let links = file.metadata()?.nlink();
+        if links == 1 {
+            file.set_len(u64::try_from(new_length).unwrap_or(0))?;
+            file.sync_data()?;
+        } else {
+            tracing::warn!(
+                pack = %name,
+                indexed = new_length,
+                file_len,
+                links,
+                "a pack shares its inode with another hard link; leaving its unindexed tail in place"
+            );
+        }
     }
     Ok(())
 }

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use reef_objects::git::{self, GitEntry, GitHash};
@@ -137,19 +137,29 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
     let old_index_path = dir.join("index.sqlite3");
     let old_index_exists = old_index_path.exists();
     let mut old_git_map: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::new();
-    if old_index_exists
-        && let Ok(conn) = Connection::open(&old_index_path)
-        && let Ok(mut statement) = conn.prepare("SELECT kind, git_id, reef_id FROM git_map")
-        && let Ok(rows) = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })
-    {
-        for row in rows.flatten() {
-            old_git_map.push(row);
+    let mut old_pack_lengths: HashMap<String, i64> = HashMap::new();
+    if old_index_exists && let Ok(conn) = Connection::open(&old_index_path) {
+        if let Ok(mut statement) = conn.prepare("SELECT kind, git_id, reef_id FROM git_map")
+            && let Ok(rows) = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                old_git_map.push(row);
+            }
+        }
+        if let Ok(mut statement) = conn.prepare("SELECT name, length FROM packs")
+            && let Ok(rows) = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+        {
+            for row in rows.flatten() {
+                old_pack_lengths.insert(row.0, row.1);
+            }
         }
     }
 
@@ -181,6 +191,9 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
                 &packs_dir,
                 name,
                 file,
+                old_pack_lengths
+                    .get(name.strip_suffix(".pack").unwrap_or(name))
+                    .copied(),
                 now,
                 &mut stats,
                 &mut present,
@@ -231,8 +244,15 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
     sync_dir(dir)?;
     hook::hit(HookPoint::RebuildIndexSwapped);
     for pack in &damaged {
-        remove_file_synced(&packs_dir, &pack.original)?;
-        hook::hit(HookPoint::RebuildQuarantineUnlinked);
+        if let Err(error) = remove_file_synced(&packs_dir, &pack.original) {
+            tracing::warn!(
+                pack = %pack.original.display(),
+                error = %error,
+                "rebuild could not unlink a quarantined pack after the index swap; recovery removes it"
+            );
+        } else {
+            hook::hit(HookPoint::RebuildQuarantineUnlinked);
+        }
     }
     drop(tmp_locks);
     drop(locked_packs);
@@ -262,6 +282,92 @@ fn unique_quarantine_path(packs_dir: &Path, stem: &str) -> PathBuf {
         }
         counter = counter.saturating_add(1);
     }
+}
+
+fn quarantine_file_names_match(stem: &str, name: &str) -> bool {
+    let prefix = format!("{stem}.pack.damaged");
+    if name == prefix {
+        return true;
+    }
+    name.strip_prefix(&prefix).is_some_and(|rest| {
+        rest.strip_prefix('.')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn read_block(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => return Ok(filled),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn files_have_equal_contents(left: &Path, right: &Path) -> io::Result<bool> {
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
+    let mut left_buffer = vec![0u8; 64 * 1024];
+    let mut right_buffer = vec![0u8; 64 * 1024];
+    loop {
+        let left_read = read_block(&mut left, &mut left_buffer)?;
+        let right_read = read_block(&mut right, &mut right_buffer)?;
+        if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn existing_identical_quarantine(
+    packs_dir: &Path,
+    stem: &str,
+    original_path: &Path,
+) -> Result<Option<PathBuf>, CacheError> {
+    let original = std::fs::metadata(original_path)?;
+    let mut names: Vec<String> = std::fs::read_dir(packs_dir)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, io::Error>>()?;
+    names.sort();
+    for name in names {
+        if !quarantine_file_names_match(stem, &name) {
+            continue;
+        }
+        let path = packs_dir.join(&name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() != original.len() {
+            continue;
+        }
+        if meta.dev() == original.dev() && meta.ino() == original.ino() {
+            return Ok(Some(path));
+        }
+        if matches!(files_have_equal_contents(original_path, &path), Ok(true)) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_quarantined(
+    packs_dir: &Path,
+    stem: &str,
+    original_path: &Path,
+) -> Result<PathBuf, CacheError> {
+    if let Some(existing) = existing_identical_quarantine(packs_dir, stem, original_path)? {
+        return Ok(existing);
+    }
+    let quarantine = unique_quarantine_path(packs_dir, stem);
+    std::fs::hard_link(original_path, &quarantine)?;
+    sync_dir(packs_dir)?;
+    Ok(quarantine)
 }
 
 fn rebuild_checked_pairings(
@@ -502,6 +608,25 @@ struct ScanOutcome {
     prefix_end: i64,
 }
 
+fn read_record_header_at(
+    file: &mut File,
+    offset: i64,
+    file_len: i64,
+) -> Result<Option<pack::RecordHeader>, CacheError> {
+    let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
+    if offset < 0 || file_len.saturating_sub(offset) < header_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(u64::try_from(offset).unwrap_or(0)))?;
+    let mut header_bytes = [0u8; RECORD_HEADER_LEN];
+    match file.read_exact(&mut header_bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(pack::parse_record_header(&header_bytes).ok())
+}
+
 fn read_record_at(
     file: &mut File,
     offset: i64,
@@ -575,6 +700,20 @@ fn find_next_record(
                 let candidate = scan.saturating_add(i64::try_from(index).unwrap_or(i64::MAX));
                 if candidate.saturating_add(header_len) > file_len {
                     return Ok(None);
+                }
+                let Some(record_header) = read_record_header_at(file, candidate, file_len)? else {
+                    continue;
+                };
+                let record_len = header_len.saturating_add(i64::from(record_header.stored_len));
+                if record_len > file_len.saturating_sub(candidate) {
+                    continue;
+                }
+                // A real record ends at the next record's header or the file's end; rejecting any
+                // other candidate before hashing stops a corrupt blob's fake headers from costing
+                // one 16 MiB verification each.
+                let end = candidate.saturating_add(record_len);
+                if end != file_len && read_record_header_at(file, end, file_len)?.is_none() {
+                    continue;
                 }
                 #[cfg(feature = "testing")]
                 crate::testing::count_resync_candidate_hashed();
@@ -668,6 +807,7 @@ fn scan_pack(
     packs_dir: &Path,
     name: &str,
     file: &mut File,
+    old_length: Option<i64>,
     now: i64,
     stats: &mut RebuildStats,
     present: &mut HashSet<ObjectId>,
@@ -695,7 +835,11 @@ fn scan_pack(
         index_in_place(conn, stem, &outcome.records, file_len, now, stats, present)?;
         return Ok(());
     }
-    if header_ok && outcome.torn_tail {
+    // Only bytes past the recorded length are a torn tail; a bad record inside it is damage and
+    // keeps its bytes as evidence.
+    let damage_inside_recorded_length =
+        old_length.is_some_and(|length| outcome.prefix_end < length);
+    if header_ok && outcome.torn_tail && !damage_inside_recorded_length {
         // A dead writer's torn tail is ordinary recovery state: keep the original pack and
         // index its intact prefix; recovery truncates the tail under the pack's lock.
         index_in_place(
@@ -710,11 +854,10 @@ fn scan_pack(
         return Ok(());
     }
 
-    // The header is damaged, or a bad record hides later intact ones: link the quarantine copy
-    // first, then salvage every verified record, and only unlink the original after the swap.
-    let quarantine = unique_quarantine_path(packs_dir, stem);
-    std::fs::hard_link(&original_path, &quarantine)?;
-    sync_dir(packs_dir)?;
+    // The header is damaged, a bad record hides later intact ones, or damage lies inside the
+    // recorded length: keep one quarantine copy as evidence, then salvage every verified record,
+    // and only unlink the original after the swap.
+    let _quarantine = ensure_quarantined(packs_dir, stem, &original_path)?;
     hook::hit(HookPoint::RebuildQuarantineLinked);
     if !outcome.records.is_empty() {
         let (new_name, final_path, offset, rows) = write_salvage_pack(packs_dir, &outcome.records)?;

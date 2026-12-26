@@ -23,7 +23,7 @@ pub enum HookPoint {
     PackRenamed,
     /// After committing a new pack's `packs` row.
     PackRowCommitted,
-    /// After hard-linking a damaged pack to its `.pack.damaged` quarantine name.
+    /// After a damaged pack's `.pack.damaged` quarantine name is in place or reused.
     RebuildQuarantineLinked,
     /// After a salvage pack's records were written and synced to `.pack.salvage`.
     RebuildSalvageWritten,
@@ -98,7 +98,7 @@ pub enum CrashPoint {
     PackRenamed,
     /// After a new pack's `packs` row committed.
     PackRowCommitted,
-    /// After hard-linking a damaged pack to its `.pack.damaged` quarantine name.
+    /// After a damaged pack's `.pack.damaged` quarantine name is in place or reused.
     RebuildQuarantineLinked,
     /// After a salvage pack's records were written and synced to `.pack.salvage`.
     RebuildSalvageWritten,
