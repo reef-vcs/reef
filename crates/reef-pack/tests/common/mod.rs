@@ -121,7 +121,7 @@ pub fn commit(parents: &[ObjectId], trees: &[ObjectId], git_origin: &[u8]) -> (O
     (ObjectId::of(&encoding), encoding)
 }
 
-/// Deterministic pseudo-random, incompressible bytes (SplitMix64).
+/// Deterministic pseudo-random, incompressible bytes (`SplitMix64`).
 pub fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut out = Vec::with_capacity(len);
@@ -153,15 +153,18 @@ pub fn pack_rows(dir: &Path) -> Vec<(String, i64, i64, i64)> {
         .prepare("SELECT name, state, length, live FROM packs ORDER BY name")
         .unwrap();
     let rows = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .unwrap();
     rows.map(Result::unwrap).collect()
 }
 
+/// One `objects` row: `(id, kind, pack, offset, stored, raw_len, added_at, on_store)`.
+pub type RawObjectRow = (Vec<u8>, i64, i64, i64, i64, i64, i64, i64);
+
 /// `objects(id, kind, pack, offset, stored, raw_len, added_at, on_store)`, ordered by id.
-pub fn object_rows(
-    dir: &Path,
-) -> Vec<(Vec<u8>, i64, i64, i64, i64, i64, i64, i64)> {
+pub fn object_rows(dir: &Path) -> Vec<RawObjectRow> {
     let conn = inspect_index(dir);
     let mut stmt = conn
         .prepare(

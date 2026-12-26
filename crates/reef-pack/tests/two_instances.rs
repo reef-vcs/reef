@@ -1,9 +1,15 @@
 //! Tests 2 and 3 of R4.03 PR 5: packs and their locks across instances, and the order a pack
 //! is created in (ADR 0128 decisions 8 and 9).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test binary: a failed expectation is the failure report"
+)]
+
 mod common;
 
-use std::io::{BufRead as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{ChildProcess, blob, pack_rows, pseudo_random};
@@ -35,8 +41,11 @@ fn recovery_never_touches_a_live_pack() {
     );
     child.read_marker("REEF:READY");
     assert_eq!(file_names(dir.path(), ".pack").len(), 1);
-    assert!(file_names(dir.path(), ".pack.tmp").is_empty());
-    let live_pack = dir.path().join("packs").join(&file_names(dir.path(), ".pack")[0]);
+    assert_eq!(file_names(dir.path(), ".pack.tmp"), Vec::<String>::new());
+    let live_pack = dir
+        .path()
+        .join("packs")
+        .join(&file_names(dir.path(), ".pack")[0]);
     let before = std::fs::read(&live_pack).unwrap();
     let rows_before = pack_rows(dir.path());
     assert_eq!(rows_before.len(), 1);
@@ -46,7 +55,10 @@ fn recovery_never_touches_a_live_pack() {
     // so recovery leaves it alone.
     {
         let b = ObjectCache::open(dir.path()).unwrap();
-        assert_eq!(b.get(&x_id).unwrap().as_deref(), Some(x_encoding.as_slice()));
+        assert_eq!(
+            b.get(&x_id).unwrap().as_deref(),
+            Some(x_encoding.as_slice())
+        );
         assert_eq!(std::fs::read(&live_pack).unwrap(), before);
         assert_eq!(pack_rows(dir.path())[0].1, 0);
         b.insert(&z_encoding, false).unwrap();
@@ -55,6 +67,11 @@ fn recovery_never_touches_a_live_pack() {
         assert_eq!(pack_rows(dir.path())[0].1, 0);
     }
     assert_eq!(file_names(dir.path(), ".pack").len(), 2);
+    let a_name = live_pack
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     // Let A write the next record, then pause it after the bytes reached the pack and before
     // the transaction. B must not scan or truncate the live pack.
@@ -66,9 +83,14 @@ fn recovery_never_touches_a_live_pack() {
     {
         let b = ObjectCache::open(dir.path()).unwrap();
         assert_eq!(std::fs::read(&live_pack).unwrap(), mid);
-        assert_eq!(pack_rows(dir.path())[0].1, 0);
-        assert_eq!(pack_rows(dir.path())[0].2, i64::try_from(before.len()).unwrap());
-        assert_eq!(b.get(&x_id).unwrap().as_deref(), Some(x_encoding.as_slice()));
+        let rows = pack_rows(dir.path());
+        let a_row = rows.iter().find(|row| row.0 == a_name).unwrap();
+        assert_eq!(a_row.1, 0);
+        assert_eq!(a_row.2, i64::try_from(before.len()).unwrap());
+        assert_eq!(
+            b.get(&x_id).unwrap().as_deref(),
+            Some(x_encoding.as_slice())
+        );
         assert!(b.get(&y_id).unwrap().is_none());
     }
 
@@ -91,7 +113,6 @@ fn recovery_never_touches_a_live_pack() {
     );
     assert!(!reopened.stat(&y_id).unwrap().unwrap().on_store);
     let rows = pack_rows(dir.path());
-    let a_name = live_pack.file_stem().unwrap().to_string_lossy().into_owned();
     let a_row = rows.iter().find(|row| row.0 == a_name).unwrap();
     assert_eq!(a_row.1, 1, "dead writer's pack is sealed");
     assert_eq!(a_row.2, i64::try_from(mid.len()).unwrap());
@@ -108,15 +129,19 @@ fn an_open_racing_pack_creation_never_unlinks_it() {
         &[("REEF_PACK_CHILD_DIR", dir.path().to_str().unwrap())],
     );
 
-    // First temp file: an open's recovery may unlink an unlocked `.pack.tmp`; the creator sees
-    // its rename fail and starts again with a new id.
+    // First temp file: an open's recovery may unlink an unlocked `.pack.tmp`; the creator locks
+    // the unlinked inode, sees its rename fail, and starts again with a new id.
     child.read_marker("REEF:STEP:PackTmpCreated");
     assert_eq!(file_names(dir.path(), ".pack.tmp").len(), 1);
     drop(ObjectCache::open(dir.path()).unwrap());
     child.send("go");
+    child.read_marker("REEF:STEP:PackLockHeld");
+    assert_eq!(file_names(dir.path(), ".pack.tmp"), Vec::<String>::new());
+    child.send("go");
 
-    // Retry: let the creator proceed to the lock.
+    // Retry: the new temp file is created and then locked.
     child.read_marker("REEF:STEP:PackTmpCreated");
+    assert_eq!(file_names(dir.path(), ".pack.tmp").len(), 1);
     child.send("go");
 
     // Once locked, no recoverer unlinks the temp file or the named pack.
@@ -130,10 +155,14 @@ fn an_open_racing_pack_creation_never_unlinks_it() {
     child.read_marker("REEF:STEP:PackRenamed");
     let pack_names = file_names(dir.path(), ".pack");
     assert_eq!(pack_names.len(), 1);
-    assert!(pack_rows(dir.path()).is_empty(), "no row before the rename");
+    assert_eq!(
+        pack_rows(dir.path()),
+        Vec::new(),
+        "no row before the rename"
+    );
     drop(ObjectCache::open(dir.path()).unwrap());
     assert_eq!(file_names(dir.path(), ".pack"), pack_names);
-    assert!(pack_rows(dir.path()).is_empty());
+    assert_eq!(pack_rows(dir.path()), Vec::new());
     child.send("go");
 
     child.read_marker("REEF:STEP:PackRowCommitted");
@@ -148,9 +177,12 @@ fn an_open_racing_pack_creation_never_unlinks_it() {
     child.read_marker("REEF:DONE");
     let status = child.finish();
     assert!(status.success(), "creator exited with {status:?}");
-    assert!(file_names(dir.path(), ".pack.tmp").is_empty());
+    assert_eq!(file_names(dir.path(), ".pack.tmp"), Vec::<String>::new());
     let cache = ObjectCache::open(dir.path()).unwrap();
-    assert_eq!(cache.get(&id).unwrap().as_deref(), Some(encoding.as_slice()));
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
     let rows = pack_rows(dir.path());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, 1, "the dropped creator seals its pack");

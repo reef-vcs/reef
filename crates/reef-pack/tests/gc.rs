@@ -1,16 +1,21 @@
 //! Tests 3, 4 and 5 of R4.03 PR 5: GC's concurrent writes, partial walks and atomic compaction
 //! (ADR 0128 decision 10).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test binary: a failed expectation is the failure report"
+)]
+
 mod common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{ChildProcess, blob, pseudo_random, tree, TreeEntry};
-use reef_objects::ObjectId;
-use reef_pack::testing::{self, CrashPoint, HookPoint};
+use common::{ChildProcess, TreeEntry, blob, pseudo_random, tree};
 use reef_pack::ObjectCache;
+use reef_pack::testing::{self, CrashPoint, HookPoint};
 
 fn fresh_cache() -> (tempfile::TempDir, Arc<ObjectCache>) {
     let dir = tempfile::tempdir().unwrap();
@@ -159,6 +164,8 @@ fn a_partial_walk_deletes_no_local_only_row() {
     assert!(cache.get(&unmarked_local_id).unwrap().is_some());
     assert!(cache.get(&on_store_id).unwrap().is_none());
     assert!(cache.get(&missing_id).unwrap().is_none());
+    assert!(cache.file_size(&unmarked_local_id).unwrap().is_some());
+    assert!(cache.file_size(&on_store_id).unwrap().is_none());
     assert_eq!(
         cache.get(&unmarked_local_id).unwrap().as_deref(),
         Some(unmarked_local.as_slice())
@@ -182,7 +189,7 @@ const COMPACTION_POINTS: [CrashPoint; 5] = [
 fn compaction_moves_rows_atomically() {
     for point in COMPACTION_POINTS {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = ChildProcess::spawn(
+        let child = ChildProcess::spawn(
             "child_compaction_crash",
             &[
                 ("REEF_PACK_CHILD_DIR", dir.path().to_str().unwrap()),

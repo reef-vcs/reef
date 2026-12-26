@@ -1,6 +1,12 @@
 //! Test 9 of R4.03 PR 5: a backup taken during writes copies its index, then each pack up to
 //! that index's length (ADR 0128 decision 11).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test binary: a failed expectation is the failure report"
+)]
+
 mod common;
 
 use std::sync::Arc;
@@ -68,7 +74,11 @@ fn a_copy_taken_during_writes_is_consistent() {
     let copy2 = tempfile::tempdir().unwrap();
     cache.backup_to(copy2.path()).unwrap();
     let reopened2 = ObjectCache::open(copy2.path()).unwrap();
-    for (id, encoding) in [(&id_one, &enc_one), (&id_two, &enc_two), (&id_three, &enc_three)] {
+    for (id, encoding) in [
+        (&id_one, &enc_one),
+        (&id_two, &enc_two),
+        (&id_three, &enc_three),
+    ] {
         assert_eq!(
             reopened2.get(id).unwrap().as_deref(),
             Some(encoding.as_slice())

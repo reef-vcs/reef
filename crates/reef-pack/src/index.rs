@@ -1,19 +1,158 @@
-//! The SQLite object index (ADR 0128 decision 8).
+//! The SQLite object index (ADR 0128 decision 8): packs, objects, `file_sizes`, `git_map` and
+//! `git_claims`.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use reef_objects::ObjectId;
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+use crate::cache::CacheError;
+
+/// The index's `application_id`: `REEF` in ASCII.
+const APPLICATION_ID: i32 = 0x5245_4546;
+/// The index's schema version (`PRAGMA user_version`).
+const USER_VERSION: i32 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE packs (
+  pack     INTEGER PRIMARY KEY,
+  name     TEXT NOT NULL UNIQUE,
+  state    INTEGER NOT NULL,
+  length   INTEGER NOT NULL,
+  live     INTEGER NOT NULL
+);
+CREATE TABLE objects (
+  id       BLOB PRIMARY KEY,
+  kind     INTEGER NOT NULL,
+  pack     INTEGER NOT NULL REFERENCES packs(pack),
+  offset   INTEGER NOT NULL,
+  stored   INTEGER NOT NULL,
+  raw_len  INTEGER NOT NULL,
+  added_at INTEGER NOT NULL,
+  on_store INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX objects_pack ON objects(pack, offset);
+CREATE TABLE file_sizes (
+  id       BLOB PRIMARY KEY,
+  size     INTEGER NOT NULL,
+  source   INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE git_map (
+  kind     INTEGER NOT NULL,
+  git_id   BLOB NOT NULL,
+  reef_id  BLOB NOT NULL,
+  PRIMARY KEY (kind, git_id)
+) WITHOUT ROWID;
+CREATE INDEX git_map_reef ON git_map(reef_id);
+CREATE TABLE git_claims (
+  kind     INTEGER NOT NULL,
+  git_id   BLOB NOT NULL,
+  reef_id  BLOB NOT NULL,
+  PRIMARY KEY (kind, git_id, reef_id)
+) WITHOUT ROWID;
+";
+
+/// One connection to `index.sqlite3`, shared under a mutex.
+#[derive(Debug)]
+pub(crate) struct Index {
+    conn: Mutex<Connection>,
+}
+
+impl Index {
+    /// Creates a new index database in `dir` with ADR 0128 decision 8's pragmas and schema.
+    pub(crate) fn create(dir: &Path) -> Result<Index, CacheError> {
+        let path = dir.join("index.sqlite3");
+        let conn = Connection::open(&path)?;
+        configure(&conn)?;
+        let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+        conn.pragma_update(None, "user_version", USER_VERSION)?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Index {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Opens an existing index database in `dir`.
+    pub(crate) fn open(dir: &Path) -> Result<Index, CacheError> {
+        let path = dir.join("index.sqlite3");
+        let conn = Connection::open(&path)?;
+        configure(&conn)?;
+        let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+        let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if application_id != APPLICATION_ID || user_version != USER_VERSION {
+            return Err(CacheError::UnsupportedFormat(format!(
+                "index application_id {application_id:#x}, user_version {user_version}"
+            )));
+        }
+        Ok(Index {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Locks the index connection.
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `body` inside one `BEGIN IMMEDIATE` transaction, rolling back on any error.
+    pub(crate) fn immediate<T>(
+        &self,
+        body: impl FnOnce(&Connection) -> Result<T, CacheError>,
+    ) -> Result<T, CacheError> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        match body(&conn) {
+            Ok(value) => {
+                if let Err(error) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(error.into());
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether `id` has a row in `objects`.
+    pub(crate) fn exists(&self, id: &ObjectId) -> Result<bool, CacheError> {
+        let conn = self.conn();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM objects WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+}
+
+fn configure(conn: &Connection) -> Result<(), CacheError> {
+    conn.busy_timeout(Duration::from_millis(5_000))?;
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
 
 #[cfg(test)]
-mod tests {
+mod helpers {
+    use reef_objects::ObjectId;
     use reef_objects::object::{Entry, EntryValue, Object, Tree};
-    use reef_objects::{ObjectId, decode};
 
-    use crate::ObjectCache;
-
-    fn blob(content: &[u8]) -> (ObjectId, Vec<u8>) {
+    pub(super) fn blob(content: &[u8]) -> (ObjectId, Vec<u8>) {
         let mut encoding = vec![1];
         encoding.extend_from_slice(content);
         (ObjectId::of(&encoding), encoding)
     }
 
-    fn tree(name: &str, id: ObjectId, size: u64) -> Vec<u8> {
+    pub(super) fn tree(name: &str, id: ObjectId, size: u64) -> Vec<u8> {
         let mut encoding = Vec::new();
         Object::Tree(Tree {
             entries: vec![Entry {
@@ -30,7 +169,7 @@ mod tests {
         encoding
     }
 
-    fn source(dir: &std::path::Path, id: ObjectId) -> Option<(i64, i64)> {
+    pub(super) fn source(dir: &std::path::Path, id: ObjectId) -> Option<(i64, i64)> {
         let conn = rusqlite::Connection::open(dir.join("index.sqlite3")).unwrap();
         conn.query_row(
             "SELECT size, source FROM file_sizes WHERE id = ?1",
@@ -39,43 +178,56 @@ mod tests {
         )
         .ok()
     }
+}
 
-    #[test]
-    fn sizes_come_only_from_trusted_trees() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = ObjectCache::init(dir.path()).unwrap();
-        let (blob_id, blob_encoding) = blob(b"hello");
+#[cfg(test)]
+#[test]
+fn sizes_come_only_from_trusted_trees() {
+    use reef_objects::{ObjectId, decode};
 
-        let untrusted = tree("a", blob_id, 123);
-        cache.insert(&untrusted, false).unwrap();
-        cache.flush().unwrap();
-        assert_eq!(cache.file_size(&blob_id).unwrap(), None);
+    use crate::ObjectCache;
 
-        let complete = tree("b", blob_id, 999);
-        cache.insert(&complete, true).unwrap();
-        cache.flush().unwrap();
-        assert_eq!(cache.file_size(&blob_id).unwrap(), Some(999));
-        assert_eq!(source(dir.path(), blob_id), Some((999, 2)));
+    use crate::index::helpers::{blob, source, tree};
 
-        // Content replaces a tree-derived size with source 1, and a later tree does not undo it.
-        cache.insert(&blob_encoding, false).unwrap();
-        cache.flush().unwrap();
-        assert_eq!(cache.file_size(&blob_id).unwrap(), Some(5));
-        assert_eq!(source(dir.path(), blob_id), Some((5, 1)));
-        let complete_again = tree("c", blob_id, 777);
-        cache.insert(&complete_again, true).unwrap();
-        cache.flush().unwrap();
-        assert_eq!(cache.file_size(&blob_id).unwrap(), Some(5));
-        assert_eq!(source(dir.path(), blob_id), Some((5, 1)));
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let (blob_id, blob_encoding) = blob(b"hello");
 
-        // A tree this machine wrote records its sizes even when it is not on the store.
-        let (local_id, local_encoding) = blob(b"written here");
-        let own_tree = tree("own", local_id, local_encoding.len() as u64 - 1);
-        assert!(decode(&own_tree).is_ok());
-        cache.insert_local(&own_tree, false).unwrap();
-        cache.flush().unwrap();
-        assert_eq!(cache.file_size(&local_id).unwrap(), Some(12));
-        assert_eq!(source(dir.path(), local_id), Some((12, 2)));
-        assert!(!cache.stat(&ObjectId::of(&own_tree)).unwrap().unwrap().on_store);
-    }
+    let untrusted = tree("a", blob_id, 123);
+    cache.insert(&untrusted, false).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.file_size(&blob_id).unwrap(), None);
+
+    let complete = tree("b", blob_id, 999);
+    cache.insert(&complete, true).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.file_size(&blob_id).unwrap(), Some(999));
+    assert_eq!(source(dir.path(), blob_id), Some((999, 2)));
+
+    // Content replaces a tree-derived size with source 1, and a later tree does not undo it.
+    cache.insert(&blob_encoding, false).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.file_size(&blob_id).unwrap(), Some(5));
+    assert_eq!(source(dir.path(), blob_id), Some((5, 1)));
+    let complete_again = tree("c", blob_id, 777);
+    cache.insert(&complete_again, true).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.file_size(&blob_id).unwrap(), Some(5));
+    assert_eq!(source(dir.path(), blob_id), Some((5, 1)));
+
+    // A tree this machine wrote records its sizes even when it is not on the store.
+    let (local_id, local_encoding) = blob(b"written here");
+    let own_tree = tree("own", local_id, local_encoding.len() as u64 - 1);
+    assert!(decode(&own_tree).is_ok());
+    cache.insert_local(&own_tree, false).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.file_size(&local_id).unwrap(), Some(12));
+    assert_eq!(source(dir.path(), local_id), Some((12, 2)));
+    assert!(
+        !cache
+            .stat(&ObjectId::of(&own_tree))
+            .unwrap()
+            .unwrap()
+            .on_store
+    );
 }

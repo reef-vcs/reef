@@ -2,6 +2,12 @@
 //! holds every object whose flush returned, refuses nothing it holds, and has no row past a
 //! pack's end (ADR 0128 decision 9, brief decision 4).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test binary: a failed expectation is the failure report"
+)]
+
 mod common;
 
 use std::path::PathBuf;
@@ -41,7 +47,7 @@ fn every_write_boundary() {
     for &point in CrashPoint::ALL {
         let dir = tempfile::tempdir().unwrap();
         drop(ObjectCache::init(dir.path()).unwrap());
-        let mut child = ChildProcess::spawn(
+        let child = ChildProcess::spawn(
             "child_crash_at_boundary",
             &[
                 ("REEF_PACK_CHILD_DIR", dir.path().to_str().unwrap()),
@@ -73,18 +79,20 @@ fn every_write_boundary() {
         }
 
         if is_compaction_point(point) {
-            // GC deleted the two unmarked blobs before compaction began; the marked one must
-            // survive a crash at every compaction point.
-            let (id_one, enc_one) = blob(&pseudo_random(1, 4_096));
-            let (id_two, _) = blob(&pseudo_random(2, 4_096));
-            let (id_three, _) = blob(&pseudo_random(3, 4_096));
+            // Both flushed objects must survive a crash at every compaction point: X lives in
+            // the first pack and Y in the under-full pack compaction copies.
+            let (id_x, enc_x) = blob(&pseudo_random(31, 4_096));
+            let (id_y, enc_y) = blob(&pseudo_random(32, 4_096));
             assert_eq!(
-                cache.get(&id_one).unwrap().as_deref(),
-                Some(enc_one.as_slice()),
-                "marked object missing after crash at {point:?}"
+                cache.get(&id_x).unwrap().as_deref(),
+                Some(enc_x.as_slice()),
+                "first object missing after crash at {point:?}"
             );
-            assert!(cache.get(&id_two).unwrap().is_none());
-            assert!(cache.get(&id_three).unwrap().is_none());
+            assert_eq!(
+                cache.get(&id_y).unwrap().as_deref(),
+                Some(enc_y.as_slice()),
+                "copied object missing after crash at {point:?}"
+            );
         } else {
             let (base_id, base_encoding) = baseline();
             assert_eq!(
@@ -120,18 +128,23 @@ fn child_crash_at_boundary() {
     let point = CrashPoint::from_name(&std::env::var("REEF_PACK_CHILD_POINT").unwrap()).unwrap();
     let dir = PathBuf::from(dir);
     if is_compaction_point(point) {
-        let cache = ObjectCache::init(&dir).unwrap();
-        let (id_one, enc_one) = blob(&pseudo_random(1, 4_096));
-        let (_, enc_two) = blob(&pseudo_random(2, 4_096));
-        let (_, enc_three) = blob(&pseudo_random(3, 4_096));
-        for encoding in [&enc_one, &enc_two, &enc_three] {
-            cache.insert(encoding, false).unwrap();
-        }
-        cache.flush().unwrap();
-        drop(cache);
+        let (id_x, enc_x) = blob(&pseudo_random(31, 4_096));
+        let (id_y, enc_y) = blob(&pseudo_random(32, 4_096));
+        // Two live instances race on X: A's copy gets the row, B's copy and Y share B's pack,
+        // leaving B's sealed pack under half live (X's record is ignored) while both objects
+        // stay indexed and readable.
+        let cache_a = ObjectCache::open(&dir).unwrap();
+        let cache_b = ObjectCache::open(&dir).unwrap();
+        cache_a.insert(&enc_x, false).unwrap();
+        cache_b.insert(&enc_x, false).unwrap();
+        cache_b.insert(&enc_y, false).unwrap();
+        cache_a.flush().unwrap();
+        cache_b.flush().unwrap();
+        drop(cache_a);
+        drop(cache_b);
         let cache = ObjectCache::open(&dir).unwrap();
         testing::arm(Some(point));
-        let _ = cache.gc(&[id_one], i64::MAX);
+        let _ = cache.gc(&[id_x, id_y], i64::MAX);
         panic!("gc returned without aborting at {point:?}");
     }
     let (_, base_encoding) = baseline();

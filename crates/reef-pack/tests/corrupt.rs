@@ -1,6 +1,12 @@
 //! Test 6 of R4.03 PR 5: a corrupt record reads as a miss, drops its row, and a complete
 //! refetch restores it (ADR 0128 decision 8, threat row S-439).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test binary: a failed expectation is the failure report"
+)]
+
 mod common;
 
 use std::future::Future;
@@ -8,9 +14,7 @@ use std::pin::Pin;
 
 use common::{blob, inspect_index};
 use reef_objects::ObjectId;
-use reef_pack::{
-    Closure, ObjectCache, ObjectSink, ObjectSource, SourceError, Want,
-};
+use reef_pack::{Closure, ObjectCache, ObjectSink, ObjectSource, SourceError, Want};
 
 #[derive(Debug)]
 struct TestSource {
@@ -49,7 +53,7 @@ fn flip_payload_byte(dir: &std::path::Path, id: &ObjectId) {
     let offset = usize::try_from(offset).unwrap();
     let stored = usize::try_from(stored).unwrap();
     assert!(stored > 48, "a record has a payload");
-    let at = offset + 48 + stored / 2;
+    let at = offset + 48 + (stored - 48) / 2;
     bytes[at] ^= 0x40;
     std::fs::write(&path, bytes).unwrap();
 }
@@ -75,16 +79,16 @@ fn a_flipped_byte_reads_as_a_miss() {
         cache.get(&a_id).unwrap().is_none(),
         "the corrupt local-only object is a miss"
     );
-    assert!(
-        cache.stat(&a_id).unwrap().is_none(),
-        "its row was dropped"
-    );
+    assert!(cache.stat(&a_id).unwrap().is_none(), "its row was dropped");
     assert!(
         cache.get(&b_id).unwrap().is_none(),
         "the corrupt on_store object is a miss too"
     );
     assert!(cache.stat(&b_id).unwrap().is_none());
-    assert!(common::object_rows(dir.path()).is_empty());
+    assert_eq!(
+        common::object_rows(dir.path()),
+        Vec::<common::RawObjectRow>::new()
+    );
 
     // The on_store 1 row is refetched from a source with complete set; on_store becomes 1.
     let source = TestSource {
@@ -98,7 +102,7 @@ fn a_flipped_byte_reads_as_a_miss() {
         path_prefixes: Vec::new(),
     };
     let missing = pollster::block_on(source.fetch(want, &cache)).unwrap();
-    assert!(missing.is_empty());
+    assert_eq!(missing, Vec::<ObjectId>::new());
     cache.flush().unwrap();
     assert_eq!(
         cache.get(&b_id).unwrap().as_deref(),

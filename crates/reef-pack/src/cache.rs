@@ -1,0 +1,940 @@
+//! The local cache: `ObjectCache`, its packs, pending writes, verified reads, flushes and
+//! file sizes (ADR 0128 decisions 8 to 10 and 13).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use reef_error::{Classify, ErrorKind};
+use reef_objects::git::{self, GitHash};
+use reef_objects::object::{EntryValue, Object};
+use reef_objects::{Kind, ObjectId, decode, kind_of};
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+use crate::backup::{self, BackupStats};
+use crate::gc::{self, GcStats};
+use crate::gitmap::{GitMap, MapKind};
+use crate::hook::{self, HookPoint};
+use crate::index::Index;
+use crate::pack::{self, PACK_HEADER_LEN, PACK_SEAL_BYTES, RecordReadError};
+use crate::rebuild::{self, RebuildStats};
+use crate::recover;
+use crate::source::ObjectSink;
+
+/// Flush once this many bytes are buffered for the active pack (8 MiB).
+const FLUSH_BYTES: usize = 8 * 1024 * 1024;
+/// The pack format version written to `format`.
+const FORMAT: &[u8] = b"1\n";
+
+/// Why an object cache operation failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CacheError {
+    /// Reading or writing a file failed.
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    /// SQLite failed.
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// An encoding is not a valid Reef object.
+    #[error("invalid object: {0}")]
+    Format(#[from] reef_objects::FormatError),
+    /// The store directory has a format this build does not understand.
+    #[error("unsupported cache format: {0}")]
+    UnsupportedFormat(String),
+    /// The cache's state or bytes are corrupt.
+    #[error("corrupt cache: {0}")]
+    Corrupt(String),
+}
+
+impl Classify for CacheError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            CacheError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                ErrorKind::PermissionDenied
+            }
+            CacheError::Io(_) => ErrorKind::Io,
+            CacheError::Format(_) => ErrorKind::InvalidArgument,
+            CacheError::UnsupportedFormat(_) => ErrorKind::Unsupported,
+            CacheError::Sqlite(_) | CacheError::Corrupt(_) => ErrorKind::Internal,
+        }
+    }
+}
+
+/// What `stat` reports about an indexed object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stat {
+    /// The object's kind.
+    pub kind: Kind,
+    /// The decoded encoding's length in bytes.
+    pub raw_len: u32,
+    /// Whether the store holds this object and its whole closure.
+    pub on_store: bool,
+    /// Unix milliseconds when the id was last written or refreshed.
+    pub added_at_ms: i64,
+}
+
+/// Lowercase hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The current time in Unix milliseconds, or the test clock under the `testing` feature.
+pub(crate) fn now_ms() -> i64 {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = crate::testing::now_override() {
+        return ms;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// An object's verified encoding waiting in memory for reads and for the next flush.
+struct PendingEntry {
+    encoding: Arc<[u8]>,
+    on_store: bool,
+}
+
+#[derive(Clone)]
+struct Claim {
+    kind: MapKind,
+    git_id: Vec<u8>,
+    reef: ObjectId,
+}
+
+/// One verified object prepared for a pack record.
+struct Prepared {
+    id: ObjectId,
+    kind: Kind,
+    raw_len: u32,
+    stored_len: i64,
+    record: Vec<u8>,
+    on_store: bool,
+    local_tree: bool,
+    content_size: Option<u64>,
+    tree_entries: Vec<(ObjectId, u64)>,
+    claims: Vec<Claim>,
+}
+
+struct Refresh {
+    prepared: Prepared,
+}
+
+pub(crate) struct ActivePack {
+    pub(crate) pack_id: i64,
+    pub(crate) file: File,
+    pub(crate) length: i64,
+    pub(crate) live: i64,
+}
+
+/// The writer state of one instance: its own locked pack, its buffer and pending work.
+pub(crate) struct WriterState {
+    pub(crate) pack: Option<ActivePack>,
+    buffer: Vec<u8>,
+    new_records: Vec<Prepared>,
+    refreshes: Vec<Refresh>,
+    buffer_written: bool,
+}
+
+impl WriterState {
+    fn new() -> WriterState {
+        WriterState {
+            pack: None,
+            buffer: Vec::new(),
+            new_records: Vec::new(),
+            refreshes: Vec::new(),
+            buffer_written: false,
+        }
+    }
+}
+
+/// One backend instance's local object cache. Several may share a directory, in one process or
+/// more; each writer holds the lock on its own pack for its life.
+pub struct ObjectCache {
+    pub(crate) dir: PathBuf,
+    pub(crate) index: Index,
+    pub(crate) writer: Mutex<WriterState>,
+    pending: RwLock<HashMap<ObjectId, PendingEntry>>,
+}
+
+fn lock_writer(writer: &Mutex<WriterState>) -> MutexGuard<'_, WriterState> {
+    writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn read_pending(
+    pending: &RwLock<HashMap<ObjectId, PendingEntry>>,
+) -> RwLockReadGuard<'_, HashMap<ObjectId, PendingEntry>> {
+    pending
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_pending(
+    pending: &RwLock<HashMap<ObjectId, PendingEntry>>,
+) -> RwLockWriteGuard<'_, HashMap<ObjectId, PendingEntry>> {
+    pending
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ObjectCache {
+    /// Creates the cache directory's `format`, `packs/` and `index.sqlite3` (or opens them if
+    /// they exist) and recovers any dead packs.
+    pub fn init(dir: &Path) -> Result<Self, CacheError> {
+        std::fs::create_dir_all(dir.join("packs"))?;
+        let format_path = dir.join("format");
+        match std::fs::read(&format_path) {
+            Ok(bytes) => {
+                if bytes != FORMAT {
+                    return Err(CacheError::UnsupportedFormat(format!(
+                        "format is {:?}, not \"1\\n\"",
+                        String::from_utf8_lossy(&bytes)
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::write(&format_path, FORMAT)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let index = if dir.join("index.sqlite3").exists() {
+            Index::open(dir)?
+        } else {
+            Index::create(dir)?
+        };
+        recover::run(&index, &dir.join("packs"))?;
+        Ok(ObjectCache {
+            dir: dir.to_path_buf(),
+            index,
+            writer: Mutex::new(WriterState::new()),
+            pending: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Opens an existing cache and recovers only packs whose lock it can take.
+    pub fn open(dir: &Path) -> Result<Self, CacheError> {
+        let format = std::fs::read(dir.join("format"))?;
+        if format != FORMAT {
+            return Err(CacheError::UnsupportedFormat(format!(
+                "format is {:?}, not \"1\\n\"",
+                String::from_utf8_lossy(&format)
+            )));
+        }
+        let index = Index::open(dir)?;
+        recover::run(&index, &dir.join("packs"))?;
+        Ok(ObjectCache {
+            dir: dir.to_path_buf(),
+            index,
+            writer: Mutex::new(WriterState::new()),
+            pending: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// The only way in: hashes, decodes, and appends (or queues a refresh). `on_store` is the
+    /// store's `COMPLETE` answer for a delivered tree too, so such a tree records its sizes;
+    /// a tree delivered without it records none.
+    pub fn insert(&self, encoding: &[u8], on_store: bool) -> Result<ObjectId, CacheError> {
+        self.insert_impl(encoding, on_store, false)
+    }
+
+    /// Inserts an object this machine wrote (`write_file`, `write_tree`). It verifies exactly
+    /// as [`ObjectCache::insert`] does and also records a tree's file sizes.
+    pub fn insert_local(&self, encoding: &[u8], on_store: bool) -> Result<ObjectId, CacheError> {
+        self.insert_impl(encoding, on_store, true)
+    }
+
+    fn insert_impl(
+        &self,
+        encoding: &[u8],
+        on_store: bool,
+        local_tree: bool,
+    ) -> Result<ObjectId, CacheError> {
+        let id = ObjectId::of(encoding);
+        let prepared = prepare(id, encoding, on_store, local_tree)?;
+        let encoding_arc: Arc<[u8]> = Arc::from(encoding);
+        let mut writer = lock_writer(&self.writer);
+        {
+            let mut pending = write_pending(&self.pending);
+            if let Some(entry) = pending.get_mut(&id) {
+                if on_store && !entry.on_store {
+                    entry.on_store = true;
+                    set_prepared_on_store(&mut writer, &id, true);
+                }
+                self.index
+                    .immediate(|conn| apply_metadata(conn, &prepared))?;
+                return Ok(id);
+            }
+            let exists = self.index.exists(&id)?;
+            if exists {
+                self.index
+                    .immediate(|conn| apply_metadata(conn, &prepared))?;
+                pending.insert(
+                    id,
+                    PendingEntry {
+                        encoding: encoding_arc,
+                        on_store,
+                    },
+                );
+                writer.refreshes.push(Refresh { prepared });
+                return Ok(id);
+            }
+        }
+        self.ensure_pack(&mut writer)?;
+        self.index
+            .immediate(|conn| apply_metadata(conn, &prepared))?;
+        writer.buffer.extend_from_slice(&prepared.record);
+        writer.new_records.push(prepared);
+        write_pending(&self.pending).insert(
+            id,
+            PendingEntry {
+                encoding: encoding_arc,
+                on_store,
+            },
+        );
+        if writer.buffer.len() >= FLUSH_BYTES {
+            self.flush_locked(&mut writer)?;
+        }
+        Ok(id)
+    }
+
+    /// Gets an object's verified encoding: pending first, then the index and its pack.
+    pub fn get(&self, id: &ObjectId) -> Result<Option<Arc<[u8]>>, CacheError> {
+        if let Some(entry) = read_pending(&self.pending).get(id) {
+            return Ok(Some(Arc::clone(&entry.encoding)));
+        }
+        for attempt in 0..2 {
+            let row: Option<(i64, i64, i64, i64, String)> = {
+                let conn = self.index.conn();
+                conn.query_row(
+                    "SELECT o.kind, o.pack, o.offset, o.stored, p.name \
+                     FROM objects o JOIN packs p ON p.pack = o.pack WHERE o.id = ?1",
+                    params![id.as_bytes().as_slice()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+            };
+            let Some((kind, pack_id, offset, stored, name)) = row else {
+                return Ok(None);
+            };
+            let path = self.dir.join("packs").join(format!("{name}.pack"));
+            let offset = u64::try_from(offset)
+                .map_err(|_| CacheError::Corrupt("negative object offset".to_owned()))?;
+            let stored_u32 = u32::try_from(stored)
+                .map_err(|_| CacheError::Corrupt("object stored length exceeds u32".to_owned()))?;
+            match pack::read_record(&path, offset, stored_u32, id) {
+                Ok(raw) => {
+                    let raw_kind = kind_of(&raw).map(|found| i64::from(found.byte()));
+                    if raw_kind != Ok(kind) {
+                        let reason = format!("row kind {kind} does not match the record");
+                        self.drop_corrupt_row(id, pack_id, offset, stored, &name, &reason)?;
+                        return Ok(None);
+                    }
+                    return Ok(Some(Arc::from(raw)));
+                }
+                Err(RecordReadError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    if attempt == 0 {
+                        continue;
+                    }
+                    self.drop_corrupt_row(
+                        id,
+                        pack_id,
+                        offset,
+                        stored,
+                        &name,
+                        "the pack file is gone",
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    let reason = match error {
+                        RecordReadError::Io(error) => error.to_string(),
+                        RecordReadError::Corrupt(reason) => reason,
+                    };
+                    self.drop_corrupt_row(id, pack_id, offset, stored, &name, &reason)?;
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn drop_corrupt_row(
+        &self,
+        id: &ObjectId,
+        pack_id: i64,
+        offset: u64,
+        stored: i64,
+        name: &str,
+        reason: &str,
+    ) -> Result<(), CacheError> {
+        tracing::warn!(
+            id = %id.hex(),
+            pack = %name,
+            "dropping a corrupt object row: {reason}"
+        );
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        self.index.immediate(|conn| {
+            let changed = conn.execute(
+                "DELETE FROM objects WHERE id = ?1 AND pack = ?2 AND offset = ?3",
+                params![id.as_bytes().as_slice(), pack_id, offset],
+            )?;
+            if changed == 1 {
+                conn.execute(
+                    "UPDATE packs SET live = MAX(live - ?1, 0) WHERE pack = ?2",
+                    params![stored, pack_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Looks up an object's row without reading its bytes.
+    pub fn stat(&self, id: &ObjectId) -> Result<Option<Stat>, CacheError> {
+        let conn = self.index.conn();
+        let row: Option<(i64, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT kind, raw_len, on_store, added_at FROM objects WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((kind, raw_len, on_store, added_at)) = row else {
+            return Ok(None);
+        };
+        let kind_byte =
+            u8::try_from(kind).map_err(|_| CacheError::Corrupt(format!("object kind {kind}")))?;
+        let kind = Kind::from_byte(kind_byte)
+            .ok_or_else(|| CacheError::Corrupt(format!("object kind {kind}")))?;
+        let raw_len = u32::try_from(raw_len)
+            .map_err(|_| CacheError::Corrupt("object raw_len exceeds u32".to_owned()))?;
+        Ok(Some(Stat {
+            kind,
+            raw_len,
+            on_store: on_store != 0,
+            added_at_ms: added_at,
+        }))
+    }
+
+    /// The content size recorded for a file id, if any.
+    pub fn file_size(&self, id: &ObjectId) -> Result<Option<u64>, CacheError> {
+        let conn = self.index.conn();
+        let size: Option<i64> = conn
+            .query_row(
+                "SELECT size FROM file_sizes WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        size.map(|value| {
+            u64::try_from(value).map_err(|_| CacheError::Corrupt("a negative file size".to_owned()))
+        })
+        .transpose()
+    }
+
+    /// Records a content length from this machine's own content (source 1), replacing any
+    /// tree-derived size.
+    pub fn set_file_size(&self, id: &ObjectId, size: u64) -> Result<(), CacheError> {
+        let size = i64::try_from(size)
+            .map_err(|_| CacheError::Corrupt("a file size exceeds i64".to_owned()))?;
+        self.index.immediate(|conn| {
+            conn.execute(
+                "INSERT INTO file_sizes (id, size, source) VALUES (?1, ?2, 1) \
+                 ON CONFLICT(id) DO UPDATE SET size = excluded.size, source = 1",
+                params![id.as_bytes().as_slice(), size],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Writes buffered records to the active pack, syncs it and commits their rows.
+    pub fn flush(&self) -> Result<(), CacheError> {
+        let mut writer = lock_writer(&self.writer);
+        self.flush_locked(&mut writer)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one flush sequence: write, sync, one transaction, hooks in order"
+    )]
+    fn flush_locked(&self, writer: &mut WriterState) -> Result<(), CacheError> {
+        if writer.new_records.is_empty() && writer.refreshes.is_empty() {
+            return Ok(());
+        }
+        if writer.pack.is_none() {
+            self.ensure_pack(writer)?;
+        }
+        if !writer.new_records.is_empty() && !writer.buffer_written {
+            let Some(pack) = writer.pack.as_mut() else {
+                return Err(CacheError::Corrupt("no active pack".to_owned()));
+            };
+            pack.file.write_all(&writer.buffer)?;
+            hook::hit(HookPoint::AfterAppend);
+            pack.file.sync_data()?;
+            hook::hit(HookPoint::AfterFdatasync);
+            writer.buffer_written = true;
+        }
+        let now = now_ms();
+        let outcome = {
+            let Some(pack) = writer.pack.as_mut() else {
+                return Err(CacheError::Corrupt("no active pack".to_owned()));
+            };
+            self.index.immediate(|conn| {
+                let base_length = pack.length;
+                let mut added_len = 0i64;
+                let mut added_live = 0i64;
+                let mut offset = base_length;
+                for prepared in &writer.new_records {
+                    let changed = conn.execute(
+                        "INSERT OR IGNORE INTO objects \
+                         (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            prepared.id.as_bytes().as_slice(),
+                            i64::from(prepared.kind.byte()),
+                            pack.pack_id,
+                            offset,
+                            prepared.stored_len,
+                            i64::from(prepared.raw_len),
+                            now,
+                            i64::from(prepared.on_store),
+                        ],
+                    )?;
+                    if changed == 1 {
+                        added_live = added_live.saturating_add(prepared.stored_len);
+                    }
+                    apply_metadata(conn, prepared)?;
+                    offset = offset.saturating_add(prepared.stored_len);
+                    added_len = added_len.saturating_add(prepared.stored_len);
+                }
+                let mut extra_written = false;
+                for refresh in &writer.refreshes {
+                    let updated = conn.execute(
+                        "UPDATE objects SET added_at = ?1 WHERE id = ?2",
+                        params![now, refresh.prepared.id.as_bytes().as_slice()],
+                    )?;
+                    if updated == 1 {
+                        if refresh.prepared.on_store {
+                            conn.execute(
+                                "UPDATE objects SET on_store = 1 WHERE id = ?1",
+                                params![refresh.prepared.id.as_bytes().as_slice()],
+                            )?;
+                        }
+                        apply_metadata(conn, &refresh.prepared)?;
+                    } else {
+                        pack.file.write_all(&refresh.prepared.record)?;
+                        extra_written = true;
+                        let row_offset = base_length.saturating_add(added_len);
+                        let changed = conn.execute(
+                            "INSERT OR IGNORE INTO objects \
+                             (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![
+                                refresh.prepared.id.as_bytes().as_slice(),
+                                i64::from(refresh.prepared.kind.byte()),
+                                pack.pack_id,
+                                row_offset,
+                                refresh.prepared.stored_len,
+                                i64::from(refresh.prepared.raw_len),
+                                now,
+                                i64::from(refresh.prepared.on_store),
+                            ],
+                        )?;
+                        if changed == 1 {
+                            added_live = added_live.saturating_add(refresh.prepared.stored_len);
+                        }
+                        apply_metadata(conn, &refresh.prepared)?;
+                        added_len = added_len.saturating_add(refresh.prepared.stored_len);
+                    }
+                }
+                if added_len != 0 || added_live != 0 {
+                    conn.execute(
+                        "UPDATE packs SET length = length + ?1, live = live + ?2 WHERE pack = ?3",
+                        params![added_len, added_live, pack.pack_id],
+                    )?;
+                }
+                if extra_written {
+                    hook::hit(HookPoint::AfterAppend);
+                    pack.file.sync_data()?;
+                    hook::hit(HookPoint::AfterFdatasync);
+                }
+                hook::hit(HookPoint::InsideTransaction);
+                Ok((added_len, added_live))
+            })
+        };
+        match outcome {
+            Ok((added_len, added_live)) => {
+                hook::hit(HookPoint::AfterCommit);
+                if let Some(pack) = writer.pack.as_mut() {
+                    pack.length = pack.length.saturating_add(added_len);
+                    pack.live = pack.live.saturating_add(added_live);
+                }
+                writer.new_records.clear();
+                writer.refreshes.clear();
+                writer.buffer.clear();
+                writer.buffer_written = false;
+                write_pending(&self.pending).clear();
+                let needs_seal = writer
+                    .pack
+                    .as_ref()
+                    .is_some_and(|pack| pack.length >= PACK_SEAL_BYTES);
+                if needs_seal {
+                    self.seal_active(writer)?;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(pack) = writer.pack.as_mut() {
+                    let _ = pack.file.set_len(u64::try_from(pack.length).unwrap_or(0));
+                    let _ = pack.file.sync_data();
+                }
+                writer.buffer_written = false;
+                Err(error)
+            }
+        }
+    }
+
+    fn seal_active(&self, writer: &mut WriterState) -> Result<(), CacheError> {
+        let Some(pack) = writer.pack.as_ref() else {
+            return Ok(());
+        };
+        let pack_id = pack.pack_id;
+        self.index.immediate(|conn| {
+            conn.execute(
+                "UPDATE packs SET state = 1 WHERE pack = ?1",
+                params![pack_id],
+            )?;
+            Ok(())
+        })?;
+        // Dropping the file releases the exclusive lock.
+        writer.pack = None;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_pack(&self, writer: &mut WriterState) -> Result<(), CacheError> {
+        if writer.pack.is_some() {
+            return Ok(());
+        }
+        let packs_dir = self.dir.join("packs");
+        std::fs::create_dir_all(&packs_dir)?;
+        loop {
+            let id = pack::random_pack_id();
+            let name = pack::pack_name(&id);
+            let tmp_path = packs_dir.join(format!("{name}.pack.tmp"));
+            let final_path = packs_dir.join(format!("{name}.pack"));
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            };
+            hook::hit(HookPoint::PackTmpCreated);
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    continue;
+                }
+                Err(TryLockError::Error(error)) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(error.into());
+                }
+            }
+            hook::hit(HookPoint::PackLockHeld);
+            let header = pack::pack_header(&id);
+            if let Err(error) = file.write_all(&header).and_then(|()| file.sync_data()) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(error.into());
+            }
+            if let Err(error) = std::fs::rename(&tmp_path, &final_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                ) {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            hook::hit(HookPoint::PackRenamed);
+            let pack_id = self.index.immediate(|conn| {
+                conn.execute(
+                    "INSERT INTO packs (name, state, length, live) VALUES (?1, 0, ?2, 0)",
+                    params![name, i64::try_from(PACK_HEADER_LEN).unwrap_or(32)],
+                )?;
+                Ok(conn.last_insert_rowid())
+            });
+            let pack_id = match pack_id {
+                Ok(pack_id) => pack_id,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&final_path);
+                    return Err(error);
+                }
+            };
+            hook::hit(HookPoint::PackRowCommitted);
+            writer.pack = Some(ActivePack {
+                pack_id,
+                file,
+                length: i64::try_from(PACK_HEADER_LEN).unwrap_or(32),
+                live: 0,
+            });
+            return Ok(());
+        }
+    }
+
+    /// Marks the listed objects as held by the store and their whole closure.
+    pub fn mark_on_store(&self, ids: &[ObjectId]) -> Result<(), CacheError> {
+        let mut writer = lock_writer(&self.writer);
+        {
+            let mut pending = write_pending(&self.pending);
+            for id in ids {
+                if let Some(entry) = pending.get_mut(id) {
+                    entry.on_store = true;
+                }
+                set_prepared_on_store(&mut writer, id, true);
+            }
+        }
+        self.index.immediate(|conn| {
+            for id in ids {
+                conn.execute(
+                    "UPDATE objects SET on_store = 1 WHERE id = ?1",
+                    params![id.as_bytes().as_slice()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Clears `on_store` on every row after `STORE_RESTORED` or `STORE_ROLLED_BACK`.
+    pub fn clear_on_store(&self) -> Result<(), CacheError> {
+        let mut writer = lock_writer(&self.writer);
+        {
+            let mut pending = write_pending(&self.pending);
+            for entry in pending.values_mut() {
+                entry.on_store = false;
+            }
+            for prepared in &mut writer.new_records {
+                prepared.on_store = false;
+            }
+            for refresh in &mut writer.refreshes {
+                refresh.prepared.on_store = false;
+            }
+        }
+        self.index.immediate(|conn| {
+            conn.execute("UPDATE objects SET on_store = 0", [])?;
+            Ok(())
+        })
+    }
+
+    /// Ids reachable from `roots` by references, present here, with `on_store = 0`.
+    pub fn local_only(&self, roots: &[ObjectId]) -> Result<Vec<ObjectId>, CacheError> {
+        let mut seen: HashSet<ObjectId> = HashSet::new();
+        let mut result: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut queue: Vec<ObjectId> = roots.to_vec();
+        while let Some(id) = queue.pop() {
+            if id == ObjectId::ROOT_COMMIT || id == ObjectId::EMPTY_TREE {
+                continue;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            let (encoding, on_store) = {
+                let pending = read_pending(&self.pending);
+                if let Some(entry) = pending.get(&id) {
+                    (Arc::clone(&entry.encoding), entry.on_store)
+                } else {
+                    drop(pending);
+                    let Some(stat) = self.stat(&id)? else {
+                        continue;
+                    };
+                    let Some(bytes) = self.get(&id)? else {
+                        continue;
+                    };
+                    (bytes, stat.on_store)
+                }
+            };
+            if !on_store {
+                result.insert(id);
+            }
+            let object = decode(&encoding)?;
+            queue.extend(object.references());
+        }
+        Ok(result.into_iter().collect())
+    }
+
+    /// Collects the local cache from `heads`, keeping rows newer than `keep_newer_ms`, then
+    /// compacts under-full sealed packs (ADR 0128 decision 10).
+    pub fn gc(&self, heads: &[ObjectId], keep_newer_ms: i64) -> Result<GcStats, CacheError> {
+        gc::gc(self, heads, keep_newer_ms)
+    }
+
+    /// Copies the index with SQLite's backup API, then each listed pack up to its index length.
+    pub fn backup_to(&self, dest: &Path) -> Result<BackupStats, CacheError> {
+        backup::backup_to(self, dest)
+    }
+
+    /// Rebuilds `index.sqlite3` from the packs in `dir`.
+    pub fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
+        rebuild::rebuild_index(dir)
+    }
+
+    /// The checked pairings and claims of this cache.
+    pub fn git_map(&self) -> GitMap<'_> {
+        GitMap::new(&self.index)
+    }
+}
+
+impl ObjectSink for ObjectCache {
+    fn put(&self, encoding: &[u8], complete: bool) -> Result<ObjectId, CacheError> {
+        self.insert(encoding, complete)
+    }
+}
+
+impl Drop for ObjectCache {
+    fn drop(&mut self) {
+        let mut writer = lock_writer(&self.writer);
+        let flushed = self.flush_locked(&mut writer).is_ok();
+        if flushed && writer.pack.is_some() {
+            let _ = self.seal_active(&mut writer);
+        }
+    }
+}
+
+fn prepare(
+    id: ObjectId,
+    encoding: &[u8],
+    on_store: bool,
+    local_tree: bool,
+) -> Result<Prepared, CacheError> {
+    let object = decode(encoding)?;
+    let kind = kind_of(encoding)?;
+    let mut content_size = None;
+    let mut tree_entries = Vec::new();
+    let mut claims = Vec::new();
+    match &object {
+        Object::Blob(content) => {
+            content_size = Some(u64::try_from(content.len()).unwrap_or(u64::MAX));
+        }
+        Object::ChunkList(list) => {
+            content_size = Some(list.total_size);
+        }
+        Object::Tree(tree) => {
+            for entry in &tree.entries {
+                if let EntryValue::File { id, size, .. } = &entry.value {
+                    tree_entries.push((*id, *size));
+                }
+            }
+        }
+        Object::Commit(commit) if !commit.git_origin.is_empty() => {
+            if let Ok(tree_git_id) = git::origin_tree(commit.git_origin) {
+                let hash_kind = match tree_git_id.len() {
+                    20 => Some(GitHash::Sha1),
+                    32 => Some(GitHash::Sha256),
+                    _ => None,
+                };
+                if let Some(hash_kind) = hash_kind
+                    && let Ok(commit_git_id) = git::commit_id(hash_kind, commit.git_origin)
+                    && let Some(first_tree) = commit.trees.first()
+                {
+                    claims.push(Claim {
+                        kind: MapKind::Commit,
+                        git_id: commit_git_id,
+                        reef: id,
+                    });
+                    claims.push(Claim {
+                        kind: MapKind::Tree,
+                        git_id: tree_git_id,
+                        reef: *first_tree,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    let record = pack::encode_record(&id, encoding)?;
+    let stored_len = i64::try_from(record.len())
+        .map_err(|_| CacheError::Corrupt("a record exceeds i64".to_owned()))?;
+    let raw_len = u32::try_from(encoding.len())
+        .map_err(|_| CacheError::Corrupt("an encoding exceeds u32".to_owned()))?;
+    Ok(Prepared {
+        id,
+        kind,
+        raw_len,
+        stored_len,
+        record,
+        on_store,
+        local_tree,
+        content_size,
+        tree_entries,
+        claims,
+    })
+}
+
+fn apply_metadata(conn: &Connection, prepared: &Prepared) -> Result<(), CacheError> {
+    if let Some(size) = prepared.content_size {
+        let size = i64::try_from(size)
+            .map_err(|_| CacheError::Corrupt("a content size exceeds i64".to_owned()))?;
+        conn.execute(
+            "INSERT INTO file_sizes (id, size, source) VALUES (?1, ?2, 1) \
+             ON CONFLICT(id) DO UPDATE SET size = excluded.size, source = 1",
+            params![prepared.id.as_bytes().as_slice(), size],
+        )?;
+    }
+    if prepared.local_tree || prepared.on_store {
+        for (file_id, size) in &prepared.tree_entries {
+            let size = i64::try_from(*size)
+                .map_err(|_| CacheError::Corrupt("a tree file size exceeds i64".to_owned()))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO file_sizes (id, size, source) VALUES (?1, ?2, 2)",
+                params![file_id.as_bytes().as_slice(), size],
+            )?;
+        }
+    }
+    for claim in &prepared.claims {
+        conn.execute(
+            "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) VALUES (?1, ?2, ?3)",
+            params![
+                claim.kind.as_u8(),
+                claim.git_id.as_slice(),
+                claim.reef.as_bytes().as_slice()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn set_prepared_on_store(writer: &mut WriterState, id: &ObjectId, on_store: bool) {
+    for prepared in &mut writer.new_records {
+        if prepared.id == *id {
+            prepared.on_store = on_store;
+        }
+    }
+    for refresh in &mut writer.refreshes {
+        if refresh.prepared.id == *id {
+            refresh.prepared.on_store = on_store;
+        }
+    }
+}

@@ -1,0 +1,150 @@
+//! Deterministic crash and concurrency hooks (brief decision 4), exposed only with the
+//! `testing` feature. Production builds never compile this module.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+pub use crate::hook::HookPoint;
+
+/// A boundary a child test process aborts at with `std::process::abort()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CrashPoint {
+    /// After the buffered flush appended its records and before `fdatasync`.
+    AfterAppend,
+    /// After `fdatasync` on the pack and before the transaction.
+    AfterFdatasync,
+    /// Inside the flush's transaction, after its writes and before commit.
+    InsideTransaction,
+    /// After the flush's transaction committed.
+    AfterCommit,
+    /// After the exclusive lock on a new pack's temp file (pack creation).
+    PackLockHeld,
+    /// After a new pack was renamed into place and before its row commits.
+    PackRenamed,
+    /// After a new pack's `packs` row committed.
+    PackRowCommitted,
+    /// After the compactor locked a sealed pack.
+    CompactionLockHeld,
+    /// After the compactor copied the sealed pack's live records into the active pack.
+    CompactionCopied,
+    /// Inside the transaction moving a compacted pack's rows, before commit.
+    CompactionInsideTransaction,
+    /// After the transaction moving a compacted pack's rows committed.
+    CompactionAfterCommit,
+    /// After the old pack became retired and before its file is unlinked.
+    CompactionBeforeUnlink,
+}
+
+impl CrashPoint {
+    /// Every crash point, in the order the tests run them.
+    pub const ALL: &'static [CrashPoint] = &[
+        CrashPoint::AfterAppend,
+        CrashPoint::AfterFdatasync,
+        CrashPoint::InsideTransaction,
+        CrashPoint::AfterCommit,
+        CrashPoint::PackLockHeld,
+        CrashPoint::PackRenamed,
+        CrashPoint::PackRowCommitted,
+        CrashPoint::CompactionLockHeld,
+        CrashPoint::CompactionCopied,
+        CrashPoint::CompactionInsideTransaction,
+        CrashPoint::CompactionAfterCommit,
+        CrashPoint::CompactionBeforeUnlink,
+    ];
+
+    /// The point's stable name, passed to a child test process.
+    pub fn name(self) -> &'static str {
+        match self {
+            CrashPoint::AfterAppend => "AfterAppend",
+            CrashPoint::AfterFdatasync => "AfterFdatasync",
+            CrashPoint::InsideTransaction => "InsideTransaction",
+            CrashPoint::AfterCommit => "AfterCommit",
+            CrashPoint::PackLockHeld => "PackLockHeld",
+            CrashPoint::PackRenamed => "PackRenamed",
+            CrashPoint::PackRowCommitted => "PackRowCommitted",
+            CrashPoint::CompactionLockHeld => "CompactionLockHeld",
+            CrashPoint::CompactionCopied => "CompactionCopied",
+            CrashPoint::CompactionInsideTransaction => "CompactionInsideTransaction",
+            CrashPoint::CompactionAfterCommit => "CompactionAfterCommit",
+            CrashPoint::CompactionBeforeUnlink => "CompactionBeforeUnlink",
+        }
+    }
+
+    /// The crash point with `name`, if any.
+    pub fn from_name(name: &str) -> Option<CrashPoint> {
+        Self::ALL.iter().copied().find(|point| point.name() == name)
+    }
+
+    fn hook(self) -> HookPoint {
+        match self {
+            CrashPoint::AfterAppend => HookPoint::AfterAppend,
+            CrashPoint::AfterFdatasync => HookPoint::AfterFdatasync,
+            CrashPoint::InsideTransaction => HookPoint::InsideTransaction,
+            CrashPoint::AfterCommit => HookPoint::AfterCommit,
+            CrashPoint::PackLockHeld => HookPoint::PackLockHeld,
+            CrashPoint::PackRenamed => HookPoint::PackRenamed,
+            CrashPoint::PackRowCommitted => HookPoint::PackRowCommitted,
+            CrashPoint::CompactionLockHeld => HookPoint::CompactionLockHeld,
+            CrashPoint::CompactionCopied => HookPoint::CompactionCopied,
+            CrashPoint::CompactionInsideTransaction => HookPoint::CompactionInsideTransaction,
+            CrashPoint::CompactionAfterCommit => HookPoint::CompactionAfterCommit,
+            CrashPoint::CompactionBeforeUnlink => HookPoint::CompactionBeforeUnlink,
+        }
+    }
+}
+
+type Handler = Arc<dyn Fn(HookPoint) + Send + Sync>;
+
+struct State {
+    armed: Option<CrashPoint>,
+    handler: Option<Handler>,
+}
+
+fn state() -> MutexGuard<'static, State> {
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+    let mutex = STATE.get_or_init(|| {
+        Mutex::new(State {
+            armed: None,
+            handler: None,
+        })
+    });
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Arms `point`, or disarms with `None`; reaching an armed point aborts the process.
+pub fn arm(point: Option<CrashPoint>) {
+    state().armed = point;
+}
+
+/// Installs a handler called at every hook point, or removes it with `None`.
+pub fn set_handler(handler: Option<Box<dyn Fn(HookPoint) + Send + Sync>>) {
+    state().handler = handler.map(Arc::from);
+}
+
+static NOW_OVERRIDE: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Fixes the cache's clock at `ms` Unix milliseconds, or returns to wall time with `None`.
+pub fn set_now_ms(ms: Option<i64>) {
+    NOW_OVERRIDE.store(ms.unwrap_or(i64::MIN), Ordering::SeqCst);
+}
+
+pub(crate) fn now_override() -> Option<i64> {
+    let value = NOW_OVERRIDE.load(Ordering::SeqCst);
+    (value != i64::MIN).then_some(value)
+}
+
+pub(crate) fn hit(point: HookPoint) {
+    let (armed, handler) = {
+        let state = state();
+        (state.armed, state.handler.clone())
+    };
+    if armed.is_some_and(|crash| crash.hook() == point) {
+        std::process::abort();
+    }
+    if let Some(handler) = handler {
+        handler(point);
+    }
+}

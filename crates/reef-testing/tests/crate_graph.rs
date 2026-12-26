@@ -421,8 +421,12 @@ fn reef_objects_links_no_jj_grpc_tokio_or_sqlite() {
 #[test]
 fn reef_pack_links_no_jj_tokio_or_tonic() {
     let metadata = resolved_metadata();
-    let reached =
-        assert_unreachable_but(&metadata, "reef-pack", &NOT_IN_PACK, &["reef-error", "reef-objects"]);
+    let reached = assert_unreachable_but(
+        &metadata,
+        "reef-pack",
+        &NOT_IN_PACK,
+        &["reef-error", "reef-objects"],
+    );
     assert!(reached > 5, "reef-pack: only {reached} packages reached");
 }
 
