@@ -28,6 +28,9 @@ use reef_lib::jj::{CommitIdHex, Repo};
 use reef_lib::jj::{diff, effects, log, oplog};
 use tempfile::TempDir;
 
+mod common;
+use common::TestBackend;
+
 const EMAIL: &str = "reef-test@example.com";
 
 fn settings() -> UserSettings {
@@ -45,13 +48,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(backend: TestBackend) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("main");
         std::fs::create_dir(&root).expect("create main");
-        let repo = Repo::init_internal_git(&root, &settings())
-            .await
-            .expect("init repo");
+        let repo = backend.init(&root, &settings()).await.expect("init repo");
         Self { _dir: dir, repo }
     }
 
@@ -154,7 +155,13 @@ fn change_hex(commit: &Commit) -> String {
 // 1
 #[tokio::test]
 async fn revisions_follow_jj_order() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        revisions_follow_jj_order_on(backend).await;
+    }
+}
+
+async fn revisions_follow_jj_order_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], "a").await;
     let b = new_commit(&mut tx, &[], "b").await;
@@ -224,7 +231,13 @@ async fn revisions_follow_jj_order() {
 // 2
 #[tokio::test]
 async fn revisions_are_exactly_one() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        revisions_are_exactly_one_on(backend).await;
+    }
+}
+
+async fn revisions_are_exactly_one_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let mut commits = Vec::new();
     for n in 0..17 {
@@ -327,7 +340,7 @@ async fn revisions_are_exactly_one() {
 // 3
 #[tokio::test]
 async fn aliases() {
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(TestBackend::Git).await;
     let mut tx = fx.tx();
     let main = new_commit(&mut tx, &[], "main").await;
     let master = new_commit(&mut tx, &[], "master").await;
@@ -443,7 +456,13 @@ async fn aliases() {
 // 4
 #[tokio::test]
 async fn at_sign_needs_a_workspace() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        at_sign_needs_a_workspace_on(backend).await;
+    }
+}
+
+async fn at_sign_needs_a_workspace_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     new_commit(&mut tx, &[], "x").await;
     fx.commit(tx, "setup").await;
@@ -502,7 +521,13 @@ async fn at_sign_needs_a_workspace() {
 /// thread, so a regression aborts this test binary rather than passing.
 #[tokio::test]
 async fn deeply_nested_revsets_are_refused() {
-    let fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        deeply_nested_revsets_are_refused_on(backend).await;
+    }
+}
+
+async fn deeply_nested_revsets_are_refused_on(backend: TestBackend) {
+    let fx = Fixture::new(backend).await;
     let head = fx.head();
     let depth = 100_000;
     for text in [
@@ -602,7 +627,13 @@ async fn log_ids(
 // 5
 #[tokio::test]
 async fn default_log_set() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        default_log_set_on(backend).await;
+    }
+}
+
+async fn default_log_set_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let default_wc = fx.repo.wc_commit().unwrap();
     let mut tx = fx.tx();
     let trunk = new_commit(&mut tx, &[], "trunk").await;
@@ -649,7 +680,13 @@ async fn default_log_set() {
 // 6
 #[tokio::test]
 async fn log_pages_resume() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        log_pages_resume_on(backend).await;
+    }
+}
+
+async fn log_pages_resume_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let mut last = new_commit(&mut tx, &[], "c0").await;
     for n in 1..25 {
@@ -700,8 +737,15 @@ async fn log_pages_resume() {
 // 7
 #[tokio::test]
 async fn change_fields() {
+    for backend in TestBackend::ALL {
+        change_fields_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every change field")]
+async fn change_fields_on(backend: TestBackend) {
     use jj_lib::backend::{MillisSinceEpoch, Signature, Timestamp};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root_tree = head.store().root_commit().tree();
     let mut tx = fx.tx();
@@ -832,11 +876,18 @@ async fn diff_of(
 }
 
 // 8
+// Git's similarity detection reports a copy from a modified file; ADR 0128
+// decision 7 gives the Reef backend exact renames only, so this test runs on
+// the git backend (`copy_records_are_exact_renames` covers the Reef rule).
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one fixture, every summary case")]
 async fn diff_summary_and_copies() {
+    diff_summary_and_copies_on(TestBackend::Git).await;
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every summary case")]
+async fn diff_summary_and_copies_on(backend: TestBackend) {
     use diff::{ChangeKind, DiffBase, DiffFormat, EntryKind};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let long: Vec<u8> = (0..200)
@@ -1031,10 +1082,16 @@ async fn diff_summary_and_copies() {
 
 // 9
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one fixture, every hunk case")]
 async fn diff_hunks() {
+    for backend in TestBackend::ALL {
+        diff_hunks_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every hunk case")]
+async fn diff_hunks_on(backend: TestBackend) {
     use diff::{DiffBase, DiffFormat};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let lines = |n: usize, tag: &str| -> Vec<u8> {
@@ -1203,13 +1260,19 @@ fn change_effects(
 
 // 10
 #[tokio::test]
+async fn effects() {
+    for backend in TestBackend::ALL {
+        effects_on(backend).await;
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one history, every effect case in order"
 )]
-async fn effects() {
+async fn effects_on(backend: TestBackend) {
     use effects::ChangeEffectKind::{Abandoned, Created, Hidden, Rewritten};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let wc = fx.repo.wc_commit().unwrap();
 
     // A rewrite of the working-copy commit, as a snapshot records it.
@@ -1674,7 +1737,13 @@ fn operations_are_classified() {
 // 12
 #[tokio::test]
 async fn operation_lookup() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        operation_lookup_on(backend).await;
+    }
+}
+
+async fn operation_lookup_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     for n in 0..17 {
         let mut tx = fx.tx();
         new_commit(&mut tx, &[], &format!("c{n}")).await;
@@ -1739,8 +1808,14 @@ async fn operation_lookup() {
 // 13
 #[tokio::test]
 async fn op_walk_resumes() {
+    for backend in TestBackend::ALL {
+        op_walk_resumes_on(backend).await;
+    }
+}
+
+async fn op_walk_resumes_on(backend: TestBackend) {
     use futures::StreamExt as _;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     for n in 0..6 {
         let mut tx = fx.tx();
         new_commit(&mut tx, &[], &format!("c{n}")).await;
@@ -1844,7 +1919,13 @@ async fn record(fx: &mut Fixture, name: &str) -> String {
 // R2.09 1
 #[tokio::test]
 async fn walk_after_is_parents_first() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        walk_after_is_parents_first_on(backend).await;
+    }
+}
+
+async fn walk_after_is_parents_first_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let start = fx.head().op_id().hex();
     let mut ids = Vec::new();
     for n in 0..5 {
@@ -1874,7 +1955,13 @@ async fn walk_after_is_parents_first() {
 // R2.09 2
 #[tokio::test]
 async fn walk_after_on_concurrent_heads() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        walk_after_on_concurrent_heads_on(backend).await;
+    }
+}
+
+async fn walk_after_on_concurrent_heads_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let base_id = record(&mut fx, "base").await;
     let base = fx.head();
     let b1 = record(&mut fx, "b1").await;
@@ -1934,7 +2021,13 @@ async fn walk_after_on_concurrent_heads() {
 // R2.09 3
 #[tokio::test]
 async fn walk_after_reports_unreached() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        walk_after_reports_unreached_on(backend).await;
+    }
+}
+
+async fn walk_after_reports_unreached_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     record(&mut fx, "base").await;
     let base = fx.head();
     let kept = record(&mut fx, "kept").await;
@@ -1978,8 +2071,14 @@ async fn walk_after_reports_unreached() {
 // 9a (an amendment): past git's rename limit, a rename is a delete and an add.
 #[tokio::test]
 async fn renames_stop_at_the_limit() {
+    for backend in TestBackend::ALL {
+        renames_stop_at_the_limit_on(backend).await;
+    }
+}
+
+async fn renames_stop_at_the_limit_on(backend: TestBackend) {
     use diff::{ChangeKind, DiffBase, DiffFormat};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let long: Vec<u8> = (0..200)
@@ -2042,7 +2141,13 @@ async fn paged_paths(fx: &Fixture, to: &Commit, limit: usize) -> Vec<String> {
 // directory and a file named like it neither skip nor repeat a path.
 #[tokio::test]
 async fn diff_pages_follow_path_order() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        diff_pages_follow_path_order_on(backend).await;
+    }
+}
+
+async fn diff_pages_follow_path_order_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let tree = tree_with(
@@ -2070,8 +2175,14 @@ async fn diff_pages_follow_path_order() {
 // side at the line before, as git writes it.
 #[tokio::test]
 async fn cut_hunks_start_empty_sides_before() {
+    for backend in TestBackend::ALL {
+        cut_hunks_start_empty_sides_before_on(backend).await;
+    }
+}
+
+async fn cut_hunks_start_empty_sides_before_on(backend: TestBackend) {
     use diff::{DiffBase, DiffFormat};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let old = tree_with(&head, &root.tree(), &[("f", Entry::File(b"a\nx\nb\n"))]).await;
@@ -2102,8 +2213,14 @@ async fn cut_hunks_start_empty_sides_before() {
 // rewrite of the commit visible before, through the intermediate one.
 #[tokio::test]
 async fn effects_follow_rewrites_within_an_operation() {
+    for backend in TestBackend::ALL {
+        effects_follow_rewrites_within_an_operation_on(backend).await;
+    }
+}
+
+async fn effects_follow_rewrites_within_an_operation_on(backend: TestBackend) {
     use effects::ChangeEffectKind::Rewritten;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let wc = fx.repo.wc_commit().unwrap();
     let mut tx = fx.tx();
     let once = tx

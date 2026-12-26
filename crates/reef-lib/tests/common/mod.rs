@@ -1,0 +1,38 @@
+//! Shared test fixture parameter: the object backends every jj test runs on
+//! (R4.03 PR 6, ADR 0128 decision 6).
+
+#![allow(
+    dead_code,
+    reason = "shared by several test binaries; not every binary uses every helper"
+)]
+
+use std::path::Path;
+
+use jj_lib::settings::UserSettings;
+use reef_lib::jj::{InitError, Repo};
+
+/// Which object backend a test's fixture runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestBackend {
+    /// jj's internal git backend.
+    Git,
+    /// [`reef_lib::jj::ReefBackend`].
+    Reef,
+}
+
+impl TestBackend {
+    /// Both backends, git first.
+    pub(crate) const ALL: [TestBackend; 2] = [TestBackend::Git, TestBackend::Reef];
+
+    /// Initializes a repository at `root` with this backend.
+    pub(crate) async fn init(
+        self,
+        root: &Path,
+        settings: &UserSettings,
+    ) -> Result<Repo, InitError> {
+        match self {
+            TestBackend::Git => Repo::init_internal_git(root, settings).await,
+            TestBackend::Reef => Repo::init_reef(root, settings).await,
+        }
+    }
+}

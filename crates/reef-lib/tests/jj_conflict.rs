@@ -29,13 +29,16 @@ use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::{CommitIdHex, Repo};
 use tempfile::TempDir;
 
+mod common;
+use common::TestBackend;
+
 struct Fixture {
     _dir: TempDir,
     repo: Repo,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(backend: TestBackend) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("main");
         std::fs::create_dir(&root).expect("create main");
@@ -44,9 +47,7 @@ impl Fixture {
             email: "reef-test@example.com".into(),
         })
         .expect("settings");
-        let repo = Repo::init_internal_git(&root, &settings)
-            .await
-            .expect("init repo");
+        let repo = backend.init(&root, &settings).await.expect("init repo");
         Self { _dir: dir, repo }
     }
 
@@ -208,7 +209,13 @@ fn merge_options() -> MergeOptions {
 // 1
 #[tokio::test]
 async fn read_reports_terms_files_and_labels() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        read_reports_terms_files_and_labels_on(backend).await;
+    }
+}
+
+async fn read_reports_terms_files_and_labels_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (_, _, _, rebased) = rebase_conflict(&mut fx).await;
     let object = fx.read(&rebased).await;
     assert_eq!(object.arity, 2);
@@ -240,7 +247,13 @@ async fn read_reports_terms_files_and_labels() {
 // once.
 #[tokio::test]
 async fn read_reports_each_file_kind() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        read_reports_each_file_kind_on(backend).await;
+    }
+}
+
+async fn read_reports_each_file_kind_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let base = fx
         .write(
             &[],
@@ -307,7 +320,13 @@ async fn read_reports_each_file_kind() {
 // 1: a merge of a conflicted commit and a third side is three-sided.
 #[tokio::test]
 async fn three_sided_conflicts_report_five_terms() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        three_sided_conflicts_report_five_terms_on(backend).await;
+    }
+}
+
+async fn three_sided_conflicts_report_five_terms_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (base, _, _, rebased) = rebase_conflict(&mut fx).await;
     let third = fx
         .write(&[&base], &[("f", Entry::File(b"a\nTHIRD\nc\nd\ne\n"))])
@@ -322,7 +341,13 @@ async fn three_sided_conflicts_report_five_terms() {
 // 2
 #[tokio::test]
 async fn ids_follow_the_conflicted_content() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        ids_follow_the_conflicted_content_on(backend).await;
+    }
+}
+
+async fn ids_follow_the_conflicted_content_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (_, _, _, rebased) = rebase_conflict(&mut fx).await;
     let first = fx.read(&rebased).await;
     // An edit to another path keeps both ids.
@@ -362,7 +387,13 @@ async fn ids_follow_the_conflicted_content() {
 // 3 (S-127, S-128)
 #[tokio::test]
 async fn sources_are_verified_by_content() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        sources_are_verified_by_content_on(backend).await;
+    }
+}
+
+async fn sources_are_verified_by_content_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (base, left, right, rebased) = rebase_conflict(&mut fx).await;
     let sources = fx.sources(&rebased).await;
     let found: Vec<(String, Attribution)> = sources
@@ -400,7 +431,13 @@ async fn sources_are_verified_by_content() {
 // one naming nothing is none; an unlabeled conflict still verifies.
 #[tokio::test]
 async fn forged_labels_do_not_verify() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        forged_labels_do_not_verify_on(backend).await;
+    }
+}
+
+async fn forged_labels_do_not_verify_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (_, left, _, rebased) = rebase_conflict(&mut fx).await;
     let unrelated = fx.write(&[], &[("elsewhere", Entry::File(b"x\n"))]).await;
     let short = |c: &Commit| {
@@ -442,7 +479,13 @@ async fn forged_labels_do_not_verify() {
 // 4 (S-129)
 #[tokio::test]
 async fn wide_conflicts_carry_paths_only() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        wide_conflicts_carry_paths_only_on(backend).await;
+    }
+}
+
+async fn wide_conflicts_carry_paths_only_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let base = fx.write(&[], &[("f", Entry::File(b"base\n"))]).await;
     let mut sides = Vec::new();
     for n in 0..33 {
@@ -469,7 +512,13 @@ async fn wide_conflicts_carry_paths_only() {
 // 5
 #[tokio::test]
 async fn children_inherit_and_edits_introduce() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        children_inherit_and_edits_introduce_on(backend).await;
+    }
+}
+
+async fn children_inherit_and_edits_introduce_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (base, _, _, rebased) = rebase_conflict(&mut fx).await;
     let _ = base;
     let child = fx.write(&[&rebased], &[("h", Entry::File(b"h\n"))]).await;
@@ -481,7 +530,13 @@ async fn children_inherit_and_edits_introduce() {
 // 6
 #[tokio::test]
 async fn hunks_rebuild_each_side() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        hunks_rebuild_each_side_on(backend).await;
+    }
+}
+
+async fn hunks_rebuild_each_side_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (_, _, _, rebased) = rebase_conflict(&mut fx).await;
     let found = conflict::hunks(&rebased.tree(), "f", &merge_options(), 1 << 20)
         .await
@@ -535,7 +590,13 @@ async fn hunks_rebuild_each_side() {
 // and a term no candidate holds has no source.
 #[tokio::test]
 async fn unlabeled_conflicts_verify_through_parents() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        unlabeled_conflicts_verify_through_parents_on(backend).await;
+    }
+}
+
+async fn unlabeled_conflicts_verify_through_parents_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (_, left, _, rebased) = rebase_conflict(&mut fx).await;
     let mut tx = fx.tx();
     let tree = MergedTree::new(
@@ -600,7 +661,13 @@ fn short_label(commit: &Commit, origin: &str) -> String {
 // commit that lacks the file.
 #[tokio::test]
 async fn unlinked_and_absent_matches_do_not_verify() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        unlinked_and_absent_matches_do_not_verify_on(backend).await;
+    }
+}
+
+async fn unlinked_and_absent_matches_do_not_verify_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (_, left, _, rebased) = rebase_conflict(&mut fx).await;
     // A copy of `left`'s content on an unrelated branch.
     let copy = fx
@@ -652,7 +719,13 @@ async fn unlinked_and_absent_matches_do_not_verify() {
 // `a.txt`.
 #[tokio::test]
 async fn pages_follow_jj_path_order() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        pages_follow_jj_path_order_on(backend).await;
+    }
+}
+
+async fn pages_follow_jj_path_order_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let base = fx
         .write(
             &[],

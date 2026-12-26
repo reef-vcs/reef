@@ -5,8 +5,9 @@
 
 #![allow(
     clippy::expect_used,
+    clippy::print_stderr,
     clippy::unwrap_used,
-    reason = "test helpers outside #[test] fns; a panic is the failure report"
+    reason = "test helpers and skip notes; a panic is the failure report"
 )]
 
 use std::path::{Path, PathBuf};
@@ -18,6 +19,9 @@ use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::{CommitIdHex, FullScanReason, IgnoreSources, Repo, RepoPath, commit_snapshot};
 use reef_lib::jj::{OpKind, OpMeta};
 use tempfile::TempDir;
+
+mod common;
+use common::TestBackend;
 
 fn write(root: &Path, path: &str, contents: &str) {
     let path = root.join(path);
@@ -33,9 +37,10 @@ fn settings() -> jj_lib::settings::UserSettings {
     .expect("settings")
 }
 
-async fn init() -> (TempDir, Repo) {
+async fn init(backend: TestBackend) -> (TempDir, Repo) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let repo = Repo::init_internal_git(dir.path(), &settings())
+    let repo = backend
+        .init(dir.path(), &settings())
         .await
         .expect("init repo");
     (dir, repo)
@@ -89,7 +94,13 @@ async fn file(repo: &Repo, path: &str) -> Option<String> {
 // was saved.
 #[tokio::test]
 async fn in_memory_working_copy_follows_a_narrowed_snapshot() {
-    let (_dir, mut repo) = init().await;
+    for backend in TestBackend::ALL {
+        in_memory_working_copy_follows_a_narrowed_snapshot_on(backend).await;
+    }
+}
+
+async fn in_memory_working_copy_follows_a_narrowed_snapshot_on(backend: TestBackend) {
+    let (_dir, mut repo) = init(backend).await;
     let root = repo.workspace_root().to_owned();
     write(&root, "a.txt", "one\n");
     repo.snapshot("full").await.unwrap();
@@ -105,7 +116,13 @@ async fn in_memory_working_copy_follows_a_narrowed_snapshot() {
 // A write no path names waits for a later scan.
 #[tokio::test]
 async fn narrowed_scan_covers_only_the_reported_paths() {
-    let (_dir, mut repo) = init().await;
+    for backend in TestBackend::ALL {
+        narrowed_scan_covers_only_the_reported_paths_on(backend).await;
+    }
+}
+
+async fn narrowed_scan_covers_only_the_reported_paths_on(backend: TestBackend) {
+    let (_dir, mut repo) = init(backend).await;
     let root = repo.workspace_root().to_owned();
     write(&root, "a.txt", "one\n");
     write(&root, "b.txt", "one\n");
@@ -124,7 +141,13 @@ async fn narrowed_scan_covers_only_the_reported_paths() {
 // a removed one.
 #[tokio::test]
 async fn a_reported_directory_covers_everything_under_it() {
-    let (_dir, mut repo) = init().await;
+    for backend in TestBackend::ALL {
+        a_reported_directory_covers_everything_under_it_on(backend).await;
+    }
+}
+
+async fn a_reported_directory_covers_everything_under_it_on(backend: TestBackend) {
+    let (_dir, mut repo) = init(backend).await;
     let root = repo.workspace_root().to_owned();
     write(&root, "old/deep/1.txt", "x\n");
     write(&root, "old/2.txt", "x\n");
@@ -146,7 +169,13 @@ async fn a_reported_directory_covers_everything_under_it() {
 // The root, or a path outside it, scans everything.
 #[tokio::test]
 async fn a_path_that_cannot_be_narrowed_to_scans_everything() {
-    let (_dir, mut repo) = init().await;
+    for backend in TestBackend::ALL {
+        a_path_that_cannot_be_narrowed_to_scans_everything_on(backend).await;
+    }
+}
+
+async fn a_path_that_cannot_be_narrowed_to_scans_everything_on(backend: TestBackend) {
+    let (_dir, mut repo) = init(backend).await;
     let root = repo.workspace_root().to_owned();
     write(&root, "a.txt", "one\n");
     assert_eq!(narrowed_snapshot(&mut repo, &[""]).await, (false, true));
@@ -160,10 +189,16 @@ async fn a_path_that_cannot_be_narrowed_to_scans_everything() {
 
 // 12, the jj half: on a case-insensitive volume a write through another
 // spelling is found under the tracked one.
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn another_spelling_is_resolved() {
-    let (_dir, mut repo) = init().await;
+    for backend in TestBackend::ALL {
+        another_spelling_is_resolved_on(backend).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn another_spelling_is_resolved_on(backend: TestBackend) {
+    let (_dir, mut repo) = init(backend).await;
     let root = repo.workspace_root().to_owned();
     write(&root, "README.md", "one\n");
     repo.snapshot("full").await.unwrap();
@@ -183,7 +218,13 @@ async fn another_spelling_is_resolved() {
 /// status's walk reason.
 #[tokio::test]
 async fn full_reason_says_why_a_scan_was_not_narrowed() {
-    let (_dir, mut repo) = init().await;
+    for backend in TestBackend::ALL {
+        full_reason_says_why_a_scan_was_not_narrowed_on(backend).await;
+    }
+}
+
+async fn full_reason_says_why_a_scan_was_not_narrowed_on(backend: TestBackend) {
+    let (_dir, mut repo) = init(backend).await;
     let root = repo.workspace_root().to_owned();
     write(&root, "a.txt", "one\n");
     let reason = async |repo: &mut Repo, prefixes: Option<Vec<PathBuf>>| {
