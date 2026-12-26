@@ -1,7 +1,7 @@
 //! Deterministic hook points used by the crash and concurrency tests (brief decision 4).
 //!
-//! Production builds compile every [`hit`] call to a no-op; only the `testing` feature reaches
-//! [`crate::testing::hit`].
+//! Production builds compile every `hit` call to a no-op; only the `testing` feature reaches
+//! the testing module's `hit`.
 
 /// A place in a write, recovery or GC step where a test can abort or pause the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
