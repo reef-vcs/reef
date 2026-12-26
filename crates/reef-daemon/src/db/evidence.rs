@@ -378,9 +378,15 @@ pub fn add_evidence_in(
     row: &EvidenceRow,
     link: Option<&EvidenceLinkRow>,
     artifacts: &[String],
+    witness: Option<&crate::evidence::witness::WitnessRow>,
 ) -> Result<Inserted, DbError> {
     let inserted = insert_evidence_in(tx, key, row, link)?;
     super::artifacts::index_artifacts_in(tx, row.repo_id, &row.id, artifacts, row.added_at)?;
+    if inserted.created
+        && let Some(witness) = witness
+    {
+        crate::evidence::witness::insert_in(tx, row.repo_id, &row.id, witness)?;
+    }
     Ok(inserted)
 }
 
@@ -425,6 +431,7 @@ impl Db {
         link: Option<&EvidenceLinkRow>,
         artifacts: &[String],
         spend: bool,
+        witness: Option<&crate::evidence::witness::WitnessRow>,
     ) -> Result<AddedEvidence, DbError> {
         self.in_transaction(|tx| {
             if spend {
@@ -456,7 +463,7 @@ impl Db {
                     });
                 }
             }
-            let inserted = add_evidence_in(tx, key, row, link, artifacts)?;
+            let inserted = add_evidence_in(tx, key, row, link, artifacts, witness)?;
             let stored =
                 evidence_in(tx, row.repo_id, &row.id)?.ok_or_else(|| DbError::NotFound {
                     what: WHAT,
@@ -988,7 +995,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         let add = |repo_id, id: &str| {
-            db.add_evidence(&key("k1"), &row(repo_id, id, 100), None, &[], true)
+            db.add_evidence(&key("k1"), &row(repo_id, id, 100), None, &[], true, None)
                 .unwrap()
         };
         assert!(matches!(

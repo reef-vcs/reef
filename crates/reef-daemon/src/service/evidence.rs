@@ -608,6 +608,10 @@ pub(crate) async fn messages(
         .db
         .session_keys_by_id(&key_ids.into_iter().collect::<Vec<_>>())
         .map_err(status)?;
+    let entries: Vec<(crate::model::RepoId, String)> = with_links
+        .iter()
+        .map(|(stored, _)| (stored.row.repo_id, stored.row.id.clone()))
+        .collect();
     let db = Arc::clone(&state.db);
     let keyless = state.identity.keyless_root();
     let mut messages: Vec<v1::Evidence> = tokio::task::spawn_blocking(move || {
@@ -616,6 +620,7 @@ pub(crate) async fn messages(
             .into_iter()
             .map(|read| (read.row.key_id.clone(), read))
             .collect();
+        let judgement = crate::evidence::witness::Judgement::load(&db, &entries).map_err(status)?;
         Ok::<_, Status>(
             with_links
                 .into_iter()
@@ -626,9 +631,11 @@ pub(crate) async fn messages(
                     // `key_id` column changed behind the daemon must not borrow
                     // another key's certificate.
                     let key = verified_key.as_ref().and_then(|id| keys.get(id));
+                    let witnessed_at =
+                        judgement.time(stored.row.repo_id, &stored.row.id, stored.row.added_at);
                     message.identity = Some(match verified_key {
-                        Some(_) => key_identity(key, stored.row.added_at),
-                        None => unverified_identity(stored.row.added_at),
+                        Some(_) => key_identity(key, witnessed_at),
+                        None => unverified_identity(witnessed_at),
                     });
                     if let Some(approves) = key.and_then(approves_of)
                         && !approved_here(approves, &stored.row.envelope, &message.change_ids)
@@ -956,9 +963,17 @@ impl EvidenceService for EvidenceHandler {
         });
         // One transaction writes and reads it back: a GC deleting old
         // evidence meanwhile either finds this row or never sees it.
+        let witness = state.identity.witness_row(&row.id, row.added_at);
         let (inserted, stored) = match state
             .db
-            .add_evidence(&key, &row, link.as_ref(), &digests, presence)
+            .add_evidence(
+                &key,
+                &row,
+                link.as_ref(),
+                &digests,
+                presence,
+                witness.as_ref(),
+            )
             .map_err(status)?
         {
             AddedEvidence::Added { inserted, stored } => (inserted, *stored),

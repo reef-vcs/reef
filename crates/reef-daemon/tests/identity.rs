@@ -1017,11 +1017,19 @@ async fn evidence_reports_identity() {
     assert!(bare.identity.as_ref().unwrap().key.is_none());
     assert_eq!(bare.signature(), SignatureCheck::Valid);
 
-    // Evidence first witnessed outside its key's window: expired. The
-    // witness time is moved, as a clock would; one millisecond after
-    // `notAfter`, then one before `notBefore` (which keeps it off the
-    // newest page below).
+    // Evidence first witnessed outside its key's window: expired. With no
+    // counting witness (as a row added before the daemon's key, or imported
+    // from elsewhere) the witness time is its receipt time, here moved as a
+    // clock would: one millisecond after `notAfter`, then one before
+    // `notBefore` (which keeps it off the newest page below).
     let late = add(client, &ws, &tree, "late", &key.signing_key).await;
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    conn.execute(
+        "DELETE FROM attestation_witnesses WHERE repo_id = ?1 AND attestation_id = ?2",
+        rusqlite::params![repo.id, late.evidence_id],
+    )
+    .unwrap();
+    drop(conn);
     let not_after = at_ms(key.record.not_after.as_ref());
     let not_before = at_ms(key.record.not_before.as_ref());
     for witnessed in [not_after + 1, not_before - 1] {

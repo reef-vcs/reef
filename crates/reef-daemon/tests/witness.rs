@@ -247,7 +247,6 @@ fn certificate(
 }
 
 /// Stores `key`'s session key row directly.
-#[expect(clippy::too_many_arguments, reason = "one row's columns")]
 fn insert_session_key(
     conn: &Connection,
     key: &SigningKey,
@@ -560,6 +559,9 @@ async fn backfill_witnesses_rows_after_the_current_key() {
     // Rows written before this ticket have no witness: stand in for them.
     let stopped = daemon.stop_keeping().await;
     let conn = Connection::open(&path).unwrap();
+    // As in a database that predates this ticket: the backfill has not run.
+    conn.execute("DELETE FROM meta WHERE key = 'witness-backfill'", [])
+        .unwrap();
     let key = SigningKey::from_seed(&[0x55; 32]).unwrap();
     let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     let older = insert_evidence_row(&conn, &repo.id, &key, tree, "older", created_at - 1);
@@ -627,7 +629,7 @@ async fn backfill_witnesses_rows_after_the_current_key() {
     // A second start adds nothing.
     drop(conn);
     let daemon = stopped.start().await;
-    daemon.stop().await;
+    let stopped = daemon.stop_keeping().await;
     let conn = Connection::open(&path).unwrap();
     let again: i64 = conn
         .query_row("SELECT count(*) FROM attestation_witnesses", [], |row| {
@@ -637,4 +639,6 @@ async fn backfill_witnesses_rows_after_the_current_key() {
     assert_eq!(again, total);
     assert_eq!(witnesses_of(&conn, &repo.id, &at).len(), 1);
     assert_eq!(witnesses_of(&conn, &repo.id, &older).len(), 0);
+    drop(conn);
+    drop(stopped);
 }

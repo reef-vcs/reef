@@ -434,8 +434,16 @@ async fn expiry_revocation_and_tampering() {
     let key = keyless(client, &fake, Actor::Executor, "").await.unwrap();
     let early = add(client, &ws, &tree, "early", &key).await;
 
-    // Witnessed after the leaf's notAfter: expired.
+    // With no counting witness, receipt after the leaf's notAfter is the
+    // witness time: expired.
     let late = add(client, &ws, &tree, "late", &key).await;
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    conn.execute(
+        "DELETE FROM attestation_witnesses WHERE repo_id = ?1 AND attestation_id = ?2",
+        rusqlite::params![repo.id, late.evidence_id],
+    )
+    .unwrap();
+    drop(conn);
     let not_after = at_ms(key.record.not_after.as_ref());
     daemon
         .handle

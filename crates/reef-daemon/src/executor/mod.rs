@@ -518,6 +518,9 @@ pub struct Executor {
     db: Arc<Db>,
     presence: Arc<PresenceHub>,
     settings: ExecutorSection,
+    /// The daemon's identities and current authority key, to witness
+    /// evidence the executor accepts (R4.01).
+    identities: Arc<crate::identity::Identities>,
     /// Added to the wall clock: tests move it forward.
     offset_ms: AtomicI64,
     /// Signalled by every submission and requeue; waiting claims wake.
@@ -546,11 +549,17 @@ impl std::fmt::Debug for Executor {
 
 impl Executor {
     /// The queue over `db`, publishing to `presence`.
-    pub fn new(db: Arc<Db>, presence: Arc<PresenceHub>, settings: ExecutorSection) -> Executor {
+    pub fn new(
+        db: Arc<Db>,
+        presence: Arc<PresenceHub>,
+        settings: ExecutorSection,
+        identities: Arc<crate::identity::Identities>,
+    ) -> Executor {
         Executor {
             db,
             presence,
             settings,
+            identities,
             offset_ms: AtomicI64::new(0),
             queued: Notify::new(),
             timer: Notify::new(),

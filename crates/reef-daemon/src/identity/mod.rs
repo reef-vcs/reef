@@ -1019,6 +1019,30 @@ impl Identities {
             .clone()
     }
 
+    /// Signs this daemon's witness for `attestation_id` first seen at `at`,
+    /// with the current authority key (R4.01, ADR 0127 decision 11).
+    pub(crate) fn witness_row(
+        &self,
+        attestation_id: &str,
+        at: Timestamp,
+    ) -> Option<crate::evidence::witness::WitnessRow> {
+        let current = self
+            .authority
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        crate::evidence::witness::sign(attestation_id, at, &current.key)
+    }
+
+    /// Runs the upgrade backfill (R4.01 brief decision 7) with the current
+    /// authority key, once.
+    pub(crate) fn backfill_witnesses(&self) -> Result<u64, DbError> {
+        let current = self
+            .authority
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        crate::evidence::witness::backfill(&self.db, &current)
+    }
+
     /// `<state>/identity`.
     pub fn dir(&self) -> &Path {
         &self.dir

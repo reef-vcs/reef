@@ -460,6 +460,28 @@ impl Daemon {
                 return Err(error);
             }
         };
+        // The upgrade witness backfill (R4.01 brief decision 7), once per
+        // database, after the identity state and before the socket serves.
+        let backfill_identity = Arc::clone(&identity);
+        let backfilled =
+            tokio::task::spawn_blocking(move || backfill_identity.backfill_witnesses())
+                .await
+                .map_err(StartError::Task);
+        match backfilled {
+            Ok(Ok(count)) => {
+                if count > 0 {
+                    tracing::info!(count, "witnessed stored attestation rows at upgrade");
+                }
+            }
+            Ok(Err(error)) => {
+                remove_if_present(&paths.pid);
+                return Err(StartError::Db(error));
+            }
+            Err(error) => {
+                remove_if_present(&paths.pid);
+                return Err(error);
+            }
+        }
         let provenance = Arc::new(crate::provenance::Provenance::new(
             Arc::clone(&db),
             Arc::clone(&identity),
@@ -470,6 +492,7 @@ impl Daemon {
             Arc::clone(&db),
             Arc::clone(manager.presence()),
             config.file.executor.clone(),
+            Arc::clone(&identity),
         ));
         // The build limit's jobserver and cargo file (#271), after the
         // state directory's checks and before anything can start a build.

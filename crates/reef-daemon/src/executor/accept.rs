@@ -209,6 +209,7 @@ fn store(
     job: &JobRow,
     incoming: &[Incoming],
     now: Timestamp,
+    identities: &crate::identity::Identities,
 ) -> Result<Vec<JobEvidenceRow>, DbError> {
     let claimed = job.claimed_at.unwrap_or(now);
     let fresh_from = claimed.0.saturating_sub(millis(FRESH_SLACK));
@@ -226,7 +227,8 @@ fn store(
             None,
             added,
         );
-        let inserted = add_evidence_in(tx, &key, &row, None, &digests)?;
+        let witness = identities.witness_row(&row.id, row.added_at);
+        let inserted = add_evidence_in(tx, &key, &row, None, &digests, witness.as_ref())?;
         let mut accepted = JobEvidenceRow {
             repo_id: job.repo_id,
             job_id: job.id.clone(),
@@ -331,7 +333,7 @@ impl super::Executor {
                     Err(error) => return Err(error),
                 }
                 check_complete(&job, &existing, incoming, call)?;
-                let evidence = store(tx, &job, incoming, now)?;
+                let evidence = store(tx, &job, incoming, now, &self.identities)?;
                 apply(&mut job, call, now);
                 update_job_in(tx, &job)?;
                 Ok(Decided::Done(before, Accepted { job, evidence }))
