@@ -113,9 +113,8 @@ fn a_busy_open_names_initialization_or_rebuild() {
     let result = ObjectCache::open(dir.path());
     let _ = format.unlock();
     assert!(locked, "the format lock must be taken");
-    let error = match result {
-        Ok(_) => panic!("open must refuse while the format lock is held exclusively"),
-        Err(error) => error,
+    let Err(error) = result else {
+        panic!("open must refuse while the format lock is held exclusively");
     };
     assert!(
         error.to_string().contains("initializ"),

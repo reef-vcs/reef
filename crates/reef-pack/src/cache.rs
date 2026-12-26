@@ -253,14 +253,11 @@ fn remove_index_files(path: &Path) {
 }
 
 fn acquire_instance_lock(dir: &Path) -> Result<File, CacheError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dir.join("format"))?;
+    let file = OpenOptions::new().read(true).open(dir.join("format"))?;
     match file.try_lock_shared() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(CacheError::Busy(format!(
-            "{} is being rebuilt by another process; retry when it finishes",
+            "{} is in use by another cache operation (initialization or index rebuild); retry when it finishes",
             dir.display()
         ))),
         Err(TryLockError::Error(error)) => Err(error.into()),
@@ -311,10 +308,7 @@ impl ObjectCache {
         if has_pack_entries(&packs_dir)? {
             return Err(missing_index());
         }
-        let format_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join("format"))?;
+        let format_file = OpenOptions::new().read(true).open(dir.join("format"))?;
         match format_file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {

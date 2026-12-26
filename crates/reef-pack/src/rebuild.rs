@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
@@ -11,8 +11,9 @@ use reef_objects::object::{EntryValue, Object};
 use reef_objects::{Kind, ObjectId, decode, kind_of};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::cache::{CacheError, now_ms, sync_dir};
+use crate::cache::{CacheError, now_ms, remove_file_synced, sync_dir};
 use crate::gitmap::MapKind;
+use crate::hook::{self, HookPoint};
 use crate::index::Index;
 use crate::pack::{self, PACK_HEADER_LEN, RECORD_HEADER_LEN};
 
@@ -77,10 +78,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
 
     // Exclusive lock on `format`: no live ObjectCache instance (which holds it shared for its
     // life) may exist while the index file is replaced (N2).
-    let format_lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dir.join("format"))?;
+    let format_lock = OpenOptions::new().read(true).open(dir.join("format"))?;
     match format_lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -94,7 +92,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
 
     let mut entries: Vec<String> = std::fs::read_dir(&packs_dir)?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<Vec<_>, std::io::Error>>()?;
+        .collect::<Result<Vec<_>, io::Error>>()?;
     entries.sort();
     let mut pack_names: Vec<String> = Vec::new();
     let mut locked_packs: HashMap<String, File> = HashMap::new();
@@ -108,7 +106,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         let path = packs_dir.join(name);
         let file = match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
         match file.try_lock() {
@@ -125,6 +123,14 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
             locked_packs.insert(name.clone(), file);
         } else {
             tmp_locks.push(file);
+        }
+    }
+
+    // Stale salvage temp files are left by a killed rebuild; the exclusive lock makes
+    // removing them safe. Quarantined `.damaged` files are evidence and are kept.
+    for name in &entries {
+        if name.strip_suffix(".pack.salvage").is_some() {
+            remove_file_synced(&packs_dir, &packs_dir.join(name))?;
         }
     }
 
@@ -218,39 +224,15 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         sync_dir(dir)?;
     }
 
-    let mut aliases: Vec<PathBuf> = Vec::new();
-    for pack in &damaged {
-        match quarantine_pack(&packs_dir, &pack.original, old_index_exists) {
-            Ok(alias) => {
-                if let Some(alias) = alias {
-                    aliases.push(alias);
-                }
-            }
-            Err(error) => {
-                for alias in &aliases {
-                    let _ = std::fs::remove_file(alias);
-                }
-                let _ = sync_dir(&packs_dir);
-                reject_bad_rebuild_stage(&packs_dir, &temp, &created_salvage);
-                return Err(error);
-            }
-        }
-    }
-
     if let Err(error) = std::fs::rename(&temp, &old_index_path) {
-        for alias in &aliases {
-            let _ = std::fs::remove_file(alias);
-        }
-        let _ = sync_dir(&packs_dir);
         reject_bad_rebuild_stage(&packs_dir, &temp, &created_salvage);
         return Err(error.into());
     }
     sync_dir(dir)?;
-    for alias in &aliases {
-        let _ = std::fs::remove_file(alias);
-    }
-    if !aliases.is_empty() {
-        sync_dir(&packs_dir)?;
+    hook::hit(HookPoint::RebuildIndexSwapped);
+    for pack in &damaged {
+        remove_file_synced(&packs_dir, &pack.original)?;
+        hook::hit(HookPoint::RebuildQuarantineUnlinked);
     }
     drop(tmp_locks);
     drop(locked_packs);
@@ -266,42 +248,20 @@ fn remove_sqlite_files_sidecars_only(path: &Path) {
     }
 }
 
-fn quarantine_pack(
-    packs_dir: &Path,
-    original: &Path,
-    alias_for_old_index: bool,
-) -> Result<Option<PathBuf>, CacheError> {
-    let file_name = original
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let stem = file_name.strip_suffix(".pack").unwrap_or(&file_name);
+fn unique_quarantine_path(packs_dir: &Path, stem: &str) -> PathBuf {
     let mut counter = 0u32;
-    let quarantine = loop {
+    loop {
         let name = if counter == 0 {
             format!("{stem}.pack.damaged")
         } else {
             format!("{stem}.pack.damaged.{counter}")
         };
-        let candidate = packs_dir.join(&name);
+        let candidate = packs_dir.join(name);
         if !candidate.exists() {
-            break candidate;
+            return candidate;
         }
         counter = counter.saturating_add(1);
-    };
-    std::fs::rename(original, &quarantine)?;
-    sync_dir(packs_dir)?;
-    if !alias_for_old_index {
-        return Ok(None);
     }
-    // Keep the old index's pack name readable until the new index replaces it.
-    if let Err(error) = std::fs::hard_link(&quarantine, original) {
-        let _ = std::fs::rename(&quarantine, original);
-        let _ = sync_dir(packs_dir);
-        return Err(error.into());
-    }
-    sync_dir(packs_dir)?;
-    Ok(Some(original.to_path_buf()))
 }
 
 fn rebuild_checked_pairings(
@@ -535,57 +495,134 @@ impl GitResolver<'_> {
     }
 }
 
-fn read_records_prefix(
+struct ScanOutcome {
+    records: Vec<ScannedRecord>,
+    clean: bool,
+    torn_tail: bool,
+    prefix_end: i64,
+}
+
+fn read_record_at(
     file: &mut File,
+    offset: i64,
     file_len: i64,
-) -> Result<(Vec<ScannedRecord>, i64, bool), CacheError> {
+) -> Result<Option<ScannedRecord>, CacheError> {
+    let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
+    if offset < 0 || file_len.saturating_sub(offset) < header_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(u64::try_from(offset).unwrap_or(0)))?;
+    let mut header_bytes = [0u8; RECORD_HEADER_LEN];
+    match file.read_exact(&mut header_bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let Ok(record_header) = pack::parse_record_header(&header_bytes) else {
+        return Ok(None);
+    };
+    let record_len = header_len.saturating_add(i64::from(record_header.stored_len));
+    if record_len > file_len.saturating_sub(offset) {
+        return Ok(None);
+    }
+    let stored_len = usize::try_from(record_header.stored_len).unwrap_or(usize::MAX);
+    let mut payload = vec![0u8; stored_len];
+    match file.read_exact(&mut payload) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let Ok(raw) = pack::decode_record(&record_header, &payload, &record_header.id) else {
+        return Ok(None);
+    };
+    let Ok(kind) = kind_of(&raw) else {
+        return Ok(None);
+    };
+    Ok(Some(ScannedRecord {
+        id: record_header.id,
+        kind,
+        raw_len: record_header.raw_len,
+        raw,
+        offset,
+        stored: record_len,
+    }))
+}
+
+fn find_next_record(
+    file: &mut File,
+    from: i64,
+    file_len: i64,
+) -> Result<Option<ScannedRecord>, CacheError> {
+    let magic = pack::RECORD_MAGIC.to_be_bytes();
+    let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
+    let mut scan = from.max(i64::try_from(PACK_HEADER_LEN).unwrap_or(32));
+    if scan.saturating_add(header_len) > file_len {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u8; 64 * 1024 + 3];
+    while scan.saturating_add(header_len) <= file_len {
+        let remaining = file_len.saturating_sub(scan);
+        let take = usize::try_from(remaining.min(i64::try_from(buffer.len()).unwrap_or(i64::MAX)))
+            .unwrap_or(buffer.len());
+        file.seek(SeekFrom::Start(u64::try_from(scan).unwrap_or(0)))?;
+        match file.read_exact(&mut buffer[..take]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        for index in 0..=take.saturating_sub(4) {
+            if buffer[index..index + 4] == magic {
+                let candidate = scan.saturating_add(i64::try_from(index).unwrap_or(i64::MAX));
+                if candidate.saturating_add(header_len) > file_len {
+                    return Ok(None);
+                }
+                if let Some(record) = read_record_at(file, candidate, file_len)? {
+                    return Ok(Some(record));
+                }
+            }
+        }
+        if take < buffer.len() {
+            break;
+        }
+        scan = scan.saturating_add(i64::try_from(take.saturating_sub(3)).unwrap_or(1));
+    }
+    Ok(None)
+}
+
+fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheError> {
     let start = i64::try_from(PACK_HEADER_LEN).unwrap_or(32);
     let mut pos = start;
     let mut records = Vec::new();
-    if file_len < start {
-        return Ok((records, start, false));
+    let mut saw_bad = false;
+    let mut resynced = false;
+    let mut prefix_end = start;
+    if file_len >= start {
+        while pos < file_len {
+            if let Some(record) = read_record_at(file, pos, file_len)? {
+                pos = record.offset.saturating_add(record.stored);
+                records.push(record);
+                continue;
+            }
+            if !saw_bad {
+                saw_bad = true;
+                prefix_end = pos;
+            }
+            match find_next_record(file, pos.saturating_add(1), file_len)? {
+                Some(record) => {
+                    pos = record.offset.saturating_add(record.stored);
+                    records.push(record);
+                    resynced = true;
+                }
+                None => break,
+            }
+        }
     }
-    while pos < file_len {
-        let remaining = file_len - pos;
-        if remaining < i64::try_from(RECORD_HEADER_LEN).unwrap_or(48) {
-            return Ok((records, pos, false));
-        }
-        file.seek(SeekFrom::Start(u64::try_from(pos).unwrap_or(0)))?;
-        let mut header_bytes = [0u8; RECORD_HEADER_LEN];
-        if file.read_exact(&mut header_bytes).is_err() {
-            return Ok((records, pos, false));
-        }
-        let Ok(record_header) = pack::parse_record_header(&header_bytes) else {
-            return Ok((records, pos, false));
-        };
-        let record_len = i64::try_from(RECORD_HEADER_LEN)
-            .unwrap_or(48)
-            .saturating_add(i64::from(record_header.stored_len));
-        if record_len > remaining {
-            return Ok((records, pos, false));
-        }
-        let stored_len = usize::try_from(record_header.stored_len).unwrap_or(usize::MAX);
-        let mut payload = vec![0u8; stored_len];
-        if file.read_exact(&mut payload).is_err() {
-            return Ok((records, pos, false));
-        }
-        let Ok(raw) = pack::decode_record(&record_header, &payload, &record_header.id) else {
-            return Ok((records, pos, false));
-        };
-        let Ok(kind) = kind_of(&raw) else {
-            return Ok((records, pos, false));
-        };
-        records.push(ScannedRecord {
-            id: record_header.id,
-            kind,
-            raw_len: record_header.raw_len,
-            raw,
-            offset: pos,
-            stored: record_len,
-        });
-        pos = pos.saturating_add(record_len);
-    }
-    Ok((records, pos, true))
+    Ok(ScanOutcome {
+        records,
+        clean: !saw_bad && file_len >= start,
+        torn_tail: saw_bad && !resynced,
+        prefix_end,
+    })
 }
 
 fn insert_scanned(
@@ -651,31 +688,34 @@ fn scan_pack(
             header_ok = pack::pack_name(&header_id) == stem;
         }
     }
-    let (records, pos, reached_end) = read_records_prefix(file, file_len)?;
-    let clean = header_ok && reached_end;
-    if clean {
-        conn.execute(
-            "INSERT INTO packs (name, state, length, live) VALUES (?1, 1, ?2, 0)",
-            params![stem, pos],
+    let outcome = scan_records(file, file_len)?;
+    if header_ok && outcome.clean {
+        index_in_place(conn, stem, &outcome.records, file_len, now, stats, present)?;
+        return Ok(());
+    }
+    if header_ok && outcome.torn_tail {
+        // A dead writer's torn tail is ordinary recovery state: keep the original pack and
+        // index its intact prefix; recovery truncates the tail under the pack's lock.
+        index_in_place(
+            conn,
+            stem,
+            &outcome.records,
+            outcome.prefix_end,
+            now,
+            stats,
+            present,
         )?;
-        let pack_id = conn.last_insert_rowid();
-        let mut live = 0i64;
-        for record in &records {
-            live = live.saturating_add(insert_scanned(conn, pack_id, record, now, stats, present)?);
-        }
-        conn.execute(
-            "UPDATE packs SET live = ?1 WHERE pack = ?2",
-            params![live, pack_id],
-        )?;
-        stats.packs = stats.packs.saturating_add(1);
-        stats.bytes = stats.bytes.saturating_add(u64::try_from(pos).unwrap_or(0));
         return Ok(());
     }
 
-    // The header or a record tail is damaged: salvage every intact record into a fresh pack,
-    // then quarantine the original file under a name recovery never touches.
-    if !records.is_empty() {
-        let (new_name, final_path, offset, rows) = write_salvage_pack(packs_dir, &records)?;
+    // The header is damaged, or a bad record hides later intact ones: link the quarantine copy
+    // first, then salvage every verified record, and only unlink the original after the swap.
+    let quarantine = unique_quarantine_path(packs_dir, stem);
+    std::fs::hard_link(&original_path, &quarantine)?;
+    sync_dir(packs_dir)?;
+    hook::hit(HookPoint::RebuildQuarantineLinked);
+    if !outcome.records.is_empty() {
+        let (new_name, final_path, offset, rows) = write_salvage_pack(packs_dir, &outcome.records)?;
         created_salvage.push(final_path);
         conn.execute(
             "INSERT INTO packs (name, state, length, live) VALUES (?1, 1, ?2, 0)",
@@ -701,6 +741,35 @@ fn scan_pack(
     Ok(())
 }
 
+fn index_in_place(
+    conn: &Connection,
+    stem: &str,
+    records: &[ScannedRecord],
+    length: i64,
+    now: i64,
+    stats: &mut RebuildStats,
+    present: &mut HashSet<ObjectId>,
+) -> Result<(), CacheError> {
+    conn.execute(
+        "INSERT INTO packs (name, state, length, live) VALUES (?1, 1, ?2, 0)",
+        params![stem, length],
+    )?;
+    let pack_id = conn.last_insert_rowid();
+    let mut live = 0i64;
+    for record in records {
+        live = live.saturating_add(insert_scanned(conn, pack_id, record, now, stats, present)?);
+    }
+    conn.execute(
+        "UPDATE packs SET live = ?1 WHERE pack = ?2",
+        params![live, pack_id],
+    )?;
+    stats.packs = stats.packs.saturating_add(1);
+    stats.bytes = stats
+        .bytes
+        .saturating_add(u64::try_from(length).unwrap_or(0));
+    Ok(())
+}
+
 fn write_salvage_pack(
     packs_dir: &Path,
     records: &[ScannedRecord],
@@ -719,7 +788,7 @@ fn write_salvage_pack(
             .open(&tmp_path)
         {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         };
         let mut offset = i64::try_from(PACK_HEADER_LEN).unwrap_or(32);
@@ -757,8 +826,10 @@ fn write_salvage_pack(
         }
         out.sync_data()?;
         drop(out);
+        hook::hit(HookPoint::RebuildSalvageWritten);
         std::fs::rename(&tmp_path, &final_path)?;
         sync_dir(packs_dir)?;
+        hook::hit(HookPoint::RebuildSalvageRenamed);
         return Ok((new_name, final_path, offset, rows));
     }
 }
@@ -1261,10 +1332,7 @@ fn a_torn_tail_is_indexed_in_place_without_quarantine() {
         .unwrap();
     let pack = dir.path().join("packs").join(&name);
     let original_len = std::fs::metadata(&pack).unwrap().len();
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&pack)
-        .unwrap();
+    let mut file = OpenOptions::new().append(true).open(&pack).unwrap();
     file.write_all(&[0x52, 0x4f, 0x42, 0x4a, 0, 0]).unwrap();
     drop(file);
 

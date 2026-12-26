@@ -4,6 +4,11 @@
 //!
 //! The crate links no jj-lib, tokio or tonic (`reef-testing`'s `crate_graph` holds it to that).
 //! Pack locks use `flock`; keep the cache on a local filesystem where it excludes across processes.
+//!
+//! [`ObjectCache::rebuild_index`] quarantines a damaged pack as `<stem>.pack.damaged` rather than
+//! deleting it: these files are evidence for the operator, recovery and rebuild never remove
+//! them, and `reef fsck` (R4.03 PR 12) reports them. A `<id>.pack.salvage` left by an interrupted
+//! rebuild is removed by the next rebuild under its exclusive lock.
 
 mod backup;
 mod cache;

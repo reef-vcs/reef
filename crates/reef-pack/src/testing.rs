@@ -23,6 +23,16 @@ pub enum HookPoint {
     PackRenamed,
     /// After committing a new pack's `packs` row.
     PackRowCommitted,
+    /// After hard-linking a damaged pack to its `.pack.damaged` quarantine name.
+    RebuildQuarantineLinked,
+    /// After a salvage pack's records were written and synced to `.pack.salvage`.
+    RebuildSalvageWritten,
+    /// After a salvage pack was renamed into place and its directory synced.
+    RebuildSalvageRenamed,
+    /// After a rebuilt index was renamed over `index.sqlite3` and the directory synced.
+    RebuildIndexSwapped,
+    /// After the damaged pack's `.pack` name was unlinked and the directory synced.
+    RebuildQuarantineUnlinked,
     /// After a compactor took the lock on a sealed pack.
     CompactionLockHeld,
     /// After copying a sealed pack's live records into the active pack and syncing it.
@@ -53,6 +63,11 @@ impl HookPoint {
             HookPoint::PackLockHeld => "PackLockHeld",
             HookPoint::PackRenamed => "PackRenamed",
             HookPoint::PackRowCommitted => "PackRowCommitted",
+            HookPoint::RebuildQuarantineLinked => "RebuildQuarantineLinked",
+            HookPoint::RebuildSalvageWritten => "RebuildSalvageWritten",
+            HookPoint::RebuildSalvageRenamed => "RebuildSalvageRenamed",
+            HookPoint::RebuildIndexSwapped => "RebuildIndexSwapped",
+            HookPoint::RebuildQuarantineUnlinked => "RebuildQuarantineUnlinked",
             HookPoint::CompactionLockHeld => "CompactionLockHeld",
             HookPoint::CompactionCopied => "CompactionCopied",
             HookPoint::CompactionInsideTransaction => "CompactionInsideTransaction",
@@ -83,6 +98,16 @@ pub enum CrashPoint {
     PackRenamed,
     /// After a new pack's `packs` row committed.
     PackRowCommitted,
+    /// After hard-linking a damaged pack to its `.pack.damaged` quarantine name.
+    RebuildQuarantineLinked,
+    /// After a salvage pack's records were written and synced to `.pack.salvage`.
+    RebuildSalvageWritten,
+    /// After a salvage pack was renamed into place and its directory synced.
+    RebuildSalvageRenamed,
+    /// After a rebuilt index was renamed over `index.sqlite3` and the directory synced.
+    RebuildIndexSwapped,
+    /// After the damaged pack's `.pack` name was unlinked and the directory synced.
+    RebuildQuarantineUnlinked,
     /// After the compactor locked a sealed pack.
     CompactionLockHeld,
     /// After the compactor copied the sealed pack's live records into the active pack.
@@ -105,6 +130,11 @@ impl CrashPoint {
         CrashPoint::PackLockHeld,
         CrashPoint::PackRenamed,
         CrashPoint::PackRowCommitted,
+        CrashPoint::RebuildQuarantineLinked,
+        CrashPoint::RebuildSalvageWritten,
+        CrashPoint::RebuildSalvageRenamed,
+        CrashPoint::RebuildIndexSwapped,
+        CrashPoint::RebuildQuarantineUnlinked,
         CrashPoint::CompactionLockHeld,
         CrashPoint::CompactionCopied,
         CrashPoint::CompactionInsideTransaction,
@@ -122,6 +152,11 @@ impl CrashPoint {
             CrashPoint::PackLockHeld => "PackLockHeld",
             CrashPoint::PackRenamed => "PackRenamed",
             CrashPoint::PackRowCommitted => "PackRowCommitted",
+            CrashPoint::RebuildQuarantineLinked => "RebuildQuarantineLinked",
+            CrashPoint::RebuildSalvageWritten => "RebuildSalvageWritten",
+            CrashPoint::RebuildSalvageRenamed => "RebuildSalvageRenamed",
+            CrashPoint::RebuildIndexSwapped => "RebuildIndexSwapped",
+            CrashPoint::RebuildQuarantineUnlinked => "RebuildQuarantineUnlinked",
             CrashPoint::CompactionLockHeld => "CompactionLockHeld",
             CrashPoint::CompactionCopied => "CompactionCopied",
             CrashPoint::CompactionInsideTransaction => "CompactionInsideTransaction",
@@ -144,6 +179,11 @@ impl CrashPoint {
             CrashPoint::PackLockHeld => HookPoint::PackLockHeld,
             CrashPoint::PackRenamed => HookPoint::PackRenamed,
             CrashPoint::PackRowCommitted => HookPoint::PackRowCommitted,
+            CrashPoint::RebuildQuarantineLinked => HookPoint::RebuildQuarantineLinked,
+            CrashPoint::RebuildSalvageWritten => HookPoint::RebuildSalvageWritten,
+            CrashPoint::RebuildSalvageRenamed => HookPoint::RebuildSalvageRenamed,
+            CrashPoint::RebuildIndexSwapped => HookPoint::RebuildIndexSwapped,
+            CrashPoint::RebuildQuarantineUnlinked => HookPoint::RebuildQuarantineUnlinked,
             CrashPoint::CompactionLockHeld => HookPoint::CompactionLockHeld,
             CrashPoint::CompactionCopied => HookPoint::CompactionCopied,
             CrashPoint::CompactionInsideTransaction => HookPoint::CompactionInsideTransaction,

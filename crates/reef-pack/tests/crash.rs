@@ -31,6 +31,17 @@ fn is_pack_creation_point(point: CrashPoint) -> bool {
     )
 }
 
+fn is_rebuild_point(point: CrashPoint) -> bool {
+    matches!(
+        point,
+        CrashPoint::RebuildQuarantineLinked
+            | CrashPoint::RebuildSalvageWritten
+            | CrashPoint::RebuildSalvageRenamed
+            | CrashPoint::RebuildIndexSwapped
+            | CrashPoint::RebuildQuarantineUnlinked
+    )
+}
+
 fn is_compaction_point(point: CrashPoint) -> bool {
     matches!(
         point,
@@ -69,7 +80,12 @@ fn every_write_boundary() {
                 !name.ends_with(".pack.tmp"),
                 "recovery left a temp pack after {point:?}: {name}"
             );
-            let pack_name = name.strip_suffix(".pack").expect("a pack file");
+            if name.contains(".pack.damaged") || name.strip_suffix(".pack.salvage").is_some() {
+                continue;
+            }
+            let Some(pack_name) = name.strip_suffix(".pack") else {
+                panic!("unexpected pack file {name} after {point:?}");
+            };
             assert!(
                 pack_rows(dir.path())
                     .iter()
@@ -78,7 +94,20 @@ fn every_write_boundary() {
             );
         }
 
-        if is_compaction_point(point) {
+        if is_rebuild_point(point) {
+            let blobs = [
+                blob(&pseudo_random(61, 1_500)),
+                blob(&pseudo_random(62, 1_500)),
+                blob(&pseudo_random(63, 1_500)),
+            ];
+            for (id, encoding) in &blobs {
+                assert_eq!(
+                    cache.get(id).unwrap().as_deref(),
+                    Some(encoding.as_slice()),
+                    "intact object missing after crash at {point:?}"
+                );
+            }
+        } else if is_compaction_point(point) {
             // Both flushed objects must survive a crash at every compaction point: X lives in
             // the first pack and Y in the under-full pack compaction copies.
             let (id_x, enc_x) = blob(&pseudo_random(31, 4_096));
@@ -127,6 +156,30 @@ fn child_crash_at_boundary() {
     };
     let point = CrashPoint::from_name(&std::env::var("REEF_PACK_CHILD_POINT").unwrap()).unwrap();
     let dir = PathBuf::from(dir);
+    if is_rebuild_point(point) {
+        let blobs = [
+            blob(&pseudo_random(61, 1_500)),
+            blob(&pseudo_random(62, 1_500)),
+            blob(&pseudo_random(63, 1_500)),
+        ];
+        let cache = ObjectCache::init(&dir).unwrap();
+        for (_, encoding) in &blobs {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+        drop(cache);
+        let pack = std::fs::read_dir(dir.join("packs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+            .unwrap();
+        let mut bytes = std::fs::read(&pack).unwrap();
+        bytes[3] ^= 0x01;
+        std::fs::write(&pack, bytes).unwrap();
+        testing::arm(Some(point));
+        let _ = ObjectCache::rebuild_index(&dir);
+        panic!("rebuild returned without aborting at {point:?}");
+    }
     if is_compaction_point(point) {
         let (id_x, enc_x) = blob(&pseudo_random(31, 4_096));
         let (id_y, enc_y) = blob(&pseudo_random(32, 4_096));
