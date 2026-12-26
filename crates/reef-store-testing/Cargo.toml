@@ -1,0 +1,38 @@
+[package]
+name = "reef-store-testing"
+description = "Reef's store protocol reference server (MemoryStore) and the conformance suite every reef.store.v1 store runs (R4.01, ADR 0127 decision 16)."
+readme = "README.md"
+keywords = ["vcs", "version-control", "agents", "store", "grpc"]
+categories = ["development-tools"]
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+# The reference server and conformance suite speak reef.store.v1 and check
+# Reef objects and evidence; `reef-testing`'s crate_graph test keeps jj-lib,
+# reef-lib and reef-daemon out of its graph (R4.01, ADR 0127 decision 16).
+[dependencies]
+reef-api.workspace = true
+reef-objects.workspace = true
+reef-evidence.workspace = true
+tokio.workspace = true
+tonic = { workspace = true, features = ["zstd"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+webpki.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+hyper-util = { workspace = true, features = ["tokio"] }

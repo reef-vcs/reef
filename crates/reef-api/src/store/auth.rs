@@ -1,0 +1,535 @@
+//! The store protocol's auth seam (R4.01, ADR 0127 decision 4).
+//!
+//! A store resolves every call's `authorization: Bearer <credential>` to a
+//! `Caller` through an `Authenticator`, and asks an `Authorizer`
+//! whether that caller may call the method, before the handler runs. The
+//! layer here is the same shape as the daemon's remote gate: it strips the
+//! `authorization` header, resolves the caller, and puts it in the
+//! request's extensions, which no client can set.
+//!
+//! R4.01's only `Authorizer` is `ScopeAuthorizer`, which compares the
+//! token's scope with the method's `(reef.api.v1.access)` and nothing else.
+//! R4.09 replaces it with per-repository roles and links tokens to
+//! identities; neither changes a message.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use tonic::Status;
+use tonic::codegen::Service;
+use tonic::codegen::http::{self, header};
+use tower_layer::Layer;
+
+use crate::v1;
+
+/// What a store token grants (ADR 0127 decision 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// `ACCESS_READ` methods.
+    Read,
+    /// `ACCESS_READ` and `ACCESS_WRITE` methods.
+    Write,
+    /// Every method, `ACCESS_ADMIN` included. A store has no socket, so it
+    /// serves ADMIN methods through an admin token.
+    Admin,
+}
+
+impl Scope {
+    /// Every scope, lowest first.
+    pub const ALL: [Scope; 3] = [Scope::Read, Scope::Write, Scope::Admin];
+
+    /// The name errors and the log use: `read`, `write` or `admin`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Read => "read",
+            Scope::Write => "write",
+            Scope::Admin => "admin",
+        }
+    }
+
+    /// Whether a token of this scope may call a method of `access`.
+    pub fn allows(self, access: v1::Access) -> bool {
+        match access {
+            v1::Access::Read => true,
+            v1::Access::Write => matches!(self, Scope::Write | Scope::Admin),
+            v1::Access::Admin => self == Scope::Admin,
+            v1::Access::Unspecified => false,
+        }
+    }
+}
+
+/// Who called a method, resolved from its bearer credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The store's opaque id for the token, the caller of partial uploads
+    /// and the author of the operations it records.
+    pub token_id: String,
+    /// The operator identity the token is linked to; `None` until R4.09
+    /// links tokens to identities.
+    pub identity_id: Option<String>,
+    /// What the token grants.
+    pub scope: Scope,
+}
+
+/// Why a token was refused, as `STORE_TOKEN_INVALID`'s `state` metadata
+/// says it (ADR 0127 decision 15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenState {
+    /// No token, a malformed one, an unknown id, or a wrong secret.
+    Unknown,
+    /// The token's own secret, after it expired.
+    Expired,
+    /// The token's own secret, after it was revoked.
+    Revoked,
+}
+
+impl TokenState {
+    /// The `state` metadata value: `unknown`, `expired` or `revoked`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenState::Unknown => "unknown",
+            TokenState::Expired => "expired",
+            TokenState::Revoked => "revoked",
+        }
+    }
+}
+
+/// Why a call was refused at the auth seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthError {
+    /// The credential is missing, malformed, unknown, expired or revoked.
+    TokenInvalid {
+        /// Why, as `STORE_TOKEN_INVALID`'s `state` says.
+        state: TokenState,
+    },
+    /// The caller's scope does not allow the method.
+    Denied {
+        /// The method's path.
+        method: String,
+        /// The method's access level.
+        access: v1::Access,
+        /// The caller's scope.
+        scope: Scope,
+    },
+}
+
+impl AuthError {
+    /// The `tonic::Status` the seam returns: `PERMISSION_DENIED` with
+    /// reason `STORE_TOKEN_INVALID` for a bad token, and a
+    /// `PERMISSION_DENIED` refusal without a reason of this package for a
+    /// scope below the method's access.
+    pub fn status(&self) -> Status {
+        let (message, reason, metadata) = match self {
+            AuthError::TokenInvalid { state } => (
+                format!("the store refused this token ({})", state.as_str()),
+                crate::error::STORE_TOKEN_INVALID,
+                [("state".to_owned(), state.as_str().to_owned())]
+                    .into_iter()
+                    .collect(),
+            ),
+            AuthError::Denied {
+                method,
+                access,
+                scope,
+            } => (
+                format!(
+                    "a {} token cannot call {method}, which is {}",
+                    scope.as_str(),
+                    access_name(*access)
+                ),
+                "",
+                [
+                    ("method".to_owned(), method.clone()),
+                    ("access".to_owned(), access_name(*access).to_owned()),
+                    ("scope".to_owned(), scope.as_str().to_owned()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        let detail = v1::ErrorDetail {
+            kind: v1::ErrorKind::PermissionDenied.into(),
+            reason: reason.to_owned(),
+            chain: vec![message.clone()],
+            hint: String::new(),
+            next: Vec::new(),
+            metadata,
+        };
+        crate::error::status(tonic::Code::PermissionDenied, message, &detail)
+    }
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AuthError::TokenInvalid { state } => {
+                write!(f, "the store refused this token ({})", state.as_str())
+            }
+            AuthError::Denied {
+                method,
+                access,
+                scope,
+            } => write!(
+                f,
+                "a {} token cannot call {method}, which is {}",
+                scope.as_str(),
+                access_name(*access)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+/// Resolves a bearer credential to its caller.
+pub trait Authenticator: Send + Sync + 'static {
+    /// The caller `bearer` names, or why it is not a live credential.
+    fn authenticate(&self, bearer: &str) -> Result<Caller, AuthError>;
+}
+
+/// Decides whether a caller may call a method.
+pub trait Authorizer: Send + Sync + 'static {
+    /// Whether `caller` may call `method` (a path such as
+    /// `/reef.store.v1.ObjectService/PutObjects`) on `repository_id`.
+    /// The interceptor sees only the request's metadata, before its body is
+    /// decoded, so it passes `None`; per-repository rules that need the
+    /// decoded request are the handlers' (ADR 0127 decision 4).
+    fn allow(
+        &self,
+        caller: &Caller,
+        repository_id: Option<&str>,
+        access: v1::Access,
+        method: &str,
+    ) -> Result<(), AuthError>;
+}
+
+/// R4.01's only authorizer: the token's scope covers the method's access
+/// and nothing else.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeAuthorizer;
+
+impl Authorizer for ScopeAuthorizer {
+    fn allow(
+        &self,
+        caller: &Caller,
+        _repository_id: Option<&str>,
+        access: v1::Access,
+        method: &str,
+    ) -> Result<(), AuthError> {
+        if caller.scope.allows(access) {
+            Ok(())
+        } else {
+            Err(AuthError::Denied {
+                method: method.to_owned(),
+                access,
+                scope: caller.scope,
+            })
+        }
+    }
+}
+
+/// The method's access, as errors and metadata name it.
+fn access_name(access: v1::Access) -> &'static str {
+    match access {
+        v1::Access::Unspecified => "unknown",
+        v1::Access::Read => "read",
+        v1::Access::Write => "write",
+        v1::Access::Admin => "admin",
+    }
+}
+
+/// The `Bearer` credential in an `authorization` header value.
+fn bearer_of(value: &str) -> Option<&str> {
+    let (scheme, credential) = value.split_once(' ')?;
+    let credential = credential.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !credential.is_empty()).then_some(credential)
+}
+
+/// The tower layer that authenticates and authorizes every declared method.
+///
+/// A path that names no declared method of `reef.store.v1` or `reef.api.v1`
+/// passes through unchanged, so the server answers it `UNIMPLEMENTED`.
+#[derive(Clone)]
+pub struct AuthLayer {
+    authenticator: Arc<dyn Authenticator>,
+    authorizer: Arc<dyn Authorizer>,
+}
+
+impl AuthLayer {
+    /// A layer over `authenticator` and `authorizer`.
+    pub fn new(authenticator: Arc<dyn Authenticator>, authorizer: Arc<dyn Authorizer>) -> Self {
+        AuthLayer {
+            authenticator,
+            authorizer,
+        }
+    }
+}
+
+impl<S> Layer<S> for AuthLayer {
+    type Service = AuthService<S>;
+
+    fn layer(&self, inner: S) -> AuthService<S> {
+        AuthService {
+            inner,
+            authenticator: Arc::clone(&self.authenticator),
+            authorizer: Arc::clone(&self.authorizer),
+        }
+    }
+}
+
+/// `AuthLayer`'s service: the remote gate's seam for a store.
+#[derive(Clone)]
+pub struct AuthService<S> {
+    inner: S,
+    authenticator: Arc<dyn Authenticator>,
+    authorizer: Arc<dyn Authorizer>,
+}
+
+impl<S, B, ResBody> Service<http::Request<B>> for AuthService<S>
+where
+    S: Service<http::Request<B>, Response = http::Response<ResBody>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+    B: Send + 'static,
+    ResBody: Default + Send + 'static,
+{
+    type Response = http::Response<ResBody>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        let path = request.uri().path().to_owned();
+        let authorization = request.headers_mut().remove(header::AUTHORIZATION);
+        let access = crate::store_access(&path).or_else(|| crate::access(&path));
+        if let Some(access) = access {
+            let resolved = authorization
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .and_then(bearer_of)
+                .ok_or(AuthError::TokenInvalid {
+                    state: TokenState::Unknown,
+                })
+                .and_then(|bearer| self.authenticator.authenticate(bearer))
+                .and_then(|caller| {
+                    self.authorizer.allow(&caller, None, access, &path)?;
+                    Ok(caller)
+                });
+            match resolved {
+                Ok(caller) => {
+                    request.extensions_mut().insert(caller);
+                }
+                Err(error) => {
+                    let status = error.status();
+                    return Box::pin(async move { Ok(status.into_http()) });
+                }
+            }
+        }
+        // The service that was polled ready serves this request; a clone
+        // takes its place, as the remote gate does.
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        Box::pin(async move { inner.call(request).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::task::Waker;
+
+    use super::*;
+
+    struct OneToken {
+        token: &'static str,
+        caller: Caller,
+    }
+
+    impl Authenticator for OneToken {
+        fn authenticate(&self, bearer: &str) -> Result<Caller, AuthError> {
+            if bearer == self.token {
+                Ok(self.caller.clone())
+            } else {
+                Err(AuthError::TokenInvalid {
+                    state: TokenState::Unknown,
+                })
+            }
+        }
+    }
+
+    fn caller(scope: Scope) -> Caller {
+        Caller {
+            token_id: "0123456789abcdef".to_owned(),
+            identity_id: None,
+            scope,
+        }
+    }
+
+    #[test]
+    fn scope_allows_only_its_access_and_below() {
+        assert!(Scope::Read.allows(v1::Access::Read));
+        assert!(!Scope::Read.allows(v1::Access::Write));
+        assert!(!Scope::Read.allows(v1::Access::Admin));
+        assert!(Scope::Write.allows(v1::Access::Read));
+        assert!(Scope::Write.allows(v1::Access::Write));
+        assert!(!Scope::Write.allows(v1::Access::Admin));
+        assert!(Scope::Admin.allows(v1::Access::Read));
+        assert!(Scope::Admin.allows(v1::Access::Write));
+        assert!(Scope::Admin.allows(v1::Access::Admin));
+        assert!(!Scope::Admin.allows(v1::Access::Unspecified));
+    }
+
+    #[test]
+    fn scope_authorizer_names_the_method_and_scope() {
+        let denied = ScopeAuthorizer
+            .allow(
+                &caller(Scope::Read),
+                Some("r"),
+                v1::Access::Write,
+                "/reef.store.v1.ObjectService/PutObjects",
+            )
+            .unwrap_err();
+        assert_eq!(
+            denied,
+            AuthError::Denied {
+                method: "/reef.store.v1.ObjectService/PutObjects".to_owned(),
+                access: v1::Access::Write,
+                scope: Scope::Read,
+            }
+        );
+        let status = denied.status();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        let detail = crate::error::detail(&status).unwrap();
+        assert_eq!(detail.kind, i32::from(v1::ErrorKind::PermissionDenied));
+        assert_eq!(detail.reason, "");
+        assert_eq!(
+            detail.metadata["method"],
+            "/reef.store.v1.ObjectService/PutObjects"
+        );
+        assert_eq!(detail.metadata["access"], "write");
+        assert_eq!(detail.metadata["scope"], "read");
+    }
+
+    #[test]
+    fn token_invalid_carries_store_token_invalid_and_state() {
+        for state in [
+            TokenState::Unknown,
+            TokenState::Expired,
+            TokenState::Revoked,
+        ] {
+            let status = AuthError::TokenInvalid { state }.status();
+            assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            let detail = crate::error::detail(&status).unwrap();
+            assert_eq!(detail.kind, i32::from(v1::ErrorKind::PermissionDenied));
+            assert_eq!(detail.reason, crate::error::STORE_TOKEN_INVALID);
+            assert_eq!(detail.metadata["state"], state.as_str());
+        }
+    }
+
+    /// An inner service that records whether it ran and what it saw.
+    #[derive(Clone, Default)]
+    struct Echo;
+
+    impl Service<http::Request<()>> for Echo {
+        type Response = http::Response<()>;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<()>) -> Self::Future {
+            let seen = request
+                .extensions()
+                .get::<Caller>()
+                .map_or_else(|| "none".to_owned(), |c| c.token_id.clone());
+            let authorization = request.headers().get(header::AUTHORIZATION).is_some();
+            std::future::ready(Ok(http::Response::builder()
+                .header("x-seen-token", seen)
+                .header("x-saw-authorization", authorization.to_string())
+                .body(())
+                .unwrap()))
+        }
+    }
+
+    fn layer(scope: Scope) -> AuthLayer {
+        AuthLayer::new(
+            Arc::new(OneToken {
+                token: "reef_0123456789abcdef_secret",
+                caller: caller(scope),
+            }),
+            Arc::new(ScopeAuthorizer),
+        )
+    }
+
+    fn poll<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("the echo service is always ready"),
+        }
+    }
+
+    fn request(path: &str, bearer: Option<&str>) -> http::Request<()> {
+        let mut request = http::Request::builder().uri(path).body(()).unwrap();
+        if let Some(bearer) = bearer {
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, bearer.parse().unwrap());
+        }
+        request
+    }
+
+    #[test]
+    fn interceptor_resolves_strips_and_inserts_the_caller() {
+        let mut service = layer(Scope::Write).layer(Echo);
+        let response = poll(service.call(request(
+            "/reef.store.v1.ObjectService/PutObjects",
+            Some("Bearer reef_0123456789abcdef_secret"),
+        )))
+        .unwrap();
+        assert_eq!(response.headers()["x-seen-token"], "0123456789abcdef");
+        assert_eq!(response.headers()["x-saw-authorization"], "false");
+    }
+
+    #[test]
+    fn interceptor_refuses_a_missing_bad_or_weak_credential() {
+        let path = "/reef.store.v1.ReferenceService/NoSuchMethod";
+        let mut service = layer(Scope::Read).layer(Echo);
+        // A declared method the token's scope does not allow.
+        let denied = poll(service.call(request(
+            "/reef.store.v1.ObjectService/PutObjects",
+            Some("Bearer reef_0123456789abcdef_secret"),
+        )))
+        .unwrap();
+        let visible = denied.extensions().get::<Status>();
+        assert_eq!(
+            visible.map(Status::code),
+            Some(tonic::Code::PermissionDenied)
+        );
+        // No header and a bad token are both STORE_TOKEN_INVALID.
+        for bearer in [None, Some("Bearer other"), Some("Basic x")] {
+            let response =
+                poll(service.call(request("/reef.store.v1.ObjectService/FetchObjects", bearer)))
+                    .unwrap();
+            let status = response.extensions().get::<Status>().unwrap();
+            assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            assert_eq!(
+                crate::error::detail(status).unwrap().reason,
+                crate::error::STORE_TOKEN_INVALID
+            );
+        }
+        // A path that names no declared method passes through to the server.
+        let unknown = poll(service.call(request(path, None))).unwrap();
+        assert!(unknown.extensions().get::<Status>().is_none());
+    }
+}
