@@ -673,52 +673,43 @@ fn read_record_at(
     }))
 }
 
-fn find_next_record(
+fn visit_resync_candidates(
     file: &mut File,
     from: i64,
+    until: i64,
     file_len: i64,
-) -> Result<Option<ScannedRecord>, CacheError> {
+    mut visit: impl FnMut(&mut File, i64) -> Result<bool, CacheError>,
+) -> Result<(), CacheError> {
     let magic = pack::RECORD_MAGIC.to_be_bytes();
     let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
-    let mut scan = from.max(i64::try_from(PACK_HEADER_LEN).unwrap_or(32));
-    if scan.saturating_add(header_len) > file_len {
-        return Ok(None);
+    let min_start = i64::try_from(PACK_HEADER_LEN).unwrap_or(32);
+    let mut scan = from.max(min_start);
+    let limit = until.min(file_len);
+    if scan.saturating_add(header_len) > file_len || scan >= limit {
+        return Ok(());
     }
     let mut buffer = vec![0u8; 64 * 1024 + 3];
-    while scan.saturating_add(header_len) <= file_len {
+    while scan.saturating_add(header_len) <= file_len && scan < limit {
         let remaining = file_len.saturating_sub(scan);
         let take = usize::try_from(remaining.min(i64::try_from(buffer.len()).unwrap_or(i64::MAX)))
             .unwrap_or(buffer.len());
         file.seek(SeekFrom::Start(u64::try_from(scan).unwrap_or(0)))?;
         match file.read_exact(&mut buffer[..take]) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error.into()),
         }
         for index in 0..=take.saturating_sub(4) {
             if buffer[index..index + 4] == magic {
                 let candidate = scan.saturating_add(i64::try_from(index).unwrap_or(i64::MAX));
+                if candidate >= limit {
+                    return Ok(());
+                }
                 if candidate.saturating_add(header_len) > file_len {
-                    return Ok(None);
+                    return Ok(());
                 }
-                let Some(record_header) = read_record_header_at(file, candidate, file_len)? else {
-                    continue;
-                };
-                let record_len = header_len.saturating_add(i64::from(record_header.stored_len));
-                if record_len > file_len.saturating_sub(candidate) {
-                    continue;
-                }
-                // A real record ends at the next record's header or the file's end; rejecting any
-                // other candidate before hashing stops a corrupt blob's fake headers from costing
-                // one 16 MiB verification each.
-                let end = candidate.saturating_add(record_len);
-                if end != file_len && read_record_header_at(file, end, file_len)?.is_none() {
-                    continue;
-                }
-                #[cfg(feature = "testing")]
-                crate::testing::count_resync_candidate_hashed();
-                if let Some(record) = read_record_at(file, candidate, file_len)? {
-                    return Ok(Some(record));
+                if visit(file, candidate)? {
+                    return Ok(());
                 }
             }
         }
@@ -727,7 +718,103 @@ fn find_next_record(
         }
         scan = scan.saturating_add(i64::try_from(take.saturating_sub(3)).unwrap_or(1));
     }
-    Ok(None)
+    Ok(())
+}
+
+fn candidate_span(
+    file: &mut File,
+    candidate: i64,
+    file_len: i64,
+) -> Result<Option<i64>, CacheError> {
+    let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
+    let Some(record_header) = read_record_header_at(file, candidate, file_len)? else {
+        return Ok(None);
+    };
+    let record_len = header_len.saturating_add(i64::from(record_header.stored_len));
+    if record_len > file_len.saturating_sub(candidate) {
+        return Ok(None);
+    }
+    Ok(Some(candidate.saturating_add(record_len)))
+}
+
+fn ends_at_clean_boundary(file: &mut File, end: i64, file_len: i64) -> Result<bool, CacheError> {
+    if end == file_len {
+        return Ok(true);
+    }
+    Ok(read_record_header_at(file, end, file_len)?.is_some())
+}
+
+fn verify_resync_candidate(
+    file: &mut File,
+    candidate: i64,
+    file_len: i64,
+) -> Result<Option<ScannedRecord>, CacheError> {
+    #[cfg(feature = "testing")]
+    crate::testing::count_resync_candidate_hashed();
+    read_record_at(file, candidate, file_len)
+}
+
+struct ResyncOutcome {
+    records: Vec<ScannedRecord>,
+    reached_end: bool,
+}
+
+// Resync around a bad record hashes candidates in two phases. Phase 1 hashes candidates whose
+// span ends at the file's end or at a parseable header, stopping at the first one that verifies
+// (`r`). Phase 2 hashes, in file order, skipped candidates whose span ends at or before `r` (or
+// the file's end when nothing verified). A candidate that crosses `r`, or starts inside an
+// already verified record, cannot be a real record because real records do not overlap, so it is
+// rejected without hashing. Each parseable candidate is hashed at most once: worst case is one
+// hash per parseable candidate before `r` (or before EOF when nothing verifies); the 16 MiB fakes
+// that cross the next real record cost no hashes.
+fn find_records_after_damage(
+    file: &mut File,
+    from: i64,
+    file_len: i64,
+) -> Result<ResyncOutcome, CacheError> {
+    let mut anchor: Option<ScannedRecord> = None;
+    visit_resync_candidates(file, from, file_len, file_len, |file, candidate| {
+        let Some(end) = candidate_span(file, candidate, file_len)? else {
+            return Ok(false);
+        };
+        if !ends_at_clean_boundary(file, end, file_len)? {
+            return Ok(false);
+        }
+        if let Some(record) = verify_resync_candidate(file, candidate, file_len)? {
+            anchor = Some(record);
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+
+    let limit = anchor.as_ref().map_or(file_len, |record| record.offset);
+    let mut records: Vec<ScannedRecord> = Vec::new();
+    let mut last_end = from;
+    visit_resync_candidates(file, from, limit, file_len, |file, candidate| {
+        if candidate < last_end {
+            return Ok(false);
+        }
+        let Some(end) = candidate_span(file, candidate, file_len)? else {
+            return Ok(false);
+        };
+        if end > limit || ends_at_clean_boundary(file, end, file_len)? {
+            return Ok(false);
+        }
+        if let Some(record) = verify_resync_candidate(file, candidate, file_len)? {
+            last_end = record.offset.saturating_add(record.stored);
+            records.push(record);
+        }
+        Ok(false)
+    })?;
+
+    let reached_end = anchor.is_none();
+    if let Some(anchor) = anchor {
+        records.push(anchor);
+    }
+    Ok(ResyncOutcome {
+        records,
+        reached_end,
+    })
 }
 
 fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheError> {
@@ -748,13 +835,20 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
                 saw_bad = true;
                 prefix_end = pos;
             }
-            match find_next_record(file, pos.saturating_add(1), file_len)? {
-                Some(record) => {
-                    pos = record.offset.saturating_add(record.stored);
-                    records.push(record);
-                    resynced = true;
-                }
-                None => break,
+            let ResyncOutcome {
+                records: recovered,
+                reached_end,
+            } = find_records_after_damage(file, pos.saturating_add(1), file_len)?;
+            if recovered.is_empty() {
+                break;
+            }
+            if let Some(last) = recovered.last() {
+                pos = last.offset.saturating_add(last.stored);
+            }
+            resynced = true;
+            records.extend(recovered);
+            if reached_end {
+                break;
             }
         }
     }
