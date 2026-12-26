@@ -772,9 +772,14 @@ impl Db {
             deleted += self.in_transaction(|tx| {
                 let mut stmt =
                     tx.prepare("DELETE FROM provenance WHERE repo_id = ?1 AND id = ?2")?;
+                let mut witnesses = tx.prepare(
+                    "DELETE FROM attestation_witnesses
+                     WHERE repo_id = ?1 AND attestation_id = ?2",
+                )?;
                 let mut n = 0_u64;
                 for id in batch {
                     n += u64::try_from(stmt.execute(params![repo, id])?).unwrap_or(0);
+                    witnesses.execute(params![repo, id])?;
                 }
                 Ok(n)
             })?;

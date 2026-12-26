@@ -10,7 +10,7 @@
 //! ([`crate::db::add_evidence_in`]) with one `job_evidence` row each, and
 //! the job's update. One refused object stores nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use reef_evidence::Verified;
 
@@ -209,13 +209,11 @@ fn store(
     job: &JobRow,
     incoming: &[Incoming],
     now: Timestamp,
-    identities: &crate::identity::Identities,
+    added: Timestamp,
+    witnesses: &HashMap<String, crate::evidence::witness::WitnessRow>,
 ) -> Result<Vec<JobEvidenceRow>, DbError> {
     let claimed = job.claimed_at.unwrap_or(now);
     let fresh_from = claimed.0.saturating_sub(millis(FRESH_SLACK));
-    // Evidence rows take the wall clock, as `AddEvidence`'s do; the job's
-    // rows the queue's.
-    let added = Timestamp::now();
     let mut seq = next_job_evidence_seq_in(tx, job.repo_id, &job.id)?;
     let mut evidence = Vec::with_capacity(incoming.len());
     for object in incoming {
@@ -227,8 +225,7 @@ fn store(
             None,
             added,
         );
-        let witness = identities.witness_row(&row.id, row.added_at);
-        let inserted = add_evidence_in(tx, &key, &row, None, &digests, witness.as_ref())?;
+        let inserted = add_evidence_in(tx, &key, &row, None, &digests, witnesses.get(&row.id))?;
         let mut accepted = JobEvidenceRow {
             repo_id: job.repo_id,
             job_id: job.id.clone(),
@@ -305,6 +302,19 @@ impl super::Executor {
         call: &Call,
     ) -> Result<Accepted, ExecutorError> {
         let now = self.now();
+        // Evidence rows take the wall clock, as `AddEvidence`'s do; the
+        // job's rows the queue's. Witnesses are signed before the
+        // transaction: signing takes the authority key's lock, and
+        // RotateAuthority takes that lock before the database's.
+        let added = Timestamp::now();
+        let witnesses: HashMap<String, crate::evidence::witness::WitnessRow> = incoming
+            .iter()
+            .filter_map(|object| {
+                self.identities
+                    .witness_row(&object.verified.id, added)
+                    .map(|witness| (object.verified.id.clone(), witness))
+            })
+            .collect();
         let decided = self.db.transact_then(
             |tx| {
                 let mut job = job_in(tx, id)?.ok_or_else(|| ExecutorError::NotFound {
@@ -333,7 +343,7 @@ impl super::Executor {
                     Err(error) => return Err(error),
                 }
                 check_complete(&job, &existing, incoming, call)?;
-                let evidence = store(tx, &job, incoming, now, &self.identities)?;
+                let evidence = store(tx, &job, incoming, now, added, &witnesses)?;
                 apply(&mut job, call, now);
                 update_job_in(tx, &job)?;
                 Ok(Decided::Done(before, Accepted { job, evidence }))

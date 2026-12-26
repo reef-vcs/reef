@@ -460,28 +460,6 @@ impl Daemon {
                 return Err(error);
             }
         };
-        // The upgrade witness backfill (R4.01 brief decision 7), once per
-        // database, after the identity state and before the socket serves.
-        let backfill_identity = Arc::clone(&identity);
-        let backfilled =
-            tokio::task::spawn_blocking(move || backfill_identity.backfill_witnesses())
-                .await
-                .map_err(StartError::Task);
-        match backfilled {
-            Ok(Ok(count)) => {
-                if count > 0 {
-                    tracing::info!(count, "witnessed stored attestation rows at upgrade");
-                }
-            }
-            Ok(Err(error)) => {
-                remove_if_present(&paths.pid);
-                return Err(StartError::Db(error));
-            }
-            Err(error) => {
-                remove_if_present(&paths.pid);
-                return Err(error);
-            }
-        }
         let provenance = Arc::new(crate::provenance::Provenance::new(
             Arc::clone(&db),
             Arc::clone(&identity),
@@ -615,6 +593,29 @@ impl Daemon {
             state_dir = %paths.state_dir.display(),
             "daemon started"
         );
+        // The upgrade witness backfill (R4.01 brief decision 7) runs once,
+        // in the background after the socket serves: its witnesses are at
+        // each row's receipt time, so no judgement waits on it, and the
+        // meta marker resumes it after a crash.
+        let backfill_identity = Arc::clone(&state.identity);
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || backfill_identity.backfill_witnesses()).await
+            {
+                Ok(Ok(count)) => {
+                    if count > 0 {
+                        tracing::info!(count, "witnessed stored attestation rows at upgrade");
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(
+                    error = %error,
+                    "the witness backfill failed; it resumes at the next start"
+                ),
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "the witness backfill task failed; it resumes at the next start"
+                ),
+            }
+        });
         // 11. The remote listener, after the socket serves.
         crate::remote::RemoteListener::start(&state);
         // A subscription that outlived a restart resumes its news.

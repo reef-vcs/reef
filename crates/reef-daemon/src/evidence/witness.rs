@@ -10,7 +10,7 @@
 //! backdated revocation of an authority therefore removes every witness it
 //! made, and the row falls back to its receipt time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use reef_evidence::SigningKey;
 use reef_evidence::witness::{
@@ -134,15 +134,13 @@ impl Judgement {
     /// the keys' current status. Blocking: the checks are CPU work.
     pub(crate) fn load(db: &Db, entries: &[(RepoId, String)]) -> Result<Judgement, DbError> {
         let keys = trusted_keys(db)?;
-        let mut by_repo: HashMap<RepoId, Vec<String>> = HashMap::new();
+        let mut by_repo: HashMap<RepoId, HashSet<String>> = HashMap::new();
         for (repo, id) in entries {
-            let ids = by_repo.entry(*repo).or_default();
-            if !ids.contains(id) {
-                ids.push(id.clone());
-            }
+            by_repo.entry(*repo).or_default().insert(id.clone());
         }
         let mut witnesses: HashMap<(RepoId, String), Vec<CheckedWitness>> = HashMap::new();
         for (repo, ids) in by_repo {
+            let ids: Vec<String> = ids.into_iter().collect();
             for chunk in ids.chunks(500) {
                 let placeholders = (0..chunk.len())
                     .map(|index| format!("?{}", index + 2))
@@ -212,61 +210,86 @@ impl Judgement {
 /// `created_at` that has no witness under that key, signs a witness at the
 /// row's receipt time, in batches of 500. Writes with `INSERT OR IGNORE`,
 /// so a crash or a second start does no harm; a `meta` row records that
-/// the pass finished.
+/// the pass finished. Runs in the background after the daemon serves.
 pub(crate) fn backfill(db: &Db, current: &Current) -> Result<u64, DbError> {
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::witness_backfill_at();
+    let result = backfill_pass(db, current);
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::witness_backfill_finished();
+    result
+}
+
+/// One pass of [`backfill`]: each table is paged by its primary key
+/// `(repo_id, id)` with a keyset cursor, so every batch is O(batch) instead
+/// of rescanning and sorting both tables.
+fn backfill_pass(db: &Db, current: &Current) -> Result<u64, DbError> {
     if db.meta(BACKFILL_META)?.is_some() {
         return Ok(0);
     }
     let key_id = current.row.id.clone();
     let from = current.row.created_at.0;
     let mut done = 0u64;
+    for (table, time_column) in [("evidence", "added_at"), ("provenance", "recorded_at")] {
+        done += backfill_table(db, table, time_column, current, &key_id, from)?;
+    }
+    db.set_meta(BACKFILL_META, &Timestamp::now().0.to_string())?;
+    Ok(done)
+}
+
+/// Witnesses the rows of `table` with no witness under `key_id`, paging by
+/// `(repo_id, id)` with a keyset cursor.
+fn backfill_table(
+    db: &Db,
+    table: &str,
+    time_column: &str,
+    current: &Current,
+    key_id: &str,
+    from: i64,
+) -> Result<u64, DbError> {
+    let mut cursor = (String::new(), String::new());
+    let mut done = 0u64;
     loop {
+        let sql = format!(
+            "SELECT repo_id, id, {time_column} FROM {table}
+             WHERE (repo_id, id) > (?1, ?2)
+               AND {time_column} >= ?3
+               AND NOT EXISTS (
+                   SELECT 1 FROM attestation_witnesses w
+                   WHERE w.repo_id = {table}.repo_id
+                     AND w.attestation_id = {table}.id
+                     AND w.key_id = ?4)
+             ORDER BY repo_id, id
+             LIMIT ?5"
+        );
         let rows: Vec<(String, String, i64)> = db.with(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT repo_id, id, received FROM (
-                     SELECT repo_id, id, added_at AS received FROM evidence
-                     UNION ALL
-                     SELECT repo_id, id, recorded_at AS received FROM provenance
-                 ) AS rows
-                 WHERE received >= ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM attestation_witnesses w
-                       WHERE w.repo_id = rows.repo_id
-                         AND w.attestation_id = rows.id
-                         AND w.key_id = ?2)
-                 ORDER BY received, repo_id, id
-                 LIMIT ?3",
-            )?;
+            let mut statement = conn.prepare(&sql)?;
             statement
-                .query_map(params![from, key_id, BACKFILL_BATCH], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })?
+                .query_map(
+                    params![cursor.0, cursor.1, from, key_id, BACKFILL_BATCH],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?
                 .collect::<Result<Vec<_>, _>>()
         })?;
-        if rows.is_empty() {
-            break;
-        }
-        let batch: Vec<(RepoId, String, Timestamp, WitnessRow)> = rows
+        let Some(last) = rows.last() else { break };
+        cursor = (last.0.clone(), last.1.clone());
+        let batch: Vec<(RepoId, String, WitnessRow)> = rows
             .into_iter()
             .filter_map(|(repo, id, received)| {
                 let repo_id: RepoId = repo.parse().ok()?;
-                let at = Timestamp(received);
-                let witness = sign(&id, at, &current.key)?;
-                Some((repo_id, id, at, witness))
+                let witness = sign(&id, Timestamp(received), &current.key)?;
+                Some((repo_id, id, witness))
             })
             .collect();
-        if batch.is_empty() {
-            break;
+        if !batch.is_empty() {
+            db.in_transaction(|tx| {
+                for (repo_id, id, witness) in &batch {
+                    insert_in(tx, *repo_id, id, witness)?;
+                }
+                Ok(())
+            })?;
+            done += u64::try_from(batch.len()).unwrap_or(u64::MAX);
         }
-        let count = batch.len() as u64;
-        db.in_transaction(|tx| {
-            for (repo_id, id, _, witness) in &batch {
-                insert_in(tx, *repo_id, id, witness)?;
-            }
-            Ok(())
-        })?;
-        done += count;
     }
-    db.set_meta(BACKFILL_META, &Timestamp::now().0.to_string())?;
     Ok(done)
 }

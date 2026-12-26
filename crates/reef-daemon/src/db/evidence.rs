@@ -564,11 +564,16 @@ impl Db {
                 )?;
                 let mut evidence =
                     tx.prepare_cached("DELETE FROM evidence WHERE repo_id = ?1 AND id = ?2")?;
+                let mut witnesses = tx.prepare_cached(
+                    "DELETE FROM attestation_witnesses
+                     WHERE repo_id = ?1 AND attestation_id = ?2",
+                )?;
                 let mut doomed = tx.prepare_cached("DELETE FROM temp.gc_doomed WHERE id = ?1")?;
                 for id in &ids {
                     artifacts.execute(params![repo, id])?;
                     links.execute(params![repo, id])?;
                     evidence.execute(params![repo, id])?;
+                    witnesses.execute(params![repo, id])?;
                     doomed.execute([id])?;
                 }
                 Ok(ids.len())
@@ -580,18 +585,6 @@ impl Db {
         }
         self.with(|conn| conn.execute("DELETE FROM temp.gc_doomed", []).map(drop))?;
         Ok(deleted)
-    }
-
-    /// Sets the `added_at` of `repo`'s evidence `id`, for tests that age it.
-    #[doc(hidden)]
-    pub fn age_evidence(&self, repo: RepoId, id: &str, at: Timestamp) -> Result<(), DbError> {
-        self.with(|conn| {
-            conn.execute(
-                "UPDATE evidence SET added_at = ?3 WHERE repo_id = ?1 AND id = ?2",
-                params![repo, id, at],
-            )
-            .map(drop)
-        })
     }
 
     /// The evidence of `repo` whose id starts with `prefix` (4 to 64 hex

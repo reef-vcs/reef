@@ -43,7 +43,7 @@ use reef_lib::error::{Classify, ErrorKind};
 use crate::config::{Config, SessionKeysSection};
 use crate::db::{Db, DbError, IdentityRow, META_DEFAULT_IDENTITY_ID};
 use crate::error::{Advice, Advise};
-use crate::model::Timestamp;
+use crate::model::{RepoId, Timestamp};
 
 pub use approvals::ApprovalEnd;
 pub use authority::{AuthorityError, Current};
@@ -1041,6 +1041,40 @@ impl Identities {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         crate::evidence::witness::backfill(&self.db, &current)
+    }
+
+    /// Test helper: moves an evidence row's `added_at` to `at` and re-signs
+    /// this daemon's witness for it at `at`, as a clock or a re-import would.
+    #[doc(hidden)]
+    pub fn age_evidence(&self, repo: RepoId, id: &str, at: Timestamp) -> Result<(), DbError> {
+        let current = self
+            .authority
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key_id = current.row.id.clone();
+        let witness = crate::evidence::witness::sign(id, at, &current.key);
+        self.db.in_transaction(|tx| {
+            tx.execute(
+                "UPDATE evidence SET added_at = ?3 WHERE repo_id = ?1 AND id = ?2",
+                rusqlite::params![repo, id, at],
+            )?;
+            if let Some(witness) = &witness {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attestation_witnesses
+                                   WHERE repo_id = ?1 AND attestation_id = ?2 AND key_id = ?3)",
+                    rusqlite::params![repo, id, key_id],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    tx.execute(
+                        "UPDATE attestation_witnesses SET witnessed_on = ?4, envelope = ?5
+                         WHERE repo_id = ?1 AND attestation_id = ?2 AND key_id = ?3",
+                        rusqlite::params![repo, id, key_id, witness.witnessed_on, witness.envelope],
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// `<state>/identity`.

@@ -94,6 +94,59 @@ static HOLDS: [tokio::sync::RwLock<()>; 3] = [
 /// Told when a create held in its base step has seen its caller give up.
 static CALLER_GONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 
+/// Holds the upgrade witness backfill at its start while a test holds
+/// [`hold_witness_backfill`]. Nextest runs each test in its own process.
+static WITNESS_BACKFILL_HOLD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+/// Told each time a witness backfill reaches [`hold_witness_backfill`].
+static WITNESS_BACKFILL_REACHED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+/// Told each time a witness backfill pass finishes, marker written or not.
+static WITNESS_BACKFILL_DONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Holds the upgrade witness backfill at its start while the guard lives, so
+/// a test can check that daemon start does not wait for it.
+pub async fn hold_witness_backfill() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    WITNESS_BACKFILL_HOLD.write().await
+}
+
+/// Waits until a witness backfill reaches [`hold_witness_backfill`].
+pub async fn witness_backfill_reached() {
+    let _permit = WITNESS_BACKFILL_REACHED
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Waits until a witness backfill pass finishes.
+pub async fn witness_backfill_done() {
+    let _permit = WITNESS_BACKFILL_DONE
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+}
+
+/// Clears signals left by earlier passes in a test that starts daemons more
+/// than once.
+pub fn drain_witness_backfill_signals() {
+    while let Ok(permit) = WITNESS_BACKFILL_REACHED.try_acquire() {
+        std::mem::forget(permit);
+    }
+    while let Ok(permit) = WITNESS_BACKFILL_DONE.try_acquire() {
+        std::mem::forget(permit);
+    }
+}
+
+/// Called at the start of the witness backfill: signals that it reached the
+/// hold and blocks there while a test holds [`hold_witness_backfill`].
+pub(crate) fn witness_backfill_at() {
+    WITNESS_BACKFILL_REACHED.add_permits(1);
+    let _held = WITNESS_BACKFILL_HOLD.blocking_read();
+}
+
+/// Called when a witness backfill pass finishes.
+pub(crate) fn witness_backfill_finished() {
+    WITNESS_BACKFILL_DONE.add_permits(1);
+}
+
 /// Holds every create at `at` while the guard lives, or until its caller
 /// stops waiting, so a test can drop the client there (#198). Nextest runs
 /// each test in its own process.

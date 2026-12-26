@@ -1,7 +1,10 @@
-//! Witnesses in the daemon (R4.01 PR 2 tests 3 to 6): a row is witnessed
-//! when it is added, a later backdated revocation removes the witness, a
-//! rotated key keeps its witnesses, and the upgrade backfill witnesses only
-//! rows added at or after the current authority key's `created_at`.
+//! Witnesses in the daemon (R4.01 PR 2 tests 3 to 6, and the follow-ups):
+//! evidence and provenance rows are witnessed when added, a later
+//! backdated revocation removes the witness, a rotated key keeps its
+//! witnesses, the upgrade backfill witnesses only rows added at or after
+//! the current authority key's `created_at` and does not hold up start,
+//! the executor path is witnessed, and a GC'd row added again is witnessed
+//! afresh.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,13 +17,18 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use reef_api::v1::{
-    self, AddEvidenceRequest, CreateWorkspaceRequest, GetChangeRequest, GetProvenanceRequest,
-    IdentityStatus, RotateAuthorityRequest, Workspace, get_provenance_request,
+    self, AddEvidenceRequest, ClaimJobRequest, CompleteJobRequest, CreateWorkspaceRequest,
+    ExecutorInfo, GetChangeRequest, GetProvenanceRequest, IdentityStatus, JobOutcome, JobState,
+    RotateAuthorityRequest, SignedEvidence, SubmitJobRequest, Workspace, get_provenance_request,
+    submit_job_request,
 };
 use reef_daemon::client::Client;
 use reef_daemon::config::Config;
-use reef_daemon::model::Timestamp;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_daemon::model::{RepoId, Timestamp};
+use reef_daemon::testing::{
+    SyntheticRepo, TestDaemon, drain_witness_backfill_signals, hold_witness_backfill,
+    no_automatic_snapshots, witness_backfill_done, witness_backfill_reached,
+};
 use reef_evidence::session::{
     Actor, Binding, Custody, IdentityKind, IdentityRef, Issuer, IssuerKind, PresenceProof, certify,
 };
@@ -552,6 +560,8 @@ async fn a_rotated_key_keeps_its_witnesses() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backfill_witnesses_rows_after_the_current_key() {
     let (daemon, repo) = fixture().await;
+    // The fresh start's pass has finished before the database is aged.
+    witness_backfill_done().await;
     let authority = current_authority(&daemon.client).await;
     let created_at = at_ms(authority.created_at.as_ref());
     let path = daemon.state_dir().join("reef.sqlite3");
@@ -590,7 +600,9 @@ async fn backfill_witnesses_rows_after_the_current_key() {
     .unwrap();
     drop(conn);
 
+    drain_witness_backfill_signals();
     let daemon = stopped.start().await;
+    witness_backfill_done().await;
     let stopped = daemon.stop_keeping().await;
     let conn = Connection::open(&path).unwrap();
     for (id, at_time, expect) in [
@@ -628,7 +640,9 @@ async fn backfill_witnesses_rows_after_the_current_key() {
 
     // A second start adds nothing.
     drop(conn);
+    drain_witness_backfill_signals();
     let daemon = stopped.start().await;
+    witness_backfill_done().await;
     let stopped = daemon.stop_keeping().await;
     let conn = Connection::open(&path).unwrap();
     let again: i64 = conn
@@ -641,4 +655,161 @@ async fn backfill_witnesses_rows_after_the_current_key() {
     assert_eq!(witnesses_of(&conn, &repo.id, &older).len(), 0);
     drop(conn);
     drop(stopped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executor_job_evidence_is_witnessed_when_added() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let authority = current_authority(client).await;
+    let (ws, _tree) = workspace(client, &repo.id).await;
+    let job = client
+        .submit_job(SubmitJobRequest {
+            workspace: ws.id.clone(),
+            source: Some(submit_job_request::Source::Revision("@".to_owned())),
+            kinds: vec!["test".to_owned()],
+            targets: vec!["a".to_owned()],
+            ..SubmitJobRequest::default()
+        })
+        .await
+        .unwrap()
+        .job
+        .unwrap();
+    let claimed = client
+        .claim_job(ClaimJobRequest {
+            executor: Some(ExecutorInfo {
+                name: "executor".to_owned(),
+                version: "1.0".to_owned(),
+                kinds: vec!["test".to_owned()],
+                labels: Vec::new(),
+            }),
+            protocol_version: 1,
+            repos: Vec::new(),
+            wait: Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            }),
+            lease: None,
+        })
+        .await
+        .unwrap();
+    let claimed_job = claimed.job.unwrap();
+    let tree = claimed_job.spec.as_ref().unwrap().tree_id.clone();
+    let signer = SigningKey::from_seed(&[0x66; 32]).unwrap();
+    let envelope = claim("a")
+        .sign(&TreeDigest::git(&tree).unwrap(), &signer)
+        .unwrap()
+        .to_bytes();
+    let evidence_id = reef_evidence::sha256_hex(&envelope);
+    let completed = client
+        .complete_job(CompleteJobRequest {
+            job_id: job.job_id.clone(),
+            claim_token: claimed.claim_token,
+            outcome: JobOutcome::Done.into(),
+            evidence: vec![SignedEvidence {
+                envelope,
+                public_key: signer.public_key().spki().to_vec(),
+            }],
+            usage: None,
+            message: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(completed.job.unwrap().state(), JobState::Completed);
+
+    let path = daemon.state_dir().join("reef.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    let added_at: i64 = conn
+        .query_row(
+            "SELECT added_at FROM evidence WHERE repo_id = ?1 AND id = ?2",
+            rusqlite::params![repo.id, evidence_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let rows = witnesses_of(&conn, &repo.id, &evidence_id);
+    assert_eq!(rows.len(), 1, "one witness for the executor's evidence");
+    assert_witness(
+        &rows[0],
+        &evidence_id,
+        added_at,
+        &authority.key_id,
+        &authority.public_key,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_garbage_collected_row_is_witnessed_again() {
+    let (daemon, repo) = fixture_with(|config| config.file.provenance.enabled = false).await;
+    let client = &daemon.client;
+    let authority = current_authority(client).await;
+    let (ws, tree) = workspace(client, &repo.id).await;
+    let key = SigningKey::from_seed(&[0x77; 32]).unwrap();
+    let first = add(client, &ws, &tree, "gc", &key).await;
+    let first_added = at_ms(first.added_at.as_ref());
+    let path = daemon.state_dir().join("reef.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(witnesses_of(&conn, &repo.id, &first.evidence_id).len(), 1);
+
+    // Delete the row through GC's evidence-retention path with nothing
+    // pinned, and its witness goes in the same transaction.
+    let repo_id: RepoId = repo.id.parse().unwrap();
+    let none: [String; 0] = [];
+    let db = &daemon.handle.state().db;
+    db.create_live_tables(&none, &none).unwrap();
+    let before = Timestamp(first_added + 1);
+    assert_eq!(db.doom_evidence(repo_id, before).unwrap(), 1);
+    assert_eq!(db.delete_doomed_evidence(repo_id, before).unwrap(), 1);
+    db.drop_live_tables().unwrap();
+    assert!(witnesses_of(&conn, &repo.id, &first.evidence_id).is_empty());
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM evidence WHERE repo_id = ?1 AND id = ?2",
+            rusqlite::params![repo.id, first.evidence_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // Adding the same envelope again gets a fresh witness at the new
+    // added_at, not the old witness.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let again = add(client, &ws, &tree, "gc", &key).await;
+    assert_eq!(again.evidence_id, first.evidence_id);
+    let second_added = at_ms(again.added_at.as_ref());
+    assert!(second_added > first_added);
+    let rows = witnesses_of(&conn, &repo.id, &again.evidence_id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].witnessed_on, second_added);
+    assert_ne!(rows[0].witnessed_on, first_added);
+    assert_witness(
+        &rows[0],
+        &again.evidence_id,
+        second_added,
+        &authority.key_id,
+        &authority.public_key,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_does_not_wait_for_the_backfill() {
+    let hold = hold_witness_backfill().await;
+    drain_witness_backfill_signals();
+    let (daemon, _repo) = tokio::time::timeout(Duration::from_secs(10), fixture())
+        .await
+        .expect("daemon start returned while the backfill was held");
+    witness_backfill_reached().await;
+    drop(hold);
+    witness_backfill_done().await;
+    let path = daemon.state_dir().join("reef.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    let recorded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'witness-backfill'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    assert!(recorded.is_some(), "the backfill finishes after release");
+    drop(conn);
+    daemon.stop().await;
 }
