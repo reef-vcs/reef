@@ -367,3 +367,124 @@ fn an_existing_damaged_copy_with_equal_contents_is_reused() {
         Some(encoding.as_slice())
     );
 }
+
+#[test]
+fn a_resynced_record_before_a_torn_tail_is_salvaged() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs: Vec<(ObjectId, Vec<u8>)> = (0..3u64)
+        .map(|seed| blob(&pseudo_random(5_000 + seed, 2_000)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in &blobs {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let spans: Vec<(usize, usize)> = blobs
+        .iter()
+        .map(|(id, _)| record_span(dir.path(), id))
+        .collect();
+    let pack = only_pack(dir.path());
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[spans[0].0 + 48 + 100] ^= 0x40; // A: bad payload
+    bytes.truncate(spans[2].0 + 20); // C: torn inside its header
+    std::fs::write(&pack, &bytes).unwrap();
+    for name in ["index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"] {
+        let _ = std::fs::remove_file(dir.path().join(name));
+    }
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    let hashed = testing::resync_candidates_hashed();
+    assert_eq!(stats.objects, 1, "B must be salvaged");
+    assert!(hashed <= 4, "resync hashed {hashed} candidates");
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&blobs[1].0).unwrap().as_deref(),
+        Some(blobs[1].1.as_slice()),
+        "B lost"
+    );
+}
+
+#[test]
+fn a_record_between_two_damaged_ones_is_salvaged() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs: Vec<(ObjectId, Vec<u8>)> = (0..4u64)
+        .map(|seed| blob(&pseudo_random(5_100 + seed, 2_000)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in &blobs {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let spans: Vec<(usize, usize)> = blobs
+        .iter()
+        .map(|(id, _)| record_span(dir.path(), id))
+        .collect();
+    let pack = only_pack(dir.path());
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[spans[0].0 + 48 + 100] ^= 0x40; // A: bad payload
+    bytes[spans[2].0] ^= 0x01; // C: bad magic
+    std::fs::write(&pack, &bytes).unwrap();
+    {
+        let cache = ObjectCache::open(dir.path()).unwrap();
+        assert!(
+            cache.get(&blobs[1].0).unwrap().is_some(),
+            "B readable before rebuild"
+        );
+    }
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    let hashed = testing::resync_candidates_hashed();
+    assert_eq!(stats.objects, 2, "B and D must be salvaged");
+    assert!(hashed <= 4, "resync hashed {hashed} candidates");
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert!(cache.get(&blobs[3].0).unwrap().is_some(), "D salvaged");
+    assert_eq!(
+        cache.get(&blobs[1].0).unwrap().as_deref(),
+        Some(blobs[1].1.as_slice()),
+        "B lost"
+    );
+}
+
+#[test]
+fn a_resynced_record_before_a_zero_tail_is_salvaged() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs: Vec<(ObjectId, Vec<u8>)> = (0..3u64)
+        .map(|seed| blob(&pseudo_random(5_200 + seed, 2_000)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in &blobs {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let spans: Vec<(usize, usize)> = blobs
+        .iter()
+        .map(|(id, _)| record_span(dir.path(), id))
+        .collect();
+    let pack = only_pack(dir.path());
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[spans[0].0 + 48 + 100] ^= 0x40; // A: bad payload
+    for byte in &mut bytes[spans[2].0..] {
+        *byte = 0;
+    }
+    std::fs::write(&pack, &bytes).unwrap();
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    let hashed = testing::resync_candidates_hashed();
+    assert_eq!(stats.objects, 1, "B must be salvaged");
+    assert!(hashed <= 4, "resync hashed {hashed} candidates");
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&blobs[1].0).unwrap().as_deref(),
+        Some(blobs[1].1.as_slice()),
+        "B lost"
+    );
+}
