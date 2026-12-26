@@ -231,19 +231,27 @@ pub fn set_now_ms(ms: Option<i64>) {
 }
 
 static RESYNC_CANDIDATES_HASHED: AtomicU64 = AtomicU64::new(0);
+static RESYNC_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
 
-/// Resets the count of resync candidates that reached record verification.
+/// Resets the counts of resync candidates and bytes that reached record verification.
 pub fn reset_resync_candidates_hashed() {
     RESYNC_CANDIDATES_HASHED.store(0, Ordering::SeqCst);
+    RESYNC_BYTES_HASHED.store(0, Ordering::SeqCst);
 }
 
-/// How many candidates `find_next_record` read and hashed since the last reset.
+/// How many candidates resync read and hashed since the last reset.
 pub fn resync_candidates_hashed() -> u64 {
     RESYNC_CANDIDATES_HASHED.load(Ordering::SeqCst)
 }
 
-pub(crate) fn count_resync_candidate_hashed() {
+/// How many claimed candidate bytes resync hashed since the last reset.
+pub fn resync_bytes_hashed() -> u64 {
+    RESYNC_BYTES_HASHED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn count_resync_candidate_hashed(bytes: u64) {
     RESYNC_CANDIDATES_HASHED.fetch_add(1, Ordering::SeqCst);
+    RESYNC_BYTES_HASHED.fetch_add(bytes, Ordering::SeqCst);
 }
 
 pub(crate) fn now_override() -> Option<i64> {

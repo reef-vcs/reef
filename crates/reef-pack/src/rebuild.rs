@@ -732,7 +732,7 @@ fn candidate_span(
     file: &mut File,
     candidate: i64,
     file_len: i64,
-) -> Result<Option<i64>, CacheError> {
+) -> Result<Option<(i64, i64)>, CacheError> {
     let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
     let Some(record_header) = read_record_header_at(file, candidate, file_len)? else {
         return Ok(None);
@@ -741,7 +741,7 @@ fn candidate_span(
     if record_len > file_len.saturating_sub(candidate) {
         return Ok(None);
     }
-    Ok(Some(candidate.saturating_add(record_len)))
+    Ok(Some((record_len, candidate.saturating_add(record_len))))
 }
 
 fn ends_at_clean_boundary(file: &mut File, end: i64, file_len: i64) -> Result<bool, CacheError> {
@@ -755,9 +755,10 @@ fn verify_resync_candidate(
     file: &mut File,
     candidate: i64,
     file_len: i64,
+    len: i64,
 ) -> Result<Option<ScannedRecord>, CacheError> {
     #[cfg(feature = "testing")]
-    crate::testing::count_resync_candidate_hashed();
+    crate::testing::count_resync_candidate_hashed(u64::try_from(len).unwrap_or(0));
     read_record_at(file, candidate, file_len)
 }
 
@@ -781,13 +782,13 @@ fn find_records_after_damage(
 ) -> Result<ResyncOutcome, CacheError> {
     let mut anchor: Option<ScannedRecord> = None;
     visit_resync_candidates(file, from, file_len, file_len, |file, candidate| {
-        let Some(end) = candidate_span(file, candidate, file_len)? else {
+        let Some((len, end)) = candidate_span(file, candidate, file_len)? else {
             return Ok(false);
         };
         if !ends_at_clean_boundary(file, end, file_len)? {
             return Ok(false);
         }
-        if let Some(record) = verify_resync_candidate(file, candidate, file_len)? {
+        if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
             anchor = Some(record);
             return Ok(true);
         }
@@ -801,13 +802,13 @@ fn find_records_after_damage(
         if candidate < last_end {
             return Ok(false);
         }
-        let Some(end) = candidate_span(file, candidate, file_len)? else {
+        let Some((len, end)) = candidate_span(file, candidate, file_len)? else {
             return Ok(false);
         };
         if end > limit || ends_at_clean_boundary(file, end, file_len)? {
             return Ok(false);
         }
-        if let Some(record) = verify_resync_candidate(file, candidate, file_len)? {
+        if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
             last_end = record.offset.saturating_add(record.stored);
             records.push(record);
         }

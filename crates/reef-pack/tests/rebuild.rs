@@ -488,3 +488,108 @@ fn a_resynced_record_before_a_zero_tail_is_salvaged() {
         "B lost"
     );
 }
+
+fn fake_commit(size: usize, spacing: usize) -> (ObjectId, Vec<u8>) {
+    use reef_objects::object::{Commit, Object, Person};
+
+    let half = u32::try_from(size / 2).unwrap();
+    let mut signature = Vec::with_capacity(size);
+    let mut state: u64 = 0x0009_8765_4321;
+    while signature.len() + spacing <= size {
+        signature.extend_from_slice(&0x524F_424Au32.to_be_bytes());
+        signature.extend_from_slice(&[0, 0, 0, 0]);
+        signature.extend_from_slice(&half.to_be_bytes());
+        signature.extend_from_slice(&half.to_be_bytes());
+        for _ in 0..(spacing - 16) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            signature.push(u8::try_from(state & 0xff).unwrap());
+        }
+    }
+    let person = Person {
+        name: "a",
+        email: "a@b",
+        millis: 1,
+        tz_minutes: 0,
+    };
+    let mut encoding = Vec::new();
+    Object::Commit(Commit {
+        parents: vec![ObjectId::ROOT_COMMIT],
+        predecessors: Vec::new(),
+        trees: vec![ObjectId::EMPTY_TREE],
+        labels: Vec::new(),
+        change_id: [7; 16],
+        description: "x\n",
+        author: person.clone(),
+        committer: person,
+        git_origin: &[],
+        signature: &signature,
+    })
+    .encode(&mut encoding);
+    (ObjectId::of(&encoding), encoding)
+}
+
+#[test]
+fn resync_budget_keeps_a_crafted_commit_carrier_linear() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (commit_id, commit_encoding) = fake_commit(8 * 1024 * 1024, 200);
+    let before = blob(&pseudo_random(6_000, 2_000));
+    let later: Vec<(ObjectId, Vec<u8>)> = (0..4u64)
+        .map(|seed| blob(&pseudo_random(6_100 + seed, 2_000)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&before.1, false).unwrap();
+        cache.insert(&commit_encoding, false).unwrap();
+        for (_, encoding) in &later {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let pack = only_pack(dir.path());
+    let stem = pack.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let pack_len = u64::try_from(bytes.len()).unwrap();
+    let (commit_offset, commit_stored) = record_span(dir.path(), &commit_id);
+    assert_eq!(
+        commit_stored,
+        FAKE_HEADER_LEN + commit_encoding.len(),
+        "the crafted commit must stay raw"
+    );
+    bytes[commit_offset + 48 + 3] ^= 0x40; // one flipped byte in its payload
+    std::fs::write(&pack, &bytes).unwrap();
+
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    let hashed_bytes = testing::resync_bytes_hashed();
+    let hashed_candidates = testing::resync_candidates_hashed();
+    assert!(
+        hashed_bytes <= pack_len.saturating_add(16 * 1024 * 1024),
+        "resync hashed {hashed_bytes} bytes for a {pack_len}-byte pack; the budget must cap it"
+    );
+    assert!(
+        hashed_bytes <= pack_len.saturating_mul(4),
+        "resync hashed {hashed_bytes} bytes; linear work must stay a small multiple of the {pack_len}-byte pack"
+    );
+    assert!(
+        hashed_candidates <= 32,
+        "resync hashed {hashed_candidates} candidates"
+    );
+    assert_eq!(stats.objects, 5, "every real record must be salvaged");
+    assert_eq!(
+        damaged_files(dir.path()),
+        vec![format!("{stem}.pack.damaged")],
+        "the exhausted resync must take the quarantine path"
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&before.0).unwrap().as_deref(),
+        Some(before.1.as_slice())
+    );
+    for (id, encoding) in &later {
+        assert_eq!(cache.get(id).unwrap().as_deref(), Some(encoding.as_slice()));
+    }
+    assert!(cache.get(&commit_id).unwrap().is_none());
+}
