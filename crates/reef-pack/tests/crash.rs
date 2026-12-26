@@ -168,3 +168,82 @@ fn child_crash_at_boundary() {
     }
     panic!("flush returned without aborting at {point:?}");
 }
+
+#[test]
+fn rebuild_steps_survive_a_crash_at_every_point() {
+    for name in [
+        "RebuildQuarantineLinked",
+        "RebuildSalvageWritten",
+        "RebuildSalvageRenamed",
+        "RebuildIndexSwapped",
+        "RebuildQuarantineUnlinked",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = [
+            blob(&pseudo_random(61, 1_500)),
+            blob(&pseudo_random(62, 1_500)),
+            blob(&pseudo_random(63, 1_500)),
+        ];
+        {
+            let cache = ObjectCache::init(dir.path()).unwrap();
+            for (_, encoding) in &blobs {
+                cache.insert(encoding, false).unwrap();
+            }
+            cache.flush().unwrap();
+        }
+        let pack = std::fs::read_dir(dir.path().join("packs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+            .unwrap();
+        let mut bytes = std::fs::read(&pack).unwrap();
+        bytes[3] ^= 0x01;
+        std::fs::write(&pack, bytes).unwrap();
+
+        let child = ChildProcess::spawn(
+            "child_rebuild_crash",
+            &[
+                ("REEF_PACK_CHILD_DIR", dir.path().to_str().unwrap()),
+                ("REEF_PACK_CHILD_POINT", name),
+            ],
+        );
+        let status = child.finish();
+        assert!(
+            !status.success(),
+            "child did not abort at rebuild point {name}: {status:?}"
+        );
+        let cache = ObjectCache::open(dir.path()).unwrap();
+        for (id, encoding) in &blobs {
+            assert_eq!(
+                cache.get(id).unwrap().as_deref(),
+                Some(encoding.as_slice()),
+                "intact object missing after crash at {name}"
+            );
+        }
+        common::assert_index_sound(&cache, dir.path());
+        let files: Vec<String> = std::fs::read_dir(dir.path().join("packs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            files.iter().any(|file| file.contains(".pack.damaged")),
+            "quarantine evidence missing after crash at {name}: {files:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "child helper spawned by rebuild_steps_survive_a_crash_at_every_point"]
+fn child_rebuild_crash() {
+    let Ok(dir) = std::env::var("REEF_PACK_CHILD_DIR") else {
+        return;
+    };
+    let name = std::env::var("REEF_PACK_CHILD_POINT").unwrap();
+    let dir = PathBuf::from(dir);
+    let Some(point) = CrashPoint::from_name(&name) else {
+        return;
+    };
+    testing::arm(Some(point));
+    let _ = ObjectCache::rebuild_index(&dir);
+    // Returning without aborting exits successfully, which the parent treats as a failure.
+}

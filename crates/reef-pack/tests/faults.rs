@@ -98,3 +98,45 @@ fn a_busy_compaction_then_a_flush_indexes_the_new_object_correctly() {
     );
     common::assert_index_sound(&cache, dir.path());
 }
+
+#[test]
+fn a_busy_open_names_initialization_or_rebuild() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    drop(ObjectCache::init(dir.path()).unwrap());
+    let format = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("format"))
+        .unwrap();
+    let locked = format.try_lock().is_ok();
+    let result = ObjectCache::open(dir.path());
+    let _ = format.unlock();
+    assert!(locked, "the format lock must be taken");
+    let error = match result {
+        Ok(_) => panic!("open must refuse while the format lock is held exclusively"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("initializ"),
+        "the busy message must name initialization or rebuild: {error}"
+    );
+}
+
+#[test]
+fn an_open_accepts_a_read_only_format_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    drop(ObjectCache::init(dir.path()).unwrap());
+    let format = dir.path().join("format");
+    std::fs::set_permissions(&format, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let result = ObjectCache::open(dir.path());
+    std::fs::set_permissions(&format, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        result.is_ok(),
+        "a shared lock needs only read access to format: {:?}",
+        result.err()
+    );
+}

@@ -190,7 +190,7 @@ fn an_open_racing_pack_creation_never_unlinks_it() {
 }
 
 #[test]
-fn recovery_adopts_a_pack_left_as_tmp_with_a_row() {
+fn recovery_unlinks_a_pack_left_as_tmp() {
     let dir = tempfile::tempdir().unwrap();
     let (id, encoding) = blob(&pseudo_random(32, 1_000));
     {
@@ -204,14 +204,12 @@ fn recovery_adopts_a_pack_left_as_tmp_with_a_row() {
     let tmp_path = dir.path().join("packs").join(format!("{stem}.pack.tmp"));
     std::fs::rename(&pack_path, &tmp_path).unwrap();
 
+    // ADR 0128 decision 9: recovery unlinks a `.pack.tmp` whose lock it takes.
     let cache = ObjectCache::open(dir.path()).unwrap();
-    assert_eq!(
-        cache.get(&id).unwrap().as_deref(),
-        Some(encoding.as_slice())
-    );
-    assert_eq!(file_names(dir.path(), ".pack"), vec![pack_name]);
     assert_eq!(file_names(dir.path(), ".pack.tmp"), Vec::<String>::new());
-    common::assert_index_sound(&cache, dir.path());
+    assert_eq!(file_names(dir.path(), ".pack"), Vec::<String>::new());
+    assert!(cache.get(&id).unwrap().is_none());
+    assert!(cache.stat(&id).unwrap().is_none());
 }
 
 fn wait_for_line() {

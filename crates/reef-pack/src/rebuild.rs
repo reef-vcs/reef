@@ -1198,3 +1198,126 @@ fn rebuild_takes_sizes_from_content_not_trusted_trees() {
         "a rebuilt index must not take file sizes from trees"
     );
 }
+
+#[cfg(test)]
+#[test]
+fn a_bad_record_does_not_hide_later_records() {
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::blob;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id_a, enc_a) = blob(91, 2_000);
+    let (id_b, enc_b) = blob(92, 2_000);
+    let (id_c, enc_c) = blob(93, 2_000);
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for encoding in [&enc_a, &enc_b, &enc_c] {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let name = std::fs::read_dir(dir.path().join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.strip_suffix(".pack").is_some())
+        .unwrap();
+    let pack = dir.path().join("packs").join(&name);
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[32 + 48 + 100] ^= 0x40;
+    std::fs::write(&pack, bytes).unwrap();
+
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    assert_eq!(
+        stats.objects, 2,
+        "both later intact records must be salvaged"
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert!(cache.get(&id_a).unwrap().is_none());
+    assert_eq!(cache.get(&id_b).unwrap().as_deref(), Some(enc_b.as_slice()));
+    assert_eq!(cache.get(&id_c).unwrap().as_deref(), Some(enc_c.as_slice()));
+}
+
+#[cfg(test)]
+#[test]
+fn a_torn_tail_is_indexed_in_place_without_quarantine() {
+    use std::io::Write as _;
+
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::blob;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(95, 2_000);
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+    }
+    let name = std::fs::read_dir(dir.path().join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.strip_suffix(".pack").is_some())
+        .unwrap();
+    let pack = dir.path().join("packs").join(&name);
+    let original_len = std::fs::metadata(&pack).unwrap().len();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&pack)
+        .unwrap();
+    file.write_all(&[0x52, 0x4f, 0x42, 0x4a, 0, 0]).unwrap();
+    drop(file);
+
+    ObjectCache::rebuild_index(dir.path()).unwrap();
+    let files: Vec<String> = std::fs::read_dir(dir.path().join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !files.iter().any(|name| name.contains("damaged")),
+        "a torn tail was quarantined as damage: {files:?}"
+    );
+    assert_eq!(files, vec![name.clone()]);
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+    assert_eq!(
+        std::fs::metadata(dir.path().join("packs").join(&name))
+            .unwrap()
+            .len(),
+        original_len,
+        "recovery truncates the tail under the pack's lock"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn rebuild_removes_stale_salvage_files_and_keeps_damaged_ones() {
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::blob;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(97, 500);
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+    }
+    let packs = dir.path().join("packs");
+    let stale = packs.join("stale.pack.salvage");
+    let damaged = packs.join("kept.pack.damaged");
+    std::fs::write(&stale, b"partial salvage").unwrap();
+    std::fs::write(&damaged, b"operator evidence").unwrap();
+
+    ObjectCache::rebuild_index(dir.path()).unwrap();
+    assert!(!stale.exists(), "a stale salvage file must be removed");
+    assert!(damaged.exists(), "a damaged file is operator evidence");
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+}
