@@ -178,7 +178,7 @@ fn recover_pack(index: &Index, packs_dir: &Path, name: &str) -> Result<(), Cache
         let record_len = i64::try_from(RECORD_HEADER_LEN)
             .unwrap_or(48)
             .saturating_add(i64::from(header.stored_len));
-        if remaining < record_len || stored_len > 16 * 1024 * 1024 {
+        if remaining < record_len {
             break;
         }
         let mut payload = vec![0u8; stored_len];

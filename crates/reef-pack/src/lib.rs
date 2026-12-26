@@ -9,8 +9,7 @@ mod cache;
 mod compact;
 mod gc;
 mod gitmap;
-#[doc(hidden)]
-pub mod hook;
+mod hook;
 mod index;
 mod pack;
 mod rebuild;
