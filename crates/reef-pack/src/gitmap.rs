@@ -188,7 +188,7 @@ fn check_git_id(git_id: &[u8]) -> Result<(), CacheError> {
     if git_id.len() == 20 || git_id.len() == 32 {
         Ok(())
     } else {
-        Err(CacheError::Corrupt(format!(
+        Err(CacheError::InvalidArgument(format!(
             "a git id is {} bytes, not 20 or 32",
             git_id.len()
         )))

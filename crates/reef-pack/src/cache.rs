@@ -44,6 +44,9 @@ pub enum CacheError {
     /// The store directory has a format this build does not understand.
     #[error("unsupported cache format: {0}")]
     UnsupportedFormat(String),
+    /// A caller supplied an invalid argument.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
     /// The cache's state or bytes are corrupt.
     #[error("corrupt cache: {0}")]
     Corrupt(String),
@@ -56,7 +59,7 @@ impl Classify for CacheError {
                 ErrorKind::PermissionDenied
             }
             CacheError::Io(_) => ErrorKind::Io,
-            CacheError::Format(_) => ErrorKind::InvalidArgument,
+            CacheError::Format(_) | CacheError::InvalidArgument(_) => ErrorKind::InvalidArgument,
             CacheError::UnsupportedFormat(_) => ErrorKind::Unsupported,
             CacheError::Sqlite(_) | CacheError::Corrupt(_) => ErrorKind::Internal,
         }
@@ -455,7 +458,7 @@ impl ObjectCache {
     /// tree-derived size.
     pub fn set_file_size(&self, id: &ObjectId, size: u64) -> Result<(), CacheError> {
         let size = i64::try_from(size)
-            .map_err(|_| CacheError::Corrupt("a file size exceeds i64".to_owned()))?;
+            .map_err(|_| CacheError::InvalidArgument("a file size exceeds i64".to_owned()))?;
         self.index.immediate(|conn| {
             conn.execute(
                 "INSERT INTO file_sizes (id, size, source) VALUES (?1, ?2, 1) \
