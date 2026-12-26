@@ -1,7 +1,8 @@
 //! The read side over jj-lib (R2.02, ADR 0030): revisions as revsets with
 //! Reef's aliases, the log, changes, diffs, operation kinds and effects, and
 //! operation lookup. Each test builds its repository with jj-lib
-//! transactions on an internal git store in its own temporary directory.
+//! transactions in its own temporary directory, on both the internal git
+//! store and the Reef backend (the git-specific cases stay on git).
 
 #![allow(
     clippy::expect_used,

@@ -2,7 +2,9 @@
 //! transaction, and the record, against a colocated repository whose
 //! `origin` is a bare git repository advanced from a second clone; and the
 //! record checked against jj-lib's own import of the same fetch (test 3).
-//! Each test prints a note and returns when `git` is not on `PATH`.
+//! Each git test prints a note and returns when `git` is not on `PATH`; on a
+//! Reef-backend repository fetch planning, fetching and remote names answer
+//! `NO_GIT_BACKEND` (ADR 0128 decision 17).
 
 #![allow(
     clippy::expect_used,

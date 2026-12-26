@@ -64,9 +64,8 @@ pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
     factories.add_backend(
         ReefBackend::NAME,
         Box::new(move |_settings, store_path| {
-            let dir = store_path.join("reef");
-            let source = remote_source(&dir, sources.as_ref())?;
-            let backend = ReefBackend::load(&dir, source)?;
+            let source = remote_source(&store_path.join("reef"), sources.as_ref())?;
+            let backend = ReefBackend::load(store_path, source)?;
             Ok(Box::new(backend) as Box<dyn Backend>)
         }),
     );

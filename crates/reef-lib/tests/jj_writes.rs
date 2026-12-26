@@ -1,8 +1,8 @@
 //! The write side over jj-lib (R2.03, ADR 0031): the `reef.*` attributes
 //! every write records, describing and abandoning commits (resolving a
 //! divergent change), and reverting one operation with its refusals. Each
-//! test builds its repository with jj-lib transactions on an internal git
-//! store in its own temporary directory.
+//! test builds its repository with jj-lib transactions in its own temporary
+//! directory, on both the internal git store and the Reef backend.
 
 #![allow(
     clippy::expect_used,

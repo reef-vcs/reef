@@ -10,7 +10,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathComponentBuf;
 use reef_objects::git::{GitHash, origin_signature};
 use reef_objects::id::{ID_LEN, ObjectId};
-use reef_objects::{EntryValue, FormatError, Object, Person, Tree as ReefTree};
+use reef_objects::{EntryValue, FormatError, MAX_OBJECT, Object, Person, Tree as ReefTree};
 
 /// Lowercase hex of raw bytes.
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -46,6 +46,25 @@ pub(crate) fn file_id(id: &FileId) -> BackendResult<ObjectId> {
 
 pub(crate) fn symlink_id(id: &SymlinkId) -> BackendResult<ObjectId> {
     object_id(id.as_bytes(), "symlink", &id.hex())
+}
+
+/// The encoded length of `uvarint(value)` (ADR 0128 decision 2).
+pub(crate) fn uvarint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// The encoded length of `lbytes(len)`.
+pub(crate) fn lbytes_len(len: usize) -> usize {
+    uvarint_len(len as u64) + len
+}
+
+fn person_encoding_len(person: &Person<'_>) -> usize {
+    lbytes_len(person.name.len()) + lbytes_len(person.email.len()) + 8 + 4
 }
 
 /// The 16 bytes of a change id.
@@ -160,7 +179,37 @@ pub(crate) fn jj_commit_to_encoding(commit: &Commit, signature: &[u8]) -> Backen
             "conflict labels must match the tree terms of a conflicted commit".into(),
         ));
     }
+    if parents.is_empty() {
+        return Err(BackendError::Other(
+            "Cannot write a commit with no parents".into(),
+        ));
+    }
     let change_id = change_id_bytes(&commit.change_id)?;
+    let author = person_from_jj(&commit.author);
+    let committer = person_from_jj(&commit.committer);
+    let encoding_len = 1
+        + uvarint_len(parents.len() as u64)
+        + ID_LEN * parents.len()
+        + uvarint_len(predecessors.len() as u64)
+        + ID_LEN * predecessors.len()
+        + uvarint_len(trees.len() as u64)
+        + ID_LEN * trees.len()
+        + uvarint_len(labels.len() as u64)
+        + labels
+            .iter()
+            .map(|label| lbytes_len(label.len()))
+            .sum::<usize>()
+        + 16
+        + lbytes_len(commit.description.len())
+        + person_encoding_len(&author)
+        + person_encoding_len(&committer)
+        + lbytes_len(0)
+        + lbytes_len(signature.len());
+    if encoding_len > MAX_OBJECT {
+        return Err(BackendError::Other(
+            format!("the commit's encoding is {encoding_len} bytes, over the 16 MiB limit").into(),
+        ));
+    }
     let reef_commit = reef_objects::Commit {
         parents,
         predecessors,
@@ -168,8 +217,8 @@ pub(crate) fn jj_commit_to_encoding(commit: &Commit, signature: &[u8]) -> Backen
         labels,
         change_id,
         description: &commit.description,
-        author: person_from_jj(&commit.author),
-        committer: person_from_jj(&commit.committer),
+        author,
+        committer,
         git_origin: &[],
         signature,
     };

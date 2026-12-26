@@ -1,8 +1,8 @@
 //! Files without a working copy over jj-lib (R2.04, ADR 0032): reading a
 //! file and listing a directory at a commit, edits applied in order to an
 //! overlay, and recorded as a rewritten commit or a new change. Each test
-//! builds its repository with jj-lib transactions on an internal git store
-//! in its own temporary directory.
+//! builds its repository with jj-lib transactions in its own temporary
+//! directory, on both the internal git store and the Reef backend.
 
 #![allow(
     clippy::expect_used,

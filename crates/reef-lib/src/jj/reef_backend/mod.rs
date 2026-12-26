@@ -31,7 +31,7 @@ use jj_lib::backend::{
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use reef_objects::id::ObjectId;
-use reef_objects::{CHUNK_MAX, Entry, EntryValue, FileWriter, Object, decode};
+use reef_objects::{CHUNK_MAX, Entry, EntryValue, FileWriter, MAX_OBJECT, Object, decode};
 use reef_pack::{Closure, ObjectCache, ObjectSink, ObjectSource, Want};
 
 /// The most concurrent requests a backend with a remote source sends.
@@ -243,21 +243,23 @@ impl ReefBackend {
     /// The backend's name in `.jj/repo/store/type`.
     pub const NAME: &'static str = "reef";
 
-    /// Creates a Reef store at `store_path` (the `.jj/repo/store/reef` directory).
+    /// Creates a Reef store under `store_path` (the `.jj/repo/store` directory), in its
+    /// `reef/` subdirectory (ADR 0128 decision 8).
     pub fn init(
         store_path: &Path,
         source: Option<Arc<dyn ObjectSource>>,
     ) -> Result<Self, BackendInitError> {
-        let cache = ObjectCache::init(store_path).map_err(BackendInitError::new)?;
+        let cache = ObjectCache::init(&store_path.join("reef")).map_err(BackendInitError::new)?;
         Ok(Self::with_cache(Arc::new(cache), source))
     }
 
-    /// Opens the Reef store at `store_path`, recovering any pack whose writer died.
+    /// Opens the Reef store under `store_path` (the `.jj/repo/store` directory), recovering any
+    /// pack whose writer died.
     pub fn load(
         store_path: &Path,
         source: Option<Arc<dyn ObjectSource>>,
     ) -> Result<Self, BackendLoadError> {
-        let cache = ObjectCache::open(store_path).map_err(BackendLoadError::new)?;
+        let cache = ObjectCache::open(&store_path.join("reef")).map_err(BackendLoadError::new)?;
         Ok(Self::with_cache(Arc::new(cache), source))
     }
 
@@ -885,6 +887,31 @@ impl Backend for ReefBackend {
                 value,
                 git_mode: None,
             });
+        }
+        let mut encoded_len = 1 + convert::uvarint_len(entries.len() as u64);
+        for entry in &entries {
+            let mut entry_len = convert::lbytes_len(entry.name.len()) + 1;
+            match &entry.value {
+                EntryValue::File { size, .. } => {
+                    entry_len += reef_objects::id::ID_LEN + convert::uvarint_len(*size);
+                }
+                EntryValue::Symlink(_) | EntryValue::Tree(_) => {
+                    entry_len += reef_objects::id::ID_LEN;
+                }
+                EntryValue::GitSubmodule(id) => {
+                    entry_len += convert::lbytes_len(id.len());
+                }
+            }
+            encoded_len += entry_len;
+        }
+        if encoded_len > MAX_OBJECT {
+            return Err(write_error(
+                "tree",
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("the tree's encoding is {encoded_len} bytes, over the 16 MiB limit"),
+                ),
+            ));
         }
         let mut encoding = Vec::new();
         Object::Tree(reef_objects::Tree { entries }).encode(&mut encoding);

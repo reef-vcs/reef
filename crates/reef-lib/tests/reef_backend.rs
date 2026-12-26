@@ -111,7 +111,7 @@ fn content(len: usize) -> Vec<u8> {
 fn write_commit_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let reef_dir = dir.path().join("reef");
-    let backend = ReefBackend::init(&reef_dir, None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
     let empty = backend.empty_tree_id().clone();
     let root_id = backend.root_commit_id().clone();
 
@@ -216,7 +216,7 @@ fn write_commit_changes_nothing() {
 fn write_tree_after_gc_reads_the_root_object() {
     let dir = tempfile::tempdir().unwrap();
     let reef_dir = dir.path().join("reef");
-    let backend = ReefBackend::init(&reef_dir, None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
     let small_bytes = b"hello\n";
     let large_bytes = content(700_000);
     let small_id =
@@ -278,7 +278,7 @@ fn write_tree_after_gc_reads_the_root_object() {
 #[test]
 fn copy_records_are_exact_renames() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(&dir.path().join("reef"), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
     let root_id = backend.root_commit_id().clone();
     let keep =
         pollster::block_on(backend.write_file(RepoPath::root(), &mut &b"keep\n"[..])).unwrap();
@@ -345,7 +345,7 @@ fn copy_records_are_exact_renames() {
 #[test]
 fn reads_run_on_any_executor() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(&dir.path().join("reef"), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
     let bytes = content(1_048_576);
     let file_id =
         pollster::block_on(backend.write_file(RepoPath::root(), &mut &bytes[..])).unwrap();

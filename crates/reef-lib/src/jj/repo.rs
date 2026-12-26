@@ -341,8 +341,7 @@ impl Repo {
     #[tracing::instrument(skip_all, fields(path = %path.display()))]
     pub async fn init_reef(path: &Path, settings: &UserSettings) -> Result<Self, InitError> {
         let backend_initializer: &BackendInitializer<'_> = &|_settings, store_path| {
-            Ok(Box::new(ReefBackend::init(&store_path.join("reef"), None)?)
-                as Box<dyn jj_lib::backend::Backend>)
+            Ok(Box::new(ReefBackend::init(store_path, None)?) as Box<dyn jj_lib::backend::Backend>)
         };
         let signer = jj_lib::signing_factory::signer_from_settings(settings)
             .map_err(WorkspaceInitError::from)?;
