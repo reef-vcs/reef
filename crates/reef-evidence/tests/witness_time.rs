@@ -160,7 +160,10 @@ fn ignores_a_checked_witness_for_another_attestation() {
     let trust = |_: &str| Some(witness_key(&key, T - 3_600_000, None));
     let other = checked(&key, B, T);
     let ours = checked(&key, A, T + 600_000);
-    assert_eq!(witness_time(A, &[other.clone()], &trust, at(R)), at(R));
+    assert_eq!(
+        witness_time(A, std::slice::from_ref(&other), &trust, at(R)),
+        at(R)
+    );
     assert_eq!(
         witness_time(A, &[other, ours], &trust, at(R)),
         at(T + 600_000)

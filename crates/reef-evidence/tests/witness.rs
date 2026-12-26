@@ -109,6 +109,7 @@ enum Expect {
 }
 
 /// One forged vector per refusal of test 1, with its expected refusal.
+#[expect(clippy::too_many_lines, reason = "a table")]
 fn refusals() -> Vec<(&'static str, Vec<u8>, Expect)> {
     use Expect::{Check, Signature};
     let held = key().public_key().id().to_string();
@@ -416,9 +417,8 @@ fn the_vectors_verify() {
     for refusal in manifest["refusals"].as_array().unwrap() {
         let file = refusal["file"].as_str().unwrap();
         let bytes = std::fs::read(dir.join(file)).unwrap();
-        let error = match check_witness(&bytes, public.spki(), attestation) {
-            Ok(_) => panic!("{file} was accepted"),
-            Err(error) => error,
+        let Err(error) = check_witness(&bytes, public.spki(), attestation) else {
+            panic!("{file} was accepted");
         };
         if refusal["signature_invalid"] == true {
             assert!(
