@@ -1,10 +1,34 @@
-//! The store conformance suite (R4.01, ADR 0127 decision 9; stub until the
-//! cases and `MemoryStore` land).
+//! The store conformance suite (R4.01, ADR 0127 decisions 9 and 16).
+//!
+//! [`run`] runs the suite's 13 named cases against any `reef.store.v1`
+//! endpoint and reports each failure or skip. `tests/conformance.rs` runs
+//! it against `MemoryStore`; R4.02 runs the same function against its
+//! server. Cases that need to drive a store's clock, collector, restore or
+//! stream frames take a [`Control`] hook; a store that declines one makes
+//! the cases needing it skipped, never passed.
+
+#![allow(
+    clippy::expect_used,
+    clippy::too_many_lines,
+    reason = "the suite's named cases and fixture builders read top to bottom; a fixture panic is a suite bug"
+)]
 
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+
+use reef_api::store::v1;
+
+mod attestations;
+mod fixtures;
+mod log;
+mod objects;
+mod refs;
+mod repository;
+mod suite;
+
+use suite::{CaseError, Suite, ensure, expect_error, need, ok};
 
 /// Where a store listens and the test hooks it offers.
 #[derive(Clone)]
@@ -38,6 +62,7 @@ impl Endpoint {
     }
 
     /// With test hooks for the cases that drive a clock, restore or frames.
+    #[must_use]
     pub fn with_control(mut self, control: Arc<dyn Control>) -> Self {
         self.control = Some(control);
         self
@@ -121,7 +146,7 @@ pub trait Control: Send + Sync {
         false
     }
 
-    /// Marks `bookmark` as one only landing moves (BOOKMARK_PROTECTED).
+    /// Marks `bookmark` as one only landing moves (`BOOKMARK_PROTECTED`).
     fn protect_bookmark(&self, _repository: &str, _bookmark: &str) -> bool {
         false
     }
@@ -129,6 +154,11 @@ pub trait Control: Send + Sync {
     /// Fires an empty keepalive frame on live subscriptions now.
     fn keepalive_now(&self) -> bool {
         false
+    }
+
+    /// The store's clock now, in unix milliseconds.
+    fn now_ms(&self) -> Option<i64> {
+        None
     }
 }
 
@@ -240,14 +270,451 @@ pub const CASES: [&str; 13] = [
 ];
 
 /// Runs every case against `endpoint` with `tokens`.
-pub async fn run(_endpoint: &Endpoint, _tokens: &Tokens) -> Report {
+pub async fn run(endpoint: &Endpoint, tokens: &Tokens) -> Report {
+    let suite = match Suite::connect(endpoint, tokens).await {
+        Ok(suite) => suite,
+        Err(why) => {
+            return Report {
+                cases: CASES
+                    .iter()
+                    .map(|name| CaseReport {
+                        name,
+                        outcome: Outcome::Failed(format!("connect: {why}")),
+                    })
+                    .collect(),
+            };
+        }
+    };
+    let results: Vec<(&'static str, Result<(), CaseError>)> = vec![
+        (CASES[0], repository::every_rpc_answers(&suite).await),
+        (
+            CASES[1],
+            repository::every_reason_is_reachable(&suite).await,
+        ),
+        (CASES[2], objects::object_states(&suite).await),
+        (CASES[3], refs::update_refs_needs_complete(&suite).await),
+        (CASES[4], repository::writes_retry(&suite).await),
+        (CASES[5], objects::streams_resume(&suite).await),
+        (CASES[6], objects::large_objects_in_parts(&suite).await),
+        (CASES[7], forgeries_are_refused(&suite).await),
+        (
+            CASES[8],
+            objects::partial_uploads_are_per_caller(&suite).await,
+        ),
+        (CASES[9], attestations::witness_caps(&suite).await),
+        (CASES[10], log::subscriptions(&suite).await),
+        (
+            CASES[11],
+            objects::retained_until_is_a_day_ahead(&suite).await,
+        ),
+        (CASES[12], messages_fit(&suite).await),
+    ];
     Report {
-        cases: CASES
-            .iter()
-            .map(|name| CaseReport {
+        cases: results
+            .into_iter()
+            .map(|(name, result)| CaseReport {
                 name,
-                outcome: Outcome::Failed("not implemented yet".to_owned()),
+                outcome: match result {
+                    Ok(()) => Outcome::Passed,
+                    Err(CaseError::Failed(why)) => Outcome::Failed(why),
+                    Err(CaseError::Skipped(why)) => Outcome::Skipped(why),
+                },
             })
             .collect(),
     }
+}
+
+/// `forgeries_are_refused`: a non-decoding object, a part whose assembled
+/// bytes hash to another id, a broken signature, a witness for another
+/// attestation and a witness naming another key's id are refused, and
+/// nothing is stored.
+async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("forgeries", "").await?;
+    let write = &suite.tokens.write;
+
+    // A non-decoding object refuses the whole call, the valid one beside it
+    // included.
+    let (honest_id, honest) = fixtures::blob(b"honest");
+    let garbage = vec![0xff, 0x00];
+    let garbage_id = reef_objects::ObjectId::of(&garbage);
+    expect_error(
+        "PutObjects with a non-decoding object",
+        suite
+            .put_objects(write, &repo.id, vec![honest.clone(), garbage], Vec::new())
+            .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::OBJECT_INVALID,
+    )?;
+    let states = ok(
+        "CheckObjects after a refused object",
+        suite
+            .check_objects(
+                write,
+                &repo.id,
+                vec![
+                    honest_id.as_bytes().to_vec(),
+                    garbage_id.as_bytes().to_vec(),
+                ],
+            )
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Missing); 2],
+        format!("a refused call stored an object: {states:?}"),
+    )?;
+
+    // A part whose assembled bytes hash to another id: nothing of the
+    // object is kept and the partial upload is gone. The assembled bytes
+    // are a valid tree over 1 MiB, so only the id check can refuse them.
+    let names: Vec<String> = (0..30_000u32).map(|index| format!("f{index:08}")).collect();
+    let leaf = reef_objects::ObjectId::of(b"leaf");
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| fixtures::file_entry(name.as_str(), leaf, false, 1))
+        .collect();
+    let (right_id, fake) = fixtures::tree(entries);
+    let fake_len = fake.len();
+    ensure(
+        fake_len > crate::memory::MAX_PART,
+        "the forged tree is not over 1 MiB",
+    )?;
+    let wrong_id = reef_objects::ObjectId::of(b"another object");
+    let part0 = v1::ObjectPart {
+        id: wrong_id.as_bytes().to_vec(),
+        size: fake_len as u64,
+        offset: 0,
+        data: fake[..crate::memory::MAX_PART].to_vec(),
+        complete: false,
+    };
+    let part1 = v1::ObjectPart {
+        id: wrong_id.as_bytes().to_vec(),
+        size: fake_len as u64,
+        offset: crate::memory::MAX_PART as u64,
+        data: fake[crate::memory::MAX_PART..].to_vec(),
+        complete: false,
+    };
+    let first = ok(
+        "PutObjects first part",
+        suite
+            .put_objects(write, &repo.id, Vec::new(), vec![part0])
+            .await,
+    )?;
+    ensure(
+        first
+            .parts
+            .first()
+            .is_some_and(|part| part.received == crate::memory::MAX_PART as u64),
+        format!("the first part was not held: {:?}", first.parts),
+    )?;
+    let detail = expect_error(
+        "PutObjects part completing to another id",
+        suite
+            .put_objects(write, &repo.id, Vec::new(), vec![part1])
+            .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::OBJECT_INVALID,
+    )?;
+    ensure(
+        detail.metadata.get("id").map(String::as_str) == Some(wrong_id.hex().as_str()),
+        format!("OBJECT_INVALID names no id: {:?}", detail.metadata),
+    )?;
+    let states = ok(
+        "CheckObjects after a forged part",
+        suite
+            .check_objects(
+                write,
+                &repo.id,
+                vec![right_id.as_bytes().to_vec(), wrong_id.as_bytes().to_vec()],
+            )
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Missing); 2],
+        format!("a forged part stored an object: {states:?}"),
+    )?;
+    let probe = ok(
+        "probe after a forged part",
+        suite
+            .put_objects(
+                write,
+                &repo.id,
+                Vec::new(),
+                vec![v1::ObjectPart {
+                    id: wrong_id.as_bytes().to_vec(),
+                    size: fake_len as u64,
+                    offset: 0,
+                    data: Vec::new(),
+                    complete: false,
+                }],
+            )
+            .await,
+    )?;
+    ensure(
+        probe.parts.first().is_some_and(|part| part.received == 0),
+        format!("a forged part left a partial upload: {:?}", probe.parts),
+    )?;
+
+    // An envelope whose signature fails.
+    let signer = fixtures::key(11);
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let (id_a, att_a) = fixtures::evidence_attestation(&signer, tree, "forged");
+    let broken = fixtures::broken_signature(&att_a);
+    let detail = expect_error(
+        "PutAttestations with a broken signature",
+        suite
+            .put_attestations(
+                write,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: vec![broken],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::ATTESTATION_INVALID,
+    )?;
+    ensure(
+        detail.metadata.get("index").map(String::as_str) == Some("0")
+            && detail.metadata.contains_key("why"),
+        format!("ATTESTATION_INVALID metadata: {:?}", detail.metadata),
+    )?;
+
+    // A witness for another attestation.
+    let (id_b, _att_b) = fixtures::evidence_attestation(&signer, tree, "another");
+    let witness_key = fixtures::key(12);
+    let mut att = att_a.clone();
+    att.witnesses = vec![fixtures::witness(&id_b, 1_700_000_000_000, &witness_key)];
+    let detail = expect_error(
+        "PutAttestations with a witness for another attestation",
+        suite
+            .put_attestations(
+                write,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: vec![att],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::ATTESTATION_INVALID,
+    )?;
+    ensure(
+        detail.metadata.get("witness").map(String::as_str) == Some("0"),
+        format!("witness metadata missing: {:?}", detail.metadata),
+    )?;
+
+    // A witness naming another key's id.
+    let own_key = fixtures::key(13);
+    let other_key = fixtures::key(14);
+    let mut att = att_a;
+    att.witnesses = vec![fixtures::witness_claiming(
+        &id_a,
+        1_700_000_000_000,
+        &own_key,
+        &other_key,
+    )];
+    let detail = expect_error(
+        "PutAttestations with a witness naming another key's id",
+        suite
+            .put_attestations(
+                write,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: vec![att],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::ATTESTATION_INVALID,
+    )?;
+    ensure(
+        detail.metadata.get("witness").map(String::as_str) == Some("0"),
+        format!("witness metadata missing: {:?}", detail.metadata),
+    )?;
+
+    let listed = ok(
+        "ListAttestations after refused forgeries",
+        suite
+            .list_attestations(
+                write,
+                v1::ListAttestationsRequest {
+                    repository: repo.id,
+                    ..Default::default()
+                },
+            )
+            .await,
+    )?;
+    ensure(
+        listed.attestations.is_empty(),
+        format!("a refused forgery was stored: {:?}", listed.attestations),
+    )?;
+    Ok(())
+}
+
+/// `messages_fit`: every response the suite saw was under tonic's 4 MiB
+/// limit, and requests sent at a limit were accepted.
+async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("messages", "").await?;
+    let write = &suite.tokens.write;
+
+    // PutObjects carrying exactly 3 MiB of object bytes.
+    let mut objects = Vec::new();
+    let mut total = 0usize;
+    let mut seed = 0u8;
+    while total < crate::memory::MAX_BATCH_BYTES {
+        let remaining = crate::memory::MAX_BATCH_BYTES - total;
+        let encoding_len = remaining.min(262_145);
+        let mut object = vec![1u8];
+        object.resize(encoding_len, seed);
+        objects.push(object);
+        total += encoding_len;
+        seed = seed.wrapping_add(1);
+    }
+    ensure(
+        total == crate::memory::MAX_BATCH_BYTES,
+        format!("the test built {total} bytes, not 3 MiB"),
+    )?;
+    let put = ok(
+        "PutObjects at the 3 MiB limit",
+        suite
+            .put_objects(write, &repo.id, objects, Vec::new())
+            .await,
+    )?;
+    ensure(
+        put.ids.len() == 12
+            && put
+                .states
+                .iter()
+                .all(|state| *state == i32::from(v1::ObjectState::Complete)),
+        format!("PutObjects at the limit answered {:?} states", put.states),
+    )?;
+
+    // Fetch all 3 MiB back in frames under tonic's 4 MiB limit.
+    let fetch_ids: Vec<Vec<u8>> = put.ids.clone();
+    let mut stream = ok(
+        "FetchObjects of the 3 MiB batch",
+        suite
+            .fetch_objects(
+                write,
+                v1::FetchObjectsRequest {
+                    repository: repo.id.clone(),
+                    ids: fetch_ids,
+                    closure: 0,
+                    path_prefixes: Vec::new(),
+                    have_ids: Vec::new(),
+                    resume_token: String::new(),
+                },
+            )
+            .await,
+    )?;
+    let mut fetched_bytes = 0usize;
+    loop {
+        let frame = need(
+            suite.next_frame(&mut stream).await?,
+            "FetchObjects ended before done",
+        )?;
+        fetched_bytes += frame.objects.iter().map(Vec::len).sum::<usize>();
+        if frame.done {
+            break;
+        }
+    }
+    ensure(
+        fetched_bytes == crate::memory::MAX_BATCH_BYTES,
+        format!("FetchObjects returned {fetched_bytes} bytes, not 3 MiB"),
+    )?;
+
+    // CheckObjects naming exactly 10,000 ids.
+    let ids: Vec<Vec<u8>> = (0u32..10_000)
+        .map(|n| {
+            reef_objects::ObjectId::of(&n.to_le_bytes())
+                .as_bytes()
+                .to_vec()
+        })
+        .collect();
+    let checked = ok(
+        "CheckObjects at the 10,000 id limit",
+        suite.check_objects(write, &repo.id, ids.clone()).await,
+    )?;
+    ensure(checked.states.len() == 10_000, "CheckObjects lost ids")?;
+
+    // FetchObjects naming exactly 10,000 missing ids is accepted too.
+    let mut stream = ok(
+        "FetchObjects at the 10,000 id limit",
+        suite
+            .fetch_objects(
+                write,
+                v1::FetchObjectsRequest {
+                    repository: repo.id.clone(),
+                    ids: ids.clone(),
+                    closure: 0,
+                    path_prefixes: Vec::new(),
+                    have_ids: Vec::new(),
+                    resume_token: String::new(),
+                },
+            )
+            .await,
+    )?;
+    let frame = need(
+        suite.next_frame(&mut stream).await?,
+        "FetchObjects at the id limit returned no frame",
+    )?;
+    ensure(
+        frame.missing_ids.len() == 10_000,
+        format!(
+            "FetchObjects reported {} missing ids, not 10,000",
+            frame.missing_ids.len()
+        ),
+    )?;
+
+    // PutAttestations carrying exactly 50 attestations.
+    let signer = fixtures::key(20);
+    let attestations: Vec<v1::Attestation> = (0..crate::memory::MAX_ATTESTATIONS)
+        .map(|index| {
+            fixtures::evidence_attestation(
+                &signer,
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                &format!("at-limit {index}"),
+            )
+            .1
+        })
+        .collect();
+    let stored = ok(
+        "PutAttestations at the 50 attestation limit",
+        suite
+            .put_attestations(
+                write,
+                v1::PutAttestationsRequest {
+                    repository: repo.id,
+                    attestations,
+                    change_ids: Vec::new(),
+                },
+            )
+            .await,
+    )?;
+    ensure(
+        stored.stored.len() == 50,
+        "PutAttestations lost attestations",
+    )?;
+
+    let max = suite.max_response_len();
+    let recorded = suite.responses_seen();
+    ensure(
+        recorded > 50,
+        format!("the suite recorded only {recorded} responses"),
+    )?;
+    ensure(
+        max < 4 * 1024 * 1024,
+        format!("a response message was {max} bytes, over tonic's 4 MiB limit"),
+    )?;
+    Ok(())
 }
