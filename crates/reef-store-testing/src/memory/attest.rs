@@ -252,11 +252,18 @@ pub(crate) fn put_attestations(
     shared: &Shared,
     request: v1::PutAttestationsRequest,
 ) -> Result<v1::PutAttestationsResponse, Status> {
-    if request.attestations.is_empty() || request.attestations.len() > MAX_ATTESTATIONS {
+    if request.attestations.is_empty() {
+        return Err(invalid_argument(
+            "",
+            "PutAttestations takes at least 1 attestation",
+            BTreeMap::new(),
+        ));
+    }
+    if request.attestations.len() > MAX_ATTESTATIONS {
         return Err(invalid_argument(
             reef_api::error::BATCH_TOO_LARGE,
             format!(
-                "PutAttestations takes 1 to {MAX_ATTESTATIONS} attestations, not {}",
+                "PutAttestations takes at most {MAX_ATTESTATIONS} attestations, not {}",
                 request.attestations.len()
             ),
             BTreeMap::new(),
@@ -291,7 +298,7 @@ pub(crate) fn put_attestations(
         if let Some(position) = repo.attestations.iter().position(|a| a.id == checked.id) {
             let mut updated = repo.attestations[position].clone();
             let mut gained = false;
-            for witness in witnesses {
+            for (witness_index, witness) in witnesses.into_iter().enumerate() {
                 if updated
                     .witnesses
                     .iter()
@@ -302,7 +309,7 @@ pub(crate) fn put_attestations(
                 if updated.witnesses.len() >= MAX_WITNESSES {
                     return Err(attestation_invalid(
                         index,
-                        None,
+                        Some(witness_index),
                         "witnesses",
                         format!("an attestation keeps at most {MAX_WITNESSES} witnesses"),
                     ));
@@ -326,7 +333,7 @@ pub(crate) fn put_attestations(
             if witnesses.len() > MAX_WITNESSES {
                 return Err(attestation_invalid(
                     index,
-                    None,
+                    Some(MAX_WITNESSES),
                     "witnesses",
                     format!("an attestation keeps at most {MAX_WITNESSES} witnesses"),
                 ));

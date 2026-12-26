@@ -1,13 +1,13 @@
 //! The store protocol's auth seam (R4.01, ADR 0127 decision 4).
 //!
 //! A store resolves every call's `authorization: Bearer <credential>` to a
-//! [`Caller`] through an [`Authenticator`], and asks an [`Authorizer`]
+//! `Caller` through an `Authenticator`, and asks an `Authorizer`
 //! whether that caller may call the method, before the handler runs. The
 //! layer here is the same shape as the daemon's remote gate: it strips the
 //! `authorization` header, resolves the caller, and puts it in the
 //! request's extensions, which no client can set.
 //!
-//! R4.01's only [`Authorizer`] is [`ScopeAuthorizer`], which compares the
+//! R4.01's only `Authorizer` is `ScopeAuthorizer`, which compares the
 //! token's scope with the method's `(reef.api.v1.access)` and nothing else.
 //! R4.09 replaces it with per-repository roles and links tokens to
 //! identities; neither changes a message.
@@ -280,7 +280,7 @@ impl<S> Layer<S> for AuthLayer {
     }
 }
 
-/// [`AuthLayer`]'s service: the remote gate's seam for a store.
+/// `AuthLayer`'s service: the remote gate's seam for a store.
 #[derive(Clone)]
 pub struct AuthService<S> {
     inner: S,

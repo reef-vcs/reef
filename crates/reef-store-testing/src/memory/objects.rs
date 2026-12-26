@@ -508,9 +508,16 @@ pub(crate) fn put_objects(
             ));
         }
         if !(part.data.is_empty() && part.offset == 0) {
+            if part.offset >= part.size {
+                return Err(invalid_argument(
+                    "",
+                    "a part's offset is at or past the object's size",
+                    BTreeMap::new(),
+                ));
+            }
             let expected =
                 usize::try_from((part.size - part.offset).min(MAX_PART as u64)).unwrap_or(MAX_PART);
-            if part.offset >= part.size || part.data.len() != expected {
+            if part.data.len() != expected {
                 return Err(invalid_argument(
                     "",
                     "a part's data does not match its offset and the object's size",
@@ -542,21 +549,21 @@ pub(crate) fn put_objects(
     for part in &request.parts {
         let id = ObjectId::from_bytes(&part.id)
             .map_err(|_| invalid_argument("", "an object id is not 32 bytes", BTreeMap::new()))?;
+        let key = (caller.token_id.clone(), id);
+        let staged = repo.partials.get(&key);
+        let held = staged.map_or(0usize, |partial| partial.bytes.len());
+        let offset = usize::try_from(part.offset).unwrap_or(usize::MAX);
+        let size = usize::try_from(part.size).unwrap_or(usize::MAX);
+        let completes = staged.is_some_and(|partial| partial.size == part.size)
+            && offset == held
+            && held + part.data.len() == size;
         match apply_part(&mut repo, &caller.token_id, id, part, retain) {
             Ok(result) => part_results.push(result),
             Err(status) => {
                 // A completing part whose bytes do not verify keeps nothing
                 // of the object, its earlier parts included.
-                let existing = original.partials.get(&(caller.token_id.clone(), id));
-                let held = existing.map_or(0usize, |partial| partial.bytes.len());
-                let offset = usize::try_from(part.offset).unwrap_or(usize::MAX);
-                let size = usize::try_from(part.size).unwrap_or(usize::MAX);
-                if existing.is_some_and(|partial| partial.size == part.size)
-                    && offset == held
-                    && held + part.data.len() == size
-                    && let Some(actual) = data.repos.get_mut(repo_id)
-                {
-                    actual.partials.remove(&(caller.token_id.clone(), id));
+                if completes && let Some(actual) = data.repos.get_mut(repo_id) {
+                    actual.partials.remove(&key);
                 }
                 return Err(status);
             }

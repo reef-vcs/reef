@@ -105,6 +105,7 @@ impl Drop for SubscriptionGuard {
 /// dependency.
 struct ChannelStream<T> {
     rx: tokio::sync::mpsc::Receiver<Result<T, Status>>,
+    _guard: SubscriptionGuard,
 }
 
 impl<T> Stream for ChannelStream<T> {
@@ -124,9 +125,20 @@ fn drain_live(
     last_attestation: &mut u64,
     change_ids: &[String],
     bookmarks: &[String],
-) -> Option<Vec<v1::SubscribeStoreOperationsResponse>> {
+) -> Option<Result<Vec<v1::SubscribeStoreOperationsResponse>, Status>> {
     let data = shared.lock();
     let repo = data.repos.get(repo_id)?;
+    let head = repo.head_sequence;
+    if head.saturating_sub(*cursor) > MAX_BEHIND {
+        return Some(Err(conflict(
+            reef_api::error::TOO_FAR_BEHIND,
+            format!(
+                "the subscription is {} operations behind; at most {MAX_BEHIND}",
+                head - *cursor
+            ),
+            BTreeMap::from([("head_sequence".to_owned(), head.to_string())]),
+        )));
+    }
     let mut out = Vec::new();
     loop {
         let mut operations = Vec::new();
@@ -171,7 +183,7 @@ fn drain_live(
             });
         }
     }
-    Some(out)
+    Some(Ok(out))
 }
 
 /// The empty keepalive frame for the current cursor.
@@ -293,7 +305,6 @@ pub(crate) fn subscribe_store_operations(
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<v1::SubscribeStoreOperationsResponse, Status>>(8);
     tokio::spawn(async move {
-        let _guard = guard;
         for frame in frames {
             if tx.send(Ok(frame)).await.is_err() {
                 return;
@@ -318,7 +329,7 @@ pub(crate) fn subscribe_store_operations(
                     if changed.is_err() {
                         return;
                     }
-                    let Some(out) = drain_live(
+                    let Some(result) = drain_live(
                         &shared,
                         &repo_id,
                         &mut cursor,
@@ -328,8 +339,16 @@ pub(crate) fn subscribe_store_operations(
                     ) else {
                         return;
                     };
-                    for frame in out {
-                        if tx.send(Ok(frame)).await.is_err() {
+                    match result {
+                        Ok(out) => {
+                            for frame in out {
+                                if tx.send(Ok(frame)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(status) => {
+                            let _ = tx.send(Err(status)).await;
                             return;
                         }
                     }
@@ -348,5 +367,5 @@ pub(crate) fn subscribe_store_operations(
             }
         }
     });
-    Ok(Box::pin(ChannelStream { rx }))
+    Ok(Box::pin(ChannelStream { rx, _guard: guard }))
 }

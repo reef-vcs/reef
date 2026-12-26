@@ -519,18 +519,18 @@ pub(crate) async fn large_objects_in_parts(suite: &Suite) -> Result<(), CaseErro
     )?;
     let mut assembled = vec![0u8; total];
     let mut next_offset = 0usize;
-    let mut frames = 0usize;
+    let mut parts_seen = 0usize;
     loop {
         let frame = need(
             suite.next_frame(&mut stream).await?,
             "FetchObjects ended before done",
         )?;
-        frames += 1;
         ensure(
             frame.objects.is_empty(),
             "a parts frame also carried whole objects",
         )?;
         for part in &frame.parts {
+            parts_seen += 1;
             ensure(part.id == tree_id.as_bytes(), "a part names another object")?;
             ensure(
                 usize::try_from(part.offset).unwrap_or(usize::MAX) == next_offset,
@@ -550,8 +550,8 @@ pub(crate) async fn large_objects_in_parts(suite: &Suite) -> Result<(), CaseErro
         }
     }
     ensure(
-        frames >= 5,
-        format!("the 5 MiB tree came back in only {frames} frames"),
+        parts_seen >= 6,
+        format!("the 5 MiB tree came back in only {parts_seen} parts"),
     )?;
     ensure(
         assembled == tree_enc,

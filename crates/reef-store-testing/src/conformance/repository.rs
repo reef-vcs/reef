@@ -188,11 +188,17 @@ pub(crate) async fn every_rpc_answers(suite: &Suite) -> Result<(), CaseError> {
             detail.metadata.get("state").map(String::as_str) == Some("unknown"),
             format!("{path}: STORE_TOKEN_INVALID state is {:?}", detail.metadata),
         )?;
-        // Each scope below the method's access.
-        for scope in [Scope::Read, Scope::Write] {
-            if scope.allows(access) {
-                continue;
+        // Each scope below the method's access, named here rather than
+        // asked of the store's own scope rule.
+        let below: &[Scope] = match access {
+            reef_api::v1::Access::Read => &[],
+            reef_api::v1::Access::Write => &[Scope::Read],
+            reef_api::v1::Access::Admin => &[Scope::Read, Scope::Write],
+            reef_api::v1::Access::Unspecified => {
+                return Err(CaseError::failed(format!("{path} has no access level")));
             }
+        };
+        for &scope in below {
             let token = match scope {
                 Scope::Read => &suite.tokens.read,
                 Scope::Write => &suite.tokens.write,
