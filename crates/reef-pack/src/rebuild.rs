@@ -612,6 +612,7 @@ struct ScanOutcome {
     records: Vec<ScannedRecord>,
     clean: bool,
     torn_tail: bool,
+    incomplete: bool,
     prefix_end: i64,
 }
 
@@ -764,7 +765,20 @@ fn verify_resync_candidate(
 
 struct ResyncOutcome {
     records: Vec<ScannedRecord>,
-    reached_end: bool,
+    stop_scan: bool,
+    incomplete: bool,
+}
+
+/// Bytes a resync region may hash beyond the damaged span it has reached.
+const RESYNC_BUDGET_SLACK: i64 = 16 * 1024 * 1024;
+
+fn within_resync_budget(hashed_bytes: &mut i64, from: i64, end: i64, len: i64) -> bool {
+    let budget = end.saturating_sub(from).saturating_add(RESYNC_BUDGET_SLACK);
+    if hashed_bytes.saturating_add(len) > budget {
+        return false;
+    }
+    *hashed_bytes = hashed_bytes.saturating_add(len);
+    true
 }
 
 // Resync around a bad record hashes candidates in two phases. Phase 1 hashes candidates whose
@@ -774,12 +788,18 @@ struct ResyncOutcome {
 // already verified record, cannot be a real record because real records do not overlap, so it is
 // rejected without hashing. Each parseable candidate is hashed at most once: worst case is one
 // hash per parseable candidate before `r` (or before EOF when nothing verifies); the 16 MiB fakes
-// that cross the next real record cost no hashes.
+// that cross the next real record cost no hashes. A region also has a byte budget of
+// `(e - from) + 16 MiB`: before hashing a candidate whose span ends at `e`, its span length must
+// fit in `hashed_bytes + len <= budget`. Honest records do not overlap and stay within `e -
+// from`; self-contained fakes exhaust the budget and stop the region incomplete, which forces
+// quarantine instead of a torn-tail truncation, so total hashed bytes stay linear in the pack.
 fn find_records_after_damage(
     file: &mut File,
     from: i64,
     file_len: i64,
 ) -> Result<ResyncOutcome, CacheError> {
+    let mut hashed_bytes = 0i64;
+    let mut exhausted = false;
     let mut anchor: Option<ScannedRecord> = None;
     visit_resync_candidates(file, from, file_len, file_len, |file, candidate| {
         let Some((len, end)) = candidate_span(file, candidate, file_len)? else {
@@ -788,12 +808,23 @@ fn find_records_after_damage(
         if !ends_at_clean_boundary(file, end, file_len)? {
             return Ok(false);
         }
+        if !within_resync_budget(&mut hashed_bytes, from, end, len) {
+            exhausted = true;
+            return Ok(true);
+        }
         if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
             anchor = Some(record);
             return Ok(true);
         }
         Ok(false)
     })?;
+    if exhausted {
+        return Ok(ResyncOutcome {
+            records: Vec::new(),
+            stop_scan: true,
+            incomplete: true,
+        });
+    }
 
     let limit = anchor.as_ref().map_or(file_len, |record| record.offset);
     let mut records: Vec<ScannedRecord> = Vec::new();
@@ -808,6 +839,10 @@ fn find_records_after_damage(
         if end > limit || ends_at_clean_boundary(file, end, file_len)? {
             return Ok(false);
         }
+        if !within_resync_budget(&mut hashed_bytes, from, end, len) {
+            exhausted = true;
+            return Ok(true);
+        }
         if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
             last_end = record.offset.saturating_add(record.stored);
             records.push(record);
@@ -815,13 +850,14 @@ fn find_records_after_damage(
         Ok(false)
     })?;
 
-    let reached_end = anchor.is_none();
+    let stop_scan = anchor.is_none();
     if let Some(anchor) = anchor {
         records.push(anchor);
     }
     Ok(ResyncOutcome {
         records,
-        reached_end,
+        stop_scan,
+        incomplete: exhausted,
     })
 }
 
@@ -831,6 +867,7 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
     let mut records = Vec::new();
     let mut saw_bad = false;
     let mut resynced = false;
+    let mut incomplete = false;
     let mut prefix_end = start;
     if file_len >= start {
         while pos < file_len {
@@ -845,8 +882,10 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
             }
             let ResyncOutcome {
                 records: recovered,
-                reached_end,
+                stop_scan,
+                incomplete: budget_exhausted,
             } = find_records_after_damage(file, pos.saturating_add(1), file_len)?;
+            incomplete = incomplete || budget_exhausted;
             if recovered.is_empty() {
                 break;
             }
@@ -855,7 +894,7 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
             }
             resynced = true;
             records.extend(recovered);
-            if reached_end {
+            if stop_scan {
                 break;
             }
         }
@@ -864,6 +903,7 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
         records,
         clean: !saw_bad && file_len >= start,
         torn_tail: saw_bad && !resynced,
+        incomplete,
         prefix_end,
     })
 }
@@ -933,15 +973,21 @@ fn scan_pack(
         }
     }
     let outcome = scan_records(file, file_len)?;
+    if outcome.incomplete {
+        tracing::warn!(
+            pack = %name,
+            "rebuild stopped resyncing after reaching the resync hash budget; quarantining the pack so unsalvaged bytes stay in .damaged"
+        );
+    }
     if header_ok && outcome.clean {
         index_in_place(conn, stem, &outcome.records, file_len, now, stats, present)?;
         return Ok(());
     }
     // Only bytes past the recorded length are a torn tail; a bad record inside it is damage and
-    // keeps its bytes as evidence.
+    // keeps its bytes as evidence. An exhausted resync budget always quarantines.
     let damage_inside_recorded_length =
         old_length.is_some_and(|length| outcome.prefix_end < length);
-    if header_ok && outcome.torn_tail && !damage_inside_recorded_length {
+    if header_ok && outcome.torn_tail && !damage_inside_recorded_length && !outcome.incomplete {
         // A dead writer's torn tail is ordinary recovery state: keep the original pack and
         // index its intact prefix; recovery truncates the tail under the pack's lock.
         index_in_place(
@@ -956,9 +1002,9 @@ fn scan_pack(
         return Ok(());
     }
 
-    // The header is damaged, a bad record hides later intact ones, or damage lies inside the
-    // recorded length: keep one quarantine copy as evidence, then salvage every verified record,
-    // and only unlink the original after the swap.
+    // The header is damaged, a bad record hides later intact ones, damage lies inside the
+    // recorded length, or resync exhausted its budget: keep one quarantine copy as evidence, then
+    // salvage every verified record, and only unlink the original after the swap.
     let _quarantine = ensure_quarantined(packs_dir, stem, &original_path)?;
     hook::hit(HookPoint::RebuildQuarantineLinked);
     if !outcome.records.is_empty() {
