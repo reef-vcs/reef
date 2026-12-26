@@ -1,0 +1,369 @@
+//! Issue #702's code follow-ups for `rebuild_index`: bounded resync, sealed-pack evidence,
+//! quarantine deduplication and an unlink failure after the index swap.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test binary: a failed expectation is the failure report"
+)]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use common::{blob, inspect_index, pack_rows, pseudo_random};
+use reef_objects::ObjectId;
+use reef_pack::ObjectCache;
+use reef_pack::testing::{self, HookPoint};
+
+// The testing hooks and the resync counter are process-wide; plain `cargo test` runs the tests
+// in this binary on one process.
+static TEST_STATE: Mutex<()> = Mutex::new(());
+
+struct Serial {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        testing::set_handler(None);
+        testing::set_now_ms(None);
+        testing::reset_resync_candidates_hashed();
+    }
+}
+
+fn serial() -> Serial {
+    let guard = TEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    testing::reset_resync_candidates_hashed();
+    Serial { _guard: guard }
+}
+
+fn only_pack(dir: &Path) -> PathBuf {
+    let mut packs: Vec<PathBuf> = std::fs::read_dir(dir.join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .collect();
+    assert_eq!(packs.len(), 1, "expected one pack file: {packs:?}");
+    packs.pop().unwrap()
+}
+
+fn damaged_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".pack.damaged"))
+        .collect();
+    names.sort();
+    names
+}
+
+fn record_span(dir: &Path, id: &ObjectId) -> (usize, usize) {
+    let conn = inspect_index(dir);
+    let (offset, stored): (i64, i64) = conn
+        .query_row(
+            "SELECT o.offset, o.stored FROM objects o WHERE o.id = ?1",
+            [id.as_bytes().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    (
+        usize::try_from(offset).unwrap(),
+        usize::try_from(stored).unwrap(),
+    )
+}
+
+const FAKE_HEADER_LEN: usize = 48;
+
+fn fake_header(stored_len: u32, seed: u64) -> [u8; FAKE_HEADER_LEN] {
+    let mut header = [0u8; FAKE_HEADER_LEN];
+    header[..4].copy_from_slice(&0x524F_424Au32.to_be_bytes());
+    header[8..12].copy_from_slice(&(16 * 1024 * 1024u32).to_be_bytes());
+    header[12..16].copy_from_slice(&stored_len.to_be_bytes());
+    header[16..48].copy_from_slice(&pseudo_random(seed, 32));
+    header
+}
+
+#[test]
+fn resync_does_not_hash_fake_headers_in_a_corrupt_blob() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // The reviewer's crafted pack: a 250 KiB incompressible blob carrying 1,280 parseable fake
+    // record headers, each claiming a 16 MiB payload, followed by 80 real 250 KiB blobs.
+    let stride = 200usize;
+    let mut content = pseudo_random(901, 250 * 1024);
+    let mut fakes = 0u64;
+    let mut at = 0usize;
+    while at + FAKE_HEADER_LEN <= content.len() {
+        let header = fake_header(16 * 1024 * 1024, 902 + fakes);
+        content[at..at + FAKE_HEADER_LEN].copy_from_slice(&header);
+        at += stride;
+        fakes += 1;
+    }
+    assert!(fakes >= 1_200, "crafted blob has {fakes} fake headers");
+    let mut attack_encoding = vec![1u8];
+    attack_encoding.extend_from_slice(&content);
+    let attacker = ObjectId::of(&attack_encoding);
+
+    let later: Vec<(ObjectId, Vec<u8>)> = (0..80u64)
+        .map(|seed| blob(&pseudo_random(1_000 + seed, 250 * 1024)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&attack_encoding, false).unwrap();
+        for (_, encoding) in &later {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let pack = only_pack(dir.path());
+    let (attack_offset, attack_stored) = record_span(dir.path(), &attacker);
+    let mut bytes = std::fs::read(&pack).unwrap();
+    assert_eq!(
+        attack_stored,
+        FAKE_HEADER_LEN + attack_encoding.len(),
+        "the attacker blob must stay raw so its payload keeps the fake headers"
+    );
+    // Corrupt one payload byte outside the fake headers: the record still parses but fails its
+    // hash, so the rebuild resynchronises through the attacker blob.
+    let flip_at = attack_offset + attack_stored - 1;
+    bytes[flip_at] ^= 0x40;
+    std::fs::write(&pack, bytes).unwrap();
+
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    let hashed = testing::resync_candidates_hashed();
+    assert!(
+        hashed <= 4,
+        "resync hashed {hashed} candidates; fake headers must be rejected before hashing"
+    );
+    assert_eq!(
+        stats.objects,
+        u64::try_from(later.len()).unwrap(),
+        "every later verified record must be salvaged"
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    for (id, encoding) in &later {
+        assert_eq!(cache.get(id).unwrap().as_deref(), Some(encoding.as_slice()));
+    }
+    assert!(cache.get(&attacker).unwrap().is_none());
+}
+
+#[test]
+fn damage_inside_a_sealed_packs_recorded_length_is_quarantined() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs: Vec<(ObjectId, Vec<u8>)> = (0..3u64)
+        .map(|seed| blob(&pseudo_random(2_000 + seed, 2_000)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in &blobs {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    // Seal the pack in the index, as the 256 MiB seal does.
+    let rows = pack_rows(dir.path());
+    assert_eq!(rows.len(), 1);
+    let stem = rows[0].0.clone();
+    let conn = inspect_index(dir.path());
+    conn.execute("UPDATE packs SET state = 1 WHERE name = ?1", [&stem])
+        .unwrap();
+    drop(conn);
+    let pack = only_pack(dir.path());
+    let (offset, _stored) = record_span(dir.path(), &blobs[2].0);
+    let mut bytes = std::fs::read(&pack).unwrap();
+    assert_eq!(
+        u64::try_from(rows[0].2).unwrap(),
+        u64::try_from(bytes.len()).unwrap(),
+        "the recorded length covers the whole pack"
+    );
+    bytes[offset + 48 + 100] ^= 0x40; // last record's payload, inside the recorded length
+    std::fs::write(&pack, &bytes).unwrap();
+
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    assert_eq!(stats.objects, 2, "the two intact records must be salvaged");
+    let damaged = damaged_files(dir.path());
+    assert_eq!(
+        damaged,
+        vec![format!("{stem}.pack.damaged")],
+        "damage inside the recorded length must be quarantined, not truncated as a torn tail"
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    for (id, encoding) in &blobs[..2] {
+        assert_eq!(cache.get(id).unwrap().as_deref(), Some(encoding.as_slice()));
+    }
+    assert!(cache.get(&blobs[2].0).unwrap().is_none());
+    assert_eq!(
+        std::fs::read(dir.path().join("packs").join(&damaged[0])).unwrap(),
+        bytes,
+        "the quarantined pack keeps its damaged bytes"
+    );
+}
+
+#[test]
+fn a_failed_unlink_after_the_index_swap_still_reports_success() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs: Vec<(ObjectId, Vec<u8>)> = (0..2u64)
+        .map(|seed| blob(&pseudo_random(3_000 + seed, 1_500)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in &blobs {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let pack = only_pack(dir.path());
+    let stem = pack.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[3] ^= 0x01; // damage the pack header to force the quarantine path
+    std::fs::write(&pack, &bytes).unwrap();
+    let packs_dir = dir.path().join("packs");
+    let original_mode = std::fs::metadata(&packs_dir).unwrap().permissions().mode();
+    let hook_dir = packs_dir.clone();
+    testing::set_handler(Some(Box::new(move |point| {
+        if point == HookPoint::RebuildIndexSwapped {
+            std::fs::set_permissions(&hook_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    })));
+    let result = ObjectCache::rebuild_index(dir.path());
+    testing::set_handler(None);
+    std::fs::set_permissions(&packs_dir, std::fs::Permissions::from_mode(original_mode)).unwrap();
+    let stats = result.expect("an unlink failure after the index swap must not fail the rebuild");
+    assert_eq!(stats.objects, 2);
+    assert!(
+        pack.exists(),
+        "the failed unlink leaves the original pack name for recovery"
+    );
+    let damaged = dir
+        .path()
+        .join("packs")
+        .join(format!("{stem}.pack.damaged"));
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert!(
+        !pack.exists(),
+        "recovery removes the row-less leftover pack"
+    );
+    for (id, encoding) in &blobs {
+        assert_eq!(cache.get(id).unwrap().as_deref(), Some(encoding.as_slice()));
+    }
+    assert!(damaged.exists(), "quarantine evidence survives recovery");
+}
+
+#[test]
+fn repeated_failed_rebuilds_keep_one_damaged_link() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs: Vec<(ObjectId, Vec<u8>)> = (0..2u64)
+        .map(|seed| blob(&pseudo_random(4_000 + seed, 1_500)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in &blobs {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let pack = only_pack(dir.path());
+    let stem = pack.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[3] ^= 0x01; // damaged header forces the quarantine path
+    std::fs::write(&pack, &bytes).unwrap();
+    let packs_dir = dir.path().join("packs");
+    let original_mode = std::fs::metadata(&packs_dir).unwrap().permissions().mode();
+    let hook_dir = packs_dir.clone();
+    testing::set_handler(Some(Box::new(move |point| {
+        if point == HookPoint::RebuildQuarantineLinked {
+            std::fs::set_permissions(&hook_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    })));
+    for attempt in 0..3 {
+        let result = ObjectCache::rebuild_index(dir.path());
+        std::fs::set_permissions(&packs_dir, std::fs::Permissions::from_mode(original_mode))
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "attempt {attempt} must fail after the quarantine link"
+        );
+        assert!(
+            pack.exists(),
+            "the damaged pack survives failed attempt {attempt}"
+        );
+        assert_eq!(
+            damaged_files(dir.path()),
+            vec![format!("{stem}.pack.damaged")],
+            "failed attempt {attempt} must not add another .damaged link"
+        );
+    }
+    testing::set_handler(None);
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    assert_eq!(stats.objects, 2);
+    assert_eq!(
+        damaged_files(dir.path()),
+        vec![format!("{stem}.pack.damaged")]
+    );
+    assert_eq!(
+        std::fs::read(
+            dir.path()
+                .join("packs")
+                .join(format!("{stem}.pack.damaged"))
+        )
+        .unwrap(),
+        bytes
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    for (id, encoding) in &blobs {
+        assert_eq!(cache.get(id).unwrap().as_deref(), Some(encoding.as_slice()));
+    }
+}
+
+#[test]
+fn an_existing_damaged_copy_with_equal_contents_is_reused() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(&pseudo_random(4_100, 1_500));
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+    }
+    let pack = only_pack(dir.path());
+    let stem = pack.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[3] ^= 0x01;
+    std::fs::write(&pack, &bytes).unwrap();
+    // A separate copy with equal contents (another inode) stands in for a quarantined copy.
+    let damaged = dir
+        .path()
+        .join("packs")
+        .join(format!("{stem}.pack.damaged"));
+    std::fs::write(&damaged, &bytes).unwrap();
+    let packs_dir = dir.path().join("packs");
+    let original_mode = std::fs::metadata(&packs_dir).unwrap().permissions().mode();
+    let hook_dir = packs_dir.clone();
+    testing::set_handler(Some(Box::new(move |point| {
+        if point == HookPoint::RebuildQuarantineLinked {
+            std::fs::set_permissions(&hook_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    })));
+    let result = ObjectCache::rebuild_index(dir.path());
+    testing::set_handler(None);
+    std::fs::set_permissions(&packs_dir, std::fs::Permissions::from_mode(original_mode)).unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        damaged_files(dir.path()),
+        vec![format!("{stem}.pack.damaged")],
+        "an identical copied .damaged file must be reused, not duplicated"
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+}

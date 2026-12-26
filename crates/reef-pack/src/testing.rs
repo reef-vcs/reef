@@ -1,7 +1,7 @@
 //! Deterministic crash and concurrency hooks (brief decision 4), exposed only with the
 //! `testing` feature. Production builds never compile this module.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// A place in a write, recovery or GC step where a test can abort or pause the process.
@@ -228,6 +228,22 @@ static NOW_OVERRIDE: AtomicI64 = AtomicI64::new(i64::MIN);
 /// Fixes the cache's clock at `ms` Unix milliseconds, or returns to wall time with `None`.
 pub fn set_now_ms(ms: Option<i64>) {
     NOW_OVERRIDE.store(ms.unwrap_or(i64::MIN), Ordering::SeqCst);
+}
+
+static RESYNC_CANDIDATES_HASHED: AtomicU64 = AtomicU64::new(0);
+
+/// Resets the count of resync candidates that reached record verification.
+pub fn reset_resync_candidates_hashed() {
+    RESYNC_CANDIDATES_HASHED.store(0, Ordering::SeqCst);
+}
+
+/// How many candidates `find_next_record` read and hashed since the last reset.
+pub fn resync_candidates_hashed() -> u64 {
+    RESYNC_CANDIDATES_HASHED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn count_resync_candidate_hashed() {
+    RESYNC_CANDIDATES_HASHED.fetch_add(1, Ordering::SeqCst);
 }
 
 pub(crate) fn now_override() -> Option<i64> {

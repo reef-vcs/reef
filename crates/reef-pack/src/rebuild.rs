@@ -576,6 +576,8 @@ fn find_next_record(
                 if candidate.saturating_add(header_len) > file_len {
                     return Ok(None);
                 }
+                #[cfg(feature = "testing")]
+                crate::testing::count_resync_candidate_hashed();
                 if let Some(record) = read_record_at(file, candidate, file_len)? {
                     return Ok(Some(record));
                 }
