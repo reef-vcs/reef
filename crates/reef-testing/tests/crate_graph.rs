@@ -29,7 +29,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const MEMBERS: [&str; 15] = [
+const MEMBERS: [&str; 16] = [
     "reef-api",
     "reef-broker",
     "reef-client",
@@ -41,6 +41,7 @@ const MEMBERS: [&str; 15] = [
     "reef-objects",
     "reef-policy",
     "reef-shell",
+    "reef-store-testing",
     "reef-symbols",
     "reef-testing",
     "reef-vcs",
@@ -278,6 +279,10 @@ fn crate_edges() {
         ]
     );
     assert_eq!(
+        reef_dependencies(&metadata, "reef-store-testing", &shipped),
+        ["reef-api", "reef-evidence", "reef-objects"]
+    );
+    assert_eq!(
         reef_dependencies(&metadata, "reef-broker", &shipped),
         Vec::<String>::new()
     );
@@ -384,6 +389,32 @@ fn reef_evidence_links_no_jj_grpc_or_sqlite() {
     assert!(
         reached > 5,
         "reef-evidence: only {reached} packages reached"
+    );
+}
+
+/// R4.01: the store conformance crate links no jj-lib, reef-lib or reef-daemon (ADR 0127
+/// decision 16).
+#[test]
+fn reef_store_testing_links_no_jj_lib_or_daemon() {
+    let metadata = resolved_metadata();
+    let reached = assert_unreachable(
+        &metadata,
+        "reef-store-testing",
+        &[
+            "jj-lib",
+            "jj-core",
+            "jj-default-index",
+            "jj-dsl",
+            "jj-git-backend",
+            "jj-local-util",
+            "reef-lib",
+            "reef-daemon",
+        ],
+        false,
+    );
+    assert!(
+        reached > 5,
+        "reef-store-testing: only {reached} packages reached"
     );
 }
 

@@ -3860,6 +3860,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "reef-store-testing"
+version = "0.5.1"
+dependencies = [
+ "prost",
+ "rcgen",
+ "reef-api",
+ "reef-evidence",
+ "reef-objects",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+]
+
+[[package]]
 name = "reef-symbols"
 version = "0.5.1"
 dependencies = [

@@ -41,6 +41,7 @@ reef-web = { path = "crates/reef-web", version = "0.5.1" }
 reef-daemon = { path = "crates/reef-daemon", version = "0.5.1" }
 reef-executor = { path = "crates/reef-executor", version = "0.5.1" }
 reef-testing = { path = "crates/reef-testing", version = "0.5.1" }   # unpublished; see reef-daemon's `testing` feature
+reef-store-testing = { path = "crates/reef-store-testing", version = "0.5.1" }   # unpublished; the store conformance suite
 
 # Core
 jj-lib = "=0.47.0"
