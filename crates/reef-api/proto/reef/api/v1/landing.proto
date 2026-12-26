@@ -98,8 +98,14 @@ service LandingService {
   // `change_id`, `destination`), STACK_TOO_LARGE (metadata `size`, `max`),
   // DESTINATION_NOT_LOCAL, DESTINATION_NOT_FOUND or DESTINATION_CONFLICTED
   // (metadata `destination`); UNAVAILABLE with reason QUEUE_FULL (metadata
-  // `max`); INVALID_ARGUMENT with reason INVALID_WAIT (metadata `max`); a
-  // failed snapshot's own error, with reason SNAPSHOT_FAILED (metadata
+  // `max`); INVALID_ARGUMENT with reason INVALID_WAIT (metadata `max`), with
+  // reason REQUEST_ID_REUSED when `request_id` names an earlier request with
+  // other arguments (see `request_id`: it names one landing request, and a
+  // repeat returns the first landing without judging anything again; this
+  // RPC declares no idempotency_level, so a client retries it only with a
+  // request id), or with metadata `field` (`request_id`) for a `request_id`
+  // that is not empty or 16 to 64 characters of `[A-Za-z0-9_-]`; a failed
+  // snapshot's own error, with reason SNAPSHOT_FAILED (metadata
   // `workspace_id`).
   rpc LandChange(LandChangeRequest) returns (LandChangeResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
@@ -364,6 +370,10 @@ message Landing {
   // most 1,000 more; what the worker orders the queue by. Unset for every
   // other outcome.
   optional int32 effective_priority = 28;
+  // A DSSE envelope over the landing, signed by the store's key (ADR 0127
+  // decision 14); empty for a landing a daemon ran. Its predicate is
+  // R4.11's.
+  bytes receipt = 29;
 }
 
 // Whether a destination's landed history is on its git remote (R3.17).
@@ -653,6 +663,23 @@ message LandChangeRequest {
   TransitionActor actor = 6;
   // Skip the snapshot of `workspace` a revision using `@` takes first.
   bool skip_snapshot = 7;
+  // A client-chosen id, empty or 16 to 64 characters of `[A-Za-z0-9_-]`,
+  // naming one landing request (ADR 0127 decision 14). A server keeps, for
+  // 24 hours, one record per (caller, id) of the repository, the `workspace`
+  // and `revision` as given, the commit `revision` resolved to, and the
+  // landing the call returned. A later call with the same caller and id,
+  // the same repository, `workspace` and `revision` as given (never resolved
+  // again, because `@` names a new working-copy commit once its change
+  // lands), and an `expected_commit_id` that is empty or that stored commit,
+  // returns that landing and its stack in their current state and does
+  // nothing else; any other reuse is INVALID_ARGUMENT with reason
+  // REQUEST_ID_REUSED. The caller is the token id through the remote
+  // listener, `web:<session id>` through the web UI, and empty on the
+  // daemon's socket. Two concurrent calls with one caller and id run one
+  // after the other. `LandChange` declares no idempotency_level (buf
+  // breaking refuses setting one), so a client retries `LandChange` only
+  // with a request id.
+  string request_id = 8;
 }
 
 // What LandChange did.

@@ -55,7 +55,7 @@ fn adopt_orphans(state: &AppState, repo: RepoId) -> Result<(), LandingError> {
             queued_commit: row.commit_id.clone(),
             ..LandingChangeRow::default()
         };
-        state.db.write_landing(&landing, &[change])?;
+        state.db.write_landing(&landing, &[change], None)?;
     }
     Ok(())
 }
@@ -113,7 +113,7 @@ pub(super) fn fail(state: &AppState, repo: RepoId, id: &str, error: &LandingErro
     }
     landing.row.message = Some(ErrorChain(error).to_string());
     // The change stays queued: the next wake-up tries again.
-    let _ = state.db.write_landing(&landing.row, &landing.changes);
+    let _ = state.db.write_landing(&landing.row, &landing.changes, None);
 }
 
 /// What `who` the landing's row records.
@@ -300,7 +300,9 @@ pub(super) fn finish(
     landing.row.reason = reason.map(|reason| reason.as_str().to_owned());
     landing.row.message = Some(message.to_owned()).filter(|message| !message.is_empty());
     landing.row.finished_at = Some(Timestamp::now());
-    state.db.write_landing(&landing.row, &landing.changes)?;
+    state
+        .db
+        .write_landing(&landing.row, &landing.changes, None)?;
     state.landings.notify_finished();
     tracing::info!(landing_id = %landing.row.id, outcome = outcome.as_str(), "landing finished");
     Ok(())

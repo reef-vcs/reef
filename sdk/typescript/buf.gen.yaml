@@ -5,7 +5,11 @@
 version: v2
 inputs:
   # The repository's buf.yaml module: the v1 files (the frozen v0 files are excluded there).
+  # `exclude_paths` resolves against the directory buf runs in (`sdk/typescript/`), so the store
+  # package has no TypeScript (R4.01, ADR 0127 decision 1).
   - directory: ../..
+    exclude_paths:
+      - ../../crates/reef-api/proto/reef/store
 plugins:
   - local: protoc-gen-es
     out: src/gen

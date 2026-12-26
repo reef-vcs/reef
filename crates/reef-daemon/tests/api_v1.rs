@@ -464,3 +464,24 @@ async fn writes_carry_their_operation() {
     assert_eq!(id, head_op(&repo.root).await);
     daemon.stop().await;
 }
+
+// R4.01 PR 1 test 6: ResetStorePosition is declared at API revision 79 and
+// answers UNIMPLEMENTED, reason NOT_IMPLEMENTED, until R4.03's PR 11.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_store_position_is_not_implemented_yet() {
+    let daemon = TestDaemon::start().await;
+    let error = daemon
+        .client
+        .reset_store_position(v1::ResetStorePositionRequest {
+            repo: String::new(),
+            remote: String::new(),
+        })
+        .await
+        .unwrap_err();
+    let ClientError::Rpc { status, reason, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(status.code(), Code::Unimplemented);
+    assert_eq!(reason, reef_api::error::NOT_IMPLEMENTED);
+    daemon.stop().await;
+}

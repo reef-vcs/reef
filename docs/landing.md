@@ -6,6 +6,7 @@ The landing service puts a proposed change onto its destination, a local bookmar
 reef propose @- -m 'ready'                 # draft -> proposed
 reef land @-                               # judged, queued, landed (waits up to 2m)
 reef land @- --no-wait                     # returns once queued, or refused
+reef land @- --request-id <ID>             # repeat safely: the same id returns the first landing
 reef landing list [--outcome OUTCOME]...   # newest first
 reef landing list --queue                   # queued, in the order they land
 reef landing show [ID|REV] [--policy]      # one landing, its evaluation in full
@@ -28,6 +29,12 @@ Nobody has to run `reef land`: the daemon asks executors for the checks a propos
 4. **The landing.** In one operation: rebases the changes onto the head (none for a change already on it), writes each one's description as the destination's `[history]` table says (below), gives every workspace sitting on a landed change a new empty change on top, moves the bookmark to the last landed commit, and records each change `landed`. If something stops a change, it returns to `proposed` with a reason.
 
 The landing judges the commit the proposal recorded, which is where the evidence and sign-offs are: evidence binds to a tree, and a person's sign-off to the diff it was given on ([evidence](evidence.md)). When the destination's policy has `[[transfer]]` rules with `from = "earlier"`, the gate, and a batch's judgment of each member's submitted tree, also read the change's earlier recorded versions, which count when its diff is unchanged since ([policy](policy.md#across-an-edit)); a batch's tested tree does not.
+
+## Repeating a landing request
+
+`reef land` and `reef-client` send `LandChangeRequest.request_id` (R4.01, [ADR 0127](adr/0127-store-protocol.md) decision 14): a client-chosen id of 16 to 64 characters of `[A-Za-z0-9_-]`, or empty. `reef land --request-id <ID>` sends the id given; without it, `reef-client` makes a fresh one per call from 16 random bytes. The id exists so that a caller who retries a landing request (a script using `reef land --request-id`, or an SDK) gets the first answer; `reef-client` itself makes no retry. The daemon keeps, for 24 hours, one `landing_requests` row per (caller, id) with the repository, the workspace and revision as given, the commit the revision resolved to, and the landing the call returned, and prunes each repository's rows older than 24 hours as it writes. The caller is empty on the socket, the token id through the remote listener, and `web:<session id>` through the web UI.
+
+A later call with the same caller and id, the same repository, workspace and revision as given, and an empty `expected_commit_id` or the stored commit, returns that landing and its stack in their current state, with no operation and nothing judged or snapshotted. The revision is compared as given and never resolved again, because `@` names a new working-copy commit once its change lands. Any other reuse is `INVALID_ARGUMENT`, reason `REQUEST_ID_REUSED`; a `request_id` outside the format is `INVALID_ARGUMENT`, metadata `field` `request_id`. Two calls with one caller and id run one after the other. A blocked landing and a change another request had already queued are recorded too, and a row older than 24 hours is replaced by the next call with that key. `LandChange` itself declares no `idempotency_level`, so a client retries it only with a request id.
 
 ## Fast-forward, rebase, and what a clean rebase proves
 

@@ -66,6 +66,16 @@ impl LandingService for LandingHandler {
             .map(|caller| (caller.token_id.clone(), caller.token_name.clone()));
         let page = super::page_of(&request);
         let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
+        // R4.01, ADR 0127 decision 14: the caller is the token id through the
+        // remote listener, `web:<session id>` through the web listener, and
+        // empty on the socket.
+        let request_caller = if let Some(caller) = super::web_of(&request) {
+            format!("web:{}", caller.session)
+        } else {
+            super::remote_of(&request)
+                .map(|caller| caller.token_id.clone())
+                .unwrap_or_default()
+        };
         let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         crate::web::rules::check_land(web, &request).map_err(status)?;
@@ -74,7 +84,54 @@ impl LandingService for LandingHandler {
         if wait > crate::landing::MAX_WAIT {
             return Err(status(LandingError::InvalidWait));
         }
+        let request_id = request.request_id.clone();
+        if !valid_request_id(&request_id) {
+            return Err(status(LandingError::InvalidRequestId));
+        }
+        // Held from the lookup until the row is written, so concurrent calls
+        // with one key run one after the other. It is moved into the judged
+        // task below, as the token slot is, so a cancelled handler cannot
+        // release it while that task still judges and writes (review B1).
+        let request_lock = if request_id.is_empty() {
+            None
+        } else {
+            Some(
+                state
+                    .landings
+                    .lock_request(request_caller.clone(), request_id.clone())
+                    .await,
+            )
+        };
         let target = target(state, &request.repo, &request.workspace)?;
+        // First in the handling: before the gate judges anything and before
+        // the snapshot, so a repeat does nothing else (ADR 0127 decision 14).
+        if !request_id.is_empty()
+            && let Some(row) = state
+                .db
+                .landing_request(&request_caller, &request_id)
+                .map_err(status)?
+            && Timestamp::now().0 - row.created_at.0 <= crate::db::LANDING_REQUEST_TTL_MS
+        {
+            let same = row.repo_id == target.repo.id
+                && row.workspace == request.workspace
+                && row.revision == request.revision
+                && (request.expected_commit_id.is_empty()
+                    || request.expected_commit_id == row.commit_id);
+            if !same {
+                return Err(status(LandingError::RequestIdReused { request_id }));
+            }
+            let stored = state
+                .db
+                .landing(target.repo.id, &row.landing_id)
+                .map_err(status)?
+                .ok_or_else(|| status(LandingError::NotFound(row.landing_id.clone())))?;
+            let (landing, stack) = landing_and_stack(state, target.repo.id, &stored)?;
+            return Ok(Response::new(LandChangeResponse {
+                landing: Some(landing),
+                stack,
+                ..LandChangeResponse::default()
+            }));
+        }
         let mut snapshot = None;
         if !request.skip_snapshot && !request.revision.trim().is_empty() {
             let needed = uses_working_copy(state, &target, vec![request.revision.clone()]).await?;
@@ -99,8 +156,15 @@ impl LandingService for LandingHandler {
                 needs_touch: web,
                 device,
                 person_waits: false,
+                request_key: (!request_id.is_empty()).then(|| crate::landing::LandingRequestKey {
+                    caller: request_caller,
+                    request_id,
+                    workspace: request.workspace.clone(),
+                    revision: request.revision.clone(),
+                }),
             },
             slot,
+            request_lock,
         )
         .await
         .map_err(status)?;
@@ -258,30 +322,7 @@ impl LandingService for LandingHandler {
         } else {
             String::new()
         };
-        let now = Timestamp::now();
-        let mut message = landing_message(&landing, true, now);
-        fill_pushes(state, [(&landing.row, &mut message)]);
-        let members = match &landing.row.stack {
-            Some(stack) => state
-                .db
-                .landings_of_stack(target.repo.id, stack)
-                .map_err(status)?
-                .into_iter()
-                .filter(|member| member.row.id != landing.row.id)
-                .collect(),
-            None => Vec::new(),
-        };
-        let mut stack: Vec<v1::Landing> = members
-            .iter()
-            .map(|member| landing_message(member, true, now))
-            .collect();
-        fill_pushes(
-            state,
-            members
-                .iter()
-                .map(|member| &member.row)
-                .zip(stack.iter_mut()),
-        );
+        let (message, stack) = landing_and_stack(state, target.repo.id, &landing)?;
         Ok(Response::new(GetLandingResponse {
             landing: Some(message),
             policy,
@@ -615,6 +656,51 @@ impl LandingService for LandingHandler {
             operation,
         }))
     }
+}
+
+/// A `request_id` that is empty or 16 to 64 characters of `[A-Za-z0-9_-]`
+/// (R4.01, ADR 0127 decision 14).
+fn valid_request_id(request_id: &str) -> bool {
+    request_id.is_empty()
+        || ((16..=64).contains(&request_id.len())
+            && request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
+}
+
+/// One landing and its stack as `GetLanding` and a repeated `LandChange`
+/// read them now: with the pushes of the moment, and the other landings of
+/// its stack bottom first (R4.01, ADR 0127 decision 14).
+fn landing_and_stack(
+    state: &AppState,
+    repo: RepoId,
+    landing: &StoredLanding,
+) -> Result<(v1::Landing, Vec<v1::Landing>), Status> {
+    let now = Timestamp::now();
+    let mut message = landing_message(landing, true, now);
+    fill_pushes(state, [(&landing.row, &mut message)]);
+    let members = match &landing.row.stack {
+        Some(stack) => state
+            .db
+            .landings_of_stack(repo, stack)
+            .map_err(status)?
+            .into_iter()
+            .filter(|member| member.row.id != landing.row.id)
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut stack: Vec<v1::Landing> = members
+        .iter()
+        .map(|member| landing_message(member, true, now))
+        .collect();
+    fill_pushes(
+        state,
+        members
+            .iter()
+            .map(|member| &member.row)
+            .zip(stack.iter_mut()),
+    );
+    Ok((message, stack))
 }
 
 /// Whether `request` asks for the queue's order, and, when it does, that it

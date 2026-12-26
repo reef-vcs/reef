@@ -33,3 +33,4 @@ blake3.workspace = true          # the schema digest `API_DIGEST` is checked aga
 
 [dev-dependencies]
 prost-reflect.workspace = true   # the schema's shape tests walk the descriptor set
+protox.workspace = true          # tests/store_options.rs compiles the missing-option fixture

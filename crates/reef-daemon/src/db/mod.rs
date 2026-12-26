@@ -43,6 +43,7 @@ mod identity;
 pub(crate) mod inbox;
 pub(crate) mod jobs;
 mod landing_pushes;
+mod landing_requests;
 pub(crate) mod landings;
 mod leases;
 pub(crate) mod lifecycle;
@@ -96,6 +97,7 @@ pub use comments::{
     OPEN_STATES,
 };
 pub use landing_pushes::DestinationPushRow;
+pub use landing_requests::{LANDING_REQUEST_TTL_MS, LandingRequestRow};
 pub use landings::{LandingChangeRow, LandingFilter, LandingRow, StoredLanding};
 pub use leases::Renewal;
 pub use lifecycle::{
@@ -129,8 +131,9 @@ pub use webhooks::{AttemptOutcome, EndpointSummary, WebhookDeliveryRow};
 /// `0047_intent_escalation` (R3.29), `0050_remote_passkeys` (R3.40's
 /// second pull request; `0048` and `0049` are the sibling tickets' slots),
 /// `0051_base_moves` (#424), `0052_web_touches` (#478), `0053_push`
-/// (R3.40's third pull request), `0054_webhook_deliveries` (R3.46) and
-/// `0055_landing_destinations` (#479).
+/// (R3.40's third pull request), `0054_webhook_deliveries` (R3.46),
+/// `0055_landing_destinations` (#479) and `0056_store_remotes` (R4.01
+/// PR 1, ADR 0128 decision 12).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -292,6 +295,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0055_landing_destinations",
         include_str!("migrations/0055_landing_destinations.sql"),
+    ),
+    (
+        "0056_store_remotes",
+        include_str!("migrations/0056_store_remotes.sql"),
     ),
 ];
 
@@ -1102,7 +1109,8 @@ mod tests {
                 "0052_web_touches",
                 "0053_push",
                 "0054_webhook_deliveries",
-                "0055_landing_destinations"
+                "0055_landing_destinations",
+                "0056_store_remotes"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1176,7 +1184,8 @@ mod tests {
                 "0052_web_touches",
                 "0053_push",
                 "0054_webhook_deliveries",
-                "0055_landing_destinations"
+                "0055_landing_destinations",
+                "0056_store_remotes"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
@@ -1768,6 +1777,100 @@ mod tests {
             .with(|conn| conn.query_row("SELECT web_session FROM evidence", [], |r| r.get(0)))
             .unwrap();
         assert_eq!(web_session, None);
+    }
+
+    // R4.01 PR 1 test 5: migration 0056 creates every store table and column
+    // the Phase 4 foundation uses, and an existing evidence row reads
+    // `digest = 'gitTree'`.
+    #[test]
+    fn migration_0056_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reef.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        let before = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0056_store_remotes")
+            .unwrap();
+        assert_eq!(MIGRATIONS[before - 1].0, "0055_landing_destinations");
+        for (index, (name, sql)) in MIGRATIONS[..before].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, '0')",
+                [format!("{META_MIGRATION_PREFIX}{name}")],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", i64::try_from(index + 1).unwrap())
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO evidence_keys(id, algorithm, public_key, first_seen_at)
+               VALUES ('k1', 'ed25519', x'00', 1);
+             INSERT INTO evidence(repo_id, id, envelope, format, tree_id, kind, result, key_id,
+                 started_at, finished_at, added_at)
+               VALUES ('aaaa000000000001', 'e1', x'00', 1, 't', 'test', 'pass', 'k1', 1, 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(SCHEMA_VERSION, 46);
+        assert_eq!(db.schema_version().unwrap(), 46);
+        let columns = |table: &str| -> Vec<String> {
+            db.with(|conn| {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let names = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            columns("store_remotes"),
+            [
+                "repo_id",
+                "name",
+                "store_repository_id",
+                "epoch",
+                "seen_sequence",
+                "applied_sequence",
+                "attestation_sequence",
+                "stopped"
+            ]
+        );
+        assert_eq!(
+            columns("landing_requests"),
+            [
+                "request_caller",
+                "request_id",
+                "repo_id",
+                "workspace",
+                "revision",
+                "commit_id",
+                "landing_id",
+                "created_at"
+            ]
+        );
+        assert_eq!(
+            columns("attestation_witnesses"),
+            [
+                "repo_id",
+                "attestation_id",
+                "key_id",
+                "witnessed_on",
+                "envelope",
+                "public_key"
+            ]
+        );
+        assert!(columns("evidence").contains(&"digest".to_owned()));
+        let digest: String = db
+            .with(|conn| {
+                conn.query_row("SELECT digest FROM evidence WHERE id = 'e1'", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(digest, "gitTree");
     }
 
     // R1.18: a restore into another state directory moves every path under

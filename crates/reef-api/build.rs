@@ -8,12 +8,18 @@
 //!   `FileDescriptorSet` for SDK generators and reflection (R2.24).
 //! - `digest.rs`: blake3 of the v1 descriptors without source info, which
 //!   the `api_digest_matches_revision` test compares with `API_DIGEST`.
+//! - `store_access.rs`, `reef_store_v1.fds` and `store_digest.rs`: the same
+//!   three for the `reef.store.v1` package, which has its own revision and
+//!   digests (R4.01, ADR 0127 decisions 1 and 2); its methods must set both
+//!   `(reef.api.v1.access)` and an idempotency level (decision 4).
 
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use prost_reflect::Value;
+
+include!("build_support.rs");
 
 const V1: &[&str] = &[
     "proto/reef/api/v1/options.proto",
@@ -47,6 +53,15 @@ const V1: &[&str] = &[
     "proto/reef/api/v1/git.proto",
     "proto/reef/api/v1/inbox.proto",
     "proto/reef/api/v1/push.proto",
+];
+
+/// The store protocol, `reef.store.v1` (R4.01, ADR 0127): in package order.
+const STORE_V1: &[&str] = &[
+    "proto/reef/store/v1/repository.proto",
+    "proto/reef/store/v1/objects.proto",
+    "proto/reef/store/v1/refs.proto",
+    "proto/reef/store/v1/attestations.proto",
+    "proto/reef/store/v1/log.proto",
 ];
 
 /// Frozen at 0.1.0 and served only for version detection.
@@ -112,17 +127,26 @@ fn access_table(pool: &prost_reflect::DescriptorPool) -> Result<String, Box<dyn 
 fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
 
-    let all: Vec<&str> = V1.iter().chain(V0).copied().collect();
+    let all: Vec<&str> = V1.iter().chain(V0).chain(STORE_V1).copied().collect();
     let everything = compiler(&all, true, true)?;
     std::fs::write(
         out.join("access.rs"),
         access_table(&everything.descriptor_pool())?,
+    )?;
+    std::fs::write(
+        out.join("store_access.rs"),
+        check_store_methods(&everything.descriptor_pool())?,
     )?;
 
     let published = compiler(V1, true, true)?;
     std::fs::write(
         out.join("reef_api_v1.fds"),
         published.encode_file_descriptor_set(),
+    )?;
+    let store_published = compiler(STORE_V1, true, true)?;
+    std::fs::write(
+        out.join("reef_store_v1.fds"),
+        store_published.encode_file_descriptor_set(),
     )?;
 
     // Comments do not count: only the v1 files, without source info. The
@@ -133,6 +157,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     std::fs::write(
         out.join("digest.rs"),
         format!("{:?}", digest.to_hex().as_str()),
+    )?;
+    let bare_store = compiler(STORE_V1, false, false)?;
+    let store_digest = blake3::hash(&bare_store.encode_file_descriptor_set());
+    std::fs::write(
+        out.join("store_digest.rs"),
+        format!("{:?}", store_digest.to_hex().as_str()),
     )?;
 
     tonic_prost_build::configure()

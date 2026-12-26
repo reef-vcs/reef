@@ -5303,3 +5303,120 @@ async fn revert_refuses_a_second_commit_offset_bookmark_name() {
     let name = format!("{}/1", &reverse[..4]);
     revert_bookmark_is_refused(&daemon, &repo, &x, &y, &name).await;
 }
+
+/// A workspace on `main` with `file` written and proposed.
+async fn proposed_cli_workspace(daemon: &TestDaemon, repo: &SyntheticRepo, file: &str) -> PathBuf {
+    let created = json(
+        &run(
+            reef(daemon),
+            &["ws", "create", "--repo", &repo.id, "--new-on", "main"],
+        )
+        .await,
+    );
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    std::fs::write(path.join(file), "landed\n").unwrap();
+    let mut propose = reef(daemon);
+    propose.current_dir(&path);
+    json(&run(propose, &["propose"]).await);
+    path
+}
+
+/// R4.01 PR 1 test 7: every `reef land` invocation sends a request id of its
+/// own, and `--request-id` sends the caller's, so repeating it returns the
+/// first landing instead of judging the revision again.
+#[tokio::test(flavor = "multi_thread")]
+async fn land_sends_one_request_id_per_invocation() {
+    let (daemon, repo) = with_repo().await;
+    common::set_main_with_policy(&repo.root);
+    let w1 = proposed_cli_workspace(&daemon, &repo, "x.txt").await;
+    let mut land = reef(&daemon);
+    land.current_dir(&w1);
+    let first = json(&run(land, &["-o", "json", "land", "--wait", "60s"]).await);
+    let landing = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(first["outcome"], "landed", "{first}");
+    // First half: one request id reached the daemon, generated for this
+    // invocation: 22 base64url characters, and the row names the landing.
+    let rows = reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let generated = rows[0].request_id.clone();
+    assert_eq!(generated.len(), 22, "{generated:?}");
+    assert!(
+        generated
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'),
+        "{generated:?}"
+    );
+    assert_eq!(rows[0].caller, "");
+    assert_eq!(rows[0].landing_id, landing);
+
+    // The same invocation again, on the workspace's new empty change: a new
+    // request id, so `@` is judged anew and refused as not proposed. (With
+    // one id across invocations it would return the first landing.)
+    let mut again = reef(&daemon);
+    again.current_dir(&w1);
+    let repeat = run(again, &["-o", "json", "land", "--wait", "60s"]).await;
+    failed(&repeat, 5, "conflict");
+    let refused: Value = serde_json::from_str(&stdout(&repeat)).unwrap();
+    assert_eq!(refused["error"]["reason"], "NOT_PROPOSED", "{refused}");
+    assert_eq!(
+        reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
+        1,
+        "a refused call records no request row"
+    );
+
+    // With `--request-id`, the same id returns the first landing, even
+    // though `@` now names another commit.
+    let w2 = proposed_cli_workspace(&daemon, &repo, "y.txt").await;
+    let explicit = "cli-request-000001";
+    let mut first_land = reef(&daemon);
+    first_land.current_dir(&w2);
+    let landed = json(
+        &run(
+            first_land,
+            &[
+                "-o",
+                "json",
+                "land",
+                "--request-id",
+                explicit,
+                "--wait",
+                "60s",
+            ],
+        )
+        .await,
+    );
+    let landed_id = landed["id"].as_str().unwrap().to_owned();
+    assert_eq!(landed["outcome"], "landed", "{landed}");
+    assert_ne!(landed_id, landing);
+    let rows = reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let explicit_row = rows
+        .iter()
+        .find(|row| row.request_id == explicit)
+        .unwrap_or_else(|| panic!("no row for {explicit}: {rows:?}"));
+    assert_eq!(explicit_row.landing_id, landed_id);
+    let mut repeat_land = reef(&daemon);
+    repeat_land.current_dir(&w2);
+    let same = json(
+        &run(
+            repeat_land,
+            &[
+                "-o",
+                "json",
+                "land",
+                "--request-id",
+                explicit,
+                "--wait",
+                "60s",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(same["id"], landed_id, "{same}");
+    assert_eq!(same["outcome"], "landed", "{same}");
+    assert_eq!(
+        reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
+        2,
+        "a repeated request id records no second row"
+    );
+}

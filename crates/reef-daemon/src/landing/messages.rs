@@ -177,6 +177,7 @@ pub fn landing_message(landing: &StoredLanding, whole: bool, now: Timestamp) -> 
         effective_priority: (row.outcome == Outcome::Queued.as_str()).then(|| {
             i32::try_from(super::priority::effective_of(landing, now)).unwrap_or(i32::MAX)
         }),
+        receipt: Vec::new(),
         created_at: Some(timestamp(row.created_at)),
         finished_at: row.finished_at.map(timestamp),
         batch_id: row.batch_id.clone().unwrap_or_default(),

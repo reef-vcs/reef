@@ -221,10 +221,14 @@ impl Db {
             tx.execute("DELETE FROM undo_records WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM reverts WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM web_touches WHERE repo_id = ?1", [id])?;
+            tx.execute("DELETE FROM landing_requests WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_evidence WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_changes WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_policies WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landings WHERE repo_id = ?1", [id])?;
+            // Phase 4 tables that reference repositories (migration 0056).
+            tx.execute("DELETE FROM attestation_witnesses WHERE repo_id = ?1", [id])?;
+            tx.execute("DELETE FROM store_remotes WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM destination_pushes WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_batch_trials WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_batch_members WHERE repo_id = ?1", [id])?;
@@ -431,5 +435,55 @@ pub(crate) mod tests {
             db.delete_repository(record.id).unwrap_err().kind(),
             ErrorKind::NotFound
         );
+    }
+
+    // R4.01 PR 1 review: a repository with landing requests (and the Phase 4
+    // rows that reference it) is forgotten with them, not refused by the
+    // foreign keys of migration 0056.
+    #[test]
+    fn delete_drops_landing_requests_and_store_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        db.record_landing_request(&crate::db::LandingRequestRow {
+            caller: String::new(),
+            request_id: "request-0000000001".to_owned(),
+            repo_id: record.id,
+            workspace: String::new(),
+            revision: "@".to_owned(),
+            commit_id: "c".repeat(64),
+            landing_id: "lnd_0000000000000001".to_owned(),
+            created_at: Timestamp::now(),
+        })
+        .unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO store_remotes(repo_id, name, store_repository_id, epoch,
+                   seen_sequence, applied_sequence, attestation_sequence)
+                 VALUES (?1, 'origin', '0123456789abcdef', 1, 0, 0, 0)",
+                [record.id],
+            )?;
+            conn.execute(
+                "INSERT INTO attestation_witnesses(repo_id, attestation_id, key_id,
+                   witnessed_on, envelope, public_key)
+                 VALUES (?1, 'att', 'key', 1, x'00', x'00')",
+                [record.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.delete_repository(record.id).unwrap();
+        assert_eq!(db.landing_request("", "request-0000000001").unwrap(), None);
+        db.with(|conn| {
+            let remotes: i64 =
+                conn.query_row("SELECT count(*) FROM store_remotes", [], |row| row.get(0))?;
+            let witnesses: i64 =
+                conn.query_row("SELECT count(*) FROM attestation_witnesses", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!((remotes, witnesses), (0, 0));
+            Ok(())
+        })
+        .unwrap();
     }
 }

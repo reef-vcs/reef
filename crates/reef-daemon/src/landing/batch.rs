@@ -887,7 +887,7 @@ async fn form(
         member.landing.changes = vec![change];
         state
             .db
-            .write_landing(&member.landing.row, &member.landing.changes)?;
+            .write_landing(&member.landing.row, &member.landing.changes, None)?;
     }
     formed.save(state)?;
     drop(shared);

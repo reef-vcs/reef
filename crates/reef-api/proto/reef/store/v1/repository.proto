@@ -1,0 +1,161 @@
+// The store's repositories, and what a client needs to know of the store
+// itself (R4.01, ADR 0127 decisions 2, 5 and 13).
+//
+// `reef.store.v1` is the daemon-to-store protocol: what a daemon, or another
+// store, uses to synchronize a repository: objects, refs, attestations and
+// the store's log. Everything a person or an agent asks of a repository
+// (reads, proposals, landing, jobs, artifacts, identities, presence) stays
+// `reef.api.v1`, which a store serves too (ADR 0127 decision 1). "Store"
+// here always means this synchronization server; the dependency stores of
+// `reef.api.v1.StoreService` are another thing.
+//
+// Every message fits tonic's 4 MiB decode limit and neither side changes it.
+// A batch carries at most 3 MiB (3,145,728 bytes) of object or attestation
+// bytes, leaving room for ids, metadata and framing (ADR 0127 decision 3).
+syntax = "proto3";
+
+package reef.store.v1;
+
+import "google/protobuf/timestamp.proto";
+import "reef/api/v1/options.proto";
+import "reef/store/v1/refs.proto";
+
+// Store information and repositories: creating, finding and describing a
+// store repository.
+service RepositoryService {
+  // Reports the store's revision of this package and of `reef.api.v1`, the
+  // object formats it accepts, its limits, its release, its epoch and its
+  // signing key. A client never refuses a call on a revision: it calls, and
+  // an unknown method answers UNIMPLEMENTED, reason UNKNOWN_METHOD (ADR
+  // 0127 decision 2).
+  //
+  // Idempotent: NO_SIDE_EFFECTS. No reason of this package beyond the
+  // caller's access and the store's availability.
+  rpc GetStoreInfo(GetStoreInfoRequest) returns (GetStoreInfoResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Creates a repository, or returns the existing one with the same name
+  // and object format with `already_existed` set (ADR 0127 decision 5).
+  // ADMIN; idempotent by name.
+  //
+  // Limits: `name` is one to four segments joined by `/`, each matching
+  // `[a-z0-9][a-z0-9._-]{0,62}`; `object_format` must be 1; `default_bookmark`
+  // is set at creation and never changes (empty: none).
+  //
+  // Errors: NOT_FOUND is never returned; INVALID_ARGUMENT for a name that
+  // breaks the pattern or a bookmark that is not a bookmark name;
+  // UNIMPLEMENTED with reason FORMAT_UNSUPPORTED for an `object_format`
+  // other than 1; ALREADY_EXISTS with reason REPOSITORY_EXISTS when the
+  // name exists with another object format.
+  rpc CreateRepository(CreateRepositoryRequest) returns (CreateRepositoryResponse) {
+    option (reef.api.v1.access) = ACCESS_ADMIN;
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // One repository, named by its 16-hex id or its name.
+  //
+  // Idempotent: NO_SIDE_EFFECTS.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND.
+  rpc GetRepository(GetRepositoryRequest) returns (GetRepositoryResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// Ask what the store is. No fields.
+message GetStoreInfoRequest {}
+
+// What a store reports of itself: its revisions, accepted object formats,
+// limits, epoch and signing key.
+message GetStoreInfoResponse {
+  // The store protocol revision this store serves: `STORE_REVISION`.
+  uint32 store_revision = 1;
+  // The `reef.api.v1` revision this store serves: `API_REVISION`.
+  uint32 api_revision = 2;
+  // The object formats the store accepts: `[1]`.
+  repeated uint32 object_formats = 3;
+  // The largest object encoding, in bytes: 16,777,216 (16 MiB).
+  uint32 max_object_bytes = 4;
+  // The most object or attestation bytes in one request or frame: 3,145,728
+  // (3 MiB).
+  uint32 max_batch_bytes = 5;
+  // The most ids one `CheckObjects` or `FetchObjects` request may name:
+  // 10,000.
+  uint32 max_check_ids = 6;
+  // The server's release.
+  string version = 7;
+  // The largest part, and the largest object sent whole: 1,048,576 bytes
+  // (1 MiB).
+  uint32 max_part_bytes = 8;
+  // The most entries of `PutObjects`' `objects` and `parts` together:
+  // 4,096.
+  uint32 max_batch_entries = 9;
+  // The store's epoch: starts at 1 and increases by one whenever the store
+  // is restored from a backup (ADR 0127 decision 13).
+  uint64 epoch = 10;
+  // DER SubjectPublicKeyInfo of the store's ed25519 signing key (ADR 0127
+  // decision 11).
+  bytes signing_public_key = 11;
+  // SHA-256 hex of `signing_public_key`.
+  string signing_key_id = 12;
+}
+
+// One store repository.
+message Repository {
+  // 16 lowercase hex digits, assigned by the store.
+  string id = 1;
+  // Unique in the store, `[a-z0-9][a-z0-9._-]{0,62}` segments joined by `/`,
+  // at most 4 segments.
+  string name = 2;
+  // 1 for ADR 0128's object format.
+  uint32 object_format = 3;
+  // When the repository was created.
+  google.protobuf.Timestamp created_at = 4;
+  // The store's highest operation sequence for the repository; 0 before
+  // the first operation.
+  uint64 head_sequence = 5;
+  // The repository's newest attestation sequence; 0 before the first.
+  uint64 attestation_sequence = 6;
+  // The store's epoch as `GetStoreInfo` reports it.
+  uint64 epoch = 7;
+  // The bookmark a clone checks out and a landing with no destination
+  // moves; empty when none. Set at creation and never changed.
+  string default_bookmark = 8;
+}
+
+// Create a repository, or find the one with its name and format.
+message CreateRepositoryRequest {
+  // The repository's name: 1 to 4 segments joined by `/`, each
+  // `[a-z0-9][a-z0-9._-]{0,62}`.
+  string name = 1;
+  // The object format: 1.
+  uint32 object_format = 2;
+  // The bookmark clones check out and landings move when none is named;
+  // empty for none.
+  string default_bookmark = 3;
+}
+
+// The repository a call created or found.
+message CreateRepositoryResponse {
+  // The repository.
+  Repository repository = 1;
+  // The store operation that created it; unset when it already existed.
+  StoreOperation operation = 2;
+  // The repository already had this name and format.
+  bool already_existed = 3;
+}
+
+// Look a repository up by id or name.
+message GetRepositoryRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+}
+
+// The repository asked for.
+message GetRepositoryResponse {
+  // The repository.
+  Repository repository = 1;
+}

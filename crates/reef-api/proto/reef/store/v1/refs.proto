@@ -1,0 +1,216 @@
+// A store repository's refs (R4.01, ADR 0127 decisions 9, 10 and 12): the
+// bookmarks and change ids a daemon pushes and fetches, and the store's
+// record of the operations that moved them. A ref is a bookmark name or a
+// change id, and its target is one commit id; a ref never names an
+// incomplete closure, and objects precede refs.
+//
+// `StoreOperation` and `StoreOperationKind` live in this file rather than in
+// log.proto, as the ADR 0127 sketch groups them, because protobuf forbids
+// import cycles: this service's responses carry a `StoreOperation`, and a
+// store operation's ref changes carry a `RefChange` with a `Ref`. Placing
+// them here makes refs.proto the root, and log.proto imports it.
+syntax = "proto3";
+
+package reef.store.v1;
+
+import "google/protobuf/timestamp.proto";
+import "reef/api/v1/options.proto";
+
+// A store repository's refs: list and compare-and-set update.
+service RefService {
+  // A page of refs, optionally filtered to the named bookmarks and change
+  // ids (ORed; both empty: every ref). Idempotent: NO_SIDE_EFFECTS.
+  //
+  // Limits: `page_size` 0 means 100, more than 1,000 means 1,000; a page is
+  // not cut by size beyond the message limit.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // with reason INVALID_PAGE_TOKEN for a token that does not decode or was
+  // issued for other filters; INVALID_ARGUMENT for a negative `page_size`.
+  rpc ListRefs(ListRefsRequest) returns (ListRefsResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Applies up to 1,000 updates atomically, recording one store operation
+  // (ADR 0127 decision 9). Each update names the commit it expects (empty:
+  // the ref must not exist) and its new commit (empty: delete). A repeat
+  // whose every update already holds (each ref is at its new commit with
+  // the visibility asked for, UNSPECIFIED matching any) succeeds and records
+  // nothing, so a retry after a lost response succeeds. Idempotent:
+  // IDEMPOTENT.
+  //
+  // Limits: `updates` 1 to 1,000, one per ref; `description` at most 1,024
+  // bytes; `agent` at most 256 bytes of visible ASCII. A change ref's
+  // `visibility` UNSPECIFIED means SHARED on create and unchanged on update;
+  // bookmarks are always SHARED.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // for no updates, more than 1,000, a repeated ref, or a limit broken;
+  // FAILED_PRECONDITION with reason REF_MOVED (metadata `moved`, the first
+  // 20 refs and their current targets, and `moved_count`) when an
+  // expectation fails, OBJECTS_MISSING (metadata `missing`, the first 20
+  // absent ids in hex, `missing_count`, and `invalid`, the first 20 present
+  // objects that failed the kind or size check) when a new commit is not
+  // COMPLETE, CHANGE_ID_MISMATCH when a change ref's commit carries another
+  // change id, or BOOKMARK_PROTECTED when the bookmark is one only landing
+  // moves.
+  rpc UpdateRefs(UpdateRefsRequest) returns (UpdateRefsResponse) {
+    option (reef.api.v1.access) = ACCESS_WRITE;
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+// What a ref is named by: a bookmark or a change id.
+message Ref {
+  // The ref's name, one of a bookmark or a change id.
+  oneof name {
+    // A bookmark name.
+    string bookmark = 1;
+    // A change id: 32 lowercase hex digits.
+    string change_id = 2;
+  }
+}
+
+// Who may read a change ref.
+enum Visibility {
+  // SHARED on create, unchanged on update; bookmarks are always SHARED.
+  VISIBILITY_UNSPECIFIED = 0;
+  // Every reader of the repository may see the ref.
+  VISIBILITY_SHARED = 1;
+  // A draft's ref (R4.08); R4.01 stores and returns it, R4.08 and R4.09
+  // decide who reads it.
+  VISIBILITY_PRIVATE = 2;
+}
+
+// One ref as the store holds it.
+message RefState {
+  // Its name.
+  Ref ref = 1;
+  // Its commit: 64 lowercase hex digits.
+  string commit_id = 2;
+  // Its visibility; SHARED for bookmarks.
+  Visibility visibility = 3;
+  // The identity that created it; empty until R4.09 links tokens.
+  string owner_identity_id = 4;
+  // The token that created it; empty until R4.09 links tokens.
+  string owner_token_id = 5;
+  // The sequence of the store operation that last moved it.
+  uint64 updated_sequence = 6;
+}
+
+// One compare-and-set update of a ref.
+message RefUpdate {
+  // The ref to move.
+  Ref ref = 1;
+  // The commit the ref must be at; empty: the ref must not exist.
+  string expected_commit_id = 2;
+  // The commit to move it to; empty: delete the ref.
+  string new_commit_id = 3;
+  // UNSPECIFIED: SHARED on create, unchanged on update.
+  Visibility visibility = 4;
+}
+
+// One ref's change, as a store operation records it.
+message RefChange {
+  // The ref that changed.
+  Ref ref = 1;
+  // Its commit before; empty when it did not exist.
+  string old_commit_id = 2;
+  // Its commit after; empty when it was deleted.
+  string new_commit_id = 3;
+  // Its visibility after.
+  Visibility visibility = 4;
+}
+
+// Ask for a page of refs.
+message ListRefsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // Bookmark names to list, ORed with `change_ids`; both empty: every ref.
+  repeated string bookmarks = 2;
+  // Change ids to list, ORed with `bookmarks`; both empty: every ref.
+  repeated string change_ids = 3;
+  // At most this many refs per page: 0 means 100, more than 1,000 means
+  // 1,000.
+  int32 page_size = 4;
+  // A previous response's `next_page_token`; empty for the first page.
+  string page_token = 5;
+}
+
+// A page of refs and the sequence it was read at.
+message ListRefsResponse {
+  // The refs of this page.
+  repeated RefState refs = 1;
+  // The store's head sequence when read.
+  uint64 head_sequence = 2;
+  // The next page's token; empty on the last page.
+  string next_page_token = 3;
+  // The store's epoch when read.
+  uint64 epoch = 4;
+}
+
+// Apply compare-and-set updates to refs.
+message UpdateRefsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // 1 to 1,000 updates, at most one per ref.
+  repeated RefUpdate updates = 2;
+  // At most 1,024 bytes.
+  string description = 3;
+  // The `reef-agent` value, declared; at most 256 bytes of visible ASCII.
+  string agent = 4;
+}
+
+// What an `UpdateRefs` call recorded.
+message UpdateRefsResponse {
+  // The store operation recorded; unset when nothing changed.
+  StoreOperation operation = 1;
+  // The store's head sequence afterwards.
+  uint64 head_sequence = 2;
+  // The store's epoch.
+  uint64 epoch = 3;
+}
+
+// What kind of change a store operation records.
+enum StoreOperationKind {
+  // A kind this reader does not know.
+  STORE_OPERATION_KIND_UNSPECIFIED = 0;
+  // A repository was created.
+  STORE_OPERATION_KIND_REPOSITORY = 1;
+  // An `UpdateRefs` call.
+  STORE_OPERATION_KIND_REFS = 2;
+  // A lifecycle transition with attribute `reef.lifecycle` and no ref
+  // change.
+  STORE_OPERATION_KIND_TRANSITION = 3;
+  // A landing: attributes `reef.lifecycle` and `reef.landing`, with ref
+  // changes.
+  STORE_OPERATION_KIND_LAND = 4;
+}
+
+// One entry of a repository's linear store log (ADR 0127 decision 10).
+message StoreOperation {
+  // The store's opaque id: 64 lowercase hex digits.
+  string id = 1;
+  // The repository's 16-hex id.
+  string repository_id = 2;
+  // The operation's position in the repository's log, from 1.
+  uint64 sequence = 3;
+  // Its kind.
+  StoreOperationKind kind = 4;
+  // When the store recorded it.
+  google.protobuf.Timestamp recorded_at = 5;
+  // What the caller described.
+  string description = 6;
+  // The identity that called; empty until R4.09 links tokens.
+  string identity_id = 7;
+  // The token that called; empty when the caller is not a token.
+  string token_id = 8;
+  // The `reef-agent` value declared, if any.
+  string agent = 9;
+  // The refs it changed, in order.
+  repeated RefChange ref_changes = 10;
+  // String attributes: `reef.lifecycle` (a lifecycle record as compact
+  // JSON) and `reef.landing` (a landing's id).
+  map<string, string> attributes = 11;
+}

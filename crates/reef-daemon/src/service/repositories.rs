@@ -7,7 +7,7 @@ use reef_api::v1::repository_service_server::RepositoryService;
 use reef_api::v1::{
     ForgetRepositoryRequest, ForgetRepositoryResponse, GetRepositoryRequest, GetRepositoryResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, RegisterRepositoryRequest,
-    RegisterRepositoryResponse, Repository,
+    RegisterRepositoryResponse, Repository, ResetStorePositionRequest, ResetStorePositionResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -117,5 +117,17 @@ impl RepositoryService for RepositoriesService {
         Ok(Response::new(ForgetRepositoryResponse {
             repository: Some(Repository::from(&forgotten)),
         }))
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn reset_store_position(
+        &self,
+        _request: Request<ResetStorePositionRequest>,
+    ) -> Result<Response<ResetStorePositionResponse>, Status> {
+        // R4.01 PR 1 brief, decision 4: the messages are fixed now, and the
+        // RPC answers UNIMPLEMENTED until R4.03's PR 11 implements it.
+        Err(crate::error::not_implemented(
+            "/reef.api.v1.RepositoryService/ResetStorePosition",
+        ))
     }
 }
