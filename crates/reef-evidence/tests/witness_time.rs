@@ -101,7 +101,9 @@ fn ignores_a_revoked_key_whatever_time_it_claims() {
 fn ignores_a_witness_outside_its_keys_life() {
     let key = key(5);
     let created = T;
-    let retired = T + 3_600_000;
+    // Half an hour before receipt, so a witness at or after retirement
+    // would move the time if the life's end were not checked.
+    let retired = T + 1_800_000;
     let life = |_: &str| Some(witness_key(&key, created, Some(retired)));
 
     // At created_at counts; one millisecond before it does not.
