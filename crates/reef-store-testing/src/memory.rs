@@ -39,6 +39,7 @@ use crate::memory::handlers::Store;
 pub(crate) use crate::memory::objects::{now_ms, ts};
 
 mod attest;
+mod fetch;
 mod handlers;
 mod log;
 mod objects;

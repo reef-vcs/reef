@@ -221,7 +221,7 @@ impl ObjectService for Store {
         let data = self.shared.lock();
         let repo_id = resolved_repo(&data, &request.repository)?;
         drop(data);
-        let stream = crate::memory::objects::fetch_objects(&self.shared, &repo_id, request)?;
+        let stream = crate::memory::fetch::fetch_objects(&self.shared, &repo_id, request)?;
         Ok(Response::new(stream))
     }
 
@@ -236,7 +236,7 @@ impl ObjectService for Store {
         let data = self.shared.lock();
         let repo_id = resolved_repo(&data, &request.repository)?;
         drop(data);
-        let stream = crate::memory::objects::fetch_commits(&self.shared, &repo_id, request)?;
+        let stream = crate::memory::fetch::fetch_commits(&self.shared, &repo_id, request)?;
         Ok(Response::new(stream))
     }
 }
