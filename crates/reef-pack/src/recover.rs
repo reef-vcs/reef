@@ -8,7 +8,7 @@ use std::path::Path;
 use reef_objects::{Kind, ObjectId, kind_of};
 use rusqlite::{OptionalExtension as _, params};
 
-use crate::cache::{CacheError, now_ms};
+use crate::cache::{CacheError, now_ms, sync_dir};
 use crate::index::Index;
 use crate::pack::{self, RECORD_HEADER_LEN};
 
@@ -21,15 +21,24 @@ pub(crate) fn run(index: &Index, packs_dir: &Path) -> Result<(), CacheError> {
     names.sort();
     for name in names {
         if name.strip_suffix(".pack.tmp").is_some() {
-            recover_tmp(packs_dir, &name)?;
+            recover_tmp(index, packs_dir, &name)?;
         } else if name.strip_suffix(".pack").is_some() {
             recover_pack(index, packs_dir, &name)?;
         }
     }
+    // Retired packs never keep object rows; once their file is gone the row is plain garbage.
+    index.immediate(|conn| {
+        conn.execute(
+            "DELETE FROM packs WHERE state = 2 \
+             AND NOT EXISTS (SELECT 1 FROM objects WHERE objects.pack = packs.pack)",
+            [],
+        )?;
+        Ok(())
+    })?;
     Ok(())
 }
 
-fn recover_tmp(packs_dir: &Path, name: &str) -> Result<(), CacheError> {
+fn recover_tmp(index: &Index, packs_dir: &Path, name: &str) -> Result<(), CacheError> {
     let path = packs_dir.join(name);
     let file = match OpenOptions::new().read(true).write(true).open(&path) {
         Ok(file) => file,
@@ -37,13 +46,34 @@ fn recover_tmp(packs_dir: &Path, name: &str) -> Result<(), CacheError> {
         Err(error) => return Err(error.into()),
     };
     match file.try_lock() {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&path);
-            Ok(())
-        }
-        Err(TryLockError::WouldBlock) => Ok(()),
-        Err(TryLockError::Error(error)) => Err(error.into()),
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Error(error)) => return Err(error.into()),
     }
+    let stem = name.strip_suffix(".pack.tmp").unwrap_or(name);
+    let has_row: Option<i64> = {
+        let conn = index.conn();
+        conn.query_row(
+            "SELECT 1 FROM packs WHERE name = ?1 AND state != 2",
+            params![stem],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    if has_row.is_some() {
+        // The rename to `.pack` survived or its directory entry was lost while the row
+        // committed: adopt the temp file under its real name rather than unlinking it.
+        let final_path = packs_dir.join(format!("{stem}.pack"));
+        if !final_path.exists() {
+            std::fs::rename(&path, &final_path)?;
+            sync_dir(packs_dir)?;
+            drop(file);
+            recover_pack(index, packs_dir, &format!("{stem}.pack"))?;
+        }
+    } else {
+        crate::cache::remove_file_synced(packs_dir, &path)?;
+    }
+    Ok(())
 }
 
 struct PackRow {
@@ -85,11 +115,19 @@ fn recover_pack(index: &Index, packs_dir: &Path, name: &str) -> Result<(), Cache
         .optional()?
     };
     let Some(row) = row else {
-        let _ = std::fs::remove_file(&path);
+        crate::cache::remove_file_synced(packs_dir, &path)?;
         return Ok(());
     };
     if row.state == 2 {
-        let _ = std::fs::remove_file(&path);
+        crate::cache::remove_file_synced(packs_dir, &path)?;
+        index.immediate(|conn| {
+            conn.execute(
+                "DELETE FROM packs WHERE pack = ?1 AND state = 2 \
+                 AND NOT EXISTS (SELECT 1 FROM objects WHERE objects.pack = packs.pack)",
+                params![row.pack],
+            )?;
+            Ok(())
+        })?;
         return Ok(());
     }
     let file_len = i64::try_from(file.metadata()?.len())

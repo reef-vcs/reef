@@ -32,12 +32,19 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
         let mut target = Connection::open(&dest_index)?;
         let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
         backup.run_to_completion(256, Duration::ZERO, None)?;
+        drop(backup);
+        target.execute_batch(
+            "UPDATE objects SET on_store = 0; \
+             DELETE FROM packs WHERE state = 2 \
+             AND NOT EXISTS (SELECT 1 FROM objects WHERE objects.pack = packs.pack);",
+        )?;
     }
     hook::hit(HookPoint::BackupAfterIndexCopy);
 
     let pack_rows: Vec<(String, i64)> = {
         let conn = Connection::open(&dest_index)?;
-        let mut statement = conn.prepare("SELECT name, length FROM packs ORDER BY pack")?;
+        let mut statement =
+            conn.prepare("SELECT name, length FROM packs WHERE state != 2 ORDER BY pack")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut rows_out = Vec::new();
         for row in rows {
@@ -52,7 +59,15 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
             .map_err(|_| CacheError::Corrupt("a pack length is negative".to_owned()))?;
         let source_path = cache.dir.join("packs").join(format!("{name}.pack"));
         let target_path = dest.join("packs").join(format!("{name}.pack"));
-        let source = std::fs::File::open(&source_path)?;
+        let source = match std::fs::File::open(&source_path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CacheError::Busy(format!(
+                    "pack {name} was retired while the backup was running; run the backup again"
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut limited = source.take(length);
         let mut target = std::fs::File::create(&target_path)?;
         let copied = std::io::copy(&mut limited, &mut target)?;

@@ -1,7 +1,8 @@
 //! The SQLite object index (ADR 0128 decision 8): packs, objects, `file_sizes`, `git_map` and
 //! `git_claims`.
 
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -57,27 +58,54 @@ CREATE TABLE git_claims (
 /// One connection to `index.sqlite3`, shared under a mutex.
 #[derive(Debug)]
 pub(crate) struct Index {
+    path: PathBuf,
     conn: Mutex<Connection>,
 }
 
 impl Index {
-    /// Creates a new index database in `dir` with ADR 0128 decision 8's pragmas and schema.
-    pub(crate) fn create(dir: &Path) -> Result<Index, CacheError> {
-        let path = dir.join("index.sqlite3");
-        let conn = Connection::open(&path)?;
+    /// Creates a new index database at `path` with ADR 0128 decision 8's pragmas and schema.
+    pub(crate) fn create_at(path: &Path) -> Result<Index, CacheError> {
+        let conn = Connection::open(path)?;
         configure(&conn)?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", USER_VERSION)?;
-        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        if let Err(error) = conn.execute_batch(SCHEMA) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(error.into());
+        }
+        conn.execute_batch("COMMIT")?;
         Ok(Index {
+            path: path.to_path_buf(),
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Checkpoints the WAL into the main file, closes the connection and syncs the file, so it
+    /// can be renamed into place atomically.
+    pub(crate) fn finish(self) -> Result<(), CacheError> {
+        let Index { path, conn } = self;
+        let conn = conn
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        drop(conn);
+        if path.exists() {
+            File::open(&path)?.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Opens an existing index database in `dir`.
     pub(crate) fn open(dir: &Path) -> Result<Index, CacheError> {
         let path = dir.join("index.sqlite3");
+        if !path.exists() {
+            return Err(CacheError::MissingIndex(format!(
+                "{} is missing; rebuild it with ObjectCache::rebuild_index",
+                path.display()
+            )));
+        }
         let conn = Connection::open(&path)?;
         configure(&conn)?;
         let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
@@ -88,6 +116,7 @@ impl Index {
             )));
         }
         Ok(Index {
+            path,
             conn: Mutex::new(conn),
         })
     }

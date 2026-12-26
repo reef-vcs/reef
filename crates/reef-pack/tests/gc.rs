@@ -21,10 +21,23 @@ use reef_pack::testing::{self, CrashPoint, HookPoint};
 /// the tests in this binary run on threads of one process, so they take turns here.
 static TEST_STATE: Mutex<()> = Mutex::new(());
 
-fn serial() -> MutexGuard<'static, ()> {
-    TEST_STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+struct Serial {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        testing::set_handler(None);
+        testing::set_now_ms(None);
+    }
+}
+
+fn serial() -> Serial {
+    Serial {
+        _guard: TEST_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    }
 }
 
 fn fresh_cache() -> (tempfile::TempDir, Arc<ObjectCache>) {
@@ -124,7 +137,9 @@ fn concurrent_inserts_and_refreshes_survive() {
         testing::set_handler(None);
         assert!(handled.load(Ordering::SeqCst));
         assert!(
-            cache.stat(&y_id).unwrap().is_none(),
+            !common::object_rows(dir.path())
+                .iter()
+                .any(|row| row.0 == y_id.as_bytes().as_slice()),
             "GC should have removed the old row before the flush"
         );
         testing::set_now_ms(Some(2_000));

@@ -1,14 +1,14 @@
 //! Compaction of under-full sealed packs (ADR 0128 decision 10).
 
 use std::fs::OpenOptions;
-use std::io::{Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::FileExt as _;
 
 use reef_objects::{ObjectId, kind_of};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
-use crate::cache::{CacheError, ObjectCache};
+use crate::cache::{ActivePack, CacheError, ObjectCache, remove_file_synced};
 use crate::hook::{self, HookPoint};
-use crate::pack::{self, RecordReadError};
+use crate::pack::{self, PACK_SEAL_BYTES, RecordReadError};
 
 #[derive(Clone)]
 struct LiveRow {
@@ -17,8 +17,40 @@ struct LiveRow {
     stored: i64,
 }
 
+/// Restores `PRAGMA synchronous = NORMAL` on every exit, even an early return.
+struct FullSync<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> FullSync<'a> {
+    fn start(conn: &'a Connection) -> Result<Self, CacheError> {
+        conn.execute_batch("PRAGMA synchronous = FULL")?;
+        Ok(FullSync { conn, active: true })
+    }
+
+    fn finish(mut self) {
+        self.active = false;
+        let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL");
+    }
+}
+
+impl Drop for FullSync<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL");
+        }
+    }
+}
+
+fn restore_active_length(active: &mut ActivePack, length: i64) {
+    let _ = active.file.set_len(u64::try_from(length).unwrap_or(0));
+    let _ = active.file.sync_data();
+}
+
 pub(crate) fn compact(cache: &ObjectCache) -> Result<u32, CacheError> {
-    crate::recover::run(&cache.index, &cache.dir.join("packs"))?;
+    let packs_dir = cache.dir.join("packs");
+    crate::recover::run(&cache.index, &packs_dir)?;
     let mut compacted = 0u32;
     loop {
         let candidates: Vec<(i64, String)> = {
@@ -35,7 +67,7 @@ pub(crate) fn compact(cache: &ObjectCache) -> Result<u32, CacheError> {
         };
         let mut progressed = false;
         for (pack_id, name) in candidates {
-            if compact_one(cache, pack_id, &name)? {
+            if compact_one(cache, &packs_dir, pack_id, &name)? {
                 compacted = compacted.saturating_add(1);
                 progressed = true;
                 break;
@@ -52,8 +84,13 @@ pub(crate) fn compact(cache: &ObjectCache) -> Result<u32, CacheError> {
     clippy::too_many_lines,
     reason = "one compaction sequence: lock, copy, sync, one full-sync transaction, unlink"
 )]
-fn compact_one(cache: &ObjectCache, pack_id: i64, name: &str) -> Result<bool, CacheError> {
-    let old_path = cache.dir.join("packs").join(format!("{name}.pack"));
+fn compact_one(
+    cache: &ObjectCache,
+    packs_dir: &std::path::Path,
+    pack_id: i64,
+    name: &str,
+) -> Result<bool, CacheError> {
+    let old_path = packs_dir.join(format!("{name}.pack"));
     let mut old_file = match OpenOptions::new().read(true).write(true).open(&old_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -115,7 +152,7 @@ fn compact_one(cache: &ObjectCache, pack_id: i64, name: &str) -> Result<bool, Ca
     }
 
     if copies.is_empty() {
-        return retire_empty(cache, pack_id, &corrupt, &old_path);
+        return retire_empty(cache, packs_dir, pack_id, &corrupt, &old_path);
     }
 
     let mut writer = cache
@@ -127,22 +164,40 @@ fn compact_one(cache: &ObjectCache, pack_id: i64, name: &str) -> Result<bool, Ca
         return Err(CacheError::Corrupt("no active pack".to_owned()));
     };
     let base_length = active.length;
-    active.file.seek(SeekFrom::End(0))?;
     let mut copied_bytes = 0i64;
     let mut new_rows: Vec<(LiveRow, i64, i64)> = Vec::with_capacity(copies.len());
-    for (row, record, new_stored) in &copies {
-        let new_offset = base_length.saturating_add(copied_bytes);
-        active.file.write_all(record)?;
-        copied_bytes = copied_bytes.saturating_add(*new_stored);
-        new_rows.push((row.clone(), new_offset, *new_stored));
+    let copy_result = (|| -> Result<(), CacheError> {
+        for (row, record, new_stored) in &copies {
+            let new_offset = base_length.saturating_add(copied_bytes);
+            let at = u64::try_from(new_offset)
+                .map_err(|_| CacheError::Corrupt("negative object offset".to_owned()))?;
+            active.file.write_all_at(record, at)?;
+            copied_bytes = copied_bytes.saturating_add(*new_stored);
+            new_rows.push((row.clone(), new_offset, *new_stored));
+        }
+        active.file.sync_data()?;
+        Ok(())
+    })();
+    if let Err(error) = copy_result {
+        restore_active_length(active, base_length);
+        return Err(error);
     }
-    active.file.sync_data()?;
     hook::hit(HookPoint::CompactionCopied);
 
     let active_pack_id = active.pack_id;
     let conn = cache.index.conn();
-    conn.execute_batch("PRAGMA synchronous = FULL")?;
-    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let full_sync = match FullSync::start(&conn) {
+        Ok(guard) => guard,
+        Err(error) => {
+            restore_active_length(active, base_length);
+            return Err(error);
+        }
+    };
+    if let Err(error) = conn.execute_batch("BEGIN IMMEDIATE") {
+        drop(full_sync);
+        restore_active_length(active, base_length);
+        return Err(error.into());
+    }
     let body = (|| -> Result<(i64, i64), CacheError> {
         let mut moved_live = 0i64;
         for (old, new_offset, new_stored) in &new_rows {
@@ -184,42 +239,48 @@ fn compact_one(cache: &ObjectCache, pack_id: i64, name: &str) -> Result<bool, Ca
         Ok(values) => {
             if let Err(error) = conn.execute_batch("COMMIT") {
                 let _ = conn.execute_batch("ROLLBACK");
-                let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
-                let _ = active.file.set_len(u64::try_from(base_length).unwrap_or(0));
-                let _ = active.file.sync_data();
+                drop(full_sync);
+                restore_active_length(active, base_length);
                 return Err(error.into());
             }
             hook::hit(HookPoint::CompactionAfterCommit);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+            full_sync.finish();
             values
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK");
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
-            let _ = active.file.set_len(u64::try_from(base_length).unwrap_or(0));
-            let _ = active.file.sync_data();
+            drop(full_sync);
+            restore_active_length(active, base_length);
             return Err(error);
         }
     };
     drop(conn);
     active.length = values.0;
     active.live = active.live.saturating_add(values.1);
+    let needs_seal = active.length >= PACK_SEAL_BYTES;
+    if needs_seal {
+        cache.seal_active(&mut writer)?;
+    }
     drop(writer);
     hook::hit(HookPoint::CompactionBeforeUnlink);
-    let _ = std::fs::remove_file(&old_path);
+    remove_file_synced(packs_dir, &old_path)?;
     Ok(true)
 }
 
 fn retire_empty(
     cache: &ObjectCache,
+    packs_dir: &std::path::Path,
     pack_id: i64,
     corrupt: &[LiveRow],
     old_path: &std::path::Path,
 ) -> Result<bool, CacheError> {
     let conn = cache.index.conn();
-    conn.execute_batch("PRAGMA synchronous = FULL")?;
-    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let full_sync = FullSync::start(&conn)?;
+    if let Err(error) = conn.execute_batch("BEGIN IMMEDIATE") {
+        drop(full_sync);
+        return Err(error.into());
+    }
     let body = (|| -> Result<(), CacheError> {
         for old in corrupt {
             conn.execute(
@@ -238,21 +299,21 @@ fn retire_empty(
         Ok(()) => {
             if let Err(error) = conn.execute_batch("COMMIT") {
                 let _ = conn.execute_batch("ROLLBACK");
-                let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+                drop(full_sync);
                 return Err(error.into());
             }
             hook::hit(HookPoint::CompactionAfterCommit);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+            full_sync.finish();
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK");
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+            drop(full_sync);
             return Err(error);
         }
     }
     drop(conn);
     hook::hit(HookPoint::CompactionBeforeUnlink);
-    let _ = std::fs::remove_file(old_path);
+    remove_file_synced(packs_dir, old_path)?;
     Ok(true)
 }

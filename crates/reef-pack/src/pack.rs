@@ -243,6 +243,11 @@ pub(crate) fn read_record_from(
             "a record is shorter than its header".to_owned(),
         ));
     }
+    if stored > MAX_OBJECT.saturating_add(RECORD_HEADER_LEN) {
+        return Err(RecordReadError::Corrupt(
+            "a record's stored length exceeds the object limit".to_owned(),
+        ));
+    }
     file.seek(SeekFrom::Start(offset))
         .map_err(RecordReadError::Io)?;
     let mut bytes = vec![0u8; stored];

@@ -1,16 +1,17 @@
 //! Rebuilding the SQLite index from the packs (ADR 0128 decision 8).
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::path::Path;
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
 
 use reef_objects::git::{self, GitEntry, GitHash};
 use reef_objects::object::{EntryValue, Object};
 use reef_objects::{Kind, ObjectId, decode, kind_of};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::cache::{CacheError, now_ms};
+use crate::cache::{CacheError, now_ms, sync_dir};
 use crate::gitmap::MapKind;
 use crate::index::Index;
 use crate::pack::{self, PACK_HEADER_LEN, RECORD_HEADER_LEN};
@@ -18,23 +19,120 @@ use crate::pack::{self, PACK_HEADER_LEN, RECORD_HEADER_LEN};
 /// What one [`crate::ObjectCache::rebuild_index`] call rebuilt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RebuildStats {
-    /// Valid packs whose records were scanned.
+    /// Packs whose records the rebuilt index covers (a damaged pack counts through the salvage
+    /// pack that holds its intact records).
     pub packs: u64,
     /// Object rows rebuilt from those packs.
     pub objects: u64,
-    /// Bytes of valid record prefixes covered by the rebuilt index.
+    /// Bytes of valid records covered by the rebuilt index.
     pub bytes: u64,
 }
 
+struct DamagedPack {
+    original: PathBuf,
+}
+
+struct ScannedRecord {
+    id: ObjectId,
+    kind: Kind,
+    raw_len: u32,
+    raw: Vec<u8>,
+    offset: i64,
+    stored: i64,
+}
+
+fn remove_sqlite_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+fn reject_bad_rebuild_stage(packs_dir: &Path, temp: &Path, created_salvage: &[PathBuf]) {
+    for path in created_salvage {
+        let _ = std::fs::remove_file(path);
+    }
+    if !created_salvage.is_empty() {
+        let _ = sync_dir(packs_dir);
+    }
+    remove_sqlite_files(temp);
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one atomic rebuild sequence: lock, scan, verify, swap, quarantine"
+)]
 pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
+    let format = std::fs::read(dir.join("format"))?;
+    if format != b"1\n" {
+        return Err(CacheError::UnsupportedFormat(format!(
+            "format is {:?}, not \"1\\n\"",
+            String::from_utf8_lossy(&format)
+        )));
+    }
     let packs_dir = dir.join("packs");
     std::fs::create_dir_all(&packs_dir)?;
-    let format_path = dir.join("format");
-    if !format_path.exists() {
-        std::fs::write(&format_path, b"1\n")?;
+
+    // Exclusive lock on `format`: no live ObjectCache instance (which holds it shared for its
+    // life) may exist while the index file is replaced (N2).
+    let format_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("format"))?;
+    match format_lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(CacheError::Busy(format!(
+                "another cache instance holds {}; close all instances before rebuilding its index",
+                dir.display()
+            )));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
+
+    let mut entries: Vec<String> = std::fs::read_dir(&packs_dir)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, std::io::Error>>()?;
+    entries.sort();
+    let mut pack_names: Vec<String> = Vec::new();
+    let mut locked_packs: HashMap<String, File> = HashMap::new();
+    let mut tmp_locks: Vec<File> = Vec::new();
+    for name in &entries {
+        let is_pack = name.strip_suffix(".pack").is_some();
+        let is_tmp = name.strip_suffix(".pack.tmp").is_some();
+        if !is_pack && !is_tmp {
+            continue;
+        }
+        let path = packs_dir.join(name);
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(CacheError::Busy(format!(
+                    "pack {name} is held by another live instance; close all instances before rebuilding the index"
+                )));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        if is_pack {
+            pack_names.push(name.clone());
+            locked_packs.insert(name.clone(), file);
+        } else {
+            tmp_locks.push(file);
+        }
+    }
+
+    let old_index_path = dir.join("index.sqlite3");
+    let old_index_exists = old_index_path.exists();
     let mut old_git_map: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::new();
-    if let Ok(conn) = Connection::open(dir.join("index.sqlite3"))
+    if old_index_exists
+        && let Ok(conn) = Connection::open(&old_index_path)
         && let Ok(mut statement) = conn.prepare("SELECT kind, git_id, reef_id FROM git_map")
         && let Ok(rows) = statement.query_map([], |row| {
             Ok((
@@ -48,27 +146,41 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
             old_git_map.push(row);
         }
     }
-    for suffix in ["index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"] {
-        let _ = std::fs::remove_file(dir.join(suffix));
-    }
-    let index = Index::create(dir)?;
+
+    let temp = dir.join("index.sqlite3.rebuild");
+    remove_sqlite_files(&temp);
+    let index = match Index::create_at(&temp) {
+        Ok(index) => index,
+        Err(error) => {
+            remove_sqlite_files(&temp);
+            return Err(error);
+        }
+    };
     let now = now_ms();
-    let mut names: Vec<String> = std::fs::read_dir(&packs_dir)?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<Vec<_>, std::io::Error>>()?
-        .into_iter()
-        .filter(|name| name.strip_suffix(".pack").is_some())
-        .collect();
-    names.sort();
     let mut stats = RebuildStats {
         packs: 0,
         objects: 0,
         bytes: 0,
     };
     let mut present: HashSet<ObjectId> = HashSet::new();
-    index.immediate(|conn| {
-        for name in &names {
-            scan_pack(conn, &packs_dir, name, now, &mut stats, &mut present)?;
+    let mut damaged: Vec<DamagedPack> = Vec::new();
+    let mut created_salvage: Vec<PathBuf> = Vec::new();
+    let scanned = index.immediate(|conn| {
+        for name in &pack_names {
+            let Some(file) = locked_packs.get_mut(name) else {
+                continue;
+            };
+            scan_pack(
+                conn,
+                &packs_dir,
+                name,
+                file,
+                now,
+                &mut stats,
+                &mut present,
+                &mut damaged,
+                &mut created_salvage,
+            )?;
         }
         for (kind, git_id, reef_id) in &old_git_map {
             if let Ok(reef) = ObjectId::from_bytes(reef_id)
@@ -82,8 +194,114 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         }
         rebuild_checked_pairings(conn, &packs_dir, &present)?;
         Ok(())
-    })?;
+    });
+    if let Err(error) = scanned {
+        reject_bad_rebuild_stage(&packs_dir, &temp, &created_salvage);
+        return Err(error);
+    }
+    if let Err(error) = index.finish() {
+        reject_bad_rebuild_stage(&packs_dir, &temp, &created_salvage);
+        return Err(error);
+    }
+    remove_sqlite_files_sidecars_only(&temp);
+
+    // Old index's WAL must be folded in and removed before its main file is replaced.
+    if old_index_exists {
+        if let Ok(conn) = Connection::open(&old_index_path) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = old_index_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
+        sync_dir(dir)?;
+    }
+
+    let mut aliases: Vec<PathBuf> = Vec::new();
+    for pack in &damaged {
+        match quarantine_pack(&packs_dir, &pack.original, old_index_exists) {
+            Ok(alias) => {
+                if let Some(alias) = alias {
+                    aliases.push(alias);
+                }
+            }
+            Err(error) => {
+                for alias in &aliases {
+                    let _ = std::fs::remove_file(alias);
+                }
+                let _ = sync_dir(&packs_dir);
+                reject_bad_rebuild_stage(&packs_dir, &temp, &created_salvage);
+                return Err(error);
+            }
+        }
+    }
+
+    if let Err(error) = std::fs::rename(&temp, &old_index_path) {
+        for alias in &aliases {
+            let _ = std::fs::remove_file(alias);
+        }
+        let _ = sync_dir(&packs_dir);
+        reject_bad_rebuild_stage(&packs_dir, &temp, &created_salvage);
+        return Err(error.into());
+    }
+    sync_dir(dir)?;
+    for alias in &aliases {
+        let _ = std::fs::remove_file(alias);
+    }
+    if !aliases.is_empty() {
+        sync_dir(&packs_dir)?;
+    }
+    drop(tmp_locks);
+    drop(locked_packs);
+    drop(format_lock);
     Ok(stats)
+}
+
+fn remove_sqlite_files_sidecars_only(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+fn quarantine_pack(
+    packs_dir: &Path,
+    original: &Path,
+    alias_for_old_index: bool,
+) -> Result<Option<PathBuf>, CacheError> {
+    let file_name = original
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file_name.strip_suffix(".pack").unwrap_or(&file_name);
+    let mut counter = 0u32;
+    let quarantine = loop {
+        let name = if counter == 0 {
+            format!("{stem}.pack.damaged")
+        } else {
+            format!("{stem}.pack.damaged.{counter}")
+        };
+        let candidate = packs_dir.join(&name);
+        if !candidate.exists() {
+            break candidate;
+        }
+        counter = counter.saturating_add(1);
+    };
+    std::fs::rename(original, &quarantine)?;
+    sync_dir(packs_dir)?;
+    if !alias_for_old_index {
+        return Ok(None);
+    }
+    // Keep the old index's pack name readable until the new index replaces it.
+    if let Err(error) = std::fs::hard_link(&quarantine, original) {
+        let _ = std::fs::rename(&quarantine, original);
+        let _ = sync_dir(packs_dir);
+        return Err(error.into());
+    }
+    sync_dir(packs_dir)?;
+    Ok(Some(original.to_path_buf()))
 }
 
 fn rebuild_checked_pairings(
@@ -317,123 +535,243 @@ impl GitResolver<'_> {
     }
 }
 
-fn scan_pack(
-    conn: &Connection,
-    packs_dir: &Path,
-    name: &str,
-    now: i64,
-    stats: &mut RebuildStats,
-    present: &mut HashSet<ObjectId>,
-) -> Result<(), CacheError> {
-    let Some(stem) = name.strip_suffix(".pack") else {
-        return Ok(());
-    };
-    let path = packs_dir.join(name);
-    let mut file = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let file_len = i64::try_from(file.metadata()?.len())
-        .map_err(|_| CacheError::Corrupt("a pack exceeds i64 bytes".to_owned()))?;
-    if file_len < i64::try_from(PACK_HEADER_LEN).unwrap_or(32) {
-        return Ok(());
+fn read_records_prefix(
+    file: &mut File,
+    file_len: i64,
+) -> Result<(Vec<ScannedRecord>, i64, bool), CacheError> {
+    let start = i64::try_from(PACK_HEADER_LEN).unwrap_or(32);
+    let mut pos = start;
+    let mut records = Vec::new();
+    if file_len < start {
+        return Ok((records, start, false));
     }
-    let mut header = [0u8; PACK_HEADER_LEN];
-    file.read_exact(&mut header)?;
-    let Ok(header_id) = pack::parse_pack_header(&header) else {
-        return Ok(());
-    };
-    if pack::pack_name(&header_id) != stem {
-        return Ok(());
-    }
-    conn.execute(
-        "INSERT INTO packs (name, state, length, live) VALUES (?1, 1, ?2, 0)",
-        params![stem, i64::try_from(PACK_HEADER_LEN).unwrap_or(32)],
-    )?;
-    let pack_id = conn.last_insert_rowid();
-    let mut pos = i64::try_from(PACK_HEADER_LEN).unwrap_or(32);
-    let mut live = 0i64;
     while pos < file_len {
         let remaining = file_len - pos;
         if remaining < i64::try_from(RECORD_HEADER_LEN).unwrap_or(48) {
-            break;
+            return Ok((records, pos, false));
         }
         file.seek(SeekFrom::Start(u64::try_from(pos).unwrap_or(0)))?;
         let mut header_bytes = [0u8; RECORD_HEADER_LEN];
         if file.read_exact(&mut header_bytes).is_err() {
-            break;
+            return Ok((records, pos, false));
         }
         let Ok(record_header) = pack::parse_record_header(&header_bytes) else {
-            break;
+            return Ok((records, pos, false));
         };
         let record_len = i64::try_from(RECORD_HEADER_LEN)
             .unwrap_or(48)
             .saturating_add(i64::from(record_header.stored_len));
         if record_len > remaining {
-            break;
+            return Ok((records, pos, false));
         }
-        let Ok(stored_len) = usize::try_from(record_header.stored_len) else {
-            break;
-        };
+        let stored_len = usize::try_from(record_header.stored_len).unwrap_or(usize::MAX);
         let mut payload = vec![0u8; stored_len];
         if file.read_exact(&mut payload).is_err() {
-            break;
+            return Ok((records, pos, false));
         }
         let Ok(raw) = pack::decode_record(&record_header, &payload, &record_header.id) else {
-            break;
+            return Ok((records, pos, false));
         };
         let Ok(kind) = kind_of(&raw) else {
-            break;
+            return Ok((records, pos, false));
         };
-        let changed = conn.execute(
-            "INSERT OR IGNORE INTO objects \
-             (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-            params![
-                record_header.id.as_bytes().as_slice(),
-                i64::from(kind.byte()),
-                pack_id,
-                pos,
-                record_len,
-                i64::from(record_header.raw_len),
-                now
-            ],
-        )?;
-        if changed == 1 {
-            live = live.saturating_add(record_len);
-            stats.objects = stats.objects.saturating_add(1);
-            present.insert(record_header.id);
-            apply_rebuilt_metadata(conn, record_header.id, &raw)?;
-        }
+        records.push(ScannedRecord {
+            id: record_header.id,
+            kind,
+            raw_len: record_header.raw_len,
+            raw,
+            offset: pos,
+            stored: record_len,
+        });
         pos = pos.saturating_add(record_len);
     }
-    conn.execute(
-        "UPDATE packs SET length = ?1, live = ?2 WHERE pack = ?3",
-        params![pos, live, pack_id],
+    Ok((records, pos, true))
+}
+
+fn insert_scanned(
+    conn: &Connection,
+    pack_id: i64,
+    record: &ScannedRecord,
+    now: i64,
+    stats: &mut RebuildStats,
+    present: &mut HashSet<ObjectId>,
+) -> Result<i64, CacheError> {
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO objects \
+         (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+        params![
+            record.id.as_bytes().as_slice(),
+            i64::from(record.kind.byte()),
+            pack_id,
+            record.offset,
+            record.stored,
+            i64::from(record.raw_len),
+            now
+        ],
     )?;
-    stats.packs = stats.packs.saturating_add(1);
-    stats.bytes = stats.bytes.saturating_add(u64::try_from(pos).unwrap_or(0));
+    if changed == 1 {
+        stats.objects = stats.objects.saturating_add(1);
+        present.insert(record.id);
+        apply_rebuilt_metadata(conn, record.id, &record.raw)?;
+        Ok(record.stored)
+    } else {
+        Ok(0)
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one pack scan threads the rebuild accumulators and its output lists"
+)]
+fn scan_pack(
+    conn: &Connection,
+    packs_dir: &Path,
+    name: &str,
+    file: &mut File,
+    now: i64,
+    stats: &mut RebuildStats,
+    present: &mut HashSet<ObjectId>,
+    damaged: &mut Vec<DamagedPack>,
+    created_salvage: &mut Vec<PathBuf>,
+) -> Result<(), CacheError> {
+    let Some(stem) = name.strip_suffix(".pack") else {
+        return Ok(());
+    };
+    let original_path = packs_dir.join(name);
+    let file_len = i64::try_from(file.metadata()?.len())
+        .map_err(|_| CacheError::Corrupt("a pack exceeds i64 bytes".to_owned()))?;
+    let mut header_ok = false;
+    if file_len >= i64::try_from(PACK_HEADER_LEN).unwrap_or(32) {
+        file.seek(SeekFrom::Start(0))?;
+        let mut header = [0u8; PACK_HEADER_LEN];
+        if file.read_exact(&mut header).is_ok()
+            && let Ok(header_id) = pack::parse_pack_header(&header)
+        {
+            header_ok = pack::pack_name(&header_id) == stem;
+        }
+    }
+    let (records, pos, reached_end) = read_records_prefix(file, file_len)?;
+    let clean = header_ok && reached_end;
+    if clean {
+        conn.execute(
+            "INSERT INTO packs (name, state, length, live) VALUES (?1, 1, ?2, 0)",
+            params![stem, pos],
+        )?;
+        let pack_id = conn.last_insert_rowid();
+        let mut live = 0i64;
+        for record in &records {
+            live = live.saturating_add(insert_scanned(conn, pack_id, record, now, stats, present)?);
+        }
+        conn.execute(
+            "UPDATE packs SET live = ?1 WHERE pack = ?2",
+            params![live, pack_id],
+        )?;
+        stats.packs = stats.packs.saturating_add(1);
+        stats.bytes = stats.bytes.saturating_add(u64::try_from(pos).unwrap_or(0));
+        return Ok(());
+    }
+
+    // The header or a record tail is damaged: salvage every intact record into a fresh pack,
+    // then quarantine the original file under a name recovery never touches.
+    if !records.is_empty() {
+        let (new_name, final_path, offset, rows) = write_salvage_pack(packs_dir, &records)?;
+        created_salvage.push(final_path);
+        conn.execute(
+            "INSERT INTO packs (name, state, length, live) VALUES (?1, 1, ?2, 0)",
+            params![new_name, offset],
+        )?;
+        let pack_id = conn.last_insert_rowid();
+        let mut live = 0i64;
+        for record in &rows {
+            live = live.saturating_add(insert_scanned(conn, pack_id, record, now, stats, present)?);
+        }
+        conn.execute(
+            "UPDATE packs SET live = ?1 WHERE pack = ?2",
+            params![live, pack_id],
+        )?;
+        stats.packs = stats.packs.saturating_add(1);
+        stats.bytes = stats
+            .bytes
+            .saturating_add(u64::try_from(offset).unwrap_or(0));
+    }
+    damaged.push(DamagedPack {
+        original: original_path,
+    });
     Ok(())
+}
+
+fn write_salvage_pack(
+    packs_dir: &Path,
+    records: &[ScannedRecord],
+) -> Result<(String, PathBuf, i64, Vec<ScannedRecord>), CacheError> {
+    loop {
+        let new_id = pack::random_pack_id();
+        let new_name = pack::pack_name(&new_id);
+        let tmp_path = packs_dir.join(format!("{new_name}.pack.salvage"));
+        let final_path = packs_dir.join(format!("{new_name}.pack"));
+        if final_path.exists() {
+            continue;
+        }
+        let out = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut offset = i64::try_from(PACK_HEADER_LEN).unwrap_or(32);
+        out.write_all_at(&pack::pack_header(&new_id), 0)?;
+        let mut rows = Vec::with_capacity(records.len());
+        let mut write_error = None;
+        for record in records {
+            let encoded = match pack::encode_record(&record.id, &record.raw) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    write_error = Some(error);
+                    break;
+                }
+            };
+            let stored = i64::try_from(encoded.len())
+                .map_err(|_| CacheError::Corrupt("a record exceeds i64".to_owned()))?;
+            let at = u64::try_from(offset).unwrap_or(u64::MAX);
+            if let Err(error) = out.write_all_at(&encoded, at) {
+                write_error = Some(error.into());
+                break;
+            }
+            rows.push(ScannedRecord {
+                id: record.id,
+                kind: record.kind,
+                raw_len: record.raw_len,
+                raw: record.raw.clone(),
+                offset,
+                stored,
+            });
+            offset = offset.saturating_add(stored);
+        }
+        if let Some(error) = write_error {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        out.sync_data()?;
+        drop(out);
+        std::fs::rename(&tmp_path, &final_path)?;
+        sync_dir(packs_dir)?;
+        return Ok((new_name, final_path, offset, rows));
+    }
 }
 
 fn apply_rebuilt_metadata(conn: &Connection, id: ObjectId, raw: &[u8]) -> Result<(), CacheError> {
     let object = decode(raw)?;
     let mut content_size = None;
-    let mut tree_entries: Vec<(ObjectId, u64)> = Vec::new();
     let mut claims: Vec<(i64, Vec<u8>, ObjectId)> = Vec::new();
     match &object {
         Object::Blob(content) => {
             content_size = Some(u64::try_from(content.len()).unwrap_or(u64::MAX));
         }
         Object::ChunkList(list) => content_size = Some(list.total_size),
-        Object::Tree(tree) => {
-            for entry in &tree.entries {
-                if let EntryValue::File { id, size, .. } = &entry.value {
-                    tree_entries.push((*id, *size));
-                }
-            }
-        }
         Object::Commit(commit) if !commit.git_origin.is_empty() => {
             if let Ok(tree_git_id) = git::origin_tree(commit.git_origin) {
                 let hash_kind = match tree_git_id.len() {
@@ -459,14 +797,6 @@ fn apply_rebuilt_metadata(conn: &Connection, id: ObjectId, raw: &[u8]) -> Result
             "INSERT INTO file_sizes (id, size, source) VALUES (?1, ?2, 1) \
              ON CONFLICT(id) DO UPDATE SET size = excluded.size, source = 1",
             params![id.as_bytes().as_slice(), size],
-        )?;
-    }
-    for (file_id, size) in tree_entries {
-        let size = i64::try_from(size)
-            .map_err(|_| CacheError::Corrupt("a tree file size exceeds i64".to_owned()))?;
-        conn.execute(
-            "INSERT OR IGNORE INTO file_sizes (id, size, source) VALUES (?1, ?2, 2)",
-            params![file_id.as_bytes().as_slice(), size],
         )?;
     }
     for (kind, git_id, reef) in claims {
@@ -499,7 +829,7 @@ mod helpers {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            encoding.push(state as u8);
+            encoding.push(u8::try_from(state & 0xff).unwrap_or(0));
         }
         (ObjectId::of(&encoding), encoding)
     }
@@ -727,17 +1057,15 @@ fn init_and_open_without_an_index_refuse_and_point_to_rebuild() {
     for name in ["index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"] {
         let _ = std::fs::remove_file(dir.path().join(name));
     }
-    let init_error = match ObjectCache::init(dir.path()) {
-        Ok(_) => panic!("init must refuse while packs exist without an index"),
-        Err(error) => error,
+    let Err(init_error) = ObjectCache::init(dir.path()) else {
+        panic!("init must refuse while packs exist without an index");
     };
     assert!(
         init_error.to_string().contains("rebuild"),
         "init's error must point at rebuild: {init_error}"
     );
-    let open_error = match ObjectCache::open(dir.path()) {
-        Ok(_) => panic!("open must refuse while the index is missing"),
-        Err(error) => error,
+    let Err(open_error) = ObjectCache::open(dir.path()) else {
+        panic!("open must refuse while the index is missing");
     };
     assert!(
         open_error.to_string().contains("rebuild"),

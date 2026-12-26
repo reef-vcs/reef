@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -47,6 +48,12 @@ pub enum CacheError {
     /// A caller supplied an invalid argument.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    /// The directory or one of its packs is in use by another operation.
+    #[error("cache busy: {0}")]
+    Busy(String),
+    /// The index is missing while the cache directory exists; it must be rebuilt from the packs.
+    #[error("the index is missing: {0}")]
+    MissingIndex(String),
     /// The cache's state or bytes are corrupt.
     #[error("corrupt cache: {0}")]
     Corrupt(String),
@@ -61,6 +68,7 @@ impl Classify for CacheError {
             CacheError::Io(_) => ErrorKind::Io,
             CacheError::Format(_) | CacheError::InvalidArgument(_) => ErrorKind::InvalidArgument,
             CacheError::UnsupportedFormat(_) => ErrorKind::Unsupported,
+            CacheError::Busy(_) | CacheError::MissingIndex(_) => ErrorKind::Conflict,
             CacheError::Sqlite(_) | CacheError::Corrupt(_) => ErrorKind::Internal,
         }
     }
@@ -106,6 +114,9 @@ pub(crate) fn now_ms() -> i64 {
 struct PendingEntry {
     encoding: Arc<[u8]>,
     on_store: bool,
+    kind: Kind,
+    raw_len: u32,
+    added_at_ms: i64,
 }
 
 #[derive(Clone)]
@@ -168,6 +179,92 @@ pub struct ObjectCache {
     pub(crate) index: Index,
     pub(crate) writer: Mutex<WriterState>,
     pending: RwLock<HashMap<ObjectId, PendingEntry>>,
+    // A shared lock on `format` held for this instance's life; `rebuild_index` takes it
+    // exclusively so it never replaces the index under a live instance.
+    _instance_lock: File,
+}
+
+/// Syncs a directory so a rename or unlink in it survives power loss (N1).
+pub(crate) fn sync_dir(path: &Path) -> Result<(), CacheError> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+/// Unlinks `path` and syncs its directory so the unlink survives power loss.
+pub(crate) fn remove_file_synced(dir: &Path, path: &Path) -> Result<(), CacheError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => sync_dir(dir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn ensure_format(dir: &Path) -> Result<(), CacheError> {
+    let format_path = dir.join("format");
+    match std::fs::read(&format_path) {
+        Ok(bytes) => {
+            if bytes != FORMAT {
+                return Err(CacheError::UnsupportedFormat(format!(
+                    "format is {:?}, not \"1\\n\"",
+                    String::from_utf8_lossy(&bytes)
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let tmp = dir.join(format!(
+                "format.tmp.{}",
+                pack::pack_name(&pack::random_pack_id())
+            ));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(FORMAT)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &format_path)?;
+            sync_dir(dir)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn has_pack_entries(packs_dir: &Path) -> Result<bool, CacheError> {
+    if !packs_dir.exists() {
+        return Ok(false);
+    }
+    Ok(std::fs::read_dir(packs_dir)?.next().is_some())
+}
+
+fn remove_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+fn remove_index_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    remove_sidecars(path);
+}
+
+fn acquire_instance_lock(dir: &Path) -> Result<File, CacheError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("format"))?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(CacheError::Busy(format!(
+            "{} is being rebuilt by another process; retry when it finishes",
+            dir.display()
+        ))),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 fn lock_writer(writer: &Mutex<WriterState>) -> MutexGuard<'_, WriterState> {
@@ -194,39 +291,63 @@ fn write_pending(
 
 impl ObjectCache {
     /// Creates the cache directory's `format`, `packs/` and `index.sqlite3` (or opens them if
-    /// they exist) and recovers any dead packs.
+    /// they exist) and recovers any dead packs. A directory that already holds packs but no
+    /// index is refused: the index must be rebuilt from the packs, never created empty.
     pub fn init(dir: &Path) -> Result<Self, CacheError> {
         std::fs::create_dir_all(dir.join("packs"))?;
-        let format_path = dir.join("format");
-        match std::fs::read(&format_path) {
-            Ok(bytes) => {
-                if bytes != FORMAT {
-                    return Err(CacheError::UnsupportedFormat(format!(
-                        "format is {:?}, not \"1\\n\"",
-                        String::from_utf8_lossy(&bytes)
-                    )));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                std::fs::write(&format_path, FORMAT)?;
-            }
-            Err(error) => return Err(error.into()),
+        sync_dir(dir)?;
+        sync_dir(&dir.join("packs"))?;
+        ensure_format(dir)?;
+        if dir.join("index.sqlite3").exists() {
+            return Self::open(dir);
         }
-        let index = if dir.join("index.sqlite3").exists() {
-            Index::open(dir)?
-        } else {
-            Index::create(dir)?
+        let packs_dir = dir.join("packs");
+        let missing_index = || {
+            CacheError::MissingIndex(format!(
+                "{} has packs but no index.sqlite3; rebuild it with ObjectCache::rebuild_index",
+                dir.display()
+            ))
         };
-        recover::run(&index, &dir.join("packs"))?;
-        Ok(ObjectCache {
-            dir: dir.to_path_buf(),
-            index,
-            writer: Mutex::new(WriterState::new()),
-            pending: RwLock::new(HashMap::new()),
-        })
+        if has_pack_entries(&packs_dir)? {
+            return Err(missing_index());
+        }
+        let format_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("format"))?;
+        match format_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(CacheError::Busy(format!(
+                    "{} is being initialized by another process",
+                    dir.display()
+                )));
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        if dir.join("index.sqlite3").exists() {
+            drop(format_file);
+            return Self::open(dir);
+        }
+        if has_pack_entries(&packs_dir)? {
+            return Err(missing_index());
+        }
+        let temp = dir.join("index.sqlite3.init");
+        remove_index_files(&temp);
+        let created = Index::create_at(&temp).and_then(Index::finish);
+        if let Err(error) = created {
+            remove_index_files(&temp);
+            return Err(error);
+        }
+        remove_sidecars(&temp);
+        std::fs::rename(&temp, dir.join("index.sqlite3"))?;
+        sync_dir(dir)?;
+        drop(format_file);
+        Self::open(dir)
     }
 
-    /// Opens an existing cache and recovers only packs whose lock it can take.
+    /// Opens an existing cache and recovers only packs whose lock it can take. A missing index
+    /// is an error that points at `rebuild_index`.
     pub fn open(dir: &Path) -> Result<Self, CacheError> {
         let format = std::fs::read(dir.join("format"))?;
         if format != FORMAT {
@@ -235,6 +356,7 @@ impl ObjectCache {
                 String::from_utf8_lossy(&format)
             )));
         }
+        let instance_lock = acquire_instance_lock(dir)?;
         let index = Index::open(dir)?;
         recover::run(&index, &dir.join("packs"))?;
         Ok(ObjectCache {
@@ -242,6 +364,7 @@ impl ObjectCache {
             index,
             writer: Mutex::new(WriterState::new()),
             pending: RwLock::new(HashMap::new()),
+            _instance_lock: instance_lock,
         })
     }
 
@@ -266,6 +389,9 @@ impl ObjectCache {
     ) -> Result<ObjectId, CacheError> {
         let id = ObjectId::of(encoding);
         let prepared = prepare(id, encoding, on_store, local_tree)?;
+        let kind = prepared.kind;
+        let raw_len = prepared.raw_len;
+        let added_at_ms = now_ms();
         let encoding_arc: Arc<[u8]> = Arc::from(encoding);
         let mut writer = lock_writer(&self.writer);
         {
@@ -288,6 +414,9 @@ impl ObjectCache {
                     PendingEntry {
                         encoding: encoding_arc,
                         on_store,
+                        kind,
+                        raw_len,
+                        added_at_ms,
                     },
                 );
                 writer.refreshes.push(Refresh { prepared });
@@ -304,6 +433,9 @@ impl ObjectCache {
             PendingEntry {
                 encoding: encoding_arc,
                 on_store,
+                kind,
+                raw_len,
+                added_at_ms,
             },
         );
         if writer.buffer.len() >= FLUSH_BYTES {
@@ -368,11 +500,8 @@ impl ObjectCache {
                     )?;
                     return Ok(None);
                 }
-                Err(error) => {
-                    let reason = match error {
-                        RecordReadError::Io(error) => error.to_string(),
-                        RecordReadError::Corrupt(reason) => reason,
-                    };
+                Err(RecordReadError::Io(error)) => return Err(error.into()),
+                Err(RecordReadError::Corrupt(reason)) => {
                     self.drop_corrupt_row(id, pack_id, offset, stored, &name, &reason)?;
                     return Ok(None);
                 }
@@ -411,18 +540,28 @@ impl ObjectCache {
         })
     }
 
-    /// Looks up an object's row without reading its bytes.
+    /// Looks up an object's row without reading its bytes, consulting pending inserts too.
     pub fn stat(&self, id: &ObjectId) -> Result<Option<Stat>, CacheError> {
-        let conn = self.index.conn();
-        let row: Option<(i64, i64, i64, i64)> = conn
-            .query_row(
+        let row: Option<(i64, i64, i64, i64)> = {
+            let conn = self.index.conn();
+            conn.query_row(
                 "SELECT kind, raw_len, on_store, added_at FROM objects WHERE id = ?1",
                 params![id.as_bytes().as_slice()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
-            .optional()?;
+            .optional()?
+        };
         let Some((kind, raw_len, on_store, added_at)) = row else {
-            return Ok(None);
+            let pending = read_pending(&self.pending);
+            let Some(entry) = pending.get(id) else {
+                return Ok(None);
+            };
+            return Ok(Some(Stat {
+                kind: entry.kind,
+                raw_len: entry.raw_len,
+                on_store: entry.on_store,
+                added_at_ms: entry.added_at_ms,
+            }));
         };
         let kind_byte =
             u8::try_from(kind).map_err(|_| CacheError::Corrupt(format!("object kind {kind}")))?;
@@ -490,10 +629,20 @@ impl ObjectCache {
             let Some(pack) = writer.pack.as_mut() else {
                 return Err(CacheError::Corrupt("no active pack".to_owned()));
             };
-            pack.file.write_all(&writer.buffer)?;
-            hook::hit(HookPoint::AfterAppend);
-            pack.file.sync_data()?;
-            hook::hit(HookPoint::AfterFdatasync);
+            let offset = u64::try_from(pack.length).unwrap_or(0);
+            let written = (|| -> io::Result<()> {
+                pack.file.write_all_at(&writer.buffer, offset)?;
+                hook::hit(HookPoint::AfterAppend);
+                pack.file.sync_data()?;
+                hook::hit(HookPoint::AfterFdatasync);
+                Ok(())
+            })();
+            if let Err(error) = written {
+                let _ = pack.file.set_len(offset);
+                let _ = pack.file.sync_data();
+                writer.buffer_written = false;
+                return Err(error.into());
+            }
             writer.buffer_written = true;
         }
         let now = now_ms();
@@ -544,9 +693,12 @@ impl ObjectCache {
                         }
                         apply_metadata(conn, &refresh.prepared)?;
                     } else {
-                        pack.file.write_all(&refresh.prepared.record)?;
-                        extra_written = true;
                         let row_offset = base_length.saturating_add(added_len);
+                        pack.file.write_all_at(
+                            &refresh.prepared.record,
+                            u64::try_from(row_offset).unwrap_or(u64::MAX),
+                        )?;
+                        extra_written = true;
                         let changed = conn.execute(
                             "INSERT OR IGNORE INTO objects \
                              (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
@@ -616,7 +768,7 @@ impl ObjectCache {
         }
     }
 
-    fn seal_active(&self, writer: &mut WriterState) -> Result<(), CacheError> {
+    pub(crate) fn seal_active(&self, writer: &mut WriterState) -> Result<(), CacheError> {
         let Some(pack) = writer.pack.as_ref() else {
             return Ok(());
         };
@@ -682,6 +834,7 @@ impl ObjectCache {
                 }
                 return Err(error.into());
             }
+            sync_dir(&packs_dir)?;
             hook::hit(HookPoint::PackRenamed);
             let pack_id = self.index.immediate(|conn| {
                 conn.execute(
@@ -694,6 +847,7 @@ impl ObjectCache {
                 Ok(pack_id) => pack_id,
                 Err(error) => {
                     let _ = std::fs::remove_file(&final_path);
+                    let _ = sync_dir(&packs_dir);
                     return Err(error);
                 }
             };

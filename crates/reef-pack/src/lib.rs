@@ -3,6 +3,7 @@
 //! backup, index rebuild and the `ObjectSource`/`ObjectSink` seam.
 //!
 //! The crate links no jj-lib, tokio or tonic (`reef-testing`'s `crate_graph` holds it to that).
+//! Pack locks use `flock`; keep the cache on a local filesystem where it excludes across processes.
 
 mod backup;
 mod cache;

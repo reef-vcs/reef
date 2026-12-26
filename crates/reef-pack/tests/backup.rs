@@ -9,15 +9,25 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use common::{blob, pack_rows, pseudo_random};
 use reef_pack::ObjectCache;
 use reef_pack::testing::{self, HookPoint};
 
+// The testing hooks are process-wide; plain `cargo test` runs these tests on one process.
+static TEST_STATE: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    TEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn a_copy_taken_during_writes_is_consistent() {
+    let _serial = serial();
     let source = tempfile::tempdir().unwrap();
     let cache = Arc::new(ObjectCache::init(source.path()).unwrap());
     let (id_one, enc_one) = blob(&pseudo_random(1, 1_500));
@@ -89,6 +99,7 @@ fn a_copy_taken_during_writes_is_consistent() {
 
 #[test]
 fn a_backup_after_compaction_reopens_with_every_object() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (id_one, enc_one) = blob(&pseudo_random(51, 4_096));
     let (id_two, enc_two) = blob(&pseudo_random(52, 4_096));

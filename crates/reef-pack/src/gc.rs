@@ -150,17 +150,19 @@ pub(crate) fn gc(
     for chunk in stale_sizes.chunks(DELETE_BATCH) {
         cache.index.immediate(|conn| {
             for id_bytes in chunk {
-                if partial {
-                    let present: Option<i64> = conn
-                        .query_row(
-                            "SELECT 1 FROM objects WHERE id = ?1",
-                            params![id_bytes.as_slice()],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if present.is_some() {
-                        continue;
-                    }
+                let present: Option<i64> = conn
+                    .query_row(
+                        "SELECT added_at FROM objects WHERE id = ?1",
+                        params![id_bytes.as_slice()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if partial && present.is_some() {
+                    continue;
+                }
+                if !partial && present.is_some_and(|added_at| added_at > keep_newer_ms) {
+                    // Written during the walk: keep its content size.
+                    continue;
                 }
                 conn.execute(
                     "DELETE FROM file_sizes WHERE id = ?1",

@@ -9,16 +9,26 @@
 
 mod common;
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use common::{blob, pseudo_random};
 use reef_pack::ObjectCache;
 use reef_pack::testing::{self, HookPoint};
 
+// The testing hooks are process-wide; plain `cargo test` runs these tests on one process.
+static TEST_STATE: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    TEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 static HELD: Mutex<Option<rusqlite::Connection>> = Mutex::new(None);
 
 #[test]
 fn a_busy_flush_then_a_retry_indexes_the_object_correctly() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let cache = ObjectCache::init(dir.path()).unwrap();
     let (id, encoding) = blob(&pseudo_random(101, 2_000));
@@ -40,6 +50,7 @@ fn a_busy_flush_then_a_retry_indexes_the_object_correctly() {
 
 #[test]
 fn a_busy_compaction_then_a_flush_indexes_the_new_object_correctly() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     let (id_one, enc_one) = blob(&pseudo_random(111, 4_096));
