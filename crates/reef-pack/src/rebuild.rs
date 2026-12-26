@@ -760,6 +760,8 @@ fn verify_resync_candidate(
 ) -> Result<Option<ScannedRecord>, CacheError> {
     #[cfg(feature = "testing")]
     crate::testing::count_resync_candidate_hashed(u64::try_from(len).unwrap_or(0));
+    #[cfg(not(feature = "testing"))]
+    let _ = len;
     read_record_at(file, candidate, file_len)
 }
 
