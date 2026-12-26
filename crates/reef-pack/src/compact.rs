@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt as _;
 use reef_objects::{ObjectId, kind_of};
 use rusqlite::{Connection, params};
 
-use crate::cache::{ActivePack, CacheError, ObjectCache, remove_file_synced};
+use crate::cache::{ActivePack, CacheError, LockedFile, ObjectCache, remove_file_synced};
 use crate::hook::{self, HookPoint};
 use crate::pack::{self, PACK_SEAL_BYTES, RecordReadError};
 
@@ -92,7 +92,7 @@ fn compact_one(
 ) -> Result<bool, CacheError> {
     let old_path = packs_dir.join(format!("{name}.pack"));
     let mut old_file = match OpenOptions::new().read(true).write(true).open(&old_path) {
-        Ok(file) => file,
+        Ok(file) => LockedFile::new(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };

@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
+use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -146,7 +147,7 @@ struct Refresh {
 
 pub(crate) struct ActivePack {
     pub(crate) pack_id: i64,
-    pub(crate) file: File,
+    pub(crate) file: LockedFile,
     pub(crate) length: i64,
     pub(crate) live: i64,
 }
@@ -181,7 +182,44 @@ pub struct ObjectCache {
     pending: RwLock<HashMap<ObjectId, PendingEntry>>,
     // A shared lock on `format` held for this instance's life; `rebuild_index` takes it
     // exclusively so it never replaces the index under a live instance.
-    _instance_lock: File,
+    _instance_lock: LockedFile,
+}
+
+/// A file whose `flock` is explicitly unlocked before its descriptor closes.
+///
+/// `flock` belongs to the open file description, which a concurrent fork+exec inherits before
+/// exec. Calling `unlock()` before close releases the lock for every inherited copy too. std
+/// opens files with `O_CLOEXEC` on Unix, so the inherited descriptor closes at exec.
+pub(crate) struct LockedFile(File);
+
+impl LockedFile {
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Syncs a directory so a rename or unlink in it survives power loss (N1).
@@ -252,8 +290,8 @@ fn remove_index_files(path: &Path) {
     remove_sidecars(path);
 }
 
-fn acquire_instance_lock(dir: &Path) -> Result<File, CacheError> {
-    let file = OpenOptions::new().read(true).open(dir.join("format"))?;
+fn acquire_instance_lock(dir: &Path) -> Result<LockedFile, CacheError> {
+    let file = LockedFile::new(OpenOptions::new().read(true).open(dir.join("format"))?);
     match file.try_lock_shared() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(CacheError::Busy(format!(
@@ -308,7 +346,7 @@ impl ObjectCache {
         if has_pack_entries(&packs_dir)? {
             return Err(missing_index());
         }
-        let format_file = OpenOptions::new().read(true).open(dir.join("format"))?;
+        let format_file = LockedFile::new(OpenOptions::new().read(true).open(dir.join("format"))?);
         match format_file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -320,8 +358,8 @@ impl ObjectCache {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         if dir.join("index.sqlite3").exists() {
-            drop(format_file);
-            return Self::open(dir);
+            format_file.lock_shared()?;
+            return Self::open_locked(dir, format_file);
         }
         if has_pack_entries(&packs_dir)? {
             return Err(missing_index());
@@ -336,8 +374,10 @@ impl ObjectCache {
         remove_sidecars(&temp);
         std::fs::rename(&temp, dir.join("index.sqlite3"))?;
         sync_dir(dir)?;
-        drop(format_file);
-        Self::open(dir)
+        // Downgrade the exclusive lock already held on this descriptor to shared, so the
+        // instance lock never passes through a released state.
+        format_file.lock_shared()?;
+        Self::open_locked(dir, format_file)
     }
 
     /// Opens an existing cache and recovers only packs whose lock it can take. A missing index
@@ -351,6 +391,10 @@ impl ObjectCache {
             )));
         }
         let instance_lock = acquire_instance_lock(dir)?;
+        Self::open_locked(dir, instance_lock)
+    }
+
+    fn open_locked(dir: &Path, instance_lock: LockedFile) -> Result<Self, CacheError> {
         let index = Index::open(dir)?;
         recover::run(&index, &dir.join("packs"))?;
         Ok(ObjectCache {
@@ -774,8 +818,9 @@ impl ObjectCache {
             )?;
             Ok(())
         })?;
-        // Dropping the file releases the exclusive lock.
-        writer.pack = None;
+        if let Some(pack) = writer.pack.take() {
+            let _ = pack.file.unlock();
+        }
         Ok(())
     }
 
@@ -796,7 +841,7 @@ impl ObjectCache {
                 .create_new(true)
                 .open(&tmp_path)
             {
-                Ok(file) => file,
+                Ok(file) => LockedFile::new(file),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
             };

@@ -11,7 +11,7 @@ use reef_objects::object::{EntryValue, Object};
 use reef_objects::{Kind, ObjectId, decode, kind_of};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::cache::{CacheError, now_ms, remove_file_synced, sync_dir};
+use crate::cache::{CacheError, LockedFile, now_ms, remove_file_synced, sync_dir};
 use crate::gitmap::MapKind;
 use crate::hook::{self, HookPoint};
 use crate::index::Index;
@@ -78,7 +78,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
 
     // Exclusive lock on `format`: no live ObjectCache instance (which holds it shared for its
     // life) may exist while the index file is replaced (N2).
-    let format_lock = OpenOptions::new().read(true).open(dir.join("format"))?;
+    let format_lock = LockedFile::new(OpenOptions::new().read(true).open(dir.join("format"))?);
     match format_lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -95,8 +95,8 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         .collect::<Result<Vec<_>, io::Error>>()?;
     entries.sort();
     let mut pack_names: Vec<String> = Vec::new();
-    let mut locked_packs: HashMap<String, File> = HashMap::new();
-    let mut tmp_locks: Vec<File> = Vec::new();
+    let mut locked_packs: HashMap<String, LockedFile> = HashMap::new();
+    let mut tmp_locks: Vec<LockedFile> = Vec::new();
     for name in &entries {
         let is_pack = name.strip_suffix(".pack").is_some();
         let is_tmp = name.strip_suffix(".pack.tmp").is_some();
@@ -105,7 +105,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         }
         let path = packs_dir.join(name);
         let file = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(file) => file,
+            Ok(file) => LockedFile::new(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
@@ -190,7 +190,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
                 conn,
                 &packs_dir,
                 name,
-                file,
+                file.file_mut(),
                 old_pack_lengths
                     .get(name.strip_suffix(".pack").unwrap_or(name))
                     .copied(),
@@ -254,8 +254,15 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
             hook::hit(HookPoint::RebuildQuarantineUnlinked);
         }
     }
+    for file in &tmp_locks {
+        let _ = file.unlock();
+    }
     drop(tmp_locks);
+    for file in locked_packs.values() {
+        let _ = file.unlock();
+    }
     drop(locked_packs);
+    let _ = format_lock.unlock();
     drop(format_lock);
     Ok(stats)
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 use reef_objects::{Kind, ObjectId, kind_of};
 use rusqlite::{OptionalExtension as _, params};
 
-use crate::cache::{CacheError, now_ms};
+use crate::cache::{CacheError, LockedFile, now_ms};
 use crate::index::Index;
 use crate::pack::{self, RECORD_HEADER_LEN};
 
@@ -42,7 +42,7 @@ pub(crate) fn run(index: &Index, packs_dir: &Path) -> Result<(), CacheError> {
 fn recover_tmp(packs_dir: &Path, name: &str) -> Result<(), CacheError> {
     let path = packs_dir.join(name);
     let file = match OpenOptions::new().read(true).write(true).open(&path) {
-        Ok(file) => file,
+        Ok(file) => LockedFile::new(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
@@ -67,7 +67,7 @@ fn recover_pack(index: &Index, packs_dir: &Path, name: &str) -> Result<(), Cache
     let pack_name = name.strip_suffix(".pack").unwrap_or(name);
     let path = packs_dir.join(name);
     let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
-        Ok(file) => file,
+        Ok(file) => LockedFile::new(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
