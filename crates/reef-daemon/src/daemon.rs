@@ -598,8 +598,12 @@ impl Daemon {
         // each row's receipt time, so no judgement waits on it, and the
         // meta marker resumes it after a crash.
         let backfill_identity = Arc::clone(&state.identity);
+        let backfill_shutdown = state.shutdown.clone();
         tokio::spawn(async move {
-            match tokio::task::spawn_blocking(move || backfill_identity.backfill_witnesses()).await
+            match tokio::task::spawn_blocking(move || {
+                backfill_identity.backfill_witnesses(&backfill_shutdown)
+            })
+            .await
             {
                 Ok(Ok(count)) => {
                     if count > 0 {

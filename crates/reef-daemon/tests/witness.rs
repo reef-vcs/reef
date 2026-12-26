@@ -813,3 +813,82 @@ async fn start_does_not_wait_for_the_backfill() {
     drop(conn);
     daemon.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rotation_and_adds_do_not_wait_for_the_backfill() {
+    let hold = hold_witness_backfill().await;
+    drain_witness_backfill_signals();
+    let (daemon, repo) = tokio::time::timeout(Duration::from_secs(10), fixture())
+        .await
+        .expect("fixture waited for the backfill");
+    witness_backfill_reached().await;
+    let client = &daemon.client;
+    let rotated = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.rotate_authority(RotateAuthorityRequest::default()),
+    )
+    .await
+    .expect("RotateAuthority waited for the backfill")
+    .unwrap();
+    let current = rotated.current.unwrap();
+    let (ws, tree) = workspace(client, &repo.id).await;
+    let key = SigningKey::from_seed(&[0x88; 32]).unwrap();
+    let added = tokio::time::timeout(
+        Duration::from_secs(5),
+        add(client, &ws, &tree, "during-backfill", &key),
+    )
+    .await
+    .expect("AddEvidence waited for the backfill");
+    let path = daemon.state_dir().join("reef.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    let rows = witnesses_of(&conn, &repo.id, &added.evidence_id);
+    assert_eq!(rows.len(), 1);
+    assert_witness(
+        &rows[0],
+        &added.evidence_id,
+        at_ms(added.added_at.as_ref()),
+        &current.key_id,
+        &current.public_key,
+    );
+    drop(hold);
+    witness_backfill_done().await;
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_stops_the_backfill_without_the_marker() {
+    let (daemon, repo) = fixture().await;
+    witness_backfill_done().await;
+    let created_at = at_ms(current_authority(&daemon.client).await.created_at.as_ref());
+    let path = daemon.state_dir().join("reef.sqlite3");
+    let stopped = daemon.stop_keeping().await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM meta WHERE key = 'witness-backfill'", [])
+        .unwrap();
+    let key = SigningKey::from_seed(&[0x99; 32]).unwrap();
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let row = insert_evidence_row(&conn, &repo.id, &key, tree, "shutdown", created_at + 1000);
+    drop(conn);
+
+    let hold = hold_witness_backfill().await;
+    drain_witness_backfill_signals();
+    let daemon = stopped.start().await;
+    witness_backfill_reached().await;
+    let stopped = tokio::time::timeout(Duration::from_secs(10), daemon.stop_keeping())
+        .await
+        .expect("stop waited for the backfill");
+    drop(hold);
+    witness_backfill_done().await;
+    let conn = Connection::open(&path).unwrap();
+    let recorded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'witness-backfill'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    assert!(recorded.is_none(), "shutdown leaves the marker unset");
+    assert!(witnesses_of(&conn, &repo.id, &row).is_empty());
+    drop(conn);
+    drop(stopped);
+}

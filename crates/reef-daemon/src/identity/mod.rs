@@ -43,7 +43,7 @@ use reef_lib::error::{Classify, ErrorKind};
 use crate::config::{Config, SessionKeysSection};
 use crate::db::{Db, DbError, IdentityRow, META_DEFAULT_IDENTITY_ID};
 use crate::error::{Advice, Advise};
-use crate::model::{RepoId, Timestamp};
+use crate::model::Timestamp;
 
 pub use approvals::ApprovalEnd;
 pub use authority::{AuthorityError, Current};
@@ -888,9 +888,9 @@ pub struct Identities {
     dir: PathBuf,
     /// This machine's hostname, for new authorities.
     host: String,
-    /// The current authority key; issuance holds it read only for the
-    /// signature, and rotation swaps it.
-    authority: Arc<RwLock<Current>>,
+    /// The current authority key; issuance holds it read only long enough
+    /// to clone the `Arc` for a signature, and rotation swaps it.
+    authority: Arc<RwLock<Arc<Current>>>,
     /// The default identity's id: `[session_keys] default_identity`'s, else
     /// the one created at the first start.
     default_id: Option<String>,
@@ -992,7 +992,7 @@ impl Identities {
             db,
             dir,
             host,
-            authority: Arc::new(RwLock::new(current)),
+            authority: Arc::new(RwLock::new(Arc::new(current))),
             default_id,
             default_problem,
             settings: config.file.session_keys.clone(),
@@ -1033,20 +1033,33 @@ impl Identities {
         crate::evidence::witness::sign(attestation_id, at, &current.key)
     }
 
-    /// Runs the upgrade backfill (R4.01 brief decision 7) with the current
-    /// authority key, once.
-    pub(crate) fn backfill_witnesses(&self) -> Result<u64, DbError> {
-        let current = self
-            .authority
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        crate::evidence::witness::backfill(&self.db, &current)
+    /// Runs the upgrade backfill (R4.01 brief decision 7) in the background,
+    /// cloning the current authority key per batch so a rotation can swap it
+    /// while the pass runs; stops between batches when `shutdown` is
+    /// cancelled, leaving the marker unset for the next start.
+    pub(crate) fn backfill_witnesses(
+        &self,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<u64, DbError> {
+        crate::evidence::witness::backfill(&self.db, shutdown, || {
+            let current = self
+                .authority
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&current)
+        })
     }
 
     /// Test helper: moves an evidence row's `added_at` to `at` and re-signs
     /// this daemon's witness for it at `at`, as a clock or a re-import would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fn age_evidence(&self, repo: RepoId, id: &str, at: Timestamp) -> Result<(), DbError> {
+    pub fn age_evidence(
+        &self,
+        repo: crate::model::RepoId,
+        id: &str,
+        at: Timestamp,
+    ) -> Result<(), DbError> {
         let current = self
             .authority
             .read()

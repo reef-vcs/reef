@@ -11,6 +11,7 @@
 //! made, and the row falls back to its receipt time.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use reef_evidence::SigningKey;
 use reef_evidence::witness::{
@@ -18,6 +19,7 @@ use reef_evidence::witness::{
     check_witness, sign_witness, witness_time,
 };
 use rusqlite::{Transaction, params, types::Value as SqlValue};
+use tokio_util::sync::CancellationToken;
 
 use crate::db::{Db, DbError};
 use crate::identity::authority::Current;
@@ -205,16 +207,51 @@ impl Judgement {
     }
 }
 
+/// Writes a backfill witness in `tx` only if its source row still exists:
+/// a GC that deleted the row between selection and insertion leaves no
+/// orphan witness.
+fn insert_backfill_in(
+    tx: &Transaction<'_>,
+    table: &str,
+    repo_id: RepoId,
+    attestation_id: &str,
+    witness: &WitnessRow,
+) -> Result<(), DbError> {
+    let sql = format!(
+        "INSERT OR IGNORE INTO attestation_witnesses(repo_id, attestation_id, key_id,
+                                                     witnessed_on, envelope, public_key)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE EXISTS (SELECT 1 FROM {table} WHERE repo_id = ?1 AND id = ?2)"
+    );
+    tx.execute(
+        &sql,
+        params![
+            repo_id,
+            attestation_id,
+            witness.key_id,
+            witness.witnessed_on,
+            witness.envelope,
+            witness.public_key,
+        ],
+    )?;
+    Ok(())
+}
+
 /// The upgrade backfill (R4.01 brief decision 7): for every evidence and
-/// provenance row received at or after `current`'s authority key
+/// provenance row received at or after the current authority key's
 /// `created_at` that has no witness under that key, signs a witness at the
 /// row's receipt time, in batches of 500. Writes with `INSERT OR IGNORE`,
 /// so a crash or a second start does no harm; a `meta` row records that
-/// the pass finished. Runs in the background after the daemon serves.
-pub(crate) fn backfill(db: &Db, current: &Current) -> Result<u64, DbError> {
+/// the pass finished. Runs in the background after the daemon serves, and
+/// stops between batches when the daemon shuts down, leaving the marker
+/// unset for the next start.
+pub(crate) fn backfill<F>(db: &Db, shutdown: &CancellationToken, current: F) -> Result<u64, DbError>
+where
+    F: Fn() -> Arc<Current>,
+{
     #[cfg(any(test, feature = "testing"))]
     crate::testing::witness_backfill_at();
-    let result = backfill_pass(db, current);
+    let result = backfill_pass(db, shutdown, &current);
     #[cfg(any(test, feature = "testing"))]
     crate::testing::witness_backfill_finished();
     result
@@ -222,34 +259,56 @@ pub(crate) fn backfill(db: &Db, current: &Current) -> Result<u64, DbError> {
 
 /// One pass of [`backfill`]: each table is paged by its primary key
 /// `(repo_id, id)` with a keyset cursor, so every batch is O(batch) instead
-/// of rescanning and sorting both tables.
-fn backfill_pass(db: &Db, current: &Current) -> Result<u64, DbError> {
+/// of rescanning and sorting both tables. The authority key is cloned per
+/// batch and the lock released before signing, so a rotation never waits
+/// for the pass and the next batch uses the new key and its `created_at`.
+fn backfill_pass<F>(db: &Db, shutdown: &CancellationToken, current: &F) -> Result<u64, DbError>
+where
+    F: Fn() -> Arc<Current>,
+{
+    if shutdown.is_cancelled() {
+        return Ok(0);
+    }
     if db.meta(BACKFILL_META)?.is_some() {
         return Ok(0);
     }
-    let key_id = current.row.id.clone();
-    let from = current.row.created_at.0;
     let mut done = 0u64;
     for (table, time_column) in [("evidence", "added_at"), ("provenance", "recorded_at")] {
-        done += backfill_table(db, table, time_column, current, &key_id, from)?;
+        done += backfill_table(db, shutdown, table, time_column, current)?;
+        if shutdown.is_cancelled() {
+            return Ok(done);
+        }
+    }
+    if shutdown.is_cancelled() {
+        return Ok(done);
     }
     db.set_meta(BACKFILL_META, &Timestamp::now().0.to_string())?;
     Ok(done)
 }
 
-/// Witnesses the rows of `table` with no witness under `key_id`, paging by
-/// `(repo_id, id)` with a keyset cursor.
-fn backfill_table(
+/// Witnesses the rows of `table` with no witness under the current
+/// authority key, paging by `(repo_id, id)` with a keyset cursor.
+fn backfill_table<F>(
     db: &Db,
+    shutdown: &CancellationToken,
     table: &str,
     time_column: &str,
-    current: &Current,
-    key_id: &str,
-    from: i64,
-) -> Result<u64, DbError> {
+    current: &F,
+) -> Result<u64, DbError>
+where
+    F: Fn() -> Arc<Current>,
+{
     let mut cursor = (String::new(), String::new());
     let mut done = 0u64;
     loop {
+        if shutdown.is_cancelled() {
+            return Ok(done);
+        }
+        // Cloned under the read lock and dropped at once; the batch signs
+        // outside the lock, and the next batch sees a rotation.
+        let snapshot = current();
+        let key_id = snapshot.row.id.clone();
+        let from = snapshot.row.created_at.0;
         let sql = format!(
             "SELECT repo_id, id, {time_column} FROM {table}
              WHERE (repo_id, id) > (?1, ?2)
@@ -277,14 +336,14 @@ fn backfill_table(
             .into_iter()
             .filter_map(|(repo, id, received)| {
                 let repo_id: RepoId = repo.parse().ok()?;
-                let witness = sign(&id, Timestamp(received), &current.key)?;
+                let witness = sign(&id, Timestamp(received), &snapshot.key)?;
                 Some((repo_id, id, witness))
             })
             .collect();
         if !batch.is_empty() {
             db.in_transaction(|tx| {
                 for (repo_id, id, witness) in &batch {
-                    insert_in(tx, *repo_id, id, witness)?;
+                    insert_backfill_in(tx, table, *repo_id, id, witness)?;
                 }
                 Ok(())
             })?;
@@ -292,4 +351,47 @@ fn backfill_table(
         }
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backfill_insert_needs_its_source_row() {
+        let db = Db::open_in_memory().unwrap();
+        let repo: RepoId = "aaaa000000000001".parse().unwrap();
+        let attestation = "a".repeat(64);
+        let witness = WitnessRow {
+            key_id: "k".to_owned(),
+            witnessed_on: 1,
+            envelope: b"{}".to_vec(),
+            public_key: vec![0],
+        };
+        let count = |db: &Db| -> i64 {
+            db.with(|conn| {
+                conn.query_row("SELECT count(*) FROM attestation_witnesses", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap()
+        };
+        db.in_transaction(|tx| insert_backfill_in(tx, "evidence", repo, &attestation, &witness))
+            .unwrap();
+        assert_eq!(count(&db), 0, "no source row: no witness");
+        db.with(|conn| {
+            conn.execute("PRAGMA foreign_keys = OFF", [])?;
+            conn.execute(
+                "INSERT INTO evidence(repo_id, id, envelope, format, tree_id, kind, result, target,
+                                      key_id, started_at, finished_at, added_at)
+                 VALUES (?1, ?2, x'00', 1, 't', 'test', 'pass', NULL, 'k', 1, 1, 1)",
+                params![repo, attestation],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        db.in_transaction(|tx| insert_backfill_in(tx, "evidence", repo, &attestation, &witness))
+            .unwrap();
+        assert_eq!(count(&db), 1, "the row exists: the witness is written");
+    }
 }
