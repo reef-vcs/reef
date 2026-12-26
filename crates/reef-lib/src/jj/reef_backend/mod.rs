@@ -295,10 +295,8 @@ impl ReefBackend {
             Some(size) if size == len => Ok(()),
             Some(size) => {
                 tracing::warn!(
-                    file = %id.hex(),
-                    recorded = size,
-                    actual = len,
-                    "the file_sizes row differs from the file's content length"
+                    "the file_sizes row for {} differs from the file's content length: recorded {size}, actual {len}",
+                    id.hex()
                 );
                 self.store
                     .cache
