@@ -772,7 +772,7 @@ struct ResyncOutcome {
 }
 
 /// Bytes a resync region may hash beyond the damaged span it has reached.
-const RESYNC_BUDGET_SLACK: i64 = 16 * 1024 * 1024;
+const RESYNC_BUDGET_SLACK: i64 = 16 * 1024 * 1024 + 48;
 
 fn within_resync_budget(hashed_bytes: &mut i64, from: i64, end: i64, len: i64) -> bool {
     let budget = end.saturating_sub(from).saturating_add(RESYNC_BUDGET_SLACK);
@@ -790,17 +790,21 @@ fn within_resync_budget(hashed_bytes: &mut i64, from: i64, end: i64, len: i64) -
 // already verified record, cannot be a real record because real records do not overlap, so it is
 // rejected without hashing. Each parseable candidate is hashed at most once: worst case is one
 // hash per parseable candidate before `r` (or before EOF when nothing verifies); the 16 MiB fakes
-// that cross the next real record cost no hashes. A region also has a byte budget of
-// `(e - from) + 16 MiB`: before hashing a candidate whose span ends at `e`, its span length must
-// fit in `hashed_bytes + len <= budget`. Honest records do not overlap and stay within `e -
-// from`; self-contained fakes exhaust the budget and stop the region incomplete, which forces
-// quarantine instead of a torn-tail truncation, so total hashed bytes stay linear in the pack.
+// that cross the next real record cost no hashes. A region also has a byte budget measured
+// against the farthest end hashed so far (`reach`): before hashing a candidate whose span ends
+// at `e`, its span length must fit in `hashed_bytes + len <= (reach.max(e) - from) + 16 MiB +
+// 48` (one maximal record). Honest records do not overlap and stay within `reach - from`, so
+// they never fail the budget; an adversarial candidate that does not fit is skipped and the
+// scan continues, marking the region incomplete, which forces quarantine instead of a
+// torn-tail truncation, so total hashed bytes stay linear in the pack while later verified
+// records are still salvaged.
 fn find_records_after_damage(
     file: &mut File,
     from: i64,
     file_len: i64,
 ) -> Result<ResyncOutcome, CacheError> {
     let mut hashed_bytes = 0i64;
+    let mut reach = from;
     let mut exhausted = false;
     let mut anchor: Option<ScannedRecord> = None;
     visit_resync_candidates(file, from, file_len, file_len, |file, candidate| {
@@ -810,23 +814,17 @@ fn find_records_after_damage(
         if !ends_at_clean_boundary(file, end, file_len)? {
             return Ok(false);
         }
-        if !within_resync_budget(&mut hashed_bytes, from, end, len) {
+        if !within_resync_budget(&mut hashed_bytes, from, reach.max(end), len) {
             exhausted = true;
-            return Ok(true);
+            return Ok(false);
         }
+        reach = reach.max(end);
         if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
             anchor = Some(record);
             return Ok(true);
         }
         Ok(false)
     })?;
-    if exhausted {
-        return Ok(ResyncOutcome {
-            records: Vec::new(),
-            stop_scan: true,
-            incomplete: true,
-        });
-    }
 
     let limit = anchor.as_ref().map_or(file_len, |record| record.offset);
     let mut records: Vec<ScannedRecord> = Vec::new();
@@ -841,10 +839,11 @@ fn find_records_after_damage(
         if end > limit || ends_at_clean_boundary(file, end, file_len)? {
             return Ok(false);
         }
-        if !within_resync_budget(&mut hashed_bytes, from, end, len) {
+        if !within_resync_budget(&mut hashed_bytes, from, reach.max(end), len) {
             exhausted = true;
-            return Ok(true);
+            return Ok(false);
         }
+        reach = reach.max(end);
         if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
             last_end = record.offset.saturating_add(record.stored);
             records.push(record);
