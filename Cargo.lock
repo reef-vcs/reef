@@ -3599,6 +3599,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-types",
+ "tower-layer",
 ]
 
 [[package]]

@@ -24,6 +24,7 @@ prost-types.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tonic-types.workspace = true     # google.rpc.Status, the envelope of every error's detail
+tower-layer.workspace = true     # the store auth seam's tower layer (R4.01)
 
 [build-dependencies]
 protox.workspace = true

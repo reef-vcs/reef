@@ -96,6 +96,7 @@ sha2 = "0.11"
 # The daemon's gRPC API over a Unix socket (R1.03, ADR 0012). `tonic-prost-build` is fed a
 # descriptor set compiled by `protox`, so neither CI nor contributors need `protoc`.
 tonic = "0.14"
+tower-layer = "0.3"   # `Layer` for auth seams that intercept gRPC calls before tonic decodes them
 tonic-prost = "0.14"
 prost-types = "0.14"
 tonic-prost-build = "0.14"
