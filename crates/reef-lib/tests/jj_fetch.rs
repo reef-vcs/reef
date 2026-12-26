@@ -599,3 +599,31 @@ async fn following_refuses_policy_changes() {
     assert!(recorded.op_id.is_some());
     assert_eq!(local_main(&fixture.head()).as_deref(), Some(more.as_str()));
 }
+
+// ADR 0128 decision 17: a Reef-backend repository has no git object store, so
+// planning, fetching and naming git remotes all answer NO_GIT_BACKEND.
+#[tokio::test]
+async fn reef_backend_answers_no_git_backend() {
+    use reef_lib::jj::push::{self, PushError};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("reef");
+    std::fs::create_dir(&root).unwrap();
+    let repo = Repo::init_reef(&root, &settings()).await.unwrap();
+    let head = repo.readonly();
+    assert!(matches!(
+        fetch::plan_fetch(&head, "", &[]),
+        Err(FetchError::Plan(PushError::NoGitBackend))
+    ));
+    let plan = fetch::FetchPlan {
+        remote: "origin".to_owned(),
+        branches: vec!["main".to_owned()],
+    };
+    assert!(matches!(
+        fetch::fetch(&head, &plan, &|_| None),
+        Err(FetchError::Plan(PushError::NoGitBackend))
+    ));
+    assert!(matches!(
+        push::remote_names(&head),
+        Err(PushError::NoGitBackend)
+    ));
+}
