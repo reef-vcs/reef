@@ -25,6 +25,7 @@ use reef_api::store::auth::{
 };
 use reef_api::store::v1;
 use reef_evidence::SigningKey;
+use reef_evidence::sigstore::TrustedRoot;
 use reef_objects::ObjectId;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -157,13 +158,11 @@ pub(crate) fn is_repository_name(name: &str) -> bool {
         })
 }
 
-/// Whether `name` is a bookmark name: visible ASCII without `/`, at most 255
-/// bytes.
+/// Whether `name` is a bookmark name: non-empty UTF-8 of at most 255 bytes
+/// with no control characters. `/` and other visible characters are allowed,
+/// as jj and git accept `feature/x`.
 pub(crate) fn is_bookmark_ref(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && !name.contains('/')
-        && name.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    !name.is_empty() && name.len() <= 255 && !name.chars().any(char::is_control)
 }
 
 /// Whether `text` is `len` lowercase hex digits.
@@ -235,7 +234,7 @@ pub(crate) struct StoredAtt {
 }
 
 /// One store repository's state.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Repo {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -251,6 +250,35 @@ pub(crate) struct Repo {
     pub(crate) partials: HashMap<(String, ObjectId), Partial>,
     pub(crate) attestations: Vec<StoredAtt>,
     pub(crate) protected_bookmarks: HashSet<String>,
+    /// Objects whose whole closure was checked complete since the last
+    /// collection. Adding objects never makes a complete object incomplete.
+    pub(crate) complete: Mutex<HashSet<ObjectId>>,
+}
+
+impl Clone for Repo {
+    fn clone(&self) -> Self {
+        Repo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            object_format: self.object_format,
+            created_at_ms: self.created_at_ms,
+            default_bookmark: self.default_bookmark.clone(),
+            head_sequence: self.head_sequence,
+            attestation_sequence: self.attestation_sequence,
+            operations: self.operations.clone(),
+            refs: self.refs.clone(),
+            objects: self.objects.clone(),
+            partials: self.partials.clone(),
+            attestations: self.attestations.clone(),
+            protected_bookmarks: self.protected_bookmarks.clone(),
+            complete: Mutex::new(
+                self.complete
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
+        }
+    }
 }
 
 /// The store's persistent state: what a snapshot captures and a restore
@@ -280,12 +308,20 @@ impl Data {
 pub(crate) struct Shared {
     pub(crate) data: Mutex<Data>,
     pub(crate) signing: SigningKey,
+    /// The root Sigstore-certified attestations are checked against.
+    pub(crate) trusted_root: Arc<TrustedRoot>,
     pub(crate) subscription_limit: usize,
     pub(crate) subscriptions: AtomicUsize,
     /// Bumped on every change a subscriber should look at.
     pub(crate) version: watch::Sender<u64>,
-    /// Bumped by `Control::keepalive_now`; every subscription wakes.
+    /// Bumped by `Control::keepalive_now`; every subscription wakes and
+    /// sends a keepalive frame.
     pub(crate) keepalive: watch::Sender<u64>,
+    /// Bumped by `Control::advance_clock`; every subscription wakes and
+    /// checks its store-clock keepalive interval.
+    pub(crate) clock: watch::Sender<u64>,
+    /// Set on shutdown so live subscriptions end and release their streams.
+    pub(crate) shutdown: watch::Sender<bool>,
     /// Frame byte limit from `Control::set_frame_bytes`; 0 means none.
     pub(crate) frame_bytes: AtomicUsize,
     /// Frame cut from `Control::cut_after`; `usize::MAX` means none.
@@ -299,6 +335,18 @@ impl Shared {
 
     pub(crate) fn bump(&self) {
         self.version.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Moves the store clock and wakes subscriptions to check keepalives.
+    pub(crate) fn advance_clock(&self, by: Duration) {
+        self.lock().clock_offset += by;
+        self.clock.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// The store's current time, in unix milliseconds.
+    pub(crate) fn now_ms(&self) -> i64 {
+        let offset = self.lock().clock_offset;
+        now_ms(offset)
     }
 
     /// The frame budget for whole objects.
@@ -359,8 +407,10 @@ impl MemoryStore {
         restore(&self.inner.shared, &snapshot);
     }
 
-    /// Stops the store, waiting for its server task.
+    /// Stops the store, waiting for its server task. Live subscriptions end
+    /// with their streams closed so the graceful shutdown can finish.
     pub async fn shutdown(&self) {
+        self.inner.shared.shutdown.send_replace(true);
         if let Some(sender) = self
             .inner
             .shutdown
@@ -387,6 +437,7 @@ impl MemoryStore {
 pub struct MemoryStoreBuilder {
     tokens: Vec<(String, Scope)>,
     subscription_limit: Option<usize>,
+    trusted_root: Option<String>,
 }
 
 impl MemoryStoreBuilder {
@@ -404,12 +455,27 @@ impl MemoryStoreBuilder {
         self
     }
 
+    /// Sets the `trusted_root.json` Sigstore-certified attestations are checked
+    /// against (default: the public-good root `reef-evidence` embeds).
+    #[must_use]
+    pub fn sigstore_trusted_root(mut self, json: impl Into<String>) -> Self {
+        self.trusted_root = Some(json.into());
+        self
+    }
+
     /// Starts the store on a loopback port.
     pub async fn start(self) -> Result<MemoryStore, StoreError> {
         let (private, _) =
             SigningKey::generate().map_err(|error| StoreError(format!("signing key: {error}")))?;
         let signing = SigningKey::from_pkcs8_pem(&private)
             .map_err(|error| StoreError(format!("signing key: {error}")))?;
+        let trusted_root = match self.trusted_root {
+            Some(json) => {
+                TrustedRoot::from_json(json.as_bytes(), "the configured Sigstore trusted root")
+            }
+            None => TrustedRoot::embedded(),
+        }
+        .map_err(|error| StoreError(format!("Sigstore trusted root: {error}")))?;
         let tokens = self
             .tokens
             .into_iter()
@@ -432,10 +498,13 @@ impl MemoryStoreBuilder {
                 clock_offset: Duration::ZERO,
             }),
             signing,
+            trusted_root: Arc::new(trusted_root),
             subscription_limit: self.subscription_limit.unwrap_or(64),
             subscriptions: AtomicUsize::new(0),
             version: watch::channel(0).0,
             keepalive: watch::channel(0).0,
+            clock: watch::channel(0).0,
+            shutdown: watch::channel(false).0,
             frame_bytes: AtomicUsize::new(0),
             cut_after: AtomicUsize::new(usize::MAX),
         });
@@ -616,7 +685,7 @@ fn certificate() -> Result<(rustls::pki_types::CertificateDer<'static>, Vec<u8>,
 
 impl Control for MemoryStore {
     fn advance_clock(&self, by: Duration) -> bool {
-        self.inner.shared.lock().clock_offset += by;
+        self.inner.shared.advance_clock(by);
         true
     }
 
@@ -690,7 +759,7 @@ struct StoreControl {
 
 impl Control for StoreControl {
     fn advance_clock(&self, by: Duration) -> bool {
-        self.shared.lock().clock_offset += by;
+        self.shared.advance_clock(by);
         true
     }
 
@@ -811,6 +880,11 @@ fn collect(data: &mut Data, now: i64) {
             .retain(|id, object| object.retained_until_ms > now || reachable.contains(id));
         repo.partials
             .retain(|_, partial| partial.retained_until_ms > now);
+        // Collection removed objects; cached completions may name them.
+        repo.complete
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 }
 
@@ -937,4 +1011,185 @@ pub(crate) fn page_size(page_size: i32) -> Result<usize, tonic::Status> {
         0 => PAGE_DEFAULT,
         n => usize::try_from(n).unwrap_or(PAGE_MAX).min(PAGE_MAX),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use reef_evidence::session::Actor;
+    use reef_evidence::sigstore::binding_payload;
+    use reef_testing::sigstore::{Entry, Leaf, San, TestSigstore};
+
+    use super::*;
+    use crate::conformance::Tokens;
+    use crate::conformance::fixtures;
+    use crate::conformance::suite::Suite;
+
+    const READ: &str = "reef_0000000000000001_SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS";
+    const WRITE: &str = "reef_0000000000000002_WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+    const WRITE_TWO: &str = "reef_0000000000000003_XX2XX2XX2XX2XX2XX2XX2XX2XX2XX2XX2XX2XX2X";
+    const ADMIN: &str = "reef_0000000000000004_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn tokens() -> Tokens {
+        Tokens {
+            read: READ.to_owned(),
+            write: WRITE.to_owned(),
+            write_two: WRITE_TWO.to_owned(),
+            admin: ADMIN.to_owned(),
+        }
+    }
+
+    fn test_builder() -> MemoryStoreBuilder {
+        MemoryStore::builder()
+            .token(READ, Scope::Read)
+            .token(WRITE, Scope::Write)
+            .token(WRITE_TWO, Scope::Write)
+            .token(ADMIN, Scope::Admin)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_closes_live_subscriptions() {
+        let store = test_builder().start().await.expect("store starts");
+        let endpoint = store.endpoint();
+        let suite = Suite::connect(&endpoint, &tokens(), Duration::from_secs(10))
+            .await
+            .expect("suite connects");
+        let repo = suite.fresh_repo("shutdown", "").await.expect("repository");
+        let mut stream = suite
+            .subscribe_store_operations(
+                READ,
+                v1::SubscribeStoreOperationsRequest {
+                    repository: repo.id,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("subscription");
+        tokio::time::timeout(Duration::from_secs(5), store.shutdown())
+            .await
+            .expect("shutdown must not hang with a live subscription");
+        let ended = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("the live stream must end on shutdown");
+        assert!(
+            matches!(ended, Ok(None) | Err(_)),
+            "the live subscription did not close: {ended:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accepts_and_refuses_sigstore_certified_attestations() {
+        let kit = TestSigstore::new();
+        let store = test_builder()
+            .sigstore_trusted_root(kit.trusted_root())
+            .start()
+            .await
+            .expect("store starts");
+        let endpoint = store.endpoint();
+        let suite = Suite::connect(&endpoint, &tokens(), Duration::from_secs(10))
+            .await
+            .expect("suite connects");
+        let repo = suite.fresh_repo("sigstore", "").await.expect("repository");
+        let signer = fixtures::key(77);
+        let leaf = Leaf::new(
+            "https://token.actions.githubusercontent.com",
+            San::Uri(
+                "https://github.com/reef-vcs/reef/.github/workflows/checks.yml@refs/heads/main"
+                    .to_owned(),
+            ),
+        );
+        let payload = binding_payload(
+            signer.public_key().id(),
+            Actor::Executor,
+            Some("ci-7"),
+            "ses_0123456789abcdef",
+        );
+        let bundle = kit.keyless_bundle(
+            signer.public_key().spki(),
+            &|message| signer.sign_bytes(message),
+            &payload,
+            &leaf,
+            Entry::default(),
+        );
+        let (_, mut att) = fixtures::evidence_attestation(
+            &signer,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "sigstore",
+        );
+        att.certificate = bundle.into_bytes();
+        att.issuer_public_key = Vec::new();
+        let stored = suite
+            .put_attestations(
+                ADMIN,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: vec![att.clone()],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("the store accepts a Sigstore-certified attestation");
+        assert_eq!(stored.stored.len(), 1);
+        assert_eq!(
+            stored.stored[0]
+                .attestation
+                .as_ref()
+                .map(|stored| stored.certificate.clone()),
+            Some(att.certificate.clone())
+        );
+
+        // A bundle that does not parse is refused with why certificate.
+        let mut bad = att.clone();
+        bad.certificate = b"not a Sigstore bundle".to_vec();
+        let status = suite
+            .put_attestations(
+                ADMIN,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: vec![bad],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a malformed bundle is refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let detail = reef_api::error::detail(&status).expect("ErrorDetail");
+        assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
+        assert_eq!(
+            detail.metadata.get("why").map(String::as_str),
+            Some("certificate")
+        );
+
+        // A valid bundle from a Sigstore the store does not trust is refused.
+        let foreign_kit = TestSigstore::new();
+        let foreign = foreign_kit.keyless_bundle(
+            signer.public_key().spki(),
+            &|message| signer.sign_bytes(message),
+            &payload,
+            &leaf,
+            Entry::default(),
+        );
+        let mut foreign_att = att;
+        foreign_att.certificate = foreign.into_bytes();
+        let status = suite
+            .put_attestations(
+                ADMIN,
+                v1::PutAttestationsRequest {
+                    repository: repo.id,
+                    attestations: vec![foreign_att],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a bundle from an untrusted Sigstore is refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let detail = reef_api::error::detail(&status).expect("ErrorDetail");
+        assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
+        assert_eq!(
+            detail.metadata.get("why").map(String::as_str),
+            Some("certificate")
+        );
+        store.shutdown().await;
+    }
 }

@@ -8,7 +8,7 @@ use reef_evidence::witness::{Timestamp, WitnessKind, WitnessStatement, sign_witn
 use reef_evidence::{
     Claim, Envelope, Outcome, PAYLOAD_TYPE, SigningKey, TreeDigest, Verified, pae,
 };
-use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, Tree};
+use reef_objects::{ChunkList, Commit, Entry, EntryValue, Object, ObjectId, Person, Tree};
 
 /// A deterministic signing key from `seed`.
 pub(crate) fn key(seed: u8) -> SigningKey {
@@ -28,6 +28,19 @@ pub(crate) fn symlink(target: &[u8]) -> (ObjectId, Vec<u8>) {
 /// A tree's encoding and id.
 pub(crate) fn tree(entries: Vec<Entry<'_>>) -> (ObjectId, Vec<u8>) {
     encode(&Object::Tree(Tree { entries }))
+}
+
+/// A chunk list's encoding and id.
+pub(crate) fn chunk_list(
+    level: u8,
+    total_size: u64,
+    children: Vec<(ObjectId, u64)>,
+) -> (ObjectId, Vec<u8>) {
+    encode(&Object::ChunkList(ChunkList {
+        level,
+        total_size,
+        children,
+    }))
 }
 
 /// Any object's encoding and id.

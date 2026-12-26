@@ -108,98 +108,124 @@ fn lookup<'a>(repo: &'a Repo, id: ObjectId, walk: &mut Walk) -> Option<Object<'a
     }
 }
 
-fn walk_object(repo: &Repo, id: ObjectId, walk: &mut Walk, depth: u32) {
-    if special(id) {
+fn complete_cached(repo: &Repo, id: ObjectId) -> bool {
+    repo.complete
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&id)
+}
+
+/// Schedules `id` for its own contents to be checked unless it is special or
+/// its whole closure was already checked complete.
+fn schedule(id: ObjectId, walk: &mut Walk, pending: &mut Vec<ObjectId>) {
+    if !special(id) && walk.visited.insert(id) {
+        pending.push(id);
+    }
+}
+
+/// Walks the closure of `root` iteratively: every edge is decoded and its
+/// kind and size checked, and a child whose closure is cached complete is not
+/// descended into again. A clean walk caches every visited object complete.
+fn walk_closure(repo: &Repo, root: ObjectId, walk: &mut Walk) {
+    if special(root) {
         return;
     }
-    if depth > 256 {
-        walk.add_invalid(id);
-        return;
-    }
-    if !walk.visited.insert(id) {
-        return;
-    }
-    let Some(object) = lookup(repo, id, walk) else {
-        return;
-    };
-    match &object {
-        Object::Blob(_) | Object::Symlink(_) => {}
-        Object::Tree(tree) => {
-            for entry in &tree.entries {
-                walk_entry(repo, &entry.value, walk, depth);
-            }
-        }
-        Object::ChunkList(list) => {
-            let count = list.children.len();
-            for (index, (child, child_size)) in list.children.iter().enumerate() {
-                let is_last = index + 1 == count;
-                let Some(child_object) = lookup(repo, *child, walk) else {
-                    continue;
-                };
-                let kind = kind_of(&child_object);
-                let kind_ok = if list.level == 0 {
-                    kind == Kind::Blob
-                } else if is_last {
-                    match &child_object {
-                        Object::Blob(_) => true,
-                        Object::ChunkList(inner) => inner.level < list.level,
-                        _ => false,
+    let mut pending: Vec<ObjectId> = Vec::new();
+    schedule(root, walk, &mut pending);
+    while let Some(id) = pending.pop() {
+        let Some(object) = lookup(repo, id, walk) else {
+            continue;
+        };
+        match &object {
+            Object::Blob(_) | Object::Symlink(_) => {}
+            Object::Tree(tree) => {
+                for entry in &tree.entries {
+                    match &entry.value {
+                        EntryValue::File { id, size, .. } => {
+                            let child = *id;
+                            let Some(child_object) = lookup(repo, child, walk) else {
+                                continue;
+                            };
+                            let kind = kind_of(&child_object);
+                            if !matches!(kind, Kind::Blob | Kind::ChunkList)
+                                || content_size(&child_object) != Some(*size)
+                            {
+                                walk.add_invalid(child);
+                                continue;
+                            }
+                            if !complete_cached(repo, child) {
+                                schedule(child, walk, &mut pending);
+                            }
+                        }
+                        EntryValue::Symlink(child) => {
+                            expect_kind(repo, *child, Kind::Symlink, walk, &mut pending);
+                        }
+                        EntryValue::Tree(child) => {
+                            if *child != ObjectId::EMPTY_TREE {
+                                expect_kind(repo, *child, Kind::Tree, walk, &mut pending);
+                            }
+                        }
+                        EntryValue::GitSubmodule(_) => {}
                     }
-                } else {
-                    matches!(&child_object, Object::ChunkList(inner) if inner.level + 1 == list.level)
-                };
-                if !kind_ok || content_size(&child_object) != Some(*child_size) {
-                    walk.add_invalid(*child);
-                    continue;
                 }
-                walk_object(repo, *child, walk, depth + 1);
             }
-        }
-        Object::Commit(commit) => {
-            let parents = commit.parents.clone();
-            let trees = commit.trees.clone();
-            for parent in parents {
-                if parent == ObjectId::ROOT_COMMIT {
-                    continue;
+            Object::ChunkList(list) => {
+                let count = list.children.len();
+                for (index, (child, child_size)) in list.children.iter().enumerate() {
+                    let is_last = index + 1 == count;
+                    let Some(child_object) = lookup(repo, *child, walk) else {
+                        continue;
+                    };
+                    let kind = kind_of(&child_object);
+                    let kind_ok = if list.level == 0 {
+                        kind == Kind::Blob
+                    } else if is_last {
+                        match &child_object {
+                            Object::Blob(_) => true,
+                            Object::ChunkList(inner) => inner.level < list.level,
+                            _ => false,
+                        }
+                    } else {
+                        matches!(&child_object, Object::ChunkList(inner) if inner.level + 1 == list.level)
+                    };
+                    if !kind_ok || content_size(&child_object) != Some(*child_size) {
+                        walk.add_invalid(*child);
+                        continue;
+                    }
+                    if !complete_cached(repo, *child) {
+                        schedule(*child, walk, &mut pending);
+                    }
                 }
-                expect_kind(repo, parent, Kind::Commit, walk, depth);
             }
-            for tree in trees {
-                if tree == ObjectId::EMPTY_TREE {
-                    continue;
+            Object::Commit(commit) => {
+                for parent in &commit.parents {
+                    if *parent != ObjectId::ROOT_COMMIT {
+                        expect_kind(repo, *parent, Kind::Commit, walk, &mut pending);
+                    }
                 }
-                expect_kind(repo, tree, Kind::Tree, walk, depth);
+                for tree in &commit.trees {
+                    if *tree != ObjectId::EMPTY_TREE {
+                        expect_kind(repo, *tree, Kind::Tree, walk, &mut pending);
+                    }
+                }
             }
         }
     }
-}
-
-fn walk_entry(repo: &Repo, value: &EntryValue<'_>, walk: &mut Walk, depth: u32) {
-    match value {
-        EntryValue::File { id, size, .. } => {
-            let Some(child) = lookup(repo, *id, walk) else {
-                return;
-            };
-            let kind = kind_of(&child);
-            if !matches!(kind, Kind::Blob | Kind::ChunkList) || content_size(&child) != Some(*size)
-            {
-                walk.add_invalid(*id);
-                return;
-            }
-            walk_object(repo, *id, walk, depth + 1);
-        }
-        EntryValue::Symlink(id) => expect_kind(repo, *id, Kind::Symlink, walk, depth),
-        EntryValue::Tree(id) => {
-            if *id == ObjectId::EMPTY_TREE {
-                return;
-            }
-            expect_kind(repo, *id, Kind::Tree, walk, depth);
-        }
-        EntryValue::GitSubmodule(_) => {}
+    if walk.clean() {
+        repo.complete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(walk.visited.iter().copied());
     }
 }
 
-fn expect_kind(repo: &Repo, id: ObjectId, expected: Kind, walk: &mut Walk, depth: u32) {
+fn expect_kind(
+    repo: &Repo,
+    id: ObjectId,
+    expected: Kind,
+    walk: &mut Walk,
+    pending: &mut Vec<ObjectId>,
+) {
     let Some(object) = lookup(repo, id, walk) else {
         return;
     };
@@ -207,7 +233,9 @@ fn expect_kind(repo: &Repo, id: ObjectId, expected: Kind, walk: &mut Walk, depth
         walk.add_invalid(id);
         return;
     }
-    walk_object(repo, id, walk, depth + 1);
+    if !complete_cached(repo, id) {
+        schedule(id, walk, pending);
+    }
 }
 
 /// The store's state for the object `id` in `repo`.
@@ -215,8 +243,11 @@ pub(crate) fn object_state(repo: &Repo, id: &ObjectId) -> v1::ObjectState {
     if !repo.objects.contains_key(id) {
         return v1::ObjectState::Missing;
     }
+    if complete_cached(repo, *id) {
+        return v1::ObjectState::Complete;
+    }
     let mut walk = Walk::default();
-    walk_object(repo, *id, &mut walk, 0);
+    walk_closure(repo, *id, &mut walk);
     if walk.clean() {
         v1::ObjectState::Complete
     } else {
@@ -232,7 +263,11 @@ pub(crate) fn complete_commit_walk(repo: &Repo, commit: ObjectId) -> Walk {
         return walk;
     };
     match decode(&stored.encoding) {
-        Ok(Object::Commit(_)) => walk_object(repo, commit, &mut walk, 0),
+        Ok(Object::Commit(_)) => {
+            if !complete_cached(repo, commit) {
+                walk_closure(repo, commit, &mut walk);
+            }
+        }
         _ => walk.add_invalid(commit),
     }
     walk
@@ -240,19 +275,18 @@ pub(crate) fn complete_commit_walk(repo: &Repo, commit: ObjectId) -> Walk {
 
 /// Marks every object reachable from `id` in `repo` through stored objects.
 pub(crate) fn mark_reachable(repo: &Repo, id: ObjectId, out: &mut HashSet<ObjectId>) {
-    if special(id) || !out.insert(id) {
-        return;
-    }
-    let Some(stored) = repo.objects.get(&id) else {
-        return;
-    };
-    let Ok(object) = decode(&stored.encoding) else {
-        return;
-    };
-    let references: Vec<ObjectId> = object.references().collect();
-    drop(object);
-    for child in references {
-        mark_reachable(repo, child, out);
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        if special(id) || !out.insert(id) {
+            continue;
+        }
+        let Some(stored) = repo.objects.get(&id) else {
+            continue;
+        };
+        let Ok(object) = decode(&stored.encoding) else {
+            continue;
+        };
+        pending.extend(object.references());
     }
 }
 

@@ -1,11 +1,18 @@
 //! The store conformance suite (R4.01, ADR 0127 decisions 9 and 16).
 //!
 //! [`run`] runs the suite's 13 named cases against any `reef.store.v1`
-//! endpoint and reports each failure or skip. `tests/conformance.rs` runs
-//! it against `MemoryStore`; R4.02 runs the same function against its
-//! server. Cases that need to drive a store's clock, collector, restore or
-//! stream frames take a [`Control`] hook; a store that declines one makes
-//! the cases needing it skipped, never passed.
+//! endpoint and reports each failure or skip; [`run_with`] takes [`Options`]
+//! (a configurable per-call timeout). `tests/conformance.rs` runs it against
+//! `MemoryStore`; R4.02 runs the same function against its server.
+//!
+//! [`Control`] is an in-process Rust trait. A case always runs the
+//! assertions that need no hook; only the hook-dependent parts report
+//! `Skipped` when a store declines them, never `Passed`. An out-of-process
+//! server (R4.02) cannot implement `Control` directly, so it either runs the
+//! hook-dependent parts in-process (for example through a test build or an
+//! embedder that exposes the trait over a test channel), or accepts that its
+//! hook-free assertions pass and the hook-dependent parts are reported skipped
+//! until it supplies a `Control` bridge.
 
 #![allow(
     clippy::expect_used,
@@ -21,12 +28,12 @@ use std::time::Duration;
 use reef_api::store::v1;
 
 mod attestations;
-mod fixtures;
+pub(crate) mod fixtures;
 mod log;
 mod objects;
 mod refs;
 mod repository;
-mod suite;
+pub(crate) mod suite;
 
 use suite::{CaseError, Suite, ensure, expect_error, need, ok};
 
@@ -105,7 +112,12 @@ impl Clone for Snapshot {
 
 /// Test hooks a store may offer so the suite drives its clock, its
 /// collector, its restore and its streams deterministically. A store that
-/// declines a hook makes the cases needing it skipped, never passed.
+/// declines a hook makes only the hook-dependent part of a case skipped,
+/// never passed.
+///
+/// `Control` is an in-process trait: an out-of-process server runs its
+/// hook-dependent parts in-process or bridges this trait from its test
+/// harness.
 pub trait Control: Send + Sync {
     /// Moves the store's clock forward by `by`; `false` when declined.
     fn advance_clock(&self, _by: Duration) -> bool {
@@ -269,17 +281,56 @@ pub const CASES: [&str; 13] = [
     "messages_fit",
 ];
 
-/// Runs every case against `endpoint` with `tokens`.
+/// How the suite runs, including its per-call timeout.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The longest one RPC or stream frame may take before the case fails.
+    pub call_timeout: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            call_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Runs every case against `endpoint` with `tokens` and the default options.
 pub async fn run(endpoint: &Endpoint, tokens: &Tokens) -> Report {
-    let suite = match Suite::connect(endpoint, tokens).await {
-        Ok(suite) => suite,
-        Err(why) => {
+    run_with(endpoint, tokens, &Options::default()).await
+}
+
+/// Runs every case against `endpoint` with `tokens` and `options`.
+pub async fn run_with(endpoint: &Endpoint, tokens: &Tokens, options: &Options) -> Report {
+    let suite = match tokio::time::timeout(
+        options.call_timeout,
+        Suite::connect(endpoint, tokens, options.call_timeout),
+    )
+    .await
+    {
+        Ok(Ok(suite)) => suite,
+        Ok(Err(why)) => {
             return Report {
                 cases: CASES
                     .iter()
                     .map(|name| CaseReport {
                         name,
                         outcome: Outcome::Failed(format!("connect: {why}")),
+                    })
+                    .collect(),
+            };
+        }
+        Err(_) => {
+            return Report {
+                cases: CASES
+                    .iter()
+                    .map(|name| CaseReport {
+                        name,
+                        outcome: Outcome::Failed(format!(
+                            "connect: timed out after {:?}",
+                            options.call_timeout
+                        )),
                     })
                     .collect(),
             };

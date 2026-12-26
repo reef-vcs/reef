@@ -85,79 +85,96 @@ impl FetchContext<'_> {
             .any(|root| self.have_tree_at(*root, path) == Some(id))
     }
 
-    fn emit_tree(&mut self, id: ObjectId, path: &str) {
-        if id == ObjectId::EMPTY_TREE || id == ObjectId::ROOT_COMMIT {
-            return;
-        }
-        if self.have_skips(id, path) || !tree_included(path, self.prefixes) {
-            return;
-        }
-        let Some(stored) = self.repo.objects.get(&id) else {
-            self.add_missing(id);
-            return;
-        };
-        let Ok(object) = decode(&stored.encoding) else {
-            self.add_missing(id);
-            return;
-        };
-        let Object::Tree(tree) = &object else {
-            self.add_missing(id);
-            return;
-        };
-        self.add_object(id);
-        let mut children = Vec::new();
-        for entry in &tree.entries {
-            let child_path = join_path(path, entry.name);
-            match &entry.value {
-                EntryValue::Tree(child) => children.push((Child::Tree(*child), child_path)),
-                EntryValue::File { id: child, .. } if self.closure == v1::Closure::Files => {
-                    children.push((Child::File(*child), child_path));
+    fn emit_tree(&mut self, root: ObjectId, root_path: &str) {
+        let mut stack: Vec<PlanTask> = vec![PlanTask::Tree(root, root_path.to_owned())];
+        while let Some(task) = stack.pop() {
+            match task {
+                PlanTask::Tree(id, path) => {
+                    if id == ObjectId::EMPTY_TREE || id == ObjectId::ROOT_COMMIT {
+                        continue;
+                    }
+                    if self.have_skips(id, &path) || !tree_included(&path, self.prefixes) {
+                        continue;
+                    }
+                    let Ok(children) =
+                        tree_tasks(self.repo, id, &path, self.closure, self.prefixes)
+                    else {
+                        self.add_missing(id);
+                        continue;
+                    };
+                    self.add_object(id);
+                    for child in children.into_iter().rev() {
+                        stack.push(child);
+                    }
                 }
-                EntryValue::Symlink(child) if self.closure == v1::Closure::Files => {
-                    children.push((Child::File(*child), child_path));
-                }
-                _ => {}
-            }
-        }
-        drop(object);
-        for (child, child_path) in children {
-            match child {
-                Child::Tree(id) => self.emit_tree(id, &child_path),
-                Child::File(id) => {
-                    if file_included(&child_path, self.prefixes) {
-                        self.emit_file(id);
+                PlanTask::File(id) => {
+                    if id == ObjectId::EMPTY_TREE || id == ObjectId::ROOT_COMMIT {
+                        continue;
+                    }
+                    let Ok(children) = file_children(self.repo, id) else {
+                        self.add_missing(id);
+                        continue;
+                    };
+                    self.add_object(id);
+                    for child in children.into_iter().rev() {
+                        stack.push(PlanTask::File(child));
                     }
                 }
             }
         }
     }
-
-    fn emit_file(&mut self, id: ObjectId) {
-        if id == ObjectId::EMPTY_TREE || id == ObjectId::ROOT_COMMIT {
-            return;
-        }
-        let Some(stored) = self.repo.objects.get(&id) else {
-            self.add_missing(id);
-            return;
-        };
-        let children: Vec<ObjectId> = match decode(&stored.encoding) {
-            Ok(Object::ChunkList(list)) => list.children.iter().map(|(id, _)| *id).collect(),
-            Ok(_) => Vec::new(),
-            Err(_) => {
-                self.add_missing(id);
-                return;
-            }
-        };
-        self.add_object(id);
-        for child in children {
-            self.emit_file(child);
-        }
-    }
 }
 
-enum Child {
-    Tree(ObjectId),
+enum PlanTask {
+    Tree(ObjectId, String),
     File(ObjectId),
+}
+
+fn tree_tasks(
+    repo: &Repo,
+    id: ObjectId,
+    path: &str,
+    closure: v1::Closure,
+    prefixes: &[String],
+) -> Result<Vec<PlanTask>, ()> {
+    let Some(stored) = repo.objects.get(&id) else {
+        return Err(());
+    };
+    let Ok(Object::Tree(tree)) = decode(&stored.encoding) else {
+        return Err(());
+    };
+    let mut children = Vec::new();
+    for entry in &tree.entries {
+        let child_path = join_path(path, entry.name);
+        match &entry.value {
+            EntryValue::Tree(child) => {
+                children.push(PlanTask::Tree(*child, child_path));
+            }
+            EntryValue::File { id: child, .. }
+                if closure == v1::Closure::Files && file_included(&child_path, prefixes) =>
+            {
+                children.push(PlanTask::File(*child));
+            }
+            EntryValue::Symlink(child)
+                if closure == v1::Closure::Files && file_included(&child_path, prefixes) =>
+            {
+                children.push(PlanTask::File(*child));
+            }
+            _ => {}
+        }
+    }
+    Ok(children)
+}
+
+fn file_children(repo: &Repo, id: ObjectId) -> Result<Vec<ObjectId>, ()> {
+    let Some(stored) = repo.objects.get(&id) else {
+        return Err(());
+    };
+    match decode(&stored.encoding) {
+        Ok(Object::ChunkList(list)) => Ok(list.children.iter().map(|(child, _)| *child).collect()),
+        Ok(_) => Ok(Vec::new()),
+        Err(_) => Err(()),
+    }
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -427,8 +444,18 @@ pub(crate) fn fetch_objects(
     Ok(Box::pin(tokio_stream::iter(frames.into_iter().map(Ok))))
 }
 
+fn commit_parents(repo: &Repo, id: ObjectId) -> Option<Vec<ObjectId>> {
+    repo.objects
+        .get(&id)
+        .and_then(|stored| decode(&stored.encoding).ok())
+        .and_then(|object| match object {
+            Object::Commit(commit) => Some(commit.parents),
+            _ => None,
+        })
+}
+
 /// A commit's generation: the longest path from the root commit, counting
-/// stored ancestors.
+/// stored ancestors. Iterative post-order over the commit DAG.
 fn generation(repo: &Repo, id: ObjectId, memo: &mut HashMap<ObjectId, u64>) -> u64 {
     if id == ObjectId::ROOT_COMMIT {
         return 0;
@@ -436,46 +463,70 @@ fn generation(repo: &Repo, id: ObjectId, memo: &mut HashMap<ObjectId, u64>) -> u
     if let Some(value) = memo.get(&id) {
         return *value;
     }
-    let best = repo
-        .objects
-        .get(&id)
-        .and_then(|stored| decode(&stored.encoding).ok())
-        .and_then(|object| match object {
-            Object::Commit(commit) => Some(commit.parents),
-            _ => None,
-        });
-    let Some(parents) = best else {
-        return 0;
-    };
-    let mut value = 0u64;
-    for parent in parents {
-        if parent == ObjectId::ROOT_COMMIT {
+    let mut stack: Vec<(ObjectId, bool)> = vec![(id, false)];
+    let mut visiting: HashSet<ObjectId> = HashSet::new();
+    while let Some((current, expanded)) = stack.pop() {
+        if current == ObjectId::ROOT_COMMIT || memo.contains_key(&current) {
             continue;
         }
-        if repo.objects.contains_key(&parent) {
-            value = value.max(generation(repo, parent, memo));
+        if expanded {
+            visiting.remove(&current);
+            let Some(parents) = commit_parents(repo, current) else {
+                memo.insert(current, 0);
+                continue;
+            };
+            let mut value = 0u64;
+            for parent in parents {
+                if parent == ObjectId::ROOT_COMMIT {
+                    continue;
+                }
+                if repo.objects.contains_key(&parent) {
+                    value = value.max(*memo.get(&parent).unwrap_or(&0));
+                }
+            }
+            memo.insert(current, value + 1);
+            continue;
+        }
+        let Some(parents) = commit_parents(repo, current) else {
+            memo.insert(current, 0);
+            continue;
+        };
+        if !visiting.insert(current) {
+            continue;
+        }
+        stack.push((current, true));
+        for parent in parents {
+            if parent == ObjectId::ROOT_COMMIT
+                || !repo.objects.contains_key(&parent)
+                || memo.contains_key(&parent)
+                || visiting.contains(&parent)
+            {
+                continue;
+            }
+            stack.push((parent, false));
         }
     }
-    let value = value + 1;
-    memo.insert(id, value);
-    value
+    *memo.get(&id).unwrap_or(&0)
 }
 
 fn commit_ancestors(repo: &Repo, root: ObjectId, out: &mut HashSet<ObjectId>) {
-    if root == ObjectId::ROOT_COMMIT || out.contains(&root) {
-        return;
-    }
-    let Some(stored) = repo.objects.get(&root) else {
-        return;
-    };
-    let Ok(Object::Commit(commit)) = decode(&stored.encoding) else {
-        return;
-    };
-    out.insert(root);
-    let parents = commit.parents.clone();
-    for parent in parents {
-        if parent != ObjectId::ROOT_COMMIT {
-            commit_ancestors(repo, parent, out);
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if id == ObjectId::ROOT_COMMIT || out.contains(&id) {
+            continue;
+        }
+        let Some(stored) = repo.objects.get(&id) else {
+            continue;
+        };
+        let Ok(Object::Commit(commit)) = decode(&stored.encoding) else {
+            continue;
+        };
+        out.insert(id);
+        let parents = commit.parents.clone();
+        for parent in parents {
+            if parent != ObjectId::ROOT_COMMIT {
+                pending.push(parent);
+            }
         }
     }
 }
@@ -694,4 +745,65 @@ pub(crate) fn fetch_commits(
         frames.truncate(cut);
     }
     Ok(Box::pin(tokio_stream::iter(frames.into_iter().map(Ok))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use reef_objects::{Commit, Object, ObjectId, Person};
+
+    use super::*;
+    use crate::memory::Repo;
+    use crate::memory::StoredObject;
+    use crate::memory::objects::{complete_commit_walk, mark_reachable};
+
+    #[test]
+    fn twenty_thousand_commit_chain_does_not_overflow() {
+        let mut repo = Repo::default();
+        let mut parent = ObjectId::ROOT_COMMIT;
+        let person = Person {
+            name: "Reef Conformance",
+            email: "conformance@example.test",
+            millis: 1_700_000_000_000,
+            tz_minutes: 0,
+        };
+        for index in 0..20_000u32 {
+            let mut change = [0u8; 16];
+            change[..4].copy_from_slice(&index.to_le_bytes());
+            let object = Object::Commit(Commit {
+                parents: vec![parent],
+                predecessors: Vec::new(),
+                trees: vec![ObjectId::EMPTY_TREE],
+                labels: Vec::new(),
+                change_id: change,
+                description: "a conformance commit",
+                author: person.clone(),
+                committer: person.clone(),
+                git_origin: &[],
+                signature: &[],
+            });
+            let mut encoding = Vec::new();
+            object.encode(&mut encoding);
+            let id = ObjectId::of(&encoding);
+            repo.objects.insert(
+                id,
+                StoredObject {
+                    encoding: Arc::from(encoding),
+                    retained_until_ms: i64::MAX,
+                },
+            );
+            parent = id;
+        }
+        let tip = parent;
+        assert_eq!(object_state(&repo, &tip), v1::ObjectState::Complete);
+        assert!(complete_commit_walk(&repo, tip).clean());
+        let mut reachable = HashSet::new();
+        mark_reachable(&repo, tip, &mut reachable);
+        assert_eq!(reachable.len(), 20_000);
+        let (items, missing, unknown) = fetch_commits_plan(&repo, &[tip], &[]);
+        assert!(missing.is_empty() && unknown.is_empty());
+        assert_eq!(items.len(), 20_000);
+        assert!(items.iter().all(|item| item.complete));
+    }
 }

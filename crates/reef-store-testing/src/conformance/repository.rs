@@ -7,7 +7,9 @@ use reef_objects::ObjectId;
 use tonic::Status;
 
 use crate::conformance::fixtures;
-use crate::conformance::suite::{BAD_TOKEN, CaseError, Suite, ensure, expect_error, need, ok};
+use crate::conformance::suite::{
+    BAD_TOKEN, CaseError, Suite, ensure, expect_error, finish, need, ok,
+};
 
 /// The request that makes `path` answer, with `repo` existing.
 async fn invoke(
@@ -235,16 +237,48 @@ pub(crate) async fn every_rpc_answers(suite: &Suite) -> Result<(), CaseError> {
                 ),
             )?;
         }
-        // The scope that covers it answers.
-        let token = match access {
-            reef_api::v1::Access::Read => &suite.tokens.read,
-            reef_api::v1::Access::Write => &suite.tokens.write,
-            reef_api::v1::Access::Admin => &suite.tokens.admin,
+        // The scope that covers it answers, and so do every higher scope.
+        let covering = match access {
+            reef_api::v1::Access::Read => Scope::Read,
+            reef_api::v1::Access::Write => Scope::Write,
+            reef_api::v1::Access::Admin => Scope::Admin,
             reef_api::v1::Access::Unspecified => {
                 return Err(CaseError::failed(format!("{path} has no access level")));
             }
         };
-        ok(path, invoke(suite, token, &repo, path).await)?;
+        let above: &[Scope] = match access {
+            reef_api::v1::Access::Read => &[Scope::Write, Scope::Admin],
+            reef_api::v1::Access::Write => &[Scope::Admin],
+            _ => &[],
+        };
+        for scope in std::iter::once(covering).chain(above.iter().copied()) {
+            let token = match scope {
+                Scope::Read => &suite.tokens.read,
+                Scope::Write => &suite.tokens.write,
+                Scope::Admin => &suite.tokens.admin,
+            };
+            ok(
+                &format!("{path} with a {} token", scope.as_str()),
+                invoke(suite, token, &repo, path).await,
+            )?;
+        }
+    }
+    // An unknown method under the store package is UNIMPLEMENTED with reason
+    // UNKNOWN_METHOD, before any handler, with and without a token.
+    let unknown = "/reef.store.v1.RepositoryService/NoSuchMethod";
+    for token in [None, Some(suite.tokens.write.as_str())] {
+        let result = suite.call_unknown(unknown, token.unwrap_or("")).await;
+        let detail = expect_error(
+            "an unknown store method",
+            result,
+            tonic::Code::Unimplemented,
+            reef_api::v1::ErrorKind::Unsupported,
+            reef_api::error::UNKNOWN_METHOD,
+        )?;
+        ensure(
+            detail.metadata.get("method").map(String::as_str) == Some(unknown),
+            format!("UNKNOWN_METHOD metadata: {:?}", detail.metadata),
+        )?;
     }
     Ok(())
 }
@@ -256,6 +290,7 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
     let write = &suite.tokens.write;
     let read = &suite.tokens.read;
     let admin = &suite.tokens.admin;
+    let mut skips = Vec::new();
     // FORMAT_UNSUPPORTED.
     expect_error(
         "CreateRepository with a new name and another format",
@@ -517,37 +552,6 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
         reef_api::v1::ErrorKind::Conflict,
         reef_api::error::CHANGE_ID_MISMATCH,
     )?;
-    // BOOKMARK_PROTECTED.
-    {
-        let control = suite.control()?;
-        ensure(
-            control.protect_bookmark(&repo.id, "protected"),
-            "the store declined protect_bookmark",
-        )
-        .map_err(|_| CaseError::skipped("the store declined protect_bookmark"))?;
-        expect_error(
-            "UpdateRefs of a protected bookmark",
-            suite
-                .update_refs(
-                    write,
-                    v1::UpdateRefsRequest {
-                        repository: repo.id.clone(),
-                        updates: vec![v1::RefUpdate {
-                            r#ref: Some(bookmark("protected")),
-                            expected_commit_id: String::new(),
-                            new_commit_id: commit_one.hex(),
-                            visibility: 0,
-                        }],
-                        description: String::new(),
-                        agent: String::new(),
-                    },
-                )
-                .await,
-            tonic::Code::FailedPrecondition,
-            reef_api::v1::ErrorKind::Conflict,
-            reef_api::error::BOOKMARK_PROTECTED,
-        )?;
-    }
     // STORE_TOKEN_INVALID.
     let detail = expect_error(
         "GetStoreInfo with a bad token",
@@ -601,35 +605,6 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
         reef_api::v1::ErrorKind::Conflict,
         reef_api::error::STORE_RESTORED,
     )?;
-    // TO_FAR_BEHIND beyond 10,000 operations.
-    {
-        let control = suite.control()?;
-        let seeded = control.seed_operations(
-            &repo.id,
-            u32::try_from(crate::memory::MAX_BEHIND + 1).unwrap_or(u32::MAX),
-        );
-        ensure(seeded, "the store declined seed_operations")
-            .map_err(|_| CaseError::skipped("the store declined seed_operations"))?;
-        expect_error(
-            "SubscribeStoreOperations more than 10,000 operations behind",
-            suite
-                .subscribe_store_operations(
-                    read,
-                    v1::SubscribeStoreOperationsRequest {
-                        repository: repo.id.clone(),
-                        after_sequence: Some(0),
-                        change_ids: Vec::new(),
-                        bookmarks: Vec::new(),
-                        epoch: None,
-                    },
-                )
-                .await
-                .map(|_| ()),
-            tonic::Code::FailedPrecondition,
-            reef_api::v1::ErrorKind::Conflict,
-            reef_api::error::TOO_FAR_BEHIND,
-        )?;
-    }
     // TOO_MANY_SUBSCRIPTIONS: open subscriptions until the store refuses.
     {
         let mut open = Vec::new();
@@ -668,7 +643,64 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
         )?;
         drop(open);
     }
-    Ok(())
+    // The two hook-dependent reasons: BOOKMARK_PROTECTED and TOO_FAR_BEHIND.
+    if let Ok(control) = suite.control() {
+        if control.protect_bookmark(&repo.id, "protected") {
+            expect_error(
+                "UpdateRefs of a protected bookmark",
+                suite
+                    .update_refs(
+                        write,
+                        v1::UpdateRefsRequest {
+                            repository: repo.id.clone(),
+                            updates: vec![v1::RefUpdate {
+                                r#ref: Some(bookmark("protected")),
+                                expected_commit_id: String::new(),
+                                new_commit_id: commit_one.hex(),
+                                visibility: 0,
+                            }],
+                            description: String::new(),
+                            agent: String::new(),
+                        },
+                    )
+                    .await,
+                tonic::Code::FailedPrecondition,
+                reef_api::v1::ErrorKind::Conflict,
+                reef_api::error::BOOKMARK_PROTECTED,
+            )?;
+        } else {
+            skips.push("the store declined protect_bookmark".to_owned());
+        }
+        if control.seed_operations(
+            &repo.id,
+            u32::try_from(crate::memory::MAX_BEHIND + 1).unwrap_or(u32::MAX),
+        ) {
+            expect_error(
+                "SubscribeStoreOperations more than 10,000 operations behind",
+                suite
+                    .subscribe_store_operations(
+                        read,
+                        v1::SubscribeStoreOperationsRequest {
+                            repository: repo.id.clone(),
+                            after_sequence: Some(0),
+                            change_ids: Vec::new(),
+                            bookmarks: Vec::new(),
+                            epoch: None,
+                        },
+                    )
+                    .await
+                    .map(|_| ()),
+                tonic::Code::FailedPrecondition,
+                reef_api::v1::ErrorKind::Conflict,
+                reef_api::error::TOO_FAR_BEHIND,
+            )?;
+        } else {
+            skips.push("the store declined seed_operations".to_owned());
+        }
+    } else {
+        skips.push("the store offers no test control hooks".to_owned());
+    }
+    finish(&skips)
 }
 
 /// `writes_retry`: every write sent twice gives the same state and, for

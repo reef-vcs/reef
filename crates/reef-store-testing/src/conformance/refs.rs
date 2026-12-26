@@ -385,5 +385,166 @@ pub(crate) async fn update_refs_needs_complete(suite: &Suite) -> Result<(), Case
         repeated.operation.is_none(),
         "an already-applied UNSPECIFIED visibility update recorded an operation",
     )?;
+
+    // A bookmark name may contain `/` (feature/x).
+    let slash = ok(
+        "UpdateRefs of a slash-separated bookmark",
+        update_refs(
+            suite,
+            &repo.id,
+            vec![update(
+                bookmark("feature/x"),
+                "",
+                &first_commit.hex(),
+                v1::Visibility::Unspecified,
+            )],
+        )
+        .await,
+    )?;
+    ensure(
+        slash.operation.is_some(),
+        "UpdateRefs of feature/x recorded no operation",
+    )?;
+
+    // A commit whose parent is absent is not COMPLETE: UpdateRefs lists the
+    // parent as missing, and accepts it once the parent arrives.
+    let (parent_id, parent_enc) = fixtures::empty_commit(0x71);
+    let (child_id, child_enc) = fixtures::commit(vec![parent_id], ObjectId::EMPTY_TREE, [0x72; 16]);
+    let put = ok(
+        "PutObjects of a commit with an absent parent",
+        suite
+            .put_objects(write, &repo.id, vec![child_enc], Vec::new())
+            .await,
+    )?;
+    ensure(
+        put.states == vec![i32::from(v1::ObjectState::Present)],
+        format!(
+            "a commit with an absent parent is {:?}, not PRESENT",
+            put.states
+        ),
+    )?;
+    let detail = expect_error(
+        "UpdateRefs to a commit with an absent parent",
+        update_refs(
+            suite,
+            &repo.id,
+            vec![update(
+                bookmark("absent-parent"),
+                "",
+                &child_id.hex(),
+                v1::Visibility::Unspecified,
+            )],
+        )
+        .await,
+        tonic::Code::FailedPrecondition,
+        reef_api::v1::ErrorKind::Conflict,
+        reef_api::error::OBJECTS_MISSING,
+    )?;
+    let missing_lines = lines(detail.metadata.get("missing").map_or("", String::as_str));
+    ensure(
+        missing_lines.contains(&parent_id.hex().as_str())
+            && detail.metadata.get("missing_count").map(String::as_str) == Some("1"),
+        format!(
+            "OBJECTS_MISSING for an absent parent: {:?}",
+            detail.metadata
+        ),
+    )?;
+    ok(
+        "PutObjects of the absent parent",
+        suite
+            .put_objects(write, &repo.id, vec![parent_enc], Vec::new())
+            .await,
+    )?;
+    let states = ok(
+        "CheckObjects after the absent parent arrives",
+        suite
+            .check_objects(write, &repo.id, vec![child_id.as_bytes().to_vec()])
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Complete)],
+        format!("the commit whose parent arrived is {states:?}"),
+    )?;
+    let accepted = ok(
+        "UpdateRefs to the commit whose parent arrived",
+        update_refs(
+            suite,
+            &repo.id,
+            vec![update(
+                bookmark("child"),
+                "",
+                &child_id.hex(),
+                v1::Visibility::Unspecified,
+            )],
+        )
+        .await,
+    )?;
+    ensure(
+        accepted.operation.is_some(),
+        "UpdateRefs to the complete child recorded no operation",
+    )?;
+
+    // A commit whose tree names a blob, or whose parent names a tree, lists
+    // that object as invalid and never becomes COMPLETE.
+    let (leaf_id, leaf_enc) = fixtures::blob(b"leaf");
+    let (leaf_tree_id, leaf_tree_enc) =
+        fixtures::tree(vec![fixtures::file_entry("a", leaf_id, false, 4)]);
+    ok(
+        "PutObjects of the valid leaf tree",
+        suite
+            .put_objects(write, &repo.id, vec![leaf_enc, leaf_tree_enc], Vec::new())
+            .await,
+    )?;
+    let (blob_tree_commit, blob_tree_enc) =
+        fixtures::commit(vec![ObjectId::ROOT_COMMIT], leaf_id, [0x73; 16]);
+    let (tree_parent_commit, tree_parent_enc) =
+        fixtures::commit(vec![leaf_tree_id], ObjectId::EMPTY_TREE, [0x74; 16]);
+    let put = ok(
+        "PutObjects of commits with wrong-kind edges",
+        suite
+            .put_objects(
+                write,
+                &repo.id,
+                vec![blob_tree_enc, tree_parent_enc],
+                Vec::new(),
+            )
+            .await,
+    )?;
+    ensure(
+        put.states == vec![i32::from(v1::ObjectState::Present); 2],
+        format!("wrong-kind commits are {:?}, not PRESENT", put.states),
+    )?;
+    for (bookmark_name, commit, invalid_id) in [
+        ("blob-tree", blob_tree_commit, leaf_id),
+        ("tree-parent", tree_parent_commit, leaf_tree_id),
+    ] {
+        let detail = expect_error(
+            "UpdateRefs to a commit with a wrong-kind edge",
+            update_refs(
+                suite,
+                &repo.id,
+                vec![update(
+                    bookmark(bookmark_name),
+                    "",
+                    &commit.hex(),
+                    v1::Visibility::Unspecified,
+                )],
+            )
+            .await,
+            tonic::Code::FailedPrecondition,
+            reef_api::v1::ErrorKind::Conflict,
+            reef_api::error::OBJECTS_MISSING,
+        )?;
+        let invalid_lines = lines(detail.metadata.get("invalid").map_or("", String::as_str));
+        ensure(
+            invalid_lines.contains(&invalid_id.hex().as_str())
+                && detail.metadata.get("missing_count").map(String::as_str) == Some("0"),
+            format!(
+                "OBJECTS_MISSING for a wrong-kind edge: {:?}",
+                detail.metadata
+            ),
+        )?;
+    }
     Ok(())
 }

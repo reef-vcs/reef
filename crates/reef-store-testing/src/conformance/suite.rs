@@ -83,6 +83,16 @@ impl From<String> for CaseError {
     }
 }
 
+/// Finishes a case whose hook-free assertions passed: `Skipped` naming every
+/// hook-dependent part that could not run, or `Passed` when none was skipped.
+pub(crate) fn finish(skips: &[String]) -> Result<(), CaseError> {
+    if skips.is_empty() {
+        Ok(())
+    } else {
+        Err(CaseError::Skipped(skips.join("; ")))
+    }
+}
+
 /// `condition`, or a failure naming `message`.
 pub(crate) fn ensure(condition: bool, message: impl Into<String>) -> Result<(), CaseError> {
     if condition {
@@ -168,6 +178,7 @@ pub(crate) struct Suite {
     pub(crate) tokens: Tokens,
     pub(crate) control: Option<Arc<dyn Control>>,
     channel: Channel,
+    call_timeout: Duration,
     run_id: String,
     counter: AtomicU32,
     stats: Mutex<Stats>,
@@ -175,7 +186,11 @@ pub(crate) struct Suite {
 
 impl Suite {
     /// Connects to `endpoint` over TLS, pinned by SPKI.
-    pub(crate) async fn connect(endpoint: &Endpoint, tokens: &Tokens) -> Result<Suite, String> {
+    pub(crate) async fn connect(
+        endpoint: &Endpoint,
+        tokens: &Tokens,
+        call_timeout: Duration,
+    ) -> Result<Suite, String> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = PinVerifier {
             pin: endpoint.pin.clone(),
@@ -209,10 +224,25 @@ impl Suite {
             tokens: tokens.clone(),
             control: endpoint.control.clone(),
             channel,
+            call_timeout,
             run_id,
             counter: AtomicU32::new(0),
             stats: Mutex::new(Stats::default()),
         })
+    }
+
+    /// Runs one suite call under the configured timeout.
+    async fn call<F, T>(&self, future: F) -> Result<T, Status>
+    where
+        F: Future<Output = Result<T, Status>>,
+    {
+        match tokio::time::timeout(self.call_timeout, future).await {
+            Ok(result) => result,
+            Err(_) => Err(Status::deadline_exceeded(format!(
+                "the suite's {:?} per-call timeout expired",
+                self.call_timeout
+            ))),
+        }
     }
 
     fn record<T: prost::Message>(&self, message: &T) {
@@ -297,8 +327,8 @@ impl Suite {
         token: &str,
     ) -> Result<v1::GetStoreInfoResponse, Status> {
         let mut client = RepositoryServiceClient::new(self.channel.clone());
-        let response = client
-            .get_store_info(Self::request(v1::GetStoreInfoRequest {}, token))
+        let response = self
+            .call(client.get_store_info(Self::request(v1::GetStoreInfoRequest {}, token)))
             .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
@@ -317,8 +347,8 @@ impl Suite {
             object_format,
             default_bookmark: default_bookmark.to_owned(),
         };
-        let response = client
-            .create_repository(Self::request(request, token))
+        let response = self
+            .call(client.create_repository(Self::request(request, token)))
             .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
@@ -333,7 +363,9 @@ impl Suite {
         let request = v1::GetRepositoryRequest {
             repository: repository.to_owned(),
         };
-        let response = client.get_repository(Self::request(request, token)).await?;
+        let response = self
+            .call(client.get_repository(Self::request(request, token)))
+            .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
     }
@@ -349,7 +381,9 @@ impl Suite {
             repository: repository.to_owned(),
             ids,
         };
-        let response = client.check_objects(Self::request(request, token)).await?;
+        let response = self
+            .call(client.check_objects(Self::request(request, token)))
+            .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
     }
@@ -367,7 +401,9 @@ impl Suite {
             objects,
             parts,
         };
-        let response = client.put_objects(Self::request(request, token)).await?;
+        let response = self
+            .call(client.put_objects(Self::request(request, token)))
+            .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
     }
@@ -378,7 +414,9 @@ impl Suite {
         request: v1::FetchObjectsRequest,
     ) -> Result<Streaming<v1::FetchObjectsResponse>, Status> {
         let mut client = ObjectServiceClient::new(self.channel.clone());
-        let response = client.fetch_objects(Self::request(request, token)).await?;
+        let response = self
+            .call(client.fetch_objects(Self::request(request, token)))
+            .await?;
         Ok(response.into_inner())
     }
 
@@ -388,23 +426,63 @@ impl Suite {
         request: v1::FetchCommitsRequest,
     ) -> Result<Streaming<v1::FetchCommitsResponse>, Status> {
         let mut client = ObjectServiceClient::new(self.channel.clone());
-        let response = client.fetch_commits(Self::request(request, token)).await?;
+        let response = self
+            .call(client.fetch_commits(Self::request(request, token)))
+            .await?;
         Ok(response.into_inner())
     }
 
-    /// The next frame of `stream`, recorded in the suite's sizes.
+    /// The next frame of `stream`, recorded in the suite's sizes, under the
+    /// per-call timeout, with a gRPC error kept as a status for cases that
+    /// assert an error reason mid-stream.
+    pub(crate) async fn next_frame_status<T: prost::Message + Default>(
+        &self,
+        stream: &mut Streaming<T>,
+    ) -> Result<Option<T>, Status> {
+        match tokio::time::timeout(self.call_timeout, stream.message()).await {
+            Ok(Ok(Some(message))) => {
+                self.record(&message);
+                Ok(Some(message))
+            }
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(Status::deadline_exceeded(format!(
+                "no stream frame within the suite's {:?} per-call timeout",
+                self.call_timeout
+            ))),
+        }
+    }
+
+    /// The next frame of `stream`, recorded in the suite's sizes, under the
+    /// per-call timeout.
     pub(crate) async fn next_frame<T: prost::Message + Default>(
         &self,
         stream: &mut Streaming<T>,
     ) -> Result<Option<T>, CaseError> {
-        match stream.message().await {
-            Ok(Some(message)) => {
-                self.record(&message);
-                Ok(Some(message))
-            }
-            Ok(None) => Ok(None),
-            Err(status) => Err(status.into()),
-        }
+        self.next_frame_status(stream)
+            .await
+            .map_err(CaseError::from)
+    }
+
+    /// Calls `path` on the server; used to check that an undeclared method is
+    /// refused before any handler.
+    pub(crate) async fn call_unknown(&self, path: &'static str, token: &str) -> Result<(), Status> {
+        let mut grpc = tonic::client::Grpc::new(self.channel.clone());
+        let codec =
+            tonic_prost::ProstCodec::<v1::GetStoreInfoRequest, v1::GetStoreInfoResponse>::default();
+        let url = path
+            .parse()
+            .map_err(|_| Status::internal(format!("bad path {path}")))?;
+        let request = Self::request(v1::GetStoreInfoRequest {}, token);
+        let future = async {
+            grpc.ready()
+                .await
+                .map_err(|error| Status::unavailable(error.to_string()))?;
+            grpc.unary(request, url, codec).await
+        };
+        let response = self.call(future).await?;
+        self.record(response.get_ref());
+        Ok(())
     }
 
     pub(crate) async fn list_refs(
@@ -413,7 +491,9 @@ impl Suite {
         request: v1::ListRefsRequest,
     ) -> Result<v1::ListRefsResponse, Status> {
         let mut client = RefServiceClient::new(self.channel.clone());
-        let response = client.list_refs(Self::request(request, token)).await?;
+        let response = self
+            .call(client.list_refs(Self::request(request, token)))
+            .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
     }
@@ -424,7 +504,9 @@ impl Suite {
         request: v1::UpdateRefsRequest,
     ) -> Result<v1::UpdateRefsResponse, Status> {
         let mut client = RefServiceClient::new(self.channel.clone());
-        let response = client.update_refs(Self::request(request, token)).await?;
+        let response = self
+            .call(client.update_refs(Self::request(request, token)))
+            .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
     }
@@ -435,8 +517,8 @@ impl Suite {
         request: v1::ListStoreOperationsRequest,
     ) -> Result<v1::ListStoreOperationsResponse, Status> {
         let mut client = LogServiceClient::new(self.channel.clone());
-        let response = client
-            .list_store_operations(Self::request(request, token))
+        let response = self
+            .call(client.list_store_operations(Self::request(request, token)))
             .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
@@ -448,8 +530,8 @@ impl Suite {
         request: v1::SubscribeStoreOperationsRequest,
     ) -> Result<Streaming<v1::SubscribeStoreOperationsResponse>, Status> {
         let mut client = LogServiceClient::new(self.channel.clone());
-        let response = client
-            .subscribe_store_operations(Self::request(request, token))
+        let response = self
+            .call(client.subscribe_store_operations(Self::request(request, token)))
             .await?;
         Ok(response.into_inner())
     }
@@ -460,8 +542,8 @@ impl Suite {
         request: v1::PutAttestationsRequest,
     ) -> Result<v1::PutAttestationsResponse, Status> {
         let mut client = AttestationServiceClient::new(self.channel.clone());
-        let response = client
-            .put_attestations(Self::request(request, token))
+        let response = self
+            .call(client.put_attestations(Self::request(request, token)))
             .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
@@ -473,8 +555,8 @@ impl Suite {
         request: v1::ListAttestationsRequest,
     ) -> Result<v1::ListAttestationsResponse, Status> {
         let mut client = AttestationServiceClient::new(self.channel.clone());
-        let response = client
-            .list_attestations(Self::request(request, token))
+        let response = self
+            .call(client.list_attestations(Self::request(request, token)))
             .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
@@ -587,3 +669,32 @@ pub(crate) fn millis(ms: i64) -> Duration {
 
 #[allow(dead_code, reason = "used by cases that report timing")]
 pub(crate) const _KEEPALIVE_LIMIT: Duration = Duration::from_secs(15);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance::Options;
+
+    #[tokio::test]
+    async fn per_call_timeout_fails_a_pending_call() {
+        let options = Options::default();
+        assert_eq!(options.call_timeout, Duration::from_secs(30));
+        let channel = TonicEndpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let suite = Suite {
+            tokens: Tokens {
+                read: "read".to_owned(),
+                write: "write".to_owned(),
+                write_two: "write_two".to_owned(),
+                admin: "admin".to_owned(),
+            },
+            control: None,
+            channel,
+            call_timeout: Duration::from_millis(20),
+            run_id: "test".to_owned(),
+            counter: AtomicU32::new(0),
+            stats: Mutex::new(Stats::default()),
+        };
+        let result: Result<(), Status> = suite.call(std::future::pending()).await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+    }
+}

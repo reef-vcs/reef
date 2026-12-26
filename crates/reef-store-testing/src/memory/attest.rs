@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use reef_api::store::v1;
 use reef_evidence::keys::{KeyId, PublicKey};
 use reef_evidence::session::{self, Authority, IssuerKind};
+use reef_evidence::sigstore::{TrustedRoot, check_sigstore_bundle};
 use reef_evidence::witness::{self, MAX_WITNESS_ENVELOPE};
 use reef_evidence::{Invalid, MAX_ENVELOPE_BYTES, Verified, provenance};
 use tonic::Status;
@@ -61,6 +62,7 @@ struct CheckedAtt {
 fn check_attestation(
     att: &v1::Attestation,
     index: usize,
+    trusted_root: &TrustedRoot,
 ) -> Result<(CheckedAtt, Vec<StoredWitness>), Status> {
     if att.envelope.len() > MAX_ENVELOPE_BYTES {
         return Err(attestation_invalid(
@@ -114,20 +116,35 @@ fn check_attestation(
         },
     };
     if !att.certificate.is_empty() {
-        let issuer = PublicKey::from_spki(&att.issuer_public_key)
-            .map_err(|error| attestation_invalid(index, None, "certificate", error.to_string()))?;
         let signer = PublicKey::from_spki(&att.public_key)
             .map_err(|error| attestation_invalid(index, None, "certificate", error.to_string()))?;
-        let authority = Authority {
-            key: issuer.clone(),
-            kind: IssuerKind::ReefDaemon,
-            revocation: None,
+        let bound_key_id = if att.issuer_public_key.is_empty() {
+            // A Sigstore keyless binding travels as the bundle in
+            // `certificate`, verified against the store's trusted root
+            // (ADR 0127 decision 11, ADR 0066).
+            let certified =
+                check_sigstore_bundle(&att.certificate, trusted_root).map_err(|error| {
+                    attestation_invalid(index, None, "certificate", error.to_string())
+                })?;
+            certified.public_key.id().clone()
+        } else {
+            let issuer = PublicKey::from_spki(&att.issuer_public_key).map_err(|error| {
+                attestation_invalid(index, None, "certificate", error.to_string())
+            })?;
+            let authority = Authority {
+                key: issuer.clone(),
+                kind: IssuerKind::ReefDaemon,
+                revocation: None,
+            };
+            let issuer_id = issuer.id().clone();
+            let lookup = |id: &KeyId| (id == &issuer_id).then(|| authority.clone());
+            let certified =
+                session::check_certificate(&att.certificate, &lookup).map_err(|error| {
+                    attestation_invalid(index, None, "certificate", error.to_string())
+                })?;
+            certified.binding.public_key.id().clone()
         };
-        let issuer_id = issuer.id().clone();
-        let lookup = |id: &KeyId| (id == &issuer_id).then(|| authority.clone());
-        let certified = session::check_certificate(&att.certificate, &lookup)
-            .map_err(|error| attestation_invalid(index, None, "certificate", error.to_string()))?;
-        if certified.binding.public_key.id() != signer.id() {
+        if bound_key_id != *signer.id() {
             return Err(attestation_invalid(
                 index,
                 None,
@@ -283,7 +300,7 @@ pub(crate) fn put_attestations(
     }
     let mut validated = Vec::with_capacity(request.attestations.len());
     for (index, att) in request.attestations.iter().enumerate() {
-        validated.push(check_attestation(att, index)?);
+        validated.push(check_attestation(att, index, &shared.trusted_root)?);
     }
     let mut data = shared.lock();
     let repo_id = resolved_repo(&data, &request.repository)?;

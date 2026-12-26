@@ -6,7 +6,7 @@ use reef_api::store::v1;
 use tokio::time::timeout;
 
 use crate::conformance::fixtures;
-use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, need, ok};
+use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, finish, need, ok};
 
 async fn update_bookmark(
     suite: &Suite,
@@ -47,10 +47,9 @@ async fn frame(
 }
 
 /// `subscriptions`: replay after a sequence then live, filters, a keepalive
-/// within 15 s, `TOO_FAR_BEHIND` beyond 10,000, and `STORE_RESTORED` after a
-/// restore.
+/// within 15 s from the store clock, `TOO_FAR_BEHIND` beyond 10,000 at
+/// subscribe time and mid-stream, and `STORE_RESTORED` after a restore.
 pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
-    let control = suite.control()?;
     let read = &suite.tokens.read;
     let write = &suite.tokens.write;
     let repo = suite.fresh_repo("subs", "main").await?;
@@ -76,7 +75,7 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
         "preparing the subscription log recorded no operation",
     )?;
 
-    // Replay after a sequence, then live.
+    // Replay after a sequence, then live. Hook-free.
     {
         let mut stream = ok(
             "SubscribeStoreOperations replay",
@@ -132,6 +131,7 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
     }
 
     // Filters: a bookmark update outside the filter is not delivered.
+    // Hook-free.
     {
         let head = need(
             ok("GetRepository", suite.get_repository(read, &repo.id).await)?.repository,
@@ -196,7 +196,14 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
         )?;
     }
 
-    // A keepalive arrives within 15 s.
+    let mut skips = Vec::new();
+    let Ok(control) = suite.control() else {
+        skips.push("the store offers no test control hooks".to_owned());
+        return finish(&skips);
+    };
+
+    // The 15 s keepalive interval itself: idle subscription, advance the
+    // store clock 15 s with no operations, expect an empty frame.
     {
         let mut stream = ok(
             "SubscribeStoreOperations for keepalive",
@@ -205,79 +212,58 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
                     read,
                     v1::SubscribeStoreOperationsRequest {
                         repository: repo.id.clone(),
-                        ..Default::default()
+                        after_sequence: None,
+                        change_ids: Vec::new(),
+                        bookmarks: Vec::new(),
+                        epoch: None,
                     },
                 )
                 .await,
         )?;
-        let started = Instant::now();
-        if !control.keepalive_now() {
-            return Err(CaseError::skipped("the store declined keepalive_now"));
+        if control.advance_clock(Duration::from_secs(15)) {
+            match timeout(Duration::from_secs(5), suite.next_frame(&mut stream)).await {
+                Ok(Ok(Some(frame))) => {
+                    ensure(
+                        frame.operations.is_empty(),
+                        format!(
+                            "the 15 s keepalive carried {} operations",
+                            frame.operations.len()
+                        ),
+                    )?;
+                    ensure(frame.live, "the 15 s keepalive has live=false")?;
+                }
+                Ok(Ok(None)) => {
+                    return Err(CaseError::failed(
+                        "the keepalive subscription ended before a frame",
+                    ));
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(CaseError::failed(
+                        "no keepalive frame within 5 s after the store clock advanced 15 s",
+                    ));
+                }
+            }
+        } else {
+            skips.push("the store declined advance_clock for the keepalive".to_owned());
         }
-        let keepalive = frame(suite, &mut stream).await?;
-        ensure(
-            started.elapsed() <= Duration::from_secs(15),
-            format!("a keepalive took {:?}", started.elapsed()),
-        )?;
-        ensure(
-            keepalive.operations.is_empty(),
-            format!(
-                "a keepalive carried {} operations",
-                keepalive.operations.len()
-            ),
-        )?;
     }
 
-    // TOO_FAR_BEHIND beyond 10,000 operations, and exactly 10,000 allowed.
-    let snapshot = control
-        .snapshot()
-        .ok_or_else(|| CaseError::skipped("the store declined snapshot"))?;
-    let seeded = control.seed_operations(
-        &repo.id,
-        u32::try_from(crate::memory::MAX_BEHIND).unwrap_or(u32::MAX),
-    );
-    ensure(seeded, "the store declined seed_operations")
-        .map_err(|_| CaseError::skipped("the store declined seed_operations"))?;
-    let head = need(
-        ok(
-            "GetRepository after seeding",
-            suite.get_repository(read, &repo.id).await,
-        )?
-        .repository,
-        "GetRepository returned no repository",
-    )?
-    .head_sequence;
-    ensure(
-        head > crate::memory::MAX_BEHIND,
-        format!("the seeded head is only {head}"),
-    )?;
-    expect_error(
-        "SubscribeStoreOperations 10,001 behind",
+    let Some(snapshot) = control.snapshot() else {
+        skips.push("the store declined snapshot".to_owned());
+        return finish(&skips);
+    };
+
+    // Live TOO_FAR_BEHIND: an idle subscription stays at its cursor, then
+    // more than 10,000 operations are recorded.
+    let mut live = ok(
+        "SubscribeStoreOperations for live TOO_FAR_BEHIND",
         suite
             .subscribe_store_operations(
                 read,
                 v1::SubscribeStoreOperationsRequest {
                     repository: repo.id.clone(),
-                    after_sequence: Some(head - crate::memory::MAX_BEHIND - 1),
-                    change_ids: Vec::new(),
-                    bookmarks: Vec::new(),
-                    epoch: None,
-                },
-            )
-            .await
-            .map(|_| ()),
-        tonic::Code::FailedPrecondition,
-        reef_api::v1::ErrorKind::Conflict,
-        reef_api::error::TOO_FAR_BEHIND,
-    )?;
-    let allowed = ok(
-        "SubscribeStoreOperations exactly 10,000 behind",
-        suite
-            .subscribe_store_operations(
-                read,
-                v1::SubscribeStoreOperationsRequest {
-                    repository: repo.id.clone(),
-                    after_sequence: Some(head - crate::memory::MAX_BEHIND),
+                    after_sequence: None,
                     change_ids: Vec::new(),
                     bookmarks: Vec::new(),
                     epoch: None,
@@ -285,41 +271,177 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
             )
             .await,
     )?;
-    drop(allowed);
+    if control.seed_operations(
+        &repo.id,
+        u32::try_from(crate::memory::MAX_BEHIND + 1).unwrap_or(u32::MAX),
+    ) {
+        let status = match timeout(Duration::from_secs(5), suite.next_frame_status(&mut live)).await
+        {
+            Ok(Err(status)) => status,
+            Ok(Ok(Some(frame))) => {
+                return Err(CaseError::failed(format!(
+                    "a live subscription delivered a frame (live={}) instead of TOO_FAR_BEHIND",
+                    frame.live
+                )));
+            }
+            Ok(Ok(None)) => {
+                return Err(CaseError::failed(
+                    "the live subscription ended without TOO_FAR_BEHIND",
+                ));
+            }
+            Err(_) => {
+                return Err(CaseError::failed(
+                    "a live subscription did not send TOO_FAR_BEHIND within 5 s",
+                ));
+            }
+        };
+        expect_error(
+            "SubscribeStoreOperations more than 10,000 behind (live)",
+            Err::<(), _>(status),
+            tonic::Code::FailedPrecondition,
+            reef_api::v1::ErrorKind::Conflict,
+            reef_api::error::TOO_FAR_BEHIND,
+        )?;
 
-    // STORE_RESTORED after a restore.
-    ensure(control.restore(snapshot), "the store declined restore")
-        .map_err(|_| CaseError::skipped("the store declined restore"))?;
-    let new_epoch = ok(
-        "GetStoreInfo after restore",
-        suite.get_store_info(read).await,
-    )?
-    .epoch;
-    ensure(
-        new_epoch == epoch + 1,
-        format!(
-            "the epoch after a restore is {new_epoch}, not {}",
-            epoch + 1
-        ),
-    )?;
-    expect_error(
-        "SubscribeStoreOperations naming the old epoch",
-        suite
-            .subscribe_store_operations(
-                read,
-                v1::SubscribeStoreOperationsRequest {
-                    repository: repo.id.clone(),
-                    after_sequence: Some(1),
-                    change_ids: Vec::new(),
-                    bookmarks: Vec::new(),
-                    epoch: Some(epoch),
-                },
+        // Subscribe time: beyond 10,000 operations is refused, exactly 10,000
+        // allowed.
+        let head = need(
+            ok(
+                "GetRepository after seeding",
+                suite.get_repository(read, &repo.id).await,
+            )?
+            .repository,
+            "GetRepository returned no repository",
+        )?
+        .head_sequence;
+        ensure(
+            head > crate::memory::MAX_BEHIND,
+            format!("the seeded head is only {head}"),
+        )?;
+        expect_error(
+            "SubscribeStoreOperations 10,001 behind",
+            suite
+                .subscribe_store_operations(
+                    read,
+                    v1::SubscribeStoreOperationsRequest {
+                        repository: repo.id.clone(),
+                        after_sequence: Some(head - crate::memory::MAX_BEHIND - 1),
+                        change_ids: Vec::new(),
+                        bookmarks: Vec::new(),
+                        epoch: None,
+                    },
+                )
+                .await
+                .map(|_| ()),
+            tonic::Code::FailedPrecondition,
+            reef_api::v1::ErrorKind::Conflict,
+            reef_api::error::TOO_FAR_BEHIND,
+        )?;
+        let allowed = ok(
+            "SubscribeStoreOperations exactly 10,000 behind",
+            suite
+                .subscribe_store_operations(
+                    read,
+                    v1::SubscribeStoreOperationsRequest {
+                        repository: repo.id.clone(),
+                        after_sequence: Some(head - crate::memory::MAX_BEHIND),
+                        change_ids: Vec::new(),
+                        bookmarks: Vec::new(),
+                        epoch: None,
+                    },
+                )
+                .await,
+        )?;
+        drop(allowed);
+    } else {
+        drop(live);
+        skips.push("the store declined seed_operations".to_owned());
+    }
+
+    // A live subscription across a restore ends with STORE_RESTORED, and a
+    // subscription naming the old epoch is refused.
+    {
+        let mut live_restore = ok(
+            "SubscribeStoreOperations before restore",
+            suite
+                .subscribe_store_operations(
+                    read,
+                    v1::SubscribeStoreOperationsRequest {
+                        repository: repo.id.clone(),
+                        after_sequence: None,
+                        change_ids: Vec::new(),
+                        bookmarks: Vec::new(),
+                        epoch: None,
+                    },
+                )
+                .await,
+        )?;
+        if control.restore(snapshot) {
+            let new_epoch = ok(
+                "GetStoreInfo after restore",
+                suite.get_store_info(read).await,
+            )?
+            .epoch;
+            ensure(
+                new_epoch == epoch + 1,
+                format!(
+                    "the epoch after a restore is {new_epoch}, not {}",
+                    epoch + 1
+                ),
+            )?;
+            expect_error(
+                "SubscribeStoreOperations naming the old epoch",
+                suite
+                    .subscribe_store_operations(
+                        read,
+                        v1::SubscribeStoreOperationsRequest {
+                            repository: repo.id.clone(),
+                            after_sequence: Some(1),
+                            change_ids: Vec::new(),
+                            bookmarks: Vec::new(),
+                            epoch: Some(epoch),
+                        },
+                    )
+                    .await
+                    .map(|_| ()),
+                tonic::Code::FailedPrecondition,
+                reef_api::v1::ErrorKind::Conflict,
+                reef_api::error::STORE_RESTORED,
+            )?;
+            let status = match timeout(
+                Duration::from_secs(5),
+                suite.next_frame_status(&mut live_restore),
             )
             .await
-            .map(|_| ()),
-        tonic::Code::FailedPrecondition,
-        reef_api::v1::ErrorKind::Conflict,
-        reef_api::error::STORE_RESTORED,
-    )?;
-    Ok(())
+            {
+                Ok(Err(status)) => status,
+                Ok(Ok(Some(frame))) => {
+                    return Err(CaseError::failed(format!(
+                        "a live subscription delivered a frame (epoch {}) after a restore instead of STORE_RESTORED",
+                        frame.epoch
+                    )));
+                }
+                Ok(Ok(None)) => {
+                    return Err(CaseError::failed(
+                        "a live subscription ended after a restore without STORE_RESTORED",
+                    ));
+                }
+                Err(_) => {
+                    return Err(CaseError::failed(
+                        "a live subscription did not end with STORE_RESTORED within 5 s after a restore",
+                    ));
+                }
+            };
+            expect_error(
+                "a live subscription across a restore",
+                Err::<(), _>(status),
+                tonic::Code::FailedPrecondition,
+                reef_api::v1::ErrorKind::Conflict,
+                reef_api::error::STORE_RESTORED,
+            )?;
+        } else {
+            skips.push("the store declined restore".to_owned());
+        }
+    }
+    finish(&skips)
 }

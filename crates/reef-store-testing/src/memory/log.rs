@@ -14,8 +14,8 @@ use tonic::codegen::tokio_stream::Stream;
 
 use crate::memory::refs::invalid_page_token;
 use crate::memory::{
-    MAX_BEHIND, Shared, conflict, failure, fingerprint, invalid_argument, make_token, page_size,
-    parse_token, resolved_repo,
+    MAX_BEHIND, Shared, conflict, failure, fingerprint, invalid_argument, make_token, now_ms,
+    page_size, parse_token, resolved_repo,
 };
 
 /// The most operations one subscription frame carries.
@@ -116,17 +116,41 @@ impl<T> Stream for ChannelStream<T> {
     }
 }
 
+/// The `STORE_RESTORED` refusal when the store's epoch has changed since the
+/// subscription started.
+fn restored_status(shared: &Shared, subscribed_epoch: u64) -> Option<Status> {
+    let epoch = shared.lock().epoch;
+    (epoch != subscribed_epoch).then(|| {
+        conflict(
+            reef_api::error::STORE_RESTORED,
+            format!("the store is at epoch {epoch}, not {subscribed_epoch}"),
+            BTreeMap::from([("epoch".to_owned(), epoch.to_string())]),
+        )
+    })
+}
+
 /// Builds the live frames for newly appended operations, or `None` when
 /// the repository no longer exists.
 fn drain_live(
     shared: &Shared,
     repo_id: &str,
+    subscribed_epoch: u64,
     cursor: &mut u64,
     last_attestation: &mut u64,
     change_ids: &[String],
     bookmarks: &[String],
 ) -> Option<Result<Vec<v1::SubscribeStoreOperationsResponse>, Status>> {
     let data = shared.lock();
+    if data.epoch != subscribed_epoch {
+        return Some(Err(conflict(
+            reef_api::error::STORE_RESTORED,
+            format!(
+                "the store is at epoch {}, not {subscribed_epoch}",
+                data.epoch
+            ),
+            BTreeMap::from([("epoch".to_owned(), data.epoch.to_string())]),
+        )));
+    }
     let repo = data.repos.get(repo_id)?;
     let head = repo.head_sequence;
     if head.saturating_sub(*cursor) > MAX_BEHIND {
@@ -258,10 +282,16 @@ pub(crate) fn subscribe_store_operations(
     let guard = SubscriptionGuard {
         shared: Arc::clone(&shared),
     };
+    let subscribed_epoch = data.epoch;
+    let start_ms = now_ms(data.clock_offset);
     let mut version = shared.version.subscribe();
     let _ = version.borrow_and_update();
     let mut keepalive = shared.keepalive.subscribe();
     let _ = keepalive.borrow_and_update();
+    let mut clock = shared.clock.subscribe();
+    let _ = clock.borrow_and_update();
+    let mut shutdown = shared.shutdown.subscribe();
+    let _ = shutdown.borrow_and_update();
     let mut frames: Vec<v1::SubscribeStoreOperationsResponse> = Vec::new();
     let mut cursor = cursor_start;
     let mut last_attestation = repo.attestation_sequence;
@@ -306,12 +336,17 @@ pub(crate) fn subscribe_store_operations(
 
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<v1::SubscribeStoreOperationsResponse, Status>>(8);
+    let keepalive_ms = i64::try_from(crate::memory::KEEPALIVE.as_millis()).unwrap_or(i64::MAX);
     tokio::spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
         for frame in frames {
             if tx.send(Ok(frame)).await.is_err() {
                 return;
             }
         }
+        let mut last_keepalive_ms = start_ms;
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + crate::memory::KEEPALIVE,
             crate::memory::KEEPALIVE,
@@ -320,12 +355,21 @@ pub(crate) fn subscribe_store_operations(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    let now = shared.now_ms();
+                    if now.saturating_sub(last_keepalive_ms) < keepalive_ms {
+                        continue;
+                    }
+                    if let Some(status) = restored_status(&shared, subscribed_epoch) {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
                     let Some(frame) = keepalive_frame(&shared, &repo_id, cursor) else {
                         return;
                     };
                     if tx.send(Ok(frame)).await.is_err() {
                         return;
                     }
+                    last_keepalive_ms = now;
                 }
                 changed = version.changed() => {
                     if changed.is_err() {
@@ -334,6 +378,7 @@ pub(crate) fn subscribe_store_operations(
                     let Some(result) = drain_live(
                         &shared,
                         &repo_id,
+                        subscribed_epoch,
                         &mut cursor,
                         &mut last_attestation,
                         &change_ids,
@@ -348,6 +393,7 @@ pub(crate) fn subscribe_store_operations(
                                     return;
                                 }
                             }
+                            last_keepalive_ms = shared.now_ms();
                         }
                         Err(status) => {
                             let _ = tx.send(Err(status)).await;
@@ -359,10 +405,40 @@ pub(crate) fn subscribe_store_operations(
                     if changed.is_err() {
                         return;
                     }
+                    if let Some(status) = restored_status(&shared, subscribed_epoch) {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
                     let Some(frame) = keepalive_frame(&shared, &repo_id, cursor) else {
                         return;
                     };
                     if tx.send(Ok(frame)).await.is_err() {
+                        return;
+                    }
+                    last_keepalive_ms = shared.now_ms();
+                }
+                changed = clock.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let now = shared.now_ms();
+                    if now.saturating_sub(last_keepalive_ms) < keepalive_ms {
+                        continue;
+                    }
+                    if let Some(status) = restored_status(&shared, subscribed_epoch) {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                    let Some(frame) = keepalive_frame(&shared, &repo_id, cursor) else {
+                        return;
+                    };
+                    if tx.send(Ok(frame)).await.is_err() {
+                        return;
+                    }
+                    last_keepalive_ms = now;
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         return;
                     }
                 }

@@ -1,17 +1,26 @@
 //! Cases about objects: states, streams, parts, per-caller uploads and
 //! retention.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use reef_api::store::v1;
 use reef_objects::ObjectId;
 
 use crate::conformance::fixtures;
 use crate::conformance::suite::millis;
-use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, need, ok};
+use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, finish, need, ok};
 
 const PART: usize = 1 << 20;
 
 fn ts_ms(timestamp: Option<&prost_types::Timestamp>) -> Option<i64> {
     timestamp.map(|t| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000)
+}
+
+fn wall_ms() -> i64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// `object_states`: MISSING, PRESENT, COMPLETE, and the kind and size
@@ -136,6 +145,326 @@ pub(crate) async fn object_states(suite: &Suite) -> Result<(), CaseError> {
     ensure(
         states == vec![i32::from(v1::ObjectState::Present)],
         format!("a symlink-as-file tree became {states:?}"),
+    )?;
+
+    // A commit whose parent is absent is PRESENT, and becomes COMPLETE once
+    // the parent arrives.
+    let (parent_id, parent_enc) = fixtures::empty_commit(0x51);
+    let (child_id, child_enc) = fixtures::commit(vec![parent_id], ObjectId::EMPTY_TREE, [0x52; 16]);
+    let put = ok(
+        "PutObjects of a commit whose parent is absent",
+        suite
+            .put_objects(write, &repo.id, vec![child_enc], Vec::new())
+            .await,
+    )?;
+    ensure(
+        put.states == vec![i32::from(v1::ObjectState::Present)],
+        format!(
+            "a commit with a missing parent is {:?}, not PRESENT",
+            put.states
+        ),
+    )?;
+    let states = ok(
+        "CheckObjects of the parentless commit",
+        suite
+            .check_objects(write, &repo.id, vec![child_id.as_bytes().to_vec()])
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Present)],
+        format!("a commit with a missing parent is {states:?}"),
+    )?;
+    ok(
+        "PutObjects of the missing parent",
+        suite
+            .put_objects(write, &repo.id, vec![parent_enc], Vec::new())
+            .await,
+    )?;
+    let states = ok(
+        "CheckObjects after the parent arrives",
+        suite
+            .check_objects(write, &repo.id, vec![child_id.as_bytes().to_vec()])
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Complete)],
+        format!("a commit whose parent arrived is {states:?}, not COMPLETE"),
+    )?;
+
+    // A commit naming a non-tree object as its tree never becomes COMPLETE,
+    // and neither does one whose parent names a stored tree.
+    let (bad_tree_commit, bad_tree_commit_enc) =
+        fixtures::commit(vec![ObjectId::ROOT_COMMIT], blob_id, [0x53; 16]);
+    let put = ok(
+        "PutObjects of a commit whose tree is a blob",
+        suite
+            .put_objects(write, &repo.id, vec![bad_tree_commit_enc], Vec::new())
+            .await,
+    )?;
+    ensure(
+        put.states == vec![i32::from(v1::ObjectState::Present)],
+        format!("a commit with a blob tree is {:?}, not PRESENT", put.states),
+    )?;
+    let (bad_parent_commit, bad_parent_commit_enc) =
+        fixtures::commit(vec![tree_id], ObjectId::EMPTY_TREE, [0x54; 16]);
+    let put = ok(
+        "PutObjects of a commit whose parent is a tree",
+        suite
+            .put_objects(write, &repo.id, vec![bad_parent_commit_enc], Vec::new())
+            .await,
+    )?;
+    ensure(
+        put.states == vec![i32::from(v1::ObjectState::Present)],
+        format!(
+            "a commit with a tree parent is {:?}, not PRESENT",
+            put.states
+        ),
+    )?;
+    let states = ok(
+        "CheckObjects of the wrong-kind commits",
+        suite
+            .check_objects(
+                write,
+                &repo.id,
+                vec![
+                    bad_tree_commit.as_bytes().to_vec(),
+                    bad_parent_commit.as_bytes().to_vec(),
+                ],
+            )
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Present); 2],
+        format!("wrong-kind commits became {states:?}"),
+    )?;
+
+    // Chunk lists: a missing child, a wrong-kind child, a wrong child size
+    // and a wrong level never become COMPLETE; a file entry over them stays
+    // PRESENT too.
+    let (blob_b, blob_b_enc) = fixtures::blob(b"world");
+    let (chunk_missing, chunk_missing_enc) =
+        fixtures::chunk_list(0, 10, vec![(blob_id, 5), (blob_b, 5)]);
+    let (chunk_file, chunk_file_enc) =
+        fixtures::tree(vec![fixtures::file_entry("big", chunk_missing, false, 10)]);
+    let put = ok(
+        "PutObjects of a chunk list whose child is absent",
+        suite
+            .put_objects(
+                write,
+                &repo.id,
+                vec![chunk_missing_enc, chunk_file_enc],
+                Vec::new(),
+            )
+            .await,
+    )?;
+    ensure(
+        put.states == vec![i32::from(v1::ObjectState::Present); 2],
+        format!("a chunk list with an absent child is {:?}", put.states),
+    )?;
+    let states = ok(
+        "CheckObjects of the chunk list with an absent child",
+        suite
+            .check_objects(
+                write,
+                &repo.id,
+                vec![
+                    chunk_missing.as_bytes().to_vec(),
+                    chunk_file.as_bytes().to_vec(),
+                ],
+            )
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Present); 2],
+        format!("a chunk list with an absent child is {states:?}"),
+    )?;
+    ok(
+        "PutObjects of the missing chunk child",
+        suite
+            .put_objects(write, &repo.id, vec![blob_b_enc], Vec::new())
+            .await,
+    )?;
+    let states = ok(
+        "CheckObjects after the chunk child arrives",
+        suite
+            .check_objects(
+                write,
+                &repo.id,
+                vec![
+                    chunk_missing.as_bytes().to_vec(),
+                    chunk_file.as_bytes().to_vec(),
+                ],
+            )
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Complete); 2],
+        format!("a chunk list whose child arrived is {states:?}"),
+    )?;
+    let (chunk_wrong_kind, chunk_wrong_kind_enc) =
+        fixtures::chunk_list(0, 11, vec![(blob_id, 5), (symlink_id, 6)]);
+    let (chunk_wrong_kind_file, chunk_wrong_kind_file_enc) =
+        fixtures::tree(vec![fixtures::file_entry(
+            "big",
+            chunk_wrong_kind,
+            false,
+            11,
+        )]);
+    let (chunk_wrong_size, chunk_wrong_size_enc) =
+        fixtures::chunk_list(0, 11, vec![(blob_id, 6), (blob_b, 5)]);
+    let (chunk_wrong_size_file, chunk_wrong_size_file_enc) =
+        fixtures::tree(vec![fixtures::file_entry(
+            "big",
+            chunk_wrong_size,
+            false,
+            11,
+        )]);
+    let (chunk_wrong_level, chunk_wrong_level_enc) =
+        fixtures::chunk_list(2, 15, vec![(chunk_missing, 10), (blob_b, 5)]);
+    let put = ok(
+        "PutObjects of invalid chunk lists",
+        suite
+            .put_objects(
+                write,
+                &repo.id,
+                vec![
+                    chunk_wrong_kind_enc,
+                    chunk_wrong_kind_file_enc,
+                    chunk_wrong_size_enc,
+                    chunk_wrong_size_file_enc,
+                    chunk_wrong_level_enc,
+                ],
+                Vec::new(),
+            )
+            .await,
+    )?;
+    ensure(
+        put.states == vec![i32::from(v1::ObjectState::Present); 5],
+        format!("invalid chunk lists are {:?}, not PRESENT", put.states),
+    )?;
+    let states = ok(
+        "CheckObjects of invalid chunk lists",
+        suite
+            .check_objects(
+                write,
+                &repo.id,
+                vec![
+                    chunk_wrong_kind.as_bytes().to_vec(),
+                    chunk_wrong_kind_file.as_bytes().to_vec(),
+                    chunk_wrong_size.as_bytes().to_vec(),
+                    chunk_wrong_size_file.as_bytes().to_vec(),
+                    chunk_wrong_level.as_bytes().to_vec(),
+                ],
+            )
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Present); 5],
+        format!("invalid chunk lists became {states:?}"),
+    )?;
+
+    // B4: a 1,000-commit linear chain is all COMPLETE, its tip can be
+    // ref'd, and FetchCommits returns all 1,000 commits.
+    let mut chain_parent = ObjectId::ROOT_COMMIT;
+    let mut chain_ids = Vec::with_capacity(1000);
+    let mut chain_encodings = Vec::with_capacity(1000);
+    for index in 0..1000u16 {
+        let mut change = [0u8; 16];
+        change[..2].copy_from_slice(&index.to_le_bytes());
+        let (id, encoding) = fixtures::commit(vec![chain_parent], ObjectId::EMPTY_TREE, change);
+        chain_ids.push(id);
+        chain_encodings.push(encoding);
+        chain_parent = id;
+    }
+    let put = ok(
+        "PutObjects of a 1,000-commit chain",
+        suite
+            .put_objects(write, &repo.id, chain_encodings, Vec::new())
+            .await,
+    )?;
+    ensure(
+        put.ids.len() == 1000
+            && put
+                .states
+                .iter()
+                .all(|state| *state == i32::from(v1::ObjectState::Complete)),
+        format!(
+            "the 1,000-commit chain answered {} states, not all COMPLETE",
+            put.states.len()
+        ),
+    )?;
+    let tip = need(chain_ids.last().copied(), "the chain has no tip")?;
+    let states = ok(
+        "CheckObjects of the chain tip",
+        suite
+            .check_objects(write, &repo.id, vec![tip.as_bytes().to_vec()])
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Complete)],
+        format!("the 1,000-commit chain tip is {states:?}"),
+    )?;
+    let moved = ok(
+        "UpdateRefs to the 1,000-commit chain tip",
+        suite
+            .update_refs(
+                write,
+                v1::UpdateRefsRequest {
+                    repository: repo.id.clone(),
+                    updates: vec![v1::RefUpdate {
+                        r#ref: Some(v1::Ref {
+                            name: Some(v1::r#ref::Name::Bookmark("feature/chain".to_owned())),
+                        }),
+                        expected_commit_id: String::new(),
+                        new_commit_id: tip.hex(),
+                        visibility: i32::from(v1::Visibility::Unspecified),
+                    }],
+                    description: String::new(),
+                    agent: String::new(),
+                },
+            )
+            .await,
+    )?;
+    ensure(
+        moved.operation.is_some(),
+        "UpdateRefs to the 1,000-commit chain recorded no operation",
+    )?;
+    let fetched = fetch_all_commits(
+        suite,
+        &v1::FetchCommitsRequest {
+            repository: repo.id.clone(),
+            want_ids: vec![tip.as_bytes().to_vec()],
+            have_ids: Vec::new(),
+            resume_token: String::new(),
+        },
+        false,
+    )
+    .await?;
+    ensure(
+        fetched.messages.len() == 1000,
+        format!(
+            "FetchCommits returned {} commits of the 1,000-commit chain",
+            fetched.messages.len()
+        ),
+    )?;
+    let mut fetched_ids: Vec<String> = fetched
+        .messages
+        .iter()
+        .map(|message| ObjectId::of(message).hex())
+        .collect();
+    fetched_ids.sort();
+    let mut expected_ids: Vec<String> = chain_ids.iter().map(ObjectId::hex).collect();
+    expected_ids.sort();
+    ensure(
+        fetched_ids == expected_ids,
+        "FetchCommits returned other commits than the chain's",
     )?;
     Ok(())
 }
@@ -262,12 +591,6 @@ pub(crate) async fn streams_resume(suite: &Suite) -> Result<(), CaseError> {
 }
 
 async fn streams_resume_inner(suite: &Suite) -> Result<(), CaseError> {
-    let control = suite.control()?;
-    ensure(
-        control.set_frame_bytes(Some(1)) && control.cut_after(None),
-        "the store declined the frame hooks",
-    )
-    .map_err(|_| CaseError::skipped("the store declined the frame hooks"))?;
     let repo = suite.fresh_repo("streams", "main").await?;
     let write = &suite.tokens.write;
     let (noop_id, noop_enc) = fixtures::blob(b"abc");
@@ -334,9 +657,40 @@ async fn streams_resume_inner(suite: &Suite) -> Result<(), CaseError> {
         have_ids: Vec::new(),
         resume_token: String::new(),
     };
-    // Whole streams first, then the same streams cut after every frame.
+    // Hook-free: whole streams give the complete histories.
     let whole_commits = fetch_all_commits(suite, &commit_request, false).await?;
     let whole_objects = fetch_all_objects(suite, &object_request, false).await?;
+    ensure(
+        whole_commits.messages == vec![c0_enc.clone(), c1_enc.clone(), c2_enc.clone()],
+        format!("FetchCommits gave {} commits", whole_commits.messages.len()),
+    )?;
+    ensure(
+        whole_commits.requests == 1,
+        format!(
+            "whole FetchCommits took {} requests",
+            whole_commits.requests
+        ),
+    )?;
+    ensure(
+        whole_objects.messages.len() == 2,
+        format!(
+            "FetchObjects CLOSURE_FILES gave {} objects, not tree and blob",
+            whole_objects.messages.len()
+        ),
+    )?;
+
+    // Hook-dependent: one object per frame and cut after every frame.
+    let mut skips = Vec::new();
+    let Ok(control) = suite.control() else {
+        skips.push("the store offers no test control hooks".to_owned());
+        return finish(&skips);
+    };
+    if !(control.set_frame_bytes(Some(1)) && control.cut_after(None)) {
+        skips.push("the store declined the frame hooks".to_owned());
+        return finish(&skips);
+    }
+    let framed_commits = fetch_all_commits(suite, &commit_request, false).await?;
+    let framed_objects = fetch_all_objects(suite, &object_request, false).await?;
     ensure(
         control.cut_after(Some(1)),
         "the store declined the stream-cut hook",
@@ -349,21 +703,17 @@ async fn streams_resume_inner(suite: &Suite) -> Result<(), CaseError> {
         "resumed FetchCommits differs from the whole stream",
     )?;
     ensure(
-        cut_commits.messages == vec![c0_enc.clone(), c1_enc.clone(), c2_enc.clone()],
-        format!("FetchCommits gave {} commits", cut_commits.messages.len()),
-    )?;
-    ensure(
-        cut_commits.frames >= 3 && whole_commits.frames >= 3,
+        cut_commits.frames >= 3 && framed_commits.frames >= 3,
         format!(
             "FetchCommits had fewer than 3 frames: {}, {}",
-            cut_commits.frames, whole_commits.frames
+            cut_commits.frames, framed_commits.frames
         ),
     )?;
     ensure(
-        cut_commits.requests == cut_commits.frames && whole_commits.requests == 1,
+        cut_commits.requests == cut_commits.frames && framed_commits.requests == 1,
         format!(
-            "FetchCommits was not cut after each frame: {} requests for {} frames, whole {}",
-            cut_commits.requests, cut_commits.frames, whole_commits.requests
+            "FetchCommits was not cut after each frame: {} requests for {} frames, framed {}",
+            cut_commits.requests, cut_commits.frames, framed_commits.requests
         ),
     )?;
     ensure(
@@ -371,27 +721,20 @@ async fn streams_resume_inner(suite: &Suite) -> Result<(), CaseError> {
         "resumed FetchObjects differs from the whole stream",
     )?;
     ensure(
-        cut_objects.messages.len() == 2,
-        format!(
-            "FetchObjects CLOSURE_FILES gave {} objects, not tree and blob",
-            cut_objects.messages.len()
-        ),
-    )?;
-    ensure(
-        cut_objects.frames >= 2 && whole_objects.frames >= 2,
+        cut_objects.frames >= 2 && framed_objects.frames >= 2,
         format!(
             "FetchObjects had fewer than 2 frames: {}, {}",
-            cut_objects.frames, whole_objects.frames
+            cut_objects.frames, framed_objects.frames
         ),
     )?;
     ensure(
-        cut_objects.requests == cut_objects.frames && whole_objects.requests == 1,
+        cut_objects.requests == cut_objects.frames && framed_objects.requests == 1,
         format!(
-            "FetchObjects was not cut after each frame: {} requests for {} frames, whole {}",
-            cut_objects.requests, cut_objects.frames, whole_objects.requests
+            "FetchObjects was not cut after each frame: {} requests for {} frames, framed {}",
+            cut_objects.requests, cut_objects.frames, framed_objects.requests
         ),
     )?;
-    Ok(())
+    finish(&skips)
 }
 
 /// `large_objects_in_parts`: a 5 MiB tree put in parts, cut after the
@@ -707,13 +1050,14 @@ pub(crate) async fn partial_uploads_are_per_caller(suite: &Suite) -> Result<(), 
     Ok(())
 }
 
-/// `retained_until_is_a_day_ahead`, and an object reported present is still
-/// there after the collector runs before that time.
+/// `retained_until_is_a_day_ahead`, and an object and a partial upload that
+/// were reported retained stay there when the collector runs after their
+/// upload deadline but before the deadline a later read reported.
 pub(crate) async fn retained_until_is_a_day_ahead(suite: &Suite) -> Result<(), CaseError> {
-    let control = suite.control()?;
+    let control = suite.control().ok();
     let before = control
-        .now_ms()
-        .ok_or_else(|| CaseError::skipped("the store does not report its clock"))?;
+        .and_then(|control| control.now_ms())
+        .unwrap_or_else(wall_ms);
     let repo = suite.fresh_repo("retained", "").await?;
     let write = &suite.tokens.write;
     let (blob_id, blob_enc) = fixtures::blob(b"retained");
@@ -783,29 +1127,8 @@ pub(crate) async fn retained_until_is_a_day_ahead(suite: &Suite) -> Result<(), C
         data: Vec::new(),
         complete: false,
     };
-    // Before the deadline the collector keeps both.
-    let now = control
-        .now_ms()
-        .ok_or_else(|| CaseError::skipped("the store does not report its clock"))?;
-    let advance = (retain - 60_000 - now).max(0);
-    ensure(
-        control.advance_clock(millis(advance)) && control.collect(),
-        "the store declined the clock or collector",
-    )
-    .map_err(|_| CaseError::skipped("the store declined the clock or collector"))?;
-    let states = ok(
-        "CheckObjects before retained_until",
-        suite
-            .check_objects(write, &repo.id, vec![blob_id.as_bytes().to_vec()])
-            .await,
-    )?
-    .states;
-    ensure(
-        states == vec![i32::from(v1::ObjectState::Complete)],
-        format!("the collector removed a retained object early: {states:?}"),
-    )?;
     let probe_before = ok(
-        "probe before retained_until",
+        "probe of the retained partial",
         suite
             .put_objects(write, &repo.id, Vec::new(), vec![probe.clone()])
             .await,
@@ -815,26 +1138,135 @@ pub(crate) async fn retained_until_is_a_day_ahead(suite: &Suite) -> Result<(), C
             .parts
             .first()
             .is_some_and(|part| part.received == PART as u64),
+        format!("the first probe answered {:?}", probe_before.parts),
+    )?;
+
+    // Hook-dependent: the collector respects the replaced deadlines.
+    let mut skips = Vec::new();
+    let Some(control) = control else {
+        skips.push("the store offers no test control hooks".to_owned());
+        return finish(&skips);
+    };
+    let Some(now) = control.now_ms() else {
+        skips.push("the store does not report its clock".to_owned());
+        return finish(&skips);
+    };
+    // Advance to an hour before the upload deadline, then read both so
+    // CheckObjects / the probe extends their retention to a day from now.
+    let read_at = retain.min(partial_retain) - 3_600_000;
+    let advance = (read_at - now).max(0);
+    if !(control.advance_clock(millis(advance)) && control.collect()) {
+        skips.push("the store declined the clock or collector".to_owned());
+        return finish(&skips);
+    }
+    let extended = ok(
+        "CheckObjects extending retention",
+        suite
+            .check_objects(write, &repo.id, vec![blob_id.as_bytes().to_vec()])
+            .await,
+    )?;
+    let extended_retain = need(
+        ts_ms(extended.retained_until.as_ref()),
+        "CheckObjects gave no retained_until",
+    )?;
+    ensure(
+        extended.states == vec![i32::from(v1::ObjectState::Complete)],
+        format!("the blob before its deadline is {:?}", extended.states),
+    )?;
+    ensure(
+        extended_retain > retain,
         format!(
-            "the collector removed a partial early: {:?}",
-            probe_before.parts
+            "CheckObjects reported retained_until {extended_retain}, not past the upload's {retain}"
         ),
     )?;
-    // After the deadline the collector drops both. Reading them before the
-    // deadline extended their retention to a day from that read.
-    let deadline = retain
-        .max(checked_retain)
-        .max(partial_retain)
-        .max(ts_ms(probe_before.retained_until.as_ref()).unwrap_or(retain));
-    let now = control
-        .now_ms()
-        .ok_or_else(|| CaseError::skipped("the store does not report its clock"))?;
-    let advance = (deadline + 60_000 - now).max(0);
+    let probe_extended = ok(
+        "probe extending a partial's retention",
+        suite
+            .put_objects(write, &repo.id, Vec::new(), vec![probe.clone()])
+            .await,
+    )?;
+    let probe_extended_retain = need(
+        ts_ms(probe_extended.retained_until.as_ref()),
+        "PutObjects gave no retained_until for an extended partial",
+    )?;
+    let received = probe_extended.parts.first().map_or(0, |part| part.received);
     ensure(
-        control.advance_clock(millis(advance)) && control.collect(),
-        "the store declined the clock or collector",
-    )
-    .map_err(|_| CaseError::skipped("the store declined the clock or collector"))?;
+        received == PART as u64,
+        format!("the extending probe answered {received} bytes"),
+    )?;
+    ensure(
+        probe_extended_retain > partial_retain,
+        format!(
+            "the probe reported retained_until {probe_extended_retain}, not past the partial's {partial_retain}"
+        ),
+    )?;
+    // Collect after both upload deadlines but before both extended ones.
+    let collect_at = retain.max(partial_retain) + 60_000;
+    ensure(
+        collect_at < extended_retain && collect_at < probe_extended_retain,
+        format!(
+            "the extension gap is too small: collect at {collect_at}, extended {extended_retain}/{probe_extended_retain}"
+        ),
+    )?;
+    let Some(now) = control.now_ms() else {
+        skips.push("the store does not report its clock".to_owned());
+        return finish(&skips);
+    };
+    if !(control.advance_clock(millis((collect_at - now).max(0))) && control.collect()) {
+        skips.push("the store declined the clock or collector".to_owned());
+        return finish(&skips);
+    }
+    let states = ok(
+        "CheckObjects after the upload deadline",
+        suite
+            .check_objects(write, &repo.id, vec![blob_id.as_bytes().to_vec()])
+            .await,
+    )?
+    .states;
+    ensure(
+        states == vec![i32::from(v1::ObjectState::Complete)],
+        format!("the collector removed an object before the extended retained_until: {states:?}"),
+    )?;
+    let after_collect = ok(
+        "CheckObjects reading the extended deadline",
+        suite
+            .check_objects(write, &repo.id, vec![blob_id.as_bytes().to_vec()])
+            .await,
+    )?;
+    let after_collect_retain = need(
+        ts_ms(after_collect.retained_until.as_ref()),
+        "CheckObjects gave no retained_until",
+    )?;
+    let probe_kept = ok(
+        "probe after the upload deadline",
+        suite
+            .put_objects(write, &repo.id, Vec::new(), vec![probe.clone()])
+            .await,
+    )?;
+    let probe_kept_retain = need(
+        ts_ms(probe_kept.retained_until.as_ref()),
+        "PutObjects gave no retained_until for the kept partial",
+    )?;
+    ensure(
+        probe_kept
+            .parts
+            .first()
+            .is_some_and(|part| part.received == PART as u64),
+        format!(
+            "the collector removed a partial before the extended retained_until: {:?}",
+            probe_kept.parts
+        ),
+    )?;
+    // After the extended deadlines the collector drops both.
+    let deadline = after_collect_retain.max(probe_kept_retain);
+    let Some(now) = control.now_ms() else {
+        skips.push("the store does not report its clock".to_owned());
+        return finish(&skips);
+    };
+    if !(control.advance_clock(millis((deadline + 60_000 - now).max(0))) && control.collect()) {
+        skips.push("the store declined the clock or collector".to_owned());
+        return finish(&skips);
+    }
     let states = ok(
         "CheckObjects after retained_until",
         suite
@@ -862,5 +1294,5 @@ pub(crate) async fn retained_until_is_a_day_ahead(suite: &Suite) -> Result<(), C
             probe_after.parts
         ),
     )?;
-    Ok(())
+    finish(&skips)
 }

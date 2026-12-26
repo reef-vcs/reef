@@ -3897,12 +3897,14 @@ dependencies = [
  "reef-api",
  "reef-evidence",
  "reef-objects",
+ "reef-testing",
  "ring",
  "rustls",
  "rustls-webpki",
  "tokio",
  "tokio-rustls",
  "tonic",
+ "tonic-prost",
 ]
 
 [[package]]

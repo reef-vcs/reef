@@ -187,6 +187,10 @@ impl std::error::Error for AuthError {}
 /// Resolves a bearer credential to its caller.
 pub trait Authenticator: Send + Sync + 'static {
     /// The caller `bearer` names, or why it is not a live credential.
+    ///
+    /// A production implementation compares the credential against its stored
+    /// secret with a constant-time comparison (it should hash the secret
+    /// first and compare the digests, so an attacker cannot time a prefix).
     fn authenticate(&self, bearer: &str) -> Result<Caller, AuthError>;
 }
 
@@ -248,10 +252,48 @@ fn bearer_of(value: &str) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !credential.is_empty()).then_some(credential)
 }
 
+/// The `UNIMPLEMENTED` status for a path under a Reef API package that names
+/// no declared method: `UNIMPLEMENTED`, reason `UNKNOWN_METHOD`, metadata
+/// `method`.
+fn unknown_method(path: &str) -> Status {
+    let message = format!("this store does not serve {path}");
+    let detail = v1::ErrorDetail {
+        kind: v1::ErrorKind::Unsupported.into(),
+        reason: crate::error::UNKNOWN_METHOD.to_owned(),
+        chain: vec![message.clone()],
+        hint: String::new(),
+        next: Vec::new(),
+        metadata: [("method".to_owned(), path.to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    crate::error::status(tonic::Code::Unimplemented, message, &detail)
+}
+
+/// The refusal for a path outside the Reef API packages' access tables: an
+/// undeclared service is never reachable without authentication.
+fn undeclared_path(path: &str) -> Status {
+    let message = format!("this store refuses undeclared path {path}");
+    let detail = v1::ErrorDetail {
+        kind: v1::ErrorKind::PermissionDenied.into(),
+        reason: String::new(),
+        chain: vec![message.clone()],
+        hint: String::new(),
+        next: Vec::new(),
+        metadata: [("method".to_owned(), path.to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    crate::error::status(tonic::Code::PermissionDenied, message, &detail)
+}
+
 /// The tower layer that authenticates and authorizes every declared method.
 ///
-/// A path that names no declared method of `reef.store.v1` or `reef.api.v1`
-/// passes through unchanged, so the server answers it `UNIMPLEMENTED`.
+/// It fails closed for every other path: a path under `reef.store.v1.` or
+/// `reef.api.v1.` that names no declared method is `UNIMPLEMENTED` with
+/// reason `UNKNOWN_METHOD`, as the remote gate answers a newer client, and
+/// any other undeclared path is refused with `PERMISSION_DENIED` before the
+/// inner service runs.
 #[derive(Clone)]
 pub struct AuthLayer {
     authenticator: Arc<dyn Authenticator>,
@@ -307,28 +349,34 @@ where
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
         let path = request.uri().path().to_owned();
         let authorization = request.headers_mut().remove(header::AUTHORIZATION);
-        let access = crate::store_access(&path).or_else(|| crate::access(&path));
-        if let Some(access) = access {
-            let resolved = authorization
-                .as_ref()
-                .and_then(|value| value.to_str().ok())
-                .and_then(bearer_of)
-                .ok_or(AuthError::TokenInvalid {
-                    state: TokenState::Unknown,
-                })
-                .and_then(|bearer| self.authenticator.authenticate(bearer))
-                .and_then(|caller| {
-                    self.authorizer.allow(&caller, None, access, &path)?;
-                    Ok(caller)
-                });
-            match resolved {
-                Ok(caller) => {
-                    request.extensions_mut().insert(caller);
-                }
-                Err(error) => {
-                    let status = error.status();
-                    return Box::pin(async move { Ok(status.into_http()) });
-                }
+        let Some(access) = crate::store_access(&path).or_else(|| crate::access(&path)) else {
+            let status = if path.starts_with("/reef.store.v1.") || path.starts_with("/reef.api.v1.")
+            {
+                unknown_method(&path)
+            } else {
+                undeclared_path(&path)
+            };
+            return Box::pin(async move { Ok(status.into_http()) });
+        };
+        let resolved = authorization
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(bearer_of)
+            .ok_or(AuthError::TokenInvalid {
+                state: TokenState::Unknown,
+            })
+            .and_then(|bearer| self.authenticator.authenticate(bearer))
+            .and_then(|caller| {
+                self.authorizer.allow(&caller, None, access, &path)?;
+                Ok(caller)
+            });
+        match resolved {
+            Ok(caller) => {
+                request.extensions_mut().insert(caller);
+            }
+            Err(error) => {
+                let status = error.status();
+                return Box::pin(async move { Ok(status.into_http()) });
             }
         }
         // The service that was polled ready serves this request; a clone
@@ -503,7 +551,6 @@ mod tests {
 
     #[test]
     fn interceptor_refuses_a_missing_bad_or_weak_credential() {
-        let path = "/reef.store.v1.ReferenceService/NoSuchMethod";
         let mut service = layer(Scope::Read).layer(Echo);
         // A declared method the token's scope does not allow.
         let denied = poll(service.call(request(
@@ -528,8 +575,36 @@ mod tests {
                 crate::error::STORE_TOKEN_INVALID
             );
         }
-        // A path that names no declared method passes through to the server.
-        let unknown = poll(service.call(request(path, None))).unwrap();
-        assert!(unknown.extensions().get::<Status>().is_none());
+    }
+
+    #[test]
+    fn interceptor_fails_closed_for_undeclared_paths() {
+        let mut service = layer(Scope::Admin).layer(Echo);
+        for path in [
+            "/reef.store.v1.ReferenceService/NoSuchMethod",
+            "/reef.store.v1.NoSuchService/Ping",
+            "/reef.api.v1.NoSuchService/Ping",
+        ] {
+            for bearer in [None, Some("Bearer reef_0123456789abcdef_secret")] {
+                let response = poll(service.call(request(path, bearer))).unwrap();
+                let status = response.extensions().get::<Status>().unwrap();
+                assert_eq!(status.code(), tonic::Code::Unimplemented, "{path}");
+                let detail = crate::error::detail(status).unwrap();
+                assert_eq!(detail.kind, i32::from(v1::ErrorKind::Unsupported));
+                assert_eq!(detail.reason, crate::error::UNKNOWN_METHOD);
+                assert_eq!(detail.metadata["method"], path);
+            }
+        }
+        for path in ["/grpc.health.v1.Health/Check", "/custom.Service/Ping"] {
+            for bearer in [None, Some("Bearer reef_0123456789abcdef_secret")] {
+                let response = poll(service.call(request(path, bearer))).unwrap();
+                let status = response.extensions().get::<Status>().unwrap();
+                assert_eq!(status.code(), tonic::Code::PermissionDenied, "{path}");
+                let detail = crate::error::detail(status).unwrap();
+                assert_eq!(detail.kind, i32::from(v1::ErrorKind::PermissionDenied));
+                assert_eq!(detail.reason, "");
+                assert_eq!(detail.metadata["method"], path);
+            }
+        }
     }
 }
