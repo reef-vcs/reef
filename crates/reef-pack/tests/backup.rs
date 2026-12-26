@@ -86,3 +86,36 @@ fn a_copy_taken_during_writes_is_consistent() {
     }
     common::assert_index_sound(&reopened2, copy2.path());
 }
+
+#[test]
+fn a_backup_after_compaction_reopens_with_every_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id_one, enc_one) = blob(&pseudo_random(51, 4_096));
+    let (id_two, enc_two) = blob(&pseudo_random(52, 4_096));
+    let (_, enc_three) = blob(&pseudo_random(53, 4_096));
+    let (_, enc_four) = blob(&pseudo_random(54, 4_096));
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for encoding in [&enc_one, &enc_two, &enc_three, &enc_four] {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    let stats = cache.gc(&[id_one, id_two], i64::MAX).unwrap();
+    assert_eq!(stats.packs_compacted, 1);
+
+    let dest = tempfile::tempdir().unwrap();
+    let stats = cache.backup_to(dest.path()).unwrap();
+    assert!(stats.packs >= 1);
+    let reopened = ObjectCache::open(dest.path()).unwrap();
+    assert_eq!(
+        reopened.get(&id_one).unwrap().as_deref(),
+        Some(enc_one.as_slice())
+    );
+    assert_eq!(
+        reopened.get(&id_two).unwrap().as_deref(),
+        Some(enc_two.as_slice())
+    );
+    common::assert_index_sound(&reopened, dest.path());
+}

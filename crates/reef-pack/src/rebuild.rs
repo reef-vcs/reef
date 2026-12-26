@@ -480,7 +480,8 @@ fn apply_rebuilt_metadata(conn: &Connection, id: ObjectId, raw: &[u8]) -> Result
 
 #[cfg(test)]
 mod helpers {
-    use reef_objects::object::Person;
+    use reef_objects::ObjectId;
+    use reef_objects::object::{Entry, EntryValue, Object, Person, Tree};
 
     pub(super) fn person() -> Person<'static> {
         Person {
@@ -489,6 +490,35 @@ mod helpers {
             millis: 1_700_000_000_000,
             tz_minutes: 0,
         }
+    }
+
+    pub(super) fn blob(seed: u64, len: usize) -> (ObjectId, Vec<u8>) {
+        let mut encoding = vec![1u8];
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            encoding.push(state as u8);
+        }
+        (ObjectId::of(&encoding), encoding)
+    }
+
+    pub(super) fn tree_with(file: ObjectId, size: u64) -> (ObjectId, Vec<u8>) {
+        let mut encoding = Vec::new();
+        Object::Tree(Tree {
+            entries: vec![Entry {
+                name: "f",
+                value: EntryValue::File {
+                    id: file,
+                    executable: false,
+                    size,
+                },
+                git_mode: None,
+            }],
+        })
+        .encode(&mut encoding);
+        (ObjectId::of(&encoding), encoding)
     }
 }
 
@@ -603,7 +633,7 @@ fn the_index_rebuilds_from_packs() {
         cache.file_size(&blob_id).unwrap(),
         Some(content.len() as u64)
     );
-    assert_eq!(cache.file_size(&ghost_id).unwrap(), Some(42));
+    assert_eq!(cache.file_size(&ghost_id).unwrap(), None);
 
     let map = cache.git_map();
     assert_eq!(
@@ -632,4 +662,211 @@ fn the_index_rebuilds_from_packs() {
     assert_eq!(packs.len(), 1);
     assert_eq!(packs[0].1, 1, "pack {} is sealed", packs[0].0);
     assert!(packs[0].2 >= 32);
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_rebuild_keeps_the_old_index_and_packs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::blob;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id_a, enc_a) = blob(21, 500);
+    let (id_b, enc_b) = blob(22, 500);
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&enc_a, false).unwrap();
+        cache.flush().unwrap();
+    }
+    {
+        let cache = ObjectCache::open(dir.path()).unwrap();
+        cache.insert(&enc_b, false).unwrap();
+        cache.flush().unwrap();
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir.path().join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2);
+    let unreadable = dir.path().join("packs").join(&names[1]);
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = ObjectCache::rebuild_index(dir.path());
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(result.is_err(), "an unreadable pack must fail the rebuild");
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id_a).unwrap().as_deref(),
+        Some(enc_a.as_slice()),
+        "the old index and first pack must survive"
+    );
+    assert_eq!(
+        cache.get(&id_b).unwrap().as_deref(),
+        Some(enc_b.as_slice()),
+        "the old index and second pack must survive"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn init_and_open_without_an_index_refuse_and_point_to_rebuild() {
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::blob;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(31, 500);
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+    }
+    for name in ["index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"] {
+        let _ = std::fs::remove_file(dir.path().join(name));
+    }
+    let init_error = match ObjectCache::init(dir.path()) {
+        Ok(_) => panic!("init must refuse while packs exist without an index"),
+        Err(error) => error,
+    };
+    assert!(
+        init_error.to_string().contains("rebuild"),
+        "init's error must point at rebuild: {init_error}"
+    );
+    let open_error = match ObjectCache::open(dir.path()) {
+        Ok(_) => panic!("open must refuse while the index is missing"),
+        Err(error) => error,
+    };
+    assert!(
+        open_error.to_string().contains("rebuild"),
+        "open's error must point at rebuild: {open_error}"
+    );
+    let pack_count = std::fs::read_dir(dir.path().join("packs")).unwrap().count();
+    assert_eq!(pack_count, 1, "neither init nor open may unlink the pack");
+
+    ObjectCache::rebuild_index(dir.path()).unwrap();
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_damaged_header_is_quarantined_and_its_records_salvaged() {
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::blob;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(41, 500);
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+    }
+    let name = std::fs::read_dir(dir.path().join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .next()
+        .unwrap();
+    let stem = name.strip_suffix(".pack").unwrap().to_owned();
+    let pack = dir.path().join("packs").join(&name);
+    let mut damaged = std::fs::read(&pack).unwrap();
+    damaged[3] ^= 0x01;
+    std::fs::write(&pack, &damaged).unwrap();
+
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    assert_eq!(stats.objects, 1, "the intact record must be salvaged");
+    let quarantine = dir
+        .path()
+        .join("packs")
+        .join(format!("{stem}.pack.damaged"));
+    assert_eq!(
+        std::fs::read(&quarantine).unwrap(),
+        damaged,
+        "the damaged pack is kept, renamed aside"
+    );
+    let pack_files: Vec<String> = std::fs::read_dir(dir.path().join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.strip_suffix(".pack").is_some())
+        .collect();
+    assert_eq!(pack_files.len(), 1, "salvage has one valid pack");
+
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice()),
+        "the salvaged record must be readable"
+    );
+    drop(cache);
+    assert!(quarantine.exists());
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+    assert!(
+        quarantine.exists(),
+        "recovery never deletes a quarantined pack"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn rebuild_refuses_while_an_instance_is_live() {
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::blob;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(51, 500);
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    cache.insert(&encoding, false).unwrap();
+    cache.flush().unwrap();
+    let refused = ObjectCache::rebuild_index(dir.path());
+    assert!(
+        refused.is_err(),
+        "rebuild must refuse while a live instance holds the cache"
+    );
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+    drop(cache);
+    ObjectCache::rebuild_index(dir.path()).unwrap();
+    let reopened = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn rebuild_takes_sizes_from_content_not_trusted_trees() {
+    use crate::ObjectCache;
+
+    use crate::rebuild::helpers::{blob, tree_with};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (victim, _) = blob(61, 100);
+    let (_, lying_tree) = tree_with(victim, 999_999);
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&lying_tree, false).unwrap();
+        cache.flush().unwrap();
+        assert_eq!(cache.file_size(&victim).unwrap(), None);
+    }
+    ObjectCache::rebuild_index(dir.path()).unwrap();
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.file_size(&victim).unwrap(),
+        None,
+        "a rebuilt index must not take file sizes from trees"
+    );
 }

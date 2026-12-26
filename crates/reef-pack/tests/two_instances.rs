@@ -189,6 +189,31 @@ fn an_open_racing_pack_creation_never_unlinks_it() {
     common::assert_index_sound(&cache, dir.path());
 }
 
+#[test]
+fn recovery_adopts_a_pack_left_as_tmp_with_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(&pseudo_random(32, 1_000));
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+    }
+    let pack_name = file_names(dir.path(), ".pack")[0].clone();
+    let stem = pack_name.strip_suffix(".pack").unwrap();
+    let pack_path = dir.path().join("packs").join(&pack_name);
+    let tmp_path = dir.path().join("packs").join(format!("{stem}.pack.tmp"));
+    std::fs::rename(&pack_path, &tmp_path).unwrap();
+
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice())
+    );
+    assert_eq!(file_names(dir.path(), ".pack"), vec![pack_name]);
+    assert_eq!(file_names(dir.path(), ".pack.tmp"), Vec::<String>::new());
+    common::assert_index_sound(&cache, dir.path());
+}
+
 fn wait_for_line() {
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line).unwrap();

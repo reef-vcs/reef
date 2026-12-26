@@ -10,12 +10,22 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use common::{ChildProcess, TreeEntry, blob, pseudo_random, tree};
 use reef_pack::ObjectCache;
 use reef_pack::testing::{self, CrashPoint, HookPoint};
+
+/// `testing::set_now_ms` and `testing::set_handler` are process-wide; under plain `cargo test`
+/// the tests in this binary run on threads of one process, so they take turns here.
+static TEST_STATE: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    TEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn fresh_cache() -> (tempfile::TempDir, Arc<ObjectCache>) {
     let dir = tempfile::tempdir().unwrap();
@@ -25,6 +35,7 @@ fn fresh_cache() -> (tempfile::TempDir, Arc<ObjectCache>) {
 
 #[test]
 fn concurrent_inserts_and_refreshes_survive() {
+    let _serial = serial();
     // A: an object written again during the walk survives the deletion by its new added_at.
     {
         let (dir, cache) = fresh_cache();
@@ -129,6 +140,7 @@ fn concurrent_inserts_and_refreshes_survive() {
 
 #[test]
 fn a_partial_walk_deletes_no_local_only_row() {
+    let _serial = serial();
     let (dir, cache) = fresh_cache();
     testing::set_now_ms(Some(1_000));
     let (local_id, local) = blob(b"local only");
@@ -187,6 +199,7 @@ const COMPACTION_POINTS: [CrashPoint; 5] = [
     reason = "test setup and child spawn; a panic is the failure report"
 )]
 fn compaction_moves_rows_atomically() {
+    let _serial = serial();
     for point in COMPACTION_POINTS {
         let dir = tempfile::tempdir().unwrap();
         let child = ChildProcess::spawn(

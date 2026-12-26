@@ -112,3 +112,30 @@ fn a_flipped_byte_reads_as_a_miss() {
     assert!(cache.get(&a_id).unwrap().is_none());
     common::assert_index_sound(&cache, dir.path());
 }
+
+#[test]
+fn an_io_error_keeps_the_row() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(b"unreadable for a moment");
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    cache.insert(&encoding, false).unwrap();
+    cache.flush().unwrap();
+    let name = common::pack_rows(dir.path())[0].0.clone();
+    let pack = dir.path().join("packs").join(format!("{name}.pack"));
+    std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let first = cache.get(&id);
+    assert!(
+        first.is_err(),
+        "an I/O error must be returned, not read as a miss"
+    );
+    std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        cache.get(&id).unwrap().as_deref(),
+        Some(encoding.as_slice()),
+        "the row must survive a transient I/O error"
+    );
+    assert!(cache.stat(&id).unwrap().is_some());
+    assert_eq!(common::object_rows(dir.path()).len(), 1);
+}
