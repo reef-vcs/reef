@@ -141,6 +141,9 @@ impl ObjectCache {
     /// The only way in. Hashes, decodes, appends (or queues a refresh). Records file sizes.
     /// Never trusts a caller's id.
     pub fn insert(&self, encoding: &[u8], on_store: bool) -> Result<ObjectId, CacheError>;
+    /// This machine's own write (`write_file`, `write_tree`): verifies exactly as `insert`, and
+    /// records a tree's file-entry sizes (brief decision 10 and PR 5's trap 3).
+    pub fn insert_local(&self, encoding: &[u8], on_store: bool) -> Result<ObjectId, CacheError>;
     /// Decoded and re-hashed. Ok(None): not here.
     pub fn get(&self, id: &ObjectId) -> Result<Option<Arc<[u8]>>, CacheError>;
     pub fn stat(&self, id: &ObjectId) -> Result<Option<Stat>, CacheError>;
@@ -187,6 +190,8 @@ pub trait ObjectSource: Send + Sync + std::fmt::Debug {
         -> Pin<Box<dyn Future<Output = Result<Vec<ObjectId>, SourceError>> + Send + 'a>>;
 }
 impl ObjectSink for ObjectCache { /* insert(encoding, complete) */ }
+// `testing` feature (brief decision 4): `testing::CrashPoint` and `testing::HookPoint` are the
+// deterministic abort and pause points; enabled only from dev-dependencies, never in a release.
 ```
 
 ## `reef_lib::jj`

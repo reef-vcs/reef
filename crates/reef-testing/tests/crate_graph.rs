@@ -29,7 +29,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const MEMBERS: [&str; 15] = [
+const MEMBERS: [&str; 16] = [
     "reef-api",
     "reef-broker",
     "reef-client",
@@ -39,6 +39,7 @@ const MEMBERS: [&str; 15] = [
     "reef-executor",
     "reef-lib",
     "reef-objects",
+    "reef-pack",
     "reef-policy",
     "reef-shell",
     "reef-symbols",
@@ -207,6 +208,19 @@ const NOT_IN_OBJECTS: [&str; 12] = [
     "tokio",
 ];
 
+/// What the local object cache must not link (R4.03, ADR 0128): it holds packs and the SQLite
+/// index without jj, gRPC or tokio.
+const NOT_IN_PACK: [&str; 8] = [
+    "jj-lib",
+    "jj-core",
+    "jj-default-index",
+    "jj-dsl",
+    "jj-git-backend",
+    "jj-local-util",
+    "tonic",
+    "tokio",
+];
+
 #[test]
 fn workspace_members_are_the_listed_crates() {
     let metadata = metadata();
@@ -303,6 +317,11 @@ fn crate_edges() {
         reef_dependencies(&metadata, "reef-daemon", &shipped).contains(&"reef-evidence".to_owned()),
         "the daemon checks evidence"
     );
+    // R4.03: the local object cache depends on the object format and the shared error type.
+    assert_eq!(
+        reef_dependencies(&metadata, "reef-pack", &shipped),
+        ["reef-error", "reef-objects"]
+    );
     // R3.07: the policy evaluator depends on reef-error alone, and the
     // daemon evaluates with it.
     assert_eq!(
@@ -395,6 +414,20 @@ fn reef_objects_links_no_jj_grpc_tokio_or_sqlite() {
     let reached =
         assert_unreachable_but(&metadata, "reef-objects", &NOT_IN_OBJECTS, &["reef-error"]);
     assert!(reached > 1, "reef-objects: only {reached} packages reached");
+}
+
+/// R4.03: the local object cache links no jj, gRPC or tokio, and no Reef crate but
+/// `reef-objects` and `reef-error`.
+#[test]
+fn reef_pack_links_no_jj_tokio_or_tonic() {
+    let metadata = resolved_metadata();
+    let reached = assert_unreachable_but(
+        &metadata,
+        "reef-pack",
+        &NOT_IN_PACK,
+        &["reef-error", "reef-objects"],
+    );
+    assert!(reached > 5, "reef-pack: only {reached} packages reached");
 }
 
 /// R3.07: the policy evaluator links nothing of jj, gRPC, tokio or SQLite,
