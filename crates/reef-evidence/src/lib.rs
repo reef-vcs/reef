@@ -26,6 +26,10 @@
 //!   predicate type, by which a daemon signs, with a key it holds for a
 //!   workspace's session, that it recorded a commit and what context a
 //!   client declared.
+//! - [`witness`]: witness statements (R4.01, ADR 0127 decision 11): a fifth
+//!   predicate type, by which a daemon or a store states when it first saw
+//!   an attestation, and [`witness::witness_time`], the time a row is judged
+//!   at.
 //!
 //! A signature that verifies says that the holder of a key signed the
 //! claim. It does not say who holds the key, that anyone should believe it,
@@ -46,6 +50,7 @@ pub mod sigstore;
 pub mod statement;
 pub mod verify;
 pub mod webauthn;
+pub mod witness;
 
 pub use envelope::{Envelope, Signature, pae};
 pub use keys::{KeyError, KeyId, PublicKey, SigningKey};
@@ -108,6 +113,9 @@ pub enum Invalid {
     /// Over [`MAX_ENVELOPE_BYTES`].
     #[error("the envelope is {0} bytes; evidence is at most {MAX_ENVELOPE_BYTES} bytes")]
     Size(usize),
+    /// A witness envelope over [`witness::MAX_WITNESS_ENVELOPE`].
+    #[error("the witness envelope is {0} bytes; a witness is at most 4096 bytes (4 KiB)")]
+    WitnessSize(usize),
     /// Not a DSSE envelope as JSON: not JSON, nested too deep, a duplicate
     /// key, a missing field, or base64 that does not decode.
     #[error("the envelope is not a DSSE envelope: {0}")]
@@ -170,7 +178,7 @@ impl Invalid {
     /// [`Invalid::Signature`], which is `SIGNATURE_INVALID`.
     pub fn check(&self) -> Option<&'static str> {
         Some(match self {
-            Invalid::Size(_) => "size",
+            Invalid::Size(_) | Invalid::WitnessSize(_) => "size",
             Invalid::Envelope(_) => "envelope",
             Invalid::PayloadType(_) => "payload_type",
             Invalid::Signatures(_) => "signatures",
@@ -198,6 +206,9 @@ impl Invalid {
         match self {
             Invalid::Size(_) => {
                 "Keep the envelope under 64 KiB: put logs and reports in artifacts, recorded by digest."
+            }
+            Invalid::WitnessSize(_) => {
+                "Keep a witness envelope under 4 KiB: a witness states only when it saw the attestation and which key signed it."
             }
             Invalid::Envelope(_) => {
                 "Send a DSSE envelope as JSON, {\"payload\", \"payloadType\", \"signatures\"}, with base64 payload and signature, no duplicate keys, and at most 32 levels of nesting."

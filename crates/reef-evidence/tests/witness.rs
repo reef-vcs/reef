@@ -342,7 +342,7 @@ fn a_witness_naming_another_keys_key_id_is_refused() {
     assert_eq!(
         error,
         Invalid::KeyId {
-            found: other,
+            found: other.clone(),
             expected: held,
         }
     );
@@ -416,8 +416,10 @@ fn the_vectors_verify() {
     for refusal in manifest["refusals"].as_array().unwrap() {
         let file = refusal["file"].as_str().unwrap();
         let bytes = std::fs::read(dir.join(file)).unwrap();
-        let error = check_witness(&bytes, public.spki(), attestation)
-            .unwrap_or_else(|_| panic!("{file} was accepted"));
+        let error = match check_witness(&bytes, public.spki(), attestation) {
+            Ok(_) => panic!("{file} was accepted"),
+            Err(error) => error,
+        };
         if refusal["signature_invalid"] == true {
             assert!(
                 matches!(error, Invalid::Signature { .. }),
