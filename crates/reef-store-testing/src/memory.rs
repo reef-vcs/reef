@@ -28,7 +28,7 @@ use reef_evidence::SigningKey;
 use reef_objects::ObjectId;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tonic::transport::Server;
@@ -283,7 +283,8 @@ pub(crate) struct Shared {
     pub(crate) subscriptions: AtomicUsize,
     /// Bumped on every change a subscriber should look at.
     pub(crate) version: watch::Sender<u64>,
-    pub(crate) keepalive: Notify,
+    /// Bumped by `Control::keepalive_now`; every subscription wakes.
+    pub(crate) keepalive: watch::Sender<u64>,
     /// Frame byte limit from `Control::set_frame_bytes`; 0 means none.
     pub(crate) frame_bytes: AtomicUsize,
     /// Frame cut from `Control::cut_after`; `usize::MAX` means none.
@@ -433,7 +434,7 @@ impl MemoryStoreBuilder {
             subscription_limit: self.subscription_limit.unwrap_or(64),
             subscriptions: AtomicUsize::new(0),
             version: watch::channel(0).0,
-            keepalive: Notify::new(),
+            keepalive: watch::channel(0).0,
             frame_bytes: AtomicUsize::new(0),
             cut_after: AtomicUsize::new(usize::MAX),
         });
@@ -668,7 +669,10 @@ impl Control for MemoryStore {
     }
 
     fn keepalive_now(&self) -> bool {
-        self.inner.shared.keepalive.notify_one();
+        self.inner
+            .shared
+            .keepalive
+            .send_modify(|version| *version = version.wrapping_add(1));
         true
     }
 
@@ -767,7 +771,9 @@ impl Control for StoreControl {
     }
 
     fn keepalive_now(&self) -> bool {
-        self.shared.keepalive.notify_one();
+        self.shared
+            .keepalive
+            .send_modify(|version| *version = version.wrapping_add(1));
         true
     }
 

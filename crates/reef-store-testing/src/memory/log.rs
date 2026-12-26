@@ -260,6 +260,8 @@ pub(crate) fn subscribe_store_operations(
     };
     let mut version = shared.version.subscribe();
     let _ = version.borrow_and_update();
+    let mut keepalive = shared.keepalive.subscribe();
+    let _ = keepalive.borrow_and_update();
     let mut frames: Vec<v1::SubscribeStoreOperationsResponse> = Vec::new();
     let mut cursor = cursor_start;
     let mut last_attestation = repo.attestation_sequence;
@@ -353,7 +355,10 @@ pub(crate) fn subscribe_store_operations(
                         }
                     }
                 }
-                () = shared.keepalive.notified() => {
+                changed = keepalive.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
                     let Some(frame) = keepalive_frame(&shared, &repo_id, cursor) else {
                         return;
                     };
