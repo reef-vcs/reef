@@ -56,6 +56,29 @@ The envelope is `{"payload": <base64 of the payload>, "payloadType": "applicatio
 
 Reef refuses an envelope over 64 KiB, JSON nested deeper than 32 levels, a key repeated in one object anywhere in the envelope or the payload, a second signature, and a small-order or non-canonical public key. It checks in DSSE's order: the envelope, the key, the signature, and only then the payload. `reef schema evidence` prints the Statement, the predicate and the envelope as JSON Schema; the schema describes the format, and the daemon's checks are the authority.
 
+## Witnesses
+
+A witness statement is a fifth predicate type, `urn:reef-vcs:witness:v1` (ADR 0127 decision 11): a daemon's or a store's signed claim of when it first saw an attestation. It is an in-toto Statement v1 in the same DSSE envelope, at most 4 KiB:
+
+```json
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [{"name": "attestation", "digest": {"sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}],
+  "predicateType": "urn:reef-vcs:witness:v1",
+  "predicate": {
+    "witnessedOn": "2026-11-06T12:00:00Z",
+    "witness": {"kind": "reef-daemon", "keyId": "7e2c…"}
+  }
+}
+```
+
+- The single **subject** is named `attestation`, with only a `sha256` digest: the attested envelope's id (the SHA-256 of its canonical bytes).
+- **`witnessedOn`** is when the signer first saw it, in the same timestamp form as `startedOn`.
+- **`witness.kind`** is `reef-daemon` or `reef-store`.
+- **`witness.keyId`** is the SHA-256 of the signer's DER `SubjectPublicKeyInfo`. It is a claim until checked: the envelope's `keyid` and the predicate's `keyId` must both equal the SHA-256 of the `SubjectPublicKeyInfo` that verified the signature, and trust is decided on that computed id.
+
+A daemon witnesses each evidence and provenance row when it is added, signing with its current authority key at the row's receipt time (`added_at` or `recorded_at`), and stores the witness with the row. Whenever it judges the row it uses the row's **witness time**: the earlier of receipt and the earliest `witnessedOn` among the witnesses whose key is a trusted authority that is unrevoked now and whose life contains the claimed time. A revoked key never counts, whatever time it claims, and the witness time is never later than receipt. Witnessing at add time keeps a rotation harmless: a retired authority's witnesses still count. A session-key certificate has no witness of its own; it is judged at the witness time of the attestation that carries it. `reef schema evidence witness_statement` and `reef schema evidence witness_predicate` print the witness statement and predicate as JSON Schema.
+
 ## Ids
 
 Reef stores every envelope in one canonical form: compact JSON with exactly `payload`, `payloadType` and `signatures` (`keyid`, `sig`), in that order, with padded standard base64 and no trailing newline. Fields DSSE says to ignore are dropped. The payload is kept byte for byte as signed. The evidence id is the SHA-256 of the canonical envelope, so `reef evidence show <id> --envelope | shasum -a 256` prints the id, and an envelope added twice is stored once. ed25519 is deterministic, so the same key signing the same payload makes the same object.
@@ -128,7 +151,7 @@ In the web UI, **Sign off** on a change's detail panel in the smartlog does the 
 
 ## Reading evidence
 
-`reef evidence list` lists the repository's evidence, newest first; `-r <rev>` the evidence on a revision's tree, `--tree <id>` on a tree, and `--change <id>` the evidence added for a change on any tree it had, each marked `(not current)` once the change's tree has moved on. `reef evidence show <id>` prints one object, its statement exactly as signed, `signature: valid` or `invalid`, checked as it is read, and `identity:`, whom the key is bound to and its status when the daemon first saw the object ([docs/identity.md](identity.md#what-a-verifier-sees)). `--identity <name>` lists the evidence of keys certified for that identity. A key whose presence a passkey verified prints `presence user_verified (passkey "MacBook Touch ID", pinned here)`, or `(not pinned by this repository's policy)` when the policy at the revision's destination does not pin that passkey; where no destination is known, it names the passkey only. A key without one prints `presence none (not verified)`. Every field Reef reports is read from the signed payload, so a stored row changed behind the daemon reads `invalid` with what was signed; adding the genuine envelope again repairs it. `--key` filters take the full 64-digit key id. It exits 0 either way: `invalid` means the stored object was changed, and is data about it.
+`reef evidence list` lists the repository's evidence, newest first; `-r <rev>` the evidence on a revision's tree, `--tree <id>` on a tree, and `--change <id>` the evidence added for a change on any tree it had, each marked `(not current)` once the change's tree has moved on. `reef evidence show <id>` prints one object, its statement exactly as signed, `signature: valid` or `invalid`, checked as it is read, and `identity:`, whom the key is bound to and its status at the row's witness time ([docs/identity.md](identity.md#what-a-verifier-sees)): the earlier of when the daemon received it and the earliest counting witness's time, so evidence read later or after a key rotation keeps its status. `--identity <name>` lists the evidence of keys certified for that identity. A key whose presence a passkey verified prints `presence user_verified (passkey "MacBook Touch ID", pinned here)`, or `(not pinned by this repository's policy)` when the policy at the revision's destination does not pin that passkey; where no destination is known, it names the passkey only. A key without one prints `presence none (not verified)`. Every field Reef reports is read from the signed payload, so a stored row changed behind the daemon reads `invalid` with what was signed; adding the genuine envelope again repairs it. `--key` filters take the full 64-digit key id. It exits 0 either way: `invalid` means the stored object was changed, and is data about it.
 
 Evidence binds to the tree, so it stays on a change across a describe, or a rebase that keeps the tree, and two changes with the same tree share it. It is never copied to another tree: a destination's `[[transfer]]` rules can let a change's verdict for a kind stand on its batch's tree, and the landing records which tree it came from ([policy](policy.md#evidence-transfer)). A destination's `from = "earlier"` rules can also let a change's earlier version's evidence count after a rebase or a carry, and the evaluation records which version it came from ([policy](policy.md#across-an-edit)). Abandon and undo leave it alone; garbage collection deletes it only once it is off live work and past its retention ([Retention](#retention)); backups carry it; `reef repo forget` deletes it.
 
