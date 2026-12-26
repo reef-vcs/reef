@@ -27,10 +27,12 @@ reef-api.workspace = true
 reef-objects.workspace = true
 reef-evidence.workspace = true
 tokio.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["zstd"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 webpki.workspace = true
 prost.workspace = true
+prost-types.workspace = true
+hyper-util = { workspace = true, features = ["tokio"] }
