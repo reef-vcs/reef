@@ -490,16 +490,19 @@ fn a_resynced_record_before_a_zero_tail_is_salvaged() {
 }
 
 fn fake_commit(size: usize, spacing: usize) -> (ObjectId, Vec<u8>) {
+    fake_commit_claim(size, spacing, u32::try_from(size / 2).unwrap())
+}
+
+fn fake_commit_claim(size: usize, spacing: usize, claim: u32) -> (ObjectId, Vec<u8>) {
     use reef_objects::object::{Commit, Object, Person};
 
-    let half = u32::try_from(size / 2).unwrap();
     let mut signature = Vec::with_capacity(size);
     let mut state: u64 = 0x0009_8765_4321;
     while signature.len() + spacing <= size {
         signature.extend_from_slice(&0x524F_424Au32.to_be_bytes());
         signature.extend_from_slice(&[0, 0, 0, 0]);
-        signature.extend_from_slice(&half.to_be_bytes());
-        signature.extend_from_slice(&half.to_be_bytes());
+        signature.extend_from_slice(&claim.to_be_bytes());
+        signature.extend_from_slice(&claim.to_be_bytes());
         for _ in 0..(spacing - 16) {
             state ^= state << 13;
             state ^= state >> 7;
@@ -521,6 +524,47 @@ fn fake_commit(size: usize, spacing: usize) -> (ObjectId, Vec<u8>) {
         labels: Vec::new(),
         change_id: [7; 16],
         description: "x\n",
+        author: person.clone(),
+        committer: person,
+        git_origin: &[],
+        signature: &signature,
+    })
+    .encode(&mut encoding);
+    (ObjectId::of(&encoding), encoding)
+}
+
+fn chained_fake_commit(size: usize) -> (ObjectId, Vec<u8>) {
+    let spacing = 200usize;
+    let m = (size / 2) / spacing;
+    let claim = u32::try_from(spacing * m - FAKE_HEADER_LEN).unwrap();
+    fake_commit_claim(size, spacing, claim)
+}
+
+fn big_commit(seed: u64, size: usize) -> (ObjectId, Vec<u8>) {
+    use reef_objects::object::{Commit, Object, Person};
+
+    let mut signature = Vec::with_capacity(size);
+    let mut state = seed | 1;
+    while signature.len() < size {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        signature.push(u8::try_from(state & 0xff).unwrap());
+    }
+    let person = Person {
+        name: "a",
+        email: "a@b",
+        millis: 1,
+        tz_minutes: 0,
+    };
+    let mut encoding = Vec::new();
+    Object::Commit(Commit {
+        parents: vec![ObjectId::ROOT_COMMIT],
+        predecessors: Vec::new(),
+        trees: vec![ObjectId::EMPTY_TREE],
+        labels: Vec::new(),
+        change_id: [9; 16],
+        description: "big\n",
         author: person.clone(),
         committer: person,
         git_origin: &[],
@@ -592,4 +636,201 @@ fn resync_budget_keeps_a_crafted_commit_carrier_linear() {
         assert_eq!(cache.get(id).unwrap().as_deref(), Some(encoding.as_slice()));
     }
     assert!(cache.get(&commit_id).unwrap().is_none());
+}
+
+#[test]
+fn chained_fakes_exhaustion_salvages_later_records() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (commit_id, commit_encoding) = chained_fake_commit(4 * 1024 * 1024);
+    let before = blob(&pseudo_random(7_000, 2_000));
+    let later: Vec<(ObjectId, Vec<u8>)> = (0..4u64)
+        .map(|seed| blob(&pseudo_random(7_100 + seed, 2_000)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&before.1, false).unwrap();
+        cache.insert(&commit_encoding, false).unwrap();
+        for (_, encoding) in &later {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let pack = only_pack(dir.path());
+    let stem = pack.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let pack_len = u64::try_from(bytes.len()).unwrap();
+    let (commit_offset, _) = record_span(dir.path(), &commit_id);
+    bytes[commit_offset + 48 + 3] ^= 0x40;
+    std::fs::write(&pack, &bytes).unwrap();
+    {
+        let cache = ObjectCache::open(dir.path()).unwrap();
+        for (id, _) in &later {
+            assert!(cache.get(id).unwrap().is_some(), "readable before rebuild");
+        }
+    }
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    let hashed_bytes = testing::resync_bytes_hashed();
+    assert!(
+        hashed_bytes <= pack_len.saturating_add(16 * 1024 * 1024 + 48),
+        "resync hashed {hashed_bytes} bytes for a {pack_len}-byte pack"
+    );
+    assert_eq!(
+        stats.objects, 5,
+        "A and the four later records must be salvaged"
+    );
+    assert_eq!(
+        damaged_files(dir.path()),
+        vec![format!("{stem}.pack.damaged")]
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&before.0).unwrap().as_deref(),
+        Some(before.1.as_slice())
+    );
+    for (index, (id, encoding)) in later.iter().enumerate() {
+        assert_eq!(
+            cache.get(id).unwrap().as_deref(),
+            Some(encoding.as_slice()),
+            "later record {index} lost"
+        );
+    }
+}
+
+#[test]
+fn an_honest_pack_with_a_maximal_damaged_record_salvages_b() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let a_blob = blob(&pseudo_random(7_200, 2_000));
+    let b_blob = blob(&pseudo_random(7_201, 2_000));
+    let c_blob = blob(&pseudo_random(7_202, 2_000));
+    let e_blob = big_commit(7_203, 16 * 1024 * 1024 - 131);
+    let g_blob = blob(&pseudo_random(7_204, 2_000));
+    let h_blob = blob(&pseudo_random(7_205, 2_000));
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in [&a_blob, &b_blob, &c_blob, &e_blob, &g_blob, &h_blob] {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let offsets: Vec<(usize, usize)> = [&a_blob, &b_blob, &c_blob, &e_blob, &g_blob, &h_blob]
+        .iter()
+        .map(|(id, _)| record_span(dir.path(), id))
+        .collect();
+    let pack = only_pack(dir.path());
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[offsets[0].0 + 48 + 100] ^= 0x40;
+    bytes[offsets[2].0] ^= 0x01;
+    bytes[offsets[3].0 + 48 + 5_000] ^= 0x40;
+    std::fs::write(&pack, &bytes).unwrap();
+    {
+        let cache = ObjectCache::open(dir.path()).unwrap();
+        assert!(
+            cache.get(&b_blob.0).unwrap().is_some(),
+            "B readable before rebuild"
+        );
+    }
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    assert_eq!(stats.objects, 3, "B, G and H must be salvaged");
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert!(cache.get(&g_blob.0).unwrap().is_some(), "G salvaged");
+    assert!(cache.get(&h_blob.0).unwrap().is_some(), "H salvaged");
+    assert_eq!(
+        cache.get(&b_blob.0).unwrap().as_deref(),
+        Some(b_blob.1.as_slice()),
+        "intact B lost in an honest pack"
+    );
+}
+
+#[test]
+fn an_honest_pack_with_two_large_damaged_records_salvages_b() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let a_blob = blob(&pseudo_random(7_300, 2_000));
+    let b_blob = blob(&pseudo_random(7_301, 2_000));
+    let c_blob = blob(&pseudo_random(7_302, 2_000));
+    let e1_blob = big_commit(7_303, 9 * 1024 * 1024);
+    let e2_blob = big_commit(7_304, 9 * 1024 * 1024);
+    let g_blob = blob(&pseudo_random(7_305, 2_000));
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        for (_, encoding) in [&a_blob, &b_blob, &c_blob, &e1_blob, &e2_blob, &g_blob] {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let offsets: Vec<(usize, usize)> = [&a_blob, &b_blob, &c_blob, &e1_blob, &e2_blob, &g_blob]
+        .iter()
+        .map(|(id, _)| record_span(dir.path(), id))
+        .collect();
+    let pack = only_pack(dir.path());
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[offsets[0].0 + 48 + 100] ^= 0x40;
+    bytes[offsets[2].0] ^= 0x01;
+    bytes[offsets[3].0 + 48 + 5_000] ^= 0x40;
+    bytes[offsets[4].0 + 48 + 5_000] ^= 0x40;
+    std::fs::write(&pack, &bytes).unwrap();
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    assert_eq!(stats.objects, 2, "B and G must be salvaged");
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert!(cache.get(&g_blob.0).unwrap().is_some(), "G salvaged");
+    assert_eq!(
+        cache.get(&b_blob.0).unwrap().as_deref(),
+        Some(b_blob.1.as_slice()),
+        "intact B lost in an honest pack"
+    );
+}
+
+#[test]
+fn a_chained_fifteen_mebibyte_carrier_stays_linear() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (commit_id, commit_encoding) = chained_fake_commit(15 * 1024 * 1024);
+    let before = blob(&pseudo_random(7_400, 2_000));
+    let later: Vec<(ObjectId, Vec<u8>)> = (0..4u64)
+        .map(|seed| blob(&pseudo_random(7_500 + seed, 2_000)))
+        .collect();
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&before.1, false).unwrap();
+        cache.insert(&commit_encoding, false).unwrap();
+        for (_, encoding) in &later {
+            cache.insert(encoding, false).unwrap();
+        }
+        cache.flush().unwrap();
+    }
+    let pack = only_pack(dir.path());
+    let stem = pack.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let pack_len = u64::try_from(bytes.len()).unwrap();
+    let (commit_offset, _) = record_span(dir.path(), &commit_id);
+    bytes[commit_offset + 48 + 3] ^= 0x40;
+    std::fs::write(&pack, &bytes).unwrap();
+    testing::reset_resync_candidates_hashed();
+    let stats = ObjectCache::rebuild_index(dir.path()).unwrap();
+    let hashed_bytes = testing::resync_bytes_hashed();
+    assert!(
+        hashed_bytes <= pack_len.saturating_mul(3),
+        "resync hashed {hashed_bytes} bytes for a {pack_len}-byte pack; expected about 2-3x"
+    );
+    assert_eq!(
+        stats.objects, 5,
+        "A and the four later records must be salvaged"
+    );
+    assert_eq!(
+        damaged_files(dir.path()),
+        vec![format!("{stem}.pack.damaged")]
+    );
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    assert_eq!(
+        cache.get(&before.0).unwrap().as_deref(),
+        Some(before.1.as_slice())
+    );
+    for (id, encoding) in &later {
+        assert_eq!(cache.get(id).unwrap().as_deref(), Some(encoding.as_slice()));
+    }
 }
