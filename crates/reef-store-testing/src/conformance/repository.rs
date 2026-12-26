@@ -7,6 +7,7 @@ use reef_objects::ObjectId;
 use tonic::Status;
 
 use crate::conformance::fixtures;
+use crate::conformance::limits;
 use crate::conformance::suite::{
     BAD_TOKEN, CaseError, Suite, ensure, expect_error, finish, need, ok,
 };
@@ -380,7 +381,7 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
                 Vec::new(),
                 vec![v1::ObjectPart {
                     id: vec![0u8; 32],
-                    size: (crate::memory::MAX_OBJECT + 1) as u64,
+                    size: (limits::MAX_OBJECT_BYTES + 1) as u64,
                     offset: 0,
                     data: vec![0u8; 16],
                     complete: false,
@@ -392,9 +393,7 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
         reef_api::error::OBJECT_TOO_LARGE,
     )?;
     // BATCH_TOO_LARGE.
-    let too_many: Vec<Vec<u8>> = (0..=crate::memory::MAX_BATCH_ENTRIES)
-        .map(|_| vec![1u8])
-        .collect();
+    let too_many: Vec<Vec<u8>> = (0..=limits::MAX_BATCH_ENTRIES).map(|_| vec![1u8]).collect();
     expect_error(
         "PutObjects with too many entries",
         suite
@@ -661,12 +660,24 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
             {
                 Ok(stream) => open.push(stream),
                 Err(status) => {
-                    expect_error(
+                    let detail = expect_error(
                         "SubscribeStoreOperations past the limit",
                         Err::<(), _>(status),
                         tonic::Code::Unavailable,
                         reef_api::v1::ErrorKind::Unavailable,
                         reef_api::error::TOO_MANY_SUBSCRIPTIONS,
+                    )?;
+                    let limit = detail
+                        .metadata
+                        .get("limit")
+                        .and_then(|value| value.parse::<usize>().ok());
+                    ensure(
+                        limit == Some(open.len()),
+                        format!(
+                            "TOO_MANY_SUBSCRIPTIONS names limit {:?}, with {} subscriptions held",
+                            detail.metadata.get("limit"),
+                            open.len()
+                        ),
                     )?;
                     found = true;
                     break;
@@ -709,7 +720,7 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
         }
         if control.seed_operations(
             &repo.id,
-            u32::try_from(crate::memory::MAX_BEHIND + 1).unwrap_or(u32::MAX),
+            u32::try_from(limits::MAX_BEHIND + 1).unwrap_or(u32::MAX),
         ) {
             expect_error(
                 "SubscribeStoreOperations more than 10,000 operations behind",

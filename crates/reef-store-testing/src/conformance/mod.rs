@@ -37,6 +37,7 @@ use reef_api::store::v1;
 
 mod attestations;
 pub(crate) mod fixtures;
+mod limits;
 mod log;
 mod objects;
 mod refs;
@@ -439,7 +440,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
     let (right_id, fake) = fixtures::tree(entries);
     let fake_len = fake.len();
     ensure(
-        fake_len > crate::memory::MAX_PART,
+        fake_len > limits::MAX_PART_BYTES,
         "the forged tree is not over 1 MiB",
     )?;
     let wrong_id = reef_objects::ObjectId::of(b"another object");
@@ -447,14 +448,14 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
         id: wrong_id.as_bytes().to_vec(),
         size: fake_len as u64,
         offset: 0,
-        data: fake[..crate::memory::MAX_PART].to_vec(),
+        data: fake[..limits::MAX_PART_BYTES].to_vec(),
         complete: false,
     };
     let part1 = v1::ObjectPart {
         id: wrong_id.as_bytes().to_vec(),
         size: fake_len as u64,
-        offset: crate::memory::MAX_PART as u64,
-        data: fake[crate::memory::MAX_PART..].to_vec(),
+        offset: limits::MAX_PART_BYTES as u64,
+        data: fake[limits::MAX_PART_BYTES..].to_vec(),
         complete: false,
     };
     let first = ok(
@@ -467,7 +468,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
         first
             .parts
             .first()
-            .is_some_and(|part| part.received == crate::memory::MAX_PART as u64),
+            .is_some_and(|part| part.received == limits::MAX_PART_BYTES as u64),
         format!("the first part was not held: {:?}", first.parts),
     )?;
     let detail = expect_error(
@@ -623,9 +624,87 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
     Ok(())
 }
 
-/// `messages_fit`: every response the suite saw was under tonic's 4 MiB
+/// `messages_fit`: the limits `GetStoreInfo` reports match the protocol's
+/// stated values, every response the suite saw was under tonic's 4 MiB
 /// limit, and requests sent at a limit were accepted.
 async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
+    let info = ok(
+        "GetStoreInfo",
+        suite.get_store_info(&suite.tokens.read).await,
+    )?;
+    ensure(
+        info.store_revision == reef_api::STORE_REVISION
+            && info.store_revision == limits::STORE_REVISION,
+        format!(
+            "GetStoreInfo reports store_revision {}, not {}/{}",
+            info.store_revision,
+            reef_api::STORE_REVISION,
+            limits::STORE_REVISION
+        ),
+    )?;
+    ensure(
+        info.api_revision == reef_api::API_REVISION,
+        format!(
+            "GetStoreInfo reports api_revision {}, not {}",
+            info.api_revision,
+            reef_api::API_REVISION
+        ),
+    )?;
+    ensure(
+        info.object_formats == [limits::OBJECT_FORMAT],
+        format!(
+            "GetStoreInfo reports object_formats {:?}, not [{}]",
+            info.object_formats,
+            limits::OBJECT_FORMAT
+        ),
+    )?;
+    let reported = [
+        (
+            "max_object_bytes",
+            info.max_object_bytes,
+            limits::MAX_OBJECT_BYTES,
+        ),
+        (
+            "max_batch_bytes",
+            info.max_batch_bytes,
+            limits::MAX_BATCH_BYTES,
+        ),
+        ("max_check_ids", info.max_check_ids, limits::MAX_CHECK_IDS),
+        (
+            "max_part_bytes",
+            info.max_part_bytes,
+            limits::MAX_PART_BYTES,
+        ),
+        (
+            "max_batch_entries",
+            info.max_batch_entries,
+            limits::MAX_BATCH_ENTRIES,
+        ),
+    ];
+    for (field, reported, stated) in reported {
+        ensure(
+            usize::try_from(reported).ok() == Some(stated),
+            format!("GetStoreInfo reports {field} {reported}, not the protocol's {stated}"),
+        )?;
+    }
+    ensure(
+        !info.version.is_empty(),
+        "GetStoreInfo reports an empty version",
+    )?;
+    ensure(
+        info.epoch >= 1,
+        format!("GetStoreInfo reports epoch {}, below 1", info.epoch),
+    )?;
+    ensure(
+        !info.signing_public_key.is_empty()
+            && info.signing_key_id
+                == reef_evidence::KeyId::of(&info.signing_public_key).to_string(),
+        format!(
+            "GetStoreInfo's signing_key_id {:?} is not SHA-256 of its signing_public_key",
+            info.signing_key_id
+        ),
+    )?;
+
     let repo = suite.fresh_repo("messages", "").await?;
     let write = &suite.tokens.write;
 
@@ -633,8 +712,8 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
     let mut objects = Vec::new();
     let mut total = 0usize;
     let mut seed = 0u8;
-    while total < crate::memory::MAX_BATCH_BYTES {
-        let remaining = crate::memory::MAX_BATCH_BYTES - total;
+    while total < limits::MAX_BATCH_BYTES {
+        let remaining = limits::MAX_BATCH_BYTES - total;
         let encoding_len = remaining.min(262_145);
         let mut object = vec![1u8];
         object.resize(encoding_len, seed);
@@ -643,7 +722,7 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
         seed = seed.wrapping_add(1);
     }
     ensure(
-        total == crate::memory::MAX_BATCH_BYTES,
+        total == limits::MAX_BATCH_BYTES,
         format!("the test built {total} bytes, not 3 MiB"),
     )?;
     let put = ok(
@@ -691,12 +770,12 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
         }
     }
     ensure(
-        fetched_bytes == crate::memory::MAX_BATCH_BYTES,
+        fetched_bytes == limits::MAX_BATCH_BYTES,
         format!("FetchObjects returned {fetched_bytes} bytes, not 3 MiB"),
     )?;
 
     // CheckObjects naming exactly 10,000 ids.
-    let ids: Vec<Vec<u8>> = (0u32..10_000)
+    let ids: Vec<Vec<u8>> = (0u32..u32::try_from(limits::MAX_CHECK_IDS).unwrap_or(u32::MAX))
         .map(|n| {
             reef_objects::ObjectId::of(&n.to_le_bytes())
                 .as_bytes()
@@ -707,7 +786,10 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
         "CheckObjects at the 10,000 id limit",
         suite.check_objects(write, &repo.id, ids.clone()).await,
     )?;
-    ensure(checked.states.len() == 10_000, "CheckObjects lost ids")?;
+    ensure(
+        checked.states.len() == limits::MAX_CHECK_IDS,
+        "CheckObjects lost ids",
+    )?;
 
     // FetchObjects naming exactly 10,000 missing ids is accepted too.
     let mut stream = ok(
@@ -731,16 +813,17 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
         "FetchObjects at the id limit returned no frame",
     )?;
     ensure(
-        frame.missing_ids.len() == 10_000,
+        frame.missing_ids.len() == limits::MAX_CHECK_IDS,
         format!(
-            "FetchObjects reported {} missing ids, not 10,000",
-            frame.missing_ids.len()
+            "FetchObjects reported {} missing ids, not {}",
+            frame.missing_ids.len(),
+            limits::MAX_CHECK_IDS
         ),
     )?;
 
     // PutAttestations carrying exactly 50 attestations.
     let signer = fixtures::key(20);
-    let attestations: Vec<v1::Attestation> = (0..crate::memory::MAX_ATTESTATIONS)
+    let attestations: Vec<v1::Attestation> = (0..limits::MAX_ATTESTATIONS)
         .map(|index| {
             fixtures::evidence_attestation(
                 &signer,
@@ -764,7 +847,7 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
             .await,
     )?;
     ensure(
-        stored.stored.len() == 50,
+        stored.stored.len() == limits::MAX_ATTESTATIONS,
         "PutAttestations lost attestations",
     )?;
 
@@ -775,7 +858,7 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
         format!("the suite recorded only {recorded} responses"),
     )?;
     ensure(
-        max < 4 * 1024 * 1024,
+        max < limits::MAX_MESSAGE_BYTES,
         format!("a response message was {max} bytes, over tonic's 4 MiB limit"),
     )?;
     Ok(())

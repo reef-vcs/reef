@@ -7,6 +7,7 @@ use reef_api::store::v1;
 use reef_objects::ObjectId;
 
 use crate::conformance::fixtures;
+use crate::conformance::limits;
 use crate::conformance::suite::millis;
 use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, finish, need, ok};
 
@@ -1071,7 +1072,7 @@ pub(crate) async fn retained_until_is_a_day_ahead(suite: &Suite) -> Result<(), C
         ts_ms(put.retained_until.as_ref()),
         "PutObjects gave no retained_until",
     )?;
-    let day = crate::memory::RETAIN_MS;
+    let day = limits::RETAIN_MS;
     ensure(
         retain >= before + day,
         format!("retained_until is {retain}, under a day after {before}"),

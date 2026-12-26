@@ -4,6 +4,7 @@ use reef_api::store::v1;
 use reef_objects::ObjectId;
 
 use crate::conformance::fixtures;
+use crate::conformance::limits;
 use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, ok};
 
 fn bookmark(name: &str) -> v1::Ref {
@@ -97,10 +98,11 @@ pub(crate) async fn update_refs_needs_complete(suite: &Suite) -> Result<(), Case
     )?;
     let missing_lines = lines(detail.metadata.get("missing").map_or("", String::as_str));
     ensure(
-        missing_lines.len() == 20,
+        missing_lines.len() == limits::MAX_METADATA_ENTRIES,
         format!(
-            "missing metadata has {} entries, not 20",
-            missing_lines.len()
+            "missing metadata has {} entries, not {}",
+            missing_lines.len(),
+            limits::MAX_METADATA_ENTRIES
         ),
     )?;
     ensure(
@@ -166,10 +168,11 @@ pub(crate) async fn update_refs_needs_complete(suite: &Suite) -> Result<(), Case
     )?;
     let invalid_lines = lines(detail.metadata.get("invalid").map_or("", String::as_str));
     ensure(
-        invalid_lines.len() == 20,
+        invalid_lines.len() == limits::MAX_METADATA_ENTRIES,
         format!(
-            "invalid metadata has {} entries, not 20",
-            invalid_lines.len()
+            "invalid metadata has {} entries, not {}",
+            invalid_lines.len(),
+            limits::MAX_METADATA_ENTRIES
         ),
     )?;
     ensure(
@@ -223,8 +226,12 @@ pub(crate) async fn update_refs_needs_complete(suite: &Suite) -> Result<(), Case
     )?;
     let moved_lines = lines(detail.metadata.get("moved").map_or("", String::as_str));
     ensure(
-        moved_lines.len() == 20,
-        format!("moved metadata has {} entries, not 20", moved_lines.len()),
+        moved_lines.len() == limits::MAX_METADATA_ENTRIES,
+        format!(
+            "moved metadata has {} entries, not {}",
+            moved_lines.len(),
+            limits::MAX_METADATA_ENTRIES
+        ),
     )?;
     ensure(
         detail.metadata.get("moved_count").map(String::as_str) == Some("25"),

@@ -3,6 +3,7 @@
 use reef_api::store::v1;
 
 use crate::conformance::fixtures;
+use crate::conformance::limits;
 use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, need, ok};
 
 /// `witness_caps`: one witness per key id, at most 16, four per response
@@ -107,7 +108,7 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
 
     // Up to 16 distinct keys are kept.
     let mut att = base.clone();
-    att.witnesses = (2..16)
+    att.witnesses = (2..limits::MAX_WITNESSES)
         .map(|index| {
             fixtures::witness(
                 &id,
@@ -127,8 +128,12 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         .as_ref()
         .map_or(&[][..], |att| att.witnesses.as_slice());
     ensure(
-        returned.len() == 4,
-        format!("a response carried {} witnesses, not 4", returned.len()),
+        returned.len() == limits::MAX_RESPONSE_WITNESSES,
+        format!(
+            "a response carried {} witnesses, not {}",
+            returned.len(),
+            limits::MAX_RESPONSE_WITNESSES
+        ),
     )?;
     ensure(
         returned[0].public_key == keys[0].public_key().spki(),
@@ -137,7 +142,11 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
 
     // A 17th key is ATTESTATION_INVALID, why witnesses.
     let mut att = base.clone();
-    att.witnesses = vec![fixtures::witness(&id, 1_700_000_200_000, &keys[16])];
+    att.witnesses = vec![fixtures::witness(
+        &id,
+        1_700_000_200_000,
+        &keys[limits::MAX_WITNESSES],
+    )];
     let detail = expect_error(
         "PutAttestations with a 17th key",
         put(att).await,
@@ -170,7 +179,7 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
     // A fresh attestation with 17 witnesses in one call is refused too.
     let (other_id, other) = fixtures::evidence_attestation(&signer, tree, "seventeen at once");
     let mut other = other;
-    other.witnesses = (0..17)
+    other.witnesses = (0..=limits::MAX_WITNESSES)
         .map(|index| {
             fixtures::witness(
                 &other_id,
@@ -196,7 +205,7 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
 
     // `witness_key_ids` come first in the response, then the earliest.
     let preferred = vec![
-        keys[16].public_key().id().to_string(),
+        keys[limits::MAX_WITNESSES].public_key().id().to_string(),
         keys[1].public_key().id().to_string(),
     ];
     let listed = ok(
@@ -218,8 +227,12 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         .as_ref()
         .map_or(&[][..], |att| att.witnesses.as_slice());
     ensure(
-        returned.len() == 4,
-        format!("a response carried {} witnesses, not 4", returned.len()),
+        returned.len() == limits::MAX_RESPONSE_WITNESSES,
+        format!(
+            "a response carried {} witnesses, not {}",
+            returned.len(),
+            limits::MAX_RESPONSE_WITNESSES
+        ),
     )?;
     // Key 16 is not stored (it was refused), so the stored key 2 is first
     // here, followed by the earliest stored keys.

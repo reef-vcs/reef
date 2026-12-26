@@ -6,6 +6,7 @@ use reef_api::store::v1;
 use tokio::time::timeout;
 
 use crate::conformance::fixtures;
+use crate::conformance::limits;
 use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, finish, need, ok};
 
 async fn update_bookmark(
@@ -333,7 +334,7 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
     )?;
     if control.seed_operations(
         &repo.id,
-        u32::try_from(crate::memory::MAX_BEHIND + 1).unwrap_or(u32::MAX),
+        u32::try_from(limits::MAX_BEHIND + 1).unwrap_or(u32::MAX),
     ) {
         let status = match timeout(Duration::from_secs(5), suite.next_frame_status(&mut live)).await
         {
@@ -375,7 +376,7 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
         )?
         .head_sequence;
         ensure(
-            head > crate::memory::MAX_BEHIND,
+            head > limits::MAX_BEHIND,
             format!("the seeded head is only {head}"),
         )?;
         expect_error(
@@ -385,7 +386,7 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
                     read,
                     v1::SubscribeStoreOperationsRequest {
                         repository: repo.id.clone(),
-                        after_sequence: Some(head - crate::memory::MAX_BEHIND - 1),
+                        after_sequence: Some(head - limits::MAX_BEHIND - 1),
                         change_ids: Vec::new(),
                         bookmarks: Vec::new(),
                         epoch: None,
@@ -404,7 +405,7 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
                     read,
                     v1::SubscribeStoreOperationsRequest {
                         repository: repo.id.clone(),
-                        after_sequence: Some(head - crate::memory::MAX_BEHIND),
+                        after_sequence: Some(head - limits::MAX_BEHIND),
                         change_ids: Vec::new(),
                         bookmarks: Vec::new(),
                         epoch: None,
