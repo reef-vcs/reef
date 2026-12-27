@@ -13,6 +13,7 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15 under zbus 5, which tauri-plugin-single-instance 2.5 requires on Linux; its wire format moves into zbus 6" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3 under zbus 5, which tauri-plugin-single-instance 2.5 requires on Linux; its names move into zbus 6" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15 under zbus 5, which tauri-plugin-single-instance 2.5 requires on Linux; its derives move into zbus 6" },
+  { id = "RUSTSEC-2026-0724", reason = "zbus 5.19, which tauri-plugin-single-instance 2.5 requires on Linux (no release on zbus 6 yet; tauri-apps/plugins-workspace#3759); drop all four zbus ignores when one ships (#712)" },
 ]
 
 [licenses]
