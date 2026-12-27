@@ -1,7 +1,7 @@
 //! Deterministic crash and concurrency hooks (brief decision 4), exposed only with the
 //! `testing` feature. Production builds never compile this module.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::cache::ObjectCache;
@@ -280,6 +280,24 @@ pub(crate) fn now_override() -> Option<i64> {
 /// The cache's live index connection's `PRAGMA synchronous` value (2 is FULL).
 pub fn index_synchronous(cache: &ObjectCache) -> i64 {
     cache.index_synchronous()
+}
+
+/// The cache's live index connection's `fullfsync` and `checkpoint_fullfsync` values.
+pub fn index_fullfsync(cache: &ObjectCache) -> (i64, i64) {
+    cache.index_fullfsync()
+}
+
+static PENDING_ENTRY_FLUSH_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Overrides the pending-entry count at which the next insert or `set_file_size` flushes, or
+/// restores the real bound with `None`.
+pub fn set_pending_entry_flush_limit(limit: Option<usize>) {
+    PENDING_ENTRY_FLUSH_LIMIT.store(limit.unwrap_or(usize::MAX), Ordering::SeqCst);
+}
+
+pub(crate) fn pending_entry_flush_limit_override() -> Option<usize> {
+    let value = PENDING_ENTRY_FLUSH_LIMIT.load(Ordering::SeqCst);
+    (value != usize::MAX).then_some(value)
 }
 
 pub(crate) fn hit(point: HookPoint) {

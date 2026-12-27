@@ -147,7 +147,9 @@ impl<'a> GitMap<'a> {
             .transpose()
     }
 
-    /// Every claim naming a git id and kind, ordered by Reef id.
+    /// Every claim naming a git id and kind, ordered by Reef id. Reads committed state only:
+    /// claims from pending inserts become visible after a flush, so a caller in the instance that
+    /// inserted them must flush first.
     pub fn claims(&self, kind: MapKind, git_id: &[u8]) -> Result<Vec<ObjectId>, CacheError> {
         let conn = self.index.conn();
         let mut statement = conn.prepare(

@@ -9,6 +9,8 @@
 mod common;
 
 use reef_objects::ObjectId;
+use reef_objects::git::{self, GitEntry, GitHash};
+use reef_objects::object::{Commit, Entry, EntryValue, Object, Person, Tree};
 use reef_pack::{MapKind, ObjectCache, Recorded};
 
 fn git_id(seed: u8) -> [u8; 20] {
@@ -113,5 +115,84 @@ fn a_claim_never_resolves() {
     assert_eq!(
         map.to_git(MapKind::Commit, &second).unwrap(),
         Vec::<Vec<u8>>::new()
+    );
+}
+
+fn person() -> Person<'static> {
+    Person {
+        name: "Ada",
+        email: "ada@example.com",
+        millis: 1_700_000_000_000,
+        tz_minutes: 0,
+    }
+}
+
+#[test]
+fn claim_survives_its_own_check_when_checked_before_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let (bid, benc) = common::blob(b"hello");
+    let blob_git = git::blob_id(GitHash::Sha1, &b"hello"[..]).unwrap();
+    let mut tenc = Vec::new();
+    Object::Tree(Tree {
+        entries: vec![Entry {
+            name: "a",
+            value: EntryValue::File {
+                id: bid,
+                executable: false,
+                size: 5,
+            },
+            git_mode: None,
+        }],
+    })
+    .encode(&mut tenc);
+    let tid = ObjectId::of(&tenc);
+    let tree_git = git::tree_id(
+        GitHash::Sha1,
+        &[GitEntry {
+            name: b"a",
+            mode: 0o100_644,
+            id: &blob_git,
+        }],
+    )
+    .unwrap();
+    let origin = format!(
+        "tree {}\nauthor Ada <ada@example.com> 1700000000 +0000\ncommitter Ada <ada@example.com> 1700000000 +0000\n\nmessage\n",
+        git::hex(&tree_git)
+    );
+    let commit_git = git::commit_id(GitHash::Sha1, origin.as_bytes()).unwrap();
+    let mut cenc = Vec::new();
+    Object::Commit(Commit {
+        parents: vec![ObjectId::ROOT_COMMIT],
+        predecessors: vec![],
+        trees: vec![tid],
+        labels: vec![],
+        change_id: [1; 16],
+        description: "message\n",
+        author: person(),
+        committer: person(),
+        git_origin: origin.as_bytes(),
+        signature: &[],
+    })
+    .encode(&mut cenc);
+    let cid = ObjectId::of(&cenc);
+    cache.insert(&benc, false).unwrap();
+    cache.insert(&tenc, false).unwrap();
+    cache.insert_local(&cenc, false).unwrap();
+    assert_eq!(
+        cache
+            .git_map()
+            .record_checked(MapKind::Commit, &commit_git, &cid)
+            .unwrap(),
+        Recorded::New
+    );
+    cache.flush().unwrap();
+    let claims = cache
+        .git_map()
+        .claims(MapKind::Commit, &commit_git)
+        .unwrap();
+    assert!(
+        claims.is_empty(),
+        "a claim persists after its pairing was checked: {claims:?}"
     );
 }

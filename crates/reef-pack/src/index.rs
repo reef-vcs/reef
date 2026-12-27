@@ -165,6 +165,19 @@ impl Index {
             .unwrap_or(-1)
     }
 
+    /// The connection's `fullfsync` and `checkpoint_fullfsync` values, for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn fullfsync(&self) -> (i64, i64) {
+        let conn = self.conn();
+        let full = conn
+            .query_row("PRAGMA fullfsync", [], |row| row.get(0))
+            .unwrap_or(-1);
+        let checkpoint = conn
+            .query_row("PRAGMA checkpoint_fullfsync", [], |row| row.get(0))
+            .unwrap_or(-1);
+        (full, checkpoint)
+    }
+
     /// Whether `id` has a row in `objects`.
     pub(crate) fn exists(&self, id: &ObjectId) -> Result<bool, CacheError> {
         let conn = self.conn();
@@ -181,7 +194,12 @@ impl Index {
 
 fn configure(conn: &Connection) -> Result<(), CacheError> {
     conn.busy_timeout(Duration::from_millis(5_000))?;
-    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+    // On macOS, synchronous = FULL ends in fsync(), which does not flush the drive's write cache;
+    // fullfsync selects F_FULLFSYNC there. Both pragmas are no-ops on other platforms.
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON; \
+         PRAGMA foreign_keys = ON;",
+    )?;
     Ok(())
 }
 

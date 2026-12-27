@@ -27,6 +27,9 @@ use crate::source::ObjectSink;
 
 /// Flush once this many bytes are buffered for the active pack (8 MiB).
 const FLUSH_BYTES: usize = 8 * 1024 * 1024;
+/// Flush once pending file sizes and claims reach this many entries, so a reader that only
+/// buffers sizes stays bounded.
+const PENDING_ENTRY_FLUSH_LIMIT: usize = 65_536;
 /// The pack format version written to `format`.
 const FORMAT: &[u8] = b"1\n";
 
@@ -167,6 +170,7 @@ pub(crate) struct WriterState {
     buffer: Vec<u8>,
     new_records: Vec<Prepared>,
     refreshes: Vec<Refresh>,
+    pending_claims: usize,
     buffer_written: bool,
 }
 
@@ -177,9 +181,18 @@ impl WriterState {
             buffer: Vec::new(),
             new_records: Vec::new(),
             refreshes: Vec::new(),
+            pending_claims: 0,
             buffer_written: false,
         }
     }
+}
+
+fn pending_entry_flush_limit() -> usize {
+    #[cfg(feature = "testing")]
+    if let Some(limit) = crate::testing::pending_entry_flush_limit_override() {
+        return limit;
+    }
+    PENDING_ENTRY_FLUSH_LIMIT
 }
 
 /// One backend instance's local object cache. Several may share a directory, in one process or
@@ -467,6 +480,11 @@ impl ObjectCache {
                     set_prepared_on_store(&mut writer, &id, true);
                 }
                 queue_file_sizes(&prepared, &mut write_pending_sizes(&self.pending_sizes));
+                let over = self.pending_entry_count(&writer) >= pending_entry_flush_limit();
+                drop(pending);
+                if over {
+                    self.flush_locked(&mut writer)?;
+                }
                 return Ok(id);
             }
             let exists = self.index.exists(&id)?;
@@ -482,14 +500,23 @@ impl ObjectCache {
                         added_at_ms,
                     },
                 );
+                let claims = prepared.claims.len();
                 writer.refreshes.push(Refresh { prepared });
+                writer.pending_claims = writer.pending_claims.saturating_add(claims);
+                let over = self.pending_entry_count(&writer) >= pending_entry_flush_limit();
+                drop(pending);
+                if over {
+                    self.flush_locked(&mut writer)?;
+                }
                 return Ok(id);
             }
         }
         self.ensure_pack(&mut writer)?;
         queue_file_sizes(&prepared, &mut write_pending_sizes(&self.pending_sizes));
+        let claims = prepared.claims.len();
         writer.buffer.extend_from_slice(&prepared.record);
         writer.new_records.push(prepared);
+        writer.pending_claims = writer.pending_claims.saturating_add(claims);
         write_pending(&self.pending).insert(
             id,
             PendingEntry {
@@ -500,10 +527,18 @@ impl ObjectCache {
                 added_at_ms,
             },
         );
-        if writer.buffer.len() >= FLUSH_BYTES {
+        if writer.buffer.len() >= FLUSH_BYTES
+            || self.pending_entry_count(&writer) >= pending_entry_flush_limit()
+        {
             self.flush_locked(&mut writer)?;
         }
         Ok(id)
+    }
+
+    fn pending_entry_count(&self, writer: &WriterState) -> usize {
+        read_pending_sizes(&self.pending_sizes)
+            .len()
+            .saturating_add(writer.pending_claims)
     }
 
     /// Gets an object's verified encoding: pending first, then the index and its pack.
@@ -673,13 +708,17 @@ impl ObjectCache {
                 "a file size exceeds i64".to_owned(),
             ));
         }
-        let _writer = lock_writer(&self.writer);
+        let mut writer = lock_writer(&self.writer);
         write_pending_sizes(&self.pending_sizes).insert(*id, PendingFileSize::Content(size));
+        if self.pending_entry_count(&writer) >= pending_entry_flush_limit() {
+            self.flush_locked(&mut writer)?;
+        }
         Ok(())
     }
 
     /// Writes buffered records to the active pack, syncs it and commits their rows and pending
-    /// file sizes with `synchronous = FULL`, so once it returns they survive a power loss.
+    /// file sizes with `synchronous = FULL` (and `fullfsync` on macOS), so once it returns they
+    /// survive a power loss.
     pub fn flush(&self) -> Result<(), CacheError> {
         let mut writer = lock_writer(&self.writer);
         self.flush_locked(&mut writer)
@@ -826,6 +865,7 @@ impl ObjectCache {
                 }
                 writer.new_records.clear();
                 writer.refreshes.clear();
+                writer.pending_claims = 0;
                 writer.buffer.clear();
                 writer.buffer_written = false;
                 write_pending(&self.pending).clear();
@@ -1051,6 +1091,12 @@ impl ObjectCache {
     pub(crate) fn index_synchronous(&self) -> i64 {
         self.index.synchronous()
     }
+
+    /// The index connection's `fullfsync` pragmas, for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn index_fullfsync(&self) -> (i64, i64) {
+        self.index.fullfsync()
+    }
 }
 
 impl ObjectSink for ObjectCache {
@@ -1183,7 +1229,10 @@ fn apply_pending_file_sizes(
 fn apply_claims(conn: &Connection, prepared: &Prepared) -> Result<(), CacheError> {
     for claim in &prepared.claims {
         conn.execute(
-            "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) \
+             SELECT ?1, ?2, ?3 WHERE NOT EXISTS (\
+               SELECT 1 FROM git_map WHERE kind = ?1 AND git_id = ?2 AND reef_id = ?3\
+             )",
             params![
                 claim.kind.as_u8(),
                 claim.git_id.as_slice(),

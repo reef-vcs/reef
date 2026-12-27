@@ -18,8 +18,10 @@ mod common;
 use std::sync::{Mutex, MutexGuard};
 
 use common::{TreeEntry, blob, pseudo_random, tree};
-use reef_pack::ObjectCache;
+use reef_objects::ObjectId;
+use reef_objects::git::{self, GitHash};
 use reef_pack::testing;
+use reef_pack::{MapKind, ObjectCache};
 
 // The testing counters are process-wide; plain `cargo test` runs these tests on threads.
 static TEST_STATE: Mutex<()> = Mutex::new(());
@@ -30,11 +32,24 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+struct FlushLimitGuard;
+
+impl Drop for FlushLimitGuard {
+    fn drop(&mut self) {
+        testing::set_pending_entry_flush_limit(None);
+    }
+}
+
 fn assert_full(cache: &ObjectCache, stage: &str) {
     assert_eq!(
         testing::index_synchronous(cache),
         2,
         "PRAGMA synchronous after {stage} is not FULL (2)"
+    );
+    assert_eq!(
+        testing::index_fullfsync(cache),
+        (1, 1),
+        "fullfsync and checkpoint_fullfsync after {stage} are not both ON"
     );
 }
 
@@ -236,4 +251,81 @@ fn pending_tree_sizes_do_not_override_content() {
     );
     cache.flush().unwrap();
     assert_eq!(cache.file_size(&untrusted_blob).unwrap(), None);
+}
+
+fn git_origin(seed: u8) -> String {
+    format!(
+        "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+         author Ada <ada@example.com> 1700000000 +0000\n\
+         committer Ada <ada@example.com> 1700000000 +0000\n\n\
+         message {seed}\n"
+    )
+}
+
+#[test]
+fn pending_entries_flush_at_the_count_limit() {
+    let _serial = serial();
+    let _limit = FlushLimitGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let (_, warm) = blob(&pseudo_random(720, 64));
+    cache.insert(&warm, false).unwrap();
+    cache.flush().unwrap();
+    testing::set_pending_entry_flush_limit(Some(4));
+
+    testing::reset_transactions();
+    for index in 0..3u8 {
+        let id = ObjectId::from_bytes(&[index + 10; 32]).unwrap();
+        cache.set_file_size(&id, u64::from(index) + 10).unwrap();
+    }
+    assert_eq!(
+        testing::transactions(),
+        0,
+        "three pending file sizes are below the limit"
+    );
+    let fourth = ObjectId::from_bytes(&[20; 32]).unwrap();
+    cache.set_file_size(&fourth, 14).unwrap();
+    assert_eq!(
+        testing::transactions(),
+        1,
+        "the fourth pending file size reaches the limit and flushes"
+    );
+    assert_eq!(cache.file_size(&fourth).unwrap(), Some(14));
+
+    testing::reset_transactions();
+    let origin_a = git_origin(1);
+    let origin_b = git_origin(2);
+    let (id_a, enc_a) = common::commit(
+        &[ObjectId::ROOT_COMMIT],
+        &[ObjectId::EMPTY_TREE],
+        origin_a.as_bytes(),
+    );
+    let (id_b, enc_b) = common::commit(
+        &[ObjectId::ROOT_COMMIT],
+        &[ObjectId::EMPTY_TREE],
+        origin_b.as_bytes(),
+    );
+    cache.insert_local(&enc_a, false).unwrap();
+    assert_eq!(
+        testing::transactions(),
+        0,
+        "one commit's two claims are below the limit"
+    );
+    cache.insert_local(&enc_b, false).unwrap();
+    assert_eq!(
+        testing::transactions(),
+        1,
+        "the second commit's claims reach the limit and flush"
+    );
+    assert_eq!(cache.get(&id_a).unwrap().as_deref(), Some(enc_a.as_slice()));
+    assert_eq!(cache.get(&id_b).unwrap().as_deref(), Some(enc_b.as_slice()));
+    let commit_git = git::commit_id(GitHash::Sha1, origin_a.as_bytes()).unwrap();
+    assert!(
+        !cache
+            .git_map()
+            .claims(MapKind::Commit, &commit_git)
+            .unwrap()
+            .is_empty(),
+        "the flushed claims are committed"
+    );
 }
