@@ -46,7 +46,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_lib::error::{Classify, ErrorKind, classify_by_source};
-use reef_lib::jj::{OperationIdHex, RecreateWorkingCopyError, Repo, UserSettings};
+use reef_lib::jj::{BackendKind, OperationIdHex, RecreateWorkingCopyError, Repo, UserSettings};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -371,18 +371,6 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     let mut default_workspace_recreated = false;
     for (target, staged) in targets.iter().zip(staged) {
         replaced.extend(swap_repo(src, target, &staged, stamp)?);
-        // The copied store/type says which backend the repository uses; a
-        // Reef-backend repository holds every object local only (on_store 0)
-        // after a restore, so nothing is evicted and no local work is lost
-        // (ADR 0128 decision 11).
-        if fs::read_to_string(target.jj.join("store/type")).is_ok_and(|kind| kind.trim() == "reef")
-        {
-            let reef_dir = target.jj.join("store/reef");
-            Repo::clear_reef_on_store(&reef_dir).map_err(|error| RestoreError::Io {
-                path: reef_dir,
-                source: io::Error::other(error),
-            })?;
-        }
         if opts.root.is_some() && !target.root.join(".jj/working_copy").exists() {
             pollster::block_on(Repo::recreate_default_working_copy(
                 &target.root,
@@ -639,6 +627,21 @@ fn stage_repo(src: &Path, target: &Target<'_>, stamp: u128) -> Result<Staged, Re
     fs::create_dir_all(parent).map_err(io_at(parent))?;
     let staged = parent.join(format!("repo.restore-{stamp}"));
     copy_tree(&repo_dir(src, target.id).join("repo"), &staged, &[]).map_err(io_at(&staged))?;
+    // The copied store/type says which backend the repository uses; a
+    // Reef-backend repository holds every object local only (on_store 0)
+    // after a restore, so nothing is evicted and no local work is lost
+    // (ADR 0128 decision 11). Clear it on the staged copy before any swap,
+    // so a failure here leaves the live repository untouched.
+    if crate::repo::read_store_type(&staged) == Some(BackendKind::Reef) {
+        let reef_dir = staged.join("store/reef");
+        if let Err(error) = Repo::clear_reef_on_store(&reef_dir) {
+            let _ = crate::backend::fs_util::remove_all(&staged);
+            return Err(RestoreError::Io {
+                path: reef_dir,
+                source: io::Error::other(error),
+            });
+        }
+    }
     let backed_up = repo_dir(src, target.id).join(crate::artifacts::ARTIFACTS_DIR);
     let artifacts = if backed_up.is_dir() {
         let parent = target.artifacts.parent().unwrap_or(Path::new("/"));

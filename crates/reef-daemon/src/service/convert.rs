@@ -68,14 +68,16 @@ pub(super) fn request_duration(duration: Option<&prost_types::Duration>) -> Opti
 /// decision 12).
 pub(crate) fn repository(
     record: &RepositoryRecord,
-    backend: reef_lib::jj::BackendKind,
+    backend: Option<reef_lib::jj::BackendKind>,
 ) -> v1::Repository {
     v1::Repository {
         id: record.id.as_hex(),
         root: record.root.display().to_string(),
         colocated: record.colocated,
         registered_at: Some(timestamp(record.registered_at)),
-        backend: backend.as_str().to_owned(),
+        backend: backend
+            .map_or("", reef_lib::jj::BackendKind::as_str)
+            .to_owned(),
     }
 }
 

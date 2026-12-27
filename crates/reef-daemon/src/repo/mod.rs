@@ -13,7 +13,8 @@
 //! jj-lib bump that breaks that into a compile error.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -534,6 +535,40 @@ impl RepoRegistry {
     }
 }
 
+/// The largest `store/type` this daemon reads.
+pub(crate) const STORE_TYPE_MAX: usize = 64;
+
+/// The object backend named by `.jj/repo/store/type` under `jj`, if it is a
+/// regular file (never a symlink or FIFO) holding `git` or `reef` in at most
+/// [`STORE_TYPE_MAX`] bytes. Anything else is refused, so a hostile
+/// repository directory cannot block or grow the daemon through this read.
+pub(crate) fn read_store_type(jj: &Path) -> Option<BackendKind> {
+    let path = jj.join("store").join("type");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(u64::try_from(STORE_TYPE_MAX).ok()? + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > STORE_TYPE_MAX {
+        return None;
+    }
+    match std::str::from_utf8(&bytes).ok()?.trim() {
+        "git" => Some(BackendKind::Git),
+        "reef" => Some(BackendKind::Reef),
+        _ => None,
+    }
+}
+
 // `Arc<ReadonlyRepo>` and `MergedTree` cross from repository threads to
 // workspace threads (ADR 0012). jj-lib (0.47.0) declares everything inside
 // them `Send + Sync`; if a bump stops doing so, this fails to compile.
@@ -542,3 +577,64 @@ const _: fn() = || {
     assert_send_sync::<Arc<ReadonlyRepo>>();
     assert_send_sync::<reef_lib::jj::MergedTree>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn store_dir() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let jj = tmp.path().join("repo");
+        std::fs::create_dir_all(jj.join("store")).unwrap();
+        (tmp, jj)
+    }
+
+    #[test]
+    fn store_type_reads_git_and_reef() {
+        let (_tmp, jj) = store_dir();
+        std::fs::write(jj.join("store/type"), "git\n").unwrap();
+        assert_eq!(read_store_type(&jj), Some(BackendKind::Git));
+        std::fs::write(jj.join("store/type"), "reef\n").unwrap();
+        assert_eq!(read_store_type(&jj), Some(BackendKind::Reef));
+        std::fs::write(jj.join("store/type"), "simple\n").unwrap();
+        assert_eq!(read_store_type(&jj), None);
+    }
+
+    #[test]
+    fn store_type_refuses_a_symlink() {
+        let (tmp, jj) = store_dir();
+        let target = tmp.path().join("reef-type");
+        std::fs::write(&target, "reef\n").unwrap();
+        std::os::unix::fs::symlink(&target, jj.join("store/type")).unwrap();
+        assert_eq!(read_store_type(&jj), None);
+    }
+
+    #[test]
+    fn store_type_refuses_an_oversized_file() {
+        let (_tmp, jj) = store_dir();
+        let mut bytes = b"reef\n".to_vec();
+        bytes.resize(STORE_TYPE_MAX + 1, b' ');
+        std::fs::write(jj.join("store/type"), bytes).unwrap();
+        assert_eq!(read_store_type(&jj), None);
+    }
+
+    #[test]
+    fn store_type_refuses_a_fifo_without_blocking() {
+        let (_tmp, jj) = store_dir();
+        let fifo = jj.join("store/type");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_store_type(&jj)).unwrap());
+        let read = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("store/type FIFO blocked the read");
+        assert_eq!(read, None);
+    }
+}
