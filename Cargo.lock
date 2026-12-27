@@ -3891,6 +3891,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "reef-store-core"
+version = "0.5.1"
+dependencies = [
+ "blake3",
+ "prost",
+ "prost-types",
+ "rand",
+ "rand_chacha",
+ "reef-api",
+ "reef-evidence",
+ "reef-objects",
+ "ring",
+ "tonic",
+ "tower",
+]
+
+[[package]]
 name = "reef-store-testing"
 version = "0.5.1"
 dependencies = [
