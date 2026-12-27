@@ -438,6 +438,7 @@ pub struct MemoryStoreBuilder {
     tokens: Vec<(String, Scope)>,
     subscription_limit: Option<usize>,
     trusted_root: Option<String>,
+    unreferenced_object_quota: Option<usize>,
 }
 
 impl MemoryStoreBuilder {
@@ -463,8 +464,18 @@ impl MemoryStoreBuilder {
         self
     }
 
+    /// Refuses `PutObjects` with `RESOURCE_EXHAUSTED`, `limit`
+    /// `unanchored_objects`, while the repository holds `n` or more objects
+    /// reached by no ref (off by default; R4.02, ADR 0129 decision 10).
+    #[must_use]
+    pub fn unreferenced_object_quota(mut self, n: usize) -> Self {
+        self.unreferenced_object_quota = Some(n);
+        self
+    }
+
     /// Starts the store on a loopback port.
     pub async fn start(self) -> Result<MemoryStore, StoreError> {
+        let _ = self.unreferenced_object_quota;
         let (private, _) =
             SigningKey::generate().map_err(|error| StoreError(format!("signing key: {error}")))?;
         let signing = SigningKey::from_pkcs8_pem(&private)

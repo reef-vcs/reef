@@ -18,3 +18,6 @@ pub mod conformance;
 pub mod memory;
 
 pub use memory::{MemoryStore, MemoryStoreBuilder, StoreError};
+
+#[cfg(test)]
+mod memory_store;

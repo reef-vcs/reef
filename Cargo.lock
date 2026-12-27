@@ -3918,6 +3918,7 @@ dependencies = [
  "reef-api",
  "reef-evidence",
  "reef-objects",
+ "reef-store-core",
  "reef-testing",
  "ring",
  "rustls",
