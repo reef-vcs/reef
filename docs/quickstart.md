@@ -343,7 +343,7 @@ reef: started daemon (pid 14602)
 
 A backup is the daemon's database and each repository's jj store, taken while agents keep writing. On a new machine, `reef restore` needs no `--force`; on this one, `--force` replaces the current state and goes back in time. After a restore, leases get a grace period before anything is reclaimed.
 
-A repository on the Reef object backend has no git object store, so its backup copies the Reef cache instead: under the pause that reads the operation heads, the daemon flushes the cache, copies its `index.sqlite3` with SQLite's backup API, and then copies each pack the copied index lists up to the length the index covers. `reef restore` reads the copied `store/type` to know the backend and restores the cache with every object marked local only (`on_store` 0), so no local work is lost and nothing is evicted; a store remote's objects are fetched again. No user can create a Reef-backend repository yet; `reef repo migrate` takes a later release.
+A repository on the Reef object backend has no git object store, so its backup copies the Reef cache instead: under the pause that reads the operation heads, the daemon flushes the cache, copies its `index.sqlite3` with SQLite's backup API, and then copies each pack the copied index lists up to the length the index covers. `reef restore` reads the copied `store/type` to know the backend and restores the cache with every object marked local only (`on_store` 0), so no local work is lost and nothing is evicted; a store remote's objects are fetched again. No user can create a Reef-backend repository yet; migration arrives in a later release.
 
 ## Reach the daemon from another machine
 

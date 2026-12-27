@@ -3020,6 +3020,7 @@ async fn concurrency_is_bounded() {
 #[cfg(target_os = "linux")]
 #[test]
 fn inotify_limits_logged() {
+    GIT_ONLY.announce();
     let (output, _state) = common::run_binary(&[("REEF_LOG_FORMAT", "json")]);
     let stderr = String::from_utf8(output.stderr).unwrap();
     let limits = stderr

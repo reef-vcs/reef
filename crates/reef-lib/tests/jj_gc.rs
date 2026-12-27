@@ -560,10 +560,9 @@ async fn gc_leaves_a_stale_root_to_jj_recovery() {
 
         let before = std::fs::read(root.join("a.txt")).unwrap();
         // The jj CLI refuses a Reef store (ADR 0128 decision 6).
-        if backend == GIT_ONLY {
-            let Some(st) = jj(&root, &["st"]) else {
-                return;
-            };
+        if backend == GIT_ONLY
+            && let Some(st) = jj(&root, &["st"])
+        {
             assert!(
                 !st.status.success() && text(&st).contains("update-stale"),
                 "{}",

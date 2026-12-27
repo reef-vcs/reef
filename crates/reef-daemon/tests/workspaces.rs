@@ -930,7 +930,7 @@ async fn forget_for_an_unreadable_repository_hints_a_working_next_step() {
         backend.announce();
         if nix::unistd::geteuid().is_root() {
             eprintln!("skipped: root ignores directory permissions");
-            return;
+            continue;
         }
         let (daemon, repo) = fixture_on(backend).await;
         let ws = create(&daemon, &repo).await;
@@ -1020,7 +1020,7 @@ async fn unavailable_backend_is_named() {
             .unwrap();
         if overlay.available {
             eprintln!("overlayfs is available here; nothing to check");
-            return;
+            continue;
         }
         assert!(cfg!(target_os = "linux") || !overlay.reason.is_empty());
         let error = daemon
@@ -1167,7 +1167,7 @@ async fn failed_create_leaves_nothing() {
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
         if std::fs::create_dir(parent.join("probe")).is_ok() {
             eprintln!("skipped: permissions are not enforced here (running as root?)");
-            return;
+            continue;
         }
         let target = parent.join("ws");
         let error = daemon
@@ -1535,7 +1535,7 @@ async fn move_with_failing_snapshot_is_conflict() {
         if std::fs::read_dir(&blocked).is_ok() {
             std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
             eprintln!("skipped: permissions are not enforced here (running as root?)");
-            return;
+            continue;
         }
 
         let error = daemon
