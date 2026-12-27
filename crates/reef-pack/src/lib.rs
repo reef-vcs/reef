@@ -7,7 +7,8 @@
 //!
 //! The object index opens every connection with `PRAGMA synchronous = FULL` (issue #702), so a
 //! flush that returned has synced its pack and durably committed its rows and survives a power
-//! loss (ADR 0128 decision 9).
+//! loss (ADR 0128 decision 9). Content-derived file sizes wait in memory and commit in the same
+//! flush transaction, so one flush costs one sync.
 //!
 //! [`ObjectCache::rebuild_index`] quarantines a damaged pack as `<stem>.pack.damaged` rather than
 //! deleting it: these files are evidence for the operator, recovery and rebuild never remove
