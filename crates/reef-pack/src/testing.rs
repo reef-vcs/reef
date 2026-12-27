@@ -4,6 +4,8 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use crate::cache::ObjectCache;
+
 /// A place in a write, recovery or GC step where a test can abort or pause the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HookPoint {
@@ -257,6 +259,11 @@ pub(crate) fn count_resync_candidate_hashed(bytes: u64) {
 pub(crate) fn now_override() -> Option<i64> {
     let value = NOW_OVERRIDE.load(Ordering::SeqCst);
     (value != i64::MIN).then_some(value)
+}
+
+/// The cache's live index connection's `PRAGMA synchronous` value (2 is FULL).
+pub fn index_synchronous(cache: &ObjectCache) -> i64 {
+    cache.index_synchronous()
 }
 
 pub(crate) fn hit(point: HookPoint) {

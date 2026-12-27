@@ -1001,6 +1001,12 @@ impl ObjectCache {
     pub fn git_map(&self) -> GitMap<'_> {
         GitMap::new(&self.index)
     }
+
+    /// The index connection's `PRAGMA synchronous` value (2 is FULL), for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn index_synchronous(&self) -> i64 {
+        self.index.synchronous()
+    }
 }
 
 impl ObjectSink for ObjectCache {

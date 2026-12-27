@@ -150,6 +150,14 @@ impl Index {
         }
     }
 
+    /// The connection's `PRAGMA synchronous` value (2 is FULL), for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn synchronous(&self) -> i64 {
+        self.conn()
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap_or(-1)
+    }
+
     /// Whether `id` has a row in `objects`.
     pub(crate) fn exists(&self, id: &ObjectId) -> Result<bool, CacheError> {
         let conn = self.conn();
