@@ -1,11 +1,19 @@
 //! Attestation validation, witness merge and chains (ADR 0127 decision 11;
 //! ADR 0129 decision 8).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use reef_api::store::v1;
-use reef_evidence::sigstore::TrustedRoot;
+use reef_evidence::keys::{KeyId, PublicKey};
+use reef_evidence::session::{self, Authority, IssuerKind};
+use reef_evidence::sigstore::{TrustedRoot, check_sigstore_bundle};
+use reef_evidence::witness::{self, MAX_WITNESS_ENVELOPE};
+use reef_evidence::{Invalid, MAX_ENVELOPE_BYTES, Verified, provenance};
 use tonic::Status;
+
+use crate::limits::{
+    MAX_ATTESTATIONS, MAX_BATCH_BYTES, MAX_RESPONSE_WITNESSES, MAX_WITNESSES,
+};
 
 /// One verified witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,7 +22,7 @@ pub struct CheckedWitness {
     pub key_id: String,
     /// The witness envelope.
     pub envelope: Vec<u8>,
-    /// The witness signer's SubjectPublicKeyInfo.
+    /// The witness signer's `SubjectPublicKeyInfo`.
     pub public_key: Vec<u8>,
 }
 
@@ -25,11 +33,11 @@ pub struct Checked {
     pub id: String,
     /// Its canonical envelope bytes.
     pub canonical: Vec<u8>,
-    /// Its signer's SubjectPublicKeyInfo.
+    /// Its signer's `SubjectPublicKeyInfo`.
     pub public_key: Vec<u8>,
     /// Its certificate envelope, empty when uncertified.
     pub certificate: Vec<u8>,
-    /// The certificate signer's SubjectPublicKeyInfo.
+    /// The certificate signer's `SubjectPublicKeyInfo`.
     pub issuer_public_key: Vec<u8>,
     /// Its verified witnesses, one per key id.
     pub witnesses: Vec<CheckedWitness>,
@@ -41,12 +49,231 @@ pub struct Checked {
     pub predicate_type: String,
 }
 
+/// The `why` metadata of an `ATTESTATION_INVALID` refusal.
+fn why_of(invalid: &Invalid) -> &'static str {
+    match invalid {
+        Invalid::Size(_) | Invalid::WitnessSize(_) => "size",
+        Invalid::Envelope(_) => "envelope",
+        Invalid::PayloadType(_) => "payload_type",
+        Invalid::Signatures(_) => "signatures",
+        Invalid::PublicKey(_) => "public_key",
+        Invalid::KeyId { .. } => "key_id",
+        Invalid::Signature { .. } => "signature",
+        Invalid::Statement(_) => "statement",
+        Invalid::Subject(_) => "subject",
+        Invalid::PredicateType(_) => "predicate_type",
+        Invalid::Predicate { .. } => "predicate",
+        Invalid::UnknownAuthority { .. } => "authority",
+        _ => "invalid",
+    }
+}
+
+fn attestation_invalid(index: usize, witness: Option<usize>, why: &str, message: String) -> Status {
+    let mut metadata = BTreeMap::from([
+        ("index".to_owned(), index.to_string()),
+        ("why".to_owned(), why.to_owned()),
+    ]);
+    if let Some(witness) = witness {
+        metadata.insert("witness".to_owned(), witness.to_string());
+    }
+    crate::errors::invalid_argument(reef_api::error::ATTESTATION_INVALID, message, metadata)
+}
+
+fn attestation_bytes(att: &v1::Attestation) -> usize {
+    let witnesses: usize = att
+        .witnesses
+        .iter()
+        .map(|w| w.envelope.len().saturating_add(w.public_key.len()))
+        .fold(0usize, usize::saturating_add);
+    att.envelope
+        .len()
+        .saturating_add(att.public_key.len())
+        .saturating_add(att.certificate.len())
+        .saturating_add(att.issuer_public_key.len())
+        .saturating_add(witnesses)
+}
+
+/// Checks one attestation as ADR 0055 decision 7 defines valid.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one attestation's checks read top to bottom in ADR 0055 decision 7's order"
+)]
+fn check_attestation(
+    att: &v1::Attestation,
+    index: usize,
+    trusted_root: &TrustedRoot,
+) -> Result<Checked, Status> {
+    if att.envelope.len() > MAX_ENVELOPE_BYTES {
+        return Err(attestation_invalid(
+            index,
+            None,
+            "size",
+            format!(
+                "the envelope is {} bytes; evidence is at most {MAX_ENVELOPE_BYTES} bytes",
+                att.envelope.len()
+            ),
+        ));
+    }
+    let (canonical, id, subject_key, subject_hex, predicate_type) =
+        match Verified::check(&att.envelope, &att.public_key) {
+            Ok(verified) => {
+                let (subject_key, subject_hex) = verified
+                    .statement
+                    .subject
+                    .first()
+                    .and_then(|subject| {
+                        subject
+                            .digest
+                            .iter()
+                            .next()
+                            .map(|(key, hex)| (key.clone(), hex.clone()))
+                    })
+                    .unwrap_or_default();
+                (
+                    verified.canonical,
+                    verified.id,
+                    subject_key,
+                    subject_hex,
+                    verified.statement.predicate_type,
+                )
+            }
+            Err(evidence_error) => match provenance::check(&att.envelope, &att.public_key) {
+                Ok(checked) => (
+                    checked.canonical,
+                    checked.id,
+                    provenance::GIT_COMMIT.to_owned(),
+                    checked.record.commit_id,
+                    provenance::PROVENANCE_PREDICATE_TYPE.to_owned(),
+                ),
+                Err(_) => {
+                    return Err(attestation_invalid(
+                        index,
+                        None,
+                        why_of(&evidence_error),
+                        evidence_error.to_string(),
+                    ));
+                }
+            },
+        };
+    if !att.certificate.is_empty() {
+        let signer = PublicKey::from_spki(&att.public_key)
+            .map_err(|error| attestation_invalid(index, None, "certificate", error.to_string()))?;
+        let bound_key_id = if att.issuer_public_key.is_empty() {
+            let certified =
+                check_sigstore_bundle(&att.certificate, trusted_root).map_err(|error| {
+                    attestation_invalid(index, None, "certificate", error.to_string())
+                })?;
+            certified.public_key.id().clone()
+        } else {
+            let issuer = PublicKey::from_spki(&att.issuer_public_key).map_err(|error| {
+                attestation_invalid(index, None, "certificate", error.to_string())
+            })?;
+            let authority = Authority {
+                key: issuer.clone(),
+                kind: IssuerKind::ReefDaemon,
+                revocation: None,
+            };
+            let issuer_id = issuer.id().clone();
+            let lookup = |id: &KeyId| (id == &issuer_id).then(|| authority.clone());
+            let certified =
+                session::check_certificate(&att.certificate, &lookup).map_err(|error| {
+                    attestation_invalid(index, None, "certificate", error.to_string())
+                })?;
+            certified.binding.public_key.id().clone()
+        };
+        if bound_key_id != *signer.id() {
+            return Err(attestation_invalid(
+                index,
+                None,
+                "certificate",
+                "the certificate binds another key".to_owned(),
+            ));
+        }
+    }
+    let mut witnesses = Vec::new();
+    let mut key_ids = HashSet::new();
+    for (witness_index, entry) in att.witnesses.iter().enumerate() {
+        if entry.envelope.len() > MAX_WITNESS_ENVELOPE {
+            return Err(attestation_invalid(
+                index,
+                Some(witness_index),
+                "size",
+                format!(
+                    "a witness envelope is {} bytes; at most {MAX_WITNESS_ENVELOPE}",
+                    entry.envelope.len()
+                ),
+            ));
+        }
+        let checked = witness::check_witness(&entry.envelope, &entry.public_key, &id)
+            .map_err(|error| {
+                attestation_invalid(
+                    index,
+                    Some(witness_index),
+                    why_of(&error),
+                    error.to_string(),
+                )
+            })?;
+        let key_id = checked.key_id().to_owned();
+        if key_ids.insert(key_id.clone()) {
+            witnesses.push(CheckedWitness {
+                key_id,
+                envelope: entry.envelope.clone(),
+                public_key: entry.public_key.clone(),
+            });
+        }
+    }
+    Ok(Checked {
+        id,
+        canonical,
+        public_key: att.public_key.clone(),
+        certificate: att.certificate.clone(),
+        issuer_public_key: att.issuer_public_key.clone(),
+        witnesses,
+        subject_key,
+        subject_hex,
+        predicate_type,
+    })
+}
+
 /// Validates a `PutAttestations` request: bounds, then every attestation.
 pub fn validate_put(
-    _request: &v1::PutAttestationsRequest,
-    _root: &TrustedRoot,
+    request: &v1::PutAttestationsRequest,
+    root: &TrustedRoot,
 ) -> Result<Vec<Checked>, Status> {
-    todo!()
+    if request.attestations.is_empty() {
+        return Err(crate::errors::invalid_argument(
+            "",
+            "PutAttestations takes at least 1 attestation",
+            BTreeMap::new(),
+        ));
+    }
+    if request.attestations.len() > MAX_ATTESTATIONS {
+        return Err(crate::errors::invalid_argument(
+            reef_api::error::BATCH_TOO_LARGE,
+            format!(
+                "PutAttestations takes at most {MAX_ATTESTATIONS} attestations, not {}",
+                request.attestations.len()
+            ),
+            BTreeMap::new(),
+        ));
+    }
+    let bytes: usize = request
+        .attestations
+        .iter()
+        .map(attestation_bytes)
+        .fold(0usize, usize::saturating_add);
+    if bytes > MAX_BATCH_BYTES {
+        return Err(crate::errors::invalid_argument(
+            reef_api::error::BATCH_TOO_LARGE,
+            format!("PutAttestations carries {bytes} bytes; at most {MAX_BATCH_BYTES}"),
+            BTreeMap::new(),
+        ));
+    }
+    let mut validated = Vec::with_capacity(request.attestations.len());
+    for (index, att) in request.attestations.iter().enumerate() {
+        validated.push(check_attestation(att, index, root)?);
+    }
+    Ok(validated)
 }
 
 /// What the store already holds for one attestation.
@@ -71,31 +298,121 @@ pub struct Merge {
 
 /// Merges `checked` into an existing attestation, or creates one.
 pub fn merge(
-    _index: usize,
-    _existing: Option<&Existing>,
-    _checked: &Checked,
-    _change_ids: &[String],
+    index: usize,
+    existing: Option<&Existing>,
+    checked: &Checked,
+    change_ids: &[String],
 ) -> Result<Merge, Status> {
-    todo!()
+    let mut merged_changes = Vec::new();
+    match existing {
+        None => {
+            if checked.witnesses.len() > MAX_WITNESSES {
+                return Err(attestation_invalid(
+                    index,
+                    Some(MAX_WITNESSES),
+                    "witnesses",
+                    format!("an attestation keeps at most {MAX_WITNESSES} witnesses"),
+                ));
+            }
+            for change_id in change_ids {
+                if !merged_changes.contains(change_id) {
+                    merged_changes.push(change_id.clone());
+                }
+            }
+            Ok(Merge {
+                witnesses: checked.witnesses.clone(),
+                change_ids: merged_changes,
+                new_sequence: true,
+            })
+        }
+        Some(existing) => {
+            let mut known: HashSet<String> = existing.key_ids.iter().cloned().collect();
+            let mut added = Vec::new();
+            for (witness_index, witness) in checked.witnesses.iter().enumerate() {
+                if known.contains(&witness.key_id) {
+                    continue;
+                }
+                if existing.key_ids.len() + added.len() >= MAX_WITNESSES {
+                    return Err(attestation_invalid(
+                        index,
+                        Some(witness_index),
+                        "witnesses",
+                        format!("an attestation keeps at most {MAX_WITNESSES} witnesses"),
+                    ));
+                }
+                known.insert(witness.key_id.clone());
+                added.push(witness.clone());
+            }
+            for change_id in &existing.change_ids {
+                merged_changes.push(change_id.clone());
+            }
+            for change_id in change_ids {
+                if !merged_changes.contains(change_id) {
+                    merged_changes.push(change_id.clone());
+                }
+            }
+            let new_sequence = !added.is_empty();
+            Ok(Merge {
+                witnesses: added,
+                change_ids: merged_changes,
+                new_sequence,
+            })
+        }
+    }
 }
 
 /// The next attestation chain: `blake3(previous ‖ attestation id ‖ witness
 /// key ids)`, length-prefixed.
 pub fn att_chain(
-    _previous: &[u8; 32],
-    _attestation_id: &str,
-    _witness_key_ids: &[String],
+    previous: &[u8; 32],
+    attestation_id: &str,
+    witness_key_ids: &[String],
 ) -> [u8; 32] {
-    todo!()
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(previous);
+    hasher.update(&(attestation_id.len() as u64).to_be_bytes());
+    hasher.update(attestation_id.as_bytes());
+    hasher.update(&(witness_key_ids.len() as u64).to_be_bytes());
+    for key_id in witness_key_ids {
+        hasher.update(&(key_id.len() as u64).to_be_bytes());
+        hasher.update(key_id.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// The witnesses one response carries: `preferred` key ids first, then the
 /// earliest stored, at most four.
 pub fn response_witnesses(
-    _stored: &[CheckedWitness],
-    _preferred: &[String],
+    stored: &[CheckedWitness],
+    preferred: &[String],
 ) -> Vec<v1::Witness> {
-    todo!()
+    let mut chosen: Vec<&CheckedWitness> = Vec::new();
+    let mut used: HashSet<&str> = HashSet::new();
+    for key_id in preferred {
+        if chosen.len() >= MAX_RESPONSE_WITNESSES {
+            break;
+        }
+        if let Some(found) = stored.iter().find(|witness| &witness.key_id == key_id)
+            && used.insert(found.key_id.as_str())
+        {
+            chosen.push(found);
+        }
+    }
+    for found in stored {
+        if chosen.len() >= MAX_RESPONSE_WITNESSES {
+            break;
+        }
+        if used.insert(found.key_id.as_str()) {
+            chosen.push(found);
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|entry| v1::Witness {
+            envelope: entry.envelope.clone(),
+            public_key: entry.public_key.clone(),
+        })
+        .collect()
 }
 
 /// A validated `ListAttestations` request's page limit.
@@ -106,8 +423,10 @@ pub struct ListFilter {
 }
 
 /// Validates a `ListAttestations` request's page size.
-pub fn validate_list(_request: &v1::ListAttestationsRequest) -> Result<ListFilter, Status> {
-    todo!()
+pub fn validate_list(request: &v1::ListAttestationsRequest) -> Result<ListFilter, Status> {
+    Ok(ListFilter {
+        limit: crate::tokens::page_size(request.page_size)?,
+    })
 }
 
 #[cfg(test)]
@@ -156,7 +475,7 @@ mod tests {
     #[test]
     fn a_seventeenth_key_is_refused() {
         // A new attestation with 17 distinct witnesses.
-        let seventeen: Vec<CheckedWitness> = (0..=MAX_WITNESSES as u8).map(witness).collect();
+        let seventeen: Vec<CheckedWitness> = (0..=u8::try_from(MAX_WITNESSES).expect("16 fits u8")).map(witness).collect();
         let status = merge(0, None, &checked("a", seventeen), &[]).expect_err("17 witnesses");
         let detail = reef_api::error::detail(&status).expect("ErrorDetail");
         assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
@@ -165,7 +484,9 @@ mod tests {
 
         // An existing attestation at 16 keys refusing a 17th key.
         let existing = Existing {
-            key_ids: (0..MAX_WITNESSES as u8).map(|key| format!("{key:064x}")).collect(),
+            key_ids: (0..u8::try_from(MAX_WITNESSES).expect("16 fits u8"))
+                .map(|key| format!("{key:064x}"))
+                .collect(),
             change_ids: BTreeSet::new(),
         };
         let added = checked("a", vec![witness(40)]);
@@ -197,7 +518,7 @@ mod tests {
         };
         let merged = merge(0, Some(&existing), &incoming, &["c2".to_owned()])
             .expect("merges");
-        assert!(merged.witnesses.is_empty());
+        assert_eq!(merged.witnesses.len(), 0);
         assert!(!merged.new_sequence);
         assert_eq!(merged.change_ids, vec!["c1".to_owned(), "c2".to_owned()]);
 

@@ -40,8 +40,97 @@ pub struct ValidUpdates {
 }
 
 /// Validates the shape of an `UpdateRefs` request before any storage is read.
-pub fn validate_update_refs(_request: v1::UpdateRefsRequest) -> Result<ValidUpdates, Status> {
-    todo!()
+pub fn validate_update_refs(request: v1::UpdateRefsRequest) -> Result<ValidUpdates, Status> {
+    if request.updates.is_empty() || request.updates.len() > MAX_REF_UPDATES {
+        return Err(errors::invalid_argument(
+            "",
+            format!(
+                "UpdateRefs takes 1 to {MAX_REF_UPDATES} updates, not {}",
+                request.updates.len()
+            ),
+            BTreeMap::new(),
+        ));
+    }
+    if request.description.len() > MAX_DESCRIPTION_BYTES {
+        return Err(errors::invalid_argument(
+            "",
+            format!("description is over {MAX_DESCRIPTION_BYTES} bytes"),
+            BTreeMap::new(),
+        ));
+    }
+    if !visible_agent(&request.agent) {
+        return Err(errors::invalid_argument(
+            "",
+            "agent is not visible ASCII of at most 256 bytes",
+            BTreeMap::new(),
+        ));
+    }
+    let mut updates = Vec::with_capacity(request.updates.len());
+    let mut seen = std::collections::HashSet::new();
+    for update in &request.updates {
+        let Some(wire) = update.r#ref.as_ref() else {
+            return Err(errors::invalid_argument(
+                "",
+                "an update names no ref",
+                BTreeMap::new(),
+            ));
+        };
+        let Some(key) = RefKey::from_wire(wire) else {
+            return Err(errors::invalid_argument(
+                "",
+                "an update names a ref that is not a bookmark or a 32-hex change id",
+                BTreeMap::new(),
+            ));
+        };
+        if !seen.insert(key.clone()) {
+            return Err(errors::invalid_argument(
+                "",
+                format!("the ref {} is updated twice", key.label()),
+                BTreeMap::new(),
+            ));
+        }
+        let expected = parse_commit_id(&update.expected_commit_id)?;
+        let new = parse_commit_id(&update.new_commit_id)?;
+        let visibility = v1::Visibility::try_from(update.visibility).map_err(|_| {
+            errors::invalid_argument(
+                "",
+                "visibility is not one of the protocol's values",
+                BTreeMap::new(),
+            )
+        })?;
+        updates.push(ValidUpdate {
+            key,
+            expected,
+            new,
+            visibility,
+        });
+    }
+    Ok(ValidUpdates {
+        repository: request.repository,
+        updates,
+        description: request.description,
+        agent: request.agent,
+    })
+}
+
+fn parse_commit_id(text: &str) -> Result<Option<ObjectId>, Status> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !is_lower_hex(text, 64) {
+        return Err(errors::invalid_argument(
+            "",
+            "a commit id is not 64 lowercase hex digits",
+            BTreeMap::new(),
+        ));
+    }
+    parse_object_id(text).map(Some).ok_or_else(|| {
+        errors::invalid_argument(
+            "",
+            "a commit id is not 64 lowercase hex digits",
+            BTreeMap::new(),
+        )
+    })
 }
 
 /// One ref as the store holds it.
@@ -84,42 +173,280 @@ pub struct CommitFacts {
 /// The plan of steps 3 to 6 of `UpdateRefs`.
 #[derive(Clone, Debug)]
 pub struct RefPlan {
-    _private: (),
+    updates: ValidUpdates,
+    current: BTreeMap<RefKey, RefRow>,
+    holds: Vec<bool>,
+}
+
+fn requested_visibility(update: &ValidUpdate, existing: Option<&RefRow>) -> v1::Visibility {
+    if matches!(update.key, RefKey::Bookmark(_)) {
+        v1::Visibility::Shared
+    } else {
+        match update.visibility {
+            v1::Visibility::Unspecified => {
+                existing.map_or(v1::Visibility::Shared, |entry| entry.visibility)
+            }
+            requested => requested,
+        }
+    }
 }
 
 impl RefPlan {
     /// Steps 1 and 2: already applied, and expectations.
-    pub fn new(_updates: ValidUpdates, _current: BTreeMap<RefKey, RefRow>) -> Result<Planned, Status> {
-        todo!()
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "the sketch's step-1 constructor returns AlreadyApplied or the plan"
+    )]
+    pub fn new(updates: ValidUpdates, current: BTreeMap<RefKey, RefRow>) -> Result<Planned, Status> {
+        let holds: Vec<bool> = updates
+            .updates
+            .iter()
+            .map(|update| {
+                let existing = current.get(&update.key);
+                match update.new {
+                    None => existing.is_none(),
+                    Some(target) => existing.is_some_and(|entry| {
+                        entry.commit == target
+                            && entry.visibility == requested_visibility(update, Some(entry))
+                    }),
+                }
+            })
+            .collect();
+        if holds.iter().all(|held| *held) {
+            return Ok(Planned::AlreadyApplied);
+        }
+        let mut moved = Vec::new();
+        for update in &updates.updates {
+            let current_target = current
+                .get(&update.key)
+                .map(|entry| entry.commit.hex())
+                .unwrap_or_default();
+            let expected = update
+                .expected
+                .map(|commit| commit.hex())
+                .unwrap_or_default();
+            if current_target != expected {
+                moved.push((update.key.clone(), current_target));
+            }
+        }
+        if !moved.is_empty() {
+            return Err(errors::ref_moved(&moved));
+        }
+        Ok(Planned::Plan(RefPlan {
+            updates,
+            current,
+            holds,
+        }))
     }
 
     /// The distinct new commits the plan names, in first-seen order.
     pub fn new_commits(&self) -> Vec<ObjectId> {
-        todo!()
+        let mut commits = Vec::new();
+        for update in &self.updates.updates {
+            if let Some(commit) = update.new
+                && !commits.contains(&commit)
+            {
+                commits.push(commit);
+            }
+        }
+        commits
     }
 
     /// Steps 3 and 4: completeness and change-id agreement.
     pub fn check_objects(
         self,
-        _facts: &BTreeMap<ObjectId, CommitFacts>,
+        facts: &BTreeMap<ObjectId, CommitFacts>,
     ) -> Result<RefPlan, Status> {
-        todo!()
+        let mut missing: Vec<ObjectId> = Vec::new();
+        let mut invalid: Vec<ObjectId> = Vec::new();
+        let add = |list: &mut Vec<ObjectId>, id: ObjectId| {
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        };
+        for update in &self.updates.updates {
+            let Some(id) = update.new else {
+                continue;
+            };
+            let Some(fact) = facts.get(&id) else {
+                add(&mut missing, id);
+                continue;
+            };
+            if fact.complete && fact.is_commit {
+                continue;
+            }
+            let before_missing = missing.len();
+            let before_invalid = invalid.len();
+            if let Some(walk) = &fact.walk {
+                for id in &walk.missing {
+                    add(&mut missing, *id);
+                }
+                for id in &walk.invalid {
+                    add(&mut invalid, *id);
+                }
+            }
+            if missing.len() == before_missing && invalid.len() == before_invalid {
+                if fact.is_commit {
+                    add(&mut missing, id);
+                } else {
+                    add(&mut invalid, id);
+                }
+            }
+        }
+        if !missing.is_empty() || !invalid.is_empty() {
+            return Err(errors::objects_missing(&missing, &invalid));
+        }
+        for update in &self.updates.updates {
+            let RefKey::ChangeId(change_id) = &update.key else {
+                continue;
+            };
+            let Some(id) = update.new else {
+                continue;
+            };
+            let Some(fact) = facts.get(&id) else {
+                return Err(errors::invalid_argument(
+                    "",
+                    "a change ref must name a commit",
+                    BTreeMap::new(),
+                ));
+            };
+            let Some(carried) = fact.change_id.filter(|_| fact.is_commit) else {
+                return Err(errors::invalid_argument(
+                    "",
+                    "a change ref must name a commit",
+                    BTreeMap::new(),
+                ));
+            };
+            let Some(wanted) = parse_change_id(change_id) else {
+                return Err(errors::invalid_argument(
+                    "",
+                    "a change id is not 32 lowercase hex digits",
+                    BTreeMap::new(),
+                ));
+            };
+            if carried != wanted {
+                return Err(errors::conflict(
+                    reef_api::error::CHANGE_ID_MISMATCH,
+                    "a change ref's commit carries another change id",
+                    BTreeMap::from([
+                        ("change_id".to_owned(), change_id.clone()),
+                        ("commit_id".to_owned(), id.hex()),
+                    ]),
+                ));
+            }
+        }
+        Ok(self)
     }
 
     /// The bookmarks this plan moves or deletes.
     pub fn moved_bookmarks(&self) -> Vec<String> {
-        todo!()
+        self.updates
+            .updates
+            .iter()
+            .zip(&self.holds)
+            .filter_map(|(update, held)| match &update.key {
+                RefKey::Bookmark(name) if !held => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Steps 5 and 6: protected bookmarks, then apply and record one
     /// operation.
     pub fn apply(
         self,
-        _protected: &BTreeSet<String>,
-        _caller: &Caller,
-        _at: Recorded,
+        protected: &BTreeSet<String>,
+        caller: &Caller,
+        at: Recorded,
     ) -> Result<Applied, Status> {
-        todo!()
+        for (update, held) in self.updates.updates.iter().zip(&self.holds) {
+            if let RefKey::Bookmark(name) = &update.key
+                && protected.contains(name)
+                && !held
+            {
+                return Err(errors::conflict(
+                    reef_api::error::BOOKMARK_PROTECTED,
+                    format!("bookmark {name} is moved only by landing"),
+                    BTreeMap::from([("bookmark".to_owned(), name.clone())]),
+                ));
+            }
+        }
+        let mut writes = Vec::with_capacity(self.updates.updates.len());
+        let mut changes = Vec::with_capacity(self.updates.updates.len());
+        let mut targets = Vec::new();
+        for (update, _held) in self.updates.updates.iter().zip(&self.holds) {
+            let existing = self.current.get(&update.key);
+            let old_commit_id = existing
+                .map(|entry| entry.commit.hex())
+                .unwrap_or_default();
+            let after_visibility = if update.new.is_none() {
+                existing.map_or(v1::Visibility::Unspecified, |entry| entry.visibility)
+            } else {
+                requested_visibility(update, existing)
+            };
+            let after_visibility = if matches!(update.key, RefKey::Bookmark(_)) {
+                v1::Visibility::Shared
+            } else {
+                after_visibility
+            };
+            match update.new {
+                None => writes.push(RefWrite::Delete(update.key.clone())),
+                Some(commit) => {
+                    let (owner_token_id, owner_identity_id) = existing.map_or_else(
+                        || {
+                            (
+                                caller.token_id.clone(),
+                                caller.identity_id.clone().unwrap_or_default(),
+                            )
+                        },
+                        |entry| {
+                            (
+                                entry.owner_token_id.clone(),
+                                entry.owner_identity_id.clone(),
+                            )
+                        },
+                    );
+                    writes.push(RefWrite::Upsert(
+                        update.key.clone(),
+                        RefRow {
+                            commit,
+                            visibility: after_visibility,
+                            owner_token_id,
+                            owner_identity_id,
+                            updated_sequence: at.sequence,
+                        },
+                    ));
+                    targets.push(commit);
+                }
+            }
+            changes.push(v1::RefChange {
+                r#ref: Some(update.key.wire()),
+                old_commit_id,
+                new_commit_id: update
+                    .new
+                    .map(|commit| commit.hex())
+                    .unwrap_or_default(),
+                visibility: i32::from(after_visibility),
+            });
+        }
+        let operation = v1::StoreOperation {
+            id: String::new(),
+            repository_id: at.repo.to_string(),
+            sequence: at.sequence,
+            kind: v1::StoreOperationKind::Refs.into(),
+            recorded_at: Some(crate::objects::ts(at.now_ms)),
+            description: self.updates.description,
+            identity_id: caller.identity_id.clone().unwrap_or_default(),
+            token_id: caller.token_id.clone(),
+            agent: self.updates.agent,
+            ref_changes: changes,
+            attributes: BTreeMap::new(),
+        };
+        Ok(Applied {
+            operation,
+            writes,
+            targets,
+        })
     }
 }
 
@@ -154,17 +481,6 @@ pub struct Applied {
     pub writes: Vec<RefWrite>,
     /// The updates' new targets.
     pub targets: Vec<ObjectId>,
-}
-
-// Silence unused imports in the skeleton; the implementation uses them.
-#[allow(dead_code, reason = "skeleton before the implementation")]
-fn _uses(_: &str) {
-    let _ = is_lower_hex("", 0);
-    let _ = parse_change_id("");
-    let _ = parse_object_id("");
-    let _ = visible_agent("");
-    let _ = MAX_DESCRIPTION_BYTES + MAX_REF_UPDATES;
-    let _ = errors::invalid_argument("", "", BTreeMap::new());
 }
 
 #[cfg(test)]

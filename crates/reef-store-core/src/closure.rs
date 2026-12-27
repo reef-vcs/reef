@@ -3,7 +3,7 @@
 
 use reef_objects::ObjectId;
 
-use crate::objects::{Edge, Facts};
+use crate::objects::{Edge, Expect, Facts};
 
 /// What the caller knows about one object when the walk asks for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,30 +39,180 @@ impl WalkOutcome {
 
 /// A sans-IO walk of a set of roots' closures.
 pub struct ClosureWalk {
-    // Filled in by the implementation.
-    _private: (),
+    budget: Option<usize>,
+    used: usize,
+    roots: std::collections::HashSet<ObjectId>,
+    to_fetch: Vec<ObjectId>,
+    queued: std::collections::HashSet<ObjectId>,
+    awaiting: std::collections::HashSet<ObjectId>,
+    nodes: std::collections::HashMap<ObjectId, Node>,
+    pending: std::collections::HashMap<ObjectId, Vec<Expect>>,
+    expand_queue: Vec<ObjectId>,
+    expanded: std::collections::HashSet<ObjectId>,
+    visited_set: std::collections::HashSet<ObjectId>,
+    visited: Vec<ObjectId>,
+    missing: Vec<ObjectId>,
+    missing_set: std::collections::HashSet<ObjectId>,
+    invalid: Vec<ObjectId>,
+    invalid_set: std::collections::HashSet<ObjectId>,
+    exhausted: bool,
 }
 
 impl ClosureWalk {
     /// Starts a walk from `roots`, fetching at most `budget` objects when set.
-    pub fn new(_roots: &[ObjectId], _budget: Option<usize>) -> ClosureWalk {
-        todo!()
+    pub fn new(roots: &[ObjectId], budget: Option<usize>) -> ClosureWalk {
+        let mut walk = ClosureWalk {
+            budget,
+            used: 0,
+            roots: std::collections::HashSet::new(),
+            to_fetch: Vec::new(),
+            queued: std::collections::HashSet::new(),
+            awaiting: std::collections::HashSet::new(),
+            nodes: std::collections::HashMap::new(),
+            pending: std::collections::HashMap::new(),
+            expand_queue: Vec::new(),
+            expanded: std::collections::HashSet::new(),
+            visited_set: std::collections::HashSet::new(),
+            visited: Vec::new(),
+            missing: Vec::new(),
+            missing_set: std::collections::HashSet::new(),
+            invalid: Vec::new(),
+            invalid_set: std::collections::HashSet::new(),
+            exhausted: false,
+        };
+        for root in roots {
+            if special(*root) {
+                continue;
+            }
+            if walk.roots.insert(*root) {
+                walk.request(*root);
+            }
+        }
+        walk
+    }
+
+    fn request(&mut self, id: ObjectId) {
+        if self.nodes.contains_key(&id) || self.queued.contains(&id) {
+            return;
+        }
+        if let Some(budget) = self.budget
+            && self.used >= budget
+        {
+            self.exhausted = true;
+            return;
+        }
+        self.used += 1;
+        self.queued.insert(id);
+        self.to_fetch.push(id);
+    }
+
+    fn add_missing(&mut self, id: ObjectId) {
+        if self.missing_set.insert(id) {
+            self.missing.push(id);
+        }
+    }
+
+    fn add_invalid(&mut self, id: ObjectId) {
+        if self.invalid_set.insert(id) {
+            self.invalid.push(id);
+        }
+    }
+
+    fn visit_and_expand(&mut self, id: ObjectId) {
+        if self.visited_set.insert(id) {
+            self.visited.push(id);
+        }
+        if self.expanded.insert(id) {
+            self.expand_queue.push(id);
+        }
+    }
+
+    fn process_expand(&mut self) {
+        while let Some(id) = self.expand_queue.pop() {
+            let Some(node) = self.nodes.get(&id).cloned() else {
+                continue;
+            };
+            if node.complete {
+                continue;
+            }
+            let Some(edges) = node.edges else {
+                continue;
+            };
+            for edge in edges {
+                let child = edge.id;
+                if let Some(child_node) = self.nodes.get(&child).cloned() {
+                    if !crate::objects::satisfies(edge.expect, &child_node.facts) {
+                        self.add_invalid(child);
+                    } else if !child_node.complete {
+                        self.visit_and_expand(child);
+                    }
+                } else if self.missing_set.contains(&child) {
+                    // Already recorded missing by its own edge or as a root.
+                } else {
+                    self.pending.entry(child).or_default().push(edge.expect);
+                    self.request(child);
+                }
+            }
+        }
     }
 
     /// The next round's ids to fetch, or `None` when the walk is done.
     pub fn wants(&mut self) -> Option<Vec<ObjectId>> {
-        todo!()
+        if !self.awaiting.is_empty() {
+            return None;
+        }
+        if self.to_fetch.is_empty() {
+            return None;
+        }
+        let ids = std::mem::take(&mut self.to_fetch);
+        self.awaiting = ids.iter().copied().collect();
+        Some(ids)
     }
 
     /// Supplies the node for one id `wants` returned; `None` when not stored.
-    pub fn feed(&mut self, _id: ObjectId, _node: Option<Node>) {
-        todo!()
+    pub fn feed(&mut self, id: ObjectId, node: Option<Node>) {
+        self.awaiting.remove(&id);
+        self.queued.remove(&id);
+        match node {
+            None => {
+                self.add_missing(id);
+                self.pending.remove(&id);
+            }
+            Some(node) => {
+                let complete = node.complete;
+                let facts = node.facts;
+                self.nodes.insert(id, node);
+                if let Some(checks) = self.pending.remove(&id) {
+                    for expect in checks {
+                        if !crate::objects::satisfies(expect, &facts) {
+                            self.add_invalid(id);
+                        } else if !complete {
+                            self.visit_and_expand(id);
+                        }
+                    }
+                }
+                if self.roots.contains(&id) && !complete {
+                    self.visit_and_expand(id);
+                }
+                self.process_expand();
+            }
+        }
     }
 
     /// Finishes the walk.
     pub fn finish(self) -> WalkOutcome {
-        todo!()
+        let clean = self.missing.is_empty() && self.invalid.is_empty() && !self.exhausted;
+        WalkOutcome {
+            missing: self.missing,
+            invalid: self.invalid,
+            newly_complete: if clean { self.visited } else { Vec::new() },
+            exhausted: self.exhausted,
+        }
     }
+}
+
+fn special(id: ObjectId) -> bool {
+    id == ObjectId::ROOT_COMMIT || id == ObjectId::EMPTY_TREE
 }
 
 #[cfg(test)]
@@ -91,10 +241,7 @@ mod tests {
         store: &Store,
         flags: Option<&HashMap<ObjectId, bool>>,
     ) -> WalkOutcome {
-        loop {
-            let Some(ids) = walk.wants() else {
-                break;
-            };
+        while let Some(ids) = walk.wants() {
             for id in ids {
                 let node = store.get(&id).map(|(facts, edges)| {
                     let complete = flags
@@ -135,7 +282,7 @@ mod tests {
         let outcome = drive(ClosureWalk::new(&[tree_id], None), &store, None);
         assert!(!outcome.clean(), "a parent without its child is not complete");
         assert_eq!(outcome.missing, vec![blob_id]);
-        assert!(outcome.newly_complete.is_empty());
+        assert_eq!(outcome.newly_complete.len(), 0);
 
         let (facts, edges) = crate::objects::inspect(&blob).expect("blob decodes");
         store.insert(blob_id, (facts, edges));
@@ -208,7 +355,7 @@ mod tests {
         let outcome = drive(ClosureWalk::new(&[tip], Some(2)), &store, None);
         assert!(outcome.exhausted, "the budget must be reported");
         assert!(!outcome.clean());
-        assert!(outcome.newly_complete.is_empty());
+        assert_eq!(outcome.newly_complete.len(), 0);
         let full = drive(ClosureWalk::new(&[tip], Some(100)), &store, None);
         assert!(!full.exhausted);
         assert!(full.clean());
@@ -217,6 +364,10 @@ mod tests {
 
     /// Builds a random DAG of `count` valid objects covering every kind, in
     /// dependency order.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one generator of every object kind for the property test"
+    )]
     fn random_dag(rng: &mut ChaCha8Rng, count: usize) -> Vec<crate::objects::Verified> {
         let mut all: Vec<crate::objects::Verified> = Vec::new();
         let mut blobs: Vec<usize> = Vec::new();
@@ -255,7 +406,7 @@ mod tests {
                     if !blobs.is_empty() && (!choices.is_empty() && rng.random_bool(0.35)) {
                         let level = 1u8;
                         let mut children = Vec::new();
-                        let take = rng.random_range(1..=3);
+                        let take = rng.random_range(2..=3);
                         for position in 0..take {
                             let last = position + 1 == take;
                             let child = if !last || rng.random_bool(0.5) {
@@ -275,7 +426,7 @@ mod tests {
                         }))
                     } else if !blobs.is_empty() {
                         let mut children = Vec::new();
-                        let take = rng.random_range(1..=4);
+                        let take = rng.random_range(2..=4);
                         let mut total = 0u64;
                         for _ in 0..take {
                             let child = blobs[rng.random_range(0..blobs.len())];
@@ -297,42 +448,27 @@ mod tests {
                     let take = rng.random_range(0..=4);
                     let names: Vec<String> = (0..take).map(|position| format!("e{position:02}")).collect();
                     for name in &names {
-                        let pick = rng.random_range(0..all.len().max(1));
-                        let source = if all.is_empty() { None } else { Some(pick) };
-                        let (value, owned_id) = match source {
-                            Some(source) => match all[source].facts.kind {
+                        let value = if all.is_empty() {
+                            EntryValue::Tree(ObjectId::EMPTY_TREE)
+                        } else {
+                            let source = rng.random_range(0..all.len());
+                            match all[source].facts.kind {
                                 Kind::Blob | Kind::ChunkList => {
                                     let size = all[source]
                                         .facts
                                         .content_size
                                         .unwrap_or(0)
                                         .saturating_add(u64::from(rng.random_bool(0.05)));
-                                    let id = all[source].id;
-                                    (EntryValue::File {
-                                        id,
+                                    EntryValue::File {
+                                        id: all[source].id,
                                         executable: false,
                                         size,
-                                    }, id)
+                                    }
                                 }
-                                Kind::Symlink => {
-                                    let id = all[source].id;
-                                    (EntryValue::Symlink(id), id)
-                                }
-                                Kind::Tree => {
-                                    let id = all[source].id;
-                                    (EntryValue::Tree(id), id)
-                                }
-                                Kind::Commit => {
-                                    let id = all[source].id;
-                                    (EntryValue::Tree(id), id)
-                                }
-                            },
-                            None => {
-                                let id = ObjectId::EMPTY_TREE;
-                                (EntryValue::Tree(id), id)
+                                Kind::Symlink => EntryValue::Symlink(all[source].id),
+                                Kind::Tree | Kind::Commit => EntryValue::Tree(all[source].id),
                             }
                         };
-                        let _ = owned_id;
                         entries.push(Entry {
                             name: name.as_str(),
                             value,
@@ -446,17 +582,16 @@ mod tests {
                     store.insert(checked.id, (checked.facts, checked.edges.clone()));
                     flags.insert(checked.id, complete);
                 }
-                // Sometimes let a lazy walk mark what it can, as CheckObjects does.
-                if rng.random_bool(0.5) {
-                    let root = batch_indices[rng.random_range(0..batch_indices.len())];
-                    let outcome = drive(
-                        ClosureWalk::new(&[objects[root].id], None),
-                        &store,
-                        Some(&flags),
-                    );
+                // Let lazy walks mark what they can, as CheckObjects does.
+                for id in flags
+                    .iter()
+                    .filter_map(|(id, complete)| (!*complete).then_some(*id))
+                    .collect::<Vec<_>>()
+                {
+                    let outcome = drive(ClosureWalk::new(&[id], None), &store, Some(&flags));
                     if outcome.clean() {
-                        for id in outcome.newly_complete {
-                            flags.insert(id, true);
+                        for newly in outcome.newly_complete {
+                            flags.insert(newly, true);
                         }
                     }
                 }

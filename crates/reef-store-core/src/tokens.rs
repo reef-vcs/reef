@@ -4,7 +4,7 @@
 use tonic::Status;
 
 use crate::errors::page_size as validate_page_size;
-use crate::names::RefKey;
+use crate::names::{RefKey, hex_of, is_lower_hex};
 
 /// A stable 64-bit fingerprint of a request's filters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,18 +29,72 @@ pub enum Cursor {
 }
 
 /// A stable 64-bit fingerprint of `parts`, for page and resume tokens.
-pub fn fingerprint(_parts: &[&[u8]]) -> Fingerprint {
-    todo!()
+pub fn fingerprint(parts: &[&[u8]]) -> Fingerprint {
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    let digest = hasher.finish();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_ref()[..8]);
+    Fingerprint(u64::from_be_bytes(bytes))
 }
 
 /// An opaque continuation token: the fingerprint and `cursor` it resumes at.
-pub fn make(_fp: Fingerprint, _cursor: &Cursor) -> String {
-    todo!()
+pub fn make(fp: Fingerprint, cursor: &Cursor) -> String {
+    let fp = format!("{:016x}", fp.0);
+    match cursor {
+        Cursor::Sent(next) => format!("{fp}s{next:016x}"),
+        Cursor::AfterSequence(sequence) => format!("{fp}q{sequence:016x}"),
+        Cursor::AfterRef(key) => format!(
+            "{fp}r{}{}",
+            key.kind(),
+            hex_of(key.name().as_bytes())
+        ),
+    }
 }
 
 /// The cursor `token` holds for `fp`, when it is one this store issued.
-pub fn parse(_token: &str, _fp: Fingerprint) -> Option<Cursor> {
-    todo!()
+pub fn parse(token: &str, fp: Fingerprint) -> Option<Cursor> {
+    if token.len() < 17 || !token.is_ascii() {
+        return None;
+    }
+    let (fp_text, rest) = token.split_at(16);
+    if !is_lower_hex(fp_text, 16) || u64::from_str_radix(fp_text, 16).ok()? != fp.0 {
+        return None;
+    }
+    let (tag, payload) = rest.split_at(1);
+    match tag {
+        "s" => Some(Cursor::Sent(parse_u64_hex(payload)?)),
+        "q" => Some(Cursor::AfterSequence(parse_u64_hex(payload)?)),
+        "r" => {
+            let (kind, name_hex) = payload.split_at(1);
+            if !is_lower_hex(name_hex, name_hex.len()) || !name_hex.len().is_multiple_of(2) {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(name_hex.len() / 2);
+            for pair in name_hex.as_bytes().as_chunks::<2>().0 {
+                let hi = (pair[0] as char).to_digit(16)?;
+                let lo = (pair[1] as char).to_digit(16)?;
+                bytes.push(u8::try_from(hi * 16 + lo).ok()?);
+            }
+            let name = String::from_utf8(bytes).ok()?;
+            match kind {
+                "1" => Some(Cursor::AfterRef(RefKey::Bookmark(name))),
+                "2" => Some(Cursor::AfterRef(RefKey::ChangeId(name))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_u64_hex(text: &str) -> Option<u64> {
+    if !is_lower_hex(text, 16) {
+        return None;
+    }
+    u64::from_str_radix(text, 16).ok()
 }
 
 /// The requested page size: 0 means 100, more than 1,000 means 1,000.
