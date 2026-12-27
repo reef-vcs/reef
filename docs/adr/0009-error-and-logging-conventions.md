@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-10-16
 - Ticket: R0.09
+- Amended by: [0129](0129-store-server.md) (the store binary installs its own subscriber over `reef_client::logging::stderr_layer`, with field names from `reef_store::telemetry::fields`)
 
 ## Context
 

@@ -20,7 +20,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0006](0006-cel-for-policy.md) | CEL for repository policy | accepted |
 | [0007](0007-crate-layout.md) | Crate layout | superseded by [0033](0033-thin-client.md) |
 | [0008](0008-jj-lib-embedding-findings.md) | jj-lib embedding findings | accepted |
-| [0009](0009-error-and-logging-conventions.md) | Error and logging conventions | accepted |
+| [0009](0009-error-and-logging-conventions.md) | Error and logging conventions | accepted (amended by [0129](0129-store-server.md)) |
 | [0010](0010-dco-instead-of-cla.md) | DCO instead of CLA | accepted |
 | [0011](0011-hash-and-object-backend-by-phase.md) | Hash function and object backend by phase | accepted (amended by [0128](0128-reef-object-backend.md)) |
 | [0012](0012-daemon-process-model-and-threading.md) | Daemon process model and threading | accepted |
@@ -60,14 +60,14 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0046](0046-replay.md) | Replay | accepted |
 | [0047](0047-web-ui-transport-and-local-listener.md) | Web UI transport and local listener | accepted (amended by [0094](0094-the-pinned-web-origin.md), [0095](0095-paired-devices.md)) |
 | [0048](0048-status-from-the-watchers-journal.md) | Status from the watcher's journal | accepted |
-| [0049](0049-remote-listener.md) | Remote listener | accepted (amended by [0095](0095-paired-devices.md)) |
+| [0049](0049-remote-listener.md) | Remote listener | accepted (amended by [0095](0095-paired-devices.md), [0129](0129-store-server.md)) |
 | [0050](0050-published-schemas.md) | Published schemas | accepted |
 | [0051](0051-task-first-help.md) | Task-first help | accepted |
 | [0052](0052-harness-packages.md) | Harness packages | accepted (amended by [0126](0126-init-local.md)) |
 | [0053](0053-workspace-provider-contract.md) | Workspace provider contract | accepted (amended by [0122](0122-ws-create-holds-its-lease.md)) |
 | [0054](0054-sdks.md) | SDKs | accepted |
 | [0055](0055-evidence-object-format.md) | Evidence object format | accepted (amended by [0127](0127-store-protocol.md), [0128](0128-reef-object-backend.md)) |
-| [0056](0056-evidence-artifact-store-and-retention.md) | Evidence artifact store and retention | accepted |
+| [0056](0056-evidence-artifact-store-and-retention.md) | Evidence artifact store and retention | accepted (amended by [0129](0129-store-server.md)) |
 | [0057](0057-operator-identities-and-session-keys.md) | Operator identities and session keys | accepted (amended by [0127](0127-store-protocol.md)) |
 | [0058](0058-provenance-records.md) | Provenance records | accepted (amended by [0128](0128-reef-object-backend.md)) |
 | [0059](0059-executor-protocol.md) | Executor protocol | accepted (amended by [0128](0128-reef-object-backend.md)) |
@@ -138,6 +138,6 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0124](0124-checking-out-a-conflict-read-back.md) | Checking out a conflict read back | accepted |
 | [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md) | The selection's reference lookup reads only the judged tree's file versions | accepted |
 | [0126](0126-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
-| [0127](0127-store-protocol.md) | Store protocol | accepted |
+| [0127](0127-store-protocol.md) | Store protocol | accepted (amended by [0129](0129-store-server.md)) |
 | [0128](0128-reef-object-backend.md) | Reef object backend | accepted |
-| [0129](0129-store-server.md) | Store server | proposed |
+| [0129](0129-store-server.md) | Store server | accepted |
