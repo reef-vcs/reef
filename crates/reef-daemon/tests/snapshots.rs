@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{SyntheticRepo, TestDaemon, op_id, test_settings};
+use common::{SyntheticRepo, TestBackend, TestDaemon, op_id, test_settings};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
@@ -40,20 +40,21 @@ use reef_testing::synth::Preset;
 const OWNER: &str = "tester@host";
 const FALLBACK: Duration = Duration::from_secs(2);
 
-/// A daemon with the brief's test intervals and a small registered repo.
-/// Watched workspaces get the same short fallback, so the tests of lost
-/// events need not wait the default ten minutes.
-async fn fixture() -> (TestDaemon, SyntheticRepo) {
-    fixture_with(|_| {}).await
+/// A daemon with the brief's test intervals and a small registered repo on
+/// `backend`. Watched workspaces get the same short fallback, so the tests
+/// of lost events need not wait the default ten minutes.
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    fixture_with_on(backend, |_| {}).await
 }
 
-async fn fixture_with(
+async fn fixture_with_on(
+    backend: TestBackend,
     configure: impl FnOnce(&mut reef_daemon::config::Config),
 ) -> (TestDaemon, SyntheticRepo) {
     // Captured for the tests that count log lines;
     // `TEST_LOG=reef_daemon=debug` also shows the daemons' logs.
     common::logs();
-    TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+    TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
         intervals(config);
         configure(config);
     })
@@ -69,8 +70,8 @@ fn intervals(config: &mut reef_daemon::config::Config) {
     watcher.watched_fallback_interval = FALLBACK;
 }
 
-/// [`fixture`]'s daemon with a registered repository colocated with git,
-/// whose one commit has `README`.
+/// The fixture's daemon with a registered repository colocated with git,
+/// whose one commit has `README`; git-only tests use this.
 async fn colocated_fixture() -> (TestDaemon, SyntheticRepo) {
     colocated_fixture_with(|_| {}).await
 }
@@ -227,174 +228,189 @@ where
 // 1
 #[tokio::test(flavor = "multi_thread")]
 async fn write_is_snapshotted_within_debounce() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    assert_eq!(ws.last_snapshot_operation_id, "");
-    write(&ws, "agent-wrote-this.txt", "hello\n");
-    let waited = wait_for(Duration::from_secs(3), "a watcher snapshot", || async {
-        !inspect(&daemon, &repo, &ws)
-            .await
-            .last_snapshot_operation_id
-            .is_empty()
-    })
-    .await;
-    eprintln!("write reached the operation log in {waited:.2?}");
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        assert_eq!(ws.last_snapshot_operation_id, "");
+        write(&ws, "agent-wrote-this.txt", "hello\n");
+        let waited = wait_for(Duration::from_secs(3), "a watcher snapshot", || async {
+            !inspect(&daemon, &repo, &ws)
+                .await
+                .last_snapshot_operation_id
+                .is_empty()
+        })
+        .await;
+        eprintln!("write reached the operation log in {waited:.2?}");
 
-    let row = inspect(&daemon, &repo, &ws).await;
-    let log = op_log(&repo.root).await;
-    let op = log
-        .iter()
-        .find(|op| op.id.as_str() == row.last_snapshot_operation_id)
-        .expect("the snapshot's operation is in the log");
-    assert!(op.is_snapshot);
-    assert_eq!(
-        op.description,
-        format!("reef: snapshot workspace {}", ws.id)
-    );
-    assert!(tree_has(&repo.root, &row.commit_id, "agent-wrote-this.txt").await);
+        let row = inspect(&daemon, &repo, &ws).await;
+        let log = op_log(&repo.root).await;
+        let op = log
+            .iter()
+            .find(|op| op.id.as_str() == row.last_snapshot_operation_id)
+            .expect("the snapshot's operation is in the log");
+        assert!(op.is_snapshot);
+        assert_eq!(
+            op.description,
+            format!("reef: snapshot workspace {}", ws.id)
+        );
+        assert!(tree_has(&repo.root, &row.commit_id, "agent-wrote-this.txt").await);
+    }
 }
 
 // 2
 #[tokio::test(flavor = "multi_thread")]
 async fn burst_coalesces() {
-    // At the shipped pacing. A workspace's snapshots start at least
-    // `min_interval` apart, and the notify debounce is per path, not a
-    // quiet time, so a burst of new files is snapshotted about once per
-    // `min_interval` for as long as it lasts: the fixture's 100 ms gave 4
-    // and 5 for bursts of 0.7 and 1.2 s on CI. At the shipped 1 s, a third
-    // snapshot starts no earlier than 3 s after create, by when the last
-    // path's event (at most the burst's 1.5 s plus `debounce`) is in, so
-    // three hold for any burst this test allows.
-    let shipped = reef_daemon::config::WatcherSection::default();
-    let (debounce, min_interval) = (shipped.debounce, shipped.min_interval);
-    let (daemon, repo) = fixture_with(|config| {
-        config.file.watcher.debounce = debounce;
-        config.file.watcher.min_interval = min_interval;
-    })
-    .await;
-    let ws = create(&daemon, &repo, None).await;
-    let begun = Instant::now();
-    for i in 0..1000 {
-        write(&ws, &format!("burst/{}/{i}.txt", i % 10), "x\n");
+    for backend in TestBackend::ALL {
+        backend.announce();
+        // At the shipped pacing. A workspace's snapshots start at least
+        // `min_interval` apart, and the notify debounce is per path, not a
+        // quiet time, so a burst of new files is snapshotted about once per
+        // `min_interval` for as long as it lasts: the fixture's 100 ms gave 4
+        // and 5 for bursts of 0.7 and 1.2 s on CI. At the shipped 1 s, a third
+        // snapshot starts no earlier than 3 s after create, by when the last
+        // path's event (at most the burst's 1.5 s plus `debounce`) is in, so
+        // three hold for any burst this test allows.
+        let shipped = reef_daemon::config::WatcherSection::default();
+        let (debounce, min_interval) = (shipped.debounce, shipped.min_interval);
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            config.file.watcher.debounce = debounce;
+            config.file.watcher.min_interval = min_interval;
+        })
+        .await;
+        let ws = create(&daemon, &repo, None).await;
+        let begun = Instant::now();
+        for i in 0..1000 {
+            write(&ws, &format!("burst/{}/{i}.txt", i % 10), "x\n");
+        }
+        let burst = begun.elapsed();
+        assert!(
+            burst < Duration::from_millis(1500),
+            "the burst took {burst:?}"
+        );
+        let (d, r, w) = (&daemon, &repo, &ws);
+        wait_for(
+            Duration::from_secs(20),
+            "the burst's last file",
+            || async move {
+                let row = inspect(d, r, w).await;
+                tree_has(&r.root, &row.commit_id, "burst/9/999.txt").await
+            },
+        )
+        .await;
+        // Long enough for another snapshot to have started, were one coming.
+        tokio::time::sleep(debounce + min_interval * 2).await;
+        let ops = snapshot_ops(&repo.root, &ws).await;
+        assert!(
+            (1..=3).contains(&ops.len()),
+            "{} snapshot operations for a burst written in {burst:?}",
+            ops.len()
+        );
     }
-    let burst = begun.elapsed();
-    assert!(
-        burst < Duration::from_millis(1500),
-        "the burst took {burst:?}"
-    );
-    let (d, r, w) = (&daemon, &repo, &ws);
-    wait_for(
-        Duration::from_secs(20),
-        "the burst's last file",
-        || async move {
-            let row = inspect(d, r, w).await;
-            tree_has(&r.root, &row.commit_id, "burst/9/999.txt").await
-        },
-    )
-    .await;
-    // Long enough for another snapshot to have started, were one coming.
-    tokio::time::sleep(debounce + min_interval * 2).await;
-    let ops = snapshot_ops(&repo.root, &ws).await;
-    assert!(
-        (1..=3).contains(&ops.len()),
-        "{} snapshot operations for a burst written in {burst:?}",
-        ops.len()
-    );
 }
 
 // 3
 #[tokio::test(flavor = "multi_thread")]
 async fn excluded_paths_do_not_trigger() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    let snapshots = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (sink, id) = (std::sync::Arc::clone(&snapshots), id_of(&ws));
-    daemon
-        .handle
-        .state()
-        .manager
-        .scheduler()
-        .on_snapshot(Box::new(move |outcome| {
-            if outcome.workspace == id {
-                sink.lock().unwrap().push(outcome.paths_count);
-            }
-        }));
-    // What R1.19 reads from `reef.toml` at create.
-    daemon
-        .handle
-        .state()
-        .manager
-        .set_snapshot_spec(
-            id_of(&ws),
-            SnapshotSpec {
-                excludes: vec!["target/".to_owned()],
-                mounts: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    for i in 0..100 {
-        write(&ws, &format!("target/debug/{i}.o"), "obj\n");
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        let snapshots = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sink, id) = (std::sync::Arc::clone(&snapshots), id_of(&ws));
+        daemon
+            .handle
+            .state()
+            .manager
+            .scheduler()
+            .on_snapshot(Box::new(move |outcome| {
+                if outcome.workspace == id {
+                    sink.lock().unwrap().push(outcome.paths_count);
+                }
+            }));
+        // What R1.19 reads from `reef.toml` at create.
+        daemon
+            .handle
+            .state()
+            .manager
+            .set_snapshot_spec(
+                id_of(&ws),
+                SnapshotSpec {
+                    excludes: vec!["target/".to_owned()],
+                    mounts: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        for i in 0..100 {
+            write(&ws, &format!("target/debug/{i}.o"), "obj\n");
+        }
+        tokio::time::sleep(FALLBACK + Duration::from_secs(1)).await;
+        // The scan ignores the files too, so an operation count cannot tell a
+        // triggered snapshot from none: the hook sees what triggered each one.
+        let seen = snapshots.lock().unwrap().clone();
+        assert!(
+            seen.iter().all(|paths| *paths == 0),
+            "no snapshot was triggered by events: {seen:?}"
+        );
+        assert!(!seen.is_empty(), "the fallback snapshot ran");
+        assert_eq!(snapshot_ops(&repo.root, &ws).await.len(), 0);
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(!snapshot.changed, "excluded files are not snapshotted");
+        assert!(!tree_has(&repo.root, &snapshot.commit_id, "target/debug/0.o").await);
     }
-    tokio::time::sleep(FALLBACK + Duration::from_secs(1)).await;
-    // The scan ignores the files too, so an operation count cannot tell a
-    // triggered snapshot from none: the hook sees what triggered each one.
-    let seen = snapshots.lock().unwrap().clone();
-    assert!(
-        seen.iter().all(|paths| *paths == 0),
-        "no snapshot was triggered by events: {seen:?}"
-    );
-    assert!(!seen.is_empty(), "the fallback snapshot ran");
-    assert_eq!(snapshot_ops(&repo.root, &ws).await.len(), 0);
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(!snapshot.changed, "excluded files are not snapshotted");
-    assert!(!tree_has(&repo.root, &snapshot.commit_id, "target/debug/0.o").await);
 }
 
 // 4
 #[tokio::test(flavor = "multi_thread")]
 async fn reefignore_is_honored() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, ".reefignore", "scratch/\n");
-    write(&ws, "scratch/notes.txt", "private\n");
-    write(&ws, "kept.txt", "kept\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    let commit = snapshot.commit_id;
-    assert!(tree_has(&repo.root, &commit, "kept.txt").await);
-    assert!(tree_has(&repo.root, &commit, ".reefignore").await);
-    assert!(!tree_has(&repo.root, &commit, "scratch/notes.txt").await);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, ".reefignore", "scratch/\n");
+        write(&ws, "scratch/notes.txt", "private\n");
+        write(&ws, "kept.txt", "kept\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        let commit = snapshot.commit_id;
+        assert!(tree_has(&repo.root, &commit, "kept.txt").await);
+        assert!(tree_has(&repo.root, &commit, ".reefignore").await);
+        assert!(!tree_has(&repo.root, &commit, "scratch/notes.txt").await);
+    }
 }
 
 // 5
 #[tokio::test(flavor = "multi_thread")]
 async fn fallback_timer_catches_missed_events() {
-    let (daemon, repo) = fixture().await;
-    daemon.handle.state().manager.scheduler().pause_watcher();
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, "missed.txt", "the watcher never saw this\n");
-    let waited = wait_for(
-        FALLBACK + Duration::from_secs(1),
-        "a fallback snapshot",
-        || async {
-            !inspect(&daemon, &repo, &ws)
-                .await
-                .last_snapshot_operation_id
-                .is_empty()
-        },
-    )
-    .await;
-    eprintln!("fallback snapshot after {waited:.2?}");
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert!(tree_has(&repo.root, &row.commit_id, "missed.txt").await);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        daemon.handle.state().manager.scheduler().pause_watcher();
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, "missed.txt", "the watcher never saw this\n");
+        let waited = wait_for(
+            FALLBACK + Duration::from_secs(1),
+            "a fallback snapshot",
+            || async {
+                !inspect(&daemon, &repo, &ws)
+                    .await
+                    .last_snapshot_operation_id
+                    .is_empty()
+            },
+        )
+        .await;
+        eprintln!("fallback snapshot after {waited:.2?}");
+        let row = inspect(&daemon, &repo, &ws).await;
+        assert!(tree_has(&repo.root, &row.commit_id, "missed.txt").await);
+    }
 }
 
 /// Two workspaces on one change: `a` a new change on the default start,
@@ -436,91 +452,97 @@ async fn hold_both(
 // 6
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_adopts_when_clean() {
-    let (daemon, repo) = fixture().await;
-    let (a, b) = two_on_one_change(&daemon, &repo).await;
-    let _hold = hold_both(&daemon, &repo, &a, &b).await;
-    write(&a, "from-a.txt", "a\n");
-    let snapshot_a = daemon
-        .client
-        .snapshot_workspace(&repo.id, &a.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot_a.changed);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let (a, b) = two_on_one_change(&daemon, &repo).await;
+        let _hold = hold_both(&daemon, &repo, &a, &b).await;
+        write(&a, "from-a.txt", "a\n");
+        let snapshot_a = daemon
+            .client
+            .snapshot_workspace(&repo.id, &a.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot_a.changed);
 
-    let ops_before = op_log(&repo.root).await.len();
-    let snapshot_b = daemon
-        .client
-        .snapshot_workspace(&repo.id, &b.id, "")
-        .await
-        .unwrap();
-    assert!(!snapshot_b.changed);
-    assert_eq!(snapshot_b.commit_id, snapshot_a.commit_id);
-    assert_eq!(
-        op_log(&repo.root).await.len(),
-        ops_before,
-        "no operation was written for b"
-    );
-    assert_eq!(
-        std::fs::read_to_string(Path::new(&b.path).join("from-a.txt")).unwrap(),
-        "a\n"
-    );
-    let row = inspect(&daemon, &repo, &b).await;
-    assert!(!row.divergent);
-    assert_eq!(row.attention(), Attention::Unspecified);
-    assert_eq!(row.commit_id, snapshot_a.commit_id);
+        let ops_before = op_log(&repo.root).await.len();
+        let snapshot_b = daemon
+            .client
+            .snapshot_workspace(&repo.id, &b.id, "")
+            .await
+            .unwrap();
+        assert!(!snapshot_b.changed);
+        assert_eq!(snapshot_b.commit_id, snapshot_a.commit_id);
+        assert_eq!(
+            op_log(&repo.root).await.len(),
+            ops_before,
+            "no operation was written for b"
+        );
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&b.path).join("from-a.txt")).unwrap(),
+            "a\n"
+        );
+        let row = inspect(&daemon, &repo, &b).await;
+        assert!(!row.divergent);
+        assert_eq!(row.attention(), Attention::Unspecified);
+        assert_eq!(row.commit_id, snapshot_a.commit_id);
+    }
 }
 
 // 7
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_diverges_when_dirty() {
-    let (daemon, repo) = fixture().await;
-    let (a, b) = two_on_one_change(&daemon, &repo).await;
-    let hold = hold_both(&daemon, &repo, &a, &b).await;
-    write(&a, "from-a.txt", "a\n");
-    write(&b, "from-b.txt", "b\n");
-    let snapshot_a = daemon
-        .client
-        .snapshot_workspace(&repo.id, &a.id, "")
-        .await
-        .unwrap();
-    let snapshot_b = daemon
-        .client
-        .snapshot_workspace(&repo.id, &b.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot_a.changed && snapshot_b.changed);
-    drop(hold);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let (a, b) = two_on_one_change(&daemon, &repo).await;
+        let hold = hold_both(&daemon, &repo, &a, &b).await;
+        write(&a, "from-a.txt", "a\n");
+        write(&b, "from-b.txt", "b\n");
+        let snapshot_a = daemon
+            .client
+            .snapshot_workspace(&repo.id, &a.id, "")
+            .await
+            .unwrap();
+        let snapshot_b = daemon
+            .client
+            .snapshot_workspace(&repo.id, &b.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot_a.changed && snapshot_b.changed);
+        drop(hold);
 
-    let row_a = inspect(&daemon, &repo, &a).await;
-    let row_b = inspect(&daemon, &repo, &b).await;
-    assert!(!row_a.divergent);
-    assert!(row_b.divergent);
-    assert_eq!(row_b.attention(), Attention::Divergent);
-    assert_eq!(row_a.change_id, row_b.change_id);
+        let row_a = inspect(&daemon, &repo, &a).await;
+        let row_b = inspect(&daemon, &repo, &b).await;
+        assert!(!row_a.divergent);
+        assert!(row_b.divergent);
+        assert_eq!(row_b.attention(), Attention::Divergent);
+        assert_eq!(row_a.change_id, row_b.change_id);
 
-    let error = open(&repo.root)
-        .await
-        .resolve_revision(&a.change_id)
-        .await
-        .unwrap_err();
-    let RevisionError::Ambiguous {
-        commit_ids: commits,
-        ..
-    } = error
-    else {
-        panic!("expected a divergent change, got {error:?}");
-    };
-    let commits: BTreeSet<String> = commits.iter().map(ToString::to_string).collect();
-    assert_eq!(
-        commits,
-        BTreeSet::from([snapshot_a.commit_id.clone(), snapshot_b.commit_id.clone()])
-    );
-    let (ca, cb) = (&snapshot_a.commit_id, &snapshot_b.commit_id);
-    assert!(tree_has(&repo.root, ca, "from-a.txt").await);
-    assert!(!tree_has(&repo.root, ca, "from-b.txt").await);
-    assert!(tree_has(&repo.root, cb, "from-b.txt").await);
-    assert!(!tree_has(&repo.root, cb, "from-a.txt").await);
-    assert!(!Path::new(&b.path).join("from-a.txt").exists());
+        let error = open(&repo.root)
+            .await
+            .resolve_revision(&a.change_id)
+            .await
+            .unwrap_err();
+        let RevisionError::Ambiguous {
+            commit_ids: commits,
+            ..
+        } = error
+        else {
+            panic!("expected a divergent change, got {error:?}");
+        };
+        let commits: BTreeSet<String> = commits.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            commits,
+            BTreeSet::from([snapshot_a.commit_id.clone(), snapshot_b.commit_id.clone()])
+        );
+        let (ca, cb) = (&snapshot_a.commit_id, &snapshot_b.commit_id);
+        assert!(tree_has(&repo.root, ca, "from-a.txt").await);
+        assert!(!tree_has(&repo.root, ca, "from-b.txt").await);
+        assert!(tree_has(&repo.root, cb, "from-b.txt").await);
+        assert!(!tree_has(&repo.root, cb, "from-a.txt").await);
+        assert!(!Path::new(&b.path).join("from-a.txt").exists());
+    }
 }
 
 /// Another jj client on the registered root, with every operation stamped
@@ -533,7 +555,7 @@ async fn stale_describe(
 ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     use jj_lib::config::{ConfigLayer, ConfigSource};
     use jj_lib::default_backend_factories::{
-        default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
+        default_working_copy_factories, default_workspace_loader_factory,
     };
     let (root, name) = (repo.root.clone(), format!("reef-{}", ws.id));
     let layer = format!("debug.operation-timestamp = {stamp:?}");
@@ -549,7 +571,7 @@ async fn stale_describe(
             .unwrap()
             .load(
                 &settings,
-                &default_backend_factories(),
+                &reef_lib::jj::store_factories(std::sync::Arc::new(reef_lib::jj::NoSources)),
                 &default_working_copy_factories(),
             )
             .unwrap();
@@ -579,72 +601,75 @@ async fn stale_describe(
 // snapshot: it keeps its file and diverges (ADR 0018, ADR 0087).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clean_workspace_keeps_its_file_over_an_older_rewrite() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
-    write(&ws, "one.txt", "one\n");
-    daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
+        write(&ws, "one.txt", "one\n");
+        daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        let (go, client) = stale_describe(&repo, &ws, "2001-01-01T00:00:00+00:00").await;
+        write(&ws, "two.txt", "two\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
+        tokio::task::spawn_blocking(move || {
+            go.send(()).unwrap();
+            client.join().unwrap();
+        })
         .await
         .unwrap();
-    let (go, client) = stale_describe(&repo, &ws, "2001-01-01T00:00:00+00:00").await;
-    write(&ws, "two.txt", "two\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot.changed);
-    tokio::task::spawn_blocking(move || {
-        go.send(()).unwrap();
-        client.join().unwrap();
-    })
-    .await
-    .unwrap();
 
-    daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(Path::new(&ws.path).join("two.txt"))
-            .ok()
-            .as_deref(),
-        Some("two\n"),
-        "the file stays on disk"
-    );
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert!(row.divergent, "the change says it diverged");
-    assert_eq!(row.attention(), Attention::Divergent);
-    assert_eq!(row.change_id, ws.change_id);
-    assert!(
-        tree_has(&repo.root, &row.commit_id, "two.txt").await,
-        "and its commit has the file"
-    );
-    let error = open(&repo.root)
-        .await
-        .resolve_revision(&ws.change_id)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, RevisionError::Ambiguous { .. }),
-        "the client's commit stays visible beside it: {error:?}"
-    );
+        daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&ws.path).join("two.txt"))
+                .ok()
+                .as_deref(),
+            Some("two\n"),
+            "the file stays on disk"
+        );
+        let row = inspect(&daemon, &repo, &ws).await;
+        assert!(row.divergent, "the change says it diverged");
+        assert_eq!(row.attention(), Attention::Divergent);
+        assert_eq!(row.change_id, ws.change_id);
+        assert!(
+            tree_has(&repo.root, &row.commit_id, "two.txt").await,
+            "and its commit has the file"
+        );
+        let error = open(&repo.root)
+            .await
+            .resolve_revision(&ws.change_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RevisionError::Ambiguous { .. }),
+            "the client's commit stays visible beside it: {error:?}"
+        );
+    }
 }
 
 /// The registered root as another jj client loads it.
 fn jj_workspace(root: &Path) -> jj_lib::workspace::Workspace {
     use jj_lib::default_backend_factories::{
-        default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
+        default_working_copy_factories, default_workspace_loader_factory,
     };
     default_workspace_loader_factory()
         .create(root)
         .unwrap()
         .load(
             &test_settings(),
-            &default_backend_factories(),
+            &reef_lib::jj::store_factories(std::sync::Arc::new(reef_lib::jj::NoSources)),
             &default_working_copy_factories(),
         )
         .unwrap()
@@ -683,43 +708,46 @@ async fn jj_undo(repo: &SyntheticRepo, op: &str) {
 // its file and diverges.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clean_workspace_keeps_its_file_over_a_jj_undo() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
-    write(&ws, "one.txt", "one\n");
-    daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    write(&ws, "two.txt", "two\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot.changed);
-    jj_undo(&repo, op_id(snapshot.operation.as_ref())).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
+        write(&ws, "one.txt", "one\n");
+        daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        write(&ws, "two.txt", "two\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
+        jj_undo(&repo, op_id(snapshot.operation.as_ref())).await;
 
-    daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(Path::new(&ws.path).join("two.txt"))
-            .ok()
-            .as_deref(),
-        Some("two\n"),
-        "the file stays on disk"
-    );
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert!(row.divergent, "the change says it diverged");
-    assert_eq!(row.attention(), Attention::Divergent);
-    assert!(
-        tree_has(&repo.root, &row.commit_id, "two.txt").await,
-        "and its commit has the file"
-    );
+        daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&ws.path).join("two.txt"))
+                .ok()
+                .as_deref(),
+            Some("two\n"),
+            "the file stays on disk"
+        );
+        let row = inspect(&daemon, &repo, &ws).await;
+        assert!(row.divergent, "the change says it diverged");
+        assert_eq!(row.attention(), Attention::Divergent);
+        assert!(
+            tree_has(&repo.root, &row.commit_id, "two.txt").await,
+            "and its commit has the file"
+        );
+    }
 }
 
 /// Runs git at `root` with `env` set and an identity (CI runners have none),
@@ -1925,62 +1953,65 @@ async fn evaluate(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_that_reads_on_from_the_last_one_refuses_another_clients_move() {
-    let (daemon, repo) = fixture().await;
-    let scheduler = daemon.handle.state().manager.scheduler();
-    let a = create(&daemon, &repo, None).await;
-    let _hold_a = scheduler.pause(id_of(&a));
-    write(&a, "first.txt", "first\n");
-    let first = daemon
-        .client
-        .snapshot_workspace(&repo.id, &a.id, "")
-        .await
-        .unwrap();
-    let start = create_workspace_request::Start::Change(a.change_id.clone());
-    let b = create(&daemon, &repo, Some(start)).await;
-    let _hold_b = scheduler.pause(id_of(&b));
-    assert_eq!(b.commit_id, first.commit_id);
-    let [below] = parents_of(&repo.root, &b.commit_id)
-        .await
-        .try_into()
-        .unwrap();
-    let main = CommitId::try_from_hex(&below).unwrap();
-    another_client(&repo, "point main below the change", move |repo| {
-        let target = jj_lib::op_store::RefTarget::normal(main);
-        repo.set_local_bookmark_target(jj_lib::ref_name::RefName::new("main"), target);
-    })
-    .await;
-    for n in 0..3 {
-        write(&a, &format!("from-a-{n}.txt"), "a\n");
-        let snapshot = daemon
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let scheduler = daemon.handle.state().manager.scheduler();
+        let a = create(&daemon, &repo, None).await;
+        let _hold_a = scheduler.pause(id_of(&a));
+        write(&a, "first.txt", "first\n");
+        let first = daemon
             .client
             .snapshot_workspace(&repo.id, &a.id, "")
             .await
             .unwrap();
-        evaluate(&daemon, &repo, &snapshot.commit_id)
+        let start = create_workspace_request::Start::Change(a.change_id.clone());
+        let b = create(&daemon, &repo, Some(start)).await;
+        let _hold_b = scheduler.pause(id_of(&b));
+        assert_eq!(b.commit_id, first.commit_id);
+        let [below] = parents_of(&repo.root, &b.commit_id)
             .await
-            .unwrap_or_else(|error| panic!("snapshot {n} of a: {error:?}"));
+            .try_into()
+            .unwrap();
+        let main = CommitId::try_from_hex(&below).unwrap();
+        another_client(&repo, "point main below the change", move |repo| {
+            let target = jj_lib::op_store::RefTarget::normal(main);
+            repo.set_local_bookmark_target(jj_lib::ref_name::RefName::new("main"), target);
+        })
+        .await;
+        for n in 0..3 {
+            write(&a, &format!("from-a-{n}.txt"), "a\n");
+            let snapshot = daemon
+                .client
+                .snapshot_workspace(&repo.id, &a.id, "")
+                .await
+                .unwrap();
+            evaluate(&daemon, &repo, &snapshot.commit_id)
+                .await
+                .unwrap_or_else(|error| panic!("snapshot {n} of a: {error:?}"));
+        }
+
+        let name = format!("reef-{}", b.id);
+        let checked_out = jj_lib::ref_name::WorkspaceNameBuf::from(name.as_str());
+        another_client(&repo, "check out main", move |repo| {
+            let main = commit_of(repo, &below);
+            pollster::block_on(repo.check_out(checked_out, &main)).unwrap();
+        })
+        .await;
+        let moved = reef_lib::jj::view_wc_commit(open(&repo.root).await.head(), &name).unwrap();
+        assert!(!tree_has(&repo.root, moved.as_str(), "first.txt").await);
+
+        let error = evaluate(&daemon, &repo, moved.as_str()).await.unwrap_err();
+        let reef_daemon::client::ClientError::Rpc {
+            reason, metadata, ..
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(reason, "WORKING_COPY_MOVED", "{error:?}");
+        assert_eq!(metadata.get("workspace_id"), Some(&b.id));
+        assert_eq!(metadata.get("commit_id"), Some(&moved.to_string()));
     }
-
-    let name = format!("reef-{}", b.id);
-    let checked_out = jj_lib::ref_name::WorkspaceNameBuf::from(name.as_str());
-    another_client(&repo, "check out main", move |repo| {
-        let main = commit_of(repo, &below);
-        pollster::block_on(repo.check_out(checked_out, &main)).unwrap();
-    })
-    .await;
-    let moved = reef_lib::jj::view_wc_commit(open(&repo.root).await.head(), &name).unwrap();
-    assert!(!tree_has(&repo.root, moved.as_str(), "first.txt").await);
-
-    let error = evaluate(&daemon, &repo, moved.as_str()).await.unwrap_err();
-    let reef_daemon::client::ClientError::Rpc {
-        reason, metadata, ..
-    } = &error
-    else {
-        panic!("{error:?}");
-    };
-    assert_eq!(reason, "WORKING_COPY_MOVED", "{error:?}");
-    assert_eq!(metadata.get("workspace_id"), Some(&b.id));
-    assert_eq!(metadata.get("commit_id"), Some(&moved.to_string()));
 }
 
 /// Asserts that `ws`'s files `w/one.txt` and `w/two.txt`, and any `more`,
@@ -2852,127 +2883,136 @@ async fn a_workspace_two_above_keeps_the_changes_below_over_the_jj_clis_import_o
 // `sibling_operation_is_reported`.
 #[tokio::test(flavor = "multi_thread")]
 async fn repo_behind_is_retried() {
-    let (daemon, repo) = fixture().await;
-    let b = create(&daemon, &repo, None).await;
-    let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&b));
-    // Snapshot b through a second jj handle, as the `jj` CLI would: its
-    // working copy moves past the daemon's head.
-    write(&b, "outside.txt", "written outside the daemon\n");
-    let state_dir = daemon
-        .state_dir()
-        .join("repos")
-        .join(&repo.id)
-        .join("wc")
-        .join(&b.id);
-    let (root, ws_root) = (repo.root.clone(), PathBuf::from(&b.path));
-    let outside = tokio::task::spawn_blocking(move || {
-        let main = pollster::block_on(Repo::open(&root, &test_settings())).unwrap();
-        let mut ws = main.open_workspace(&ws_root, &state_dir).unwrap();
-        pollster::block_on(ws.snapshot("outside the daemon")).unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(outside.changed);
-
-    write(&b, "inside.txt", "written after\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &b.id, "")
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let b = create(&daemon, &repo, None).await;
+        let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&b));
+        // Snapshot b through a second jj handle, as the `jj` CLI would: its
+        // working copy moves past the daemon's head.
+        write(&b, "outside.txt", "written outside the daemon\n");
+        let state_dir = daemon
+            .state_dir()
+            .join("repos")
+            .join(&repo.id)
+            .join("wc")
+            .join(&b.id);
+        let (root, ws_root) = (repo.root.clone(), PathBuf::from(&b.path));
+        let outside = tokio::task::spawn_blocking(move || {
+            let main = pollster::block_on(Repo::open(&root, &test_settings())).unwrap();
+            let mut ws = main.open_workspace(&ws_root, &state_dir).unwrap();
+            pollster::block_on(ws.snapshot("outside the daemon")).unwrap()
+        })
         .await
         .unwrap();
-    assert!(snapshot.changed);
-    let log = op_log(&repo.root).await;
-    let op = log
-        .iter()
-        .find(|op| op.id.as_str() == op_id(snapshot.operation.as_ref()))
-        .unwrap();
-    assert_eq!(
-        op.parents,
-        std::slice::from_ref(&outside.op_id),
-        "built on the newer operation"
-    );
-    assert!(tree_has(&repo.root, &snapshot.commit_id, "outside.txt").await);
-    assert!(tree_has(&repo.root, &snapshot.commit_id, "inside.txt").await);
-    assert!(!inspect(&daemon, &repo, &b).await.divergent);
+        assert!(outside.changed);
+
+        write(&b, "inside.txt", "written after\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &b.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
+        let log = op_log(&repo.root).await;
+        let op = log
+            .iter()
+            .find(|op| op.id.as_str() == op_id(snapshot.operation.as_ref()))
+            .unwrap();
+        assert_eq!(
+            op.parents,
+            std::slice::from_ref(&outside.op_id),
+            "built on the newer operation"
+        );
+        assert!(tree_has(&repo.root, &snapshot.commit_id, "outside.txt").await);
+        assert!(tree_has(&repo.root, &snapshot.commit_id, "inside.txt").await);
+        assert!(!inspect(&daemon, &repo, &b).await.divergent);
+    }
 }
 
 // 9
 #[tokio::test(flavor = "multi_thread")]
 async fn forgotten_workspace_is_recovered() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
-    let name = format!("reef-{}", ws.id);
-    let root = repo.root.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut main = pollster::block_on(Repo::open(&root, &test_settings())).unwrap();
-        pollster::block_on(main.forget_workspace(
-            &name,
-            &reef_lib::jj::OpMeta::new(
-                reef_lib::jj::OpKind::External,
-                "forget it behind the daemon's back",
-            ),
-        ))
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        let _hold = daemon.handle.state().manager.scheduler().pause(id_of(&ws));
+        let name = format!("reef-{}", ws.id);
+        let root = repo.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut main = pollster::block_on(Repo::open(&root, &test_settings())).unwrap();
+            pollster::block_on(main.forget_workspace(
+                &name,
+                &reef_lib::jj::OpMeta::new(
+                    reef_lib::jj::OpKind::External,
+                    "forget it behind the daemon's back",
+                ),
+            ))
+            .unwrap();
+        })
+        .await
         .unwrap();
-    })
-    .await
-    .unwrap();
-    write(&ws, "after-forget.txt", "kept\n");
+        write(&ws, "after-forget.txt", "kept\n");
 
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot.changed);
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert_eq!(row.attention(), Attention::StaleRecovered);
-    assert_ne!(row.change_id, ws.change_id, "a new change");
-    assert_eq!(row.commit_id, snapshot.commit_id);
-    assert!(tree_has(&repo.root, &snapshot.commit_id, "after-forget.txt").await);
-    let wc: Vec<String> = open(&repo.root)
-        .await
-        .workspaces_on_commit(&snapshot.commit_id.parse().unwrap());
-    assert_eq!(wc, [format!("reef-{}", ws.id)]);
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
+        let row = inspect(&daemon, &repo, &ws).await;
+        assert_eq!(row.attention(), Attention::StaleRecovered);
+        assert_ne!(row.change_id, ws.change_id, "a new change");
+        assert_eq!(row.commit_id, snapshot.commit_id);
+        assert!(tree_has(&repo.root, &snapshot.commit_id, "after-forget.txt").await);
+        let wc: Vec<String> = open(&repo.root)
+            .await
+            .workspaces_on_commit(&snapshot.commit_id.parse().unwrap());
+        assert_eq!(wc, [format!("reef-{}", ws.id)]);
+    }
 }
 
 // 10
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrency_is_bounded() {
-    let (daemon, repo) = fixture_with(|config| {
-        config.file.watcher.max_concurrent_scans = Some(2);
-        // On Linux a background attach leaves each workspace `behind`, so
-        // its first scans are full, and full scans of notify workspaces
-        // take turns (R1.32): attached inline, these scans are narrowed and
-        // run in parallel up to the bound.
-        config.file.watcher.notify_attach_background = false;
-    })
-    .await;
-    let mut workspaces = Vec::new();
-    for _ in 0..20 {
-        workspaces.push(create(&daemon, &repo, None).await);
-    }
-    let begun = Instant::now();
-    for ws in &workspaces {
-        write(ws, "parallel.txt", &ws.id);
-    }
-    for ws in &workspaces {
-        let left = Duration::from_secs(10).saturating_sub(begun.elapsed());
-        wait_for(left, "every workspace snapshotted", || async {
-            !inspect(&daemon, &repo, ws)
-                .await
-                .last_snapshot_operation_id
-                .is_empty()
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            config.file.watcher.max_concurrent_scans = Some(2);
+            // On Linux a background attach leaves each workspace `behind`, so
+            // its first scans are full, and full scans of notify workspaces
+            // take turns (R1.32): attached inline, these scans are narrowed and
+            // run in parallel up to the bound.
+            config.file.watcher.notify_attach_background = false;
         })
         .await;
+        let mut workspaces = Vec::new();
+        for _ in 0..20 {
+            workspaces.push(create(&daemon, &repo, None).await);
+        }
+        let begun = Instant::now();
+        for ws in &workspaces {
+            write(ws, "parallel.txt", &ws.id);
+        }
+        for ws in &workspaces {
+            let left = Duration::from_secs(10).saturating_sub(begun.elapsed());
+            wait_for(left, "every workspace snapshotted", || async {
+                !inspect(&daemon, &repo, ws)
+                    .await
+                    .last_snapshot_operation_id
+                    .is_empty()
+            })
+            .await;
+        }
+        eprintln!("20 workspaces snapshotted in {:.2?}", begun.elapsed());
+        let scheduler = daemon.handle.state().manager.scheduler();
+        assert!(
+            (1..=2).contains(&scheduler.max_running()),
+            "{} scans ran at once",
+            scheduler.max_running()
+        );
     }
-    eprintln!("20 workspaces snapshotted in {:.2?}", begun.elapsed());
-    let scheduler = daemon.handle.state().manager.scheduler();
-    assert!(
-        (1..=2).contains(&scheduler.max_running()),
-        "{} scans ran at once",
-        scheduler.max_running()
-    );
 }
 
 // 11
@@ -2994,103 +3034,109 @@ fn inotify_limits_logged() {
 // marked `watch-failed` and still snapshotted by the fallback timer.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_watcher_falls_back_to_the_timer() {
-    let (daemon, repo) = fixture().await;
-    daemon.handle.state().manager.scheduler().refuse_watches();
-    let ws = create(&daemon, &repo, None).await;
-    assert_eq!(
-        inspect(&daemon, &repo, &ws).await.attention(),
-        Attention::WatchFailed
-    );
-    write(&ws, "unwatched.txt", "x\n");
-    wait_for(
-        FALLBACK + Duration::from_secs(1),
-        "a fallback snapshot",
-        || async {
-            !inspect(&daemon, &repo, &ws)
-                .await
-                .last_snapshot_operation_id
-                .is_empty()
-        },
-    )
-    .await;
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert!(tree_has(&repo.root, &row.commit_id, "unwatched.txt").await);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        daemon.handle.state().manager.scheduler().refuse_watches();
+        let ws = create(&daemon, &repo, None).await;
+        assert_eq!(
+            inspect(&daemon, &repo, &ws).await.attention(),
+            Attention::WatchFailed
+        );
+        write(&ws, "unwatched.txt", "x\n");
+        wait_for(
+            FALLBACK + Duration::from_secs(1),
+            "a fallback snapshot",
+            || async {
+                !inspect(&daemon, &repo, &ws)
+                    .await
+                    .last_snapshot_operation_id
+                    .is_empty()
+            },
+        )
+        .await;
+        let row = inspect(&daemon, &repo, &ws).await;
+        assert!(tree_has(&repo.root, &row.commit_id, "unwatched.txt").await);
+    }
 }
 
 // A failed notify watch is retried on the fallback timer with backoff; a
 // successful retry clears the mark and its inbox item.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_watch_is_retried_and_clears() {
-    let (daemon, repo) = fixture().await;
-    let scheduler = daemon.handle.state().manager.scheduler();
-    scheduler.refuse_watches();
-    let ws = create(&daemon, &repo, None).await;
-    assert_eq!(
-        inspect(&daemon, &repo, &ws).await.attention(),
-        Attention::WatchFailed
-    );
-    let id = id_of(&ws);
-    let state = daemon.handle.state();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while state
-        .presence
-        .daemon_entry(DaemonKey::Attention(id))
-        .is_none()
-    {
-        assert!(Instant::now() < deadline, "no ATTENTION entry");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    scheduler.allow_watches();
-    // Two failed macOS first-cookie confirms (`CONFIRM_TIMEOUT`, 10 s each)
-    // can come before a retry attaches.
-    let bound = FALLBACK * 3 + 2 * Duration::from_secs(10) + Duration::from_secs(10);
-    wait_for(bound, "the retried watch to attach", || async {
-        inspect(&daemon, &repo, &ws).await.attention() == Attention::Unspecified
-    })
-    .await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while state
-        .presence
-        .daemon_entry(DaemonKey::Attention(id))
-        .is_some()
-    {
-        assert!(Instant::now() < deadline, "the ATTENTION entry never ended");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // Wait for the first full scan after the retry to finish taking the
-    // journal, so a snapshot already in flight cannot take the write below.
-    let journals = scheduler.journals();
-    wait_for(bound, "the first full scan after the retry", || async {
-        journals
-            .journal_of(id)
-            .is_some_and(|(_, stale)| stale.is_none())
-    })
-    .await;
-    // Automatic snapshots paused: only the re-attached watch can mark the
-    // workspace dirty, so the fallback timer cannot stand in for it. FSEvents
-    // may not report a write made the instant a stream starts, so write
-    // again until the watch reports one.
-    let hold = scheduler.pause(id);
-    let begun = Instant::now();
-    while !scheduler.dirty().contains(&id) {
-        write(&ws, "reattached.txt", "x\n");
-        assert!(
-            begun.elapsed() < bound,
-            "the re-attached watch to report a write"
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let scheduler = daemon.handle.state().manager.scheduler();
+        scheduler.refuse_watches();
+        let ws = create(&daemon, &repo, None).await;
+        assert_eq!(
+            inspect(&daemon, &repo, &ws).await.attention(),
+            Attention::WatchFailed
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let id = id_of(&ws);
+        let state = daemon.handle.state();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state
+            .presence
+            .daemon_entry(DaemonKey::Attention(id))
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "no ATTENTION entry");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        scheduler.allow_watches();
+        // Two failed macOS first-cookie confirms (`CONFIRM_TIMEOUT`, 10 s each)
+        // can come before a retry attaches.
+        let bound = FALLBACK * 3 + 2 * Duration::from_secs(10) + Duration::from_secs(10);
+        wait_for(bound, "the retried watch to attach", || async {
+            inspect(&daemon, &repo, &ws).await.attention() == Attention::Unspecified
+        })
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state
+            .presence
+            .daemon_entry(DaemonKey::Attention(id))
+            .is_some()
+        {
+            assert!(Instant::now() < deadline, "the ATTENTION entry never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Wait for the first full scan after the retry to finish taking the
+        // journal, so a snapshot already in flight cannot take the write below.
+        let journals = scheduler.journals();
+        wait_for(bound, "the first full scan after the retry", || async {
+            journals
+                .journal_of(id)
+                .is_some_and(|(_, stale)| stale.is_none())
+        })
+        .await;
+        // Automatic snapshots paused: only the re-attached watch can mark the
+        // workspace dirty, so the fallback timer cannot stand in for it. FSEvents
+        // may not report a write made the instant a stream starts, so write
+        // again until the watch reports one.
+        let hold = scheduler.pause(id);
+        let begun = Instant::now();
+        while !scheduler.dirty().contains(&id) {
+            write(&ws, "reattached.txt", "x\n");
+            assert!(
+                begun.elapsed() < bound,
+                "the re-attached watch to report a write"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(hold);
+        wait_for(
+            bound,
+            "a snapshot after the retried watch attached",
+            || async {
+                let row = inspect(&daemon, &repo, &ws).await;
+                !row.last_snapshot_operation_id.is_empty()
+                    && tree_has(&repo.root, &row.commit_id, "reattached.txt").await
+            },
+        )
+        .await;
     }
-    drop(hold);
-    wait_for(
-        bound,
-        "a snapshot after the retried watch attached",
-        || async {
-            let row = inspect(&daemon, &repo, &ws).await;
-            !row.last_snapshot_operation_id.is_empty()
-                && tree_has(&repo.root, &row.commit_id, "reattached.txt").await
-        },
-    )
-    .await;
 }
 
 // A workspace whose watch works waits `watched_fallback_interval` for a
@@ -3099,106 +3145,115 @@ async fn a_failed_watch_is_retried_and_clears() {
 // `fallback_interval`.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_unwatched_workspaces_get_the_short_fallback() {
-    let (daemon, repo) = fixture_with(|config| {
-        config.file.watcher.watched_fallback_interval = Duration::from_hours(1);
-        // A background attach (Linux, R1.32) leaves the workspace `behind`
-        // until its first full scan, which the dropped events never start.
-        config.file.watcher.notify_attach_background = false;
-    })
-    .await;
-    let scheduler = daemon.handle.state().manager.scheduler();
-    // Events are lost, so only a fallback snapshot can take the writes.
-    scheduler.pause_watcher();
-    let watched = create(&daemon, &repo, None).await;
-    scheduler.refuse_watches();
-    let unwatched = create(&daemon, &repo, None).await;
-    assert_eq!(
-        inspect(&daemon, &repo, &watched).await.attention(),
-        Attention::Unspecified
-    );
-    assert_eq!(
-        inspect(&daemon, &repo, &unwatched).await.attention(),
-        Attention::WatchFailed
-    );
-    write(&watched, "watched.txt", "x\n");
-    write(&unwatched, "unwatched.txt", "x\n");
-    wait_for(
-        FALLBACK + Duration::from_secs(1),
-        "a fallback snapshot of the unwatched workspace",
-        || async {
-            !inspect(&daemon, &repo, &unwatched)
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            config.file.watcher.watched_fallback_interval = Duration::from_hours(1);
+            // A background attach (Linux, R1.32) leaves the workspace `behind`
+            // until its first full scan, which the dropped events never start.
+            config.file.watcher.notify_attach_background = false;
+        })
+        .await;
+        let scheduler = daemon.handle.state().manager.scheduler();
+        // Events are lost, so only a fallback snapshot can take the writes.
+        scheduler.pause_watcher();
+        let watched = create(&daemon, &repo, None).await;
+        scheduler.refuse_watches();
+        let unwatched = create(&daemon, &repo, None).await;
+        assert_eq!(
+            inspect(&daemon, &repo, &watched).await.attention(),
+            Attention::Unspecified
+        );
+        assert_eq!(
+            inspect(&daemon, &repo, &unwatched).await.attention(),
+            Attention::WatchFailed
+        );
+        write(&watched, "watched.txt", "x\n");
+        write(&unwatched, "unwatched.txt", "x\n");
+        wait_for(
+            FALLBACK + Duration::from_secs(1),
+            "a fallback snapshot of the unwatched workspace",
+            || async {
+                !inspect(&daemon, &repo, &unwatched)
+                    .await
+                    .last_snapshot_operation_id
+                    .is_empty()
+            },
+        )
+        .await;
+        tokio::time::sleep(FALLBACK).await;
+        assert_eq!(
+            inspect(&daemon, &repo, &watched)
                 .await
-                .last_snapshot_operation_id
-                .is_empty()
-        },
-    )
-    .await;
-    tokio::time::sleep(FALLBACK).await;
-    assert_eq!(
-        inspect(&daemon, &repo, &watched)
-            .await
-            .last_snapshot_operation_id,
-        "",
-        "the watched workspace was not rescanned after {FALLBACK:?} twice over"
-    );
+                .last_snapshot_operation_id,
+            "",
+            "the watched workspace was not rescanned after {FALLBACK:?} twice over"
+        );
+    }
 }
 
 // Post-snapshot hooks see every snapshot that ends well, after the row.
 #[tokio::test(flavor = "multi_thread")]
 async fn hooks_run_after_snapshots() {
-    let (daemon, repo) = fixture().await;
-    let state = daemon.handle.state();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (db, sink) = (
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&seen),
-    );
-    state
-        .manager
-        .scheduler()
-        .on_snapshot(Box::new(move |outcome| {
-            let row = db.workspace(outcome.workspace).unwrap();
-            sink.lock()
-                .unwrap()
-                .push((outcome.clone(), row.last_snapshot_op));
-        }));
-    let ws = create(&daemon, &repo, None).await;
-    let _hold = state.manager.scheduler().pause(id_of(&ws));
-    write(&ws, "hooked.txt", "x\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    let seen = seen.lock().unwrap();
-    let (outcome, row_op) = seen.last().expect("the hook ran");
-    assert!(outcome.changed);
-    assert_eq!(outcome.kind, reef_daemon::snapshot::SnapshotKind::Explicit);
-    assert_eq!(
-        outcome.op_id.to_string(),
-        op_id(snapshot.operation.as_ref())
-    );
-    assert_eq!(
-        row_op.as_deref(),
-        Some(op_id(snapshot.operation.as_ref())),
-        "the row came first"
-    );
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let state = daemon.handle.state();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (db, sink) = (
+            std::sync::Arc::clone(&state.db),
+            std::sync::Arc::clone(&seen),
+        );
+        state
+            .manager
+            .scheduler()
+            .on_snapshot(Box::new(move |outcome| {
+                let row = db.workspace(outcome.workspace).unwrap();
+                sink.lock()
+                    .unwrap()
+                    .push((outcome.clone(), row.last_snapshot_op));
+            }));
+        let ws = create(&daemon, &repo, None).await;
+        let _hold = state.manager.scheduler().pause(id_of(&ws));
+        write(&ws, "hooked.txt", "x\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let (outcome, row_op) = seen.last().expect("the hook ran");
+        assert!(outcome.changed);
+        assert_eq!(outcome.kind, reef_daemon::snapshot::SnapshotKind::Explicit);
+        assert_eq!(
+            outcome.op_id.to_string(),
+            op_id(snapshot.operation.as_ref())
+        );
+        assert_eq!(
+            row_op.as_deref(),
+            Some(op_id(snapshot.operation.as_ref())),
+            "the row came first"
+        );
+    }
 }
 
 // A released workspace is no longer tracked, so no watcher snapshot races
 // its tear-down.
 #[tokio::test(flavor = "multi_thread")]
 async fn release_untracks() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    let scheduler = daemon.handle.state().manager.scheduler();
-    assert!(scheduler.is_tracked(id_of(&ws)));
-    daemon
-        .client
-        .release_workspace(&repo.id, &ws.id, true, false)
-        .await
-        .unwrap();
-    assert!(!scheduler.is_tracked(id_of(&ws)));
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        let scheduler = daemon.handle.state().manager.scheduler();
+        assert!(scheduler.is_tracked(id_of(&ws)));
+        daemon
+            .client
+            .release_workspace(&repo.id, &ws.id, true, false)
+            .await
+            .unwrap();
+        assert!(!scheduler.is_tracked(id_of(&ws)));
+    }
 }
 
 // Acceptance criterion (manual, numbers in the PR): with 20 active
@@ -3208,96 +3263,102 @@ async fn release_untracks() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "manual measurement on the medium preset; prints its numbers"]
 async fn medium_write_latency_with_twenty_workspaces() {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo(Preset::Medium).await;
-    let mut workspaces = Vec::new();
-    for _ in 0..20 {
-        workspaces.push(create(&daemon, &repo, None).await);
-    }
-    // Let creation settle: no snapshot is pending anywhere.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = TestDaemon::with_synthetic_repo_on(backend, Preset::Medium).await;
+        let mut workspaces = Vec::new();
+        for _ in 0..20 {
+            workspaces.push(create(&daemon, &repo, None).await);
+        }
+        // Let creation settle: no snapshot is pending anywhere.
+        tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let mut one_at_a_time = Vec::new();
-    for ws in workspaces.iter().take(5) {
-        write(ws, "latency.txt", "one\n");
-        let waited = wait_for(Duration::from_secs(10), "a watcher snapshot", || async {
-            !inspect(&daemon, &repo, ws)
-                .await
-                .last_snapshot_operation_id
-                .is_empty()
-        })
-        .await;
-        one_at_a_time.push(waited);
-    }
+        let mut one_at_a_time = Vec::new();
+        for ws in workspaces.iter().take(5) {
+            write(ws, "latency.txt", "one\n");
+            let waited = wait_for(Duration::from_secs(10), "a watcher snapshot", || async {
+                !inspect(&daemon, &repo, ws)
+                    .await
+                    .last_snapshot_operation_id
+                    .is_empty()
+            })
+            .await;
+            one_at_a_time.push(waited);
+        }
 
-    let mut before = Vec::new();
-    for ws in &workspaces {
-        before.push(inspect(&daemon, &repo, ws).await.last_snapshot_operation_id);
+        let mut before = Vec::new();
+        for ws in &workspaces {
+            before.push(inspect(&daemon, &repo, ws).await.last_snapshot_operation_id);
+        }
+        let begun = Instant::now();
+        for ws in &workspaces {
+            write(ws, "together.txt", "all\n");
+        }
+        let mut all_at_once = Vec::new();
+        for (ws, before) in workspaces.iter().zip(&before) {
+            let left = Duration::from_secs(20).saturating_sub(begun.elapsed());
+            wait_for(left, "every workspace snapshotted", || async {
+                let row = inspect(&daemon, &repo, ws).await;
+                row.last_snapshot_operation_id != *before
+                    && tree_has(&repo.root, &row.commit_id, "together.txt").await
+            })
+            .await;
+            all_at_once.push(begun.elapsed());
+        }
+        eprintln!("medium preset, 20 active workspaces, default watcher configuration");
+        eprintln!("one write at a time, write to operation log: {one_at_a_time:.2?}");
+        eprintln!(
+            "a write in all 20 at once, last one in the operation log after {:.2?}",
+            all_at_once.iter().max().unwrap()
+        );
+        assert!(
+            one_at_a_time
+                .iter()
+                .all(|waited| *waited < Duration::from_secs(2))
+        );
     }
-    let begun = Instant::now();
-    for ws in &workspaces {
-        write(ws, "together.txt", "all\n");
-    }
-    let mut all_at_once = Vec::new();
-    for (ws, before) in workspaces.iter().zip(&before) {
-        let left = Duration::from_secs(20).saturating_sub(begun.elapsed());
-        wait_for(left, "every workspace snapshotted", || async {
-            let row = inspect(&daemon, &repo, ws).await;
-            row.last_snapshot_operation_id != *before
-                && tree_has(&repo.root, &row.commit_id, "together.txt").await
-        })
-        .await;
-        all_at_once.push(begun.elapsed());
-    }
-    eprintln!("medium preset, 20 active workspaces, default watcher configuration");
-    eprintln!("one write at a time, write to operation log: {one_at_a_time:.2?}");
-    eprintln!(
-        "a write in all 20 at once, last one in the operation log after {:.2?}",
-        all_at_once.iter().max().unwrap()
-    );
-    assert!(
-        one_at_a_time
-            .iter()
-            .all(|waited| *waited < Duration::from_secs(2))
-    );
 }
 
 /// R1.06: a moved workspace is still watched (an overlay's is a new mount),
 /// and the files the move itself wrote do not land in the new change.
 #[tokio::test(flavor = "multi_thread")]
 async fn moved_workspace_is_still_watched() {
-    let (daemon, repo) = fixture().await;
-    let other = create(&daemon, &repo, None).await;
-    write(&other, "theirs.txt", "a second tree\n");
-    let target = daemon
-        .client
-        .snapshot_workspace(&repo.id, &other.id, "")
-        .await
-        .unwrap()
-        .commit_id;
-    let ws = create(&daemon, &repo, None).await;
-    let moved = daemon
-        .client
-        .move_workspace(reef_api::v1::MoveWorkspaceRequest {
-            repo: repo.id.clone(),
-            workspace: ws.id.clone(),
-            target: Some(reef_api::v1::move_workspace_request::Target::NewOn(target)),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let other = create(&daemon, &repo, None).await;
+        write(&other, "theirs.txt", "a second tree\n");
+        let target = daemon
+            .client
+            .snapshot_workspace(&repo.id, &other.id, "")
+            .await
+            .unwrap()
+            .commit_id;
+        let ws = create(&daemon, &repo, None).await;
+        let moved = daemon
+            .client
+            .move_workspace(reef_api::v1::MoveWorkspaceRequest {
+                repo: repo.id.clone(),
+                workspace: ws.id.clone(),
+                target: Some(reef_api::v1::move_workspace_request::Target::NewOn(target)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
 
-    write(&ws, "after-move.txt", "seen by the watcher\n");
-    wait_for(Duration::from_secs(5), "a watcher snapshot", || async {
+        write(&ws, "after-move.txt", "seen by the watcher\n");
+        wait_for(Duration::from_secs(5), "a watcher snapshot", || async {
+            let row = inspect(&daemon, &repo, &ws).await;
+            row.commit_id != moved.commit_id
+                && tree_has(&repo.root, &row.commit_id, "after-move.txt").await
+        })
+        .await;
         let row = inspect(&daemon, &repo, &ws).await;
-        row.commit_id != moved.commit_id
-            && tree_has(&repo.root, &row.commit_id, "after-move.txt").await
-    })
-    .await;
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert_eq!(row.change_id, moved.change_id, "the change moved to");
-    assert!(tree_has(&repo.root, &row.commit_id, "theirs.txt").await);
+        assert_eq!(row.change_id, moved.change_id, "the change moved to");
+        assert!(tree_has(&repo.root, &row.commit_id, "theirs.txt").await);
+    }
 }
 
 /// R1.29: a write made the moment `Create` returns is snapshotted by the
@@ -3308,31 +3369,34 @@ async fn moved_workspace_is_still_watched() {
 /// variant is in `tests/watchman.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn write_right_after_create_is_snapshotted() {
-    let (daemon, repo) = fixture_with(|config| {
-        let watcher = &mut config.file.watcher;
-        watcher.backend = reef_daemon::config::WatcherBackend::Notify;
-        watcher.fallback_interval = Duration::from_mins(10);
-    })
-    .await;
-    let watcher = &daemon.config.file.watcher;
-    let bound = watcher.min_interval + watcher.debounce + Duration::from_secs(2);
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, "right-after-create.txt", "hello\n");
-    assert_eq!(ws.watcher(), WatcherKind::Notify);
-    let waited = wait_for(bound, "a watcher snapshot", || async {
-        let row = inspect(&daemon, &repo, &ws).await;
-        !row.last_snapshot_operation_id.is_empty()
-            && tree_has(&repo.root, &row.commit_id, "right-after-create.txt").await
-    })
-    .await;
-    eprintln!("a write right after create reached the operation log in {waited:.2?}");
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            let watcher = &mut config.file.watcher;
+            watcher.backend = reef_daemon::config::WatcherBackend::Notify;
+            watcher.fallback_interval = Duration::from_mins(10);
+        })
+        .await;
+        let watcher = &daemon.config.file.watcher;
+        let bound = watcher.min_interval + watcher.debounce + Duration::from_secs(2);
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, "right-after-create.txt", "hello\n");
+        assert_eq!(ws.watcher(), WatcherKind::Notify);
+        let waited = wait_for(bound, "a watcher snapshot", || async {
+            let row = inspect(&daemon, &repo, &ws).await;
+            !row.last_snapshot_operation_id.is_empty()
+                && tree_has(&repo.root, &row.commit_id, "right-after-create.txt").await
+        })
+        .await;
+        eprintln!("a write right after create reached the operation log in {waited:.2?}");
+    }
 }
 
 /// R1.32: a daemon whose notify watches attach in the background (Linux),
 /// with no fallback timer that could stand in for the attach's full scan.
 #[cfg(target_os = "linux")]
-async fn attach_fixture() -> (TestDaemon, SyntheticRepo) {
-    fixture_with(|config| {
+async fn attach_fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    fixture_with_on(backend, |config| {
         let watcher = &mut config.file.watcher;
         watcher.backend = reef_daemon::config::WatcherBackend::Notify;
         watcher.fallback_interval = Duration::from_mins(10);
@@ -3393,58 +3457,61 @@ fn attached_lines(ws: &Workspace) -> usize {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn write_before_the_watch_attaches_is_snapshotted() {
-    let (daemon, repo) = attach_fixture().await;
-    let seen = outcomes(&daemon);
-    let scheduler = daemon.handle.state().manager.scheduler();
-    let hold = scheduler.hold_attaches();
-    let ws = create(&daemon, &repo, None).await;
-    assert_eq!(ws.watcher(), WatcherKind::Notify);
-    assert_eq!(ws.watch_state(), WatchState::Attaching);
-    assert_eq!(
-        ws.attention(),
-        Attention::Unspecified,
-        "attaching is not watch-failed"
-    );
-    write(&ws, "before-the-watch.txt", "early\n");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert_eq!(row.watch_state(), WatchState::Attaching);
-    assert_eq!(row.attention(), Attention::Unspecified);
-    assert_eq!(
-        row.last_snapshot_operation_id, "",
-        "nothing snapshots while held"
-    );
-    assert_eq!(scheduler.queued_attaches(), 1);
-
-    let watcher = &daemon.config.file.watcher;
-    let bound = watcher.min_interval + watcher.debounce + Duration::from_secs(2);
-    let released = Instant::now();
-    drop(hold);
-    wait_for(bound, "the attach's snapshot", || async {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = attach_fixture_on(backend).await;
+        let seen = outcomes(&daemon);
+        let scheduler = daemon.handle.state().manager.scheduler();
+        let hold = scheduler.hold_attaches();
+        let ws = create(&daemon, &repo, None).await;
+        assert_eq!(ws.watcher(), WatcherKind::Notify);
+        assert_eq!(ws.watch_state(), WatchState::Attaching);
+        assert_eq!(
+            ws.attention(),
+            Attention::Unspecified,
+            "attaching is not watch-failed"
+        );
+        write(&ws, "before-the-watch.txt", "early\n");
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let row = inspect(&daemon, &repo, &ws).await;
-        !row.last_snapshot_operation_id.is_empty()
-            && tree_has(&repo.root, &row.commit_id, "before-the-watch.txt").await
-    })
-    .await;
-    eprintln!(
-        "a write before the watch attached reached the operation log {:.2?} after the release",
-        released.elapsed()
-    );
-    let first = outcome_where(&seen, &ws, bound, "the first snapshot's hook", |_| true).await;
-    assert_eq!(first.kind, reef_daemon::snapshot::SnapshotKind::Watcher);
-    assert!(first.changed);
-    assert!(!first.narrowed, "the attach's snapshot is a full scan");
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert!(common::is_watched(&row), "{:?}", row.watch_state());
-    assert_eq!(row.attention(), Attention::Unspecified);
-    assert_eq!(attached_lines(&ws), 1);
+        assert_eq!(row.watch_state(), WatchState::Attaching);
+        assert_eq!(row.attention(), Attention::Unspecified);
+        assert_eq!(
+            row.last_snapshot_operation_id, "",
+            "nothing snapshots while held"
+        );
+        assert_eq!(scheduler.queued_attaches(), 1);
 
-    // The watch is up and reported: the next write's scan is narrowed.
-    write(&ws, "after-the-watch.txt", "later\n");
-    outcome_where(&seen, &ws, bound, "a narrowed snapshot", |outcome| {
-        outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher && outcome.narrowed
-    })
-    .await;
+        let watcher = &daemon.config.file.watcher;
+        let bound = watcher.min_interval + watcher.debounce + Duration::from_secs(2);
+        let released = Instant::now();
+        drop(hold);
+        wait_for(bound, "the attach's snapshot", || async {
+            let row = inspect(&daemon, &repo, &ws).await;
+            !row.last_snapshot_operation_id.is_empty()
+                && tree_has(&repo.root, &row.commit_id, "before-the-watch.txt").await
+        })
+        .await;
+        eprintln!(
+            "a write before the watch attached reached the operation log {:.2?} after the release",
+            released.elapsed()
+        );
+        let first = outcome_where(&seen, &ws, bound, "the first snapshot's hook", |_| true).await;
+        assert_eq!(first.kind, reef_daemon::snapshot::SnapshotKind::Watcher);
+        assert!(first.changed);
+        assert!(!first.narrowed, "the attach's snapshot is a full scan");
+        let row = inspect(&daemon, &repo, &ws).await;
+        assert!(common::is_watched(&row), "{:?}", row.watch_state());
+        assert_eq!(row.attention(), Attention::Unspecified);
+        assert_eq!(attached_lines(&ws), 1);
+
+        // The watch is up and reported: the next write's scan is narrowed.
+        write(&ws, "after-the-watch.txt", "later\n");
+        outcome_where(&seen, &ws, bound, "a narrowed snapshot", |outcome| {
+            outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher && outcome.narrowed
+        })
+        .await;
+    }
 }
 
 /// R1.32, 6: a release cancels a queued attach without waiting for it, and
@@ -3455,89 +3522,94 @@ async fn write_before_the_watch_attaches_is_snapshotted() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn release_and_move_during_a_pending_attach() {
-    let (daemon, repo) = attach_fixture().await;
-    let other = create(&daemon, &repo, None).await;
-    write(&other, "theirs.txt", "a second tree\n");
-    let target = daemon
-        .client
-        .snapshot_workspace(&repo.id, &other.id, "")
-        .await
-        .unwrap()
-        .commit_id;
-    let seen = outcomes(&daemon);
-    let scheduler = daemon.handle.state().manager.scheduler();
-    let hold = scheduler.hold_attaches();
-    let a = create(&daemon, &repo, None).await;
-    let b = create(&daemon, &repo, None).await;
-    assert_eq!(
-        (a.watch_state(), b.watch_state()),
-        (WatchState::Attaching, WatchState::Attaching)
-    );
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = attach_fixture_on(backend).await;
+        let other = create(&daemon, &repo, None).await;
+        write(&other, "theirs.txt", "a second tree\n");
+        let target = daemon
+            .client
+            .snapshot_workspace(&repo.id, &other.id, "")
+            .await
+            .unwrap()
+            .commit_id;
+        let seen = outcomes(&daemon);
+        let scheduler = daemon.handle.state().manager.scheduler();
+        let hold = scheduler.hold_attaches();
+        let a = create(&daemon, &repo, None).await;
+        let b = create(&daemon, &repo, None).await;
+        assert_eq!(
+            (a.watch_state(), b.watch_state()),
+            (WatchState::Attaching, WatchState::Attaching)
+        );
 
-    let begun = Instant::now();
-    daemon
-        .client
-        .release_workspace(&repo.id, &b.id, false, false)
-        .await
-        .unwrap();
-    eprintln!("released B in {:.2?}", begun.elapsed());
-    assert!(!Path::new(&b.path).exists());
-    assert_eq!(scheduler.queued_attaches(), 1);
+        let begun = Instant::now();
+        daemon
+            .client
+            .release_workspace(&repo.id, &b.id, false, false)
+            .await
+            .unwrap();
+        eprintln!("released B in {:.2?}", begun.elapsed());
+        assert!(!Path::new(&b.path).exists());
+        assert_eq!(scheduler.queued_attaches(), 1);
 
-    let moved = daemon
-        .client
-        .move_workspace(reef_api::v1::MoveWorkspaceRequest {
-            repo: repo.id.clone(),
-            workspace: a.id.clone(),
-            target: Some(reef_api::v1::move_workspace_request::Target::NewOn(target)),
-            ..Default::default()
+        let moved = daemon
+            .client
+            .move_workspace(reef_api::v1::MoveWorkspaceRequest {
+                repo: repo.id.clone(),
+                workspace: a.id.clone(),
+                target: Some(reef_api::v1::move_workspace_request::Target::NewOn(target)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        let rewatched = matches!(a.backend(), Backend::Overlayfs | Backend::FuseOverlayfs);
+        assert!(
+            if rewatched {
+                common::is_watched(&moved)
+            } else {
+                moved.watch_state() == WatchState::Attaching
+            },
+            "backend {:?}: {:?}",
+            a.backend(),
+            moved.watch_state()
+        );
+        let moved_at = Instant::now();
+        drop(hold);
+        wait_for(Duration::from_secs(10), "A's watch", || async {
+            common::is_watched(&inspect(&daemon, &repo, &a).await)
         })
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
-    let rewatched = matches!(a.backend(), Backend::Overlayfs | Backend::FuseOverlayfs);
-    assert!(
-        if rewatched {
-            common::is_watched(&moved)
-        } else {
-            moved.watch_state() == WatchState::Attaching
-        },
-        "backend {:?}: {:?}",
-        a.backend(),
-        moved.watch_state()
-    );
-    let moved_at = Instant::now();
-    drop(hold);
-    wait_for(Duration::from_secs(10), "A's watch", || async {
-        common::is_watched(&inspect(&daemon, &repo, &a).await)
-    })
-    .await;
-    eprintln!("A watched {:.2?} after the move", moved_at.elapsed());
-    write(&a, "after-move.txt", "seen by the watcher\n");
-    wait_for(Duration::from_secs(5), "a watcher snapshot", || async {
-        let row = inspect(&daemon, &repo, &a).await;
-        tree_has(&repo.root, &row.commit_id, "after-move.txt").await
-    })
-    .await;
-    // The rewatch marked A for a full scan, which its next event starts;
-    // the queued attach's own event starts one.
-    outcome_where(
-        &seen,
-        &a,
-        Duration::from_secs(5),
-        "a full watcher scan of A after the move",
-        |outcome| outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher && !outcome.narrowed,
-    )
-    .await;
-    assert_eq!(attached_lines(&a), usize::from(!rewatched));
-    assert_eq!(attached_lines(&b), 0);
-    assert_eq!(scheduler.queued_attaches(), 0);
-    assert!(!common::logs().has_line(&["cannot stop watching"]));
-    assert_eq!(
-        inspect(&daemon, &repo, &a).await.attention(),
-        Attention::Unspecified
-    );
+        .await;
+        eprintln!("A watched {:.2?} after the move", moved_at.elapsed());
+        write(&a, "after-move.txt", "seen by the watcher\n");
+        wait_for(Duration::from_secs(5), "a watcher snapshot", || async {
+            let row = inspect(&daemon, &repo, &a).await;
+            tree_has(&repo.root, &row.commit_id, "after-move.txt").await
+        })
+        .await;
+        // The rewatch marked A for a full scan, which its next event starts;
+        // the queued attach's own event starts one.
+        outcome_where(
+            &seen,
+            &a,
+            Duration::from_secs(5),
+            "a full watcher scan of A after the move",
+            |outcome| {
+                outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher && !outcome.narrowed
+            },
+        )
+        .await;
+        assert_eq!(attached_lines(&a), usize::from(!rewatched));
+        assert_eq!(attached_lines(&b), 0);
+        assert_eq!(scheduler.queued_attaches(), 0);
+        assert!(!common::logs().has_line(&["cannot stop watching"]));
+        assert_eq!(
+            inspect(&daemon, &repo, &a).await.attention(),
+            Attention::Unspecified
+        );
+    }
 }
 
 /// R1.32: `watcher.notify_attach_background = false` attaches inside the
@@ -3546,28 +3618,31 @@ async fn release_and_move_during_a_pending_attach() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn background_attach_off_attaches_in_the_create() {
-    let (daemon, repo) = fixture_with(|config| {
-        let watcher = &mut config.file.watcher;
-        watcher.backend = reef_daemon::config::WatcherBackend::Notify;
-        watcher.fallback_interval = Duration::from_mins(10);
-        watcher.watched_fallback_interval = Duration::from_mins(10);
-        watcher.notify_attach_background = false;
-    })
-    .await;
-    let scheduler = daemon.handle.state().manager.scheduler();
-    let _hold = scheduler.hold_attaches();
-    let ws = create(&daemon, &repo, None).await;
-    assert!(common::is_watched(&ws), "{:?}", ws.watch_state());
-    assert_eq!(scheduler.queued_attaches(), 0);
-    write(&ws, "inline.txt", "x\n");
-    let watcher = &daemon.config.file.watcher;
-    let bound = watcher.min_interval + watcher.debounce + Duration::from_secs(2);
-    wait_for(bound, "a watcher snapshot", || async {
-        let row = inspect(&daemon, &repo, &ws).await;
-        tree_has(&repo.root, &row.commit_id, "inline.txt").await
-    })
-    .await;
-    assert_eq!(attached_lines(&ws), 0);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            let watcher = &mut config.file.watcher;
+            watcher.backend = reef_daemon::config::WatcherBackend::Notify;
+            watcher.fallback_interval = Duration::from_mins(10);
+            watcher.watched_fallback_interval = Duration::from_mins(10);
+            watcher.notify_attach_background = false;
+        })
+        .await;
+        let scheduler = daemon.handle.state().manager.scheduler();
+        let _hold = scheduler.hold_attaches();
+        let ws = create(&daemon, &repo, None).await;
+        assert!(common::is_watched(&ws), "{:?}", ws.watch_state());
+        assert_eq!(scheduler.queued_attaches(), 0);
+        write(&ws, "inline.txt", "x\n");
+        let watcher = &daemon.config.file.watcher;
+        let bound = watcher.min_interval + watcher.debounce + Duration::from_secs(2);
+        wait_for(bound, "a watcher snapshot", || async {
+            let row = inspect(&daemon, &repo, &ws).await;
+            tree_has(&repo.root, &row.commit_id, "inline.txt").await
+        })
+        .await;
+        assert_eq!(attached_lines(&ws), 0);
+    }
 }
 
 /// #206 test 1: the full scan after a background attach does not wait for
@@ -3576,83 +3651,91 @@ async fn background_attach_off_attaches_in_the_create() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_attach_scan_does_not_wait_for_the_debounce() {
-    let (daemon, repo) = fixture_with(|config| {
-        let watcher = &mut config.file.watcher;
-        watcher.backend = reef_daemon::config::WatcherBackend::Notify;
-        watcher.debounce = Duration::from_hours(1);
-        watcher.fallback_interval = Duration::from_hours(2);
-        watcher.watched_fallback_interval = Duration::from_hours(2);
-    })
-    .await;
-    let seen = outcomes(&daemon);
-    let scheduler = daemon.handle.state().manager.scheduler();
-    let hold = scheduler.hold_attaches();
-    let ws = create(&daemon, &repo, None).await;
-    assert_eq!(ws.watch_state(), WatchState::Attaching);
-    write(&ws, "a.txt", "a\n");
-    let explicit = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(tree_has(&repo.root, &explicit.commit_id, "a.txt").await);
-    write(&ws, "late.txt", "late\n");
-    drop(hold);
-    let bound = daemon.config.file.watcher.min_interval + Duration::from_secs(3);
-    let scan = outcome_where(&seen, &ws, bound, "the attach's full scan", |outcome| {
-        outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher && outcome.changed
-    })
-    .await;
-    assert!(!scan.narrowed, "the attach's snapshot is a full scan");
-    assert!(tree_has(&repo.root, scan.commit_id.as_str(), "late.txt").await);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            let watcher = &mut config.file.watcher;
+            watcher.backend = reef_daemon::config::WatcherBackend::Notify;
+            watcher.debounce = Duration::from_hours(1);
+            watcher.fallback_interval = Duration::from_hours(2);
+            watcher.watched_fallback_interval = Duration::from_hours(2);
+        })
+        .await;
+        let seen = outcomes(&daemon);
+        let scheduler = daemon.handle.state().manager.scheduler();
+        let hold = scheduler.hold_attaches();
+        let ws = create(&daemon, &repo, None).await;
+        assert_eq!(ws.watch_state(), WatchState::Attaching);
+        write(&ws, "a.txt", "a\n");
+        let explicit = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(tree_has(&repo.root, &explicit.commit_id, "a.txt").await);
+        write(&ws, "late.txt", "late\n");
+        drop(hold);
+        let bound = daemon.config.file.watcher.min_interval + Duration::from_secs(3);
+        let scan = outcome_where(&seen, &ws, bound, "the attach's full scan", |outcome| {
+            outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher && outcome.changed
+        })
+        .await;
+        assert!(!scan.narrowed, "the attach's snapshot is a full scan");
+        assert!(tree_has(&repo.root, scan.commit_id.as_str(), "late.txt").await);
+    }
 }
 
 /// #206 test 2: under `no_automatic_snapshots` nothing snapshots a
 /// workspace but the test, though its watch is up and sees the writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_automatic_snapshots_takes_none() {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(
-        Preset::Small,
-        reef_daemon::testing::no_automatic_snapshots,
-    )
-    .await;
-    let seen = outcomes(&daemon);
-    let scheduler = daemon.handle.state().manager.scheduler();
-    // A no-op once attaches are inline: what the helper is for.
-    let hold = scheduler.hold_attaches();
-    let ws = create(&daemon, &repo, None).await;
-    // On Linux this is the guard: a background attach would still be
-    // `attaching` here, held, and its full scan would follow the release.
-    assert!(common::is_watched(&ws), "{:?}", ws.watch_state());
-    write(&ws, "a.txt", "a\n");
-    daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    write(&ws, "late.txt", "late\n");
-    drop(hold);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    write(&ws, "later.txt", "later\n");
-    // Past `min_interval` and the scheduler's tick.
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let id = id_of(&ws);
-    let watcher_snapshots: Vec<_> = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|outcome| {
-            outcome.workspace == id && outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher
-        })
-        .cloned()
-        .collect();
-    assert!(watcher_snapshots.is_empty(), "{watcher_snapshots:?}");
-    let (paths, _) = scheduler.journals().journal_of(id).unwrap();
-    for file in ["late.txt", "later.txt"] {
-        assert!(
-            paths.iter().any(|path| path.ends_with(file)),
-            "{file}: {paths:?}"
-        );
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(
+            backend,
+            Preset::Small,
+            reef_daemon::testing::no_automatic_snapshots,
+        )
+        .await;
+        let seen = outcomes(&daemon);
+        let scheduler = daemon.handle.state().manager.scheduler();
+        // A no-op once attaches are inline: what the helper is for.
+        let hold = scheduler.hold_attaches();
+        let ws = create(&daemon, &repo, None).await;
+        // On Linux this is the guard: a background attach would still be
+        // `attaching` here, held, and its full scan would follow the release.
+        assert!(common::is_watched(&ws), "{:?}", ws.watch_state());
+        write(&ws, "a.txt", "a\n");
+        daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        write(&ws, "late.txt", "late\n");
+        drop(hold);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        write(&ws, "later.txt", "later\n");
+        // Past `min_interval` and the scheduler's tick.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let id = id_of(&ws);
+        let watcher_snapshots: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|outcome| {
+                outcome.workspace == id
+                    && outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher
+            })
+            .cloned()
+            .collect();
+        assert!(watcher_snapshots.is_empty(), "{watcher_snapshots:?}");
+        let (paths, _) = scheduler.journals().journal_of(id).unwrap();
+        for file in ["late.txt", "later.txt"] {
+            assert!(
+                paths.iter().any(|path| path.ends_with(file)),
+                "{file}: {paths:?}"
+            );
+        }
     }
 }
 
@@ -3661,62 +3744,68 @@ async fn no_automatic_snapshots_takes_none() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn loaded_workspaces_attach_inline() {
-    let (daemon, repo) = attach_fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    wait_for(Duration::from_secs(10), "the create's attach", || async {
-        attached_lines(&ws) == 1
-    })
-    .await;
-    let daemon = daemon.restart().await;
-    let row = inspect(&daemon, &repo, &ws).await;
-    assert!(common::is_watched(&row), "{:?}", row.watch_state());
-    assert_eq!(
-        daemon.handle.state().manager.scheduler().queued_attaches(),
-        0
-    );
-    assert_eq!(attached_lines(&ws), 1, "the restart attached inline");
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = attach_fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        wait_for(Duration::from_secs(10), "the create's attach", || async {
+            attached_lines(&ws) == 1
+        })
+        .await;
+        let daemon = daemon.restart().await;
+        let row = inspect(&daemon, &repo, &ws).await;
+        assert!(common::is_watched(&row), "{:?}", row.watch_state());
+        assert_eq!(
+            daemon.handle.state().manager.scheduler().queued_attaches(),
+            0
+        );
+        assert_eq!(attached_lines(&ws), 1, "the restart attached inline");
+    }
 }
 
 // R1.30, 1: a watcher snapshot reports how its scan split between jj's
 // working-copy load and the walk, both inside `scan_ms`.
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_split_is_reported() {
-    let (daemon, repo) = fixture().await;
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = std::sync::Arc::clone(&seen);
-    daemon
-        .handle
-        .state()
-        .manager
-        .scheduler()
-        .on_snapshot(Box::new(move |outcome| {
-            sink.lock().unwrap().push(outcome.clone());
-        }));
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, "split.txt", "x\n");
-    let id = id_of(&ws);
-    let watcher = || {
-        seen.lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|outcome| {
-                outcome.workspace == id
-                    && outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher
-                    && outcome.changed
-            })
-            .cloned()
-    };
-    wait_for(Duration::from_secs(10), "a watcher snapshot", || async {
-        watcher().is_some()
-    })
-    .await;
-    let outcome = watcher().unwrap();
-    assert!(
-        outcome.load_ms + outcome.walk_ms <= outcome.scan_ms,
-        "load {} + walk {} > scan {}",
-        outcome.load_ms,
-        outcome.walk_ms,
-        outcome.scan_ms
-    );
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        daemon
+            .handle
+            .state()
+            .manager
+            .scheduler()
+            .on_snapshot(Box::new(move |outcome| {
+                sink.lock().unwrap().push(outcome.clone());
+            }));
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, "split.txt", "x\n");
+        let id = id_of(&ws);
+        let watcher = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|outcome| {
+                    outcome.workspace == id
+                        && outcome.kind == reef_daemon::snapshot::SnapshotKind::Watcher
+                        && outcome.changed
+                })
+                .cloned()
+        };
+        wait_for(Duration::from_secs(10), "a watcher snapshot", || async {
+            watcher().is_some()
+        })
+        .await;
+        let outcome = watcher().unwrap();
+        assert!(
+            outcome.load_ms + outcome.walk_ms <= outcome.scan_ms,
+            "load {} + walk {} > scan {}",
+            outcome.load_ms,
+            outcome.walk_ms,
+            outcome.scan_ms
+        );
+    }
 }

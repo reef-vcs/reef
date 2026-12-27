@@ -526,6 +526,43 @@ impl Drop for TestDir {
     }
 }
 
+/// Which object backend a test's fixture runs on (R4.03 PR 7, ADR 0128
+/// decision 6): the same parameter the reef-lib tests use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestBackend {
+    /// jj's internal git backend.
+    Git,
+    /// `reef_lib::jj::ReefBackend`.
+    Reef,
+}
+
+impl TestBackend {
+    /// Both backends, git first.
+    pub const ALL: [TestBackend; 2] = [TestBackend::Git, TestBackend::Reef];
+
+    /// Prints the backend before a test body runs, so a failure in stderr
+    /// names which backend broke.
+    #[allow(
+        clippy::print_stderr,
+        reason = "a failing test names the backend it ran on"
+    )]
+    pub fn announce(self) {
+        eprintln!("running on {self:?}");
+    }
+
+    /// Initializes a repository at `root` with this backend.
+    pub fn init(
+        self,
+        root: &Path,
+        settings: &reef_lib::jj::UserSettings,
+    ) -> Result<Repo, reef_lib::jj::InitError> {
+        match self {
+            TestBackend::Git => pollster::block_on(Repo::init_internal_git(root, settings)),
+            TestBackend::Reef => pollster::block_on(Repo::init_reef(root, settings)),
+        }
+    }
+}
+
 /// A running daemon with its own state directory and a connected client.
 #[derive(Debug)]
 pub struct TestDaemon {
@@ -595,16 +632,24 @@ impl TestDaemon {
         TestDaemon::with_synthetic_repo_and(preset, |_| {}).await
     }
 
-    /// [`TestDaemon::with_synthetic_repo`] on a daemon started with
-    /// [`TestDaemon::start_with`].
-    pub async fn with_synthetic_repo_and(
+    /// [`TestDaemon::with_synthetic_repo`] on `backend`.
+    pub async fn with_synthetic_repo_on(
+        backend: TestBackend,
+        preset: Preset,
+    ) -> (TestDaemon, SyntheticRepo) {
+        TestDaemon::with_synthetic_repo_and_on(backend, preset, |_| {}).await
+    }
+
+    /// [`TestDaemon::with_synthetic_repo_and`] on `backend`.
+    pub async fn with_synthetic_repo_and_on(
+        backend: TestBackend,
         preset: Preset,
         configure: impl FnOnce(&mut Config),
     ) -> (TestDaemon, SyntheticRepo) {
         let daemon = TestDaemon::start_with(configure).await;
         let root = daemon.tmp.path().join("repo");
         let at = root.clone();
-        tokio::task::spawn_blocking(move || init_synthetic_repo(&at, preset))
+        tokio::task::spawn_blocking(move || init_synthetic_repo_on(&at, preset, backend))
             .await
             .expect("generate the synthetic repository");
         let registered = daemon
@@ -618,6 +663,15 @@ impl TestDaemon {
             id: repository.id,
         };
         (daemon, repo)
+    }
+
+    /// [`TestDaemon::with_synthetic_repo`] on a daemon started with
+    /// [`TestDaemon::start_with`].
+    pub async fn with_synthetic_repo_and(
+        preset: Preset,
+        configure: impl FnOnce(&mut Config),
+    ) -> (TestDaemon, SyntheticRepo) {
+        TestDaemon::with_synthetic_repo_and_on(TestBackend::Git, preset, configure).await
     }
 
     /// The daemon's state directory.
@@ -713,10 +767,16 @@ pub struct SyntheticRepo {
 }
 
 /// Generates a `preset` tree at `root` (seed 7), makes it a jj repository,
-/// and snapshots it once.
+/// and snapshots it once, on the git backend.
 pub fn init_synthetic_repo(root: &Path, preset: Preset) {
+    init_synthetic_repo_on(root, preset, TestBackend::Git);
+}
+
+/// [`init_synthetic_repo`] on `backend`.
+pub fn init_synthetic_repo_on(root: &Path, preset: Preset, backend: TestBackend) {
     synth::generate(root, &Spec::preset(preset), 7, false).expect("generate the tree");
-    let mut repo = pollster::block_on(Repo::init_internal_git(root, &test_settings()))
+    let mut repo = backend
+        .init(root, &test_settings())
         .expect("create the jj repository");
     pollster::block_on(repo.snapshot("snapshot")).expect("snapshot the tree");
 }

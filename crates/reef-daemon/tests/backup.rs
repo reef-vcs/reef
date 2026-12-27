@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{SyntheticRepo, TestDaemon, logs, test_settings};
+use common::{SyntheticRepo, TestBackend, TestDaemon, logs, test_settings};
 use jj_lib::backend::CommitId;
 use jj_lib::repo::Repo as _;
 use reef_api::v1::{
@@ -44,9 +44,12 @@ use reef_testing::synth::Preset;
 const OWNER: &str = "tester@host";
 
 /// The brief's settings, plus whatever `configure` changes.
-async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, SyntheticRepo) {
+async fn fixture_with_on(
+    backend: TestBackend,
+    configure: impl FnOnce(&mut Config),
+) -> (TestDaemon, SyntheticRepo) {
     logs();
-    TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+    TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
         brief_config(config);
         configure(config);
     })
@@ -60,10 +63,10 @@ fn brief_config(config: &mut Config) {
     config.file.watcher.debounce = Duration::from_millis(100);
 }
 
-/// [`fixture_with`] with explicit snapshots only, so each test knows its
+/// [`fixture_with_on`] with explicit snapshots only, so each test knows its
 /// commits.
-async fn fixture() -> (TestDaemon, SyntheticRepo) {
-    let (daemon, repo) = fixture_with(|_| {}).await;
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) = fixture_with_on(backend, |_| {}).await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
@@ -257,109 +260,112 @@ fn spawn_writer(dir: PathBuf, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<
 // 1
 #[tokio::test(flavor = "multi_thread")]
 async fn round_trip_under_load() {
-    // The watcher stays on: snapshots run throughout the backup.
-    let (daemon, repo) = fixture_with(|_| {}).await;
-    let mut created = Vec::new();
-    for _ in 0..5 {
-        created.push(create(&daemon, &repo.id, None).await);
-    }
-    let stop = Arc::new(AtomicBool::new(false));
-    let writers: Vec<_> = created
-        .iter()
-        .map(|ws| spawn_writer(PathBuf::from(&ws.path), Arc::clone(&stop)))
-        .collect();
-    // At least a second of writes, and a watcher snapshot of each workspace
-    // (the first waits out `watcher.min_interval`), before the backup.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while workspaces(&daemon, &repo.id)
-        .await
-        .iter()
-        .any(|ws| ws.last_snapshot_operation_id.is_empty())
-    {
-        assert!(Instant::now() < deadline, "every workspace snapshots");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    // Every workspace's latest snapshot so far: the backup holds at least
-    // these.
-    let before: Vec<String> = workspaces(&daemon, &repo.id)
-        .await
-        .into_iter()
-        .map(|ws| ws.last_snapshot_operation_id)
-        .collect();
-    let dest = daemon.tmp.path().join("backup");
-    let (steps, manifest) = backup(&daemon, &dest, "").await;
-    assert!(manifest.complete);
-    assert_eq!(manifest.repos.len(), 1);
-    assert!(
-        steps
+    for backend in TestBackend::ALL {
+        backend.announce();
+        // The watcher stays on: snapshots run throughout the backup.
+        let (daemon, repo) = fixture_with_on(backend, |_| {}).await;
+        let mut created = Vec::new();
+        for _ in 0..5 {
+            created.push(create(&daemon, &repo.id, None).await);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = created
             .iter()
-            .any(|step| step.step() == BackupStep::Operations),
-        "{steps:?}"
-    );
-    let pause_ms = manifest.repos[0].pause_ms;
-    eprintln!("pause under load on the small preset: {pause_ms} ms");
-    let heads = heads_json(&dest, &repo.id);
-    assert_eq!(heads, manifest.repos[0].op_heads);
+            .map(|ws| spawn_writer(PathBuf::from(&ws.path), Arc::clone(&stop)))
+            .collect();
+        // At least a second of writes, and a watcher snapshot of each workspace
+        // (the first waits out `watcher.min_interval`), before the backup.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while workspaces(&daemon, &repo.id)
+            .await
+            .iter()
+            .any(|ws| ws.last_snapshot_operation_id.is_empty())
+        {
+            assert!(Instant::now() < deadline, "every workspace snapshots");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    stop.store(true, Ordering::Relaxed);
-    let mut written = std::collections::HashMap::new();
-    for (ws, writer) in created.iter().zip(writers) {
-        written.insert(ws.id.clone(), writer.await.unwrap());
-    }
-    let stopped = daemon.stop_keeping().await;
-    let state_dir = stopped.config.paths.state_dir.clone();
-    remove(&repo.root.join(".jj/repo"));
-    remove(&state_dir.join("repos"));
-    remove(&state_dir.join("reef.sqlite3"));
-
-    let mut opts = options(&stopped.config, &state_dir);
-    opts.force = true;
-    let report = run_restore(&dest, opts).await.unwrap();
-    assert_eq!(report.workspaces_kept, 5);
-    assert_eq!(
-        live_heads(&repo.root),
-        heads,
-        "the op heads are the backup's"
-    );
-    let restored_log = op_log(&repo.root).await;
-    for op in &before {
-        assert!(restored_log.contains(op), "the backup has snapshot {op}");
-    }
-
-    let started = Timestamp::now();
-    let daemon = stopped.start().await;
-    let repos = daemon.client.list_repositories().await.unwrap();
-    assert_eq!(repos.len(), 1);
-    assert_eq!(repos[0].id, repo.id);
-    let restored = workspaces(&daemon, &repo.id).await;
-    assert_eq!(restored.len(), 5, "{restored:?}");
-    for ws in &restored {
-        check_restored(&repo.root, ws, written[&ws.id], started).await;
-    }
-    let reclaimed = daemon
-        .handle
-        .state()
-        .manager
-        .leases()
-        .tick_once()
-        .await
-        .unwrap();
-    assert!(
-        reclaimed.is_empty(),
-        "the first tick reclaims nothing: {reclaimed:?}"
-    );
-
-    for ws in &restored {
-        write(ws, "after.txt", "after the restore\n");
-        let (commit, _) = snapshot(&daemon, &repo.id, ws).await;
-        assert_ne!(commit, ws.commit_id);
-        assert_eq!(
-            file_at(&repo.root, &commit, "after.txt").await.as_deref(),
-            Some("after the restore\n")
+        // Every workspace's latest snapshot so far: the backup holds at least
+        // these.
+        let before: Vec<String> = workspaces(&daemon, &repo.id)
+            .await
+            .into_iter()
+            .map(|ws| ws.last_snapshot_operation_id)
+            .collect();
+        let dest = daemon.tmp.path().join("backup");
+        let (steps, manifest) = backup(&daemon, &dest, "").await;
+        assert!(manifest.complete);
+        assert_eq!(manifest.repos.len(), 1);
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.step() == BackupStep::Operations),
+            "{steps:?}"
         );
+        let pause_ms = manifest.repos[0].pause_ms;
+        eprintln!("pause under load on the small preset: {pause_ms} ms");
+        let heads = heads_json(&dest, &repo.id);
+        assert_eq!(heads, manifest.repos[0].op_heads);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.store(true, Ordering::Relaxed);
+        let mut written = std::collections::HashMap::new();
+        for (ws, writer) in created.iter().zip(writers) {
+            written.insert(ws.id.clone(), writer.await.unwrap());
+        }
+        let stopped = daemon.stop_keeping().await;
+        let state_dir = stopped.config.paths.state_dir.clone();
+        remove(&repo.root.join(".jj/repo"));
+        remove(&state_dir.join("repos"));
+        remove(&state_dir.join("reef.sqlite3"));
+
+        let mut opts = options(&stopped.config, &state_dir);
+        opts.force = true;
+        let report = run_restore(&dest, opts).await.unwrap();
+        assert_eq!(report.workspaces_kept, 5);
+        assert_eq!(
+            live_heads(&repo.root),
+            heads,
+            "the op heads are the backup's"
+        );
+        let restored_log = op_log(&repo.root).await;
+        for op in &before {
+            assert!(restored_log.contains(op), "the backup has snapshot {op}");
+        }
+
+        let started = Timestamp::now();
+        let daemon = stopped.start().await;
+        let repos = daemon.client.list_repositories().await.unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].id, repo.id);
+        let restored = workspaces(&daemon, &repo.id).await;
+        assert_eq!(restored.len(), 5, "{restored:?}");
+        for ws in &restored {
+            check_restored(&repo.root, ws, written[&ws.id], started).await;
+        }
+        let reclaimed = daemon
+            .handle
+            .state()
+            .manager
+            .leases()
+            .tick_once()
+            .await
+            .unwrap();
+        assert!(
+            reclaimed.is_empty(),
+            "the first tick reclaims nothing: {reclaimed:?}"
+        );
+
+        for ws in &restored {
+            write(ws, "after.txt", "after the restore\n");
+            let (commit, _) = snapshot(&daemon, &repo.id, ws).await;
+            assert_ne!(commit, ws.commit_id);
+            assert_eq!(
+                file_at(&repo.root, &commit, "after.txt").await.as_deref(),
+                Some("after the restore\n")
+            );
+        }
     }
 }
 
@@ -401,284 +407,320 @@ async fn check_restored(root: &Path, ws: &Workspace, written: usize, started: Ti
 // 2
 #[tokio::test(flavor = "multi_thread")]
 async fn manifest_is_consistent() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo.id, None).await;
-    for round in 0..3 {
-        write(&ws, "round.txt", &format!("{round}\n"));
-        snapshot(&daemon, &repo.id, &ws).await;
-    }
-    let dest = daemon.tmp.path().join("backup");
-    let (_, manifest) = backup(&daemon, &dest, &repo.id).await;
-    let entry = &manifest.repos[0];
-    assert_eq!(entry.id, repo.id);
-    assert!(!entry.colocated);
-    assert!(entry.files > 0 && entry.bytes > 0);
-    let copy = dest.join("repos").join(&repo.id).join("repo");
-    for dir in ["op_store/operations", "op_store/views", "store/git/objects"] {
-        assert!(copy.join(dir).is_dir(), "{dir}");
-    }
-    assert!(copy.join("index/type").is_file());
-    assert_eq!(
-        std::fs::read_dir(copy.join("index/segments"))
-            .unwrap()
-            .count(),
-        0,
-        "the index is never backed up"
-    );
-
-    // Restored elsewhere, every head's ancestry and every workspace's
-    // commit is there.
-    let elsewhere = daemon.tmp.path().join("elsewhere");
-    let root = daemon.tmp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let mut opts = options(&daemon.config, &elsewhere);
-    opts.root = Some(root.clone());
-    opts.repo = Some(repo.id.parse::<RepoId>().unwrap());
-    run_restore(&dest, opts).await.unwrap();
-    let restored_log = op_log(&root).await;
-    for head in &entry.op_heads {
-        assert!(restored_log.contains(head), "{head}");
-    }
-    let db = reef_daemon::db::Db::open(&elsewhere.join("reef.sqlite3")).unwrap();
-    let elsewhere = std::fs::canonicalize(&elsewhere).unwrap();
-    let rows = db.workspaces(None, &[]).unwrap();
-    assert_eq!(rows.len(), 1);
-    for row in rows {
-        assert!(has_commit(&root, &row.commit_id).await, "{}", row.commit_id);
-        // Both spellings of the old state directory moved: the configured
-        // `/tmp/...` of the state dir, the canonical `/private/tmp/...` of
-        // the workspace path (on macOS).
-        assert!(row.path.starts_with(&elsewhere), "{}", row.path.display());
-        assert!(
-            row.state_dir.starts_with(&elsewhere),
-            "{}",
-            row.state_dir.display()
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo.id, None).await;
+        for round in 0..3 {
+            write(&ws, "round.txt", &format!("{round}\n"));
+            snapshot(&daemon, &repo.id, &ws).await;
+        }
+        let dest = daemon.tmp.path().join("backup");
+        let (_, manifest) = backup(&daemon, &dest, &repo.id).await;
+        let entry = &manifest.repos[0];
+        assert_eq!(entry.id, repo.id);
+        assert!(!entry.colocated);
+        assert!(entry.files > 0 && entry.bytes > 0);
+        let copy = dest.join("repos").join(&repo.id).join("repo");
+        for dir in ["op_store/operations", "op_store/views"] {
+            assert!(copy.join(dir).is_dir(), "{dir}");
+        }
+        match backend {
+            TestBackend::Git => assert!(copy.join("store/git/objects").is_dir()),
+            TestBackend::Reef => {
+                assert!(copy.join("store/reef/index.sqlite3").is_file());
+                assert_eq!(
+                    std::fs::read_to_string(copy.join("store/reef/format")).unwrap(),
+                    "1\n"
+                );
+                let packs = std::fs::read_dir(copy.join("store/reef/packs"))
+                    .unwrap()
+                    .count();
+                assert!(packs > 0, "no pack copied");
+            }
+        }
+        assert!(copy.join("index/type").is_file());
+        assert_eq!(
+            std::fs::read_dir(copy.join("index/segments"))
+                .unwrap()
+                .count(),
+            0,
+            "the index is never backed up"
         );
+
+        // Restored elsewhere, every head's ancestry and every workspace's
+        // commit is there.
+        let elsewhere = daemon.tmp.path().join("elsewhere");
+        let root = daemon.tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut opts = options(&daemon.config, &elsewhere);
+        opts.root = Some(root.clone());
+        opts.repo = Some(repo.id.parse::<RepoId>().unwrap());
+        run_restore(&dest, opts).await.unwrap();
+        let restored_log = op_log(&root).await;
+        for head in &entry.op_heads {
+            assert!(restored_log.contains(head), "{head}");
+        }
+        let db = reef_daemon::db::Db::open(&elsewhere.join("reef.sqlite3")).unwrap();
+        let elsewhere = std::fs::canonicalize(&elsewhere).unwrap();
+        let rows = db.workspaces(None, &[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        for row in rows {
+            assert!(has_commit(&root, &row.commit_id).await, "{}", row.commit_id);
+            // Both spellings of the old state directory moved: the configured
+            // `/tmp/...` of the state dir, the canonical `/private/tmp/...` of
+            // the workspace path (on macOS).
+            assert!(row.path.starts_with(&elsewhere), "{}", row.path.display());
+            assert!(
+                row.state_dir.starts_with(&elsewhere),
+                "{}",
+                row.state_dir.display()
+            );
+        }
     }
 }
 
 // 3
 #[tokio::test(flavor = "multi_thread")]
 async fn incomplete_backup_is_refused() {
-    let (daemon, repo) = fixture().await;
-    let dest = daemon.tmp.path().join("backup");
-    backup(&daemon, &dest, &repo.id).await;
-    let path = dest.join(MANIFEST_FILE);
-    let mut manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    manifest.as_object_mut().unwrap().remove("complete");
-    std::fs::write(&path, manifest.to_string()).unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, &repo.id).await;
+        let path = dest.join(MANIFEST_FILE);
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        manifest.as_object_mut().unwrap().remove("complete");
+        std::fs::write(&path, manifest.to_string()).unwrap();
 
-    let into = daemon.tmp.path().join("restored");
-    let error = run_restore(&dest, options(&daemon.config, &into))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, RestoreError::Incomplete(_)), "{error:?}");
-    assert!(
-        error.to_string().contains(&path.display().to_string()),
-        "{error}"
-    );
-    assert!(!into.join("reef.sqlite3").exists(), "nothing was written");
+        let into = daemon.tmp.path().join("restored");
+        let error = run_restore(&dest, options(&daemon.config, &into))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RestoreError::Incomplete(_)), "{error:?}");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+        assert!(!into.join("reef.sqlite3").exists(), "nothing was written");
+    }
 }
 
 // 4
 #[tokio::test(flavor = "multi_thread")]
 async fn newer_live_repo_is_refused() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo.id, None).await;
-    let dest = daemon.tmp.path().join("backup");
-    backup(&daemon, &dest, &repo.id).await;
-    write(&ws, "later.txt", "after the backup\n");
-    let (_, later_op) = snapshot(&daemon, &repo.id, &ws).await;
-    assert_ne!(later_op, "");
-    let stopped = daemon.stop_keeping().await;
-    let state_dir = stopped.config.paths.state_dir.clone();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo.id, None).await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, &repo.id).await;
+        write(&ws, "later.txt", "after the backup\n");
+        let (_, later_op) = snapshot(&daemon, &repo.id, &ws).await;
+        assert_ne!(later_op, "");
+        let stopped = daemon.stop_keeping().await;
+        let state_dir = stopped.config.paths.state_dir.clone();
 
-    let error = run_restore(&dest, options(&stopped.config, &state_dir))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, RestoreError::NewerLive { .. }), "{error:?}");
-    assert_eq!(error.kind(), ErrorKind::Conflict);
-    assert!(
-        op_log(&repo.root).await.contains(&later_op),
-        "nothing changed"
-    );
+        let error = run_restore(&dest, options(&stopped.config, &state_dir))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RestoreError::NewerLive { .. }), "{error:?}");
+        assert_eq!(error.kind(), ErrorKind::Conflict);
+        assert!(
+            op_log(&repo.root).await.contains(&later_op),
+            "nothing changed"
+        );
 
-    let mut opts = options(&stopped.config, &state_dir);
-    opts.force = true;
-    let report = run_restore(&dest, opts).await.unwrap();
-    assert!(
-        !op_log(&repo.root).await.contains(&later_op),
-        "the later operation is gone"
-    );
-    assert_eq!(live_heads(&repo.root), heads_json(&dest, &repo.id));
-    assert_eq!(
-        report.replaced.len(),
-        2,
-        "the old database and .jj/repo: {report:?}"
-    );
-    for path in &report.replaced {
-        assert!(path.exists(), "{} is kept", path.display());
+        let mut opts = options(&stopped.config, &state_dir);
+        opts.force = true;
+        let report = run_restore(&dest, opts).await.unwrap();
+        assert!(
+            !op_log(&repo.root).await.contains(&later_op),
+            "the later operation is gone"
+        );
+        assert_eq!(live_heads(&repo.root), heads_json(&dest, &repo.id));
+        assert_eq!(
+            report.replaced.len(),
+            2,
+            "the old database and .jj/repo: {report:?}"
+        );
+        for path in &report.replaced {
+            assert!(path.exists(), "{} is kept", path.display());
+        }
+
+        // The directory survived, with a working copy written at the operation
+        // that is gone: the workspace still snapshots, and what is on disk (the
+        // edit after the backup) is its next snapshot.
+        let daemon = stopped.start().await;
+        daemon.handle.state().manager.scheduler().pause_watcher();
+        let restored = workspaces(&daemon, &repo.id).await;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].state(), WorkspaceState::Active);
+        let (commit, _) = snapshot(&daemon, &repo.id, &restored[0]).await;
+        assert_eq!(
+            file_at(&repo.root, &commit, "later.txt").await.as_deref(),
+            Some("after the backup\n")
+        );
     }
-
-    // The directory survived, with a working copy written at the operation
-    // that is gone: the workspace still snapshots, and what is on disk (the
-    // edit after the backup) is its next snapshot.
-    let daemon = stopped.start().await;
-    daemon.handle.state().manager.scheduler().pause_watcher();
-    let restored = workspaces(&daemon, &repo.id).await;
-    assert_eq!(restored.len(), 1);
-    assert_eq!(restored[0].state(), WorkspaceState::Active);
-    let (commit, _) = snapshot(&daemon, &repo.id, &restored[0]).await;
-    assert_eq!(
-        file_at(&repo.root, &commit, "later.txt").await.as_deref(),
-        Some("after the backup\n")
-    );
 }
 
 // 5
 #[tokio::test(flavor = "multi_thread")]
 async fn quiesce_blocks_writes_and_auto_resumes() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo.id, None).await;
-    let lease = ws.lease.clone().unwrap();
-    let grace_ms = i64::try_from(daemon.config.file.lease.grace.as_millis()).unwrap();
-    let quiesced = daemon
-        .client
-        .quiesce("", Duration::from_millis(2000))
-        .await
-        .unwrap();
-    let begun = Instant::now();
-    assert_ne!(quiesced.token, "");
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo.id, None).await;
+        let lease = ws.lease.clone().unwrap();
+        let grace_ms = i64::try_from(daemon.config.file.lease.grace.as_millis()).unwrap();
+        let quiesced = daemon
+            .client
+            .quiesce("", Duration::from_millis(2000))
+            .await
+            .unwrap();
+        let begun = Instant::now();
+        assert_ne!(quiesced.token, "");
 
-    write(&ws, "quiet.txt", "written while quiesced\n");
-    let snapshotting = tokio::spawn({
-        let client = daemon.client.clone();
-        let (repo, ws) = (repo.id.clone(), ws.id.clone());
-        async move { client.snapshot_workspace(&repo, &ws, "").await }
-    });
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(
-        !snapshotting.is_finished(),
-        "the snapshot waits for the resume"
-    );
-    let error = daemon
-        .client
-        .renew_lease(&repo.id, &ws.id, &lease.id)
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
+        write(&ws, "quiet.txt", "written while quiesced\n");
+        let snapshotting = tokio::spawn({
+            let client = daemon.client.clone();
+            let (repo, ws) = (repo.id.clone(), ws.id.clone());
+            async move { client.snapshot_workspace(&repo, &ws, "").await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !snapshotting.is_finished(),
+            "the snapshot waits for the resume"
+        );
+        let error = daemon
+            .client
+            .renew_lease(&repo.id, &ws.id, &lease.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
 
-    tokio::time::sleep(Duration::from_millis(2500).saturating_sub(begun.elapsed())).await;
-    let snapshot = tokio::time::timeout(Duration::from_secs(10), snapshotting)
-        .await
-        .expect("the snapshot finishes after the auto-resume")
-        .unwrap()
-        .unwrap();
-    assert!(snapshot.changed);
-    let resumed_at = millis_of(quiesced.auto_resume_at.as_ref().unwrap());
-    let inspected = daemon
-        .client
-        .inspect_workspace(&repo.id, &ws.id, false)
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
-    let expires = millis_of(inspected.lease.unwrap().expires_at.as_ref().unwrap());
-    assert!(
-        expires >= resumed_at + grace_ms - 100,
-        "every lease has lease.grace after the resume: {expires} < {resumed_at} + {grace_ms}"
-    );
-    daemon
-        .client
-        .renew_lease(&repo.id, &ws.id, &lease.id)
-        .await
-        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2500).saturating_sub(begun.elapsed())).await;
+        let snapshot = tokio::time::timeout(Duration::from_secs(10), snapshotting)
+            .await
+            .expect("the snapshot finishes after the auto-resume")
+            .unwrap()
+            .unwrap();
+        assert!(snapshot.changed);
+        let resumed_at = millis_of(quiesced.auto_resume_at.as_ref().unwrap());
+        let inspected = daemon
+            .client
+            .inspect_workspace(&repo.id, &ws.id, false)
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        let expires = millis_of(inspected.lease.unwrap().expires_at.as_ref().unwrap());
+        assert!(
+            expires >= resumed_at + grace_ms - 100,
+            "every lease has lease.grace after the resume: {expires} < {resumed_at} + {grace_ms}"
+        );
+        daemon
+            .client
+            .renew_lease(&repo.id, &ws.id, &lease.id)
+            .await
+            .unwrap();
+    }
 }
 
 // 6
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_token_is_checked() {
-    let (daemon, _repo) = fixture().await;
-    let quiesced = daemon.client.quiesce("", Duration::ZERO).await.unwrap();
-    let error = daemon.client.resume("0000000000000000").await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
-    let error = daemon.client.quiesce("", Duration::ZERO).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
-    let dest = daemon.tmp.path().join("backup");
-    let error = daemon.client.backup(&dest, "").await;
-    let refused = match error {
-        Err(error) => error,
-        Ok(mut stream) => stream.message().await.map_err(Into::into).unwrap_err(),
-    };
-    assert_eq!(
-        refused.kind(),
-        ErrorKind::Unavailable,
-        "a backup waits its turn too"
-    );
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, _repo) = fixture_on(backend).await;
+        let quiesced = daemon.client.quiesce("", Duration::ZERO).await.unwrap();
+        let error = daemon.client.resume("0000000000000000").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        let error = daemon.client.quiesce("", Duration::ZERO).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error:?}");
+        let dest = daemon.tmp.path().join("backup");
+        let error = daemon.client.backup(&dest, "").await;
+        let refused = match error {
+            Err(error) => error,
+            Ok(mut stream) => stream.message().await.map_err(Into::into).unwrap_err(),
+        };
+        assert_eq!(
+            refused.kind(),
+            ErrorKind::Unavailable,
+            "a backup waits its turn too"
+        );
 
-    let resumed = daemon.client.resume(&quiesced.token).await.unwrap();
-    assert!(resumed.paused_ms < 60_000);
-    let again = daemon.client.quiesce("", Duration::ZERO).await.unwrap();
-    daemon.client.resume(&again.token).await.unwrap();
+        let resumed = daemon.client.resume(&quiesced.token).await.unwrap();
+        assert!(resumed.paused_ms < 60_000);
+        let again = daemon.client.quiesce("", Duration::ZERO).await.unwrap();
+        daemon.client.resume(&again.token).await.unwrap();
+    }
 }
 
 // 7
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_to_new_root() {
-    let (daemon, repo) = fixture().await;
-    let dest = daemon.tmp.path().join("backup");
-    backup(&daemon, &dest, "").await;
-    let root = daemon.tmp.path().join("new-root");
-    std::fs::create_dir(&root).unwrap();
-    let into = daemon.tmp.path().join("new-state");
-    let mut opts = options(&daemon.config, &into);
-    opts.root = Some(root.clone());
-    let report = run_restore(&dest, opts).await.unwrap();
-    assert!(report.default_workspace_recreated);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, "").await;
+        let root = daemon.tmp.path().join("new-root");
+        std::fs::create_dir(&root).unwrap();
+        let into = daemon.tmp.path().join("new-state");
+        let mut opts = options(&daemon.config, &into);
+        opts.root = Some(root.clone());
+        let report = run_restore(&dest, opts).await.unwrap();
+        assert!(report.default_workspace_recreated);
 
-    assert!(root.join(".jj/repo").is_dir());
-    assert_eq!(
-        std::fs::read_to_string(root.join(".jj/working_copy/type")).unwrap(),
-        "local"
-    );
-    // The files of the default workspace's commit.
-    let tracked = |dir: &Path| -> BTreeSet<PathBuf> {
-        walkdir::WalkDir::new(dir)
-            .into_iter()
-            .filter_entry(|entry| entry.file_name() != ".jj")
-            .map(Result::unwrap)
-            .filter(|entry| !entry.file_type().is_dir())
-            .map(|entry| entry.path().strip_prefix(dir).unwrap().to_owned())
-            .collect()
-    };
-    // The original root also has ignored files (`target/`), never
-    // committed.
-    let files = tracked(&root);
-    assert!(files.is_subset(&tracked(&repo.root)));
-    let committed = open(&repo.root).await.tracked_file_count().unwrap();
-    assert_eq!(u64::try_from(files.len()).unwrap(), committed);
-    let db = reef_daemon::db::Db::open(&into.join("reef.sqlite3")).unwrap();
-    let record = db.repository(repo.id.parse().unwrap()).unwrap();
-    assert_eq!(record.root, std::fs::canonicalize(&root).unwrap());
+        assert!(root.join(".jj/repo").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".jj/working_copy/type")).unwrap(),
+            "local"
+        );
+        // The files of the default workspace's commit.
+        let tracked = |dir: &Path| -> BTreeSet<PathBuf> {
+            walkdir::WalkDir::new(dir)
+                .into_iter()
+                .filter_entry(|entry| entry.file_name() != ".jj")
+                .map(Result::unwrap)
+                .filter(|entry| !entry.file_type().is_dir())
+                .map(|entry| entry.path().strip_prefix(dir).unwrap().to_owned())
+                .collect()
+        };
+        // The original root also has ignored files (`target/`), never
+        // committed.
+        let files = tracked(&root);
+        assert!(files.is_subset(&tracked(&repo.root)));
+        let committed = open(&repo.root).await.tracked_file_count().unwrap();
+        assert_eq!(u64::try_from(files.len()).unwrap(), committed);
+        let db = reef_daemon::db::Db::open(&into.join("reef.sqlite3")).unwrap();
+        let record = db.repository(repo.id.parse().unwrap()).unwrap();
+        assert_eq!(record.root, std::fs::canonicalize(&root).unwrap());
 
-    match std::process::Command::new("jj")
-        .args(["status", "--no-pager"])
-        .current_dir(&root)
-        .env("JJ_CONFIG", "/dev/null")
-        .env("JJ_USER", "Reef Test")
-        .env("JJ_EMAIL", "reef-test@example.com")
-        .output()
-    {
-        Ok(output) => assert!(
-            output.status.success(),
-            "jj status: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipped: jj status: jj not on PATH");
+        // The jj CLI refuses a Reef store (ADR 0128 decision 6).
+        if backend != TestBackend::Git {
+            return;
         }
-        Err(error) => panic!("run jj: {error}"),
+        match std::process::Command::new("jj")
+            .args(["status", "--no-pager"])
+            .current_dir(&root)
+            .env("JJ_CONFIG", "/dev/null")
+            .env("JJ_USER", "Reef Test")
+            .env("JJ_EMAIL", "reef-test@example.com")
+            .output()
+        {
+            Ok(output) => assert!(
+                output.status.success(),
+                "jj status: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: jj status: jj not on PATH");
+            }
+            Err(error) => panic!("run jj: {error}"),
+        }
     }
 }
 
@@ -748,106 +790,112 @@ async fn colocated_repo_round_trips() {
 // 9
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_respects_retention() {
-    for (retention, kept) in [(Duration::from_hours(1), true), (Duration::ZERO, false)] {
-        let (daemon, repo) = fixture_with(|config| {
-            config.file.gc.undo_window = Duration::ZERO;
-            config.file.backup.retention = retention;
-        })
-        .await;
-        daemon.handle.state().manager.scheduler().pause_watcher();
-        let ws = create(&daemon, &repo.id, None).await;
-        write(&ws, "a.txt", &"first\n".repeat(1000));
-        let (hidden, _) = snapshot(&daemon, &repo.id, &ws).await;
-        backup(&daemon, &daemon.tmp.path().join("backup"), &repo.id).await;
-        write(&ws, "b.txt", &"second\n".repeat(1000));
-        snapshot(&daemon, &repo.id, &ws).await;
-        write(&ws, "c.txt", &"third\n".repeat(1000));
-        snapshot(&daemon, &repo.id, &ws).await;
-        past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        for (retention, kept) in [(Duration::from_hours(1), true), (Duration::ZERO, false)] {
+            let (daemon, repo) = fixture_with_on(backend, |config| {
+                config.file.gc.undo_window = Duration::ZERO;
+                config.file.backup.retention = retention;
+            })
+            .await;
+            daemon.handle.state().manager.scheduler().pause_watcher();
+            let ws = create(&daemon, &repo.id, None).await;
+            write(&ws, "a.txt", &"first\n".repeat(1000));
+            let (hidden, _) = snapshot(&daemon, &repo.id, &ws).await;
+            backup(&daemon, &daemon.tmp.path().join("backup"), &repo.id).await;
+            write(&ws, "b.txt", &"second\n".repeat(1000));
+            snapshot(&daemon, &repo.id, &ws).await;
+            write(&ws, "c.txt", &"third\n".repeat(1000));
+            snapshot(&daemon, &repo.id, &ws).await;
+            past_this_second().await;
 
-        let report = daemon
-            .client
-            .collect_garbage(&repo.id, false)
-            .await
-            .unwrap()
-            .reports
-            .remove(0);
-        assert_eq!(report.jj_error, "", "{report:?}");
-        assert_eq!(
-            has_commit(&repo.root, &hidden).await,
-            kept,
-            "retention {retention:?}: the commit hidden after the backup"
-        );
+            let report = daemon
+                .client
+                .collect_garbage(&repo.id, false)
+                .await
+                .unwrap()
+                .reports
+                .remove(0);
+            assert_eq!(report.jj_error, "", "{report:?}");
+            assert_eq!(
+                has_commit(&repo.root, &hidden).await,
+                kept,
+                "retention {retention:?}: the commit hidden after the backup"
+            );
+        }
     }
 }
 
 // 10
 #[tokio::test(flavor = "multi_thread")]
 async fn rematerialize_on_demand() {
-    let (daemon, repo) = fixture().await;
-    let a = create(&daemon, &repo.id, None).await;
-    write(&a, "a.txt", "a\n");
-    let (a_commit, _) = snapshot(&daemon, &repo.id, &a).await;
-    // On a's change, so a second tree.
-    let b = create(
-        &daemon,
-        &repo.id,
-        Some(create_workspace_request::Start::NewOn(a.change_id.clone())),
-    )
-    .await;
-    // On the default start again: a's first tree, shared.
-    let c = create(&daemon, &repo.id, None).await;
-    let dest = daemon.tmp.path().join("backup");
-    backup(&daemon, &dest, &repo.id).await;
-    let stopped = daemon.stop_keeping().await;
-    let state_dir = stopped.config.paths.state_dir.clone();
-    remove(&state_dir.join("repos"));
-    let mut opts = options(&stopped.config, &state_dir);
-    opts.force = true;
-    run_restore(&dest, opts).await.unwrap();
-    for ws in [&a, &b, &c] {
-        assert!(
-            !Path::new(&ws.path).exists(),
-            "no directory before the start"
-        );
-    }
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let a = create(&daemon, &repo.id, None).await;
+        write(&a, "a.txt", "a\n");
+        let (a_commit, _) = snapshot(&daemon, &repo.id, &a).await;
+        // On a's change, so a second tree.
+        let b = create(
+            &daemon,
+            &repo.id,
+            Some(create_workspace_request::Start::NewOn(a.change_id.clone())),
+        )
+        .await;
+        // On the default start again: a's first tree, shared.
+        let c = create(&daemon, &repo.id, None).await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, &repo.id).await;
+        let stopped = daemon.stop_keeping().await;
+        let state_dir = stopped.config.paths.state_dir.clone();
+        remove(&state_dir.join("repos"));
+        let mut opts = options(&stopped.config, &state_dir);
+        opts.force = true;
+        run_restore(&dest, opts).await.unwrap();
+        for ws in [&a, &b, &c] {
+            assert!(
+                !Path::new(&ws.path).exists(),
+                "no directory before the start"
+            );
+        }
 
-    let daemon = stopped.start().await;
-    let state = daemon.handle.state();
-    assert_eq!(state.db.meta(META_REMATERIALIZE_PENDING).unwrap(), None);
-    let restored = workspaces(&daemon, &repo.id).await;
-    assert_eq!(restored.len(), 3);
-    for ws in &restored {
+        let daemon = stopped.start().await;
+        let state = daemon.handle.state();
+        assert_eq!(state.db.meta(META_REMATERIALIZE_PENDING).unwrap(), None);
+        let restored = workspaces(&daemon, &repo.id).await;
+        assert_eq!(restored.len(), 3);
+        for ws in &restored {
+            assert_eq!(
+                ws.state(),
+                WorkspaceState::Active,
+                "none is reclaimed: {ws:?}"
+            );
+            assert!(Path::new(&ws.path).is_dir());
+            assert!(
+                logs().has_line(&[
+                    "workspace rematerialized after a restore",
+                    &format!("workspace_id={}", ws.id),
+                ]),
+                "the start-up pass logs each one"
+            );
+        }
+        let a_restored = restored.iter().find(|ws| ws.id == a.id).unwrap();
+        assert_eq!(a_restored.commit_id, a_commit);
         assert_eq!(
-            ws.state(),
-            WorkspaceState::Active,
-            "none is reclaimed: {ws:?}"
+            std::fs::read_to_string(Path::new(&a_restored.path).join("a.txt")).unwrap(),
+            "a\n"
         );
-        assert!(Path::new(&ws.path).is_dir());
-        assert!(
-            logs().has_line(&[
-                "workspace rematerialized after a restore",
-                &format!("workspace_id={}", ws.id),
-            ]),
-            "the start-up pass logs each one"
-        );
+        let trees: BTreeSet<String> = state
+            .db
+            .workspaces(None, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.base_tree_id)
+            .collect();
+        let bases = state.db.bases(repo.id.parse().unwrap()).unwrap();
+        assert_eq!(bases.len(), trees.len(), "one base per distinct tree");
+        assert_eq!(trees.len(), 2, "{trees:?}");
     }
-    let a_restored = restored.iter().find(|ws| ws.id == a.id).unwrap();
-    assert_eq!(a_restored.commit_id, a_commit);
-    assert_eq!(
-        std::fs::read_to_string(Path::new(&a_restored.path).join("a.txt")).unwrap(),
-        "a\n"
-    );
-    let trees: BTreeSet<String> = state
-        .db
-        .workspaces(None, &[])
-        .unwrap()
-        .into_iter()
-        .map(|row| row.base_tree_id)
-        .collect();
-    let bases = state.db.bases(repo.id.parse().unwrap()).unwrap();
-    assert_eq!(bases.len(), trees.len(), "one base per distinct tree");
-    assert_eq!(trees.len(), 2, "{trees:?}");
 }
 
 // The pause of step 3 on the medium preset, against the brief's 100 ms.
@@ -860,26 +908,30 @@ async fn rematerialize_on_demand() {
     reason = "a manual measurement prints its numbers"
 )]
 async fn medium_pause_is_short() {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Medium, brief_config).await;
-    daemon.handle.state().manager.scheduler().pause_watcher();
-    let ws = create(&daemon, &repo.id, None).await;
-    for round in 0..200 {
-        write(&ws, "round.txt", &format!("{round}\n"));
-        snapshot(&daemon, &repo.id, &ws).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) =
+            TestDaemon::with_synthetic_repo_and_on(backend, Preset::Medium, brief_config).await;
+        daemon.handle.state().manager.scheduler().pause_watcher();
+        let ws = create(&daemon, &repo.id, None).await;
+        for round in 0..200 {
+            write(&ws, "round.txt", &format!("{round}\n"));
+            snapshot(&daemon, &repo.id, &ws).await;
+        }
+        let began = SystemTime::now();
+        let dest = daemon.tmp.path().join("backup");
+        let (_, manifest) = backup(&daemon, &dest, &repo.id).await;
+        let entry = &manifest.repos[0];
+        eprintln!(
+            "medium: pause {} ms, {} files, {} bytes, backup {} ms, {} operations",
+            entry.pause_ms,
+            entry.files,
+            entry.bytes,
+            began.elapsed().unwrap().as_millis(),
+            op_log(&repo.root).await.len()
+        );
+        assert!(entry.pause_ms < 100, "pause {} ms", entry.pause_ms);
     }
-    let began = SystemTime::now();
-    let dest = daemon.tmp.path().join("backup");
-    let (_, manifest) = backup(&daemon, &dest, &repo.id).await;
-    let entry = &manifest.repos[0];
-    eprintln!(
-        "medium: pause {} ms, {} files, {} bytes, backup {} ms, {} operations",
-        entry.pause_ms,
-        entry.files,
-        entry.bytes,
-        began.elapsed().unwrap().as_millis(),
-        op_log(&repo.root).await.len()
-    );
-    assert!(entry.pause_ms < 100, "pause {} ms", entry.pause_ms);
 }
 
 /// A restore is offline and never uses a socket, so a state directory too
@@ -887,16 +939,19 @@ async fn medium_pause_is_short() {
 /// is restorable; the daemon there takes `REEF_SOCKET` or the config file's.
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_into_a_deep_state_directory() {
-    let (daemon, _repo) = fixture().await;
-    let dest = daemon.tmp.path().join("backup");
-    backup(&daemon, &dest, "").await;
-    let into = daemon.tmp.path().join("deep".repeat(30)).join("state");
-    assert!(into.join("daemon.sock").as_os_str().len() > 103);
-    let report = run_restore(&dest, options(&daemon.config, &into))
-        .await
-        .unwrap();
-    assert_eq!(report.repos.len(), 1, "{report:?}");
-    assert!(into.join("reef.sqlite3").is_file());
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, _repo) = fixture_on(backend).await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, "").await;
+        let into = daemon.tmp.path().join("deep".repeat(30)).join("state");
+        assert!(into.join("daemon.sock").as_os_str().len() > 103);
+        let report = run_restore(&dest, options(&daemon.config, &into))
+            .await
+            .unwrap();
+        assert_eq!(report.repos.len(), 1, "{report:?}");
+        assert!(into.join("reef.sqlite3").is_file());
+    }
 }
 
 /// RX.01 test 5 (S-01): a destination that exists empty with group and
@@ -905,12 +960,90 @@ async fn restore_into_a_deep_state_directory() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_dir_and_database_are_private() {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
-    let (daemon, repo) = fixture().await;
+
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let (daemon, repo) = fixture_on(backend).await;
+        let dest = daemon.tmp.path().join("backup");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        backup(&daemon, &dest, &repo.id).await;
+        assert_eq!(mode(&dest), 0o700);
+        assert_eq!(mode(&dest.join("reef.sqlite3")), 0o600);
+    }
+}
+
+/// R4.03 PR 7 (ADR 0128 decision 11): a Reef-backend repository's backup
+/// copies the Reef index and packs, and restoring it reads the copied
+/// `store/type`, brings every object back with `on_store` 0, and serves the
+/// same workspace and file again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reef_backend_repository_restores() {
+    let (daemon, repo) = fixture_on(TestBackend::Reef).await;
+    let ws = create(&daemon, &repo.id, None).await;
+    write(&ws, "reef.txt", "a reef-backed file\n");
+    let (commit, _) = snapshot(&daemon, &repo.id, &ws).await;
     let dest = daemon.tmp.path().join("backup");
-    std::fs::create_dir(&dest).unwrap();
-    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    backup(&daemon, &dest, &repo.id).await;
-    assert_eq!(mode(&dest), 0o700);
-    assert_eq!(mode(&dest.join("reef.sqlite3")), 0o600);
+    let (_, manifest) = backup(&daemon, &dest, &repo.id).await;
+    assert!(!manifest.repos[0].colocated);
+    let copied = dest.join("repos").join(&repo.id).join("repo");
+    assert_eq!(
+        std::fs::read_to_string(copied.join("store/type"))
+            .unwrap()
+            .trim(),
+        "reef"
+    );
+    let back_index = copied.join("store/reef/index.sqlite3");
+    assert!(back_index.is_file(), "the Reef index was copied");
+    let packs = std::fs::read_dir(copied.join("store/reef/packs"))
+        .unwrap()
+        .count();
+    assert!(packs > 0, "the Reef packs were copied");
+
+    // Mark every copied object on_store = 1, so restore must clear the
+    // flags itself (not merely inherit the backup's).
+    {
+        let conn = rusqlite::Connection::open(&back_index).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM objects", [], |row| row.get(0))
+            .unwrap();
+        assert!(rows > 0);
+        conn.execute("UPDATE objects SET on_store = 1", []).unwrap();
+    }
+
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    remove(&repo.root.join(".jj/repo"));
+    remove(&state_dir.join("repos"));
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(report.repos.len(), 1, "{report:?}");
+
+    let restored = repo.root.join(".jj/repo/store/reef/index.sqlite3");
+    let conn = rusqlite::Connection::open(&restored).unwrap();
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |row| row.get(0))
+        .unwrap();
+    let on_store: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM objects WHERE on_store != 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(total > 0, "objects came back");
+    assert_eq!(on_store, 0, "every restored object has on_store 0");
+    drop(conn);
+
+    let daemon = stopped.start().await;
+    let restored = workspaces(&daemon, &repo.id).await;
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].state(), WorkspaceState::Active);
+    assert_eq!(restored[0].commit_id, commit);
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&restored[0].path).join("reef.txt")).unwrap(),
+        "a reef-backed file\n"
+    );
 }

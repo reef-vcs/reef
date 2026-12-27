@@ -73,6 +73,9 @@ expr = 'landing.overlap_total == 0'
 message = "touches nothing the destination changed"
 "#;
 
+/// Git-only until R4.03 PR 8: before PR 8 evidence would be signed as
+/// `gitTree` over a BLAKE3 tree id, which `reef-evidence` accepts as a
+/// SHA-256 git id, so the suite would pass on mislabeled evidence.
 async fn fixture() -> (TestDaemon, SyntheticRepo) {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
         no_automatic_snapshots(config);

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{SyntheticRepo, TestDaemon, test_settings};
+use common::{SyntheticRepo, TestBackend, TestDaemon, init_synthetic_repo_on, test_settings};
 use jj_lib::backend::CommitId;
 use jj_lib::config::{ConfigLayer, ConfigSource};
 use jj_lib::lock::FileLock;
@@ -43,13 +43,16 @@ use reef_testing::synth::{self, Preset, Spec};
 const OWNER: &str = "tester@host";
 
 /// The brief's GC settings, plus whatever `configure` changes.
-async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, SyntheticRepo) {
+async fn fixture_with_on(
+    backend: TestBackend,
+    configure: impl FnOnce(&mut Config),
+) -> (TestDaemon, SyntheticRepo) {
     // `TEST_LOG=reef_daemon=debug` shows the daemons' logs.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_env("TEST_LOG"))
         .with_test_writer()
         .try_init();
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
         config.file.gc.undo_window = Duration::ZERO;
         config.file.base_cache.max_entries = 1;
         configure(config);
@@ -60,8 +63,8 @@ async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, Synth
     (daemon, repo)
 }
 
-async fn fixture() -> (TestDaemon, SyntheticRepo) {
-    fixture_with(|_| {}).await
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    fixture_with_on(backend, |_| {}).await
 }
 
 async fn create(
@@ -228,234 +231,260 @@ async fn three_trees(daemon: &TestDaemon, repo: &SyntheticRepo) -> [Workspace; 3
 // 1
 #[tokio::test(flavor = "multi_thread")]
 async fn hidden_snapshot_is_pruned() {
-    let (daemon, repo) = fixture().await;
-    let (c1, c2) = hidden_snapshot(&daemon, &repo).await;
-    assert!(has_commit(&repo.root, &c1).await);
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let (c1, c2) = hidden_snapshot(&daemon, &repo).await;
+        assert!(has_commit(&repo.root, &c1).await);
+        past_this_second().await;
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    assert!(
-        !has_commit(&repo.root, &c1).await,
-        "the hidden snapshot is pruned"
-    );
-    assert!(
-        has_commit(&repo.root, &c2).await,
-        "the released workspace's commit stays a visible head"
-    );
-    assert_eq!(op_count(&repo.root).await, 2, "the head and the root");
-    assert!(
-        report.jj_bytes_after < report.jj_bytes_before,
-        "{} -> {}",
-        report.jj_bytes_before,
-        report.jj_bytes_after
-    );
-    assert!(!report.dry_run);
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        assert!(
+            !has_commit(&repo.root, &c1).await,
+            "the hidden snapshot is pruned"
+        );
+        assert!(
+            has_commit(&repo.root, &c2).await,
+            "the released workspace's commit stays a visible head"
+        );
+        assert_eq!(op_count(&repo.root).await, 2, "the head and the root");
+        // git gc packs and prunes in one pass; Reef's cache compacts only
+        // sealed packs (ADR 0128 decision 10), so the daemon's active pack
+        // is not compacted by the first GC.
+        if backend == TestBackend::Git {
+            assert!(
+                report.jj_bytes_after < report.jj_bytes_before,
+                "{} -> {}",
+                report.jj_bytes_before,
+                report.jj_bytes_after
+            );
+        }
+        assert!(!report.dry_run);
+    }
 }
 
 // 2
 #[tokio::test(flavor = "multi_thread")]
 async fn undo_window_protects() {
-    let (daemon, repo) = fixture_with(|config| {
-        config.file.gc.undo_window = Duration::from_hours(1);
-    })
-    .await;
-    let (c1, c2) = hidden_snapshot(&daemon, &repo).await;
-    let ops_before = op_count(&repo.root).await;
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            config.file.gc.undo_window = Duration::from_hours(1);
+        })
+        .await;
+        let (c1, c2) = hidden_snapshot(&daemon, &repo).await;
+        let ops_before = op_count(&repo.root).await;
+        past_this_second().await;
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    assert!(has_commit(&repo.root, &c1).await, "inside the undo window");
-    assert!(has_commit(&repo.root, &c2).await);
-    assert_eq!(op_count(&repo.root).await, ops_before, "nothing abandoned");
-    assert_eq!(
-        report.workspace_rows_removed, 0,
-        "released within the window"
-    );
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        assert!(has_commit(&repo.root, &c1).await, "inside the undo window");
+        assert!(has_commit(&repo.root, &c2).await);
+        assert_eq!(op_count(&repo.root).await, ops_before, "nothing abandoned");
+        assert_eq!(
+            report.workspace_rows_removed, 0,
+            "released within the window"
+        );
+    }
 }
 
 // 3
 #[tokio::test(flavor = "multi_thread")]
 async fn base_cache_evicts_unreferenced() {
-    let (daemon, repo) = fixture().await;
-    let [a, b, c] = three_trees(&daemon, &repo).await;
-    let before = base_dirs(&daemon, &repo);
-    assert_eq!(before.len(), 3, "{before:?}");
-    release(&daemon, &repo, &a).await;
-    release(&daemon, &repo, &b).await;
-    let kept = daemon
-        .handle
-        .state()
-        .db
-        .workspace(id_of(&c))
-        .unwrap()
-        .base_tree_id;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let [a, b, c] = three_trees(&daemon, &repo).await;
+        let before = base_dirs(&daemon, &repo);
+        assert_eq!(before.len(), 3, "{before:?}");
+        release(&daemon, &repo, &a).await;
+        release(&daemon, &repo, &b).await;
+        let kept = daemon
+            .handle
+            .state()
+            .db
+            .workspace(id_of(&c))
+            .unwrap()
+            .base_tree_id;
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.base_entries_removed, 2, "{report:?}");
-    assert!(report.base_bytes_freed > 0);
-    // #95: measured on APFS, where `b` and `c` were cloned from a base.
-    assert_eq!(
-        report.base_bytes_unshared.is_some(),
-        cfg!(target_os = "macos"),
-        "{report:?}"
-    );
-    if let Some(unshared) = report.base_bytes_unshared {
-        assert!(
-            unshared > 0 && unshared <= report.base_bytes_freed,
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.base_entries_removed, 2, "{report:?}");
+        assert!(report.base_bytes_freed > 0);
+        // #95: measured on APFS, where `b` and `c` were cloned from a base.
+        assert_eq!(
+            report.base_bytes_unshared.is_some(),
+            cfg!(target_os = "macos"),
             "{report:?}"
         );
+        if let Some(unshared) = report.base_bytes_unshared {
+            assert!(
+                unshared > 0 && unshared <= report.base_bytes_freed,
+                "{report:?}"
+            );
+        }
+        let after: Vec<String> = std::fs::read_dir(bases_dir(&daemon, &repo))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != PROBE_FILE)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            after,
+            [kept.clone(), format!("{kept}.state")],
+            "no leftovers"
+        );
     }
-    let after: Vec<String> = std::fs::read_dir(bases_dir(&daemon, &repo))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name != PROBE_FILE)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    assert_eq!(
-        after,
-        [kept.clone(), format!("{kept}.state")],
-        "no leftovers"
-    );
 }
 
 // 4
 #[tokio::test(flavor = "multi_thread")]
 async fn active_base_is_never_evicted() {
-    let (daemon, repo) = fixture().await;
-    let a = create(&daemon, &repo, None).await;
-    write(&a, "from-a.txt", "a\n");
-    snapshot(&daemon, &repo, &a).await;
-    let _b = create(
-        &daemon,
-        &repo,
-        Some(create_workspace_request::Start::NewOn(a.change_id.clone())),
-    )
-    .await;
-    let before = base_dirs(&daemon, &repo);
-    assert_eq!(before.len(), 2);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let a = create(&daemon, &repo, None).await;
+        write(&a, "from-a.txt", "a\n");
+        snapshot(&daemon, &repo, &a).await;
+        let _b = create(
+            &daemon,
+            &repo,
+            Some(create_workspace_request::Start::NewOn(a.change_id.clone())),
+        )
+        .await;
+        let before = base_dirs(&daemon, &repo);
+        assert_eq!(before.len(), 2);
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.base_entries_removed, 0, "{report:?}");
-    assert_eq!(
-        base_dirs(&daemon, &repo),
-        before,
-        "both stay, above max_entries = 1"
-    );
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.base_entries_removed, 0, "{report:?}");
+        assert_eq!(
+            base_dirs(&daemon, &repo),
+            before,
+            "both stay, above max_entries = 1"
+        );
+    }
 }
 
 // 5
 #[tokio::test(flavor = "multi_thread")]
 async fn reclaimed_rows_are_deleted() {
-    let (daemon, repo) = fixture_with(|config| {
-        let lease = &mut config.file.lease;
-        lease.default = Duration::from_secs(1);
-        lease.grace = Duration::from_millis(500);
-        lease.tick = Duration::from_millis(200);
-        lease.heartbeat = Duration::from_millis(300);
-    })
-    .await;
-    let ws = create(&daemon, &repo, None).await;
-    let state = daemon.handle.state();
-    let begun = Instant::now();
-    while state.db.workspace(id_of(&ws)).unwrap().state.as_str() != "reclaimed" {
-        assert!(begun.elapsed() < Duration::from_secs(15), "not reclaimed");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // A state directory left behind, which GC removes with the row.
-    let wc = daemon
-        .state_dir()
-        .join("repos")
-        .join(&repo.id)
-        .join("wc")
-        .join(&ws.id);
-    std::fs::create_dir_all(&wc).unwrap();
-    std::fs::write(wc.join("checkout"), "left behind").unwrap();
-    let repo_id = repo.id.parse().unwrap();
-    let reclaims_before = state.db.reclaims(Some(repo_id), 10).unwrap().len();
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            let lease = &mut config.file.lease;
+            lease.default = Duration::from_secs(1);
+            lease.grace = Duration::from_millis(500);
+            lease.tick = Duration::from_millis(200);
+            lease.heartbeat = Duration::from_millis(300);
+        })
+        .await;
+        let ws = create(&daemon, &repo, None).await;
+        let state = daemon.handle.state();
+        let begun = Instant::now();
+        while state.db.workspace(id_of(&ws)).unwrap().state.as_str() != "reclaimed" {
+            assert!(begun.elapsed() < Duration::from_secs(15), "not reclaimed");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // A state directory left behind, which GC removes with the row.
+        let wc = daemon
+            .state_dir()
+            .join("repos")
+            .join(&repo.id)
+            .join("wc")
+            .join(&ws.id);
+        std::fs::create_dir_all(&wc).unwrap();
+        std::fs::write(wc.join("checkout"), "left behind").unwrap();
+        let repo_id = repo.id.parse().unwrap();
+        let reclaims_before = state.db.reclaims(Some(repo_id), 10).unwrap().len();
+        past_this_second().await;
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.workspace_rows_removed, 1, "{report:?}");
-    assert!(report.wc_bytes_freed > 0);
-    assert!(!wc.exists());
-    let error = daemon
-        .client
-        .inspect_workspace(&repo.id, &ws.id, false)
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::NotFound);
-    assert_eq!(
-        state.db.reclaims(Some(repo_id), 10).unwrap().len(),
-        reclaims_before,
-        "the reclaim log stays"
-    );
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.workspace_rows_removed, 1, "{report:?}");
+        assert!(report.wc_bytes_freed > 0);
+        assert!(!wc.exists());
+        let error = daemon
+            .client
+            .inspect_workspace(&repo.id, &ws.id, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(
+            state.db.reclaims(Some(repo_id), 10).unwrap().len(),
+            reclaims_before,
+            "the reclaim log stays"
+        );
+    }
 }
 
 // 6
 #[tokio::test(flavor = "multi_thread")]
 async fn dry_run_changes_nothing() {
-    let (daemon, repo) = fixture().await;
-    let (c1, _) = hidden_snapshot(&daemon, &repo).await;
-    let ops_before = op_count(&repo.root).await;
-    let bases_before = base_dirs(&daemon, &repo);
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let (c1, _) = hidden_snapshot(&daemon, &repo).await;
+        let ops_before = op_count(&repo.root).await;
+        let bases_before = base_dirs(&daemon, &repo);
+        past_this_second().await;
 
-    let report = gc(&daemon, &repo, true).await;
-    assert!(report.dry_run);
-    assert!(has_commit(&repo.root, &c1).await);
-    assert_eq!(op_count(&repo.root).await, ops_before);
-    assert_eq!(base_dirs(&daemon, &repo), bases_before);
-    assert_eq!(report.jj_bytes_before, report.jj_bytes_after);
-    assert!(report.jj_bytes_before > 0);
-    // What a real run would remove: the released workspace's row and base.
-    assert_eq!(report.workspace_rows_removed, 1, "{report:?}");
-    assert_eq!(report.base_entries_removed, 1);
-    assert!(report.base_bytes_freed > 0);
-    assert_eq!(
-        daemon
-            .client
-            .list_workspaces(reef_api::v1::ListWorkspacesRequest::default())
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "the row is still there"
-    );
+        let report = gc(&daemon, &repo, true).await;
+        assert!(report.dry_run);
+        assert!(has_commit(&repo.root, &c1).await);
+        assert_eq!(op_count(&repo.root).await, ops_before);
+        assert_eq!(base_dirs(&daemon, &repo), bases_before);
+        assert_eq!(report.jj_bytes_before, report.jj_bytes_after);
+        assert!(report.jj_bytes_before > 0);
+        // What a real run would remove: the released workspace's row and base.
+        assert_eq!(report.workspace_rows_removed, 1, "{report:?}");
+        assert_eq!(report.base_entries_removed, 1);
+        assert!(report.base_bytes_freed > 0);
+        assert_eq!(
+            daemon
+                .client
+                .list_workspaces(reef_api::v1::ListWorkspacesRequest::default())
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the row is still there"
+        );
+    }
 }
 
 // 7
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_refuses_during_maintenance() {
-    let (daemon, repo) = fixture().await;
-    let held = daemon
-        .handle
-        .state()
-        .maintenance
-        .try_acquire(Task::TimedGc)
-        .unwrap();
-    let error = daemon
-        .client
-        .collect_garbage(&repo.id, false)
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unavailable);
-    assert!(
-        error
-            .to_string()
-            .contains("maintenance in progress (a timed GC)"),
-        "{error}"
-    );
-    drop(held);
-    gc(&daemon, &repo, true).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let held = daemon
+            .handle
+            .state()
+            .maintenance
+            .try_acquire(Task::TimedGc)
+            .unwrap();
+        let error = daemon
+            .client
+            .collect_garbage(&repo.id, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(
+            error
+                .to_string()
+                .contains("maintenance in progress (a timed GC)"),
+            "{error}"
+        );
+        drop(held);
+        gc(&daemon, &repo, true).await;
+    }
 }
 
 // 8
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_git_reports_and_continues() {
-    let (daemon, repo) = fixture_with(|config| {
+    let (daemon, repo) = fixture_with_on(TestBackend::Git, |config| {
         config.file.gc.git_executable = "/nonexistent/git".to_owned();
     })
     .await;
@@ -477,92 +506,98 @@ async fn missing_git_reports_and_continues() {
 // 9
 #[tokio::test(flavor = "multi_thread")]
 async fn two_workspaces_same_change_keep_both_sides() {
-    let (daemon, repo) = fixture().await;
-    let a = create(&daemon, &repo, None).await;
-    let b = create(
-        &daemon,
-        &repo,
-        Some(create_workspace_request::Start::Change(a.change_id.clone())),
-    )
-    .await;
-    write(&a, "from-a.txt", "a\n");
-    write(&b, "from-b.txt", "b\n");
-    let ca = snapshot(&daemon, &repo, &a).await;
-    let cb = snapshot(&daemon, &repo, &b).await;
-    assert_ne!(ca, cb);
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let a = create(&daemon, &repo, None).await;
+        let b = create(
+            &daemon,
+            &repo,
+            Some(create_workspace_request::Start::Change(a.change_id.clone())),
+        )
+        .await;
+        write(&a, "from-a.txt", "a\n");
+        write(&b, "from-b.txt", "b\n");
+        let ca = snapshot(&daemon, &repo, &a).await;
+        let cb = snapshot(&daemon, &repo, &b).await;
+        assert_ne!(ca, cb);
+        past_this_second().await;
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    assert!(has_commit(&repo.root, &ca).await);
-    assert!(has_commit(&repo.root, &cb).await);
-    let error = open(&repo.root)
-        .await
-        .resolve_revision(&a.change_id)
-        .await
-        .unwrap_err();
-    let RevisionError::Ambiguous {
-        commit_ids: commits,
-        ..
-    } = error
-    else {
-        panic!("expected a divergent change, got {error:?}");
-    };
-    let commits: BTreeSet<String> = commits.iter().map(ToString::to_string).collect();
-    assert_eq!(commits, BTreeSet::from([ca, cb]));
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        assert!(has_commit(&repo.root, &ca).await);
+        assert!(has_commit(&repo.root, &cb).await);
+        let error = open(&repo.root)
+            .await
+            .resolve_revision(&a.change_id)
+            .await
+            .unwrap_err();
+        let RevisionError::Ambiguous {
+            commit_ids: commits,
+            ..
+        } = error
+        else {
+            panic!("expected a divergent change, got {error:?}");
+        };
+        let commits: BTreeSet<String> = commits.iter().map(ToString::to_string).collect();
+        assert_eq!(commits, BTreeSet::from([ca, cb]));
+    }
 }
 
 // 10
 #[tokio::test(flavor = "multi_thread")]
 async fn active_workspace_snapshots_after_gc() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, "before-gc.txt", "before\n");
-    snapshot(&daemon, &repo, &ws).await;
-    // Unsnapshotted when GC starts; GC's own snapshot takes it.
-    write(&ws, "during-gc.txt", "during\n");
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, "before-gc.txt", "before\n");
+        snapshot(&daemon, &repo, &ws).await;
+        // Unsnapshotted when GC starts; GC's own snapshot takes it.
+        write(&ws, "during-gc.txt", "during\n");
+        past_this_second().await;
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    assert_eq!(op_count(&repo.root).await, 2);
-    let entry = daemon.handle.state().manager.entry(id_of(&ws)).unwrap();
-    let wc_op = entry
-        .jj
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .working_copy_op_id();
-    assert_eq!(
-        wc_op,
-        open(&repo.root).await.op_id(),
-        "rebound to the GC head"
-    );
-
-    write(&ws, "after-gc.txt", "after\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot.changed);
-    for path in ["before-gc.txt", "during-gc.txt", "after-gc.txt"] {
-        assert!(
-            tree_has(&repo.root, &snapshot.commit_id, path).await,
-            "{path}"
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        assert_eq!(op_count(&repo.root).await, 2);
+        let entry = daemon.handle.state().manager.entry(id_of(&ws)).unwrap();
+        let wc_op = entry
+            .jj
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .working_copy_op_id();
+        assert_eq!(
+            wc_op,
+            open(&repo.root).await.op_id(),
+            "rebound to the GC head"
         );
+
+        write(&ws, "after-gc.txt", "after\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
+        for path in ["before-gc.txt", "during-gc.txt", "after-gc.txt"] {
+            assert!(
+                tree_has(&repo.root, &snapshot.commit_id, path).await,
+                "{path}"
+            );
+        }
+        let row = daemon
+            .client
+            .inspect_workspace(&repo.id, &ws.id, false)
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        assert!(!row.divergent);
+        assert_eq!(row.attention(), Attention::Unspecified);
+        assert_eq!(op_count(&repo.root).await, 3, "one snapshot on the GC head");
     }
-    let row = daemon
-        .client
-        .inspect_workspace(&repo.id, &ws.id, false)
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
-    assert!(!row.divergent);
-    assert_eq!(row.attention(), Attention::Unspecified);
-    assert_eq!(op_count(&repo.root).await, 3, "one snapshot on the GC head");
 }
 
 // A GC cut short (here: one run behind the stopped daemon's back, which
@@ -570,63 +605,66 @@ async fn active_workspace_snapshots_after_gc() {
 // operation; the next start moves it to the head.
 #[tokio::test(flavor = "multi_thread")]
 async fn stranded_working_copy_is_repaired_at_start() {
-    let (daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, "before.txt", "before\n");
-    snapshot(&daemon, &repo, &ws).await;
-    let TestDaemon {
-        handle,
-        client,
-        tmp,
-        config,
-    } = daemon;
-    drop(client);
-    handle.shutdown();
-    handle.join().await.unwrap();
-    past_this_second().await;
-    let root = repo.root.clone();
-    tokio::task::spawn_blocking(move || {
-        pollster::block_on(async {
-            let mut main = Repo::open(&root, &test_settings()).await.unwrap();
-            main.gc(SystemTime::now()).await.unwrap();
-        });
-    })
-    .await
-    .unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, "before.txt", "before\n");
+        snapshot(&daemon, &repo, &ws).await;
+        let TestDaemon {
+            handle,
+            client,
+            tmp,
+            config,
+        } = daemon;
+        drop(client);
+        handle.shutdown();
+        handle.join().await.unwrap();
+        past_this_second().await;
+        let root = repo.root.clone();
+        tokio::task::spawn_blocking(move || {
+            pollster::block_on(async {
+                let mut main = Repo::open(&root, &test_settings()).await.unwrap();
+                main.gc(SystemTime::now()).await.unwrap();
+            });
+        })
+        .await
+        .unwrap();
 
-    let handle = reef_daemon::Daemon::start(config.clone()).await.unwrap();
-    let client = reef_daemon::client::Client::connect(handle.socket_path())
-        .await
-        .unwrap();
-    let daemon = TestDaemon {
-        handle,
-        client,
-        tmp,
-        config,
-    };
-    daemon.handle.state().manager.scheduler().pause_watcher();
-    write(&ws, "after.txt", "after\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot.changed);
-    assert!(tree_has(&repo.root, &snapshot.commit_id, "before.txt").await);
-    assert!(tree_has(&repo.root, &snapshot.commit_id, "after.txt").await);
-    let row = daemon
-        .client
-        .inspect_workspace(&repo.id, &ws.id, false)
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
-    assert!(!row.divergent);
-    assert_eq!(
-        row.attention(),
-        Attention::Unspecified,
-        "not recovered onto a new change"
-    );
+        let handle = reef_daemon::Daemon::start(config.clone()).await.unwrap();
+        let client = reef_daemon::client::Client::connect(handle.socket_path())
+            .await
+            .unwrap();
+        let daemon = TestDaemon {
+            handle,
+            client,
+            tmp,
+            config,
+        };
+        daemon.handle.state().manager.scheduler().pause_watcher();
+        write(&ws, "after.txt", "after\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
+        assert!(tree_has(&repo.root, &snapshot.commit_id, "before.txt").await);
+        assert!(tree_has(&repo.root, &snapshot.commit_id, "after.txt").await);
+        let row = daemon
+            .client
+            .inspect_workspace(&repo.id, &ws.id, false)
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        assert!(!row.divergent);
+        assert_eq!(
+            row.attention(),
+            Attention::Unspecified,
+            "not recovered onto a new change"
+        );
+    }
 }
 
 /// The first regular file at least three directories deep in `root`, by
@@ -752,74 +790,77 @@ async fn gc_keeps_caught_up_subscriptions() {
     };
     use reef_daemon::client::ClientError;
 
-    let (daemon, repo) = fixture().await;
-    // No active workspace: GC records nothing before its rewrite, so the
-    // subscription is caught up when it begins.
-    let ws = create(&daemon, &repo, None).await;
-    release(&daemon, &repo, &ws).await;
-    let request = SubscribeOperationsRequest {
-        repos: vec![repo.id.clone()],
-        ..SubscribeOperationsRequest::default()
-    };
-    let mut stream = daemon
-        .client
-        .subscribe_operations(request.clone())
-        .await
-        .unwrap();
-    let first = stream.message().await.unwrap().unwrap();
-    assert!(first.live);
-    let before = first.cursor;
-    past_this_second().await;
-    // R2.22, 13: the ring is primed and the subscription has read it
-    // there before GC: a ring hit, so its next read is from memory.
-    let primed = Instant::now();
-    while daemon.handle.state().broker.stats().ring_reads == 0 {
-        assert!(
-            primed.elapsed() < Duration::from_secs(5),
-            "the ring is primed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let broker_before = daemon.handle.state().broker.stats();
-
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    assert!(op_count(&repo.root).await <= 2, "the log was cut");
-    let head = open(&repo.root).await.op_id().to_string();
-
-    let ws = create(&daemon, &repo, None).await;
-    let created = loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), stream.message())
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        // No active workspace: GC records nothing before its rewrite, so the
+        // subscription is caught up when it begins.
+        let ws = create(&daemon, &repo, None).await;
+        release(&daemon, &repo, &ws).await;
+        let request = SubscribeOperationsRequest {
+            repos: vec![repo.id.clone()],
+            ..SubscribeOperationsRequest::default()
+        };
+        let mut stream = daemon
+            .client
+            .subscribe_operations(request.clone())
             .await
-            .expect("a frame in time")
-            .unwrap()
             .unwrap();
-        if let Some(op) = frame.operations.first() {
-            break op.clone();
+        let first = stream.message().await.unwrap().unwrap();
+        assert!(first.live);
+        let before = first.cursor;
+        past_this_second().await;
+        // R2.22, 13: the ring is primed and the subscription has read it
+        // there before GC: a ring hit, so its next read is from memory.
+        let primed = Instant::now();
+        while daemon.handle.state().broker.stats().ring_reads == 0 {
+            assert!(
+                primed.elapsed() < Duration::from_secs(5),
+                "the ring is primed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    };
-    assert_eq!(created.parent_ids, vec![head], "nothing from the rewrite");
-    assert_eq!(created.kind(), OperationKind::CreateWorkspace);
-    assert_eq!(created.workspace_id, ws.id);
-    // R2.22, 13: the ring restarted at the rewritten head, where the
-    // caught-up subscription moved, so it never read the log.
-    let broker_after = daemon.handle.state().broker.stats();
-    assert_eq!(broker_after.resets, broker_before.resets + 1);
-    assert_eq!(broker_after.log_reads, broker_before.log_reads);
+        let broker_before = daemon.handle.state().broker.stats();
 
-    let error = daemon
-        .client
-        .subscribe_operations(SubscribeOperationsRequest {
-            start: Some(Start::Cursor(before)),
-            ..request
-        })
-        .await
-        .unwrap_err();
-    let ClientError::Rpc { status, reason, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(reason, "OPERATION_LOG_REWRITTEN");
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        assert!(op_count(&repo.root).await <= 2, "the log was cut");
+        let head = open(&repo.root).await.op_id().to_string();
+
+        let ws = create(&daemon, &repo, None).await;
+        let created = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), stream.message())
+                .await
+                .expect("a frame in time")
+                .unwrap()
+                .unwrap();
+            if let Some(op) = frame.operations.first() {
+                break op.clone();
+            }
+        };
+        assert_eq!(created.parent_ids, vec![head], "nothing from the rewrite");
+        assert_eq!(created.kind(), OperationKind::CreateWorkspace);
+        assert_eq!(created.workspace_id, ws.id);
+        // R2.22, 13: the ring restarted at the rewritten head, where the
+        // caught-up subscription moved, so it never read the log.
+        let broker_after = daemon.handle.state().broker.stats();
+        assert_eq!(broker_after.resets, broker_before.resets + 1);
+        assert_eq!(broker_after.log_reads, broker_before.log_reads);
+
+        let error = daemon
+            .client
+            .subscribe_operations(SubscribeOperationsRequest {
+                start: Some(Start::Cursor(before)),
+                ..request
+            })
+            .await
+            .unwrap_err();
+        let ClientError::Rpc { status, reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(reason, "OPERATION_LOG_REWRITTEN");
+    }
 }
 
 // R2.09, review: with an undo window GC keeps the old copies of the
@@ -833,72 +874,77 @@ async fn gc_with_an_undo_window_keeps_subscriptions() {
     use reef_api::v1::{SubscribeOperationsRequest, subscribe_operations_request::Start};
     use reef_daemon::client::ClientError;
 
-    let (daemon, repo) =
-        fixture_with(|config| config.file.gc.undo_window = Duration::from_secs(2)).await;
-    let ws = create(&daemon, &repo, None).await;
-    // Everything so far falls outside the window; what follows inside it.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    write(&ws, "inside.txt", "inside\n");
-    snapshot(&daemon, &repo, &ws).await;
-    let request = SubscribeOperationsRequest {
-        repos: vec![repo.id.clone()],
-        ..SubscribeOperationsRequest::default()
-    };
-    let mut stream = daemon
-        .client
-        .subscribe_operations(request.clone())
-        .await
-        .unwrap();
-    let before = stream.message().await.unwrap().unwrap().cursor;
-    // Unsnapshotted when GC starts: GC's own snapshot takes it, just before
-    // the rewrite.
-    write(&ws, "during-gc.txt", "during\n");
-
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    let head = open(&repo.root).await.op_id().to_string();
-    write(&ws, "after-gc.txt", "after\n");
-    snapshot(&daemon, &repo, &ws).await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut seen = Vec::new();
-    let after = loop {
-        let frame = tokio::time::timeout(deadline - Instant::now(), stream.message())
-            .await
-            .expect("a frame in time")
-            .unwrap_or_else(|status| panic!("{status:?} after {seen:?}"))
-            .unwrap();
-        seen.extend(frame.operations.iter().map(|op| op.description.clone()));
-        if let Some(op) = frame
-            .operations
-            .iter()
-            .find(|op| op.parent_ids == [head.clone()])
-        {
-            break op.clone();
-        }
-    };
-    assert_eq!(after.workspace_id, ws.id);
-    assert!(
-        seen.iter()
-            .any(|description| description.contains("snapshot")),
-        "GC's snapshot arrives: {seen:?}"
-    );
-
-    let error = daemon
-        .client
-        .subscribe_operations(SubscribeOperationsRequest {
-            start: Some(Start::Cursor(before)),
-            ..request
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, |config| {
+            config.file.gc.undo_window = Duration::from_secs(2);
         })
-        .await
-        .unwrap_err();
-    let ClientError::Rpc { status, reason, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(
-        (status.code(), reason.as_str()),
-        (tonic::Code::FailedPrecondition, "OPERATION_LOG_REWRITTEN"),
-        "{error:?}"
-    );
+        .await;
+        let ws = create(&daemon, &repo, None).await;
+        // Everything so far falls outside the window; what follows inside it.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        write(&ws, "inside.txt", "inside\n");
+        snapshot(&daemon, &repo, &ws).await;
+        let request = SubscribeOperationsRequest {
+            repos: vec![repo.id.clone()],
+            ..SubscribeOperationsRequest::default()
+        };
+        let mut stream = daemon
+            .client
+            .subscribe_operations(request.clone())
+            .await
+            .unwrap();
+        let before = stream.message().await.unwrap().unwrap().cursor;
+        // Unsnapshotted when GC starts: GC's own snapshot takes it, just before
+        // the rewrite.
+        write(&ws, "during-gc.txt", "during\n");
+
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        let head = open(&repo.root).await.op_id().to_string();
+        write(&ws, "after-gc.txt", "after\n");
+        snapshot(&daemon, &repo, &ws).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        let after = loop {
+            let frame = tokio::time::timeout(deadline - Instant::now(), stream.message())
+                .await
+                .expect("a frame in time")
+                .unwrap_or_else(|status| panic!("{status:?} after {seen:?}"))
+                .unwrap();
+            seen.extend(frame.operations.iter().map(|op| op.description.clone()));
+            if let Some(op) = frame
+                .operations
+                .iter()
+                .find(|op| op.parent_ids == [head.clone()])
+            {
+                break op.clone();
+            }
+        };
+        assert_eq!(after.workspace_id, ws.id);
+        assert!(
+            seen.iter()
+                .any(|description| description.contains("snapshot")),
+            "GC's snapshot arrives: {seen:?}"
+        );
+
+        let error = daemon
+            .client
+            .subscribe_operations(SubscribeOperationsRequest {
+                start: Some(Start::Cursor(before)),
+                ..request
+            })
+            .await
+            .unwrap_err();
+        let ClientError::Rpc { status, reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            (status.code(), reason.as_str()),
+            (tonic::Code::FailedPrecondition, "OPERATION_LOG_REWRITTEN"),
+            "{error:?}"
+        );
+    }
 }
 
 const DAY: Duration = Duration::from_hours(24);
@@ -935,7 +981,7 @@ fn age_op_store(root: &Path, at: SystemTime) {
 /// #94's shape: a registered repository whose history is ten days old but
 /// for a recent snapshot in the root, which the root's working copy names.
 /// The default undo window (a week); explicit snapshots only.
-async fn old_root_fixture() -> (TestDaemon, SyntheticRepo) {
+async fn old_root_fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_env("TEST_LOG"))
         .with_test_writer()
@@ -946,7 +992,7 @@ async fn old_root_fixture() -> (TestDaemon, SyntheticRepo) {
     tokio::task::spawn_blocking(move || {
         synth::generate(&at, &Spec::preset(Preset::Small), 7, false).unwrap();
         let old = SystemTime::now() - 10 * DAY;
-        let mut repo = pollster::block_on(Repo::init_internal_git(&at, &settings_at(old))).unwrap();
+        let mut repo = backend.init(&at, &settings_at(old)).unwrap();
         pollster::block_on(repo.snapshot("snapshot")).unwrap();
         std::fs::write(at.join("old.txt"), "old\n").unwrap();
         pollster::block_on(repo.snapshot("old")).unwrap();
@@ -1007,41 +1053,47 @@ fn jj(dir: &Path, args: &[&str]) -> Option<Output> {
 /// and the root's `@` and files are unchanged.
 #[tokio::test(flavor = "multi_thread")]
 async fn root_jj_works_after_gc() {
-    let (daemon, repo) = old_root_fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, "ws.txt", "in the workspace\n");
-    snapshot(&daemon, &repo, &ws).await;
-    let at = open(&repo.root).await.wc_change().unwrap();
-    let ops_before = op_count(&repo.root).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = old_root_fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, "ws.txt", "in the workspace\n");
+        snapshot(&daemon, &repo, &ws).await;
+        let at = open(&repo.root).await.wc_change().unwrap();
+        let ops_before = op_count(&repo.root).await;
 
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    let ops = op_count(&repo.root).await;
-    assert!(ops < ops_before, "{ops} of {ops_before} operations left");
-    let mut root = open(&repo.root).await;
-    assert_eq!(root.wc_change().unwrap(), at);
-    tokio::task::spawn_blocking(move || pollster::block_on(root.reload_at_working_copy_op()))
-        .await
-        .unwrap()
-        .expect("the root's operation loads");
-    assert_eq!(
-        std::fs::read_to_string(repo.root.join("root.txt")).unwrap(),
-        "recent\n"
-    );
-    write(&ws, "after-gc.txt", "after\n");
-    let snapshot = daemon
-        .client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert!(snapshot.changed);
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        let ops = op_count(&repo.root).await;
+        assert!(ops < ops_before, "{ops} of {ops_before} operations left");
+        let mut root = open(&repo.root).await;
+        assert_eq!(root.wc_change().unwrap(), at);
+        tokio::task::spawn_blocking(move || pollster::block_on(root.reload_at_working_copy_op()))
+            .await
+            .unwrap()
+            .expect("the root's operation loads");
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("root.txt")).unwrap(),
+            "recent\n"
+        );
+        write(&ws, "after-gc.txt", "after\n");
+        let snapshot = daemon
+            .client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert!(snapshot.changed);
 
-    let ops = op_count(&repo.root).await;
-    if let Some(st) = jj(&repo.root, &["st"]) {
-        assert!(st.status.success(), "{st:?}");
-        assert_eq!(op_count(&repo.root).await, ops, "jj st recorded nothing");
-        let log = jj(&repo.root, &["op", "log", "--limit", "3"]).unwrap();
-        assert!(log.status.success(), "{log:?}");
+        let ops = op_count(&repo.root).await;
+        // The jj CLI refuses a Reef store (ADR 0128 decision 6).
+        if backend == TestBackend::Git
+            && let Some(st) = jj(&repo.root, &["st"])
+        {
+            assert!(st.status.success(), "{st:?}");
+            assert_eq!(op_count(&repo.root).await, ops, "jj st recorded nothing");
+            let log = jj(&repo.root, &["op", "log", "--limit", "3"]).unwrap();
+            assert!(log.status.success(), "{log:?}");
+        }
     }
 }
 
@@ -1049,39 +1101,42 @@ async fn root_jj_works_after_gc() {
 /// nothing and says why; once it is free, GC does.
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_abandons_nothing_while_the_root_is_locked() {
-    let (daemon, repo) = old_root_fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    write(&ws, "ws.txt", "in the workspace\n");
-    snapshot(&daemon, &repo, &ws).await;
-    let ops = op_count(&repo.root).await;
-    let lock = FileLock::lock(repo.root.join(".jj/working_copy/working_copy.lock")).unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = old_root_fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        write(&ws, "ws.txt", "in the workspace\n");
+        snapshot(&daemon, &repo, &ws).await;
+        let ops = op_count(&repo.root).await;
+        let lock = FileLock::lock(repo.root.join(".jj/working_copy/working_copy.lock")).unwrap();
 
-    let report = gc(&daemon, &repo, false).await;
-    for part in [
-        "no operations were abandoned",
-        "jj workspace `default`",
-        &repo.root.display().to_string(),
-        "locked",
-    ] {
-        assert!(report.jj_error.contains(part), "{part}: {report:?}");
+        let report = gc(&daemon, &repo, false).await;
+        for part in [
+            "no operations were abandoned",
+            "jj workspace `default`",
+            &repo.root.display().to_string(),
+            "locked",
+        ] {
+            assert!(report.jj_error.contains(part), "{part}: {report:?}");
+        }
+        assert_eq!(op_count(&repo.root).await, ops);
+        write(&ws, "during.txt", "during\n");
+        let ops = op_count(&repo.root).await;
+        assert!(
+            daemon
+                .client
+                .snapshot_workspace(&repo.id, &ws.id, "")
+                .await
+                .unwrap()
+                .changed
+        );
+        assert_eq!(op_count(&repo.root).await, ops + 1);
+
+        drop(lock);
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        assert!(op_count(&repo.root).await <= ops);
     }
-    assert_eq!(op_count(&repo.root).await, ops);
-    write(&ws, "during.txt", "during\n");
-    let ops = op_count(&repo.root).await;
-    assert!(
-        daemon
-            .client
-            .snapshot_workspace(&repo.id, &ws.id, "")
-            .await
-            .unwrap()
-            .changed
-    );
-    assert_eq!(op_count(&repo.root).await, ops + 1);
-
-    drop(lock);
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    assert!(op_count(&repo.root).await <= ops);
 }
 
 // The GC timer (#95).
@@ -1115,156 +1170,168 @@ fn last_gc_at(daemon: &TestDaemon) -> Option<String> {
 // 19
 #[tokio::test(flavor = "multi_thread")]
 async fn timed_gc_runs_after_a_restart_and_records_its_time() {
-    let (daemon, repo) = fixture().await;
-    let [a, b, c] = three_trees(&daemon, &repo).await;
-    release(&daemon, &repo, &a).await;
-    release(&daemon, &repo, &b).await;
-    let kept = daemon
-        .handle
-        .state()
-        .db
-        .workspace(id_of(&c))
-        .unwrap()
-        .base_tree_id;
-    past_this_second().await;
-    assert_eq!(last_gc_at(&daemon), None, "the timer is off in the fixture");
-
-    let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
-    let at = wait_for_a_full_run(&daemon).await;
-    assert_eq!(base_dirs(&daemon, &repo), BTreeSet::from([kept]));
-    for gone in [&a, &b] {
-        let error = daemon.handle.state().db.workspace(id_of(gone)).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
-    }
-    write(&c, "after.txt", "after the timed GC\n");
-    assert!(
-        daemon
-            .client
-            .snapshot_workspace(&repo.id, &c.id, "")
-            .await
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let [a, b, c] = three_trees(&daemon, &repo).await;
+        release(&daemon, &repo, &a).await;
+        release(&daemon, &repo, &b).await;
+        let kept = daemon
+            .handle
+            .state()
+            .db
+            .workspace(id_of(&c))
             .unwrap()
-            .changed
-    );
+            .base_tree_id;
+        past_this_second().await;
+        assert_eq!(last_gc_at(&daemon), None, "the timer is off in the fixture");
 
-    // Not due again for an hour, restart or not.
-    let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(last_gc_at(&daemon), Some(at));
+        let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
+        let at = wait_for_a_full_run(&daemon).await;
+        assert_eq!(base_dirs(&daemon, &repo), BTreeSet::from([kept]));
+        for gone in [&a, &b] {
+            let error = daemon.handle.state().db.workspace(id_of(gone)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        }
+        write(&c, "after.txt", "after the timed GC\n");
+        assert!(
+            daemon
+                .client
+                .snapshot_workspace(&repo.id, &c.id, "")
+                .await
+                .unwrap()
+                .changed
+        );
+
+        // Not due again for an hour, restart or not.
+        let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(last_gc_at(&daemon), Some(at));
+    }
 }
 
 // 20
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_full_manual_gc_records_its_time() {
-    let (daemon, repo) = fixture().await;
-    gc(&daemon, &repo, false).await;
-    assert_eq!(last_gc_at(&daemon), None, "one repository");
-    daemon.client.collect_garbage("", true).await.unwrap();
-    assert_eq!(last_gc_at(&daemon), None, "a dry run");
-    daemon.client.collect_garbage("", false).await.unwrap();
-    let millis: u64 = last_gc_at(&daemon).unwrap().parse().unwrap();
-    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
-    let age = SystemTime::now().duration_since(at).unwrap();
-    assert!(age < Duration::from_mins(1), "{age:?}");
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        gc(&daemon, &repo, false).await;
+        assert_eq!(last_gc_at(&daemon), None, "one repository");
+        daemon.client.collect_garbage("", true).await.unwrap();
+        assert_eq!(last_gc_at(&daemon), None, "a dry run");
+        daemon.client.collect_garbage("", false).await.unwrap();
+        let millis: u64 = last_gc_at(&daemon).unwrap().parse().unwrap();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
+        let age = SystemTime::now().duration_since(at).unwrap();
+        assert!(age < Duration::from_mins(1), "{age:?}");
+    }
 }
 
 // 21
 #[tokio::test(flavor = "multi_thread")]
 async fn timed_gc_with_a_locked_root_abandons_nothing_and_finishes() {
-    let (daemon, repo) = old_root_fixture().await;
-    let first = create(&daemon, &repo, None).await;
-    write(&first, "first.txt", "first\n");
-    snapshot(&daemon, &repo, &first).await;
-    // Active, so its base stays and the released one is over the cap.
-    let _second = create(
-        &daemon,
-        &repo,
-        Some(create_workspace_request::Start::NewOn(
-            first.change_id.clone(),
-        )),
-    )
-    .await;
-    release(&daemon, &repo, &first).await;
-    let released = daemon
-        .handle
-        .state()
-        .db
-        .workspace(id_of(&first))
-        .unwrap()
-        .base_tree_id;
-    assert!(base_dirs(&daemon, &repo).contains(&released));
-    let ops = op_count(&repo.root).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = old_root_fixture_on(backend).await;
+        let first = create(&daemon, &repo, None).await;
+        write(&first, "first.txt", "first\n");
+        snapshot(&daemon, &repo, &first).await;
+        // Active, so its base stays and the released one is over the cap.
+        let _second = create(
+            &daemon,
+            &repo,
+            Some(create_workspace_request::Start::NewOn(
+                first.change_id.clone(),
+            )),
+        )
+        .await;
+        release(&daemon, &repo, &first).await;
+        let released = daemon
+            .handle
+            .state()
+            .db
+            .workspace(id_of(&first))
+            .unwrap()
+            .base_tree_id;
+        assert!(base_dirs(&daemon, &repo).contains(&released));
+        let ops = op_count(&repo.root).await;
 
-    // Locked across the restart, so the first timed run finds it held.
-    let lock = FileLock::lock(repo.root.join(".jj/working_copy/working_copy.lock")).unwrap();
-    let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
-    wait_for_a_full_run(&daemon).await;
-    assert_eq!(op_count(&repo.root).await, ops, "nothing abandoned");
-    assert!(
-        !base_dirs(&daemon, &repo).contains(&released),
-        "the base cache step ran"
-    );
-    daemon.client.daemon_status(false).await.unwrap();
+        // Locked across the restart, so the first timed run finds it held.
+        let lock = FileLock::lock(repo.root.join(".jj/working_copy/working_copy.lock")).unwrap();
+        let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
+        wait_for_a_full_run(&daemon).await;
+        assert_eq!(op_count(&repo.root).await, ops, "nothing abandoned");
+        assert!(
+            !base_dirs(&daemon, &repo).contains(&released),
+            "the base cache step ran"
+        );
+        daemon.client.daemon_status(false).await.unwrap();
 
-    drop(lock);
-    let report = gc(&daemon, &repo, false).await;
-    assert_eq!(report.jj_error, "", "{report:?}");
-    assert!(op_count(&repo.root).await < ops, "the next run abandons");
+        drop(lock);
+        let report = gc(&daemon, &repo, false).await;
+        assert_eq!(report.jj_error, "", "{report:?}");
+        assert!(op_count(&repo.root).await < ops, "the next run abandons");
+    }
 }
 
 // 22
 #[tokio::test(flavor = "multi_thread")]
 async fn timed_gc_goes_on_past_a_failed_repository() {
-    if nix::unistd::geteuid().is_root() {
-        return; // root removes what the mode below protects
-    }
-    let (daemon, first) = fixture().await;
-    let doomed = create(&daemon, &first, None).await;
-    release(&daemon, &first, &doomed).await;
-    // The first repository's released row cannot be removed: its state
-    // directory holds a directory GC cannot empty.
-    let state_dir = daemon
-        .handle
-        .state()
-        .db
-        .workspace(id_of(&doomed))
-        .unwrap()
-        .state_dir;
-    let locked = state_dir.join("locked");
-    std::fs::create_dir_all(&locked).unwrap();
-    std::fs::write(locked.join("file"), "kept\n").unwrap();
-    set_mode(&locked, 0o500);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        if nix::unistd::geteuid().is_root() {
+            return; // root removes what the mode below protects
+        }
+        let (daemon, first) = fixture_on(backend).await;
+        let doomed = create(&daemon, &first, None).await;
+        release(&daemon, &first, &doomed).await;
+        // The first repository's released row cannot be removed: its state
+        // directory holds a directory GC cannot empty.
+        let state_dir = daemon
+            .handle
+            .state()
+            .db
+            .workspace(id_of(&doomed))
+            .unwrap()
+            .state_dir;
+        let locked = state_dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), "kept\n").unwrap();
+        set_mode(&locked, 0o500);
 
-    let root = daemon.tmp.path().join("second");
-    let at = root.clone();
-    tokio::task::spawn_blocking(move || {
-        reef_daemon::testing::init_synthetic_repo(&at, Preset::Small);
-    })
-    .await
-    .unwrap();
-    let registered = daemon
-        .client
-        .register_repository(&root, reef_api::v1::IfNotJj::Fail)
+        let root = daemon.tmp.path().join("second");
+        let at = root.clone();
+        tokio::task::spawn_blocking(move || {
+            init_synthetic_repo_on(&at, Preset::Small, backend);
+        })
         .await
         .unwrap();
-    let second = SyntheticRepo {
-        root: std::fs::canonicalize(&root).unwrap(),
-        id: registered.repository.unwrap().id,
-    };
-    let other = create(&daemon, &second, None).await;
-    release(&daemon, &second, &other).await;
-    past_this_second().await;
+        let registered = daemon
+            .client
+            .register_repository(&root, reef_api::v1::IfNotJj::Fail)
+            .await
+            .unwrap();
+        let second = SyntheticRepo {
+            root: std::fs::canonicalize(&root).unwrap(),
+            id: registered.repository.unwrap().id,
+        };
+        let other = create(&daemon, &second, None).await;
+        release(&daemon, &second, &other).await;
+        past_this_second().await;
 
-    let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
-    wait_for_a_full_run(&daemon).await;
-    set_mode(&locked, 0o700);
-    let state = daemon.handle.state();
-    assert!(
-        state.db.workspace(id_of(&doomed)).is_ok(),
-        "the failed row stays"
-    );
-    let error = state.db.workspace(id_of(&other)).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::NotFound, "the next repository ran");
-    assert!(base_dirs(&daemon, &second).is_empty());
+        let daemon = restart_with_the_timer(daemon, Duration::ZERO).await;
+        wait_for_a_full_run(&daemon).await;
+        set_mode(&locked, 0o700);
+        let state = daemon.handle.state();
+        assert!(
+            state.db.workspace(id_of(&doomed)).is_ok(),
+            "the failed row stays"
+        );
+        let error = state.db.workspace(id_of(&other)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "the next repository ran");
+        assert!(base_dirs(&daemon, &second).is_empty());
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -1275,16 +1342,19 @@ fn set_mode(path: &Path, mode: u32) {
 // 23
 #[tokio::test(flavor = "multi_thread")]
 async fn timer_off_runs_nothing() {
-    let (mut daemon, repo) = fixture().await;
-    let ws = create(&daemon, &repo, None).await;
-    release(&daemon, &repo, &ws).await;
-    let before = base_dirs(&daemon, &repo);
-    assert_eq!(before.len(), 1);
-    daemon.config.gc_timer.start_delay = Duration::ZERO;
-    let daemon = daemon.restart().await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(last_gc_at(&daemon), None);
-    assert_eq!(base_dirs(&daemon, &repo), before);
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (mut daemon, repo) = fixture_on(backend).await;
+        let ws = create(&daemon, &repo, None).await;
+        release(&daemon, &repo, &ws).await;
+        let before = base_dirs(&daemon, &repo);
+        assert_eq!(before.len(), 1);
+        daemon.config.gc_timer.start_delay = Duration::ZERO;
+        let daemon = daemon.restart().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(last_gc_at(&daemon), None);
+        assert_eq!(base_dirs(&daemon, &repo), before);
+    }
 }
 
 /// Whether `version`, `jj --version`'s output, names a `jj` CLI at jj-lib's
@@ -1326,7 +1396,7 @@ const PRUNED: &str = "content a GC prunes, then written again\n";
 // workspace then writes that tree again through the handle it held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_writes_again_a_tree_gc_pruned() {
-    let (daemon, repo) = fixture().await;
+    let (daemon, repo) = fixture_on(TestBackend::Git).await;
     let ws = create(&daemon, &repo, None).await;
     write(&ws, "same.txt", PRUNED);
     let first = snapshot(&daemon, &repo, &ws).await;
@@ -1439,7 +1509,7 @@ fn assert_written_again(root: &Path, commit: &str, tree: &str, blob: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
-    let (daemon, repo) = fixture().await;
+    let (daemon, repo) = fixture_on(TestBackend::Git).await;
     let ws = create(&daemon, &repo, None).await;
     let kept = kept_by_gc(&daemon, &repo, &ws).await;
     git_gc_prunes(&repo.root, [&kept.tree, &kept.blob]);
@@ -1451,7 +1521,7 @@ async fn a_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_with_no_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
-    let (daemon, repo) = fixture().await;
+    let (daemon, repo) = fixture_on(TestBackend::Git).await;
     let ws = create(&daemon, &repo, None).await;
     let kept = kept_by_gc(&daemon, &repo, &ws).await;
     release(&daemon, &repo, &ws).await;
@@ -1474,4 +1544,52 @@ async fn an_edit_with_no_workspace_writes_again_a_tree_an_external_git_gc_pruned
         .change
         .unwrap();
     assert_written_again(&repo.root, &change.commit_id, &kept.tree, &kept.blob);
+}
+
+/// R4.03 PR 7 (ADR 0128 decisions 8 and 9): a snapshot that has scanned and
+/// written its objects into the store while a reopen at `repo/mod.rs`'s
+/// reopen replaces the repository's backend loses nothing: the commit lands
+/// on the new store and a fresh store still reads the commit, its tree and
+/// its file. The snapshot is held at its commit hold point, not a sleep.
+#[tokio::test(flavor = "multi_thread")]
+async fn reopen_during_writes_loses_nothing() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        // Two workspaces: the idle one keeps the pre-reopen store alive in
+        // its handle while the other snapshot commits on the new store.
+        let a = create(&daemon, &repo, None).await;
+        let _b = create(&daemon, &repo, None).await;
+        write(&a, "reopened.txt", "written across a reopen\n");
+        let scheduler = daemon.handle.state().manager.scheduler();
+        let hold = scheduler.hold_commits(id_of(&a)).await;
+        let client = daemon.client.clone();
+        let (repo_id, ws_id) = (repo.id.clone(), a.id.clone());
+        let task =
+            tokio::spawn(async move { client.snapshot_workspace(&repo_id, &ws_id, "").await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while scheduler.held_commits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the snapshot reached its commit hold");
+        // The real reopen at `RepoHead::reload`: a panicked job marks the
+        // repository for reopening, and the next job waits for it.
+        let handle = daemon
+            .handle
+            .state()
+            .repos
+            .get(repo.id.parse().unwrap())
+            .unwrap();
+        handle.reopen_after_panic();
+        let generation = handle.call(|head| head.generation()).await.unwrap();
+        assert!(generation > 0, "the repository reopened on a new store");
+        drop(hold);
+        let snapshot = task.await.unwrap().unwrap();
+        assert!(snapshot.changed);
+        assert_ne!(snapshot.commit_id, a.commit_id);
+        assert!(has_commit(&repo.root, &snapshot.commit_id).await);
+        assert!(tree_has(&repo.root, &snapshot.commit_id, "reopened.txt").await);
+    }
 }
