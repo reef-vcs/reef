@@ -20,8 +20,10 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{SyntheticRepo, TestBackend, TestDaemon, init_synthetic_repo_on, test_settings};
-use jj_lib::backend::CommitId;
+use common::{
+    GIT_ONLY, SyntheticRepo, TestBackend, TestDaemon, init_synthetic_repo_on, test_settings,
+};
+use jj_lib::backend::{CommitId, FileId, TreeId, TreeValue};
 use jj_lib::config::{ConfigLayer, ConfigSource};
 use jj_lib::lock::FileLock;
 use jj_lib::repo::Repo as _;
@@ -252,7 +254,7 @@ async fn hidden_snapshot_is_pruned() {
         // git gc packs and prunes in one pass; Reef's cache compacts only
         // sealed packs (ADR 0128 decision 10), so the daemon's active pack
         // is not compacted by the first GC.
-        if backend == TestBackend::Git {
+        if backend == GIT_ONLY {
             assert!(
                 report.jj_bytes_after < report.jj_bytes_before,
                 "{} -> {}",
@@ -484,7 +486,8 @@ async fn gc_refuses_during_maintenance() {
 // 8
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_git_reports_and_continues() {
-    let (daemon, repo) = fixture_with_on(TestBackend::Git, |config| {
+    GIT_ONLY.announce();
+    let (daemon, repo) = fixture_with_on(GIT_ONLY, |config| {
         config.file.gc.git_executable = "/nonexistent/git".to_owned();
     })
     .await;
@@ -726,6 +729,7 @@ async fn medium_thousand_snapshots_then_gc_control() {
 )]
 async fn thousand_snapshots_then_gc(undo_window: Duration) -> (u64, u64) {
     const SNAPSHOTS: usize = 1000;
+    GIT_ONLY.announce();
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Medium, |config| {
         config.file.gc.undo_window = undo_window;
     })
@@ -1086,7 +1090,7 @@ async fn root_jj_works_after_gc() {
 
         let ops = op_count(&repo.root).await;
         // The jj CLI refuses a Reef store (ADR 0128 decision 6).
-        if backend == TestBackend::Git
+        if backend == GIT_ONLY
             && let Some(st) = jj(&repo.root, &["st"])
         {
             assert!(st.status.success(), "{st:?}");
@@ -1396,7 +1400,8 @@ const PRUNED: &str = "content a GC prunes, then written again\n";
 // workspace then writes that tree again through the handle it held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_writes_again_a_tree_gc_pruned() {
-    let (daemon, repo) = fixture_on(TestBackend::Git).await;
+    GIT_ONLY.announce();
+    let (daemon, repo) = fixture_on(GIT_ONLY).await;
     let ws = create(&daemon, &repo, None).await;
     write(&ws, "same.txt", PRUNED);
     let first = snapshot(&daemon, &repo, &ws).await;
@@ -1430,6 +1435,89 @@ async fn a_workspace_writes_again_a_tree_gc_pruned() {
             "{object} is on disk again"
         );
     }
+}
+
+/// ADR 0128 decision 10: Reef's `Backend::gc` deletes unmarked trees from the
+/// local cache, so the same writes-again recovery matters on the Reef
+/// backend; the Git version above stays on `GIT_ONLY`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_writes_again_a_tree_gc_pruned_on_reef() {
+    TestBackend::Reef.announce();
+    let (daemon, repo) = fixture_on(TestBackend::Reef).await;
+    let ws = create(&daemon, &repo, None).await;
+    write(&ws, "same.txt", PRUNED);
+    let first = snapshot(&daemon, &repo, &ws).await;
+    let (tree, file) = tree_and_file(&repo.root, &first).await;
+    past_this_second().await;
+    let report = gc(&daemon, &repo, false).await;
+    assert_eq!(report.jj_error, "", "{report:?}");
+    let (has_tree, has_file) = objects_present(&repo.root, &tree, &file).await;
+    assert!(has_tree && has_file, "the first GC keeps both objects");
+
+    write(&ws, "same.txt", "moved on\n");
+    snapshot(&daemon, &repo, &ws).await;
+    write(&ws, "same.txt", "and again\n");
+    snapshot(&daemon, &repo, &ws).await;
+    past_this_second().await;
+    let report = gc(&daemon, &repo, false).await;
+    assert_eq!(report.jj_error, "", "{report:?}");
+    let (has_tree, has_file) = objects_present(&repo.root, &tree, &file).await;
+    assert!(
+        !has_tree && !has_file,
+        "the second GC prunes the tree and its file"
+    );
+
+    write(&ws, "same.txt", PRUNED);
+    let commit = snapshot(&daemon, &repo, &ws).await;
+    let (again_tree, again_file) = tree_and_file(&repo.root, &commit).await;
+    assert_eq!(again_tree, tree, "the same tree as the first snapshot's");
+    assert_eq!(again_file, file, "the same file as the first snapshot's");
+    let (has_tree, has_file) = objects_present(&repo.root, &tree, &file).await;
+    assert!(
+        has_tree && has_file,
+        "the snapshot's tree and file are on disk again"
+    );
+    assert!(tree_has(&repo.root, &commit, "same.txt").await);
+}
+
+/// A commit's root tree id and the file id of its `same.txt` entry.
+async fn tree_and_file(root: &Path, commit: &str) -> (TreeId, FileId) {
+    let repo = open(root).await;
+    let commit = commit.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let id = CommitId::try_from_hex(&commit).unwrap();
+        let commit = repo.head().store().get_commit(&id).unwrap();
+        let tree_id = commit.tree_ids().as_resolved().unwrap().clone();
+        let tree = pollster::block_on(repo.head().store().get_tree(RepoPathBuf::root(), &tree_id))
+            .unwrap();
+        let file_id = tree
+            .entries_non_recursive()
+            .find_map(|entry| match entry.value() {
+                TreeValue::File { id, .. } if entry.name().as_internal_str() == "same.txt" => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        (tree_id, file_id)
+    })
+    .await
+    .unwrap()
+}
+
+/// Whether a fresh store can read `tree` and `file`, so both objects exist.
+async fn objects_present(root: &Path, tree: &TreeId, file: &FileId) -> (bool, bool) {
+    let repo = open(root).await;
+    let (tree, file) = (tree.clone(), file.clone());
+    tokio::task::spawn_blocking(move || {
+        let store = repo.head().store();
+        let has_tree = pollster::block_on(store.get_tree(RepoPathBuf::root(), &tree)).is_ok();
+        let path = RepoPathBuf::from_internal_string("same.txt").unwrap();
+        let has_file = pollster::block_on(store.read_file(&path, &file)).is_ok();
+        (has_tree, has_file)
+    })
+    .await
+    .unwrap()
 }
 
 fn git_dir(root: &Path) -> PathBuf {
@@ -1509,7 +1597,8 @@ fn assert_written_again(root: &Path, commit: &str, tree: &str, blob: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
-    let (daemon, repo) = fixture_on(TestBackend::Git).await;
+    GIT_ONLY.announce();
+    let (daemon, repo) = fixture_on(GIT_ONLY).await;
     let ws = create(&daemon, &repo, None).await;
     let kept = kept_by_gc(&daemon, &repo, &ws).await;
     git_gc_prunes(&repo.root, [&kept.tree, &kept.blob]);
@@ -1521,7 +1610,8 @@ async fn a_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_with_no_workspace_writes_again_a_tree_an_external_git_gc_pruned() {
-    let (daemon, repo) = fixture_on(TestBackend::Git).await;
+    GIT_ONLY.announce();
+    let (daemon, repo) = fixture_on(GIT_ONLY).await;
     let ws = create(&daemon, &repo, None).await;
     let kept = kept_by_gc(&daemon, &repo, &ws).await;
     release(&daemon, &repo, &ws).await;

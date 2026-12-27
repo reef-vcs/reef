@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{SyntheticRepo, TestBackend, TestDaemon, logs, test_settings};
+use common::{GIT_ONLY, SyntheticRepo, TestBackend, TestDaemon, logs, test_settings};
 use jj_lib::backend::CommitId;
 use jj_lib::repo::Repo as _;
 use reef_api::v1::{
@@ -425,19 +425,18 @@ async fn manifest_is_consistent() {
         for dir in ["op_store/operations", "op_store/views"] {
             assert!(copy.join(dir).is_dir(), "{dir}");
         }
-        match backend {
-            TestBackend::Git => assert!(copy.join("store/git/objects").is_dir()),
-            TestBackend::Reef => {
-                assert!(copy.join("store/reef/index.sqlite3").is_file());
-                assert_eq!(
-                    std::fs::read_to_string(copy.join("store/reef/format")).unwrap(),
-                    "1\n"
-                );
-                let packs = std::fs::read_dir(copy.join("store/reef/packs"))
-                    .unwrap()
-                    .count();
-                assert!(packs > 0, "no pack copied");
-            }
+        if backend == GIT_ONLY {
+            assert!(copy.join("store/git/objects").is_dir());
+        } else {
+            assert!(copy.join("store/reef/index.sqlite3").is_file());
+            assert_eq!(
+                std::fs::read_to_string(copy.join("store/reef/format")).unwrap(),
+                "1\n"
+            );
+            let packs = std::fs::read_dir(copy.join("store/reef/packs"))
+                .unwrap()
+                .count();
+            assert!(packs > 0, "no pack copied");
         }
         assert!(copy.join("index/type").is_file());
         assert_eq!(
@@ -699,27 +698,27 @@ async fn restore_to_new_root() {
         let record = db.repository(repo.id.parse().unwrap()).unwrap();
         assert_eq!(record.root, std::fs::canonicalize(&root).unwrap());
 
-        // The jj CLI refuses a Reef store (ADR 0128 decision 6).
-        if backend != TestBackend::Git {
-            return;
-        }
-        match std::process::Command::new("jj")
-            .args(["status", "--no-pager"])
-            .current_dir(&root)
-            .env("JJ_CONFIG", "/dev/null")
-            .env("JJ_USER", "Reef Test")
-            .env("JJ_EMAIL", "reef-test@example.com")
-            .output()
-        {
-            Ok(output) => assert!(
-                output.status.success(),
-                "jj status: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skipped: jj status: jj not on PATH");
+        // The jj CLI refuses a Reef store (ADR 0128 decision 6), so this
+        // git-only block runs on GIT_ONLY only.
+        if backend == GIT_ONLY {
+            match std::process::Command::new("jj")
+                .args(["status", "--no-pager"])
+                .current_dir(&root)
+                .env("JJ_CONFIG", "/dev/null")
+                .env("JJ_USER", "Reef Test")
+                .env("JJ_EMAIL", "reef-test@example.com")
+                .output()
+            {
+                Ok(output) => assert!(
+                    output.status.success(),
+                    "jj status: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("skipped: jj status: jj not on PATH");
+                }
+                Err(error) => panic!("run jj: {error}"),
             }
-            Err(error) => panic!("run jj: {error}"),
         }
     }
 }
@@ -727,6 +726,7 @@ async fn restore_to_new_root() {
 // 8
 #[tokio::test(flavor = "multi_thread")]
 async fn colocated_repo_round_trips() {
+    GIT_ONLY.announce();
     logs();
     let daemon = TestDaemon::start_with(brief_config).await;
     daemon.handle.state().manager.scheduler().pause_watcher();

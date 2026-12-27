@@ -11,7 +11,7 @@
 
 mod common;
 
-use common::{TestBackend, TestDaemon, init_synthetic_repo_on};
+use common::{GIT_ONLY, TestBackend, TestDaemon, init_synthetic_repo_on};
 use reef_api::v1::IfNotJj;
 use reef_testing::synth::Preset;
 
@@ -23,7 +23,7 @@ async fn backend_is_read_from_the_repository() {
     let git_at = git_root.clone();
     let reef_at = reef_root.clone();
     tokio::task::spawn_blocking(move || {
-        init_synthetic_repo_on(&git_at, Preset::Small, TestBackend::Git);
+        init_synthetic_repo_on(&git_at, Preset::Small, GIT_ONLY);
         init_synthetic_repo_on(&reef_at, Preset::Small, TestBackend::Reef);
     })
     .await

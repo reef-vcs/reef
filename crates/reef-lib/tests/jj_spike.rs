@@ -30,7 +30,7 @@ use reef_lib::jj::{IgnoreSources, InitError, OpenError, Repo, StartPoint, commit
 use reef_lib::jj::{OpKind, OpMeta};
 
 mod common;
-use common::TestBackend;
+use common::{GIT_ONLY, TestBackend};
 
 const MIB: usize = 1 << 20;
 
@@ -922,7 +922,7 @@ async fn signed_commit_round_trips_on(backend: TestBackend) {
     assert_eq!(Some(&secure.data), signed_prefix.as_ref());
     let mut unsigned = written.store_commit().as_ref().clone();
     unsigned.secure_sig = None;
-    if backend == TestBackend::Git {
+    if backend == GIT_ONLY {
         // The git backend truncates its committer time to seconds.
         unsigned.committer.timestamp = input.committer.timestamp;
     }

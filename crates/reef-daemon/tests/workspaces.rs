@@ -18,7 +18,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{
-    SyntheticRepo, TestBackend, TestDaemon, is_watched, op_id, proto_millis, test_settings,
+    GIT_ONLY, SyntheticRepo, TestBackend, TestDaemon, is_watched, op_id, proto_millis,
+    test_settings,
 };
 use reef_api::v1::{
     self, Backend, CreateWorkspaceRequest, IfNotJj, LeaseEndReason, ListWorkspacesRequest,
@@ -1060,6 +1061,7 @@ fn git_available() -> bool {
 // 12
 #[tokio::test(flavor = "multi_thread")]
 async fn colocated_repo_imports_refs() {
+    GIT_ONLY.announce();
     if !git_available() {
         eprintln!("skipped: no git on PATH");
         return;
@@ -1233,6 +1235,7 @@ fn git_ignores_jj_dir(root: &Path) -> bool {
 /// cases that cannot be initialized are refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn register_initializes_jj_alongside_git() {
+    GIT_ONLY.announce();
     let daemon = TestDaemon::start().await;
     let root = daemon.tmp.path().join("plain-git");
     std::fs::create_dir_all(root.join("sub")).unwrap();

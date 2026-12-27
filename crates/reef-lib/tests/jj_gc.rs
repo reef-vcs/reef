@@ -17,12 +17,13 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
-use common::TestBackend;
+use common::{GIT_ONLY, TestBackend};
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use jj_lib::config::{ConfigLayer, ConfigSource};
 use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::lock::FileLock;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_walk::{reparent_range, walk_ancestors};
 use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::Repo as _;
@@ -359,7 +360,8 @@ async fn gc_keeps_what_is_newer_than_keep_newer() {
 async fn missing_git_fails_after_the_operation_store() {
     // Git-only: drives git's object store or a failing git gc,
     // which a Reef-backend repository has none of (ADR 0128 decision 17).
-    let (dir, repo) = init(TestBackend::Git).await;
+    GIT_ONLY.announce();
+    let (dir, repo) = init(GIT_ONLY).await;
     drop(repo);
     let identity = Identity {
         name: "Reef Test".into(),
@@ -459,7 +461,7 @@ async fn gc_moves_the_root_to_its_rewritten_operation() {
         assert_eq!(fresh.wc_change().unwrap(), at);
 
         // The jj CLI refuses a Reef store (ADR 0128 decision 6).
-        if backend == TestBackend::Git
+        if backend == GIT_ONLY
             && let Some(st) = jj(&root, &["st"])
         {
             assert!(st.status.success(), "{}", text(&st));
@@ -499,7 +501,7 @@ async fn gc_moves_a_clean_root_from_an_abandoned_operation_to_the_head() {
         );
         let fresh = Repo::open(dir.path(), &settings()).await.unwrap();
         assert_eq!(fresh.working_copy_op_id(), outcome.new_head);
-        if backend == TestBackend::Git
+        if backend == GIT_ONLY
             && let Some(st) = jj(&root, &["st"])
         {
             assert!(st.status.success(), "{}", text(&st));
@@ -558,7 +560,7 @@ async fn gc_leaves_a_stale_root_to_jj_recovery() {
 
         let before = std::fs::read(root.join("a.txt")).unwrap();
         // The jj CLI refuses a Reef store (ADR 0128 decision 6).
-        if backend == TestBackend::Git {
+        if backend == GIT_ONLY {
             let Some(st) = jj(&root, &["st"]) else {
                 return;
             };
@@ -709,7 +711,7 @@ async fn gc_repairs_a_root_an_earlier_gc_stranded() {
         assert_eq!(fresh.working_copy_op_id(), head);
         fresh.reload_at_working_copy_op().await.unwrap();
         // The jj CLI refuses a Reef store (ADR 0128 decision 6).
-        if backend == TestBackend::Git
+        if backend == GIT_ONLY
             && let Some(st) = jj(&root, &["st"])
         {
             assert!(st.status.success(), "{}", text(&st));
@@ -864,7 +866,8 @@ fn tree_of(root: &Path, commit: &CommitIdHex) -> String {
 async fn a_tree_gc_pruned_is_written_again() {
     // Git-only: drives git's object store or a failing git gc,
     // which a Reef-backend repository has none of (ADR 0128 decision 17).
-    let (_dir, mut repo) = init(TestBackend::Git).await;
+    GIT_ONLY.announce();
+    let (_dir, mut repo) = init(GIT_ONLY).await;
     let root = repo.workspace_root().to_owned();
     let (c1, _c2) = two_snapshots(&mut repo).await;
     repo.gc(keep()).await.unwrap();
@@ -887,11 +890,60 @@ async fn a_tree_gc_pruned_is_written_again() {
     );
 }
 
+/// ADR 0128 decision 10: Reef's `Backend::gc` deletes unmarked trees from
+/// the local cache, so a tree pruned by Reef's GC is written again by a
+/// snapshot through the same loaded repository.
+#[tokio::test]
+async fn a_tree_gc_pruned_is_written_again_on_reef() {
+    TestBackend::Reef.announce();
+    let (_dir, mut repo) = init(TestBackend::Reef).await;
+    let root = repo.workspace_root().to_owned();
+    let (c1, _c2) = two_snapshots(&mut repo).await;
+    repo.gc(keep()).await.unwrap();
+    let tree = tree_id_of(&repo, &c1);
+    assert!(reef_cache_has(&repo, &tree), "the first GC keeps the tree");
+
+    write(&root, "a.txt", "third version\n");
+    repo.snapshot("three").await.unwrap();
+    past_this_second().await;
+    repo.gc(SystemTime::now()).await.unwrap();
+    assert!(!has_commit(&repo, &c1).await, "the second GC prunes c1");
+    assert!(
+        !reef_cache_has(&repo, &tree),
+        "the second GC prunes c1's tree"
+    );
+
+    write(&root, "a.txt", &"first version\n".repeat(1000));
+    let again = repo.snapshot("first again").await.unwrap().wc_commit;
+    assert_eq!(tree_id_of(&repo, &again), tree, "the same tree as c1's");
+    assert!(
+        reef_cache_has(&repo, &tree),
+        "the snapshot's tree is on disk again"
+    );
+}
+
+/// `commit`'s root tree id, read from the loaded store.
+fn tree_id_of(repo: &Repo, commit: &CommitIdHex) -> jj_lib::backend::TreeId {
+    let id = CommitId::try_from_hex(commit.as_str()).unwrap();
+    let commit = repo.head().store().get_commit(&id).unwrap();
+    commit.tree_ids().as_resolved().unwrap().clone()
+}
+
+/// Whether the loaded Reef cache holds the object encoded from `tree`'s id
+/// bytes (a tree object's id is its BLAKE3 id, which `TreeId` carries as
+/// its bytes).
+fn reef_cache_has(repo: &Repo, tree: &jj_lib::backend::TreeId) -> bool {
+    let cache = repo.reef_cache().expect("a Reef backend");
+    let id = reef_objects::ObjectId::from_bytes(tree.as_bytes()).unwrap();
+    cache.stat(&id).unwrap().is_some()
+}
+
 #[tokio::test]
 async fn a_tree_an_external_git_gc_pruned_is_written_again() {
     // Git-only: drives git's object store or a failing git gc,
     // which a Reef-backend repository has none of (ADR 0128 decision 17).
-    let (_dir, mut repo) = init(TestBackend::Git).await;
+    GIT_ONLY.announce();
+    let (_dir, mut repo) = init(GIT_ONLY).await;
     let root = repo.workspace_root().to_owned();
     let (c1, _c2) = two_snapshots(&mut repo).await;
     past_this_second().await;
@@ -951,7 +1003,8 @@ fn settings_with_failing_git(dir: &Path) -> UserSettings {
 async fn a_failed_git_gc_still_reopens_the_store() {
     // Git-only: drives git's object store or a failing git gc,
     // which a Reef-backend repository has none of (ADR 0128 decision 17).
-    let (_dir, mut repo) = init(TestBackend::Git).await;
+    GIT_ONLY.announce();
+    let (_dir, mut repo) = init(GIT_ONLY).await;
     let root = repo.workspace_root().to_owned();
     let (c1, _c2) = two_snapshots(&mut repo).await;
     repo.gc(keep()).await.unwrap();

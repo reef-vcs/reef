@@ -25,6 +25,11 @@ pub(crate) enum TestBackend {
 /// `Backend::gc` through the trait (ADR 0128 decision 10).
 pub(crate) const REPO_GC_BACKENDS: [TestBackend; 2] = TestBackend::ALL;
 
+/// The backend git-only tests run on: tests that need git's own object store,
+/// the `git` or `jj` CLI, or colocated git refs run on this backend only
+/// (ADR 0128 decisions 6 and 17). Pin a git-only test with this named marker.
+pub(crate) const GIT_ONLY: TestBackend = TestBackend::Git;
+
 impl TestBackend {
     /// Both backends, git first.
     pub(crate) const ALL: [TestBackend; 2] = [TestBackend::Git, TestBackend::Reef];

@@ -536,6 +536,11 @@ pub enum TestBackend {
     Reef,
 }
 
+/// The backend git-only tests run on: tests that need git's own object store,
+/// the `git` or `jj` CLI, or colocated git refs run on this backend only
+/// (ADR 0128 decisions 6 and 17). Pin a git-only test with this named marker.
+pub const GIT_ONLY: TestBackend = TestBackend::Git;
+
 impl TestBackend {
     /// Both backends, git first.
     pub const ALL: [TestBackend; 2] = [TestBackend::Git, TestBackend::Reef];
@@ -666,12 +671,13 @@ impl TestDaemon {
     }
 
     /// [`TestDaemon::with_synthetic_repo`] on a daemon started with
-    /// [`TestDaemon::start_with`].
+    /// [`TestDaemon::start_with`], on the git-only backend marker
+    /// [`GIT_ONLY`].
     pub async fn with_synthetic_repo_and(
         preset: Preset,
         configure: impl FnOnce(&mut Config),
     ) -> (TestDaemon, SyntheticRepo) {
-        TestDaemon::with_synthetic_repo_and_on(TestBackend::Git, preset, configure).await
+        TestDaemon::with_synthetic_repo_and_on(GIT_ONLY, preset, configure).await
     }
 
     /// The daemon's state directory.
@@ -766,10 +772,10 @@ pub struct SyntheticRepo {
     pub id: String,
 }
 
-/// Generates a `preset` tree at `root` (seed 7), makes it a jj repository,
-/// and snapshots it once, on the git backend.
+/// Generates a `preset` tree at `root` (seed 7), makes it a jj repository
+/// on [`GIT_ONLY`], and snapshots it once.
 pub fn init_synthetic_repo(root: &Path, preset: Preset) {
-    init_synthetic_repo_on(root, preset, TestBackend::Git);
+    init_synthetic_repo_on(root, preset, GIT_ONLY);
 }
 
 /// [`init_synthetic_repo`] on `backend`.

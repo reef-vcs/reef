@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{SyntheticRepo, TestBackend, TestDaemon, op_id, test_settings};
+use common::{GIT_ONLY, SyntheticRepo, TestBackend, TestDaemon, op_id, test_settings};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
@@ -79,6 +79,7 @@ async fn colocated_fixture() -> (TestDaemon, SyntheticRepo) {
 async fn colocated_fixture_with(
     configure: impl FnOnce(&mut reef_daemon::config::Config),
 ) -> (TestDaemon, SyntheticRepo) {
+    GIT_ONLY.announce();
     common::logs();
     let daemon = TestDaemon::start_with(|config| {
         intervals(config);

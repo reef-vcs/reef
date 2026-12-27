@@ -77,6 +77,7 @@ message = "touches nothing the destination changed"
 /// `gitTree` over a BLAKE3 tree id, which `reef-evidence` accepts as a
 /// SHA-256 git id, so the suite would pass on mislabeled evidence.
 async fn fixture() -> (TestDaemon, SyntheticRepo) {
+    reef_daemon::testing::GIT_ONLY.announce();
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
         no_automatic_snapshots(config);
         config.file.history.enabled = false;
