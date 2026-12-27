@@ -155,6 +155,18 @@ async fn op_count(root: &Path) -> usize {
         .unwrap()
 }
 
+/// The Reef cache index's live object bytes: `SUM(packs.live)`, the stored
+/// bytes of the objects its GC has not deleted.
+fn reef_live_object_bytes(root: &Path) -> u64 {
+    let conn = rusqlite::Connection::open(root.join(".jj/repo/store/reef/index.sqlite3")).unwrap();
+    let live: i64 = conn
+        .query_row("SELECT COALESCE(SUM(live), 0) FROM packs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    u64::try_from(live).unwrap()
+}
+
 async fn tree_has(root: &Path, commit: &str, path: &str) -> bool {
     let repo = open(root).await;
     let (commit, path) = (commit.to_owned(), path.to_owned());
@@ -239,6 +251,11 @@ async fn hidden_snapshot_is_pruned() {
         let (c1, c2) = hidden_snapshot(&daemon, &repo).await;
         assert!(has_commit(&repo.root, &c1).await);
         past_this_second().await;
+        let reef_live_before = if backend == TestBackend::Reef {
+            Some(reef_live_object_bytes(&repo.root))
+        } else {
+            None
+        };
 
         let report = gc(&daemon, &repo, false).await;
         assert_eq!(report.jj_error, "", "{report:?}");
@@ -251,15 +268,23 @@ async fn hidden_snapshot_is_pruned() {
             "the released workspace's commit stays a visible head"
         );
         assert_eq!(op_count(&repo.root).await, 2, "the head and the root");
-        // git gc packs and prunes in one pass; Reef's cache compacts only
-        // sealed packs (ADR 0128 decision 10), so the daemon's active pack
-        // is not compacted by the first GC.
+        // git gc packs and prunes in one pass. Reef's GC compacts only
+        // sealed packs (ADR 0128 decision 10), so on Reef the active pack
+        // and the index's WAL do not shrink after one run; it reclaims the
+        // pruned objects from its index instead.
         if backend == GIT_ONLY {
             assert!(
                 report.jj_bytes_after < report.jj_bytes_before,
                 "{} -> {}",
                 report.jj_bytes_before,
                 report.jj_bytes_after
+            );
+        } else {
+            let live_before = reef_live_before.expect("measured before GC on Reef");
+            let live_after = reef_live_object_bytes(&repo.root);
+            assert!(
+                live_after < live_before,
+                "live object bytes: {live_before} -> {live_after}"
             );
         }
         assert!(!report.dry_run);
