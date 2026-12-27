@@ -312,17 +312,32 @@ fn id(hex: &CommitIdHex) -> CommitId {
 
 // 1
 #[tokio::test]
-async fn writes_are_tagged() {
-    for backend in REPO_GC_BACKENDS {
-        writes_are_tagged_on(backend).await;
+async fn writes_are_tagged_before_gc() {
+    for backend in TestBackend::ALL {
+        let _ = writes_are_tagged_fixture(backend).await;
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one fixture through every tag, GC rewrite included"
-)]
-async fn writes_are_tagged_on(backend: TestBackend) {
+#[tokio::test]
+async fn writes_are_tagged() {
+    for backend in REPO_GC_BACKENDS {
+        let (mut fx, cut) = writes_are_tagged_fixture(backend).await;
+        let before = fx.op();
+        fx.repo.gc(cut).await.unwrap();
+        assert_ne!(fx.op(), before, "GC rewrote the log");
+        let entries = fx.repo.op_log(50).await.unwrap();
+        let undo = entries
+            .iter()
+            .find(|entry| entry.attributes.get(ATTR_KIND).map(String::as_str) == Some("undo"))
+            .expect("the undo survives GC");
+        assert_eq!(
+            undo.attributes.get(ATTR_AGENT).map(String::as_str),
+            Some("tester")
+        );
+    }
+}
+
+async fn writes_are_tagged_fixture(backend: TestBackend) -> (Fixture, SystemTime) {
     let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
@@ -422,19 +437,7 @@ async fn writes_are_tagged_on(backend: TestBackend) {
     let external = new_commit_op(&mut fx, &OpMeta::new(OpKind::External, "outside")).await;
     assert!(oplog::entry(&external).attributes.is_empty());
 
-    // GC rewrites the log and keeps the attributes.
-    let before = fx.op();
-    fx.repo.gc(cut).await.unwrap();
-    assert_ne!(fx.op(), before, "GC rewrote the log");
-    let entries = fx.repo.op_log(50).await.unwrap();
-    let undo = entries
-        .iter()
-        .find(|entry| entry.attributes.get(ATTR_KIND).map(String::as_str) == Some("undo"))
-        .expect("the undo survives GC");
-    assert_eq!(
-        undo.attributes.get(ATTR_AGENT).map(String::as_str),
-        Some("tester")
-    );
+    (fx, cut)
 }
 
 /// One operation recorded with `meta`: a describe of a fresh commit, so
@@ -2252,13 +2255,34 @@ async fn revert_keeps_git_refs() {
 // across a rewrite, and not one on a side branch; `find_transitions`
 // finds the operation by transition id.
 #[tokio::test]
-async fn record_transitions() {
-    for backend in REPO_GC_BACKENDS {
-        record_transitions_on(backend).await;
+async fn record_transitions_before_gc() {
+    for backend in TestBackend::ALL {
+        let _ = record_transitions_fixture(backend).await;
     }
 }
 
-async fn record_transitions_on(backend: TestBackend) {
+#[tokio::test]
+async fn record_transitions() {
+    for backend in REPO_GC_BACKENDS {
+        let (mut fx, record, meta) = record_transitions_fixture(backend).await;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let cut = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let later = fx.repo.record_transitions(&meta).await.unwrap();
+        let outcome = fx.repo.gc(cut).await.unwrap();
+        assert!(outcome.operations_abandoned > 0);
+        assert!(outcome.rewritten.iter().any(|(old, _)| *old == later));
+        assert_ne!(fx.op(), later);
+        assert_eq!(
+            reef_lib::jj::lifecycle::transitions_of(&fx.attributes()),
+            vec![record]
+        );
+    }
+}
+
+async fn record_transitions_fixture(
+    backend: TestBackend,
+) -> (Fixture, reef_lib::jj::lifecycle::TransitionRecord, OpMeta) {
     use reef_lib::jj::lifecycle::{
         self, LifecycleState, TransitionCause, TransitionRecord, on_trunk,
     };
@@ -2352,16 +2376,7 @@ async fn record_transitions_on(backend: TestBackend) {
     assert!(lifecycle::local_bookmark_exists(&fx.head(), "main"));
     assert!(!lifecycle::local_bookmark_exists(&fx.head(), "nosuch"));
 
-    // GC keeps the attribute on the kept copy of a newer operation.
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let cut = SystemTime::now();
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let later = fx.repo.record_transitions(&meta).await.unwrap();
-    let outcome = fx.repo.gc(cut).await.unwrap();
-    assert!(outcome.operations_abandoned > 0);
-    assert!(outcome.rewritten.iter().any(|(old, _)| *old == later));
-    assert_ne!(fx.op(), later);
-    assert_eq!(lifecycle::transitions_of(&fx.attributes()), vec![record]);
+    (fx, record, meta)
 }
 
 fn hex_change(commit: &Commit) -> reef_lib::jj::ChangeIdHex {
