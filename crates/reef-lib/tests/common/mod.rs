@@ -20,6 +20,14 @@ pub(crate) enum TestBackend {
     Reef,
 }
 
+/// The backends `Repo::gc` tests run on in R4.03 PR 6. The Reef backend joins
+/// in R4.03 PR 7 (Backend::gc), when `GcError::NotGitBackend` goes.
+#[allow(
+    clippy::doc_markdown,
+    reason = "the named deferral label names Backend::gc verbatim"
+)]
+pub(crate) const REPO_GC_BACKENDS: [TestBackend; 1] = [TestBackend::Git];
+
 impl TestBackend {
     /// Both backends, git first.
     pub(crate) const ALL: [TestBackend; 2] = [TestBackend::Git, TestBackend::Reef];

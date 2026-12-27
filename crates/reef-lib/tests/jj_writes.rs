@@ -34,7 +34,7 @@ use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, Repo, StartPoint
 use tempfile::TempDir;
 
 mod common;
-use common::TestBackend;
+use common::{REPO_GC_BACKENDS, TestBackend};
 
 const EMAIL: &str = "reef-test@example.com";
 
@@ -313,7 +313,17 @@ fn id(hex: &CommitIdHex) -> CommitId {
 // 1
 #[tokio::test]
 async fn writes_are_tagged() {
-    let mut fx = Fixture::new(TestBackend::Git).await;
+    for backend in REPO_GC_BACKENDS {
+        writes_are_tagged_on(backend).await;
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture through every tag, GC rewrite included"
+)]
+async fn writes_are_tagged_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let other = new_commit(&mut tx, &[], &[("b", "1")], "other").await;
@@ -2243,11 +2253,17 @@ async fn revert_keeps_git_refs() {
 // finds the operation by transition id.
 #[tokio::test]
 async fn record_transitions() {
+    for backend in REPO_GC_BACKENDS {
+        record_transitions_on(backend).await;
+    }
+}
+
+async fn record_transitions_on(backend: TestBackend) {
     use reef_lib::jj::lifecycle::{
         self, LifecycleState, TransitionCause, TransitionRecord, on_trunk,
     };
 
-    let mut fx = Fixture::new(TestBackend::Git).await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let landed = new_commit(&mut tx, &[&base], &[("a", "2")], "landed").await;

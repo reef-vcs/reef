@@ -341,7 +341,13 @@ async fn revisions_are_exactly_one_on(backend: TestBackend) {
 // 3
 #[tokio::test]
 async fn aliases() {
-    let mut fx = Fixture::new(TestBackend::Git).await;
+    for backend in TestBackend::ALL {
+        aliases_on(backend).await;
+    }
+}
+
+async fn aliases_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let main = new_commit(&mut tx, &[], "main").await;
     let master = new_commit(&mut tx, &[], "master").await;
@@ -402,6 +408,42 @@ async fn aliases() {
         (hex(&master), "master")
     );
 
+    // No candidate at all: trunk() is root().
+    let mut tx = fx.tx();
+    for name in ["main", "master", "develop"] {
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new(name), RefTarget::absent());
+    }
+    tx.repo_mut().set_remote_bookmark(
+        RefName::new("main").to_remote_symbol(RemoteName::new("origin")),
+        RemoteRef::absent(),
+    );
+    fx.commit(tx, "no trunk").await;
+    assert_eq!(revset::trunk(&fx.head()), None);
+    assert_eq!(
+        fx.resolve("trunk()").await.unwrap().as_str(),
+        fx.head().store().root_commit_id().hex()
+    );
+}
+
+// 3b. The origin/HEAD precedence is git-only: trunk() reads origin's HEAD from
+// git's refs, and a Reef-backend repository has no git object store (ADR 0128).
+#[tokio::test]
+async fn aliases_follow_origin_head() {
+    let mut fx = Fixture::new(TestBackend::Git).await;
+    let mut tx = fx.tx();
+    let main = new_commit(&mut tx, &[], "main").await;
+    let master = new_commit(&mut tx, &[], "master").await;
+    let develop = new_commit(&mut tx, &[], "develop").await;
+    bookmark(&mut tx, "main", &main);
+    bookmark(&mut tx, "master", &master);
+    remote_bookmark(&mut tx, "main", "origin", &develop);
+    fx.commit(tx, "setup").await;
+    let mut tx = fx.tx();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::absent());
+    fx.commit(tx, "drop main").await;
+
     // origin's HEAD naming `develop`, and a local `develop`: it beats `master`.
     let output = std::process::Command::new("git")
         .arg("--git-dir")
@@ -435,23 +477,6 @@ async fn aliases() {
     );
     fx.commit(tx, "conflict main").await;
     assert_eq!(revset::trunk(&fx.head()).unwrap().bookmark, "develop");
-
-    // No candidate at all: trunk() is root().
-    let mut tx = fx.tx();
-    for name in ["main", "master", "develop"] {
-        tx.repo_mut()
-            .set_local_bookmark_target(RefName::new(name), RefTarget::absent());
-    }
-    tx.repo_mut().set_remote_bookmark(
-        RefName::new("main").to_remote_symbol(RemoteName::new("origin")),
-        RemoteRef::absent(),
-    );
-    fx.commit(tx, "no trunk").await;
-    assert_eq!(revset::trunk(&fx.head()), None);
-    assert_eq!(
-        fx.resolve("trunk()").await.unwrap().as_str(),
-        fx.head().store().root_commit_id().hex()
-    );
 }
 
 // 4
