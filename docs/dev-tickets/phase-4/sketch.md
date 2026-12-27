@@ -1,6 +1,6 @@
-# Sketch: R4.01 store protocol and R4.03 Reef object backend
+# Sketch: R4.01 store protocol, R4.03 Reef object backend and R4.02 store server
 
-The Rust crates, modules and signatures of [ADR 0127](../../adr/0127-store-protocol.md) and [ADR 0128](../../adr/0128-reef-object-backend.md), which the [R4.01](R4.01-store-protocol.md) and [R4.03](R4.03-reef-object-backend.md) briefs build on. Signatures are the contract; bodies are not shown. "0127" and "0128" are those ADRs. The order of pull requests and each one's tests are in the [README](README.md#the-order-the-foundation-lands-in) and the briefs, not here; where a brief and this sketch disagree, the brief wins and this file is fixed in the same PR.
+The Rust crates, modules and signatures of [ADR 0127](../../adr/0127-store-protocol.md) and [ADR 0128](../../adr/0128-reef-object-backend.md), which the [R4.01](R4.01-store-protocol.md) and [R4.03](R4.03-reef-object-backend.md) briefs build on. Signatures are the contract; bodies are not shown. "0127" and "0128" are those ADRs. The order of pull requests and each one's tests are in the [README](README.md#the-order-the-foundation-lands-in) and the briefs, not here; where a brief and this sketch disagree, the brief wins and this file is fixed in the same PR. The server's crates, for [ADR 0129](../../adr/0129-store-server.md) and the [R4.02](R4.02-store-server.md) brief, are in their own section, [R4.02 store server](#r402-store-server), at the end.
 
 ## Crates
 
@@ -17,7 +17,7 @@ The Rust crates, modules and signatures of [ADR 0127](../../adr/0127-store-proto
 | `reef-store-testing` | yes, `publish = false` | `MemoryStore` (every `reef.store.v1` RPC in memory, over TLS on loopback) and `conformance` (`run`, `Report`, `Control`) | `reef-api`, `reef-objects`, `reef-evidence`, `tokio`, `tonic`, `rustls`, `rcgen` | jj-lib, `reef-lib`, `reef-daemon` |
 | `reef-testing` | no | unchanged: it depends on no Reef crate ([0007](../../adr/0007-crate-layout.md); `crate_graph`'s `reef_testing_has_no_non_dev_reef_dependency`) | | every Reef crate |
 
-`reef-sync` has no jj-lib so R4.02's server can use it as the client of an upstream store (R4.12). The server's auth seam is in `reef-api`, so a server that is not a client takes neither `reef-pack`, `rusqlite` nor `zstd` for two traits. `reef_lib::jj` stays the only place that names jj-lib types ([0008](../../adr/0008-jj-lib-embedding-findings.md)). The `crate_graph` test gains the "must not link" column, each new crate in `MEMBERS`, and the new edges of `reef-lib` and `reef-executor`.
+`reef-sync` has no jj-lib so R4.02's server can use it as the client of an upstream store (R4.12). The server's auth seam is in `reef-api`, so a server that is not a client takes neither `reef-pack`, `rusqlite` nor `zstd` for two traits. `reef_lib::jj` stays the only place that names jj-lib types ([0008](../../adr/0008-jj-lib-embedding-findings.md)). The `crate_graph` test gains the "must not link" column, each new crate in `MEMBERS`, and the new edges of `reef-lib` and `reef-executor`. R4.02 adds `reef-store-core` and `reef-store`, and moves `MemoryStore`'s storage-free rules into `reef-store-core`, so `reef-store-testing` gains that edge ([R4.02 store server](#r402-store-server)).
 
 ## `reef-objects`
 
@@ -393,11 +393,564 @@ The migration's DDL is 0128 decision 12's (`store_remotes`, `evidence.digest`, `
 | Migration progress | `jj::migrate`, then the daemon's step 5 | `.jj/reef-migration.json` (deleted when done); `reef.sqlite3` `meta` row `reef-migration/<repo id>` | `resume_migration` at start |
 | The kept git backend | `MigrateRepository`; deleted only by `--finish` | `.jj/repo.git-backend` | `--undo` |
 | Which `reef.sqlite3` columns hold ids | `db/idcolumns.rs` | source | migration, the schema test |
-| Shared refs, the store log, attestation sequences, epoch | the store (R4.02) | Postgres | `reef.store.v1` |
+| Shared refs, the store log, attestation sequences, epochs (one per repository, 0129 decision 8) | the store (R4.02) | Postgres, with the ledger of shown positions and the ownership fence in its bucket | `reef.store.v1` |
 | Objects, remote | the store | object storage | `ObjectService` |
 | Lifecycle of a change with a store ref | the store | its log attributes | mirrored into `lifecycle` by R4.07 |
 | Evidence and provenance envelopes, with witnesses | whoever signed; stored by daemon and store; this daemon's witness by `evidence::witness` when a row is added | `reef.sqlite3` (`attestation_witnesses`); the store | `AttestationService`; `witness_time` at each judgement |
 | Eviction state | R4.04 | a table it adds to `index.sqlite3` | not in R4.03 |
 | Landing request ids, 24 hours | the landing service, under a lock per (caller, request id) | `reef.sqlite3` `landing_requests` | `LandChange` |
 
-Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response `check_position` refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; only `on_store` rows are evicted, and after a partial walk only they are collected.
+Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response `check_position` refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; only `on_store` rows are evicted, and after a partial walk only they are collected. The store's own state and its owners are in [R4.02's table](#who-owns-each-piece-of-state).
+
+## R4.02 store server
+
+The crates, modules and signatures of [ADR 0129](../../adr/0129-store-server.md), which the [R4.02 brief](R4.02-store-server.md) builds on. "0129" is that ADR. Signatures are the contract; bodies and private helpers are not shown. `v1` is `reef_api::store::v1`, `Status` is `tonic::Status`, and `ObjectId` and `Kind` are `reef_objects`'s. The order of pull requests and each one's tests are in the brief.
+
+### Crates
+
+| Crate | New | Holds | May depend on | Must not link |
+| --- | --- | --- | --- | --- |
+| `reef-store-core` | yes, publishable | The protocol's storage-free rules: limits, names, errors, tokens, object verification and edge rules, `ClosureWalk`, `RefPlan`, fetch planners and framers, subscription checks, the attestation check and merge, `NotImplementedLayer` | `reef-api`, `reef-objects`, `reef-evidence` (`sigstore`), `tonic`, `prost`, `ring`, `tower`, `http` | `NOT_IN_STORE_CORE`: the jj crates, `reef-lib`, `reef-daemon`, `reef-pack`, `reef-broker`, `reef-client`, `rusqlite`, `gix`, `tokio-postgres`, `postgres-protocol`, `deadpool-postgres`, `prometheus-client`, `rustls`, `tokio-rustls`, `rcgen`, `quick-xml`; and `NO_TLS_BACKEND` |
+| `reef-store` | yes, publishable, binary `reef-store` | The server: Postgres, the bucket, the chained ledger, the ownership fence, the feed, the collector, keys, tokens, TLS and PROXY protocol, the ops listener, the CLI | `reef-api`, `reef-broker`, `reef-client` (logging), `reef-error`, `reef-evidence`, `reef-objects`, `reef-store-core`, `tokio-postgres`, `deadpool-postgres`, `prometheus-client`, `hyper`, `hyper-util` (`client-legacy`, `http1`), `tokio-rustls`, `quick-xml`, `rcgen`, `ring` | the jj crates, `reef-lib`, `reef-daemon`, `reef-pack`, `rusqlite`, `gix`, `reef-store-testing`, `reef-testing`; `NO_TLS_BACKEND`; any `publish = false` crate |
+| `reef-store-testing` | no | `MemoryStore` as an adapter over the core; `conformance`, plus `run_only` | adds `reef-store-core` | as today |
+
+`crate_graph.rs` changes:
+- `MEMBERS` goes from 17 to 19.
+- `crate_edges` gains the two new rows and `reef-store-testing`'s new edge.
+- `NOT_IN_STORE_CORE` and three new tests: `reef_store_core_links_no_storage_tls_or_jj`, which uses `assert_unreachable_but` with `reef-api`, `reef-error`, `reef-evidence` and `reef-objects` allowed; `reef_store_links_no_jj_or_daemon`; and `store_crates_reach_no_unpublished_crate`.
+- `tls_is_ring_only`'s roots gain both crates.
+
+The core's list names no crate that its `reef-api` edge already reaches (tonic, hyper, `hyper-util`, h2, axum, tower, tokio). Neither new crate is in `default-members` until PR 7, just as `reef-store-testing` is not.
+
+### `reef-store-core`
+
+```
+crates/reef-store-core/src/
+  lib.rs      limits.rs   names.rs   errors.rs   tokens.rs
+  objects.rs  closure.rs  refs.rs    fetch.rs    log.rs
+  attest.rs   grpc.rs
+```
+
+```rust
+// limits.rs: memory.rs:49-87, made pub. RETAIN_FLOOR_MS replaces RETAIN_MS.
+pub const MAX_OBJECT: usize = 16 << 20;        pub const MAX_PART: usize = 1 << 20;
+pub const MAX_BATCH_BYTES: usize = 3 << 20;    pub const MAX_BATCH_ENTRIES: usize = 4096;
+pub const MAX_CHECK_IDS: usize = 10_000;       pub const MAX_COMMIT_IDS: usize = 1024;
+pub const MAX_HAVE_IDS: usize = 16;            pub const MAX_ATTESTATIONS: usize = 50;
+pub const MAX_WITNESSES: usize = 16;           pub const MAX_RESPONSE_WITNESSES: usize = 4;
+pub const MAX_REF_UPDATES: usize = 1000;       pub const MAX_METADATA_ENTRIES: usize = 20;
+pub const MAX_DESCRIPTION_BYTES: usize = 1024; pub const MAX_AGENT_BYTES: usize = 256;
+pub const RETAIN_FLOOR_MS: i64 = 86_400_000;   pub const KEEPALIVE_MS: i64 = 15_000;
+pub const MAX_BEHIND: u64 = 10_000;            pub const PAGE_DEFAULT: usize = 100; pub const PAGE_MAX: usize = 1000;
+pub const FRAME_OPERATIONS: usize = 1000;      pub const FRAME_BYTES: usize = 1 << 20;
+
+// names.rs
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefKey { Bookmark(String), ChangeId(String) }   // Ord = the refs table's (kind, name COLLATE "C")
+impl RefKey {
+    pub fn label(&self) -> String;  pub fn wire(&self) -> v1::Ref;
+    pub fn from_wire(wire: &v1::Ref) -> Option<RefKey>;
+    pub fn kind(&self) -> i16;      pub fn name(&self) -> &str;     // 1 bookmark, 2 change id
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RepoId(pub u64);                                        // Display/FromStr: 16 lowercase hex
+impl RepoId { pub fn as_i64(self) -> i64; pub fn from_i64(v: i64) -> RepoId; }
+pub enum RepositoryRef<'a> { Id(RepoId), Name(&'a str) }           // an id first, then a name (memory.rs:296)
+pub fn repository_ref(text: &str) -> RepositoryRef<'_>;
+pub fn is_repository_name(name: &str) -> bool;  pub fn is_bookmark_ref(name: &str) -> bool;
+pub fn is_lower_hex(text: &str, len: usize) -> bool;  pub fn parse_object_id(hex: &str) -> Option<ObjectId>;
+pub fn parse_change_id(hex: &str) -> Option<[u8; 16]>;  pub fn visible_agent(agent: &str) -> bool;
+pub fn hash_hex(bytes: &[u8]) -> String;                           // ring SHA-256, memory.rs:892
+
+// errors.rs: memory.rs:935-1010 and the per-module builders, in one place.
+pub fn failure(code: tonic::Code, kind: reef_api::v1::ErrorKind, reason: &str, message: impl Into<String>,
+               metadata: BTreeMap<String, String>) -> Status;
+pub fn repository_not_found(reference: &str) -> Status;
+pub fn invalid_argument(reason: &str, message: impl Into<String>, metadata: BTreeMap<String, String>) -> Status;
+pub fn conflict(reason: &str, message: impl Into<String>, metadata: BTreeMap<String, String>) -> Status;
+pub fn ref_moved(moved: &[(RefKey, String)]) -> Status;              // the first 20, and moved_count
+pub fn objects_missing(missing: &[ObjectId], invalid: &[ObjectId]) -> Status;
+pub fn store_restored(epoch: u64) -> Status;  pub fn too_far_behind(head: u64) -> Status;
+pub enum Bound { Connection, Token, Replica }
+pub fn too_many_subscriptions(limit: usize, bound: Bound) -> Status;   // UNAVAILABLE; metadata limit and bound, 0129 decision 9
+pub fn unavailable_cause(cause: &str, retry_after_ms: u64) -> Status;  // metadata cause: not_owner, repository_blocked
+pub fn exhausted(limit: &str, retry_after_ms: u64) -> Status;       // RESOURCE_EXHAUSTED, empty reason
+pub fn unavailable(retry_after_ms: u64) -> Status;
+
+// tokens.rs: one opaque format for page and resume tokens.
+#[derive(Clone, Copy, PartialEq, Eq)] pub struct Fingerprint(u64);
+pub fn fingerprint(parts: &[&[u8]]) -> Fingerprint;                 // memory.rs:905
+pub enum Cursor { Sent(u64), AfterSequence(u64), AfterRef(RefKey) }
+pub fn make(fp: Fingerprint, cursor: &Cursor) -> String;
+pub fn parse(token: &str, fp: Fingerprint) -> Option<Cursor>;       // None: INVALID_PAGE_TOKEN or INVALID_RESUME_TOKEN
+pub fn page_size(page_size: i32) -> Result<usize, Status>;
+
+// objects.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts { pub kind: Kind, pub content_size: Option<u64>, pub level: Option<u8> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expect { Commit, Tree, Symlink, File { size: u64 }, Chunk { parent_level: u8, last: bool, size: u64 } }
+#[derive(Clone, Copy, Debug)] pub struct Edge { pub id: ObjectId, pub expect: Expect }
+pub fn satisfies(expect: Expect, facts: &Facts) -> bool;           // 0127 decision 7; memory/objects.rs:129-260's checks
+#[derive(Clone, Debug)]
+pub struct Verified {
+    pub id: ObjectId, pub encoding: Arc<[u8]>, pub facts: Facts,
+    pub edges: Vec<Edge>,                 // references() without ROOT_COMMIT and EMPTY_TREE
+    pub parent_count: u16, pub change_id: Option<[u8; 16]>,
+}
+pub fn verify(encoding: &[u8]) -> Result<Verified, reef_objects::FormatError>;   // ObjectId::of, then decode
+pub struct ValidPart { pub id: ObjectId, pub size: u64, pub offset: u64, pub data: Vec<u8> }
+pub struct ValidPut { pub repository: String, pub wholes: Vec<Verified>, pub parts: Vec<ValidPart> }
+pub fn validate_put(request: v1::PutObjectsRequest) -> Result<ValidPut, Status>;  // memory/objects.rs:476-559
+pub fn validate_check(request: &v1::CheckObjectsRequest) -> Result<Vec<ObjectId>, Status>;
+pub struct Partial { pub size: u64, pub received: u64 }
+pub enum PartStep { Probe { received: u64 }, Ignore { received: u64 }, Append { received: u64 }, Complete }
+pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartStep, Status>;  // apply_part's rules
+pub fn verify_assembled(id: ObjectId, bytes: &[u8]) -> Result<Verified, Status>;   // OBJECT_INVALID with `id`
+pub struct Known { pub facts: Facts, pub complete: bool }
+pub fn batch_complete(new: &[Verified], known: &HashMap<ObjectId, Known>) -> Vec<bool>;  // children first
+pub fn edge_ids(edges: &[Edge]) -> Vec<u8>;  pub fn parse_edge_ids(bytes: &[u8]) -> Vec<ObjectId>; // the `edges` column
+
+// closure.rs: sans-IO. MemoryStore answers from its map; the server from SQL and the bucket, with no transaction open.
+pub struct Node { pub facts: Facts, pub complete: bool, pub edges: Option<Vec<Edge>> } // edges: Some when !complete
+pub struct ClosureWalk { /* frontier, visited, missing, invalid, budget */ }
+pub struct WalkOutcome { pub missing: Vec<ObjectId>, pub invalid: Vec<ObjectId>,
+                         pub newly_complete: Vec<ObjectId>, pub exhausted: bool }
+impl ClosureWalk {
+    pub fn new(roots: &[ObjectId], budget: Option<usize>) -> ClosureWalk;
+    pub fn wants(&mut self) -> Option<Vec<ObjectId>>;               // the next round's ids; None: done
+    pub fn feed(&mut self, id: ObjectId, node: Option<Node>);       // None: not stored
+    pub fn finish(self) -> WalkOutcome;                             // clean: newly_complete is every visited incomplete object
+}
+/// Children-first order of a closure's unanchored part, for 0129 decision 6's batches.
+pub struct AnchorWalk { /* stack, seen, post-order */ }
+impl AnchorWalk {
+    pub fn new(targets: &[ObjectId]) -> AnchorWalk;
+    pub fn wants(&mut self) -> Option<Vec<ObjectId>>;               // ids whose (anchored, edges) it needs next
+    pub fn feed(&mut self, id: ObjectId, anchored: bool, edges: &[ObjectId]);
+    pub fn finish(self) -> Vec<ObjectId>;                           // post-order: every id after all of its children
+}
+
+// refs.rs: memory/refs.rs:146-411, in its order.
+pub struct ValidUpdate { pub key: RefKey, pub expected: Option<ObjectId>, pub new: Option<ObjectId>, pub visibility: v1::Visibility }
+pub struct ValidUpdates { pub repository: String, pub updates: Vec<ValidUpdate>, pub description: String, pub agent: String }
+pub fn validate_update_refs(request: v1::UpdateRefsRequest) -> Result<ValidUpdates, Status>;
+#[derive(Clone, Debug)]
+pub struct RefRow { pub commit: ObjectId, pub visibility: v1::Visibility, pub owner_token_id: String,
+                    pub owner_identity_id: String, pub updated_sequence: u64 }
+pub enum Planned { AlreadyApplied, Plan(RefPlan) }                  // step 1: the answer has operation None
+pub struct RefPlan { /* updates, current, holds */ }
+pub struct CommitFacts { pub complete: bool, pub is_commit: bool, pub change_id: Option<[u8; 16]>,
+                         pub walk: Option<WalkOutcome> }           // walk: phase 2's, for OBJECTS_MISSING's lists
+impl RefPlan {
+    pub fn new(updates: ValidUpdates, current: BTreeMap<RefKey, RefRow>) -> Result<Planned, Status>; // steps 1, 2
+    pub fn new_commits(&self) -> Vec<ObjectId>;
+    pub fn check_objects(self, facts: &BTreeMap<ObjectId, CommitFacts>) -> Result<RefPlan, Status>;  // steps 3, 4
+    pub fn moved_bookmarks(&self) -> Vec<String>;
+    pub fn apply(self, protected: &BTreeSet<String>, caller: &Caller, at: Recorded) -> Result<Applied, Status>; // 5, 6
+}
+pub struct Recorded { pub repo: RepoId, pub epoch: u64, pub sequence: u64, pub now_ms: i64 }
+pub enum RefWrite { Upsert(RefKey, RefRow), Delete(RefKey) }
+pub struct Applied { pub operation: v1::StoreOperation, pub writes: Vec<RefWrite>, pub targets: Vec<ObjectId> }
+
+// fetch.rs: memory/fetch.rs:133-604 as sans-IO walkers.
+pub struct ValidFetchObjects { pub repository: String, pub ids: Vec<ObjectId>, pub closure: v1::Closure,
+                               pub prefixes: Vec<String>, pub haves: Vec<ObjectId>, pub resume: Option<u64> }
+pub fn validate_fetch_objects(request: &v1::FetchObjectsRequest) -> Result<ValidFetchObjects, Status>;
+pub fn validate_fetch_commits(request: &v1::FetchCommitsRequest) -> Result<ValidFetchCommits, Status>;
+pub enum Emit { Object(ObjectId), Missing(ObjectId) }
+pub struct TreeWalker { /* DFS stack, have trees by path */ }
+impl TreeWalker {
+    pub fn new(request: &ValidFetchObjects) -> TreeWalker;
+    pub fn wants(&mut self) -> Vec<ObjectId>;                        // trees (and have trees) it must decode next
+    pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>);
+    pub fn next(&mut self) -> Option<Emit>;                          // DFS pre-order, entries in tree order
+}
+pub struct CommitPlanner { /* wants, haves, parents, generations */ }
+impl CommitPlanner {
+    pub fn new(request: &ValidFetchCommits) -> CommitPlanner;
+    pub fn wants(&mut self) -> Option<Vec<ObjectId>>;
+    pub fn feed(&mut self, id: ObjectId, commit: Option<(Vec<ObjectId>, Option<u64>)>); // parents, stored generation
+    pub fn finish(self) -> CommitPlan;                               // ordered by (generation, id)
+}
+pub struct CommitPlan { pub order: Vec<ObjectId>, pub missing: Vec<ObjectId>, pub unknown_haves: Vec<ObjectId> }
+pub struct ObjectFramer { /* budget, the frame_bytes knob */ }
+impl ObjectFramer {
+    pub fn new(frame_bytes: usize) -> ObjectFramer;
+    pub fn push(&mut self, encoding: Arc<[u8]>, complete: bool) -> Vec<Frame>;  // whole objects, or one object's parts
+    pub fn missing(&mut self, id: ObjectId);  pub fn finish(self) -> Vec<Frame>;
+}
+
+// log.rs
+pub fn op_chain(previous: &[u8; 32], op_without_id: &v1::StoreOperation) -> [u8; 32];  // blake3(previous ‖ encoding); id = hex
+pub const CHAIN_START: [u8; 32] = [0; 32];
+pub fn op_matches(op: &v1::StoreOperation, change_ids: &[String], bookmarks: &[String]) -> bool;
+pub fn op_weight(op: &v1::StoreOperation) -> usize;
+pub struct Start { pub cursor: u64, pub epoch: u64 }
+/// The checks before admission, in memory/log.rs:231-275's order; admission itself is the caller's.
+pub fn subscribe_start(request: &v1::SubscribeStoreOperationsRequest, epoch: u64, head: u64) -> Result<Start, Status>;
+pub fn check_live(subscribed_epoch: u64, read_epoch: u64, head: u64, cursor: u64) -> Result<(), Status>;  // read_epoch: read with the rows
+pub struct LogFramer { /* filters, live, ops, bytes */ }
+impl LogFramer {
+    pub fn new(change_ids: Vec<String>, bookmarks: Vec<String>, live: bool) -> LogFramer;
+    pub fn push(&mut self, op: Arc<v1::StoreOperation>) -> Option<v1::SubscribeStoreOperationsResponse>;
+    pub fn flush(&mut self, head: u64, attestation_sequence: u64, epoch: u64) -> Option<v1::SubscribeStoreOperationsResponse>;
+}
+
+// attest.rs: memory/attest.rs:24-266.
+pub struct CheckedWitness { pub key_id: String, pub envelope: Vec<u8>, pub public_key: Vec<u8> }
+pub struct Checked { pub id: String, pub canonical: Vec<u8>, pub public_key: Vec<u8>, pub certificate: Vec<u8>,
+                     pub issuer_public_key: Vec<u8>, pub witnesses: Vec<CheckedWitness>,
+                     pub subject_key: String, pub subject_hex: String, pub predicate_type: String }
+pub fn validate_put(request: &v1::PutAttestationsRequest, root: &TrustedRoot) -> Result<Vec<Checked>, Status>;
+pub struct Existing { pub key_ids: Vec<String>, pub change_ids: BTreeSet<String> }
+pub struct Merge { pub witnesses: Vec<CheckedWitness>, pub change_ids: Vec<String>, pub new_sequence: bool }
+pub fn merge(index: usize, existing: Option<&Existing>, checked: &Checked, change_ids: &[String]) -> Result<Merge, Status>;
+pub fn att_chain(previous: &[u8; 32], attestation_id: &str, witness_key_ids: &[String]) -> [u8; 32];
+pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Vec<v1::Witness>; // preferred, then earliest
+pub fn validate_list(request: &v1::ListAttestationsRequest) -> Result<ListFilter, Status>;
+
+// grpc.rs
+pub struct NotImplementedLayer;    // a bare UNIMPLEMENTED on a declared reef.api.v1 path gains reason NOT_IMPLEMENTED
+```
+
+### `reef-store`
+
+```
+crates/reef-store/
+  Cargo.toml                       testing = []; dev-dependencies (path only): reef-store (testing), reef-store-testing
+  src/main.rs                      clap: serve, migrate, init, token, key, retention, quota, restore-finish, repo-reset, blocks, sweep-unknown, bucket audit, pin, health
+  src/lib.rs                       Server, ServerHandle, Seams, StartError
+  src/config.rs                    Config and its sections; KEYS
+  src/clock.rs                     Clock, SystemClock, boot_now (suspend-counting)
+  src/telemetry.rs                 fields
+  src/metrics.rs                   Metrics (one prometheus-client Registry), MetricsLayer
+  src/ops.rs                       the ops listener: /healthz, /readyz, /metrics; the loopback rule
+  src/tls.rs                       ServerTls: files or the sealed generated identity
+  src/proxy.rs                     PROXY protocol v2 parser (trusted_proxies)
+  src/listener.rs                  accept loop, connection caps, handshakes, the 30 s unauthenticated close, PeerGuardLayer
+  src/limits.rs                    LimitsLayer: TokenLimits, RepoLimits, SubscriptionShares
+  src/streams.rs                   StreamRegistry: open streams by token, for revocation
+  src/auth.rs                      TokenAuthenticator, TokenCache
+  src/keys.rs                      Keks, seal and open, KeyCache, Signer
+  src/store.rs                     Store: the internal API handlers and later followers call; ObjectReader
+  src/anchor.rs                    Anchorer: bottom-up batches (0129 decision 6)
+  src/ledger.rs                    Ledger: the conditional ensure, coalescing, blocks, the tidy (decision 8, G1)
+  src/owner.rs                     Ownership: the fence record, the heartbeat, owner-valid, restore_finish, epoch::raise, bucket_audit (G2, G3)
+  src/service/{repository,objects,refs,log,attestations}.rs   tonic impls over Store
+  src/subscribe/{feed,reader}.rs   LogFeed (LISTEN, polls, the broker's producer), the reader task
+  src/gc.rs                        Collector, the scheduler, Mark, the batches, the owner-only passes
+  src/bucket/{mod,s3,sigv4}.rs     Bucket, Key, S3Bucket, SigV4
+  src/bucket/{fs,fault}.rs         FsBucket, FaultBucket (feature `testing`)
+  src/db/{mod,pgtls,migrate,meta,repos,objects,usage,refs,log,ledger,attest,tokens,keys,gc}.rs
+  src/db/migrations/0001_store.sql
+  src/testing.rs                   ManualClock, Knobs, Hooks (feature `testing`; names no crate)
+  tests/support/{mod,control}.rs   TestServices, TestStore, ControlBridge (impl Control)
+  tests/{cli,repository,listener,objects,refs,ledger,subscribe,attest,gc,continuity,differential,conformance,image,ops,shutdown}.rs
+```
+
+```rust
+// lib.rs
+pub struct Seams {
+    pub clock: Arc<dyn Clock>,
+    pub authenticator: Option<Arc<dyn Authenticator>>,   // None: TokenAuthenticator over the tokens table
+    pub authorizer: Arc<dyn Authorizer>,                  // ScopeAuthorizer until R4.09
+    pub bucket: Option<Arc<dyn Bucket>>,                  // None: S3Bucket from the config; tests pass FsBucket or FaultBucket
+    #[cfg(feature = "testing")] pub knobs: Arc<testing::Knobs>,
+}
+pub struct Server;
+impl Server { pub async fn start(config: Config, seams: Seams) -> Result<ServerHandle, StartError>; }
+pub struct ServerHandle { /* join handles, CancellationToken */ }
+impl ServerHandle {
+    pub fn api_addr(&self) -> SocketAddr;  pub fn ops_addr(&self) -> SocketAddr;  pub fn pin(&self) -> &str;
+    pub fn store(&self) -> &Store;          pub async fn shutdown(self);
+}
+#[derive(Debug, thiserror::Error)]
+pub enum StartError { Config(String), MissingKek(PathBuf), OtherStore { found: String }, NoConditionalWrites, Tls(String),   // exit 2 (no fallback mode)
+                      DatabaseTooNew { found: u32, known: u32 }, MigrationEdited(u32),
+                      Database(String), Bucket(String), Bind(String) }                                // exit 1
+
+// clock.rs
+pub trait Clock: Send + Sync + 'static {
+    fn now_ms(&self) -> i64;
+    fn changed(&self) -> tokio::sync::watch::Receiver<u64>;   // bumped by ManualClock::advance; never by SystemClock
+}
+pub async fn sleep_until(clock: &dyn Clock, at_ms: i64);      // a timer, re-armed on every change
+/// Suspend-counting monotonic time for the fence's durations (0129 decision 8): Linux
+/// `libc::clock_gettime(libc::CLOCK_BOOTTIME, ..)`, macOS `libc::clock_gettime(libc::CLOCK_MONOTONIC, ..)`.
+/// One `#[allow(unsafe_code)]` block. Never `std::time::Instant`, which does not count suspend on Linux.
+pub fn boot_now() -> Duration;
+
+// store.rs: the only path from a handler to state. It owns nothing itself.
+pub struct Store { inner: Arc<Inner> }
+struct Inner { db: Metadata, bucket: Arc<dyn Bucket>, ledger: Ledger, owner: Ownership,
+               broker: Arc<Broker<RepoId, u64, OpItem>>, heads: Arc<Heads>, keys: Arc<KeyCache>, streams: Arc<StreamRegistry>,
+               clock: Arc<dyn Clock>, authorizer: Arc<dyn Authorizer>, limits: Limits, metrics: Metrics,
+               trusted_root: Arc<TrustedRoot> }
+impl Store {
+    pub async fn store_info(&self) -> Result<v1::GetStoreInfoResponse, Status>;
+    pub async fn create_repository(&self, caller: &Caller, r: v1::CreateRepositoryRequest) -> Result<v1::CreateRepositoryResponse, Status>;
+    pub async fn check_objects(&self, caller: &Caller, r: v1::CheckObjectsRequest) -> Result<v1::CheckObjectsResponse, Status>;
+    pub async fn put_objects(&self, caller: &Caller, r: v1::PutObjectsRequest) -> Result<v1::PutObjectsResponse, Status>;
+    pub fn fetch_objects(&self, caller: &Caller, r: v1::FetchObjectsRequest) -> BoxStream<'static, Result<v1::FetchObjectsResponse, Status>>;
+    pub fn fetch_commits(&self, caller: &Caller, r: v1::FetchCommitsRequest) -> BoxStream<'static, Result<v1::FetchCommitsResponse, Status>>;
+    pub async fn update_refs(&self, caller: &Caller, r: v1::UpdateRefsRequest) -> Result<v1::UpdateRefsResponse, Status>;
+    pub async fn subscribe(&self, caller: &Caller, conn: ConnId, r: v1::SubscribeStoreOperationsRequest)
+        -> Result<BoxStream<'static, Result<v1::SubscribeStoreOperationsResponse, Status>>, Status>;
+    pub async fn put_attestations(&self, caller: &Caller, r: v1::PutAttestationsRequest) -> Result<v1::PutAttestationsResponse, Status>;
+    // and get_repository, list_refs, list_store_operations, list_attestations
+}
+pub struct ObjectReader { /* Store */ }       // verified reads by id, for R4.11's ObjectSource
+impl ObjectReader { pub async fn read(&self, repo: RepoId, ids: &[ObjectId]) -> Result<Vec<(ObjectId, Option<Arc<[u8]>>)>, Status>; }
+pub struct OpItem { pub epoch: u64, pub op: Arc<v1::StoreOperation>, pub weight: usize }   // impl reef_broker::Item
+
+// db/mod.rs: owns every SQL statement. Multi-row statements take their ids sorted.
+pub struct Metadata { pool: deadpool_postgres::Pool, config: DatabaseConfig }
+pub struct Tx<'a> { /* deadpool Transaction, and the repository it fenced */ }
+pub enum Fence { Shared, Exclusive { lock_timeout: Duration } }
+impl Metadata {
+    pub async fn connect(config: &DatabaseConfig) -> Result<Metadata, DbError>;  // session timeouts, synchronous_commit = on
+    pub async fn migrate(&self) -> Result<u32, MigrateError>;
+    pub async fn fenced(&self, repo: RepoId, fence: Fence) -> Result<Tx<'_>, Status>;  // BEGIN; the fence
+    pub async fn snapshot_read(&self) -> Result<Tx<'_>, Status>;  // BEGIN REPEATABLE READ, READ ONLY: the collector's mark
+    pub async fn session(&self) -> Result<tokio_postgres::Client, DbError>;  // a dedicated session: the feed's LISTEN, the check's lock 3
+}
+pub const MIGRATIONS: &[(&str, &str)] = &[("0001_store", include_str!("migrations/0001_store.sql"))];
+pub const MIGRATION_DIGESTS: &[&str] = &["<blake3 hex>"];
+pub fn status_of(e: &tokio_postgres::Error) -> Status;   // 40P01, 40001, 55P03: UNAVAILABLE retry_after_ms 100
+// db/meta.rs
+/// A call's first statement: the block, the owner generation, the epoch, and the repository's heads, chains and ledger marks.
+pub struct Snapshot { pub blocked: bool, pub owner_generation: u64, pub repo_epoch: u64,
+                      pub head: (u64, [u8; 32]), pub attestation_head: (u64, [u8; 32]),
+                      pub marks: (ledger::Mark, ledger::Mark), pub chains_at_marks: (Option<[u8; 32]>, Option<[u8; 32]>) }
+pub async fn snapshot(conn: &impl GenericClient, repo: RepoId) -> Result<Snapshot, Status>;
+// db/log.rs
+pub struct Locked { pub head: u64, pub chain: [u8; 32], pub owner_generation: u64 }
+pub async fn lock_log(tx: &Tx<'_>, repo: RepoId) -> Result<Locked, Status>;          // FOR UPDATE; head, chain, generation
+pub async fn append(tx: &Tx<'_>, repo: RepoId, locked: &Locked, ops: Vec<v1::StoreOperation>) -> Result<(u64, [u8; 32]), Status>; // chained rows and head; no NOTIFY
+// db/objects.rs
+pub struct Extended { pub id: ObjectId, pub complete: bool, pub resurrected: bool }
+pub async fn extend(tx: &Tx<'_>, repo: RepoId, ids: &[ObjectId], until_ms: i64, now_ms: i64, margin_ms: i64)
+    -> Result<Vec<Extended>, Status>;                     // the WITH prev … FOR UPDATE CTE; writes gc_resurrected rows
+pub async fn insert_pending_segment(conn: &impl GenericClient, repo: RepoId, segment: [u8; 16], bytes: u64, now_ms: i64) -> Result<(), Status>;
+// db/usage.rs: exact, in the write path; 16 stripes.
+pub struct Usage { pub unanchored_bytes: i64, pub unanchored_objects: i64, pub unanchored_edge_bytes: i64, pub partial_bytes: i64 }
+pub fn stripe(token_id: &str) -> i16;                     // blake3(token_id)[0] % 16
+pub async fn add(tx: &Tx<'_>, repo: RepoId, stripe: i16, delta: &Usage) -> Result<(), Status>;
+pub async fn total(conn: &impl GenericClient, repo: RepoId) -> Result<Usage, Status>;
+
+// bucket/mod.rs: owns every bucket request; five operations.
+pub struct Key(String);
+impl Key {
+    pub fn segment(prefix: &str, repo: RepoId, segment: [u8; 16]) -> Key;
+    pub fn ledger(prefix: &str, repo: RepoId, kind: LedgerKind, epoch: u64, sequence: u64) -> Key; // l/{repo}/{log|att}/{epoch:016x}/{seq:016x}
+    pub fn ledger_prefix(prefix: &str, repo: RepoId) -> String;
+    pub fn epoch_marker(prefix: &str) -> Key;  pub fn owner(prefix: &str) -> Key; // meta/*
+    pub fn repositories(prefix: &str) -> String;                                       // r/, listed with delimiter '/'
+}
+#[async_trait::async_trait]
+pub trait Bucket: Send + Sync + 'static {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError>;  // Put::Created { etag } or Put::PreconditionFailed
+    async fn get(&self, key: &Key, range: Option<Range<u64>>) -> Result<Option<(Bytes, String)>, BucketError>; // None: no such key; with its ETag
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError>;
+    async fn delete(&self, key: &Key) -> Result<(), BucketError>;           // a missing key is Ok
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError>;
+}
+pub enum Condition { None, IfNoneMatch, IfMatch(String) }
+pub enum Put { Created { etag: String }, PreconditionFailed }
+pub struct List<'a> { pub prefix: &'a str, pub delimiter: Option<char>, pub start_after: Option<&'a str>,
+                      pub max_keys: u16, pub continuation: Option<&'a str> }
+pub struct ListPage { pub keys: Vec<(String, SystemTime)>, pub prefixes: Vec<String>, pub next: Option<String> }
+// bucket/sigv4.rs
+pub fn sign(request: &mut http::Request<()>, payload_sha256: &[u8; 32], creds: &Credentials, region: &str, at: SystemTime);
+// bucket/fault.rs (testing): fault injection over any Bucket (from candidate B).
+pub enum FailPoint { Put, PutAfter, Get, Delete, DeleteAfter, List, ListStale, Stall(Duration), NoConditional } // *After: the write lands, then the call errs
+pub enum KeyMatch { Any, Segments, LargerThan(u64), Ledger, Meta }
+pub struct FaultBucket { /* inner: Arc<dyn Bucket>, plan: Mutex<VecDeque<(KeyMatch, FailPoint)>> */ }
+impl FaultBucket {
+    pub fn new(inner: Arc<dyn Bucket>) -> FaultBucket;
+    pub fn fail(&self, keys: KeyMatch, at: FailPoint);                 // the next matching request
+}
+
+// ledger.rs: 0129 decision 8 (G1).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)] pub enum LedgerKind { Log, Attestations }
+pub struct Ledger { /* bucket, db, inflight: Mutex<HashMap<(RepoId, LedgerKind, u64), Shared<BoxFuture<'static, Result<(), Status>>>>> */ }  // per position
+/// ledger_heads' mark for one kind: the position and the chain it had when keyed.
+pub struct Mark { pub sequence: u64, pub chain: Option<[u8; 32]> }
+impl Ledger {
+    /// Makes sure every position in (mark, sequence] is keyed with its chain, ascending, none skipped (0129 decision 8).
+    /// Fast path only when `mark` covers `sequence` and `chain_at_mark` (read from the database now) equals `mark.chain`.
+    /// Otherwise reads the chains of the range, and for each position joins an in-flight PUT or issues a create with
+    /// If-None-Match: * (up to 16 in flight); a 412 is followed by a GET, and its own chain is success. Stops at the
+    /// first conflict. Non-owners never create; they only GET.
+    pub async fn ensure(&self, repo: RepoId, kind: LedgerKind, epoch: u64, sequence: u64,
+                        mark: &Mark, chain_at_mark: Option<[u8; 32]>, owner_valid: bool) -> Result<Shown, Status>;
+    pub async fn tidy(&self, repo: RepoId, older_than: SystemTime) -> Result<u64, Status>;  // owner only
+}
+pub enum Shown { Ok, Conflict { sequence: u64, existing: [u8; 32] }, NotKeyed }   // Conflict blocks the repository; NotKeyed: a non-owner refuses
+pub async fn block(db: &Metadata, repo: RepoId, kind: LedgerKind, epoch: u64, sequence: u64, now_ms: i64) -> Result<(), Status>;
+
+// owner.rs: 0129 decision 8 (G2, G3).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OwnerRecord { pub store_id: [u8; 16], pub owner_id: [u8; 16], pub generation: u64, pub write_id: [u8; 16],
+                         pub identity: DbIdentity, pub heartbeat_ms: i64 }
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbIdentity { pub system_identifier: u64, pub database_oid: u32, pub instance: String }  // pg_control_system(), the oid, ownership.instance
+pub struct Marker { pub epoch: u64, pub write_id: [u8; 16] }                                    // meta/epoch
+pub struct Ownership { /* db, bucket, identity: DbIdentity, last_seen: Mutex<Option<(u64, Duration)>> (generation, boot_now() when it last advanced) */ }
+impl Ownership {
+    pub async fn init(&self, store_id: [u8; 16], owner_id: [u8; 16]) -> Result<(), StartError>;  // If-None-Match: *
+    pub async fn check_store(&self, db_store_id: [u8; 16]) -> Result<(), StartError>;         // OtherStore, at serve's start
+    /// The heartbeat, run by the holder of lock 3 at start and every 10 s: read with ETag; the record must name this
+    /// database (identity, owner_id, generation or generation + 1 with the pending write_id); pending; If-Match PUT;
+    /// on 412 a GET that recognizes its own write_id; commit.
+    pub async fn advance(&self) -> Result<Advance, Status>;
+    pub fn observe(&self, db_generation: u64);           // every feed poll and every write's locked statement
+    pub fn owner_valid(&self) -> Option<u64>;            // the generation, if it advanced within 30 s of boot_now()
+    pub fn owner_valid_for(&self, at_least: Duration) -> bool;  // before each bucket batch: 10 s to spare
+}
+pub enum Advance { Advanced(u64), NotOwner, Retry }
+/// restore-finish: takeover naming the current owner_id (with the 60 s watch unless forced), then either the
+/// compare-and-raise or, with same_history, the check that this database extends every shown position.
+/// On the owning database it is the raise and the clearing only; the Control restore hook calls that.
+pub async fn restore_finish(store: &Store, takeover: Takeover, same_history: bool, at_least: u64) -> Result<u64, RestoreError>;
+pub enum Takeover { No, Wait { owner_id: [u8; 16] }, Force { owner_id: [u8; 16] } }
+pub enum RestoreError { NotOwner { record: OwnerRecord }, WrongOwnerId { record: OwnerRecord },
+                        LiveOwner { record: OwnerRecord }, HistoryDiffers { repo: RepoId, kind: LedgerKind, sequence: u64 },
+                        Store(Status) }
+pub async fn repo_reset(store: &Store, repo: RepoId) -> Result<u64, Status>;   // marker first, then the repository's epoch; clears its block
+pub async fn quota_set(store: &Store, repo: RepoId, quota: QuotaOverride) -> Result<(), Status>;  // refuses above gc.mark_memory_limit
+pub async fn blocks(store: &Store) -> Result<Vec<Blocked>, Status>;
+/// Moves unnamed r/*/s/ keys modified at or after `after` to trash/{date}/; never l/ or a/. Owner only.
+pub async fn sweep_unknown(store: &Store, after: SystemTime, owner_id: [u8; 16]) -> Result<u64, Status>;
+pub mod epoch {
+    /// n = max(floor, marker, every repository's epoch, at_least - 1) + 1; the marker by If-Match with its write_id,
+    /// then UPDATE … WHERE epoch = $observed and every repository to at least n.
+    pub async fn raise(db: &Metadata, bucket: &dyn Bucket, observed: u64, at_least: u64) -> Result<u64, Status>;
+}
+pub async fn bucket_audit(store: &Store) -> Result<AuditReport, Status>;   // counts; deletes nothing
+
+// anchor.rs: 0129 decision 6.
+pub struct Anchorer { /* db, batch: 1000 */ }
+impl Anchorer {
+    pub async fn anchor(&self, repo: RepoId, stripe: i16, targets: &[ObjectId]) -> Result<u64, Status>;  // children first; subtracts usage
+    pub async fn anchor_in(&self, tx: &Tx<'_>, repo: RepoId, stripe: i16, targets: &[ObjectId], limit: usize) -> Result<Option<u64>, Status>; // None: over limit
+}
+
+// keys.rs
+pub struct Keks { keys: Vec<([u8; 32], String)> }     // the first is current; matched by kek_id; zeroized on drop
+impl Keks { pub fn load(paths: &[PathBuf]) -> io::Result<Keks>; pub fn current_id(&self) -> &str;
+            pub fn seal(&self, aad: &[u8], plain: &[u8]) -> (Vec<u8>, String);
+            pub fn open(&self, kek_id: &str, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KeyError>; }
+pub struct Signer { key: reef_evidence::SigningKey, key_id: String }
+impl Signer {
+    pub fn public_spki(&self) -> &[u8];  pub fn key_id(&self) -> &str;
+    pub fn sign_witness(&self, attestation_id: &str, at_ms: i64) -> Result<v1::Witness, KeyError>; // WitnessKind::ReefStore (R4.12)
+    pub fn sign_receipt(&self, payload_type: &str, payload: &[u8]) -> reef_evidence::Envelope;   // R4.11's predicate
+}
+pub struct KeyCache { current: RwLock<Arc<Signer>> }   // reloaded on a `key` notice and on every poll
+
+// auth.rs
+pub struct TokenCache { tokens: RwLock<Arc<HashMap<String, TokenRow>>> }   // reloaded on a `tokens` notice and every 30 s
+pub struct TokenAuthenticator { cache: Arc<TokenCache>, clock: Arc<dyn Clock>, dummy: blake3::Hash }
+impl Authenticator for TokenAuthenticator { fn authenticate(&self, bearer: &str) -> Result<Caller, AuthError>; }
+// state is judged only after the blake3::Hash comparison matches
+
+// streams.rs
+pub struct StreamRegistry { /* token_id -> Vec<(ConnId, CancellationToken)> */ }
+impl StreamRegistry {
+    pub fn register(&self, token_id: &str, conn: ConnId) -> StreamGuard;
+    pub fn end_token(&self, token_id: &str, state: TokenState);  // PERMISSION_DENIED, STORE_TOKEN_INVALID
+}
+
+// limits.rs
+pub struct Limits { pub tokens: TokenLimits, pub repos: RepoLimits, pub subscriptions: SubscriptionShares, /* pool, bucket, assembly */ }
+pub struct TokenLimits { /* per token id: 32 unary, 16 fetch streams */ }
+pub struct RepoLimits  { /* per repository: 32 write calls, 64 fetch streams */ }
+pub struct SubscriptionShares { per_connection: usize, per_token: usize, limit: usize, /* counts */ }
+impl SubscriptionShares {
+    /// In order: the connection's, the token's, the replica's; Err(too_many_subscriptions(bound)).
+    pub fn admit(&self, conn: ConnId, token_id: &str) -> Result<SlotGuard, Status>;
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)] pub struct ConnId(u64);   // from the listener's Connected::ConnectInfo
+
+// proxy.rs
+pub fn parse_v2(header: &[u8]) -> Result<Option<(SocketAddr, usize)>, ProxyError>;   // the client address and the header length
+
+// subscribe/feed.rs
+pub struct Heads { pub epoch: watch::Sender<u64>, pub attestations: Mutex<HashMap<RepoId, watch::Sender<u64>>> }
+pub struct LogFeed;   // one task per replica
+impl LogFeed { pub async fn run(store: Store, poll: Duration, shutdown: CancellationToken); }
+// each poll: heads with the epoch, owner_generation (Ownership::observe); key reload
+
+// gc.rs: 0129 decision 10.
+pub struct Collector { store: Store, config: GcConfig }
+pub struct StagingTotals { pub objects: i64, pub bytes: i64, pub edge_bytes: i64 }   // expired staging_pushes rows only: what the quota counts
+pub struct Mark { pub t0_ms: i64, pub resurrections_read_to: Option<i64>, pub consumed: Vec<i64>, // set only under the fence
+                  pub doomed: Vec<ObjectId>,                                                     // parents before children
+                  pub edges: HashMap<ObjectId, Vec<ObjectId>> }                         // D's own edges, for sparing
+impl Collector {
+    pub async fn run(self, shutdown: CancellationToken);                                  // the scheduler loop; only while owner-valid
+    pub async fn mark(&self, repo: RepoId, now_ms: i64) -> Result<Mark, Status>;          // REPEATABLE READ, cursor, no fence
+    pub async fn delete(&self, repo: RepoId, mark: &mut Mark) -> Result<DeleteReport, Status>; // batches; spares resurrected closures
+    pub async fn sweep_bytes(&self, repo: RepoId, now_ms: i64) -> Result<u64, Status>;    // owner only: key, then row
+    pub async fn sweep_pending(&self, repo: RepoId, now_ms: i64) -> Result<u64, Status>;  // owner only: pending rows over an hour
+    pub async fn sweep_trash(&self, now_ms: i64) -> Result<u64, Status>;                 // owner only: trash older than gc.trash_retention
+    pub async fn expire_staging(&self, repo: RepoId, now_ms: i64) -> Result<u64, Status>;  // owner only: reef/push/* idle past gc.staging_expiry
+    pub fn mark_fits(usage: &Usage, limit: u64) -> bool;   // the unanchored counters only (what the mark holds): 100 B/object + edge bytes <= limit
+}
+pub enum DeleteReport { Done { deleted: u64, spared: u64 }, Yielded { deleted: u64, why: Yield } }
+pub enum Yield { FenceBusy, MarkTimeout, Shutdown }
+
+// testing.rs (feature `testing`): no dependency on reef-store-testing.
+pub struct Knobs { pub frame_bytes: AtomicUsize, pub cut_after: AtomicUsize, pub keepalive: watch::Sender<u64>,
+                   pub pause_after_batch: Mutex<Option<oneshot::Sender<()>>>,
+                   pub pause_before_commit: Mutex<Option<oneshot::Sender<()>>> }   // UpdateRefs between phases 3 and 4
+pub struct ManualClock { offset_ms: AtomicI64, changed: watch::Sender<u64> }
+impl ManualClock { pub fn advance(&self, by: Duration); }
+pub struct Hooks { store: Store, clock: Arc<ManualClock>, knobs: Arc<Knobs> }
+impl Hooks {
+    pub async fn snapshot(&self) -> Result<u32, Status>;                 // schema reef_snap_<n>
+    pub async fn restore(&self, snapshot: u32) -> Result<u64, Status>;   // rows back, then restore_finish: the new epoch
+    pub async fn restore_rows_only(&self, snapshot: u32) -> Result<(), Status>;  // continuity tests: no raise
+    pub async fn seed_operations(&self, repo: &str, count: u32) -> Result<(), Status>;  // db::log::append, then the ledger
+    pub async fn protect_bookmark(&self, repo: &str, bookmark: &str) -> Result<(), Status>;
+    pub async fn collect(&self) -> Result<(), Status>;                   // every repository, at the clock
+    pub fn set_frame_bytes(&self, bytes: Option<usize>);  pub fn cut_after(&self, frames: Option<u32>);
+    pub fn keepalive_now(&self);  pub fn advance_clock(&self, by: Duration);  pub fn now_ms(&self) -> i64;
+}
+
+// tests/support/mod.rs and control.rs (test code, not in the published crate)
+pub struct TestServices { pub database_url: String, pub s3_endpoint: String, pub bucket: String,
+                          pub access_key: String, pub secret_key: String,
+                          pub pg_container: Option<String>, pub backup_url: Option<String>, pub continuity: bool }
+impl TestServices { pub fn from_env() -> Option<TestServices>; }   // None: print `skipped:`; panic when required
+pub struct TestStore { pub handle: ServerHandle, pub hooks: Arc<Hooks>, pub tokens: Tokens, /* database, role, prefix, kek dir */ }
+impl TestStore {
+    pub async fn start(services: &TestServices, tune: impl FnOnce(&mut Config)) -> TestStore; // default limits, pool 8, window 24 h
+    pub fn endpoint(&self) -> Endpoint;                                // with_control(ControlBridge)
+    pub async fn replica(&self, tune: impl FnOnce(&mut Config)) -> ServerHandle;  // a second Server on the same database and prefix
+}
+pub struct ControlBridge { hooks: Arc<Hooks> }
+impl reef_store_testing::conformance::Control for ControlBridge { /* every hook through Hooks, in block_in_place */ }
+```
+
+### Who owns each piece of state
+
+| State | Owner (only writer) | Readers |
+| --- | --- | --- |
+| `repositories` (and their epochs, quota overrides and blocks), `log_heads` (and chain), `operations`, `refs` | `db::repos`, `db::log`, `db::refs`, under the log lock; blocks by `ledger::block` and `restore_finish` | handlers, the feed |
+| `ledger_heads`, the bucket's `l/` keys | `Ledger::ensure` (owner creates; non-owners only GET); `Ledger::tidy` (owner only) | every path that shows a position |
+| `objects`, `segments`, `partial_*` | `db::objects` under the shared fence; `gc` under the exclusive fence, one batch at a time | handlers, the `ClosureWalk` and `AnchorWalk` drivers, the mark |
+| `objects.anchored` | `Anchorer`, bottom-up, under the shared fence | the mark, the `DELETE`'s guard |
+| `repo_usage` | `db::usage::add` in the same transactions as inserts, anchoring, parts and deletions | the quota check, the mark's bound |
+| `staging_pushes` | `Anchorer` (steps of a `reef/push/*` target, and deletion when a real bookmark's walk meets a row's tip), `UpdateRefs` (the client's deletion), `gc::expire_staging`, `staging forget` | the quota check (expired rows only) |
+| `gc_resurrected` | writers that touch a collectable object; `gc` deletes what it read | the collector's batches |
+| `gc_state` lease and times | `gc` | `gc`; `PutObjects` (the quota's retry time) |
+| `attestations`, `attestation_*`, `attestation_heads` | `db::attest` under the attestation lock | handlers |
+| `store_meta.epoch`, the bucket's `meta/epoch` | `epoch::raise` (restore-finish, the restore hook), owner only | every response, the feed |
+| `store_meta.store_id`, `owner_id`, `owner_generation`, `owner_pending_generation`; the bucket's `meta/owner` | `init`; `Ownership::advance` (lock 3's holder); `restore_finish` | every write, every deleting pass, readiness |
+| `store_meta.retention_*` | `reef-store retention set` | `retained_until`, `gc` |
+| `tokens`, `signing_keys`, `tls_identity` | the CLI and first start | `TokenCache`, `KeyCache`, `ServerTls` |
+| broker rings | `LogFeed` (the producer) | readers |
+| subscription shares, the stream registry, semaphores, when the generation last advanced | the replica's `Limits`, `StreamRegistry` and `Ownership` | admission, revocation, every write |

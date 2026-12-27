@@ -4,6 +4,8 @@ Source of truth for scope: [`docs/dev-phases.md`](../../dev-phases.md#phase-4-sh
 
 R4.01 (store protocol) and R4.03 (Reef object backend) are the foundation: every other Phase 4 row builds on one of them. Their designs are [ADR 0127](../../adr/0127-store-protocol.md) and [ADR 0128](../../adr/0128-reef-object-backend.md), both accepted on 2026-12-25. The briefs implement those records decision by decision and add what the code needed that the records did not say.
 
+R4.02 (store server) is the first row built on the foundation: the server for R4.01's protocol, over R4.03's object format. Its design is [ADR 0129](../../adr/0129-store-server.md), proposed on 2026-12-27, and its brief is [R4.02-store-server.md](R4.02-store-server.md).
+
 ## What Phase 3 left behind and what every Phase 4 brief builds on
 
 Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b3b`, on jj-lib 0.47.0. Every Phase 4 brief builds on:
@@ -28,8 +30,8 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 | ID | File | Size | Depends on | Unblocks |
 | --- | --- | --- | --- | --- |
 | R4.01 | [R4.01-store-protocol.md](R4.01-store-protocol.md) (three pull requests) | M | R2.01, R3.01, R3.03 | R4.02, R4.03 (its client and remote), and through them every other row |
-| R4.02 | not yet briefed (Store server) | L | R4.01 | R4.07, R4.09, R4.18 |
-| R4.03 | [R4.03-reef-object-backend.md](R4.03-reef-object-backend.md) (nine pull requests) | L | R4.01, R0.04 | R4.04; the seams R4.11, R4.12 and R4.14 to R4.16 use |
+| R4.02 | [R4.02-store-server.md](R4.02-store-server.md) (seven pull requests) | L | R4.01; R4.03's PR 4 (`reef-objects`) | R4.07, R4.09, R4.18; R4.03's PR 10 waits for its PR 1 |
+| R4.03 | [R4.03-reef-object-backend.md](R4.03-reef-object-backend.md) (nine pull requests) | L | R4.01, R0.04 | R4.04; R4.02 (through PR 4); the seams R4.11, R4.12 and R4.14 to R4.16 use |
 | R4.04 | not yet briefed (Lazy fetch client cache) | L | R4.03 | R4.05, R4.06 |
 | R4.05 | not yet briefed (Sparse profiles and prefetch hints) | M | R4.04 | none listed |
 | R4.06 | not yet briefed (Lazy-fetch workspace backends) | L | R4.04, R1.11 | none listed |
@@ -49,7 +51,7 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 
 ## The order the foundation lands in
 
-Twelve pull requests, numbered as in the design record so the arena record and the briefs agree; the crates and signatures they build are in the [sketch](sketch.md). R4.01 is PRs 1 to 3; R4.03 is PRs 4 to 12. Each ends green and is useful alone.
+Twelve pull requests, numbered as in the design record so the arena record and the briefs agree; the crates and signatures they build are in the [sketch](sketch.md). R4.01 is PRs 1 to 3; R4.03 is PRs 4 to 12. R4.02's seven pull requests are numbered 1 to 7 in its own brief, and are written R4.02 PR 1 to R4.02 PR 7 here. Each ends green and is useful alone.
 
 | PR | Ticket | What | Waits for |
 | --- | --- | --- | --- |
@@ -62,11 +64,18 @@ Twelve pull requests, numbered as in the design record so the arena record and t
 | 7 | R4.03 | The daemon on a Reef-backend repository; `Repository.backend` | 6 |
 | 8 | R4.03 | `reefTree` and `reefCommit`, `evidence.digest`, executor protocol 2 | 1, 7 |
 | 9 | R4.03 | `db/idcolumns.rs`, migration, `reef repo migrate`, the alias rule, `resolved_from` | 8 |
-| 10 | R4.03 | `reef-sync`: the client, push, `check_position` | 3, 5, 7 |
+| R4.02 PR 1 | R4.02 | `reef-store-core`, with `MemoryStore` driving it; `MemoryStore`'s `unreferenced_object_quota`; the edit to R4.03's brief for PR 10 | 3, 4 (both merged) |
+| 10 | R4.03 | `reef-sync`: the client, push, `check_position` | 3, 5, 7, R4.02 PR 1 |
 | 11 | R4.03 | Clone, the follower, `StoreSource`, `reef repo store-reset` | 10 |
 | 12 | R4.03 | `reef repo migrate --store`, `reef fsck`, the end-to-end test | 9, 11 |
+| R4.02 PR 2 | R4.02 | `reef-store`: the server's frame, the bucket client, the ownership fence and the ledger, `RepositoryService`, migration `0001_store.sql` whole, the `store` CI job | R4.02 PR 1 |
+| R4.02 PR 3 | R4.02 | `ObjectService`, usage counters and quotas | R4.02 PR 2 |
+| R4.02 PR 4 | R4.02 | Refs, the log, the chained ledger, `restore-finish`, subscriptions | R4.02 PR 3 |
+| R4.02 PR 5 | R4.02 | Attestations | R4.02 PR 4 |
+| R4.02 PR 6 | R4.02 | Collection and retention; conformance 13 of 13; the differential test against `MemoryStore` | R4.02 PR 5 |
+| R4.02 PR 7 | R4.02 | The image, the release and the reference deployment | R4.02 PR 6 |
 
-So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → 10 → 11, meeting at 12. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11, 12) takes the next.
+So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → R4.02 PR 1 → 10 → 11, meeting at 12. R4.02 PR 1 also waits for PR 4, and PR 10 waits for it because the client's push in steps is tested against `MemoryStore`'s `unreferenced_object_quota`. R4.02's server is a third chain from its PR 1, R4.02 PR 1 → 2 → 3 → 4 → 5 → 6 → 7, which no foundation PR waits for. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. R4.02 changes no `reef.api.v1` message and no `reef.store.v1` message, field, RPC or reason, so it takes no API revision and `STORE_REVISION` stays 1. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11, 12) takes the next.
 
 ## Departures from dev-phases.md
 
@@ -79,9 +88,14 @@ These were decided while writing the briefs (2026-12-24), from ADRs 0127 and 012
 - **R4.09 pins whose witnesses count.** A daemon counts only its own authority's witnesses until a repository can pin other authorities and stores; R4.09 adds that pinning, under ADR 0127 decision 11's rule, and decides who may add a witness to an attestation that already exists (0127, open questions).
 - **R4.18's restore raises the store's epoch.** A daemon that sees a higher epoch, or a lower sequence in the same epoch, imports nothing and stops following that store until an operator runs `reef repo store-reset` (ADR 0127 decision 13). The store's signing key, which R4.18 already backs up for landing receipts, also signs witnesses (decision 11).
 
+These were decided while writing the R4.02 brief (2026-12-27), from ADR 0129, which is proposed. `dev-phases.md`'s R4.02 and R4.18 rows were edited to match in the same change.
+
+- **R4.02 builds the server on a protocol core shared with `MemoryStore`, and keeps no state outside Postgres and one bucket.** "Rust service, Postgres metadata, S3-compatible blob storage" is a stateless `reef-store` binary over a new publishable crate, `reef-store-core`, which holds every storage-free rule of the protocol and which `MemoryStore` drives too; a differential test compares the two (ADR 0129 decision 1). Postgres holds every row, and the bucket holds verified object encodings in segments, a ledger of every position the store has shown, and an ownership fence (decisions 4, 5 and 8). The store's epoch becomes per repository, and a store-wide raise happens at `restore-finish --takeover`; this amends ADR 0127 decision 13 (see "Amended records"). "Health and readiness endpoints and operational metrics in Prometheus format" are on a loopback ops port outside the auth layer, and "Docker image" is a distroless image of the release's musl binary (decisions 14 and 16). R4.02 also issues the store's tokens and seals its signing key, which R4.09 and R4.11 build on (decisions 11 and 12).
+- **R4.18 inherits four restore rules from R4.02.** It never rolls back the bucket's `meta/` or `l/` keys, restores Postgres only within the retention window, restores the bucket to a point at or after Postgres's, and ends every restore with `restore-finish --takeover` (ADR 0129 decision 8). design.md's "an object storage backup taken before the database backup" holds only for a bucket kept live; R4.02's PR 2 corrects `docs/design.md`.
+
 ## Seams later rows inherit
 
-Not scope changes, but fixed by the foundation, so each later brief starts from them: R4.02 implements five services and chooses nothing about the wire (ADR 0127, Consequences); R4.08's ephemeral journal starts from opaque per-daemon operation blobs that the restoring client verifies itself (0127 decision 17); R4.09 replaces `ScopeAuthorizer` behind `reef_api::store::auth` and decides who may add a witness later; R4.12 is a store acting as a client of another with the same RPCs; R4.14's import is the migrator's converter fed by gitoxide, R4.15 derives change ids from `git_origin`, and R4.16 exports `git_origin` verbatim only for a pairing in `git_map` (0128 decision 17). Each ADR's "Open questions" names the ticket that owns it.
+Not scope changes, but fixed by the foundation, so each later brief starts from them: R4.02 implements five services and chooses nothing about the wire (ADR 0127, Consequences), though ADR 0129 changes what the epoch, operation ids and two refusals' metadata mean; R4.08's ephemeral journal starts from opaque per-daemon operation blobs that the restoring client verifies itself (0127 decision 17); R4.09 replaces `ScopeAuthorizer` behind `reef_api::store::auth` and decides who may add a witness later; R4.12 is a store acting as a client of another with the same RPCs; R4.14's import is the migrator's converter fed by gitoxide, R4.15 derives change ids from `git_origin`, and R4.16 exports `git_origin` verbatim only for a pairing in `git_map` (0128 decision 17). Each ADR's "Open questions" names the ticket that owns it.
 
 ## Amended records
 
@@ -102,3 +116,16 @@ ADR 0127 and ADR 0128 amend thirteen accepted records, 0055 by both. Each amende
 | [0059](../../adr/0059-executor-protocol.md) | 0128 | executor protocol 2 |
 | [0063](../../adr/0063-change-lifecycle.md) | 0127 | the store's record wins for a change with a ref on it |
 | [0064](../../adr/0064-landing-service-local.md) | 0127 | a landing request is deduplicated by its request id |
+
+### ADR 0129, when it is accepted
+
+ADR 0129 is `proposed`; merging the pull request that adds it accepts nothing. The pull request that accepts it adds the same back-references: an `Amended by` line in each amended record's header, and `accepted (amended by …)` in the [ADR index](../../adr/README.md). Four accepted records are amended:
+
+| ADR | Amended by | What |
+| --- | --- | --- |
+| [0009](../../adr/0009-error-and-logging-conventions.md) | 0129 | the store binary installs its own subscriber over `reef_client::logging::stderr_layer`, with field names from `reef_store::telemetry::fields`, because it links neither `reef-lib` nor `reef-daemon` |
+| [0049](../../adr/0049-remote-listener.md) | 0129 | for the store's listener only: 256 handshakes at once (decision 3); a revoked token's streams end with the revocation's notice, or within 30 s (decision 5); the 16-stream cap per token counts fetch streams only (decision 8); 4,096 connections per replica and 256 per address, counted after PROXY protocol, and no backoff for an address that showed a live token within 10 minutes (decision 11) |
+| [0056](../../adr/0056-evidence-artifact-store-and-retention.md) | 0129 | decision 2's "R4.02's blob storage" is the store's bucket, with the prefix `r/<repo>/a/` reserved for R4.07's `ArtifactBytes` |
+| [0127](../../adr/0127-store-protocol.md) | 0129 | decision 13: the epoch a response, frame or `Repository` carries is its repository's, `reef-store repo-reset` raises one repository's epoch, `GetStoreInfo` reports the store's floor, and a store-wide raise happens at `restore-finish --takeover`; decision 15: the subscription limit is per serving process, `TOO_MANY_SUBSCRIPTIONS` gains `bound` metadata and `UNAVAILABLE` gains `cause`; decision 10: an operation id is the hex of the log's hash chain at that operation |
+
+None of them is edited before then.
