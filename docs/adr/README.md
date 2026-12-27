@@ -139,4 +139,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md) | The selection's reference lookup reads only the judged tree's file versions | accepted |
 | [0126](0126-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
 | [0127](0127-store-protocol.md) | Store protocol | accepted |
-| [0128](0128-reef-object-backend.md) | Reef object backend | accepted |
+| [0128](0128-reef-object-backend.md) | Reef object backend | accepted (amended for #702) |
