@@ -10,11 +10,14 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
+use common::TestBackend;
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use jj_lib::config::{ConfigLayer, ConfigSource};
@@ -43,9 +46,10 @@ fn write(root: &Path, path: &str, contents: &str) {
     std::fs::write(root.join(path), contents).expect("write file");
 }
 
-async fn init() -> (TempDir, Repo) {
+async fn init(backend: TestBackend) -> (TempDir, Repo) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let repo = Repo::init_internal_git(dir.path(), &settings())
+    let repo = backend
+        .init(dir.path(), &settings())
         .await
         .expect("init repo");
     (dir, repo)
@@ -124,12 +128,10 @@ fn keep() -> SystemTime {
 /// A repository whose operations so far (its creation and two snapshots)
 /// ended ten days ago, reopened so that later operations are recent. The
 /// root's working copy names the last old snapshot.
-async fn old_history() -> (TempDir, Repo) {
+async fn old_history(backend: TestBackend) -> (TempDir, Repo) {
     let dir = tempfile::tempdir().unwrap();
     let old = SystemTime::now() - 10 * DAY;
-    let mut repo = Repo::init_internal_git(dir.path(), &settings_at(old))
-        .await
-        .unwrap();
+    let mut repo = backend.init(dir.path(), &settings_at(old)).await.unwrap();
     two_snapshots(&mut repo).await;
     age_op_store(dir.path(), old);
     let repo = Repo::open(dir.path(), &settings()).await.unwrap();
@@ -271,85 +273,93 @@ async fn op_count(root: &Path) -> usize {
 
 #[tokio::test]
 async fn gc_now_prunes_hidden_commits_and_keeps_the_view() {
-    let (_dir, mut repo) = init().await;
-    let (c1, c2) = two_snapshots(&mut repo).await;
-    // The head operation records its rewrite's predecessor (c2), which the
-    // rebuilt index keeps; c1 is named only by the operations abandoned.
-    let root = repo.workspace_root().to_owned();
-    write(&root, "a.txt", "third version\n");
-    let c3 = repo.snapshot("three").await.unwrap().wc_commit;
-    let heads_before = repo.heads().unwrap();
-    let op_before = repo.op_id();
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (_dir, mut repo) = init(backend).await;
+        let (c1, c2) = two_snapshots(&mut repo).await;
+        // The head operation records its rewrite's predecessor (c2), which the
+        // rebuilt index keeps; c1 is named only by the operations abandoned.
+        let root = repo.workspace_root().to_owned();
+        write(&root, "a.txt", "third version\n");
+        let c3 = repo.snapshot("three").await.unwrap().wc_commit;
+        let heads_before = repo.heads().unwrap();
+        let op_before = repo.op_id();
+        past_this_second().await;
 
-    let outcome = repo.gc(SystemTime::now()).await.unwrap();
-    // The workspace's creation and the first two snapshots; the root stays.
-    assert_eq!(outcome.operations_abandoned, 3, "{outcome:?}");
-    assert_eq!(repo.op_id(), outcome.new_head);
-    assert!(
-        !has_commit(&repo, &c1).await,
-        "the hidden snapshot is pruned"
-    );
-    assert!(
-        has_commit(&repo, &c2).await,
-        "the head's predecessor record keeps it"
-    );
-    assert!(
-        has_commit(&repo, &c3).await,
-        "the working-copy commit stays"
-    );
-    assert_eq!(repo.heads().unwrap(), heads_before, "the view is unchanged");
-    let log = repo.op_log(100).await.unwrap();
-    assert_eq!(log.len(), 2, "the head and the root: {log:?}");
+        let outcome = repo.gc(SystemTime::now()).await.unwrap();
+        // The workspace's creation and the first two snapshots; the root stays.
+        assert_eq!(outcome.operations_abandoned, 3, "{outcome:?}");
+        assert_eq!(repo.op_id(), outcome.new_head);
+        assert!(
+            !has_commit(&repo, &c1).await,
+            "the hidden snapshot is pruned"
+        );
+        assert!(
+            has_commit(&repo, &c2).await,
+            "the head's predecessor record keeps it"
+        );
+        assert!(
+            has_commit(&repo, &c3).await,
+            "the working-copy commit stays"
+        );
+        assert_eq!(repo.heads().unwrap(), heads_before, "the view is unchanged");
+        let log = repo.op_log(100).await.unwrap();
+        assert_eq!(log.len(), 2, "the head and the root: {log:?}");
 
-    // GC moved the working copy itself: it named the head, whose rewrite
-    // is the new head.
-    assert_eq!(
-        outcome.checkouts,
-        [CheckoutMove {
-            workspace: "default".into(),
-            path: root.clone(),
-            from: Some(op_before.clone()),
-            outcome: CheckoutOutcome::Rewritten {
-                to: outcome.new_head.clone()
-            },
-        }]
-    );
-    assert_eq!(repo.working_copy_op_id(), outcome.new_head);
-    // R2.16: the kept operation, the head, maps to its rewrite.
-    assert_eq!(
-        outcome.rewritten,
-        [(op_before.clone(), outcome.new_head.clone())]
-    );
-    assert!(repo.working_copy_matches_view().unwrap());
-    write(&root, "b.txt", "after gc\n");
-    let snapshot = repo.snapshot("three").await.unwrap();
-    assert!(snapshot.changed);
+        // GC moved the working copy itself: it named the head, whose rewrite
+        // is the new head.
+        assert_eq!(
+            outcome.checkouts,
+            [CheckoutMove {
+                workspace: "default".into(),
+                path: root.clone(),
+                from: Some(op_before.clone()),
+                outcome: CheckoutOutcome::Rewritten {
+                    to: outcome.new_head.clone()
+                },
+            }]
+        );
+        assert_eq!(repo.working_copy_op_id(), outcome.new_head);
+        // R2.16: the kept operation, the head, maps to its rewrite.
+        assert_eq!(
+            outcome.rewritten,
+            [(op_before.clone(), outcome.new_head.clone())]
+        );
+        assert!(repo.working_copy_matches_view().unwrap());
+        write(&root, "b.txt", "after gc\n");
+        let snapshot = repo.snapshot("three").await.unwrap();
+        assert!(snapshot.changed);
+    }
 }
 
 #[tokio::test]
 async fn gc_keeps_what_is_newer_than_keep_newer() {
-    let (_dir, mut repo) = init().await;
-    let (c1, c2) = two_snapshots(&mut repo).await;
-    let ops_before = repo.op_log(100).await.unwrap().len();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (_dir, mut repo) = init(backend).await;
+        let (c1, c2) = two_snapshots(&mut repo).await;
+        let ops_before = repo.op_log(100).await.unwrap().len();
 
-    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
-    let outcome = repo.gc(hour_ago).await.unwrap();
-    assert_eq!(outcome.operations_abandoned, 0);
-    assert!(outcome.rewritten.is_empty(), "nothing rewritten");
-    assert!(has_commit(&repo, &c1).await, "inside the window");
-    assert!(has_commit(&repo, &c2).await);
-    assert_eq!(repo.op_log(100).await.unwrap().len(), ops_before);
-    assert_eq!(
-        repo.working_copy_op_id(),
-        outcome.new_head,
-        "nothing to rebind"
-    );
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        let outcome = repo.gc(hour_ago).await.unwrap();
+        assert_eq!(outcome.operations_abandoned, 0);
+        assert!(outcome.rewritten.is_empty(), "nothing rewritten");
+        assert!(has_commit(&repo, &c1).await, "inside the window");
+        assert!(has_commit(&repo, &c2).await);
+        assert_eq!(repo.op_log(100).await.unwrap().len(), ops_before);
+        assert_eq!(
+            repo.working_copy_op_id(),
+            outcome.new_head,
+            "nothing to rebind"
+        );
+    }
 }
 
 #[tokio::test]
 async fn missing_git_fails_after_the_operation_store() {
-    let (dir, repo) = init().await;
+    // Git-only: drives git's object store or a failing git gc,
+    // which a Reef-backend repository has none of (ADR 0128 decision 17).
+    let (dir, repo) = init(TestBackend::Git).await;
     drop(repo);
     let identity = Identity {
         name: "Reef Test".into(),
@@ -381,26 +391,29 @@ async fn missing_git_fails_after_the_operation_store() {
 
 #[tokio::test]
 async fn stranded_working_copy_is_rebound_only_when_stranded() {
-    let (_dir, mut repo) = init().await;
-    two_snapshots(&mut repo).await;
-    assert!(
-        !repo.rebind_if_stranded().await.unwrap(),
-        "a fresh working copy is left alone"
-    );
-    let root = repo.workspace_root().to_owned();
-    write(&root, "a.txt", "third version\n");
-    repo.snapshot("three").await.unwrap();
-    past_this_second().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (_dir, mut repo) = init(backend).await;
+        two_snapshots(&mut repo).await;
+        assert!(
+            !repo.rebind_if_stranded().await.unwrap(),
+            "a fresh working copy is left alone"
+        );
+        let root = repo.workspace_root().to_owned();
+        write(&root, "a.txt", "third version\n");
+        repo.snapshot("three").await.unwrap();
+        past_this_second().await;
 
-    // A 0.1 GC, which moved no working copy: its operation is gone.
-    strand_like_0_1(&mut repo, SystemTime::now()).await;
-    let new_head = repo.op_id();
-    assert_ne!(repo.working_copy_op_id(), new_head);
-    assert!(repo.rebind_if_stranded().await.unwrap());
-    assert_eq!(repo.working_copy_op_id(), new_head);
-    assert!(!repo.rebind_if_stranded().await.unwrap(), "only once");
-    write(&root, "b.txt", "after repair\n");
-    assert!(repo.snapshot("four").await.unwrap().changed);
+        // A 0.1 GC, which moved no working copy: its operation is gone.
+        strand_like_0_1(&mut repo, SystemTime::now()).await;
+        let new_head = repo.op_id();
+        assert_ne!(repo.working_copy_op_id(), new_head);
+        assert!(repo.rebind_if_stranded().await.unwrap());
+        assert_eq!(repo.working_copy_op_id(), new_head);
+        assert!(!repo.rebind_if_stranded().await.unwrap(), "only once");
+        write(&root, "b.txt", "after repair\n");
+        assert!(repo.snapshot("four").await.unwrap().changed);
+    }
 }
 
 /// Issue #94: the root ran `jj` within the undo window, in a repository
@@ -408,81 +421,92 @@ async fn stranded_working_copy_is_rebound_only_when_stranded() {
 /// old ancestors; the root names the rewrite and loads.
 #[tokio::test]
 async fn gc_moves_the_root_to_its_rewritten_operation() {
-    let (dir, mut repo) = old_history().await;
-    let other = tempfile::tempdir().unwrap();
-    let root = repo.workspace_root().to_owned();
-    let x = recent_root_snapshot(&mut repo).await;
-    let parent = repo.op_log(1).await.unwrap()[0].parents[0].clone();
-    let at = repo.wc_change().unwrap();
-    let _ws = reef_workspace(&mut repo, other.path()).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (dir, mut repo) = old_history(backend).await;
+        let other = tempfile::tempdir().unwrap();
+        let root = repo.workspace_root().to_owned();
+        let x = recent_root_snapshot(&mut repo).await;
+        let parent = repo.op_log(1).await.unwrap()[0].parents[0].clone();
+        let at = repo.wc_change().unwrap();
+        let _ws = reef_workspace(&mut repo, other.path()).await;
 
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert!(outcome.operations_abandoned >= 3, "{outcome:?}");
-    let [moved] = outcome.checkouts.as_slice() else {
-        panic!("one move: {outcome:?}");
-    };
-    let CheckoutOutcome::Rewritten { to } = &moved.outcome else {
-        panic!("rewritten: {moved:?}");
-    };
-    assert_eq!(
-        (moved.workspace.as_str(), &moved.path, &moved.from),
-        ("default", &root, &Some(x.clone()))
-    );
-    assert_ne!(*to, x);
-    let log = repo.op_log(100).await.unwrap();
-    assert!(log.iter().any(|op| op.id == *to), "{log:?}");
-    assert!(
-        op_file(&repo, &x).is_file() && !op_file(&repo, &parent).exists(),
-        "the #94 precondition: the old operation is young, its parent is not"
-    );
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert!(outcome.operations_abandoned >= 3, "{outcome:?}");
+        let [moved] = outcome.checkouts.as_slice() else {
+            panic!("one move: {outcome:?}");
+        };
+        let CheckoutOutcome::Rewritten { to } = &moved.outcome else {
+            panic!("rewritten: {moved:?}");
+        };
+        assert_eq!(
+            (moved.workspace.as_str(), &moved.path, &moved.from),
+            ("default", &root, &Some(x.clone()))
+        );
+        assert_ne!(*to, x);
+        let log = repo.op_log(100).await.unwrap();
+        assert!(log.iter().any(|op| op.id == *to), "{log:?}");
+        assert!(
+            op_file(&repo, &x).is_file() && !op_file(&repo, &parent).exists(),
+            "the #94 precondition: the old operation is young, its parent is not"
+        );
 
-    let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert_eq!(fresh.working_copy_op_id(), *to);
-    fresh.reload_at_working_copy_op().await.unwrap();
-    let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert!(!fresh.rebind_if_stranded().await.unwrap());
-    assert_eq!(fresh.wc_change().unwrap(), at);
+        let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert_eq!(fresh.working_copy_op_id(), *to);
+        fresh.reload_at_working_copy_op().await.unwrap();
+        let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert!(!fresh.rebind_if_stranded().await.unwrap());
+        assert_eq!(fresh.wc_change().unwrap(), at);
 
-    if let Some(st) = jj(&root, &["st"]) {
-        assert!(st.status.success(), "{}", text(&st));
-        assert_eq!(op_count(&root).await, log.len(), "jj st recorded nothing");
+        // The jj CLI refuses a Reef store (ADR 0128 decision 6).
+        if backend == TestBackend::Git
+            && let Some(st) = jj(&root, &["st"])
+        {
+            assert!(st.status.success(), "{}", text(&st));
+            assert_eq!(op_count(&root).await, log.len(), "jj st recorded nothing");
+        }
+        write(&root, "after.txt", "after gc\n");
+        let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert!(fresh.snapshot("after").await.unwrap().changed);
+        assert_eq!(fresh.wc_change().unwrap().change_id, at.change_id);
     }
-    write(&root, "after.txt", "after gc\n");
-    let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert!(fresh.snapshot("after").await.unwrap().changed);
-    assert_eq!(fresh.wc_change().unwrap().change_id, at.change_id);
 }
 
 /// The root's last operation is old, so GC abandons it; its files are its
 /// commit's, so it moves to the head.
 #[tokio::test]
 async fn gc_moves_a_clean_root_from_an_abandoned_operation_to_the_head() {
-    let (dir, mut repo) = old_history().await;
-    let other = tempfile::tempdir().unwrap();
-    let root = repo.workspace_root().to_owned();
-    let x = repo.working_copy_op_id();
-    let at = repo.wc_change().unwrap();
-    let _ws = reef_workspace(&mut repo, other.path()).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (dir, mut repo) = old_history(backend).await;
+        let other = tempfile::tempdir().unwrap();
+        let root = repo.workspace_root().to_owned();
+        let x = repo.working_copy_op_id();
+        let at = repo.wc_change().unwrap();
+        let _ws = reef_workspace(&mut repo, other.path()).await;
 
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert_eq!(
-        outcome.checkouts,
-        [CheckoutMove {
-            workspace: "default".into(),
-            path: root.clone(),
-            from: Some(x),
-            outcome: CheckoutOutcome::ToHead {
-                to: outcome.new_head.clone()
-            },
-        }]
-    );
-    let fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert_eq!(fresh.working_copy_op_id(), outcome.new_head);
-    if let Some(st) = jj(&root, &["st"]) {
-        assert!(st.status.success(), "{}", text(&st));
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert_eq!(
+            outcome.checkouts,
+            [CheckoutMove {
+                workspace: "default".into(),
+                path: root.clone(),
+                from: Some(x),
+                outcome: CheckoutOutcome::ToHead {
+                    to: outcome.new_head.clone()
+                },
+            }]
+        );
+        let fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert_eq!(fresh.working_copy_op_id(), outcome.new_head);
+        if backend == TestBackend::Git
+            && let Some(st) = jj(&root, &["st"])
+        {
+            assert!(st.status.success(), "{}", text(&st));
+        }
+        let fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert_eq!(fresh.wc_change().unwrap(), at);
     }
-    let fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert_eq!(fresh.wc_change().unwrap(), at);
 }
 
 /// The root's last operation is old and its `@` was rewritten since with
@@ -490,188 +514,206 @@ async fn gc_moves_a_clean_root_from_an_abandoned_operation_to_the_head() {
 /// operation and jj's recovery for a missing operation applies.
 #[tokio::test]
 async fn gc_leaves_a_stale_root_to_jj_recovery() {
-    let (dir, mut repo) = old_history().await;
-    let root = repo.workspace_root().to_owned();
-    let x = repo.working_copy_op_id();
-    let commit = repo.wc_change().unwrap().commit_id;
-    let edit = Edit {
-        path: "added.txt".into(),
-        action: Some(EditAction::Content(b"added\n".to_vec())),
-        executable: None,
-    };
-    repo.edit_commit(&commit, &[edit], None, &OpMeta::new(OpKind::Edit, "edit"))
-        .await
-        .unwrap()
-        .expect("an edit");
-    assert_eq!(repo.working_copy_op_id(), x, "the root is not written");
-    // Young enough that the store's GC alone would keep it.
-    std::fs::File::open(op_file(&repo, &x))
-        .unwrap()
-        .set_modified(SystemTime::now())
-        .unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (dir, mut repo) = old_history(backend).await;
+        let root = repo.workspace_root().to_owned();
+        let x = repo.working_copy_op_id();
+        let commit = repo.wc_change().unwrap().commit_id;
+        let edit = Edit {
+            path: "added.txt".into(),
+            action: Some(EditAction::Content(b"added\n".to_vec())),
+            executable: None,
+        };
+        repo.edit_commit(&commit, &[edit], None, &OpMeta::new(OpKind::Edit, "edit"))
+            .await
+            .unwrap()
+            .expect("an edit");
+        assert_eq!(repo.working_copy_op_id(), x, "the root is not written");
+        // Young enough that the store's GC alone would keep it.
+        std::fs::File::open(op_file(&repo, &x))
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
 
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert_eq!(
-        outcome.checkouts,
-        [CheckoutMove {
-            workspace: "default".into(),
-            path: root.clone(),
-            from: Some(x.clone()),
-            outcome: CheckoutOutcome::LeftForRecovery,
-        }]
-    );
-    assert!(!op_file(&repo, &x).exists());
-    let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert_eq!(fresh.working_copy_op_id(), x);
-    let error = fresh.reload_at_working_copy_op().await.unwrap_err();
-    let error = format!("{error:?}");
-    assert!(
-        error.contains("ObjectNotFound") && error.contains(x.as_str()),
-        "X itself is missing, jj's recovery path: {error}"
-    );
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert_eq!(
+            outcome.checkouts,
+            [CheckoutMove {
+                workspace: "default".into(),
+                path: root.clone(),
+                from: Some(x.clone()),
+                outcome: CheckoutOutcome::LeftForRecovery,
+            }]
+        );
+        assert!(!op_file(&repo, &x).exists());
+        let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert_eq!(fresh.working_copy_op_id(), x);
+        let error = fresh.reload_at_working_copy_op().await.unwrap_err();
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("ObjectNotFound") && error.contains(x.as_str()),
+            "X itself is missing, jj's recovery path: {error}"
+        );
 
-    let before = std::fs::read(root.join("a.txt")).unwrap();
-    let Some(st) = jj(&root, &["st"]) else {
-        return;
-    };
-    assert!(
-        !st.status.success() && text(&st).contains("update-stale"),
-        "{}",
-        text(&st)
-    );
-    let update = jj(&root, &["workspace", "update-stale"]).unwrap();
-    assert!(update.status.success(), "{}", text(&update));
-    assert!(
-        text(&update).to_lowercase().contains("recovery commit"),
-        "{}",
-        text(&update)
-    );
-    let st = jj(&root, &["st"]).unwrap();
-    assert!(st.status.success(), "{}", text(&st));
-    assert!(!root.join("added.txt").exists());
-    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), before);
+        let before = std::fs::read(root.join("a.txt")).unwrap();
+        // The jj CLI refuses a Reef store (ADR 0128 decision 6).
+        if backend == TestBackend::Git {
+            let Some(st) = jj(&root, &["st"]) else {
+                return;
+            };
+            assert!(
+                !st.status.success() && text(&st).contains("update-stale"),
+                "{}",
+                text(&st)
+            );
+            let update = jj(&root, &["workspace", "update-stale"]).unwrap();
+            assert!(update.status.success(), "{}", text(&update));
+            assert!(
+                text(&update).to_lowercase().contains("recovery commit"),
+                "{}",
+                text(&update)
+            );
+            let st = jj(&root, &["st"]).unwrap();
+            assert!(st.status.success(), "{}", text(&st));
+            assert!(!root.join("added.txt").exists());
+            assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), before);
+        }
+    }
 }
 
 /// While a `jj` command holds the root's working-copy lock, GC abandons
 /// nothing; it does once the lock is free.
 #[tokio::test]
 async fn gc_abandons_nothing_while_the_root_is_locked() {
-    let (_dir, mut repo) = old_history().await;
-    let other = tempfile::tempdir().unwrap();
-    let root = repo.workspace_root().to_owned();
-    let x = recent_root_snapshot(&mut repo).await;
-    let _ws = reef_workspace(&mut repo, other.path()).await;
-    let ops = op_count(&root).await;
-    let lock = FileLock::lock(root.join(".jj/working_copy/working_copy.lock")).unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (_dir, mut repo) = old_history(backend).await;
+        let other = tempfile::tempdir().unwrap();
+        let root = repo.workspace_root().to_owned();
+        let x = recent_root_snapshot(&mut repo).await;
+        let _ws = reef_workspace(&mut repo, other.path()).await;
+        let ops = op_count(&root).await;
+        let lock = FileLock::lock(root.join(".jj/working_copy/working_copy.lock")).unwrap();
 
-    let started = Instant::now();
-    let outcome = repo.gc(keep()).await.unwrap();
-    let took = started.elapsed();
-    assert_eq!(outcome.operations_abandoned, 0);
-    assert_eq!(
-        outcome.abandon_blocked,
-        Some(AbandonBlocked::Locked {
-            workspace: "default".into(),
-            path: root.clone(),
-        })
-    );
-    assert_eq!(outcome.checkouts, []);
-    assert_eq!(op_count(&root).await, ops);
-    let fresh = Repo::open(&root, &settings()).await.unwrap();
-    assert_eq!(fresh.working_copy_op_id(), x, "the checkout on disk");
-    assert!(
-        took >= CHECKOUT_LOCK_WAIT && took < Duration::from_secs(10),
-        "{took:?}"
-    );
+        let started = Instant::now();
+        let outcome = repo.gc(keep()).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(outcome.operations_abandoned, 0);
+        assert_eq!(
+            outcome.abandon_blocked,
+            Some(AbandonBlocked::Locked {
+                workspace: "default".into(),
+                path: root.clone(),
+            })
+        );
+        assert_eq!(outcome.checkouts, []);
+        assert_eq!(op_count(&root).await, ops);
+        let fresh = Repo::open(&root, &settings()).await.unwrap();
+        assert_eq!(fresh.working_copy_op_id(), x, "the checkout on disk");
+        assert!(
+            took >= CHECKOUT_LOCK_WAIT && took < Duration::from_secs(10),
+            "{took:?}"
+        );
 
-    drop(lock);
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert!(outcome.operations_abandoned > 0);
-    assert!(matches!(
-        outcome.checkouts[0].outcome,
-        CheckoutOutcome::Rewritten { .. }
-    ));
+        drop(lock);
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert!(outcome.operations_abandoned > 0);
+        assert!(matches!(
+            outcome.checkouts[0].outcome,
+            CheckoutOutcome::Rewritten { .. }
+        ));
+    }
 }
 
 /// A workspace the user added with `jj workspace add` moves like the root;
 /// one whose directory is gone is skipped and does not stop GC.
 #[tokio::test]
 async fn gc_moves_a_users_jj_workspace() {
-    let (_dir, mut repo) = old_history().await;
-    let other = tempfile::tempdir().unwrap();
-    let factory = jj_lib::default_backend_factories::default_working_copy_factory();
-    for name in ["mine", "gone"] {
-        let dir = other.path().join(name);
-        std::fs::create_dir(&dir).unwrap();
-        Workspace::init_workspace_with_existing_repo(
-            &dir,
-            repo.repo_path(),
-            &repo.head().loader().load_at_head(None).await.unwrap(),
-            &*factory,
-            WorkspaceNameBuf::from(name),
-            None,
-        )
-        .await
-        .unwrap();
-        write(&dir, "mine.txt", "a user's workspace\n");
-        let mut theirs = Repo::open(&dir, &settings()).await.unwrap();
-        assert!(theirs.snapshot("mine").await.unwrap().changed);
-    }
-    let mine = std::fs::canonicalize(other.path().join("mine")).unwrap();
-    std::fs::remove_dir_all(other.path().join("gone")).unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (_dir, mut repo) = old_history(backend).await;
+        let other = tempfile::tempdir().unwrap();
+        let factory = jj_lib::default_backend_factories::default_working_copy_factory();
+        for name in ["mine", "gone"] {
+            let dir = other.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            Workspace::init_workspace_with_existing_repo(
+                &dir,
+                repo.repo_path(),
+                &repo.head().loader().load_at_head(None).await.unwrap(),
+                &*factory,
+                WorkspaceNameBuf::from(name),
+                None,
+            )
+            .await
+            .unwrap();
+            write(&dir, "mine.txt", "a user's workspace\n");
+            let mut theirs = Repo::open(&dir, &settings()).await.unwrap();
+            assert!(theirs.snapshot("mine").await.unwrap().changed);
+        }
+        let mine = std::fs::canonicalize(other.path().join("mine")).unwrap();
+        std::fs::remove_dir_all(other.path().join("gone")).unwrap();
 
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert!(outcome.operations_abandoned > 0);
-    let outcomes: Vec<(&str, &CheckoutOutcome)> = outcome
-        .checkouts
-        .iter()
-        .map(|moved| (moved.workspace.as_str(), &moved.outcome))
-        .collect();
-    let [
-        ("default", CheckoutOutcome::ToHead { .. }),
-        ("gone", CheckoutOutcome::Skipped { reason }),
-        ("mine", CheckoutOutcome::Rewritten { .. }),
-    ] = outcomes.as_slice()
-    else {
-        panic!("{outcomes:?}");
-    };
-    assert!(reason.contains("no jj checkout"), "{reason}");
-    assert_eq!(outcome.checkouts[2].path, mine);
-    let mut theirs = Repo::open(&mine, &settings()).await.unwrap();
-    theirs.reload_at_working_copy_op().await.unwrap();
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert!(outcome.operations_abandoned > 0);
+        let outcomes: Vec<(&str, &CheckoutOutcome)> = outcome
+            .checkouts
+            .iter()
+            .map(|moved| (moved.workspace.as_str(), &moved.outcome))
+            .collect();
+        let [
+            ("default", CheckoutOutcome::ToHead { .. }),
+            ("gone", CheckoutOutcome::Skipped { reason }),
+            ("mine", CheckoutOutcome::Rewritten { .. }),
+        ] = outcomes.as_slice()
+        else {
+            panic!("{outcomes:?}");
+        };
+        assert!(reason.contains("no jj checkout"), "{reason}");
+        assert_eq!(outcome.checkouts[2].path, mine);
+        let mut theirs = Repo::open(&mine, &settings()).await.unwrap();
+        theirs.reload_at_working_copy_op().await.unwrap();
+    }
 }
 
 /// A root a 0.1 GC stranded (#94's state) is moved to the head by the
 /// next GC, which has nothing left to abandon.
 #[tokio::test]
 async fn gc_repairs_a_root_an_earlier_gc_stranded() {
-    let (dir, mut repo) = old_history().await;
-    let other = tempfile::tempdir().unwrap();
-    let root = repo.workspace_root().to_owned();
-    recent_root_snapshot(&mut repo).await;
-    let _ws = reef_workspace(&mut repo, other.path()).await;
-    strand_like_0_1(&mut repo, keep()).await;
-    let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert!(
-        fresh.reload_at_working_copy_op().await.is_err(),
-        "the #94 state"
-    );
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (dir, mut repo) = old_history(backend).await;
+        let other = tempfile::tempdir().unwrap();
+        let root = repo.workspace_root().to_owned();
+        recent_root_snapshot(&mut repo).await;
+        let _ws = reef_workspace(&mut repo, other.path()).await;
+        strand_like_0_1(&mut repo, keep()).await;
+        let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert!(
+            fresh.reload_at_working_copy_op().await.is_err(),
+            "the #94 state"
+        );
 
-    let mut repo = Repo::open(dir.path(), &settings()).await.unwrap();
-    let head = repo.op_id();
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert_eq!(outcome.operations_abandoned, 0);
-    assert_eq!(outcome.new_head, head);
-    assert!(matches!(
-        &outcome.checkouts[..],
-        [CheckoutMove { workspace, outcome: CheckoutOutcome::ToHead { to }, .. }]
-            if workspace == "default" && *to == head
-    ));
-    let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert_eq!(fresh.working_copy_op_id(), head);
-    fresh.reload_at_working_copy_op().await.unwrap();
-    if let Some(st) = jj(&root, &["st"]) {
-        assert!(st.status.success(), "{}", text(&st));
+        let mut repo = Repo::open(dir.path(), &settings()).await.unwrap();
+        let head = repo.op_id();
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert_eq!(outcome.operations_abandoned, 0);
+        assert_eq!(outcome.new_head, head);
+        assert!(matches!(
+            &outcome.checkouts[..],
+            [CheckoutMove { workspace, outcome: CheckoutOutcome::ToHead { to }, .. }]
+                if workspace == "default" && *to == head
+        ));
+        let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert_eq!(fresh.working_copy_op_id(), head);
+        fresh.reload_at_working_copy_op().await.unwrap();
+        // The jj CLI refuses a Reef store (ADR 0128 decision 6).
+        if backend == TestBackend::Git
+            && let Some(st) = jj(&root, &["st"])
+        {
+            assert!(st.status.success(), "{}", text(&st));
+        }
     }
 }
 
@@ -681,30 +723,33 @@ async fn gc_repairs_a_root_an_earlier_gc_stranded() {
 /// the release and that check, so it stands in for the command.
 #[tokio::test]
 async fn gc_moves_the_root_again_after_a_jj_command_finishes() {
-    let (dir, mut repo) = old_history().await;
-    let other = tempfile::tempdir().unwrap();
-    let x = recent_root_snapshot(&mut repo).await;
-    let _ws = reef_workspace(&mut repo, other.path()).await;
-    let checkout = repo.workspace_root().join(".jj/working_copy/checkout");
-    let written_by_jj = std::fs::read(&checkout).unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (dir, mut repo) = old_history(backend).await;
+        let other = tempfile::tempdir().unwrap();
+        let x = recent_root_snapshot(&mut repo).await;
+        let _ws = reef_workspace(&mut repo, other.path()).await;
+        let checkout = repo.workspace_root().join(".jj/working_copy/checkout");
+        let written_by_jj = std::fs::read(&checkout).unwrap();
 
-    let outcome = repo
-        .gc_with(keep(), &mut |_, _| {
-            std::fs::write(&checkout, &written_by_jj).unwrap();
-        })
-        .await
-        .unwrap();
-    let [moved] = outcome.checkouts.as_slice() else {
-        panic!("{outcome:?}");
-    };
-    let CheckoutOutcome::Rewritten { to } = &moved.outcome else {
-        panic!("{moved:?}");
-    };
-    assert_eq!(moved.from, Some(x));
-    assert_eq!(repo.working_copy_op_id(), *to);
-    let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
-    assert_eq!(fresh.working_copy_op_id(), *to);
-    fresh.reload_at_working_copy_op().await.unwrap();
+        let outcome = repo
+            .gc_with(keep(), &mut |_, _| {
+                std::fs::write(&checkout, &written_by_jj).unwrap();
+            })
+            .await
+            .unwrap();
+        let [moved] = outcome.checkouts.as_slice() else {
+            panic!("{outcome:?}");
+        };
+        let CheckoutOutcome::Rewritten { to } = &moved.outcome else {
+            panic!("{moved:?}");
+        };
+        assert_eq!(moved.from, Some(x));
+        assert_eq!(repo.working_copy_op_id(), *to);
+        let mut fresh = Repo::open(dir.path(), &settings()).await.unwrap();
+        assert_eq!(fresh.working_copy_op_id(), *to);
+        fresh.reload_at_working_copy_op().await.unwrap();
+    }
 }
 
 /// A directory removed and added again under another name is that name's:
@@ -712,57 +757,63 @@ async fn gc_moves_the_root_again_after_a_jj_command_finishes() {
 /// the directory's lock itself).
 #[tokio::test]
 async fn gc_skips_a_name_whose_directory_another_name_took() {
-    let (_dir, mut repo) = old_history().await;
-    let other = tempfile::tempdir().unwrap();
-    let factory = jj_lib::default_backend_factories::default_working_copy_factory();
-    let dir = other.path().join("w");
-    for name in ["b", "a"] {
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (_dir, mut repo) = old_history(backend).await;
+        let other = tempfile::tempdir().unwrap();
+        let factory = jj_lib::default_backend_factories::default_working_copy_factory();
+        let dir = other.path().join("w");
+        for name in ["b", "a"] {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+            std::fs::create_dir(&dir).unwrap();
+            Workspace::init_workspace_with_existing_repo(
+                &dir,
+                repo.repo_path(),
+                &repo.head().loader().load_at_head(None).await.unwrap(),
+                &*factory,
+                WorkspaceNameBuf::from(name),
+                None,
+            )
+            .await
+            .unwrap();
         }
-        std::fs::create_dir(&dir).unwrap();
-        Workspace::init_workspace_with_existing_repo(
-            &dir,
-            repo.repo_path(),
-            &repo.head().loader().load_at_head(None).await.unwrap(),
-            &*factory,
-            WorkspaceNameBuf::from(name),
-            None,
-        )
-        .await
-        .unwrap();
-    }
 
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert_eq!(outcome.abandon_blocked, None, "{outcome:?}");
-    assert!(outcome.operations_abandoned > 0);
-    let outcomes: Vec<(&str, &CheckoutOutcome)> = outcome
-        .checkouts
-        .iter()
-        .map(|moved| (moved.workspace.as_str(), &moved.outcome))
-        .collect();
-    let [
-        ("a", CheckoutOutcome::Rewritten { .. }),
-        ("b", CheckoutOutcome::Skipped { reason }),
-        ("default", CheckoutOutcome::ToHead { .. }),
-    ] = outcomes.as_slice()
-    else {
-        panic!("{outcomes:?}");
-    };
-    assert!(reason.contains("names workspace `a`"), "{reason}");
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert_eq!(outcome.abandon_blocked, None, "{outcome:?}");
+        assert!(outcome.operations_abandoned > 0);
+        let outcomes: Vec<(&str, &CheckoutOutcome)> = outcome
+            .checkouts
+            .iter()
+            .map(|moved| (moved.workspace.as_str(), &moved.outcome))
+            .collect();
+        let [
+            ("a", CheckoutOutcome::Rewritten { .. }),
+            ("b", CheckoutOutcome::Skipped { reason }),
+            ("default", CheckoutOutcome::ToHead { .. }),
+        ] = outcomes.as_slice()
+        else {
+            panic!("{outcomes:?}");
+        };
+        assert!(reason.contains("names workspace `a`"), "{reason}");
+    }
 }
 
 /// A busy lock blocks nothing when nothing is old enough to abandon.
 #[tokio::test]
 async fn a_busy_root_blocks_nothing_with_nothing_to_abandon() {
-    let (_dir, mut repo) = init().await;
-    two_snapshots(&mut repo).await;
-    let root = repo.workspace_root().to_owned();
-    let _lock = FileLock::lock(root.join(".jj/working_copy/working_copy.lock")).unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (_dir, mut repo) = init(backend).await;
+        two_snapshots(&mut repo).await;
+        let root = repo.workspace_root().to_owned();
+        let _lock = FileLock::lock(root.join(".jj/working_copy/working_copy.lock")).unwrap();
 
-    let outcome = repo.gc(keep()).await.unwrap();
-    assert_eq!(outcome.abandon_blocked, None);
-    assert_eq!(outcome.operations_abandoned, 0);
+        let outcome = repo.gc(keep()).await.unwrap();
+        assert_eq!(outcome.abandon_blocked, None);
+        assert_eq!(outcome.operations_abandoned, 0);
+    }
 }
 
 /// Whether `version`, `jj --version`'s output, names a `jj` CLI at jj-lib's
@@ -811,7 +862,9 @@ fn tree_of(root: &Path, commit: &CommitIdHex) -> String {
 /// wrote, so it skipped the write and the new commit named a missing tree.
 #[tokio::test]
 async fn a_tree_gc_pruned_is_written_again() {
-    let (_dir, mut repo) = init().await;
+    // Git-only: drives git's object store or a failing git gc,
+    // which a Reef-backend repository has none of (ADR 0128 decision 17).
+    let (_dir, mut repo) = init(TestBackend::Git).await;
     let root = repo.workspace_root().to_owned();
     let (c1, _c2) = two_snapshots(&mut repo).await;
     repo.gc(keep()).await.unwrap();
@@ -836,7 +889,9 @@ async fn a_tree_gc_pruned_is_written_again() {
 
 #[tokio::test]
 async fn a_tree_an_external_git_gc_pruned_is_written_again() {
-    let (_dir, mut repo) = init().await;
+    // Git-only: drives git's object store or a failing git gc,
+    // which a Reef-backend repository has none of (ADR 0128 decision 17).
+    let (_dir, mut repo) = init(TestBackend::Git).await;
     let root = repo.workspace_root().to_owned();
     let (c1, _c2) = two_snapshots(&mut repo).await;
     past_this_second().await;
@@ -894,7 +949,9 @@ fn settings_with_failing_git(dir: &Path) -> UserSettings {
 /// reopened all the same, so the pruned tree is written again.
 #[tokio::test]
 async fn a_failed_git_gc_still_reopens_the_store() {
-    let (_dir, mut repo) = init().await;
+    // Git-only: drives git's object store or a failing git gc,
+    // which a Reef-backend repository has none of (ADR 0128 decision 17).
+    let (_dir, mut repo) = init(TestBackend::Git).await;
     let root = repo.workspace_root().to_owned();
     let (c1, _c2) = two_snapshots(&mut repo).await;
     repo.gc(keep()).await.unwrap();

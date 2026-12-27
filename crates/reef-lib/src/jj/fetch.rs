@@ -39,9 +39,10 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::str_util::{StringExpression, StringPattern};
 use jj_lib::transaction::TransactionCommitError;
 
+use super::factories::BackendKind;
 use super::oplog::OpMeta;
 use super::push::{self, GitFailure, PushError};
-use super::repo::{CommitIdHex, OperationIdHex, Repo};
+use super::repo::{CommitIdHex, OperationIdHex, Repo, backend_kind_of};
 use super::revset;
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -212,6 +213,9 @@ pub fn plan_fetch(
     remote: &str,
     branches: &[String],
 ) -> Result<FetchPlan, FetchError> {
+    if backend_kind_of(repo.store()) == BackendKind::Reef {
+        return Err(FetchError::Plan(PushError::NoGitBackend));
+    }
     if branches.len() > MAX_BRANCHES {
         return Err(FetchError::TooManyBranches);
     }
@@ -292,6 +296,9 @@ pub fn fetch(
     plan: &FetchPlan,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<FetchedRefs, FetchError> {
+    if backend_kind_of(repo.store()) == BackendKind::Reef {
+        return Err(FetchError::Plan(PushError::NoGitBackend));
+    }
     let mut options =
         jj_lib::git::GitSettings::from_settings(repo.settings())?.to_subprocess_options();
     options.environment = push::push_environment(env, push::core_ssh_command(repo).as_deref());
@@ -412,6 +419,9 @@ impl Repo {
         meta: &OpMeta,
     ) -> Result<RecordedFetch, FetchError> {
         let repo = Arc::clone(&self.repo);
+        if backend_kind_of(repo.store()) == BackendKind::Reef {
+            return Err(FetchError::Plan(PushError::NoGitBackend));
+        }
         let followed = |branch: &str| follow.iter().any(|name| name == branch);
         let mut catch_up: Vec<(usize, CommitId)> = Vec::new();
         let remote = RemoteName::new(&fetched.remote);
