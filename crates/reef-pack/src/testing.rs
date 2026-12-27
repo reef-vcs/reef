@@ -234,6 +234,22 @@ pub fn set_now_ms(ms: Option<i64>) {
 
 static RESYNC_CANDIDATES_HASHED: AtomicU64 = AtomicU64::new(0);
 static RESYNC_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
+static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Resets the count of index transactions that committed.
+pub fn reset_transactions() {
+    TRANSACTIONS.store(0, Ordering::SeqCst);
+}
+
+/// How many index transactions committed since the last reset.
+pub fn transactions() -> u64 {
+    TRANSACTIONS.load(Ordering::SeqCst)
+}
+
+/// Counts one committed index transaction for the testing counters.
+pub(crate) fn count_transaction() {
+    TRANSACTIONS.fetch_add(1, Ordering::SeqCst);
+}
 
 /// Resets the counts of resync candidates and bytes that reached record verification.
 pub fn reset_resync_candidates_hashed() {

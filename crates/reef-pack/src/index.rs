@@ -146,6 +146,8 @@ impl Index {
                     let _ = conn.execute_batch("ROLLBACK");
                     return Err(error.into());
                 }
+                #[cfg(feature = "testing")]
+                crate::testing::count_transaction();
                 Ok(value)
             }
             Err(error) => {
