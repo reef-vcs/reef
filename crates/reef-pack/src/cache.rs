@@ -456,7 +456,9 @@ impl ObjectCache {
     /// Inserts an object this machine wrote (`write_file`, `write_tree`). It verifies exactly
     /// as [`ObjectCache::insert`] does and also records a tree's file sizes.
     pub fn insert_local(&self, encoding: &[u8], on_store: bool) -> Result<ObjectId, CacheError> {
-        self.insert_impl(encoding, on_store, true)
+        let id = self.insert_impl(encoding, on_store, true)?;
+        hook::hit(HookPoint::AfterLocalInsert);
+        Ok(id)
     }
 
     fn insert_impl(

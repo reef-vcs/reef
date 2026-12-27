@@ -42,7 +42,7 @@ use reef_lib::jj::{OpKind, OpMeta, Unfinished};
 use tempfile::TempDir;
 
 mod common;
-use common::TestBackend;
+use common::{GIT_ONLY, TestBackend};
 
 fn settings() -> UserSettings {
     user_settings(&Identity {
@@ -596,7 +596,7 @@ async fn jj_cli_lists_reef_workspace() {
         return;
     }
     println!("using jj CLI {:?}", version.trim());
-    let (mut fx, commit) = Fixture::with_files(TestBackend::Git).await;
+    let (mut fx, commit) = Fixture::with_files(GIT_ONLY).await;
     let (_ws, root, _) = fx.create("reef-x", StartPoint::Edit(commit)).await;
     let jj = |dir: &Path, args: &[&str]| {
         std::process::Command::new("jj")
@@ -4092,7 +4092,7 @@ fn git_available() -> bool {
 // internal-git one is not colocated.
 #[tokio::test]
 async fn colocated_repository_imports_git_branches() {
-    let (internal, _) = Fixture::with_files(TestBackend::Git).await;
+    let (internal, _) = Fixture::with_files(GIT_ONLY).await;
     assert!(!internal.main.is_colocated());
     if !git_available() {
         eprintln!("skipped: no git on PATH");

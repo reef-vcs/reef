@@ -1011,6 +1011,11 @@ impl Pipeline<'_> {
         repo.set_head(head);
         let behind = match self.begin(repo, &sources, &permit) {
             Ok(pending) => {
+                // The commit job runs on the repository thread's current
+                // store, which may have reopened while this scan wrote. Make
+                // the objects this handle wrote durable first (ADR 0128
+                // decisions 8 and 9).
+                pending.flush_reef_cache()?;
                 drop(permit);
                 let (ran, new_head) = self.record(pending);
                 if let Some(new_head) = new_head {
@@ -1033,6 +1038,7 @@ impl Pipeline<'_> {
         let head = self.reload()?;
         repo.set_head(head);
         let pending = self.begin(repo, &sources, &permit)?;
+        pending.flush_reef_cache()?;
         drop(permit);
         let (ran, new_head) = self.record(pending);
         if let Some(new_head) = new_head {

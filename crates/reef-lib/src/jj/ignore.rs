@@ -8,6 +8,7 @@ use jj_lib::gitignore::{GitIgnoreError, GitIgnoreFile};
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 
+use super::factories::BackendKind;
 use super::repo::Repo;
 
 /// Ignore sources beyond git's own, each repository-root relative. The
@@ -52,10 +53,16 @@ impl Repo {
     /// Ignore rules that apply before the repository's own `.gitignore`
     /// files: git's `core.excludesFile` (or `$XDG_CONFIG_HOME/git/ignore`)
     /// and the git repo's `info/exclude`. Mirrors jj-cli's `base_ignores`.
+    /// A Reef-backend repository has no git repository or config, so only
+    /// tracked `.gitignore` files apply (ADR 0128 decision 12).
     pub(crate) fn base_ignores(&self) -> Result<Arc<GitIgnoreFile>, GitIgnoreError> {
         let mut ignores = GitIgnoreFile::empty();
-        let Ok(git_backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
-            return Ok(ignores);
+        let git_backend = match self.backend_kind() {
+            BackendKind::Reef => return Ok(ignores),
+            BackendKind::Git => match jj_lib::git::get_git_backend(self.repo.store()) {
+                Ok(git_backend) => git_backend,
+                Err(_) => return Ok(ignores),
+            },
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let git_repo = git_backend.git_repo();

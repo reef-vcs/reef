@@ -61,6 +61,12 @@ message Repository {
   bool colocated = 3;
   // When it was registered.
   google.protobuf.Timestamp registered_at = 4;
+  // The repository's object backend: `git` or `reef` (ADR 0128 decision 12).
+  // Read from the loaded repository's store, never stored in the daemon's
+  // database. Empty when the daemon cannot read it (a repository it has not
+  // opened whose `store/type` is missing, unreadable or names another
+  // backend), and from daemons before revision 80; show it as unknown.
+  string backend = 5;
 }
 
 // What to do when no jj repository contains the path (R1.25).

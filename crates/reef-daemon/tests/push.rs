@@ -910,3 +910,52 @@ async fn a_welcome_ends_at_its_length_not_the_close() {
         Some(201)
     );
 }
+
+/// R4.03 PR 7 test 4 (ADR 0128 decision 17): on a Reef-backend repository
+/// the git RPCs answer `NO_GIT_BACKEND`. Kept in this test binary so its
+/// nextest name is `push::git_rpcs_answer_no_git_backend` as the ticket
+/// names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_rpcs_answer_no_git_backend() {
+    use reef_daemon::client::ClientError;
+    use reef_daemon::testing::{TestBackend, TestDaemon};
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_on(TestBackend::Reef, Preset::Small).await;
+    let check = |error: ClientError| {
+        let ClientError::Rpc { status, reason, .. } = &error else {
+            panic!("not an RPC error: {error:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        assert_eq!(reason, reef_api::error::NO_GIT_BACKEND, "{error:?}");
+    };
+    check(
+        daemon
+            .client
+            .publish_change(reef_api::v1::PublishChangeRequest {
+                repo: repo.id.clone(),
+                revision: "@".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err(),
+    );
+    check(
+        daemon
+            .client
+            .fetch_git_remote(reef_api::v1::FetchGitRemoteRequest {
+                repo: repo.id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err(),
+    );
+    check(
+        daemon
+            .client
+            .push_landed(reef_api::v1::PushLandedRequest {
+                repo: repo.id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err(),
+    );
+}

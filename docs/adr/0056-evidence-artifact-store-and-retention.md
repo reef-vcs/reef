@@ -4,6 +4,7 @@
 - Date: 2026-11-06
 - Ticket: R3.02
 - Amends: [0055](0055-evidence-object-format.md) (decision 5: retention deletes evidence), [0020](0020-local-backup-format.md) (the layout gains `repos/<id>/artifacts/`), [0029](0029-daemon-api-v1.md) (decision 12's exceptions gain `UploadArtifact`)
+- Amended by: [0129](0129-store-server.md) (decision 2's blob storage is the store's bucket, with `r/<repo>/a/` reserved for R4.07's artifact bytes)
 
 ## Context
 

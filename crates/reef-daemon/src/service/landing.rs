@@ -558,6 +558,22 @@ impl LandingService for LandingHandler {
         let state = &self.state;
         let target = target(state, &request.repo, "")?;
         let repo = target.repo.id;
+        // A Reef-backend repository has no git object store: pushing landed
+        // history to a git branch answers NO_GIT_BACKEND (ADR 0128 decision
+        // 17), before any destination lookup.
+        if target
+            .handle
+            .call(|head| head.repo.backend_kind())
+            .await
+            .map_err(status)?
+            == reef_lib::jj::BackendKind::Reef
+        {
+            let context = crate::publish::Context::new(state, target.repo.root.clone(), "");
+            return Err(crate::publish::status(
+                &crate::publish::PublishError::Push(reef_lib::jj::push::PushError::NoGitBackend),
+                &context,
+            ));
+        }
         // Git's refs first (the destination may be a git branch jj has not
         // imported yet), then the destination: the one named, else
         // `trunk()`'s bookmark; whether it exists; and `trunk()`'s name.

@@ -4,7 +4,7 @@
 - Date: 2026-10-31
 - Ticket: R2.08
 - Amends: [0027](0027-trust-boundaries-in-phase-1.md), [0031](0031-writes-over-jj-state.md)
-- Amended by: [0057](0057-operator-identities-and-session-keys.md) (a token may be linked to an operator identity at creation; `IssueSessionKey`'s rule is `Rule::LinkedIdentity`), [0095](0095-paired-devices.md) (a third scope, a paired device's; a pairing code is the one credential besides a token, for one method; decision 11: a live token passes on a connection opened before its address's backoff)
+- Amended by: [0057](0057-operator-identities-and-session-keys.md) (a token may be linked to an operator identity at creation; `IssueSessionKey`'s rule is `Rule::LinkedIdentity`), [0095](0095-paired-devices.md) (a third scope, a paired device's; a pairing code is the one credential besides a token, for one method; decision 11: a live token passes on a connection opened before its address's backoff), [0129](0129-store-server.md) (for the store's listener only: decisions 3, 5, 8 and 11's handshake, revocation, per-token stream and connection limits)
 
 ## Context
 

@@ -25,7 +25,8 @@ use reef_api::v1::{
 use reef_daemon::client::Client;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::testing::{
-    SyntheticRepo, TestDaemon, WebConnector, no_automatic_snapshots, test_settings, web_connector,
+    SyntheticRepo, TestBackend, TestDaemon, WebConnector, no_automatic_snapshots, test_settings,
+    web_connector,
 };
 use reef_testing::synth::Preset;
 use tonic::body::Body;
@@ -41,14 +42,17 @@ fn plain(config: &mut reef_daemon::config::Config) {
     config.file.history.enabled = false;
 }
 
-async fn fixture() -> (TestDaemon, SyntheticRepo) {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, plain).await;
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, plain).await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
 
-async fn remote_fixture() -> (TestDaemon, SyntheticRepo, SocketAddr, String) {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
+async fn remote_fixture_on(
+    backend: TestBackend,
+) -> (TestDaemon, SyntheticRepo, SocketAddr, String) {
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
         plain(config);
         config.file.remote.enabled = true;
         "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
@@ -173,9 +177,7 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
     let (root, name, commit) = (repo.root.clone(), name.to_owned(), commit.to_owned());
     tokio::task::spawn_blocking(move || {
         use jj_lib::backend::CommitId;
-        use jj_lib::default_backend_factories::{
-            default_backend_factories, default_working_copy_factories,
-        };
+        use jj_lib::default_backend_factories::default_working_copy_factories;
         use jj_lib::op_store::RefTarget;
         use jj_lib::ref_name::RefName;
         let settings = test_settings();
@@ -184,7 +186,7 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
             .unwrap()
             .load(
                 &settings,
-                &default_backend_factories(),
+                &reef_lib::jj::store_factories(std::sync::Arc::new(reef_lib::jj::NoSources)),
                 &default_working_copy_factories(),
             )
             .unwrap();
@@ -203,198 +205,213 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
 // 11
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_undoes_its_own_snapshot() {
-    let (daemon, repo) = fixture().await;
-    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
-    let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
-    let op = write(&alpha, &a, "a.txt", "one\n").await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+        let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
+        let op = write(&alpha, &a, "a.txt", "one\n").await;
 
-    let undone = alpha
-        .undo_operation(undo(&repo.id, &a.id, &op))
-        .await
-        .unwrap();
-    let operation = undone.operation.unwrap();
-    assert_eq!(operation.kind(), v1::OperationKind::Undo);
-    assert_eq!(
-        reef_undo(&operation),
-        ("agent".to_owned(), "own".to_owned())
-    );
-    let attr = operation
-        .attributes
-        .get("reef.undo")
-        .and_then(|value| reef_lib::jj::oplog::UndoAttr::decode(value))
-        .expect("a reef.undo attribute");
-    assert!(attr.id.as_deref().is_some_and(|id| id.starts_with("und_")));
-    daemon.stop().await;
+        let undone = alpha
+            .undo_operation(undo(&repo.id, &a.id, &op))
+            .await
+            .unwrap();
+        let operation = undone.operation.unwrap();
+        assert_eq!(operation.kind(), v1::OperationKind::Undo);
+        assert_eq!(
+            reef_undo(&operation),
+            ("agent".to_owned(), "own".to_owned())
+        );
+        let attr = operation
+            .attributes
+            .get("reef.undo")
+            .and_then(|value| reef_lib::jj::oplog::UndoAttr::decode(value))
+            .expect("a reef.undo attribute");
+        assert!(attr.id.as_deref().is_some_and(|id| id.starts_with("und_")));
+        daemon.stop().await;
+    }
 }
 
 // 12
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_undo_another_workspaces_operation() {
-    let (daemon, repo) = fixture().await;
-    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
-    let beta = daemon.client.clone().with_agent("agent-b").unwrap();
-    let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
-    let b = create_as(&beta, &repo.id, "agent-b@test", None, None).await;
-    let op = write(&alpha, &a, "a.txt", "one\n").await;
-    let before = daemon
-        .client
-        .list_operations_page(ListOperationsRequest {
-            repo: repo.id.clone(),
-            ..ListOperationsRequest::default()
-        })
-        .await
-        .unwrap()
-        .operations
-        .len();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+        let beta = daemon.client.clone().with_agent("agent-b").unwrap();
+        let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
+        let b = create_as(&beta, &repo.id, "agent-b@test", None, None).await;
+        let op = write(&alpha, &a, "a.txt", "one\n").await;
+        let before = daemon
+            .client
+            .list_operations_page(ListOperationsRequest {
+                repo: repo.id.clone(),
+                ..ListOperationsRequest::default()
+            })
+            .await
+            .unwrap()
+            .operations
+            .len();
 
-    let error = beta
-        .undo_operation(undo(&repo.id, &b.id, &op))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&error), tonic::Code::PermissionDenied);
-    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
-    assert_eq!(metadata(&error, "owner"), "workspace");
-    assert_eq!(metadata(&error, "workspace_id"), a.id);
-    assert_eq!(metadata(&error, "operation_id"), op);
-    let advice = error.advice().unwrap();
-    assert_eq!(
-        advice.next[..4],
-        [
-            "reef".to_owned(),
-            "ask".to_owned(),
-            "--reason".to_owned(),
-            "decision".to_owned()
-        ]
-    );
+        let error = beta
+            .undo_operation(undo(&repo.id, &b.id, &op))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), tonic::Code::PermissionDenied);
+        assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+        assert_eq!(metadata(&error, "owner"), "workspace");
+        assert_eq!(metadata(&error, "workspace_id"), a.id);
+        assert_eq!(metadata(&error, "operation_id"), op);
+        let advice = error.advice().unwrap();
+        assert_eq!(
+            advice.next[..4],
+            [
+                "reef".to_owned(),
+                "ask".to_owned(),
+                "--reason".to_owned(),
+                "decision".to_owned()
+            ]
+        );
 
-    let after = daemon
-        .client
-        .list_operations_page(ListOperationsRequest {
-            repo: repo.id.clone(),
-            ..ListOperationsRequest::default()
-        })
-        .await
-        .unwrap()
-        .operations
-        .len();
-    assert_eq!(after, before, "nothing was written");
-    assert!(
-        Path::new(&a.path).join("a.txt").is_file(),
-        "A keeps its file"
-    );
-    daemon.stop().await;
+        let after = daemon
+            .client
+            .list_operations_page(ListOperationsRequest {
+                repo: repo.id.clone(),
+                ..ListOperationsRequest::default()
+            })
+            .await
+            .unwrap()
+            .operations
+            .len();
+        assert_eq!(after, before, "nothing was written");
+        assert!(
+            Path::new(&a.path).join("a.txt").is_file(),
+            "A keeps its file"
+        );
+        daemon.stop().await;
+    }
 }
 
 // 13
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_agent_in_a_later_workspace() {
-    let (daemon, repo) = fixture().await;
-    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
-    let a1 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
-    let first = write(&alpha, &a1, "a.txt", "one\n").await;
-    let second = write(&alpha, &a1, "a.txt", "two\n").await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+        let a1 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
+        let first = write(&alpha, &a1, "a.txt", "one\n").await;
+        let second = write(&alpha, &a1, "a.txt", "two\n").await;
 
-    // The same agent, the same declared client session: its later
-    // workspace may undo what the earlier one recorded.
-    let a2 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
-    let undone = alpha
-        .undo_operation(undo(&repo.id, &a2.id, &second))
-        .await
-        .unwrap();
-    assert_eq!(
-        reef_undo(&undone.operation.unwrap()),
-        ("agent".to_owned(), "own".to_owned())
-    );
+        // The same agent, the same declared client session: its later
+        // workspace may undo what the earlier one recorded.
+        let a2 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
+        let undone = alpha
+            .undo_operation(undo(&repo.id, &a2.id, &second))
+            .await
+            .unwrap();
+        assert_eq!(
+            reef_undo(&undone.operation.unwrap()),
+            ("agent".to_owned(), "own".to_owned())
+        );
 
-    // Another declared session is another agent.
-    let a3 = create_as(&alpha, &repo.id, "agent-a@test", Some("s2"), None).await;
-    let error = alpha
-        .undo_operation(undo(&repo.id, &a3.id, &first))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
-    assert_eq!(metadata(&error, "owner"), "workspace");
-    daemon.stop().await;
+        // Another declared session is another agent.
+        let a3 = create_as(&alpha, &repo.id, "agent-a@test", Some("s2"), None).await;
+        let error = alpha
+            .undo_operation(undo(&repo.id, &a3.id, &first))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+        assert_eq!(metadata(&error, "owner"), "workspace");
+        daemon.stop().await;
+    }
 }
 
 // 14
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_undoes_anything() {
-    let (daemon, repo) = fixture().await;
-    let beta = daemon.client.clone().with_agent("agent-b").unwrap();
-    let a = create_as(&daemon.client, &repo.id, "agent-a@test", None, None).await;
-    let b1 = create_as(&beta, &repo.id, "agent-b@test", None, None).await;
-    let first = write(&beta, &b1, "b.txt", "one\n").await;
-    let b2 = create_as(&beta, &repo.id, "agent-b@test", None, None).await;
-    let second = write(&beta, &b2, "b.txt", "two\n").await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let beta = daemon.client.clone().with_agent("agent-b").unwrap();
+        let a = create_as(&daemon.client, &repo.id, "agent-a@test", None, None).await;
+        let b1 = create_as(&beta, &repo.id, "agent-b@test", None, None).await;
+        let first = write(&beta, &b1, "b.txt", "one\n").await;
+        let b2 = create_as(&beta, &repo.id, "agent-b@test", None, None).await;
+        let second = write(&beta, &b2, "b.txt", "two\n").await;
 
-    // A call with no agent name is a person's, even naming A.
-    let undone = daemon
-        .client
-        .undo_operation(undo(&repo.id, &a.id, &first))
-        .await
-        .unwrap();
-    assert_eq!(
-        reef_undo(&undone.operation.unwrap()),
-        ("human".to_owned(), "person".to_owned())
-    );
+        // A call with no agent name is a person's, even naming A.
+        let undone = daemon
+            .client
+            .undo_operation(undo(&repo.id, &a.id, &first))
+            .await
+            .unwrap();
+        assert_eq!(
+            reef_undo(&undone.operation.unwrap()),
+            ("human".to_owned(), "person".to_owned())
+        );
 
-    // An agent that declares HUMAN is a person's too.
-    let mut human = undo(&repo.id, &a.id, &second);
-    human.actor = v1::TransitionActor::Human.into();
-    let undone = beta.undo_operation(human).await.unwrap();
-    assert_eq!(
-        reef_undo(&undone.operation.unwrap()),
-        ("human".to_owned(), "person".to_owned())
-    );
-    daemon.stop().await;
+        // An agent that declares HUMAN is a person's too.
+        let mut human = undo(&repo.id, &a.id, &second);
+        human.actor = v1::TransitionActor::Human.into();
+        let undone = beta.undo_operation(human).await.unwrap();
+        assert_eq!(
+            reef_undo(&undone.operation.unwrap()),
+            ("human".to_owned(), "person".to_owned())
+        );
+        daemon.stop().await;
+    }
 }
 
 // 15
 #[tokio::test(flavor = "multi_thread")]
 async fn unowned_operations_need_a_person() {
-    let (daemon, repo) = fixture().await;
-    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
-    let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
-    let change = commit_on(&daemon.client, &repo.id, "root()", &[("x.txt", "x\n")]).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+        let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
+        let change = commit_on(&daemon.client, &repo.id, "root()", &[("x.txt", "x\n")]).await;
 
-    // Another jj client at the registered root describes the commit: no
-    // Reef attributes, no workspace name, so nobody owns it.
-    let root = repo.root.clone();
-    let commit = change.commit_id.clone();
-    let op = tokio::task::spawn_blocking(move || {
-        let mut repo =
-            pollster::block_on(reef_lib::jj::Repo::open(&root, &test_settings())).unwrap();
-        let described = pollster::block_on(repo.describe_commit(
-            &commit.parse().unwrap(),
-            "outside words",
-            &reef_lib::jj::OpMeta::new(reef_lib::jj::OpKind::External, "outside describe"),
-        ))
-        .unwrap()
-        .unwrap();
-        described.op_id.to_string()
-    })
-    .await
-    .unwrap();
-
-    let error = alpha
-        .undo_operation(undo(&repo.id, &a.id, &op))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
-    assert_eq!(metadata(&error, "owner"), "unowned");
-    assert_eq!(metadata(&error, "caller"), "agent");
-
-    let undone = daemon
-        .client
-        .undo_operation(undo(&repo.id, &a.id, &op))
+        // Another jj client at the registered root describes the commit: no
+        // Reef attributes, no workspace name, so nobody owns it.
+        let root = repo.root.clone();
+        let commit = change.commit_id.clone();
+        let op = tokio::task::spawn_blocking(move || {
+            let mut repo =
+                pollster::block_on(reef_lib::jj::Repo::open(&root, &test_settings())).unwrap();
+            let described = pollster::block_on(repo.describe_commit(
+                &commit.parse().unwrap(),
+                "outside words",
+                &reef_lib::jj::OpMeta::new(reef_lib::jj::OpKind::External, "outside describe"),
+            ))
+            .unwrap()
+            .unwrap();
+            described.op_id.to_string()
+        })
         .await
         .unwrap();
-    assert_eq!(
-        reef_undo(&undone.operation.unwrap()),
-        ("human".to_owned(), "person".to_owned())
-    );
-    daemon.stop().await;
+
+        let error = alpha
+            .undo_operation(undo(&repo.id, &a.id, &op))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+        assert_eq!(metadata(&error, "owner"), "unowned");
+        assert_eq!(metadata(&error, "caller"), "agent");
+
+        let undone = daemon
+            .client
+            .undo_operation(undo(&repo.id, &a.id, &op))
+            .await
+            .unwrap();
+        assert_eq!(
+            reef_undo(&undone.operation.unwrap()),
+            ("human".to_owned(), "person".to_owned())
+        );
+        daemon.stop().await;
+    }
 }
 
 // 16
@@ -404,162 +421,165 @@ async fn unowned_operations_need_a_person() {
     reason = "one token's own undo, every refusal of another's, and a socket-recorded transition"
 )]
 async fn remote_tokens_undo_their_own() {
-    let (daemon, repo, addr, fingerprint) = remote_fixture().await;
-    let target = |token: &str| RemoteTarget {
-        name: None,
-        url: RemoteUrl {
-            host: addr.ip().to_string(),
-            port: addr.port(),
-        },
-        fingerprint: Some(fingerprint.clone()),
-        token: Some(Token::new(token)),
-    };
-    let secret = |name: &str| {
-        let client = daemon.client.clone();
-        let name = name.to_owned();
-        async move {
-            client
-                .create_remote_token(&name, RemoteScope::Write, Some(Duration::from_hours(1)))
-                .await
-                .unwrap()
-                .secret
-        }
-    };
-    let t = Client::connect_remote(&target(&secret("t").await))
-        .await
-        .unwrap();
-    let u = Client::connect_remote(&target(&secret("u").await))
-        .await
-        .unwrap();
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo, addr, fingerprint) = remote_fixture_on(backend).await;
+        let target = |token: &str| RemoteTarget {
+            name: None,
+            url: RemoteUrl {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            },
+            fingerprint: Some(fingerprint.clone()),
+            token: Some(Token::new(token)),
+        };
+        let secret = |name: &str| {
+            let client = daemon.client.clone();
+            let name = name.to_owned();
+            async move {
+                client
+                    .create_remote_token(&name, RemoteScope::Write, Some(Duration::from_hours(1)))
+                    .await
+                    .unwrap()
+                    .secret
+            }
+        };
+        let t = Client::connect_remote(&target(&secret("t").await))
+            .await
+            .unwrap();
+        let u = Client::connect_remote(&target(&secret("u").await))
+            .await
+            .unwrap();
 
-    let workspace = t
-        .create_workspace(CreateWorkspaceRequest {
-            repo: repo.id.clone(),
-            owner: "token-t".to_owned(),
-            ..CreateWorkspaceRequest::default()
-        })
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
-    let first = write(&t, &workspace, "t.txt", "one\n").await;
-    let second = write(&t, &workspace, "t.txt", "two\n").await;
+        let workspace = t
+            .create_workspace(CreateWorkspaceRequest {
+                repo: repo.id.clone(),
+                owner: "token-t".to_owned(),
+                ..CreateWorkspaceRequest::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        let first = write(&t, &workspace, "t.txt", "one\n").await;
+        let second = write(&t, &workspace, "t.txt", "two\n").await;
 
-    // T undoes what it recorded.
-    let undone = t
-        .undo_operation(undo(&repo.id, &workspace.id, &second))
-        .await
-        .unwrap();
-    assert_eq!(
-        reef_undo(&undone.operation.unwrap()),
-        ("agent".to_owned(), "own".to_owned())
-    );
+        // T undoes what it recorded.
+        let undone = t
+            .undo_operation(undo(&repo.id, &workspace.id, &second))
+            .await
+            .unwrap();
+        assert_eq!(
+            reef_undo(&undone.operation.unwrap()),
+            ("agent".to_owned(), "own".to_owned())
+        );
 
-    // U may not undo T's operation, nor name T's workspace.
-    let error = u
-        .undo_operation(undo(&repo.id, "", &first))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&error), tonic::Code::PermissionDenied);
-    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
-    assert_eq!(metadata(&error, "owner"), "token");
-    assert_eq!(metadata(&error, "caller"), "token");
-    let advice = error.advice().unwrap();
-    assert!(
-        advice.hint.contains("Through the remote listener"),
-        "{advice:?}"
-    );
-    assert_eq!(
-        advice.next[..4],
-        [
-            "reef".to_owned(),
-            "ask".to_owned(),
-            "--reason".to_owned(),
-            "decision".to_owned()
-        ]
-    );
-    assert!(
-        advice.next[5].contains("another remote token"),
-        "{advice:?}"
-    );
-    let error = u
-        .undo_operation(undo(&repo.id, &workspace.id, &first))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason(), "REMOTE_WORKSPACE_NOT_OWNED");
+        // U may not undo T's operation, nor name T's workspace.
+        let error = u
+            .undo_operation(undo(&repo.id, "", &first))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), tonic::Code::PermissionDenied);
+        assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+        assert_eq!(metadata(&error, "owner"), "token");
+        assert_eq!(metadata(&error, "caller"), "token");
+        let advice = error.advice().unwrap();
+        assert!(
+            advice.hint.contains("Through the remote listener"),
+            "{advice:?}"
+        );
+        assert_eq!(
+            advice.next[..4],
+            [
+                "reef".to_owned(),
+                "ask".to_owned(),
+                "--reason".to_owned(),
+                "decision".to_owned()
+            ]
+        );
+        assert!(
+            advice.next[5].contains("another remote token"),
+            "{advice:?}"
+        );
+        let error = u
+            .undo_operation(undo(&repo.id, &workspace.id, &first))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "REMOTE_WORKSPACE_NOT_OWNED");
 
-    // Nor a transition T recorded.
-    let base = commit_on(
-        &daemon.client,
-        &repo.id,
-        "root()",
-        &[("base.txt", "base\n")],
-    )
-    .await;
-    bookmark(&repo, "main", &base.commit_id).await;
-    let change = commit_on(
-        &daemon.client,
-        &repo.id,
-        &base.commit_id,
-        &[("p.txt", "p\n")],
-    )
-    .await;
-    let proposal = t
-        .transition_change(TransitionChangeRequest {
-            repo: repo.id.clone(),
-            revision: change.commit_id.clone(),
-            to: v1::LifecycleState::Proposed.into(),
-            ..TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let error = u
-        .undo_operation(undo(&repo.id, "", &proposal.id))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
-    assert_eq!(metadata(&error, "owner"), "token");
+        // Nor a transition T recorded.
+        let base = commit_on(
+            &daemon.client,
+            &repo.id,
+            "root()",
+            &[("base.txt", "base\n")],
+        )
+        .await;
+        bookmark(&repo, "main", &base.commit_id).await;
+        let change = commit_on(
+            &daemon.client,
+            &repo.id,
+            &base.commit_id,
+            &[("p.txt", "p\n")],
+        )
+        .await;
+        let proposal = t
+            .transition_change(TransitionChangeRequest {
+                repo: repo.id.clone(),
+                revision: change.commit_id.clone(),
+                to: v1::LifecycleState::Proposed.into(),
+                ..TransitionChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let error = u
+            .undo_operation(undo(&repo.id, "", &proposal.id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+        assert_eq!(metadata(&error, "owner"), "token");
 
-    // A socket call transitions a change naming T's workspace: the
-    // operation is recorded for the workspace with no token, and the scope
-    // rule alone lets T undo it, with no row to re-check.
-    let socket_change = commit_on(
-        &daemon.client,
-        &repo.id,
-        &base.commit_id,
-        &[("s.txt", "s\n")],
-    )
-    .await;
-    let by_socket = daemon
-        .client
-        .transition_change(TransitionChangeRequest {
-            repo: repo.id.clone(),
-            workspace: workspace.id.clone(),
-            revision: socket_change.commit_id.clone(),
-            to: v1::LifecycleState::Proposed.into(),
-            ..TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let undone = t
-        .undo_operation(undo(&repo.id, &workspace.id, &by_socket.id))
-        .await
-        .unwrap();
-    assert_eq!(
-        reef_undo(&undone.operation.unwrap()),
-        ("agent".to_owned(), "own".to_owned())
-    );
-    let error = u
-        .undo_operation(undo(&repo.id, "", &by_socket.id))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
-    assert_eq!(metadata(&error, "owner"), "workspace");
-    daemon.stop().await;
+        // A socket call transitions a change naming T's workspace: the
+        // operation is recorded for the workspace with no token, and the scope
+        // rule alone lets T undo it, with no row to re-check.
+        let socket_change = commit_on(
+            &daemon.client,
+            &repo.id,
+            &base.commit_id,
+            &[("s.txt", "s\n")],
+        )
+        .await;
+        let by_socket = daemon
+            .client
+            .transition_change(TransitionChangeRequest {
+                repo: repo.id.clone(),
+                workspace: workspace.id.clone(),
+                revision: socket_change.commit_id.clone(),
+                to: v1::LifecycleState::Proposed.into(),
+                ..TransitionChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let undone = t
+            .undo_operation(undo(&repo.id, &workspace.id, &by_socket.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            reef_undo(&undone.operation.unwrap()),
+            ("agent".to_owned(), "own".to_owned())
+        );
+        let error = u
+            .undo_operation(undo(&repo.id, "", &by_socket.id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+        assert_eq!(metadata(&error, "owner"), "workspace");
+        daemon.stop().await;
+    }
 }
 
 // 2. A released workspace's session has ended; the same agent's next
@@ -569,169 +589,175 @@ async fn remote_tokens_undo_their_own() {
 // agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_released_workspaces_transition_follows_the_same_agent() {
-    let (daemon, repo) = fixture().await;
-    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
-    let base = commit_on(
-        &daemon.client,
-        &repo.id,
-        "root()",
-        &[("base.txt", "base\n")],
-    )
-    .await;
-    bookmark(&repo, "main", &base.commit_id).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+        let base = commit_on(
+            &daemon.client,
+            &repo.id,
+            "root()",
+            &[("base.txt", "base\n")],
+        )
+        .await;
+        bookmark(&repo, "main", &base.commit_id).await;
 
-    let a1 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
-    let snapshot = write(&alpha, &a1, "a.txt", "one\n").await;
-    let change = alpha
-        .get_workspace(v1::GetWorkspaceRequest {
-            repo: repo.id.clone(),
-            workspace: a1.id.clone(),
-            ..v1::GetWorkspaceRequest::default()
-        })
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
-    let proposal = alpha
-        .transition_change(TransitionChangeRequest {
-            repo: repo.id.clone(),
-            workspace: a1.id.clone(),
-            revision: change.commit_id.clone(),
-            to: v1::LifecycleState::Proposed.into(),
-            ..TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    daemon
-        .client
-        .release_workspace(&repo.id, &a1.id, false, false)
-        .await
-        .unwrap();
+        let a1 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
+        let snapshot = write(&alpha, &a1, "a.txt", "one\n").await;
+        let change = alpha
+            .get_workspace(v1::GetWorkspaceRequest {
+                repo: repo.id.clone(),
+                workspace: a1.id.clone(),
+                ..v1::GetWorkspaceRequest::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        let proposal = alpha
+            .transition_change(TransitionChangeRequest {
+                repo: repo.id.clone(),
+                workspace: a1.id.clone(),
+                revision: change.commit_id.clone(),
+                to: v1::LifecycleState::Proposed.into(),
+                ..TransitionChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        daemon
+            .client
+            .release_workspace(&repo.id, &a1.id, false, false)
+            .await
+            .unwrap();
 
-    let a2 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
-    // The snapshot moved the released working copy, so jj still refuses it.
-    let error = alpha
-        .undo_operation(undo(&repo.id, &a2.id, &snapshot))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason(), "OPERATION_SUPERSEDED");
-    // The transition did not move it, so the ended session's operation
-    // follows the same agent to its next workspace.
-    let undone = alpha
-        .undo_operation(undo(&repo.id, &a2.id, &proposal.id))
-        .await
-        .unwrap();
-    assert_eq!(
-        reef_undo(&undone.operation.unwrap()),
-        ("agent".to_owned(), "own".to_owned())
-    );
+        let a2 = create_as(&alpha, &repo.id, "agent-a@test", Some("s1"), None).await;
+        // The snapshot moved the released working copy, so jj still refuses it.
+        let error = alpha
+            .undo_operation(undo(&repo.id, &a2.id, &snapshot))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "OPERATION_SUPERSEDED");
+        // The transition did not move it, so the ended session's operation
+        // follows the same agent to its next workspace.
+        let undone = alpha
+            .undo_operation(undo(&repo.id, &a2.id, &proposal.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            reef_undo(&undone.operation.unwrap()),
+            ("agent".to_owned(), "own".to_owned())
+        );
 
-    let a3 = create_as(&alpha, &repo.id, "agent-a@test", Some("s2"), None).await;
-    let error = alpha
-        .undo_operation(undo(&repo.id, &a3.id, &proposal.id))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
-    assert_eq!(metadata(&error, "owner"), "workspace");
-    daemon.stop().await;
+        let a3 = create_as(&alpha, &repo.id, "agent-a@test", Some("s2"), None).await;
+        let error = alpha
+            .undo_operation(undo(&repo.id, &a3.id, &proposal.id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "OPERATION_NOT_OWNED");
+        assert_eq!(metadata(&error, "owner"), "workspace");
+        daemon.stop().await;
+    }
 }
 
 // 17 (#244)
 #[tokio::test(flavor = "multi_thread")]
 async fn undone_transitions_record_the_actor() {
-    let (daemon, repo) = fixture().await;
-    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
-    let base = commit_on(
-        &daemon.client,
-        &repo.id,
-        "root()",
-        &[("base.txt", "base\n")],
-    )
-    .await;
-    bookmark(&repo, "main", &base.commit_id).await;
-    let one = commit_on(&alpha, &repo.id, &base.commit_id, &[("a.txt", "a\n")]).await;
-    let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
-    let proposal = alpha
-        .transition_change(TransitionChangeRequest {
-            repo: repo.id.clone(),
-            workspace: a.id.clone(),
-            revision: one.commit_id.clone(),
-            to: v1::LifecycleState::Proposed.into(),
-            ..TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    alpha
-        .undo_operation(undo(&repo.id, &a.id, &proposal.id))
-        .await
-        .unwrap();
-    let transitions = alpha
-        .list_transitions(
-            ListTransitionsRequest {
-                repo: repo.id.clone(),
-                changes: vec![one.change_id.clone()],
-                ..ListTransitionsRequest::default()
-            },
-            usize::MAX,
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+        let base = commit_on(
+            &daemon.client,
+            &repo.id,
+            "root()",
+            &[("base.txt", "base\n")],
         )
-        .await
-        .unwrap()
-        .items;
-    let undone_transition = transitions
-        .iter()
-        .find(|transition| transition.cause() == v1::TransitionCause::Undo)
-        .unwrap();
-    assert_eq!(undone_transition.actor(), v1::TransitionActor::Agent);
+        .await;
+        bookmark(&repo, "main", &base.commit_id).await;
+        let one = commit_on(&alpha, &repo.id, &base.commit_id, &[("a.txt", "a\n")]).await;
+        let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
+        let proposal = alpha
+            .transition_change(TransitionChangeRequest {
+                repo: repo.id.clone(),
+                workspace: a.id.clone(),
+                revision: one.commit_id.clone(),
+                to: v1::LifecycleState::Proposed.into(),
+                ..TransitionChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        alpha
+            .undo_operation(undo(&repo.id, &a.id, &proposal.id))
+            .await
+            .unwrap();
+        let transitions = alpha
+            .list_transitions(
+                ListTransitionsRequest {
+                    repo: repo.id.clone(),
+                    changes: vec![one.change_id.clone()],
+                    ..ListTransitionsRequest::default()
+                },
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .items;
+        let undone_transition = transitions
+            .iter()
+            .find(|transition| transition.cause() == v1::TransitionCause::Undo)
+            .unwrap();
+        assert_eq!(undone_transition.actor(), v1::TransitionActor::Agent);
 
-    let two = commit_on(
-        &daemon.client,
-        &repo.id,
-        &base.commit_id,
-        &[("b.txt", "b\n")],
-    )
-    .await;
-    let p = create_as(&daemon.client, &repo.id, "person@test", None, None).await;
-    let proposal = daemon
-        .client
-        .transition_change(TransitionChangeRequest {
-            repo: repo.id.clone(),
-            workspace: p.id.clone(),
-            revision: two.commit_id.clone(),
-            to: v1::LifecycleState::Proposed.into(),
-            ..TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    daemon
-        .client
-        .undo_operation(undo(&repo.id, &p.id, &proposal.id))
-        .await
-        .unwrap();
-    let transitions = daemon
-        .client
-        .list_transitions(
-            ListTransitionsRequest {
-                repo: repo.id.clone(),
-                changes: vec![two.change_id.clone()],
-                ..ListTransitionsRequest::default()
-            },
-            usize::MAX,
+        let two = commit_on(
+            &daemon.client,
+            &repo.id,
+            &base.commit_id,
+            &[("b.txt", "b\n")],
         )
-        .await
-        .unwrap()
-        .items;
-    let undone_transition = transitions
-        .iter()
-        .find(|transition| transition.cause() == v1::TransitionCause::Undo)
-        .unwrap();
-    assert_eq!(undone_transition.actor(), v1::TransitionActor::Human);
-    daemon.stop().await;
+        .await;
+        let p = create_as(&daemon.client, &repo.id, "person@test", None, None).await;
+        let proposal = daemon
+            .client
+            .transition_change(TransitionChangeRequest {
+                repo: repo.id.clone(),
+                workspace: p.id.clone(),
+                revision: two.commit_id.clone(),
+                to: v1::LifecycleState::Proposed.into(),
+                ..TransitionChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        daemon
+            .client
+            .undo_operation(undo(&repo.id, &p.id, &proposal.id))
+            .await
+            .unwrap();
+        let transitions = daemon
+            .client
+            .list_transitions(
+                ListTransitionsRequest {
+                    repo: repo.id.clone(),
+                    changes: vec![two.change_id.clone()],
+                    ..ListTransitionsRequest::default()
+                },
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .items;
+        let undone_transition = transitions
+            .iter()
+            .find(|transition| transition.cause() == v1::TransitionCause::Undo)
+            .unwrap();
+        assert_eq!(undone_transition.actor(), v1::TransitionActor::Human);
+        daemon.stop().await;
+    }
 }
 
 // ---- the web page, over gRPC-web, for a read that names a person ----
@@ -777,30 +803,33 @@ async fn page(client: &Client) -> OperationServiceClient<Web> {
 // the web page's are not.
 #[tokio::test(flavor = "multi_thread")]
 async fn plan_undo_judges_the_caller() {
-    let (daemon, repo) = fixture().await;
-    let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
-    let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
-    let operation = write(&alpha, &a, "a.txt", "one\n").await;
-    let request = || PlanUndoRequest {
-        repo: repo.id.clone(),
-        operation_id: operation.clone(),
-    };
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let alpha = daemon.client.clone().with_agent("agent-a").unwrap();
+        let a = create_as(&alpha, &repo.id, "agent-a@test", None, None).await;
+        let operation = write(&alpha, &a, "a.txt", "one\n").await;
+        let request = || PlanUndoRequest {
+            repo: repo.id.clone(),
+            operation_id: operation.clone(),
+        };
 
-    let refused = alpha.plan_undo(request()).await.unwrap();
-    assert_eq!(
-        refused
-            .refusal
-            .as_ref()
-            .map(|refusal| refusal.reason.as_str()),
-        Some("OPERATION_NOT_OWNED"),
-        "{refused:#?}"
-    );
+        let refused = alpha.plan_undo(request()).await.unwrap();
+        assert_eq!(
+            refused
+                .refusal
+                .as_ref()
+                .map(|refusal| refusal.reason.as_str()),
+            Some("OPERATION_NOT_OWNED"),
+            "{refused:#?}"
+        );
 
-    let person = daemon.client.plan_undo(request()).await.unwrap();
-    assert!(person.refusal.is_none(), "{person:#?}");
+        let person = daemon.client.plan_undo(request()).await.unwrap();
+        assert!(person.refusal.is_none(), "{person:#?}");
 
-    let mut operations = page(&daemon.client).await;
-    let from_the_page = operations.plan_undo(request()).await.unwrap().into_inner();
-    assert!(from_the_page.refusal.is_none(), "{from_the_page:#?}");
-    daemon.stop().await;
+        let mut operations = page(&daemon.client).await;
+        let from_the_page = operations.plan_undo(request()).await.unwrap().into_inner();
+        assert!(from_the_page.refusal.is_none(), "{from_the_page:#?}");
+        daemon.stop().await;
+    }
 }
