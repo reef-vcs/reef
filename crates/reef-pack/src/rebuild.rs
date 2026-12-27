@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use reef_objects::git::{self, GitEntry, GitHash};
@@ -11,7 +11,7 @@ use reef_objects::object::{EntryValue, Object};
 use reef_objects::{Kind, ObjectId, decode, kind_of};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::cache::{CacheError, now_ms, remove_file_synced, sync_dir};
+use crate::cache::{CacheError, LockedFile, now_ms, remove_file_synced, sync_dir};
 use crate::gitmap::MapKind;
 use crate::hook::{self, HookPoint};
 use crate::index::Index;
@@ -78,7 +78,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
 
     // Exclusive lock on `format`: no live ObjectCache instance (which holds it shared for its
     // life) may exist while the index file is replaced (N2).
-    let format_lock = OpenOptions::new().read(true).open(dir.join("format"))?;
+    let format_lock = LockedFile::new(OpenOptions::new().read(true).open(dir.join("format"))?);
     match format_lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -95,8 +95,8 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         .collect::<Result<Vec<_>, io::Error>>()?;
     entries.sort();
     let mut pack_names: Vec<String> = Vec::new();
-    let mut locked_packs: HashMap<String, File> = HashMap::new();
-    let mut tmp_locks: Vec<File> = Vec::new();
+    let mut locked_packs: HashMap<String, LockedFile> = HashMap::new();
+    let mut tmp_locks: Vec<LockedFile> = Vec::new();
     for name in &entries {
         let is_pack = name.strip_suffix(".pack").is_some();
         let is_tmp = name.strip_suffix(".pack.tmp").is_some();
@@ -105,7 +105,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         }
         let path = packs_dir.join(name);
         let file = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(file) => file,
+            Ok(file) => LockedFile::new(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
@@ -137,19 +137,29 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
     let old_index_path = dir.join("index.sqlite3");
     let old_index_exists = old_index_path.exists();
     let mut old_git_map: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::new();
-    if old_index_exists
-        && let Ok(conn) = Connection::open(&old_index_path)
-        && let Ok(mut statement) = conn.prepare("SELECT kind, git_id, reef_id FROM git_map")
-        && let Ok(rows) = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })
-    {
-        for row in rows.flatten() {
-            old_git_map.push(row);
+    let mut old_pack_lengths: HashMap<String, i64> = HashMap::new();
+    if old_index_exists && let Ok(conn) = Connection::open(&old_index_path) {
+        if let Ok(mut statement) = conn.prepare("SELECT kind, git_id, reef_id FROM git_map")
+            && let Ok(rows) = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                old_git_map.push(row);
+            }
+        }
+        if let Ok(mut statement) = conn.prepare("SELECT name, length FROM packs")
+            && let Ok(rows) = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+        {
+            for row in rows.flatten() {
+                old_pack_lengths.insert(row.0, row.1);
+            }
         }
     }
 
@@ -180,7 +190,10 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
                 conn,
                 &packs_dir,
                 name,
-                file,
+                file.file_mut(),
+                old_pack_lengths
+                    .get(name.strip_suffix(".pack").unwrap_or(name))
+                    .copied(),
                 now,
                 &mut stats,
                 &mut present,
@@ -231,11 +244,25 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
     sync_dir(dir)?;
     hook::hit(HookPoint::RebuildIndexSwapped);
     for pack in &damaged {
-        remove_file_synced(&packs_dir, &pack.original)?;
-        hook::hit(HookPoint::RebuildQuarantineUnlinked);
+        if let Err(error) = remove_file_synced(&packs_dir, &pack.original) {
+            tracing::warn!(
+                pack = %pack.original.display(),
+                error = %error,
+                "rebuild could not unlink a quarantined pack after the index swap; recovery removes it"
+            );
+        } else {
+            hook::hit(HookPoint::RebuildQuarantineUnlinked);
+        }
+    }
+    for file in &tmp_locks {
+        let _ = file.unlock();
     }
     drop(tmp_locks);
+    for file in locked_packs.values() {
+        let _ = file.unlock();
+    }
     drop(locked_packs);
+    let _ = format_lock.unlock();
     drop(format_lock);
     Ok(stats)
 }
@@ -262,6 +289,92 @@ fn unique_quarantine_path(packs_dir: &Path, stem: &str) -> PathBuf {
         }
         counter = counter.saturating_add(1);
     }
+}
+
+fn quarantine_file_names_match(stem: &str, name: &str) -> bool {
+    let prefix = format!("{stem}.pack.damaged");
+    if name == prefix {
+        return true;
+    }
+    name.strip_prefix(&prefix).is_some_and(|rest| {
+        rest.strip_prefix('.')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn read_block(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => return Ok(filled),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn files_have_equal_contents(left: &Path, right: &Path) -> io::Result<bool> {
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
+    let mut left_buffer = vec![0u8; 64 * 1024];
+    let mut right_buffer = vec![0u8; 64 * 1024];
+    loop {
+        let left_read = read_block(&mut left, &mut left_buffer)?;
+        let right_read = read_block(&mut right, &mut right_buffer)?;
+        if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn existing_identical_quarantine(
+    packs_dir: &Path,
+    stem: &str,
+    original_path: &Path,
+) -> Result<Option<PathBuf>, CacheError> {
+    let original = std::fs::metadata(original_path)?;
+    let mut names: Vec<String> = std::fs::read_dir(packs_dir)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, io::Error>>()?;
+    names.sort();
+    for name in names {
+        if !quarantine_file_names_match(stem, &name) {
+            continue;
+        }
+        let path = packs_dir.join(&name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() != original.len() {
+            continue;
+        }
+        if meta.dev() == original.dev() && meta.ino() == original.ino() {
+            return Ok(Some(path));
+        }
+        if matches!(files_have_equal_contents(original_path, &path), Ok(true)) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_quarantined(
+    packs_dir: &Path,
+    stem: &str,
+    original_path: &Path,
+) -> Result<PathBuf, CacheError> {
+    if let Some(existing) = existing_identical_quarantine(packs_dir, stem, original_path)? {
+        return Ok(existing);
+    }
+    let quarantine = unique_quarantine_path(packs_dir, stem);
+    std::fs::hard_link(original_path, &quarantine)?;
+    sync_dir(packs_dir)?;
+    Ok(quarantine)
 }
 
 fn rebuild_checked_pairings(
@@ -499,7 +612,27 @@ struct ScanOutcome {
     records: Vec<ScannedRecord>,
     clean: bool,
     torn_tail: bool,
+    incomplete: bool,
     prefix_end: i64,
+}
+
+fn read_record_header_at(
+    file: &mut File,
+    offset: i64,
+    file_len: i64,
+) -> Result<Option<pack::RecordHeader>, CacheError> {
+    let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
+    if offset < 0 || file_len.saturating_sub(offset) < header_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(u64::try_from(offset).unwrap_or(0)))?;
+    let mut header_bytes = [0u8; RECORD_HEADER_LEN];
+    match file.read_exact(&mut header_bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(pack::parse_record_header(&header_bytes).ok())
 }
 
 fn read_record_at(
@@ -548,36 +681,43 @@ fn read_record_at(
     }))
 }
 
-fn find_next_record(
+fn visit_resync_candidates(
     file: &mut File,
     from: i64,
+    until: i64,
     file_len: i64,
-) -> Result<Option<ScannedRecord>, CacheError> {
+    mut visit: impl FnMut(&mut File, i64) -> Result<bool, CacheError>,
+) -> Result<(), CacheError> {
     let magic = pack::RECORD_MAGIC.to_be_bytes();
     let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
-    let mut scan = from.max(i64::try_from(PACK_HEADER_LEN).unwrap_or(32));
-    if scan.saturating_add(header_len) > file_len {
-        return Ok(None);
+    let min_start = i64::try_from(PACK_HEADER_LEN).unwrap_or(32);
+    let mut scan = from.max(min_start);
+    let limit = until.min(file_len);
+    if scan.saturating_add(header_len) > file_len || scan >= limit {
+        return Ok(());
     }
     let mut buffer = vec![0u8; 64 * 1024 + 3];
-    while scan.saturating_add(header_len) <= file_len {
+    while scan.saturating_add(header_len) <= file_len && scan < limit {
         let remaining = file_len.saturating_sub(scan);
         let take = usize::try_from(remaining.min(i64::try_from(buffer.len()).unwrap_or(i64::MAX)))
             .unwrap_or(buffer.len());
         file.seek(SeekFrom::Start(u64::try_from(scan).unwrap_or(0)))?;
         match file.read_exact(&mut buffer[..take]) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error.into()),
         }
         for index in 0..=take.saturating_sub(4) {
             if buffer[index..index + 4] == magic {
                 let candidate = scan.saturating_add(i64::try_from(index).unwrap_or(i64::MAX));
-                if candidate.saturating_add(header_len) > file_len {
-                    return Ok(None);
+                if candidate >= limit {
+                    return Ok(());
                 }
-                if let Some(record) = read_record_at(file, candidate, file_len)? {
-                    return Ok(Some(record));
+                if candidate.saturating_add(header_len) > file_len {
+                    return Ok(());
+                }
+                if visit(file, candidate)? {
+                    return Ok(());
                 }
             }
         }
@@ -586,7 +726,140 @@ fn find_next_record(
         }
         scan = scan.saturating_add(i64::try_from(take.saturating_sub(3)).unwrap_or(1));
     }
-    Ok(None)
+    Ok(())
+}
+
+fn candidate_span(
+    file: &mut File,
+    candidate: i64,
+    file_len: i64,
+) -> Result<Option<(i64, i64)>, CacheError> {
+    let header_len = i64::try_from(RECORD_HEADER_LEN).unwrap_or(48);
+    let Some(record_header) = read_record_header_at(file, candidate, file_len)? else {
+        return Ok(None);
+    };
+    let record_len = header_len.saturating_add(i64::from(record_header.stored_len));
+    if record_len > file_len.saturating_sub(candidate) {
+        return Ok(None);
+    }
+    Ok(Some((record_len, candidate.saturating_add(record_len))))
+}
+
+fn ends_at_clean_boundary(file: &mut File, end: i64, file_len: i64) -> Result<bool, CacheError> {
+    if end == file_len {
+        return Ok(true);
+    }
+    Ok(read_record_header_at(file, end, file_len)?.is_some())
+}
+
+fn verify_resync_candidate(
+    file: &mut File,
+    candidate: i64,
+    file_len: i64,
+    len: i64,
+) -> Result<Option<ScannedRecord>, CacheError> {
+    #[cfg(feature = "testing")]
+    crate::testing::count_resync_candidate_hashed(u64::try_from(len).unwrap_or(0));
+    #[cfg(not(feature = "testing"))]
+    let _ = len;
+    read_record_at(file, candidate, file_len)
+}
+
+struct ResyncOutcome {
+    records: Vec<ScannedRecord>,
+    stop_scan: bool,
+    incomplete: bool,
+}
+
+/// Bytes a resync region may hash beyond the damaged span it has reached.
+const RESYNC_BUDGET_SLACK: i64 = 16 * 1024 * 1024 + 48;
+
+fn within_resync_budget(hashed_bytes: &mut i64, from: i64, end: i64, len: i64) -> bool {
+    let budget = end.saturating_sub(from).saturating_add(RESYNC_BUDGET_SLACK);
+    if hashed_bytes.saturating_add(len) > budget {
+        return false;
+    }
+    *hashed_bytes = hashed_bytes.saturating_add(len);
+    true
+}
+
+// Resync around a bad record hashes candidates in two phases. Phase 1 hashes candidates whose
+// span ends at the file's end or at a parseable header, stopping at the first one that verifies
+// (`r`). Phase 2 hashes, in file order, skipped candidates whose span ends at or before `r` (or
+// the file's end when nothing verified). A candidate that crosses `r`, or starts inside an
+// already verified record, cannot be a real record because real records do not overlap, so it is
+// rejected without hashing. Each parseable candidate is hashed at most once: worst case is one
+// hash per parseable candidate before `r` (or before EOF when nothing verifies); the 16 MiB fakes
+// that cross the next real record cost no hashes. A region also has a byte budget measured
+// against the farthest end hashed so far (`reach`): before hashing a candidate whose span ends
+// at `e`, its span length must fit in `hashed_bytes + len <= (reach.max(e) - from) + 16 MiB +
+// 48` (one maximal record). Honest records do not overlap and stay within `reach - from`, so
+// they never fail the budget; an adversarial candidate that does not fit is skipped and the
+// scan continues, marking the region incomplete, which forces quarantine instead of a
+// torn-tail truncation, so total hashed bytes stay linear in the pack while later verified
+// records are still salvaged.
+fn find_records_after_damage(
+    file: &mut File,
+    from: i64,
+    file_len: i64,
+) -> Result<ResyncOutcome, CacheError> {
+    let mut hashed_bytes = 0i64;
+    let mut reach = from;
+    let mut exhausted = false;
+    let mut anchor: Option<ScannedRecord> = None;
+    visit_resync_candidates(file, from, file_len, file_len, |file, candidate| {
+        let Some((len, end)) = candidate_span(file, candidate, file_len)? else {
+            return Ok(false);
+        };
+        if !ends_at_clean_boundary(file, end, file_len)? {
+            return Ok(false);
+        }
+        if !within_resync_budget(&mut hashed_bytes, from, reach.max(end), len) {
+            exhausted = true;
+            return Ok(false);
+        }
+        reach = reach.max(end);
+        if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
+            anchor = Some(record);
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+
+    let limit = anchor.as_ref().map_or(file_len, |record| record.offset);
+    let mut records: Vec<ScannedRecord> = Vec::new();
+    let mut last_end = from;
+    visit_resync_candidates(file, from, limit, file_len, |file, candidate| {
+        if candidate < last_end {
+            return Ok(false);
+        }
+        let Some((len, end)) = candidate_span(file, candidate, file_len)? else {
+            return Ok(false);
+        };
+        if end > limit || ends_at_clean_boundary(file, end, file_len)? {
+            return Ok(false);
+        }
+        if !within_resync_budget(&mut hashed_bytes, from, reach.max(end), len) {
+            exhausted = true;
+            return Ok(false);
+        }
+        reach = reach.max(end);
+        if let Some(record) = verify_resync_candidate(file, candidate, file_len, len)? {
+            last_end = record.offset.saturating_add(record.stored);
+            records.push(record);
+        }
+        Ok(false)
+    })?;
+
+    let stop_scan = anchor.is_none();
+    if let Some(anchor) = anchor {
+        records.push(anchor);
+    }
+    Ok(ResyncOutcome {
+        records,
+        stop_scan,
+        incomplete: exhausted,
+    })
 }
 
 fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheError> {
@@ -595,6 +868,7 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
     let mut records = Vec::new();
     let mut saw_bad = false;
     let mut resynced = false;
+    let mut incomplete = false;
     let mut prefix_end = start;
     if file_len >= start {
         while pos < file_len {
@@ -607,13 +881,22 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
                 saw_bad = true;
                 prefix_end = pos;
             }
-            match find_next_record(file, pos.saturating_add(1), file_len)? {
-                Some(record) => {
-                    pos = record.offset.saturating_add(record.stored);
-                    records.push(record);
-                    resynced = true;
-                }
-                None => break,
+            let ResyncOutcome {
+                records: recovered,
+                stop_scan,
+                incomplete: budget_exhausted,
+            } = find_records_after_damage(file, pos.saturating_add(1), file_len)?;
+            incomplete = incomplete || budget_exhausted;
+            if recovered.is_empty() {
+                break;
+            }
+            if let Some(last) = recovered.last() {
+                pos = last.offset.saturating_add(last.stored);
+            }
+            resynced = true;
+            records.extend(recovered);
+            if stop_scan {
+                break;
             }
         }
     }
@@ -621,6 +904,7 @@ fn scan_records(file: &mut File, file_len: i64) -> Result<ScanOutcome, CacheErro
         records,
         clean: !saw_bad && file_len >= start,
         torn_tail: saw_bad && !resynced,
+        incomplete,
         prefix_end,
     })
 }
@@ -666,6 +950,7 @@ fn scan_pack(
     packs_dir: &Path,
     name: &str,
     file: &mut File,
+    old_length: Option<i64>,
     now: i64,
     stats: &mut RebuildStats,
     present: &mut HashSet<ObjectId>,
@@ -689,11 +974,21 @@ fn scan_pack(
         }
     }
     let outcome = scan_records(file, file_len)?;
+    if outcome.incomplete {
+        tracing::warn!(
+            pack = %name,
+            "rebuild stopped resyncing after reaching the resync hash budget; quarantining the pack so unsalvaged bytes stay in .damaged"
+        );
+    }
     if header_ok && outcome.clean {
         index_in_place(conn, stem, &outcome.records, file_len, now, stats, present)?;
         return Ok(());
     }
-    if header_ok && outcome.torn_tail {
+    // Only bytes past the recorded length are a torn tail; a bad record inside it is damage and
+    // keeps its bytes as evidence. An exhausted resync budget always quarantines.
+    let damage_inside_recorded_length =
+        old_length.is_some_and(|length| outcome.prefix_end < length);
+    if header_ok && outcome.torn_tail && !damage_inside_recorded_length && !outcome.incomplete {
         // A dead writer's torn tail is ordinary recovery state: keep the original pack and
         // index its intact prefix; recovery truncates the tail under the pack's lock.
         index_in_place(
@@ -708,11 +1003,10 @@ fn scan_pack(
         return Ok(());
     }
 
-    // The header is damaged, or a bad record hides later intact ones: link the quarantine copy
-    // first, then salvage every verified record, and only unlink the original after the swap.
-    let quarantine = unique_quarantine_path(packs_dir, stem);
-    std::fs::hard_link(&original_path, &quarantine)?;
-    sync_dir(packs_dir)?;
+    // The header is damaged, a bad record hides later intact ones, damage lies inside the
+    // recorded length, or resync exhausted its budget: keep one quarantine copy as evidence, then
+    // salvage every verified record, and only unlink the original after the swap.
+    let _quarantine = ensure_quarantined(packs_dir, stem, &original_path)?;
     hook::hit(HookPoint::RebuildQuarantineLinked);
     if !outcome.records.is_empty() {
         let (new_name, final_path, offset, rows) = write_salvage_pack(packs_dir, &outcome.records)?;

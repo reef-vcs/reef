@@ -1,14 +1,17 @@
 //! Crash recovery under pack locks (ADR 0128 decision 9): only a pack whose lock this instance
 //! can take is scanned, truncated, sealed or unlinked.
 
+use std::collections::HashSet;
 use std::fs::{OpenOptions, TryLockError};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use reef_objects::{Kind, ObjectId, kind_of};
 use rusqlite::{OptionalExtension as _, params};
 
-use crate::cache::{CacheError, now_ms};
+use crate::cache::{CacheError, LockedFile, now_ms};
 use crate::index::Index;
 use crate::pack::{self, RECORD_HEADER_LEN};
 
@@ -41,7 +44,7 @@ pub(crate) fn run(index: &Index, packs_dir: &Path) -> Result<(), CacheError> {
 fn recover_tmp(packs_dir: &Path, name: &str) -> Result<(), CacheError> {
     let path = packs_dir.join(name);
     let file = match OpenOptions::new().read(true).write(true).open(&path) {
-        Ok(file) => file,
+        Ok(file) => LockedFile::new(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
@@ -66,7 +69,7 @@ fn recover_pack(index: &Index, packs_dir: &Path, name: &str) -> Result<(), Cache
     let pack_name = name.strip_suffix(".pack").unwrap_or(name);
     let path = packs_dir.join(name);
     let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
-        Ok(file) => file,
+        Ok(file) => LockedFile::new(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
@@ -237,8 +240,32 @@ fn recover_pack(index: &Index, packs_dir: &Path, name: &str) -> Result<(), Cache
         Ok(())
     })?;
     if new_length < file_len {
-        file.set_len(u64::try_from(new_length).unwrap_or(0))?;
-        file.sync_data()?;
+        // A crashed rebuild can leave `.pack.damaged` hard-linked to this pack; truncating the
+        // shared inode would shorten that evidence, so leave the unindexed tail in place.
+        let links = file.metadata()?.nlink();
+        if links == 1 {
+            file.set_len(u64::try_from(new_length).unwrap_or(0))?;
+            file.sync_data()?;
+        } else {
+            note_shared_tail_once(&path, name, new_length, file_len, links);
+        }
     }
     Ok(())
+}
+
+fn note_shared_tail_once(path: &Path, name: &str, new_length: i64, file_len: i64, links: u64) {
+    static LOGGED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let mut logged = LOGGED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if logged.insert(path.to_path_buf()) {
+        tracing::info!(
+            pack = %name,
+            indexed = new_length,
+            file_len,
+            links,
+            "a pack shares its inode with another hard link; leaving its unindexed tail in place"
+        );
+    }
 }
