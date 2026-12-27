@@ -261,7 +261,7 @@ fn rebind_working_copy(state_path: &Path, map: &GitMap<'_>, rewritten: &HashMap<
 ## `reef-sync`
 
 ```rust
-pub struct StoreClient { /* tonic channels for the five services, token, limits and epoch from GetStoreInfo */ }
+pub struct StoreClient { /* tonic channels for the five services, token, and limits from GetStoreInfo; each repository's epoch comes from ListRefs or GetRepository, never GetStoreInfo (0129 decision 8) */ }
 impl StoreClient {
     pub async fn connect(remote: &Remote, token: &Secret) -> Result<Self, SyncError>;
     pub async fn info(&self) -> Result<StoreInfo, SyncError>;

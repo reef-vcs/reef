@@ -908,7 +908,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - The filter is `REEF_LOG` and the format `REEF_LOG_FORMAT`, through `reef_client::logging::stderr_layer` (JSON with RFC 3339 UTC timestamps when not a terminal).
       - `#[tracing::instrument(skip_all, fields(..))]` on every handler, and `log_failure!`'s rule: caller errors at `warn`, others at `error`.
       - Field names come from `reef_store::telemetry::fields` (`repository_id`, `token_id`, `method`, `sequence`, `segment_id`, `object_id`, `epoch`, `error`), or end in `_count`, `_ms` or `_bytes`. A test, `field_names_are_standard`, scans `crates/reef-store/src`, as `reef-lib`'s scans its own.
-    - **Audit** (the threat model's fifth requirement, `threat-model.md:528-536`). Every mutation logs one `info` event to target `reef_store::audit` with the token id:
+    - **Audit** (the threat model's fifth requirement, `threat-model.md:536-544`). Every mutation logs one `info` event to target `reef_store::audit` with the token id:
       - `CreateRepository`;
       - `UpdateRefs`, with its sequence;
       - `PutObjects`, with counts and bytes;
