@@ -211,6 +211,8 @@ pub struct TreeWalker {
     encodings: std::collections::HashMap<ObjectId, Option<Arc<[u8]>>>,
     want_vec: Vec<ObjectId>,
     want_set: std::collections::HashSet<ObjectId>,
+    emitted: std::collections::HashSet<ObjectId>,
+    missing_emitted: std::collections::HashSet<ObjectId>,
 }
 
 impl TreeWalker {
@@ -239,6 +241,8 @@ impl TreeWalker {
             encodings: std::collections::HashMap::new(),
             want_vec: Vec::new(),
             want_set: std::collections::HashSet::new(),
+            emitted: std::collections::HashSet::new(),
+            missing_emitted: std::collections::HashSet::new(),
         }
     }
 
@@ -270,6 +274,16 @@ impl TreeWalker {
         }
         self.request(id);
         Err(())
+    }
+
+    fn emit_missing(&mut self, id: ObjectId) -> Option<Emit> {
+        self.missing_emitted
+            .insert(id)
+            .then_some(Emit::Missing(id))
+    }
+
+    fn emit_object(&mut self, id: ObjectId) -> Option<Emit> {
+        self.emitted.insert(id).then_some(Emit::Object(id))
     }
 
     fn have_tree_at(&mut self, root: ObjectId, path: &str) -> Result<Option<ObjectId>, ()> {
@@ -316,13 +330,25 @@ impl TreeWalker {
         clippy::should_implement_trait,
         reason = "the sketch's sans-IO state-machine name; it is not an Iterator"
     )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the DFS state machine's three task kinds read as one loop"
+    )]
     pub fn next(&mut self) -> Option<Emit> {
         loop {
             let task = self.stack.pop()?;
             match task {
                 WalkTask::Exact(id) => match self.loaded(id) {
-                    Ok(Some(_)) => return Some(Emit::Object(id)),
-                    Ok(None) => return Some(Emit::Missing(id)),
+                    Ok(Some(_)) => {
+                        if let Some(emit) = self.emit_object(id) {
+                            return Some(emit);
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(emit) = self.emit_missing(id) {
+                            return Some(emit);
+                        }
+                    }
                     Err(()) => {
                         self.stack.push(WalkTask::Exact(id));
                         return None;
@@ -342,15 +368,24 @@ impl TreeWalker {
                     }
                     let bytes = match self.loaded(id) {
                         Ok(Some(bytes)) => bytes,
-                        Ok(None) => return Some(Emit::Missing(id)),
+                        Ok(None) => {
+                            if let Some(emit) = self.emit_missing(id) {
+                                return Some(emit);
+                            }
+                            continue;
+                        }
                         Err(()) => {
                             self.stack.push(WalkTask::Tree(id, path));
                             return None;
                         }
                     };
                     let children = {
-                        let Ok(reef_objects::Object::Tree(tree)) = reef_objects::decode(&bytes) else {
-                            return Some(Emit::Missing(id));
+                        let Ok(reef_objects::Object::Tree(tree)) = reef_objects::decode(&bytes)
+                        else {
+                            if let Some(emit) = self.emit_missing(id) {
+                                return Some(emit);
+                            }
+                            continue;
                         };
                         let mut children = Vec::new();
                         for entry in &tree.entries {
@@ -379,7 +414,9 @@ impl TreeWalker {
                     for child in children.into_iter().rev() {
                         self.stack.push(child);
                     }
-                    return Some(Emit::Object(id));
+                    if let Some(emit) = self.emit_object(id) {
+                        return Some(emit);
+                    }
                 }
                 WalkTask::File(id) => {
                     if special(id) {
@@ -387,21 +424,36 @@ impl TreeWalker {
                     }
                     let bytes = match self.loaded(id) {
                         Ok(Some(bytes)) => bytes,
-                        Ok(None) => return Some(Emit::Missing(id)),
+                        Ok(None) => {
+                            if let Some(emit) = self.emit_missing(id) {
+                                return Some(emit);
+                            }
+                            continue;
+                        }
                         Err(()) => {
                             self.stack.push(WalkTask::File(id));
                             return None;
                         }
                     };
                     match reef_objects::decode(&bytes) {
-                        Err(_) => return Some(Emit::Missing(id)),
+                        Err(_) => {
+                            if let Some(emit) = self.emit_missing(id) {
+                                return Some(emit);
+                            }
+                        }
                         Ok(reef_objects::Object::ChunkList(list)) => {
                             for (child, _) in list.children.iter().rev() {
                                 self.stack.push(WalkTask::File(*child));
                             }
-                            return Some(Emit::Object(id));
+                            if let Some(emit) = self.emit_object(id) {
+                                return Some(emit);
+                            }
                         }
-                        Ok(_) => return Some(Emit::Object(id)),
+                        Ok(_) => {
+                            if let Some(emit) = self.emit_object(id) {
+                                return Some(emit);
+                            }
+                        }
                     }
                 }
             }

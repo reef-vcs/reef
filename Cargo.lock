@@ -3895,6 +3895,7 @@ name = "reef-store-core"
 version = "0.5.1"
 dependencies = [
  "blake3",
+ "pollster",
  "prost",
  "prost-types",
  "rand",

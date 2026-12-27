@@ -7,7 +7,7 @@ use std::str::FromStr;
 use reef_api::store::v1;
 use reef_objects::ObjectId;
 
-use crate::limits::{MAX_AGENT_BYTES, MAX_DESCRIPTION_BYTES};
+use crate::limits::MAX_AGENT_BYTES;
 
 /// One ref's key: a bookmark name or a change id.
 ///
@@ -176,11 +176,6 @@ fn parse_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
 /// Whether `agent` is a visible-ASCII `reef-agent` value of at most 256 bytes.
 pub fn visible_agent(agent: &str) -> bool {
     agent.len() <= MAX_AGENT_BYTES && agent.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-}
-
-/// Whether `description` fits `UpdateRefs`' limit.
-pub fn visible_description(description: &str) -> bool {
-    description.len() <= MAX_DESCRIPTION_BYTES
 }
 
 /// SHA-256 of `bytes`, as 64 lowercase hex digits.

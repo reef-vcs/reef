@@ -85,6 +85,10 @@ pub fn not_implemented(path: &str) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
+    use tower::Layer as _;
+
     use super::*;
 
     #[test]
@@ -96,5 +100,59 @@ mod tests {
         assert_eq!(detail.kind, i32::from(reef_api::v1::ErrorKind::Unsupported));
         assert_eq!(detail.reason, reef_api::error::NOT_IMPLEMENTED);
         assert_eq!(detail.metadata.get("method").map(String::as_str), Some(path));
+
+        // The layer rewrites a bare UNIMPLEMENTED on a declared reef.api.v1
+        // path and leaves undeclared paths and other statuses alone.
+        let inner = tower::service_fn(|_: http::Request<Body>| async {
+            let mut response = http::Response::new(Body::default());
+            response
+                .headers_mut()
+                .insert("grpc-status", "12".parse().expect("a valid header"));
+            Ok::<_, Infallible>(response)
+        });
+        let mut service = NotImplementedLayer.layer(inner);
+        let request = http::Request::builder()
+            .uri(path)
+            .body(Body::default())
+            .expect("a request");
+        let response = pollster::block_on(async {
+            std::future::poll_fn(|cx| service.poll_ready(cx)).await.expect("ready");
+            service.call(request).await.expect("answered")
+        });
+        let headers = response.headers();
+        assert_eq!(headers.get("grpc-status").and_then(|value| value.to_str().ok()), Some("12"));
+        let details = headers
+            .get("grpc-status-details-bin")
+            .expect("a rewritten status carries its detail");
+        let status = Status::from_header_map(headers).expect("a gRPC status");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert!(!details.is_empty());
+        let detail = reef_api::error::detail(&status).expect("ErrorDetail");
+        assert_eq!(detail.reason, reef_api::error::NOT_IMPLEMENTED);
+        assert_eq!(detail.metadata.get("method").map(String::as_str), Some(path));
+
+        let mut service = NotImplementedLayer.layer(tower::service_fn(
+            |_: http::Request<Body>| async {
+                let mut response = http::Response::new(Body::default());
+                response
+                    .headers_mut()
+                    .insert("grpc-status", "12".parse().expect("a valid header"));
+                Ok::<_, Infallible>(response)
+            },
+        ));
+        let undeclared = http::Request::builder()
+            .uri("/reef.api.v1.NoService/Nope")
+            .body(Body::default())
+            .expect("a request");
+        let response = pollster::block_on(async {
+            std::future::poll_fn(|cx| service.poll_ready(cx)).await.expect("ready");
+            service.call(undeclared).await.expect("answered")
+        });
+        assert!(
+            !response
+                .headers()
+                .contains_key("grpc-status-details-bin"),
+            "an undeclared path is not rewritten"
+        );
     }
 }
