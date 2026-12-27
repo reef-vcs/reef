@@ -5,6 +5,10 @@
 //! The crate links no jj-lib, tokio or tonic (`reef-testing`'s `crate_graph` holds it to that).
 //! Pack locks use `flock`; keep the cache on a local filesystem where it excludes across processes.
 //!
+//! The object index opens every connection with `PRAGMA synchronous = FULL` (issue #702), so a
+//! flush that returned has synced its pack and durably committed its rows and survives a power
+//! loss (ADR 0128 decision 9).
+//!
 //! [`ObjectCache::rebuild_index`] quarantines a damaged pack as `<stem>.pack.damaged` rather than
 //! deleting it: these files are evidence for the operator, recovery and rebuild never remove
 //! them, and `reef fsck` (R4.03 PR 12) reports them. A `<id>.pack.salvage` left by an interrupted

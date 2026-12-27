@@ -646,7 +646,8 @@ impl ObjectCache {
         })
     }
 
-    /// Writes buffered records to the active pack, syncs it and commits their rows.
+    /// Writes buffered records to the active pack, syncs it and commits their rows with
+    /// `synchronous = FULL`, so once it returns they survive a power loss.
     pub fn flush(&self) -> Result<(), CacheError> {
         let mut writer = lock_writer(&self.writer);
         self.flush_locked(&mut writer)

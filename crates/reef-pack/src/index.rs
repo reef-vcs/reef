@@ -62,11 +62,17 @@ pub(crate) struct Index {
     conn: Mutex<Connection>,
 }
 
+/// Opens an index database at `path` with the pragmas every connection needs.
+pub(crate) fn connect(path: &Path) -> Result<Connection, CacheError> {
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
 impl Index {
     /// Creates a new index database at `path` with ADR 0128 decision 8's pragmas and schema.
     pub(crate) fn create_at(path: &Path) -> Result<Index, CacheError> {
-        let conn = Connection::open(path)?;
-        configure(&conn)?;
+        let conn = connect(path)?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", USER_VERSION)?;
@@ -106,8 +112,7 @@ impl Index {
                 path.display()
             )));
         }
-        let conn = Connection::open(&path)?;
-        configure(&conn)?;
+        let conn = connect(&path)?;
         let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if application_id != APPLICATION_ID || user_version != USER_VERSION {
@@ -174,7 +179,7 @@ impl Index {
 
 fn configure(conn: &Connection) -> Result<(), CacheError> {
     conn.busy_timeout(Duration::from_millis(5_000))?;
-    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
     Ok(())
 }
 
