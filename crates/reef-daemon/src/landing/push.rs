@@ -959,6 +959,19 @@ fn failed(
                 next: Vec::new(),
             },
         ),
+        // ADR 0128 decision 17: a Reef-backend repository has no git object
+        // store, so a destination pushing to a git branch is refused until
+        // git interop lands (R4.14 to R4.16).
+        PublishError::Push(PushError::NoGitBackend) => (
+            reef_api::error::NO_GIT_BACKEND,
+            Advice {
+                hint: format!(
+                    "This repository has no git backend, so landings onto {} cannot be pushed to git remote {} yet.",
+                    row.destination, row.git_remote
+                ),
+                next: Vec::new(),
+            },
+        ),
         _ => publish::reason_and_advice(error, &context).unwrap_or_else(|| {
             (
                 reef_api::error::GIT_PUSH_FAILED,

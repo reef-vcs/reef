@@ -371,6 +371,18 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     let mut default_workspace_recreated = false;
     for (target, staged) in targets.iter().zip(staged) {
         replaced.extend(swap_repo(src, target, &staged, stamp)?);
+        // The copied store/type says which backend the repository uses; a
+        // Reef-backend repository holds every object local only (on_store 0)
+        // after a restore, so nothing is evicted and no local work is lost
+        // (ADR 0128 decision 11).
+        if fs::read_to_string(target.jj.join("store/type")).is_ok_and(|kind| kind.trim() == "reef")
+        {
+            let reef_dir = target.jj.join("store/reef");
+            Repo::clear_reef_on_store(&reef_dir).map_err(|error| RestoreError::Io {
+                path: reef_dir,
+                source: io::Error::other(error),
+            })?;
+        }
         if opts.root.is_some() && !target.root.join(".jj/working_copy").exists() {
             pollster::block_on(Repo::recreate_default_working_copy(
                 &target.root,

@@ -12,6 +12,7 @@ use reef_api::v1::{
     self, FetchGitRemoteRequest, FetchGitRemoteResponse, OperationKind, PublishChangeRequest,
     PublishChangeResponse,
 };
+use reef_lib::jj::BackendKind;
 use reef_lib::jj::push::{self, PushPlan, PushRequest, PushUpdate};
 use tonic::{Request, Response, Status};
 
@@ -53,6 +54,18 @@ impl GitService for GitHandler {
         let request = request.into_inner();
         let state = &self.state;
         let target = target(state, &request.repo, &request.workspace)?;
+        if target
+            .handle
+            .call(|head| head.repo.backend_kind())
+            .await
+            .map_err(crate::error::status)?
+            == BackendKind::Reef
+        {
+            let error = crate::fetch::FetchFailure::Fetch(reef_lib::jj::fetch::FetchError::Plan(
+                push::PushError::NoGitBackend,
+            ));
+            return Err(crate::error::status(error));
+        }
         let recorded = crate::fetch::fetch(
             state,
             crate::fetch::FetchInput {
@@ -93,6 +106,18 @@ impl GitService for GitHandler {
         // The gate.
         if remote_caller {
             return Err(fail(PublishError::RemoteDenied));
+        }
+        // A Reef-backend repository has no git object store: publishing
+        // answers NO_GIT_BACKEND before any snapshot or describe (ADR 0128
+        // decision 17).
+        if target
+            .handle
+            .call(|head| head.repo.backend_kind())
+            .await
+            .map_err(crate::error::status)?
+            == BackendKind::Reef
+        {
+            return Err(fail(PublishError::Push(push::PushError::NoGitBackend)));
         }
         if !config.file.publish.enabled {
             return Err(fail(PublishError::Disabled));

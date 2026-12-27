@@ -14,13 +14,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::future::LocalBoxFuture;
 use reef_lib::error::{Classify, ErrorKind};
-use reef_lib::jj::{CheckedTrees, GcError, GcOutcome, OpenError, ReadonlyRepo, Repo, UserSettings};
+use reef_lib::jj::{
+    BackendKind, CheckedTrees, GcError, GcOutcome, OpenError, ReadonlyRepo, Repo, UserSettings,
+};
 use tokio::sync::oneshot;
 
 use crate::model::{RepoId, RepositoryRecord};
@@ -54,6 +56,9 @@ pub struct RepoHead {
     /// How many times the repository was reopened on a new store; shared
     /// with every [`RepoHandle`].
     generation: Arc<AtomicU64>,
+    /// The loaded store's object backend, shared with every [`RepoHandle`]
+    /// so reads do not queue behind the thread's jobs.
+    backend_kind: Arc<AtomicU8>,
     /// Told after every job that moved the head (R2.09).
     events: Option<Arc<OpEvents>>,
 }
@@ -72,7 +77,21 @@ impl RepoHead {
             // A reload keeps the store, and with it a lock a panic poisoned
             // (its git backend's mutex, RX.01) or the pack indexes a GC's
             // `git gc` replaced (#289). A new store has neither.
+            // A Reef cache may still hold a snapshot's buffered objects:
+            // flush them so the new instance sees every object (ADR 0128
+            // decisions 8 and 9).
+            if let Some(cache) = self.repo.reef_cache()
+                && let Err(error) = cache.flush()
+            {
+                tracing::error!(
+                    repo = %self.id,
+                    error = %reef_lib::error::ErrorChain(&error),
+                    "cannot flush the Reef object cache before reopening the repository"
+                );
+            }
             self.repo = Repo::open(&self.root, &self.settings).await?;
+            self.backend_kind
+                .store(backend_kind_u8(self.repo.backend_kind()), Ordering::Relaxed);
             self.reopen = None;
             self.generation.fetch_add(1, Ordering::Relaxed);
             tracing::info!(repo = %self.id, reason = reason.as_str(), "repository reopened");
@@ -257,12 +276,30 @@ impl Classify for RegistryError {
     }
 }
 
+/// `BackendKind` as the byte an [`AtomicU8`] holds.
+fn backend_kind_u8(kind: BackendKind) -> u8 {
+    match kind {
+        BackendKind::Git => 0,
+        BackendKind::Reef => 1,
+    }
+}
+
+/// The inverse of [`backend_kind_u8`].
+fn backend_kind_from_u8(byte: u8) -> BackendKind {
+    if byte == 1 {
+        BackendKind::Reef
+    } else {
+        BackendKind::Git
+    }
+}
+
 /// Sends jobs to one repository's thread. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct RepoHandle {
     id: RepoId,
     tx: std::sync::mpsc::Sender<Message>,
     generation: Arc<AtomicU64>,
+    backend_kind: Arc<AtomicU8>,
 }
 
 impl RepoHandle {
@@ -275,6 +312,12 @@ impl RepoHandle {
     /// the thread is making.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    /// The loaded store's object backend (ADR 0128 decision 12), read
+    /// without a job so list and status reads never wait behind a snapshot.
+    pub fn backend_kind(&self) -> BackendKind {
+        backend_kind_from_u8(self.backend_kind.load(Ordering::Relaxed))
     }
 
     /// Runs `f` on the repository thread after every job sent before it,

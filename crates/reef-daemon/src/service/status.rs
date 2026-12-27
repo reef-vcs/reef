@@ -423,8 +423,9 @@ impl StatusService for StatusHandler {
                 .collect::<Vec<_>>();
             crate::lifecycle::messages::fill(state, target.repo.id, changes, None).await;
         }
+        let backend = super::repositories::backend_kind(state, &target.repo);
         Ok(Response::new(GetStatusResponse {
-            repository: Some(v1::Repository::from(&target.repo)),
+            repository: Some(convert::repository(&target.repo, backend)),
             at_operation: read.at,
             repository_status: Some(repository_status),
             workspace_status,

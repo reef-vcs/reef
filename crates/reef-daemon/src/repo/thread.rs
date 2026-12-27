@@ -1,7 +1,7 @@
 //! The repository thread's loop.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU8, AtomicU64};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -10,7 +10,7 @@ use reef_lib::error::ErrorChain;
 use reef_lib::jj::{CheckedTrees, ReadonlyRepo, Repo, UserSettings};
 use tokio::sync::oneshot;
 
-use super::{RegistryError, RepoHandle, RepoHead};
+use super::{RegistryError, RepoHandle, RepoHead, backend_kind_u8};
 use crate::model::RepositoryRecord;
 use crate::subscribe::OpEvents;
 
@@ -65,6 +65,8 @@ impl RepoThread {
         let record = record.clone();
         let generation = Arc::new(AtomicU64::new(0));
         let shared = Arc::clone(&generation);
+        let backend_kind = Arc::new(AtomicU8::new(0));
+        let shared_kind = Arc::clone(&backend_kind);
         let join = std::thread::Builder::new()
             .name(format!("reef-repo-{id}"))
             .spawn(move || {
@@ -77,6 +79,10 @@ impl RepoThread {
                         return;
                     }
                 };
+                shared_kind.store(
+                    backend_kind_u8(repo.backend_kind()),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let _ = loaded_tx.send(Ok(repo.readonly()));
                 let head = RepoHead {
                     id,
@@ -88,6 +94,7 @@ impl RepoThread {
                     dirty: false,
                     reopen: None,
                     generation: shared,
+                    backend_kind: shared_kind,
                     events,
                 };
                 run(head, &rx);
@@ -95,7 +102,12 @@ impl RepoThread {
             .map_err(|source| RegistryError::Spawn { id, source })?;
         match loaded.recv() {
             Ok(Ok(tip)) => Ok(RepoThread {
-                handle: RepoHandle { id, tx, generation },
+                handle: RepoHandle {
+                    id,
+                    tx,
+                    generation,
+                    backend_kind,
+                },
                 tip,
                 join,
             }),

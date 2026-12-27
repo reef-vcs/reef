@@ -425,6 +425,10 @@ impl RepoHeads {
 }
 
 /// Steps 3 and 4 for one repository.
+#[allow(
+    clippy::too_many_lines,
+    reason = "steps 3 and 4 for one repository, git and Reef backends in order"
+)]
 async fn backup_repo(
     state: &AppState,
     record: &RepositoryRecord,
@@ -462,6 +466,14 @@ async fn backup_repo(
         let (jj, to) = (jj.clone(), to.clone());
         tokio::task::spawn_blocking(move || copy_immutable(&jj, &to, Existing::Replace)).await??
     };
+    // A Reef-backend repository's cache is flushed under the pause that
+    // reads the op heads (ADR 0128 decision 11), so the index copied below
+    // covers every object the operations reach.
+    let reef_cache = if let Some(handle) = state.repos.get(id) {
+        handle.call(|head| head.repo.reef_cache()).await?
+    } else {
+        None
+    };
     let pause = if let Some(handle) = state.repos.get(id) {
         Some(handle.pause(state.config.file.backup.quiesce_max).await?)
     } else {
@@ -471,7 +483,17 @@ async fn backup_repo(
     let paused = Instant::now();
     let copied = {
         let (jj, to) = (jj.clone(), to.clone());
-        tokio::task::spawn_blocking(move || copy_operations(&jj, &to)).await?
+        let cache = reef_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(cache) = cache {
+                cache.flush().map_err(|error| BackupError::Io {
+                    path: jj.join("store/reef"),
+                    source: io::Error::other(error),
+                })?;
+            }
+            copy_operations(&jj, &to)
+        })
+        .await?
     };
     let pause_ms = elapsed_ms(paused);
     drop(pause);
@@ -488,18 +510,47 @@ async fn backup_repo(
     report(BackupStep::Operations, Some(id), files, bytes);
 
     // 4.
-    let git = if record.colocated {
-        Some((record.root.join(".git"), dir.join("git")))
+    if store_type(&jj) == "reef" {
+        let (from, dest_reef, cache) = (jj.clone(), to.join("store/reef"), reef_cache);
+        let copied = tokio::task::spawn_blocking(move || {
+            let copied = if let Some(cache) = cache {
+                cache.backup_to(&dest_reef)
+            } else {
+                let store_dir = from.join("store");
+                let backend =
+                    reef_lib::jj::ReefBackend::load(&store_dir, None).map_err(|error| {
+                        BackupError::Io {
+                            path: store_dir.clone(),
+                            source: io::Error::other(error),
+                        }
+                    })?;
+                backend.cache().backup_to(&dest_reef)
+            }
+            .map_err(|error| BackupError::Io {
+                path: dest_reef.clone(),
+                source: io::Error::other(error),
+            })?;
+            let index = fs::metadata(dest_reef.join("index.sqlite3")).map_err(io_at(&dest_reef))?;
+            Ok::<_, BackupError>((copied.packs + 1, copied.bytes + index.len()))
+        })
+        .await??;
+        files += copied.0;
+        bytes += copied.1;
+        report(BackupStep::Objects, Some(id), copied.0, copied.1);
     } else {
-        let internal = jj.join("store/git");
-        internal.is_dir().then(|| (internal, to.join("store/git")))
-    };
-    if let Some((from, into)) = git {
-        let (git_files, git_bytes) =
-            tokio::task::spawn_blocking(move || copy_git(&from, &into)).await??;
-        files += git_files;
-        bytes += git_bytes;
-        report(BackupStep::Objects, Some(id), git_files, git_bytes);
+        let git = if record.colocated {
+            Some((record.root.join(".git"), dir.join("git")))
+        } else {
+            let internal = jj.join("store/git");
+            internal.is_dir().then(|| (internal, to.join("store/git")))
+        };
+        if let Some((from, into)) = git {
+            let (git_files, git_bytes) =
+                tokio::task::spawn_blocking(move || copy_git(&from, &into)).await??;
+            files += git_files;
+            bytes += git_bytes;
+            report(BackupStep::Objects, Some(id), git_files, git_bytes);
+        }
     }
     let entry = RepoManifest {
         id: id.as_hex(),
@@ -578,7 +629,14 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
     add(copy("op_heads", &["heads"])?);
     add(copy("workspace_store", &[])?);
     add(copy("submodule_store", &[])?);
-    for file in ["type", "store/type", "store/git_target", "index/type"] {
+    for file in [
+        "type",
+        "store/type",
+        "store/git_target",
+        "store/reef/format",
+        "store/reef/remote.toml",
+        "index/type",
+    ] {
         add(copy(file, &[])?);
     }
     for dir in INDEX_DIRS {
@@ -593,6 +651,14 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
         files,
         bytes,
     ))
+}
+
+/// The repository's object backend name from `store/type`; empty when the
+/// file is missing.
+fn store_type(jj: &Path) -> String {
+    fs::read_to_string(jj.join("store/type"))
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_default()
 }
 
 /// Step 4: a git repository at `from` into `into`, everything but the
