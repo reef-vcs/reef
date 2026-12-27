@@ -173,6 +173,12 @@ fn parse_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// Whether `id` is the root commit or the empty tree: never stored or sent, so
+/// walks skip it (ADR 0128 decision 5).
+pub fn special(id: ObjectId) -> bool {
+    id == ObjectId::ROOT_COMMIT || id == ObjectId::EMPTY_TREE
+}
+
 /// Whether `agent` is a visible-ASCII `reef-agent` value of at most 256 bytes.
 pub fn visible_agent(agent: &str) -> bool {
     agent.len() <= MAX_AGENT_BYTES && agent.bytes().all(|byte| (0x20..=0x7e).contains(&byte))

@@ -275,8 +275,6 @@ impl RefPlan {
             if fact.complete && fact.is_commit {
                 continue;
             }
-            let before_missing = missing.len();
-            let before_invalid = invalid.len();
             if let Some(walk) = &fact.walk {
                 for id in &walk.missing {
                     add(&mut missing, *id);
@@ -284,13 +282,10 @@ impl RefPlan {
                 for id in &walk.invalid {
                     add(&mut invalid, *id);
                 }
-            }
-            if missing.len() == before_missing && invalid.len() == before_invalid {
-                if fact.is_commit {
-                    add(&mut missing, id);
-                } else {
-                    add(&mut invalid, id);
-                }
+            } else if fact.is_commit {
+                add(&mut missing, id);
+            } else {
+                add(&mut invalid, id);
             }
         }
         if !missing.is_empty() || !invalid.is_empty() {
@@ -657,6 +652,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one scenario walks steps 2 to 6 of ADR 0127 decision 9's order"
+    )]
     fn checks_run_in_0127_order() {
         let a = id(10);
         let b = id(11);
@@ -685,6 +684,7 @@ mod tests {
                     invalid: vec![],
                     newly_complete: vec![],
                     exhausted: false,
+                    unanswered: false,
                 }),
             },
         );
@@ -768,5 +768,67 @@ mod tests {
         assert_eq!(applied.operation.description, "d");
         assert_eq!(applied.operation.agent, "a");
         let _ = ErrorKind::InvalidArgument;
+    }
+
+    fn incomplete_walk(missing: Vec<ObjectId>) -> CommitFacts {
+        CommitFacts {
+            complete: false,
+            is_commit: true,
+            change_id: Some([0u8; 16]),
+            walk: Some(WalkOutcome {
+                missing,
+                ..WalkOutcome::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn two_refs_to_one_incomplete_commit_list_its_missing_child_once() {
+        let commit = id(20);
+        let tree = id(21);
+        let valid = validate_update_refs(request(vec![
+            update(bookmark("a"), "", &commit.hex()),
+            update(bookmark("b"), "", &commit.hex()),
+        ]))
+        .expect("valid");
+        let Planned::Plan(plan) = RefPlan::new(valid, BTreeMap::new()).expect("plan") else {
+            panic!("expected a plan");
+        };
+        let facts = BTreeMap::from([(commit, incomplete_walk(vec![tree]))]);
+        let status = plan.check_objects(&facts).expect_err("incomplete");
+        let (why, _, metadata) = reason(&status);
+        assert_eq!(why, reef_api::error::OBJECTS_MISSING);
+        assert_eq!(
+            metadata.get("missing").map(String::as_str),
+            Some(tree.hex().as_str())
+        );
+        assert_eq!(metadata.get("missing_count").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn two_commits_sharing_a_missing_tree_list_it_once() {
+        let first = id(30);
+        let second = id(31);
+        let tree = id(32);
+        let valid = validate_update_refs(request(vec![
+            update(bookmark("a"), "", &first.hex()),
+            update(bookmark("b"), "", &second.hex()),
+        ]))
+        .expect("valid");
+        let Planned::Plan(plan) = RefPlan::new(valid, BTreeMap::new()).expect("plan") else {
+            panic!("expected a plan");
+        };
+        let facts = BTreeMap::from([
+            (first, incomplete_walk(vec![tree])),
+            (second, incomplete_walk(vec![tree])),
+        ]);
+        let status = plan.check_objects(&facts).expect_err("incomplete");
+        let (why, _, metadata) = reason(&status);
+        assert_eq!(why, reef_api::error::OBJECTS_MISSING);
+        assert_eq!(
+            metadata.get("missing").map(String::as_str),
+            Some(tree.hex().as_str())
+        );
+        assert_eq!(metadata.get("missing_count").map(String::as_str), Some("1"));
     }
 }

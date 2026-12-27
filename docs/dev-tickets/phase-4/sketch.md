@@ -460,6 +460,7 @@ pub fn repository_ref(text: &str) -> RepositoryRef<'_>;
 pub fn is_repository_name(name: &str) -> bool;  pub fn is_bookmark_ref(name: &str) -> bool;
 pub fn is_lower_hex(text: &str, len: usize) -> bool;  pub fn parse_object_id(hex: &str) -> Option<ObjectId>;
 pub fn parse_change_id(hex: &str) -> Option<[u8; 16]>;  pub fn visible_agent(agent: &str) -> bool;
+pub fn special(id: ObjectId) -> bool;                              // ROOT_COMMIT or EMPTY_TREE
 pub fn hash_hex(bytes: &[u8]) -> String;  pub fn hex_of(bytes: &[u8]) -> String; // ring SHA-256, and lowercase hex
 
 // errors.rs: memory.rs:935-1010 and the per-module builders, in one place.
@@ -507,6 +508,7 @@ pub fn validate_check(request: &v1::CheckObjectsRequest) -> Result<Vec<ObjectId>
 pub struct Partial { pub size: u64, pub received: u64 }
 pub enum PartStep { Probe { received: u64 }, Ignore { received: u64 }, Append { received: u64 }, Complete }
 pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartStep, Status>;  // apply_part's rules
+pub fn completes_part(existing: Option<&Partial>, part: &ValidPart) -> bool; // part_step's Complete rule
 pub fn verify_assembled(id: ObjectId, bytes: &[u8]) -> Result<Verified, Status>;   // OBJECT_INVALID with `id`
 pub struct Known { pub facts: Facts, pub complete: bool }
 pub fn batch_complete(new: &[Verified], known: &HashMap<ObjectId, Known>) -> Vec<bool>;  // children first
@@ -516,7 +518,7 @@ pub fn edge_ids(edges: &[Edge]) -> Vec<u8>;  pub fn parse_edge_ids(bytes: &[u8])
 pub struct Node { pub facts: Facts, pub complete: bool, pub edges: Option<Vec<Edge>> } // edges: Some when !complete
 pub struct ClosureWalk { /* frontier, visited, missing, invalid, budget */ }
 pub struct WalkOutcome { pub missing: Vec<ObjectId>, pub invalid: Vec<ObjectId>,
-                         pub newly_complete: Vec<ObjectId>, pub exhausted: bool }
+                         pub newly_complete: Vec<ObjectId>, pub exhausted: bool, pub unanswered: bool }
 impl ClosureWalk {
     pub fn new(roots: &[ObjectId], budget: Option<usize>) -> ClosureWalk;
     pub fn wants(&mut self) -> Option<Vec<ObjectId>>;               // the next round's ids; None: done
@@ -524,6 +526,7 @@ impl ClosureWalk {
     pub fn finish(self) -> WalkOutcome;                             // clean: newly_complete is every visited incomplete object
 }
 /// Children-first order of a closure's unanchored part, for 0129 decision 6's batches.
+/// PR 4 adds this, where anchoring lands (R4.02 PR 1 implements no anchoring).
 pub struct AnchorWalk { /* stack, seen, post-order */ }
 impl AnchorWalk {
     pub fn new(targets: &[ObjectId]) -> AnchorWalk;
@@ -567,7 +570,7 @@ pub enum Emit { Object(ObjectId), Missing(ObjectId) }
 pub struct TreeWalker { /* DFS stack, have trees by path */ }
 impl TreeWalker {
     pub fn new(request: &ValidFetchObjects) -> TreeWalker;
-    pub fn wants(&mut self) -> Vec<ObjectId>;                        // trees (and have trees) it must decode next
+    pub fn wants(&mut self) -> Vec<ObjectId>;                        // every id this round can name: a decoded tree's children, or a blocked id
     pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>);
     pub fn next(&mut self) -> Option<Emit>;                          // DFS pre-order, entries in tree order
 }
@@ -575,7 +578,8 @@ pub struct CommitPlanner { /* wants, haves, parents, generations */ }
 impl CommitPlanner {
     pub fn new(request: &ValidFetchCommits) -> CommitPlanner;
     pub fn wants(&mut self) -> Option<Vec<ObjectId>>;
-    pub fn feed(&mut self, id: ObjectId, commit: Option<(Vec<ObjectId>, Option<u64>)>); // parents, stored generation
+    pub fn feed(&mut self, id: ObjectId, commit: Option<(Vec<ObjectId>, Option<u64>)>); // parents, stored generation; None: not a stored commit
+    pub fn feed_other(&mut self, id: ObjectId);                      // stored, not a commit (a parent id naming a blob or tree)
     pub fn finish(self) -> CommitPlan;                               // ordered by (generation, id)
 }
 pub struct CommitPlan { pub order: Vec<ObjectId>, pub missing: Vec<ObjectId>, pub unknown_haves: Vec<ObjectId> }
@@ -612,11 +616,13 @@ pub struct Checked { pub id: String, pub canonical: Vec<u8>, pub public_key: Vec
                      pub issuer_public_key: Vec<u8>, pub witnesses: Vec<CheckedWitness>,
                      pub subject_key: String, pub subject_hex: String, pub predicate_type: String }
 pub fn validate_put(request: &v1::PutAttestationsRequest, root: &TrustedRoot) -> Result<Vec<Checked>, Status>;
-pub struct Existing { pub key_ids: Vec<String>, pub change_ids: BTreeSet<String> }
+pub struct Existing { pub key_ids: Vec<String>, pub change_ids: Vec<String> } // stored order
 pub struct Merge { pub witnesses: Vec<CheckedWitness>, pub change_ids: Vec<String>, pub new_sequence: bool }
 pub fn merge(index: usize, existing: Option<&Existing>, checked: &Checked, change_ids: &[String]) -> Result<Merge, Status>;
 pub fn att_chain(previous: &[u8; 32], attestation_id: &str, witness_key_ids: &[String]) -> [u8; 32];
 pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Vec<v1::Witness>; // preferred, then earliest
+pub fn stored_bytes(envelope: &[u8], public_key: &[u8], certificate: &[u8], issuer_public_key: &[u8],
+                    witnesses: &[CheckedWitness]) -> usize;                  // ListAttestations' 3 MiB page measure
 pub struct ListFilter { pub limit: usize }
 pub fn validate_list(request: &v1::ListAttestationsRequest) -> Result<ListFilter, Status>;
 

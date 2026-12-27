@@ -1,7 +1,7 @@
 //! Attestation validation, witness merge and chains (ADR 0127 decision 11;
 //! ADR 0129 decision 8).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use reef_api::store::v1;
 use reef_evidence::keys::{KeyId, PublicKey};
@@ -279,8 +279,8 @@ pub fn validate_put(
 pub struct Existing {
     /// Its stored witnesses' key ids, in stored order.
     pub key_ids: Vec<String>,
-    /// Its stored change ids (a set, iterated in order).
-    pub change_ids: BTreeSet<String>,
+    /// Its stored change ids, in stored order.
+    pub change_ids: Vec<String>,
 }
 
 /// What merging one attestation does.
@@ -324,6 +324,9 @@ pub fn merge(
             })
         }
         Some(existing) => {
+            for change_id in &existing.change_ids {
+                merged_changes.push(change_id.clone());
+            }
             let mut known: HashSet<String> = existing.key_ids.iter().cloned().collect();
             let mut added = Vec::new();
             for (witness_index, witness) in checked.witnesses.iter().enumerate() {
@@ -340,9 +343,6 @@ pub fn merge(
                 }
                 known.insert(witness.key_id.clone());
                 added.push(witness.clone());
-            }
-            for change_id in &existing.change_ids {
-                merged_changes.push(change_id.clone());
             }
             for change_id in change_ids {
                 if !merged_changes.contains(change_id) {
@@ -408,6 +408,28 @@ pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Ve
             public_key: entry.public_key.clone(),
         })
         .collect()
+}
+
+/// The byte measure behind `ListAttestations`' 3 MiB page cap: every stored
+/// attestation bytes field and every stored witness, not only those a response
+/// carries.
+pub fn stored_bytes(
+    envelope: &[u8],
+    public_key: &[u8],
+    certificate: &[u8],
+    issuer_public_key: &[u8],
+    witnesses: &[CheckedWitness],
+) -> usize {
+    let witnesses: usize = witnesses
+        .iter()
+        .map(|w| w.envelope.len().saturating_add(w.public_key.len()))
+        .fold(0usize, usize::saturating_add);
+    envelope
+        .len()
+        .saturating_add(public_key.len())
+        .saturating_add(certificate.len())
+        .saturating_add(issuer_public_key.len())
+        .saturating_add(witnesses)
 }
 
 /// A validated `ListAttestations` request's page limit.
@@ -487,7 +509,7 @@ mod tests {
             key_ids: (0..u8::try_from(MAX_WITNESSES).expect("16 fits u8"))
                 .map(|key| format!("{key:064x}"))
                 .collect(),
-            change_ids: BTreeSet::new(),
+            change_ids: Vec::new(),
         };
         let added = checked("a", vec![witness(40)]);
         let status = merge(3, Some(&existing), &added, &[]).expect_err("17th key");
@@ -508,7 +530,7 @@ mod tests {
     fn a_known_witness_is_not_gained_twice() {
         let existing = Existing {
             key_ids: vec![witness(1).key_id],
-            change_ids: BTreeSet::from(["c1".to_owned()]),
+            change_ids: vec!["c1".to_owned()],
         };
         let incoming = checked("a", vec![witness(1), witness(2)]);
         let merged = merge(
@@ -525,7 +547,7 @@ mod tests {
         // Sending the same set again gains nothing and keeps the sequence.
         let existing = Existing {
             key_ids: vec![witness(1).key_id, witness(2).key_id],
-            change_ids: BTreeSet::from(["c1".to_owned(), "c2".to_owned()]),
+            change_ids: vec!["c1".to_owned(), "c2".to_owned()],
         };
         let merged = merge(0, Some(&existing), &incoming, &["c2".to_owned()]).expect("merges");
         assert_eq!(merged.witnesses.len(), 0);
@@ -537,6 +559,32 @@ mod tests {
         assert_eq!(fresh.witnesses, vec![witness(1), witness(2)]);
         assert!(fresh.new_sequence);
         assert_eq!(fresh.change_ids, vec!["c1".to_owned()]);
+
+        // An existing row keeps its stored order, then new links in request
+        // order.
+        let existing = Existing {
+            key_ids: vec![witness(1).key_id],
+            change_ids: vec!["c2".to_owned(), "c1".to_owned()],
+        };
+        let merged = merge(
+            0,
+            Some(&existing),
+            &incoming,
+            &["c0".to_owned(), "c1".to_owned(), "c0".to_owned()],
+        )
+        .expect("merges");
+        assert_eq!(
+            merged.change_ids,
+            vec!["c2".to_owned(), "c1".to_owned(), "c0".to_owned()]
+        );
+    }
+
+    #[test]
+    fn stored_bytes_counts_every_field_and_witness() {
+        let witnesses = vec![witness(1), witness(2)];
+        let total = stored_bytes(&[0u8; 7], &[0u8; 5], &[0u8; 3], &[0u8; 2], &witnesses);
+        // 7 + 5 + 3 + 2 + (1 + 2) + (1 + 2)
+        assert_eq!(total, 23);
     }
 
     #[test]

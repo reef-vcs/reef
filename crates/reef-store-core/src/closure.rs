@@ -3,6 +3,7 @@
 
 use reef_objects::ObjectId;
 
+use crate::names::special;
 use crate::objects::{Edge, Expect, Facts};
 
 /// What the caller knows about one object when the walk asks for it.
@@ -27,13 +28,16 @@ pub struct WalkOutcome {
     pub newly_complete: Vec<ObjectId>,
     /// Whether the walk stopped at its budget before finishing.
     pub exhausted: bool,
+    /// Whether the driver called `finish` while ids were still wanted or
+    /// awaiting an answer; such a walk is never clean.
+    pub unanswered: bool,
 }
 
 impl WalkOutcome {
     /// Whether the closure is complete: nothing missing, nothing invalid and
     /// not stopped at the budget.
     pub fn clean(&self) -> bool {
-        self.missing.is_empty() && self.invalid.is_empty() && !self.exhausted
+        self.missing.is_empty() && self.invalid.is_empty() && !self.exhausted && !self.unanswered
     }
 }
 
@@ -136,6 +140,7 @@ impl ClosureWalk {
                 continue;
             }
             let Some(edges) = node.edges else {
+                self.add_invalid(id);
                 continue;
             };
             for edge in edges {
@@ -179,6 +184,10 @@ impl ClosureWalk {
                 self.pending.remove(&id);
             }
             Some(node) => {
+                debug_assert!(
+                    node.complete || node.edges.is_some(),
+                    "an incomplete Node must carry its edges"
+                );
                 let complete = node.complete;
                 let facts = node.facts;
                 self.nodes.insert(id, node);
@@ -201,18 +210,17 @@ impl ClosureWalk {
 
     /// Finishes the walk.
     pub fn finish(self) -> WalkOutcome {
-        let clean = self.missing.is_empty() && self.invalid.is_empty() && !self.exhausted;
+        let unanswered = !self.to_fetch.is_empty() || !self.awaiting.is_empty();
+        let clean =
+            self.missing.is_empty() && self.invalid.is_empty() && !self.exhausted && !unanswered;
         WalkOutcome {
             missing: self.missing,
             invalid: self.invalid,
             newly_complete: if clean { self.visited } else { Vec::new() },
             exhausted: self.exhausted,
+            unanswered,
         }
     }
-}
-
-fn special(id: ObjectId) -> bool {
-    id == ObjectId::ROOT_COMMIT || id == ObjectId::EMPTY_TREE
 }
 
 #[cfg(test)]
@@ -226,7 +234,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::objects::{Known, batch_complete, verify};
+    use crate::objects::{Edge, Expect, Facts, Known, batch_complete, verify};
 
     fn encode(object: &Object<'_>) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -365,19 +373,53 @@ mod tests {
         assert_eq!(full.newly_complete.len(), 5);
     }
 
-    /// Builds a random DAG of `count` valid objects covering every kind, in
-    /// dependency order.
+    #[test]
+    fn a_walk_finished_with_unanswered_wants_is_not_clean() {
+        let blob = encode(&Object::Blob(b"child"));
+        let blob_id = ObjectId::of(&blob);
+        let tree = encode(&Object::Tree(Tree {
+            entries: vec![Entry {
+                name: "f",
+                value: EntryValue::File {
+                    id: blob_id,
+                    executable: false,
+                    size: 5,
+                },
+                git_mode: None,
+            }],
+        }));
+        let tree_id = ObjectId::of(&tree);
+        let (facts, edges) = crate::objects::inspect(&tree).expect("tree decodes");
+
+        // The driver never answers the request for the child.
+        let mut walk = ClosureWalk::new(&[tree_id], None);
+        let first = walk.wants().expect("asks for the root");
+        assert_eq!(first, vec![tree_id]);
+        walk.feed(
+            tree_id,
+            Some(Node {
+                facts,
+                complete: false,
+                edges: Some(edges),
+            }),
+        );
+        let second = walk.wants().expect("asks for the child");
+        assert_eq!(second, vec![blob_id]);
+        let outcome = walk.finish();
+        assert!(!outcome.clean(), "an unanswered want is not clean");
+        assert!(outcome.unanswered);
+        assert_eq!(outcome.newly_complete.len(), 0);
+    }
+
+    /// Builds a random DAG of `count` objects of every kind, in dependency
+    /// order, with valid encodings whose edges sometimes violate ADR 0127
+    /// decision 7's kind, size and level rules.
     #[allow(
         clippy::too_many_lines,
         reason = "one generator of every object kind for the property test"
     )]
     fn random_dag(rng: &mut ChaCha8Rng, count: usize) -> Vec<crate::objects::Verified> {
         let mut all: Vec<crate::objects::Verified> = Vec::new();
-        let mut blobs: Vec<usize> = Vec::new();
-        let mut symlinks: Vec<usize> = Vec::new();
-        let mut chunks: Vec<(u8, usize)> = Vec::new();
-        let mut trees: Vec<usize> = Vec::new();
-        let mut commits: Vec<usize> = Vec::new();
         let person = Person {
             name: "Property",
             email: "property@example.test",
@@ -399,77 +441,72 @@ mod tests {
                 )),
                 1 => encode(&Object::Symlink(format!("link-{index}").as_bytes())),
                 2 => {
-                    let choices: Vec<usize> = chunks
-                        .iter()
-                        .filter(|(level, _)| *level == 0)
-                        .map(|(_, idx)| *idx)
-                        .collect();
-                    if !blobs.is_empty() && (!choices.is_empty() && rng.random_bool(0.35)) {
-                        let level = 1u8;
-                        let mut children = Vec::new();
-                        let take = rng.random_range(2..=3);
-                        for position in 0..take {
-                            let last = position + 1 == take;
-                            let child = if !last || rng.random_bool(0.5) {
-                                let pool = if choices.is_empty() { &blobs } else { &choices };
-                                pool[rng.random_range(0..pool.len())]
-                            } else {
-                                blobs[rng.random_range(0..blobs.len())]
-                            };
-                            let child_facts = all[child].facts;
-                            children.push((all[child].id, child_facts.content_size.unwrap_or(0)));
-                        }
-                        let total = children.iter().map(|(_, size)| *size).sum();
-                        encode(&Object::ChunkList(ChunkList {
-                            level,
-                            total_size: total,
-                            children,
-                        }))
-                    } else if !blobs.is_empty() {
-                        let mut children = Vec::new();
-                        let take = rng.random_range(2..=4);
-                        let mut total = 0u64;
-                        for _ in 0..take {
-                            let child = blobs[rng.random_range(0..blobs.len())];
-                            let size = all[child].facts.content_size.unwrap_or(0);
-                            children.push((all[child].id, size));
-                            total += size;
-                        }
-                        encode(&Object::ChunkList(ChunkList {
-                            level: 0,
-                            total_size: total,
-                            children,
-                        }))
-                    } else {
-                        encode(&Object::Blob(format!("forced-blob-{index}").as_bytes()))
+                    // Any earlier object as a child, any level and any positive
+                    // child sizes: valid encoding, often invalid edge facts.
+                    let take = rng.random_range(2..=4);
+                    let level = rng.random_range(0..=2u8);
+                    let mut children = Vec::new();
+                    let mut total = 0u64;
+                    for _ in 0..take {
+                        let child = rng.random_range(0..all.len());
+                        let actual = all[child].facts.content_size.unwrap_or(3).max(1);
+                        let size = if rng.random_bool(0.6) {
+                            actual
+                        } else {
+                            actual.saturating_add(rng.random_range(1..=9))
+                        };
+                        children.push((all[child].id, size));
+                        total = total.saturating_add(size);
                     }
+                    encode(&Object::ChunkList(ChunkList {
+                        level,
+                        total_size: total,
+                        children,
+                    }))
                 }
                 3 => {
                     let mut entries = Vec::new();
-                    let take = rng.random_range(0..=4);
+                    let take = rng.random_range(0..=5);
                     let names: Vec<String> = (0..take)
                         .map(|position| format!("e{position:02}"))
                         .collect();
                     for name in &names {
-                        let value = if all.is_empty() {
-                            EntryValue::Tree(ObjectId::EMPTY_TREE)
-                        } else {
-                            let source = rng.random_range(0..all.len());
-                            match all[source].facts.kind {
-                                Kind::Blob | Kind::ChunkList => {
-                                    let size = all[source]
-                                        .facts
-                                        .content_size
-                                        .unwrap_or(0)
-                                        .saturating_add(u64::from(rng.random_bool(0.05)));
-                                    EntryValue::File {
-                                        id: all[source].id,
-                                        executable: false,
-                                        size,
-                                    }
+                        let source = rng.random_range(0..all.len());
+                        let pick_special = rng.random_bool(0.06);
+                        let value = match rng.random_range(0..3u8) {
+                            0 => {
+                                let id = if pick_special {
+                                    ObjectId::EMPTY_TREE
+                                } else {
+                                    all[source].id
+                                };
+                                let actual = all[source].facts.content_size.unwrap_or(3).max(1);
+                                let size = if rng.random_bool(0.5) {
+                                    actual
+                                } else {
+                                    actual.saturating_add(rng.random_range(1..=9))
+                                };
+                                EntryValue::File {
+                                    id,
+                                    executable: rng.random_bool(0.2),
+                                    size,
                                 }
-                                Kind::Symlink => EntryValue::Symlink(all[source].id),
-                                Kind::Tree | Kind::Commit => EntryValue::Tree(all[source].id),
+                            }
+                            1 => {
+                                let id = if pick_special {
+                                    ObjectId::ROOT_COMMIT
+                                } else {
+                                    all[source].id
+                                };
+                                EntryValue::Symlink(id)
+                            }
+                            _ => {
+                                let id = if pick_special {
+                                    ObjectId::EMPTY_TREE
+                                } else {
+                                    all[source].id
+                                };
+                                EntryValue::Tree(id)
                             }
                         };
                         entries.push(Entry {
@@ -485,19 +522,19 @@ mod tests {
                     let mut parents = Vec::new();
                     let parent_count = rng.random_range(1..=2);
                     for _ in 0..parent_count {
-                        if commits.is_empty() || rng.random_bool(0.25) {
+                        if rng.random_bool(0.25) {
                             parents.push(ObjectId::ROOT_COMMIT);
                         } else {
-                            let pick = commits[rng.random_range(0..commits.len())];
+                            let pick = rng.random_range(0..all.len());
                             parents.push(all[pick].id);
                         }
                     }
                     parents.sort();
                     parents.dedup();
-                    let tree = if trees.is_empty() || rng.random_bool(0.2) {
+                    let tree = if rng.random_bool(0.2) {
                         ObjectId::EMPTY_TREE
                     } else {
-                        let pick = trees[rng.random_range(0..trees.len())];
+                        let pick = rng.random_range(0..all.len());
                         all[pick].id
                     };
                     let mut change = [0u8; 16];
@@ -518,23 +555,63 @@ mod tests {
                 }
             };
             let checked = verify(&encoding).expect("generated object decodes");
-            let position = all.len();
-            match checked.facts.kind {
-                Kind::Blob => blobs.push(position),
-                Kind::Symlink => symlinks.push(position),
-                Kind::ChunkList => chunks.push((checked.facts.level.unwrap_or(0), position)),
-                Kind::Tree => trees.push(position),
-                Kind::Commit => commits.push(position),
-            }
             all.push(checked);
         }
-        let _ = symlinks;
         all
     }
 
-    /// A walk from scratch, ignoring every stored flag.
-    fn full_walk_clean(store: &Store, id: ObjectId) -> bool {
-        drive(ClosureWalk::new(&[id], None), store, None).clean()
+    /// The independent oracle for ADR 0127 decision 7's edge rules, written
+    /// out apart from `objects::satisfies`.
+    fn oracle_satisfies(expect: Expect, facts: &Facts) -> bool {
+        match expect {
+            Expect::Commit => facts.kind == Kind::Commit,
+            Expect::Tree => facts.kind == Kind::Tree,
+            Expect::Symlink => facts.kind == Kind::Symlink,
+            Expect::File { size } => {
+                matches!(facts.kind, Kind::Blob | Kind::ChunkList)
+                    && facts.content_size == Some(size)
+            }
+            Expect::Chunk {
+                parent_level,
+                last,
+                size,
+            } => {
+                if facts.content_size != Some(size) {
+                    return false;
+                }
+                if parent_level == 0 {
+                    facts.kind == Kind::Blob
+                } else if last {
+                    match facts.kind {
+                        Kind::Blob => true,
+                        Kind::ChunkList => facts.level.is_some_and(|level| level < parent_level),
+                        _ => false,
+                    }
+                } else {
+                    facts.kind == Kind::ChunkList
+                        && facts.level.is_some_and(|level| level + 1 == parent_level)
+                }
+            }
+        }
+    }
+
+    /// A fresh, obviously correct recursive completeness check over the whole
+    /// stored closure: not `ClosureWalk` and not `batch_complete`.
+    fn oracle_complete(store: &Store, id: ObjectId, memo: &mut HashMap<ObjectId, bool>) -> bool {
+        if let Some(known) = memo.get(&id) {
+            return *known;
+        }
+        let Some((_, edges)) = store.get(&id) else {
+            return false;
+        };
+        let complete = edges.iter().all(|edge| {
+            let Some((facts, _)) = store.get(&edge.id) else {
+                return false;
+            };
+            oracle_satisfies(edge.expect, facts) && oracle_complete(store, edge.id, memo)
+        });
+        memo.insert(id, complete);
+        complete
     }
 
     #[test]
@@ -550,10 +627,14 @@ mod tests {
             let mut store: Store = HashMap::new();
             let mut flags: HashMap<ObjectId, bool> = HashMap::new();
             let mut order: Vec<usize> = (0..objects.len()).collect();
-            // Shuffle.
             for i in (1..order.len()).rev() {
                 let j = rng.random_range(0..=i);
                 order.swap(i, j);
+            }
+            // Some seeds leave one object unuploaded, still missing at the end.
+            if rng.random_bool(0.1) && !order.is_empty() {
+                let dropped = rng.random_range(0..order.len());
+                order.remove(dropped);
             }
             let mut at = 0usize;
             let mut step = 0usize;
@@ -578,31 +659,60 @@ mod tests {
                     })
                     .collect();
                 let computed = batch_complete(&new, &known);
-                for (index, complete) in batch_indices.iter().zip(computed) {
+                for index in &batch_indices {
                     let checked = &objects[*index];
                     store.insert(checked.id, (checked.facts, checked.edges.clone()));
-                    flags.insert(checked.id, complete);
                 }
-                // Let lazy walks mark what they can, as CheckObjects does.
+                // Before any lazy walk runs, every flag batch_complete just
+                // returned must match the independent oracle in both
+                // directions.
+                let mut memo = HashMap::new();
+                for (index, computed_flag) in batch_indices.iter().zip(computed) {
+                    let checked = &objects[*index];
+                    let expected = oracle_complete(&store, checked.id, &mut memo);
+                    assert_eq!(
+                        computed_flag,
+                        expected,
+                        "seed {seed}, batch {step}, object {}: batch_complete said {computed_flag} but the oracle says {expected}",
+                        checked.id.hex()
+                    );
+                    flags.insert(checked.id, computed_flag);
+                }
+                // Then let lazy walks mark what they can, as CheckObjects does,
+                // and check both the walk's answer and every final flag against
+                // the same oracle.
                 for id in flags
                     .iter()
                     .filter_map(|(id, complete)| (!*complete).then_some(*id))
                     .collect::<Vec<_>>()
                 {
+                    let expected = oracle_complete(&store, id, &mut memo);
                     let outcome = drive(ClosureWalk::new(&[id], None), &store, Some(&flags));
+                    assert_eq!(
+                        outcome.clean(),
+                        expected,
+                        "seed {seed}, batch {step}, object {}: lazy walk said {} but the oracle says {expected}",
+                        id.hex(),
+                        outcome.clean()
+                    );
                     if outcome.clean() {
                         for newly in outcome.newly_complete {
+                            assert!(
+                                oracle_complete(&store, newly, &mut memo),
+                                "seed {seed}, batch {step}: lazy walk completed {}, which the oracle says is incomplete",
+                                newly.hex()
+                            );
                             flags.insert(newly, true);
                         }
                     }
                 }
                 for id in flags.keys().copied().collect::<Vec<_>>() {
-                    let expected = full_walk_clean(&store, id);
+                    let expected = oracle_complete(&store, id, &mut memo);
                     let actual = flags[&id];
                     assert_eq!(
                         actual,
                         expected,
-                        "seed {seed}, batch {step}, object {}: flag {actual} but a full walk says {expected}",
+                        "seed {seed}, batch {step}, object {}: flag {actual} but the oracle says {expected}",
                         id.hex()
                     );
                 }

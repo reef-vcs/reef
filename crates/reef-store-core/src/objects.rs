@@ -513,6 +513,12 @@ pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartSte
     }
 }
 
+/// Whether `part` would complete the partial upload `existing`, by
+/// `part_step`'s own rule.
+pub fn completes_part(existing: Option<&Partial>, part: &ValidPart) -> bool {
+    existing.is_some() && matches!(part_step(existing, part), Ok(PartStep::Complete))
+}
+
 /// Verifies an assembled large object against its id.
 pub fn verify_assembled(id: ObjectId, bytes: &[u8]) -> Result<Verified, Status> {
     if ObjectId::of(bytes) != id {

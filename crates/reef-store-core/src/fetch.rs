@@ -7,6 +7,7 @@ use reef_api::store::v1;
 use reef_objects::ObjectId;
 use tonic::Status;
 
+use crate::names::special;
 use crate::tokens::Fingerprint;
 
 /// A validated `FetchObjects` request, with its resume cursor.
@@ -195,14 +196,36 @@ enum WalkTask {
     Exact(ObjectId),
 }
 
+#[derive(Clone)]
+enum EntryInfo {
+    File(ObjectId),
+    Symlink(ObjectId),
+    Tree(ObjectId),
+}
+
+#[derive(Clone)]
+struct TreeInfo {
+    entries: Vec<(String, EntryInfo)>,
+}
+
+#[derive(Clone)]
+enum Loaded {
+    Absent,
+    Invalid,
+    Tree(TreeInfo),
+    ChunkList(Vec<ObjectId>),
+    Leaf,
+}
+
 /// The `FetchObjects` closure walk, as a sans-IO state machine: DFS pre-order,
-/// a tree before its children, entries in tree order.
+/// a tree before its children, entries in tree order. It asks for every id it
+/// can name in one round, and keeps only the decoded child lists it needs.
 pub struct TreeWalker {
     closure: v1::Closure,
     prefixes: Vec<String>,
     have_roots: Vec<ObjectId>,
     stack: Vec<WalkTask>,
-    encodings: std::collections::HashMap<ObjectId, Option<Arc<[u8]>>>,
+    loaded: std::collections::HashMap<ObjectId, Loaded>,
     want_vec: Vec<ObjectId>,
     want_set: std::collections::HashSet<ObjectId>,
     emitted: std::collections::HashSet<ObjectId>,
@@ -213,10 +236,24 @@ impl TreeWalker {
     /// Starts a walk for `request`.
     pub fn new(request: &ValidFetchObjects) -> TreeWalker {
         let mut stack = Vec::new();
+        let mut walker = TreeWalker {
+            closure: request.closure,
+            prefixes: request.prefixes.clone(),
+            have_roots: request.haves.clone(),
+            stack: Vec::new(),
+            loaded: std::collections::HashMap::new(),
+            want_vec: Vec::new(),
+            want_set: std::collections::HashSet::new(),
+            emitted: std::collections::HashSet::new(),
+            missing_emitted: std::collections::HashSet::new(),
+        };
         match request.closure {
             v1::Closure::Unspecified => {
                 for id in request.ids.iter().rev() {
                     stack.push(WalkTask::Exact(*id));
+                }
+                for id in &request.ids {
+                    walker.request(*id);
                 }
             }
             v1::Closure::Trees | v1::Closure::Files => {
@@ -225,34 +262,54 @@ impl TreeWalker {
                         stack.push(WalkTask::Tree(*id, String::new()));
                     }
                 }
+                for id in &request.ids {
+                    if !special(*id) {
+                        walker.request(*id);
+                    }
+                }
             }
         }
-        TreeWalker {
-            closure: request.closure,
-            prefixes: request.prefixes.clone(),
-            have_roots: request.haves.clone(),
-            stack,
-            encodings: std::collections::HashMap::new(),
-            want_vec: Vec::new(),
-            want_set: std::collections::HashSet::new(),
-            emitted: std::collections::HashSet::new(),
-            missing_emitted: std::collections::HashSet::new(),
-        }
+        walker.stack = stack;
+        walker
     }
 
-    /// Tree ids (target or have) the walk must decode next.
+    /// Ids the walk must decode next: every id it could name in this round.
     pub fn wants(&mut self) -> Vec<ObjectId> {
         std::mem::take(&mut self.want_vec)
     }
 
-    /// Supplies the encoding for a wanted id; `None` when not stored.
+    /// Supplies the encoding for a wanted id; `None` when not stored. Only
+    /// the decoded form the walk uses is kept.
     pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>) {
         self.want_set.remove(&id);
-        self.encodings.insert(id, encoding.map(Arc::<[u8]>::from));
+        let loaded = match encoding {
+            None => Loaded::Absent,
+            Some(bytes) => match reef_objects::decode(bytes) {
+                Err(_) => Loaded::Invalid,
+                Ok(reef_objects::Object::Tree(tree)) => {
+                    let mut entries = Vec::with_capacity(tree.entries.len());
+                    for entry in &tree.entries {
+                        let value = match &entry.value {
+                            reef_objects::EntryValue::File { id, .. } => EntryInfo::File(*id),
+                            reef_objects::EntryValue::Symlink(id) => EntryInfo::Symlink(*id),
+                            reef_objects::EntryValue::Tree(id) => EntryInfo::Tree(*id),
+                            reef_objects::EntryValue::GitSubmodule(_) => continue,
+                        };
+                        entries.push((entry.name.to_owned(), value));
+                    }
+                    Loaded::Tree(TreeInfo { entries })
+                }
+                Ok(reef_objects::Object::ChunkList(list)) => {
+                    Loaded::ChunkList(list.children.iter().map(|(child, _)| *child).collect())
+                }
+                Ok(_) => Loaded::Leaf,
+            },
+        };
+        self.loaded.insert(id, loaded);
     }
 
     fn request(&mut self, id: ObjectId) {
-        if self.encodings.contains_key(&id) {
+        if self.loaded.contains_key(&id) {
             return;
         }
         if self.want_set.insert(id) {
@@ -260,13 +317,21 @@ impl TreeWalker {
         }
     }
 
-    /// Returns the encoding, or `None` when it must be requested first.
-    fn loaded(&mut self, id: ObjectId) -> Result<Option<Arc<[u8]>>, ()> {
-        if let Some(encoding) = self.encodings.get(&id) {
-            return Ok(encoding.clone());
+    fn prefetch_tasks(&mut self, tasks: &[WalkTask]) {
+        for task in tasks {
+            match task {
+                WalkTask::Tree(id, path) => {
+                    if !special(*id) && tree_included(path, &self.prefixes) {
+                        self.request(*id);
+                    }
+                }
+                WalkTask::File(id) | WalkTask::Exact(id) => {
+                    if !special(*id) {
+                        self.request(*id);
+                    }
+                }
+            }
         }
-        self.request(id);
-        Err(())
     }
 
     fn emit_missing(&mut self, id: ObjectId) -> Option<Emit> {
@@ -277,27 +342,61 @@ impl TreeWalker {
         self.emitted.insert(id).then_some(Emit::Object(id))
     }
 
+    /// Requests the have tree prefixes a path will check, all roots at once.
+    fn prefetch_have_path(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let roots = self.have_roots.clone();
+        for root in roots {
+            let mut current = root;
+            for component in path.split('/') {
+                if !self.loaded.contains_key(&current) {
+                    self.request(current);
+                    break;
+                }
+                let next = match self.loaded.get(&current) {
+                    Some(Loaded::Tree(info)) => info.entries.iter().find_map(|(name, kind)| {
+                        if name == component
+                            && let EntryInfo::Tree(id) = kind
+                        {
+                            Some(*id)
+                        } else {
+                            None
+                        }
+                    }),
+                    _ => None,
+                };
+                match next {
+                    Some(id) => current = id,
+                    None => break,
+                }
+            }
+        }
+    }
+
     fn have_tree_at(&mut self, root: ObjectId, path: &str) -> Result<Option<ObjectId>, ()> {
         let mut current = root;
         if path.is_empty() {
             return Ok(Some(current));
         }
         for component in path.split('/') {
-            let Some(bytes) = self.loaded(current)? else {
-                return Ok(None);
-            };
-            let Ok(reef_objects::Object::Tree(tree)) = reef_objects::decode(&bytes) else {
-                return Ok(None);
-            };
-            let mut next = None;
-            for entry in &tree.entries {
-                if entry.name == component {
-                    if let reef_objects::EntryValue::Tree(id) = entry.value {
-                        next = Some(id);
-                    }
-                    break;
-                }
+            if !self.loaded.contains_key(&current) {
+                self.request(current);
+                return Err(());
             }
+            let next = match self.loaded.get(&current) {
+                Some(Loaded::Tree(info)) => info.entries.iter().find_map(|(name, kind)| {
+                    if name == component
+                        && let EntryInfo::Tree(id) = kind
+                    {
+                        Some(*id)
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            };
             match next {
                 Some(id) => current = id,
                 None => return Ok(None),
@@ -329,26 +428,26 @@ impl TreeWalker {
         loop {
             let task = self.stack.pop()?;
             match task {
-                WalkTask::Exact(id) => match self.loaded(id) {
-                    Ok(Some(_)) => {
-                        if let Some(emit) = self.emit_object(id) {
-                            return Some(emit);
-                        }
-                    }
-                    Ok(None) => {
+                WalkTask::Exact(id) => {
+                    let Some(loaded) = self.loaded.get(&id) else {
+                        self.request(id);
+                        self.stack.push(WalkTask::Exact(id));
+                        return None;
+                    };
+                    let absent = matches!(loaded, Loaded::Absent);
+                    if absent {
                         if let Some(emit) = self.emit_missing(id) {
                             return Some(emit);
                         }
+                    } else if let Some(emit) = self.emit_object(id) {
+                        return Some(emit);
                     }
-                    Err(()) => {
-                        self.stack.push(WalkTask::Exact(id));
-                        return None;
-                    }
-                },
+                }
                 WalkTask::Tree(id, path) => {
                     if special(id) || !tree_included(&path, &self.prefixes) {
                         continue;
                     }
+                    self.prefetch_have_path(&path);
                     match self.have_skips(id, &path) {
                         Ok(true) => continue,
                         Ok(false) => {}
@@ -357,51 +456,40 @@ impl TreeWalker {
                             return None;
                         }
                     }
-                    let bytes = match self.loaded(id) {
-                        Ok(Some(bytes)) => bytes,
-                        Ok(None) => {
-                            if let Some(emit) = self.emit_missing(id) {
-                                return Some(emit);
-                            }
-                            continue;
-                        }
-                        Err(()) => {
-                            self.stack.push(WalkTask::Tree(id, path));
-                            return None;
-                        }
+                    let Some(loaded) = self.loaded.get(&id).cloned() else {
+                        self.request(id);
+                        self.stack.push(WalkTask::Tree(id, path));
+                        return None;
                     };
-                    let children = {
-                        let Ok(reef_objects::Object::Tree(tree)) = reef_objects::decode(&bytes)
-                        else {
-                            if let Some(emit) = self.emit_missing(id) {
-                                return Some(emit);
-                            }
-                            continue;
-                        };
-                        let mut children = Vec::new();
-                        for entry in &tree.entries {
-                            let child_path = join_path(&path, entry.name);
-                            match &entry.value {
-                                reef_objects::EntryValue::Tree(child) => {
-                                    children.push(WalkTask::Tree(*child, child_path));
-                                }
-                                reef_objects::EntryValue::File { id: child, .. }
-                                    if self.closure == v1::Closure::Files
-                                        && file_included(&child_path, &self.prefixes) =>
-                                {
-                                    children.push(WalkTask::File(*child));
-                                }
-                                reef_objects::EntryValue::Symlink(child)
-                                    if self.closure == v1::Closure::Files
-                                        && file_included(&child_path, &self.prefixes) =>
-                                {
-                                    children.push(WalkTask::File(*child));
-                                }
-                                _ => {}
-                            }
+                    let Loaded::Tree(info) = loaded else {
+                        if let Some(emit) = self.emit_missing(id) {
+                            return Some(emit);
                         }
-                        children
+                        continue;
                     };
+                    let mut children = Vec::new();
+                    for (name, value) in &info.entries {
+                        let child_path = join_path(&path, name);
+                        match value {
+                            EntryInfo::Tree(child) => {
+                                children.push(WalkTask::Tree(*child, child_path));
+                            }
+                            EntryInfo::File(child)
+                                if self.closure == v1::Closure::Files
+                                    && file_included(&child_path, &self.prefixes) =>
+                            {
+                                children.push(WalkTask::File(*child));
+                            }
+                            EntryInfo::Symlink(child)
+                                if self.closure == v1::Closure::Files
+                                    && file_included(&child_path, &self.prefixes) =>
+                            {
+                                children.push(WalkTask::File(*child));
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.prefetch_tasks(&children);
                     for child in children.into_iter().rev() {
                         self.stack.push(child);
                     }
@@ -413,34 +501,31 @@ impl TreeWalker {
                     if special(id) {
                         continue;
                     }
-                    let bytes = match self.loaded(id) {
-                        Ok(Some(bytes)) => bytes,
-                        Ok(None) => {
-                            if let Some(emit) = self.emit_missing(id) {
-                                return Some(emit);
-                            }
-                            continue;
-                        }
-                        Err(()) => {
-                            self.stack.push(WalkTask::File(id));
-                            return None;
-                        }
+                    let Some(loaded) = self.loaded.get(&id).cloned() else {
+                        self.request(id);
+                        self.stack.push(WalkTask::File(id));
+                        return None;
                     };
-                    match reef_objects::decode(&bytes) {
-                        Err(_) => {
+                    match loaded {
+                        Loaded::Absent | Loaded::Invalid => {
                             if let Some(emit) = self.emit_missing(id) {
                                 return Some(emit);
                             }
                         }
-                        Ok(reef_objects::Object::ChunkList(list)) => {
-                            for (child, _) in list.children.iter().rev() {
-                                self.stack.push(WalkTask::File(*child));
+                        Loaded::ChunkList(children) => {
+                            let tasks: Vec<WalkTask> = children
+                                .iter()
+                                .map(|child| WalkTask::File(*child))
+                                .collect();
+                            self.prefetch_tasks(&tasks);
+                            for task in tasks.into_iter().rev() {
+                                self.stack.push(task);
                             }
                             if let Some(emit) = self.emit_object(id) {
                                 return Some(emit);
                             }
                         }
-                        Ok(_) => {
+                        Loaded::Leaf | Loaded::Tree(_) => {
                             if let Some(emit) = self.emit_object(id) {
                                 return Some(emit);
                             }
@@ -450,10 +535,6 @@ impl TreeWalker {
             }
         }
     }
-}
-
-fn special(id: ObjectId) -> bool {
-    id == ObjectId::ROOT_COMMIT || id == ObjectId::EMPTY_TREE
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -494,11 +575,17 @@ struct CommitInfo {
     generation: Option<u64>,
 }
 
+enum KnownItem {
+    Commit(CommitInfo),
+    Other,
+    Missing,
+}
+
 /// The `FetchCommits` plan, as a sans-IO state machine.
 pub struct CommitPlanner {
     wants_input: Vec<ObjectId>,
     haves_input: Vec<ObjectId>,
-    known: std::collections::HashMap<ObjectId, Option<CommitInfo>>,
+    known: std::collections::HashMap<ObjectId, KnownItem>,
     to_fetch: Vec<ObjectId>,
     queued: std::collections::HashSet<ObjectId>,
     awaiting: std::collections::HashSet<ObjectId>,
@@ -563,20 +650,33 @@ impl CommitPlanner {
                 }
                 self.known.insert(
                     id,
-                    Some(CommitInfo {
+                    KnownItem::Commit(CommitInfo {
                         parents,
                         generation,
                     }),
                 );
             }
             None => {
-                self.known.insert(id, None);
+                self.known.insert(id, KnownItem::Missing);
             }
         }
     }
 
+    /// Supplies that `id` is stored but is not a commit (a commit whose parent
+    /// id names a blob or tree, or a have of another kind, still plans as the
+    /// old fetch did).
+    pub fn feed_other(&mut self, id: ObjectId) {
+        self.awaiting.remove(&id);
+        self.queued.remove(&id);
+        self.known.insert(id, KnownItem::Other);
+    }
+
     /// Finishes the plan.
     pub fn finish(self) -> CommitPlan {
+        debug_assert!(
+            self.to_fetch.is_empty() && self.awaiting.is_empty(),
+            "CommitPlanner finished with unanswered wants"
+        );
         let known = &self.known;
         let mut missing = Vec::new();
         let mut unknown_haves = Vec::new();
@@ -601,7 +701,7 @@ impl CommitPlanner {
             if excluded.contains(&id) || !wanted.insert(id) {
                 continue;
             }
-            if let Some(Some(info)) = known.get(&id) {
+            if let Some(KnownItem::Commit(info)) = known.get(&id) {
                 for parent in &info.parents {
                     if *parent != ObjectId::ROOT_COMMIT && !excluded.contains(parent) {
                         stack.push(*parent);
@@ -617,8 +717,15 @@ impl CommitPlanner {
         }
         let mut ordered: Vec<(u64, ObjectId)> = wanted
             .into_iter()
-            .filter(|id| is_stored_commit(known, *id))
-            .map(|id| (*memo.get(&id).unwrap_or(&0), id))
+            .filter(|id| is_stored(known, *id))
+            .map(|id| {
+                let generation = if is_stored_commit(known, id) {
+                    *memo.get(&id).unwrap_or(&0)
+                } else {
+                    0
+                };
+                (generation, id)
+            })
             .collect();
         ordered.sort_unstable();
         CommitPlan {
@@ -629,15 +736,19 @@ impl CommitPlanner {
     }
 }
 
-fn is_stored_commit(
-    known: &std::collections::HashMap<ObjectId, Option<CommitInfo>>,
-    id: ObjectId,
-) -> bool {
-    matches!(known.get(&id), Some(Some(_)))
+fn is_stored_commit(known: &std::collections::HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
+    matches!(known.get(&id), Some(KnownItem::Commit(_)))
+}
+
+fn is_stored(known: &std::collections::HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
+    matches!(
+        known.get(&id),
+        Some(KnownItem::Commit(_) | KnownItem::Other)
+    )
 }
 
 fn commit_ancestors(
-    known: &std::collections::HashMap<ObjectId, Option<CommitInfo>>,
+    known: &std::collections::HashMap<ObjectId, KnownItem>,
     root: ObjectId,
     out: &mut std::collections::HashSet<ObjectId>,
 ) {
@@ -646,7 +757,7 @@ fn commit_ancestors(
         if id == ObjectId::ROOT_COMMIT || out.contains(&id) {
             continue;
         }
-        let Some(Some(info)) = known.get(&id) else {
+        let Some(KnownItem::Commit(info)) = known.get(&id) else {
             continue;
         };
         out.insert(id);
@@ -659,7 +770,7 @@ fn commit_ancestors(
 }
 
 fn generation(
-    known: &std::collections::HashMap<ObjectId, Option<CommitInfo>>,
+    known: &std::collections::HashMap<ObjectId, KnownItem>,
     id: ObjectId,
     memo: &mut std::collections::HashMap<ObjectId, u64>,
 ) -> u64 {
@@ -675,7 +786,7 @@ fn generation(
         if current == ObjectId::ROOT_COMMIT || memo.contains_key(&current) {
             continue;
         }
-        let Some(Some(info)) = known.get(&current) else {
+        let Some(KnownItem::Commit(info)) = known.get(&current) else {
             memo.insert(current, 0);
             continue;
         };
@@ -865,5 +976,169 @@ impl ObjectFramer {
             }];
         }
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reef_objects::{Commit, EntryValue, Object, ObjectId, Person, Tree};
+
+    use super::*;
+
+    fn encode(object: &Object<'_>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        object.encode(&mut bytes);
+        bytes
+    }
+
+    type Rows = std::collections::HashMap<ObjectId, Option<(Vec<ObjectId>, Option<u64>)>>;
+
+    fn drive(
+        planner: &mut CommitPlanner,
+        rows: &Rows,
+        stored: &std::collections::HashSet<ObjectId>,
+    ) {
+        while let Some(ids) = planner.wants() {
+            for id in ids {
+                if let Some(Some((parents, generation))) = rows.get(&id) {
+                    planner.feed(id, Some((parents.clone(), *generation)));
+                } else if stored.contains(&id) {
+                    planner.feed_other(id);
+                } else {
+                    planner.feed(id, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn commit_plan_keeps_a_stored_non_commit_parent() {
+        let person = Person {
+            name: "T",
+            email: "t@example.test",
+            millis: 0,
+            tz_minutes: 0,
+        };
+        let blob = encode(&Object::Blob(b"not a commit"));
+        let blob_id = ObjectId::of(&blob);
+        let tree = encode(&Object::Tree(Tree {
+            entries: vec![reef_objects::Entry {
+                name: "f",
+                value: EntryValue::File {
+                    id: blob_id,
+                    executable: false,
+                    size: 12,
+                },
+                git_mode: None,
+            }],
+        }));
+        let tree_id = ObjectId::of(&tree);
+        let commit = encode(&Object::Commit(Commit {
+            parents: vec![blob_id],
+            predecessors: Vec::new(),
+            trees: vec![tree_id],
+            labels: Vec::new(),
+            change_id: [1; 16],
+            description: "parent is a blob",
+            author: person.clone(),
+            committer: person,
+            git_origin: &[],
+            signature: &[],
+        }));
+        let commit_id = ObjectId::of(&commit);
+        let valid = validate_fetch_commits(&v1::FetchCommitsRequest {
+            repository: "0000000000000001".to_owned(),
+            want_ids: vec![commit_id.as_bytes().to_vec()],
+            have_ids: Vec::new(),
+            resume_token: String::new(),
+        })
+        .expect("valid fetch");
+        let mut planner = CommitPlanner::new(&valid);
+        let rows = std::collections::HashMap::from([(commit_id, Some((vec![blob_id], None)))]);
+        let stored = std::collections::HashSet::from([commit_id, blob_id]);
+        drive(&mut planner, &rows, &stored);
+        let plan = planner.finish();
+        assert_eq!(plan.missing.len(), 0);
+        assert_eq!(plan.unknown_haves.len(), 0);
+        assert_eq!(
+            plan.order,
+            vec![blob_id, commit_id],
+            "a stored non-commit parent is sent before its commit"
+        );
+
+        // A stored non-commit have is unknown, as before.
+        let valid = validate_fetch_commits(&v1::FetchCommitsRequest {
+            repository: "0000000000000001".to_owned(),
+            want_ids: vec![commit_id.as_bytes().to_vec()],
+            have_ids: vec![blob_id.as_bytes().to_vec()],
+            resume_token: String::new(),
+        })
+        .expect("valid fetch");
+        let mut planner = CommitPlanner::new(&valid);
+        drive(&mut planner, &rows, &stored);
+        let plan = planner.finish();
+        assert_eq!(plan.unknown_haves, vec![blob_id]);
+        assert_eq!(plan.order, vec![blob_id, commit_id]);
+    }
+
+    #[test]
+    fn tree_walker_takes_at_most_its_depth_in_rounds() {
+        let mut store: std::collections::HashMap<ObjectId, Vec<u8>> =
+            std::collections::HashMap::new();
+        let names: Vec<String> = (0..64).map(|index| format!("f{index:02}")).collect();
+        let mut entries = Vec::new();
+        for name in &names {
+            let encoding = encode(&Object::Blob(name.as_bytes()));
+            let id = ObjectId::of(&encoding);
+            store.insert(id, encoding);
+            entries.push(reef_objects::Entry {
+                name: name.as_str(),
+                value: EntryValue::File {
+                    id,
+                    executable: false,
+                    size: name.len() as u64,
+                },
+                git_mode: None,
+            });
+        }
+        let root_encoding = encode(&Object::Tree(Tree { entries }));
+        let root = ObjectId::of(&root_encoding);
+        store.insert(root, root_encoding);
+        let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
+            repository: "0000000000000001".to_owned(),
+            ids: vec![root.as_bytes().to_vec()],
+            closure: i32::from(v1::Closure::Files),
+            path_prefixes: Vec::new(),
+            have_ids: Vec::new(),
+            resume_token: String::new(),
+        })
+        .expect("valid fetch");
+        let mut walker = TreeWalker::new(&valid);
+        let mut rounds = 0usize;
+        let mut max_batch = 0usize;
+        let mut emitted = 0usize;
+        loop {
+            while let Some(emit) = walker.next() {
+                if matches!(emit, Emit::Object(_)) {
+                    emitted += 1;
+                }
+            }
+            let wants = walker.wants();
+            if wants.is_empty() {
+                break;
+            }
+            rounds += 1;
+            max_batch = max_batch.max(wants.len());
+            for id in wants {
+                walker.feed(id, store.get(&id).map(Vec::as_slice));
+            }
+        }
+        assert_eq!(emitted, 65, "the root tree and its 64 files");
+        // The deepest path is root tree -> file object: two objects.
+        assert!(
+            rounds <= 2,
+            "65 objects took {rounds} rounds, more than the tree's depth of 2"
+        );
+        assert_eq!(max_batch, 64, "all 64 siblings are asked for in one round");
     }
 }

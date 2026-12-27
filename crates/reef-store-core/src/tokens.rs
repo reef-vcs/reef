@@ -60,12 +60,12 @@ pub fn parse(token: &str, fp: Fingerprint) -> Option<Cursor> {
     if !is_lower_hex(fp_text, 16) || u64::from_str_radix(fp_text, 16).ok()? != fp.0 {
         return None;
     }
-    let (tag, payload) = rest.split_at(1);
+    let (tag, payload) = rest.split_at_checked(1)?;
     match tag {
         "s" => Some(Cursor::Sent(parse_u64_hex(payload)?)),
         "q" => Some(Cursor::AfterSequence(parse_u64_hex(payload)?)),
         "r" => {
-            let (kind, name_hex) = payload.split_at(1);
+            let (kind, name_hex) = payload.split_at_checked(1)?;
             if !is_lower_hex(name_hex, name_hex.len()) || !name_hex.len().is_multiple_of(2) {
                 return None;
             }
@@ -133,5 +133,36 @@ mod tests {
             let token = make(fp, &cursor);
             assert_eq!(parse(&token, fp), Some(cursor));
         }
+    }
+
+    #[test]
+    fn a_malformed_token_is_refused_without_panicking() {
+        let fp = fingerprint(&[b"list_refs", b"repo"]);
+        let prefix = format!("{:016x}", fp.value());
+        let valid = make(fp, &Cursor::AfterSequence(1));
+        let mut too_long = valid.clone();
+        too_long.push_str("00");
+        let non_hex = format!("g{}", &prefix[1..]);
+        let malformed = [
+            String::new(),
+            "a".to_owned(),
+            prefix.clone(),
+            format!("{prefix}r"),
+            format!("{prefix}r3"),
+            format!("{prefix}z00000000000000000"),
+            format!("{prefix}s"),
+            format!("{prefix}q"),
+            format!("{prefix}s000000000000000"),
+            format!("{prefix}r2abc"),
+            format!("{prefix}r4"),
+            non_hex.clone() + "q0000000000000001",
+            too_long,
+            format!("{prefix}q0000000000000001ff"),
+        ];
+        for token in &malformed {
+            assert_eq!(parse(token, fp), None, "token {token:?} was accepted");
+        }
+        // A 17-character token ending in 'r': the old parser panicked on it.
+        assert_eq!(parse(&format!("{prefix}r"), fp), None);
     }
 }
