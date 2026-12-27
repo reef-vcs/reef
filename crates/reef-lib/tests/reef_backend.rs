@@ -9,12 +9,11 @@
 )]
 
 use std::path::Path;
-use std::time::SystemTime;
 
 use futures::AsyncReadExt as _;
 use jj_lib::backend::{
-    Backend as _, ChangeId, Commit, CommitId, CopyId, FileId, MillisSinceEpoch, Signature,
-    SigningFn, Timestamp, Tree, TreeId, TreeValue,
+    Backend as _, BackendError, ChangeId, Commit, CommitId, CopyId, CopyRecord, FileId,
+    MillisSinceEpoch, SecureSig, Signature, SigningFn, Timestamp, Tree, TreeId, TreeValue,
 };
 use jj_lib::merge::Merge;
 use jj_lib::object_id::ObjectId as _;
@@ -235,10 +234,12 @@ fn write_tree_after_gc_reads_the_root_object() {
     assert!(backend.cache().file_size(&small_object).unwrap().is_some());
     assert!(backend.cache().file_size(&large_object).unwrap().is_some());
 
-    // GC with an epoch-old keep_newer deletes no object. The cache's GC also
-    // keeps a present object's size row while an object other than the file
-    // root survives, so the dropped-row state is made directly in the index.
-    pollster::block_on(backend.gc(&[], SystemTime::UNIX_EPOCH)).unwrap();
+    // reef-pack's GC keeps a present object's `file_sizes` row: it drops a row
+    // only with its object, or for a file id no marked tree named after a
+    // partial walk where the object is absent. A live object missing only its
+    // size row is therefore not reachable through `ObjectCache::gc` in PR 6;
+    // that dropped-row state is made directly in the index, and the second
+    // `write_tree` must read both root objects for their lengths.
     let connection = rusqlite::Connection::open(reef_dir.join("index.sqlite3")).unwrap();
     for id in [&small_object, &large_object] {
         let removed = connection
@@ -396,4 +397,267 @@ fn reads_run_on_any_executor() {
     assert_eq!(read_commit.root_tree, input_commit.root_tree);
     assert_eq!(read_commit.author, input_commit.author);
     assert_eq!(read_commit.committer, input_commit.committer);
+}
+
+fn write_content(backend: &ReefBackend, bytes: &[u8]) -> FileId {
+    pollster::block_on(backend.write_file(RepoPath::root(), &mut &bytes[..])).unwrap()
+}
+
+fn commit_pair(
+    backend: &ReefBackend,
+    root_tree: &Tree,
+    head_tree: &Tree,
+    seed: u8,
+) -> (CommitId, CommitId) {
+    let root_tree_id = pollster::block_on(backend.write_tree(RepoPath::root(), root_tree)).unwrap();
+    let head_tree_id = pollster::block_on(backend.write_tree(RepoPath::root(), head_tree)).unwrap();
+    let root_commit = commit(
+        vec![backend.root_commit_id().clone()],
+        vec![],
+        root_tree_id,
+        change_id(seed),
+        "root",
+    );
+    let (root_id, _) = pollster::block_on(backend.write_commit(root_commit, None)).unwrap();
+    let head_commit = commit(
+        vec![root_id.clone()],
+        vec![],
+        head_tree_id,
+        change_id(seed.wrapping_add(1)),
+        "head",
+    );
+    let (head_id, _) = pollster::block_on(backend.write_commit(head_commit, None)).unwrap();
+    (root_id, head_id)
+}
+
+fn copy_records(backend: &ReefBackend, root: &CommitId, head: &CommitId) -> Vec<CopyRecord> {
+    let stream = backend.get_copy_records(None, root, head).unwrap();
+    futures::executor::block_on_stream(stream)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+#[test]
+fn write_tree_does_not_store_the_empty_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let id = pollster::block_on(backend.write_tree(RepoPath::root(), &Tree::default())).unwrap();
+    assert_eq!(&id, backend.empty_tree_id());
+    let empty = ObjectId::from_bytes(id.as_bytes()).unwrap();
+    assert!(backend.cache().stat(&empty).unwrap().is_none());
+    assert!(backend.cache().get(&empty).unwrap().is_none());
+    assert_eq!(
+        pollster::block_on(backend.read_tree(RepoPath::root(), &id)).unwrap(),
+        Tree::default()
+    );
+}
+
+#[test]
+fn write_tree_refuses_invalid_entry_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let id = write_content(&backend, b"content\n");
+    for bad in [".", "..", "a\0b"] {
+        let name = RepoPathComponentBuf::new(bad).unwrap();
+        let contents = Tree::from_sorted_entries(vec![(name, file(id.clone(), false))]);
+        let error =
+            pollster::block_on(backend.write_tree(RepoPath::root(), &contents)).unwrap_err();
+        match error {
+            BackendError::WriteObject {
+                object_type: "tree",
+                source,
+            } => assert!(
+                source.to_string().contains(&format!("{bad:?}")),
+                "the message names the entry: {source}"
+            ),
+            other => panic!("expected WriteObject for {bad:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn write_commit_refuses_invalid_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let root = backend.root_commit_id().clone();
+    let empty = backend.empty_tree_id().clone();
+
+    let mut labelled = commit(
+        vec![root.clone()],
+        vec![],
+        empty.clone(),
+        change_id(1),
+        "label",
+    );
+    labelled.conflict_labels = Merge::resolved("x".to_owned());
+    let error = pollster::block_on(backend.write_commit(labelled, None)).unwrap_err();
+    assert!(matches!(error, BackendError::Other(_)), "{error:?}");
+
+    let mut preset = commit(
+        vec![root.clone()],
+        vec![],
+        empty.clone(),
+        change_id(2),
+        "sig",
+    );
+    preset.secure_sig = Some(SecureSig {
+        data: vec![1],
+        sig: vec![2],
+    });
+    let error = pollster::block_on(backend.write_commit(preset, None)).unwrap_err();
+    assert!(matches!(error, BackendError::Other(_)), "{error:?}");
+
+    let no_parents = commit(vec![], vec![], empty.clone(), change_id(3), "orphan");
+    let error = pollster::block_on(backend.write_commit(no_parents, None)).unwrap_err();
+    assert!(matches!(error, BackendError::Other(_)), "{error:?}");
+
+    let mut huge = commit(vec![root], vec![], empty, change_id(4), "huge");
+    huge.description = "x".repeat(reef_objects::MAX_OBJECT + 1);
+    let error = pollster::block_on(backend.write_commit(huge, None)).unwrap_err();
+    assert!(
+        matches!(&error, BackendError::Other(message) if message.to_string().contains("16 MiB")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn write_commit_round_trips_extreme_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let root = backend.root_commit_id().clone();
+    let empty = backend.empty_tree_id().clone();
+    for (index, (author_ms, author_tz, committer_ms, committer_tz)) in
+        [(i64::MIN, i32::MIN, i64::MAX, i32::MAX), (-1, -1, 0, 0)]
+            .into_iter()
+            .enumerate()
+    {
+        let seed = u8::try_from(index).unwrap() + 1;
+        let mut input = commit(
+            vec![root.clone()],
+            vec![],
+            empty.clone(),
+            change_id(seed),
+            "extreme",
+        );
+        input.author.timestamp = Timestamp {
+            timestamp: MillisSinceEpoch(author_ms),
+            tz_offset: author_tz,
+        };
+        input.committer.timestamp = Timestamp {
+            timestamp: MillisSinceEpoch(committer_ms),
+            tz_offset: committer_tz,
+        };
+        let (id, written) = pollster::block_on(backend.write_commit(input.clone(), None)).unwrap();
+        assert_eq!(written, input);
+        assert_eq!(pollster::block_on(backend.read_commit(&id)).unwrap(), input);
+    }
+}
+
+#[test]
+fn copy_records_cover_file_directory_changes_and_nested_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let x = write_content(&backend, b"x\n");
+    let y = write_content(&backend, b"y\n");
+    let z = write_content(&backend, b"z\n");
+    let w = write_content(&backend, b"w\n");
+    let other = write_content(&backend, b"other\n");
+
+    // A file becomes a directory: a -> a/b.
+    let subtree = tree(vec![("b", file(x.clone(), false))]);
+    let subtree_id = pollster::block_on(backend.write_tree(RepoPath::root(), &subtree)).unwrap();
+    let (root, head) = commit_pair(
+        &backend,
+        &tree(vec![("a", file(x.clone(), false))]),
+        &tree(vec![("a", TreeValue::Tree(subtree_id))]),
+        1,
+    );
+    let found = copy_records(&backend, &root, &head);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].source.as_internal_file_string(), "a");
+    assert_eq!(found[0].target.as_internal_file_string(), "a/b");
+    assert_eq!(found[0].source_file, x);
+
+    // A directory becomes a file, and the first root-only source in byte
+    // order wins: d/f -> g, and q takes m rather than z.
+    let subtree = tree(vec![("f", file(y.clone(), false))]);
+    let subtree_id = pollster::block_on(backend.write_tree(RepoPath::root(), &subtree)).unwrap();
+    let (root, head) = commit_pair(
+        &backend,
+        &tree(vec![
+            ("d", TreeValue::Tree(subtree_id)),
+            ("m", file(z.clone(), false)),
+            ("z", file(z.clone(), false)),
+        ]),
+        &tree(vec![
+            ("d", file(other, false)),
+            ("g", file(y.clone(), false)),
+            ("q", file(z.clone(), false)),
+        ]),
+        3,
+    );
+    let found = copy_records(&backend, &root, &head);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].source.as_internal_file_string(), "d/f");
+    assert_eq!(found[0].target.as_internal_file_string(), "g");
+    assert_eq!(found[0].source_file, y);
+    assert_eq!(found[1].source.as_internal_file_string(), "m");
+    assert_eq!(found[1].target.as_internal_file_string(), "q");
+    assert_eq!(found[1].source_file, z);
+
+    // A nested directory rename: old/dir/file -> new/place/file.
+    let old_leaf = tree(vec![("file", file(w.clone(), false))]);
+    let old_leaf_id = pollster::block_on(backend.write_tree(RepoPath::root(), &old_leaf)).unwrap();
+    let old_dir = tree(vec![("dir", TreeValue::Tree(old_leaf_id))]);
+    let old_dir_id = pollster::block_on(backend.write_tree(RepoPath::root(), &old_dir)).unwrap();
+    let new_leaf = tree(vec![("file", file(w, false))]);
+    let new_leaf_id = pollster::block_on(backend.write_tree(RepoPath::root(), &new_leaf)).unwrap();
+    let new_place = tree(vec![("place", TreeValue::Tree(new_leaf_id))]);
+    let new_place_id =
+        pollster::block_on(backend.write_tree(RepoPath::root(), &new_place)).unwrap();
+    let (root, head) = commit_pair(
+        &backend,
+        &tree(vec![("old", TreeValue::Tree(old_dir_id))]),
+        &tree(vec![("new", TreeValue::Tree(new_place_id))]),
+        5,
+    );
+    let found = copy_records(&backend, &root, &head);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].source.as_internal_file_string(), "old/dir/file");
+    assert_eq!(found[0].target.as_internal_file_string(), "new/place/file");
+}
+
+#[test]
+fn tree_round_trips_a_20_byte_submodule_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let contents = tree(vec![(
+        "sub",
+        TreeValue::GitSubmodule(CommitId::new(vec![0xab; 20])),
+    )]);
+    let id = pollster::block_on(backend.write_tree(RepoPath::root(), &contents)).unwrap();
+    assert_eq!(
+        pollster::block_on(backend.read_tree(RepoPath::root(), &id)).unwrap(),
+        contents
+    );
+}
+
+#[test]
+fn write_tree_refuses_an_encoding_over_16_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let id = write_content(&backend, b"x\n");
+    let name = RepoPathComponentBuf::new("a".repeat(reef_objects::MAX_OBJECT)).unwrap();
+    let contents = Tree::from_sorted_entries(vec![(name, file(id, false))]);
+    let error = pollster::block_on(backend.write_tree(RepoPath::root(), &contents)).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            BackendError::WriteObject {
+                object_type: "tree",
+                source
+            } if source.to_string().contains("16 MiB")
+        ),
+        "{error:?}"
+    );
 }

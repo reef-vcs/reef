@@ -11,6 +11,7 @@ use std::sync::Arc;
 use jj_lib::backend::{Backend, BackendLoadError};
 use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::repo::StoreFactories;
+use jj_lib::simple_backend::SimpleBackend;
 use reef_pack::ObjectSource;
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +62,17 @@ pub enum BackendKind {
 /// `sources`; a repository without `remote.toml` resolves to no remote.
 pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
     let mut factories = default_backend_factories();
+    // Reef repositories use git or reef; jj's Simple backend would otherwise
+    // be reported as `BackendKind::Git` by `Repo::backend_kind`.
+    factories.add_backend(
+        SimpleBackend::NAME,
+        Box::new(|_settings, _store_path| {
+            Err(BackendLoadError::new(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the Simple backend is not a supported Reef repository",
+            )))
+        }),
+    );
     factories.add_backend(
         ReefBackend::NAME,
         Box::new(move |_settings, store_path| {

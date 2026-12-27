@@ -76,7 +76,11 @@ struct Semaphore {
 #[derive(Debug)]
 struct SemaphoreState {
     available: usize,
-    waiters: VecDeque<Waker>,
+    next_id: u64,
+    /// One waker per waiting `AcquirePermit`, keyed by its id. A release wakes
+    /// every waiter, and a permit removes its entry on poll or cancel, so a
+    /// cancelled or twice-polled waiter cannot consume another waiter's wakeup.
+    waiters: VecDeque<(u64, Waker)>,
 }
 
 impl Semaphore {
@@ -84,21 +88,28 @@ impl Semaphore {
         Self {
             state: Mutex::new(SemaphoreState {
                 available: permits,
+                next_id: 0,
                 waiters: VecDeque::new(),
             }),
         }
     }
 
     fn acquire(self: &Arc<Self>) -> AcquirePermit {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.next_id = state.next_id.wrapping_add(1);
         AcquirePermit {
             semaphore: Arc::clone(self),
+            id: state.next_id,
         }
     }
 
     fn release(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.available = state.available.saturating_add(1);
-        if let Some(waker) = state.waiters.pop_front() {
+        let waiters: Vec<Waker> = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.available = state.available.saturating_add(1);
+            state.waiters.drain(..).map(|(_, waker)| waker).collect()
+        };
+        for waker in waiters {
             waker.wake();
         }
     }
@@ -106,11 +117,14 @@ impl Semaphore {
 
 struct AcquirePermit {
     semaphore: Arc<Semaphore>,
+    id: u64,
 }
 
 impl fmt::Debug for AcquirePermit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AcquirePermit").finish_non_exhaustive()
+        f.debug_struct("AcquirePermit")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -125,14 +139,27 @@ impl Future for AcquirePermit {
             .unwrap_or_else(PoisonError::into_inner);
         if state.available > 0 {
             state.available -= 1;
+            state.waiters.retain(|(id, _)| *id != self.id);
             drop(state);
             Poll::Ready(SemaphorePermit {
                 semaphore: Arc::clone(&self.semaphore),
             })
         } else {
-            state.waiters.push_back(cx.waker().clone());
+            state.waiters.retain(|(id, _)| *id != self.id);
+            state.waiters.push_back((self.id, cx.waker().clone()));
             Poll::Pending
         }
+    }
+}
+
+impl Drop for AcquirePermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .semaphore
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiters.retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -183,6 +210,52 @@ fn wrong_kind(id: &ObjectId, expected: &str) -> BackendError {
         id.hex(),
         io::Error::other(format!("the object is not a {expected}")),
     )
+}
+
+fn check_tree_entry_name(name: &str, previous: Option<&[u8]>) -> BackendResult<()> {
+    let bytes = name.as_bytes();
+    if name.is_empty() || name == "." || name == ".." || bytes.contains(&b'/') || bytes.contains(&0)
+    {
+        return Err(write_error(
+            "tree",
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tree entry name {name:?} is not allowed"),
+            ),
+        ));
+    }
+    if let Some(previous) = previous
+        && previous >= bytes
+    {
+        return Err(write_error(
+            "tree",
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tree entries are not strictly ascending at {name:?}"),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn encoded_tree_len(entries: &[Entry<'_>]) -> usize {
+    let mut encoded_len = 1 + convert::uvarint_len(entries.len() as u64);
+    for entry in entries {
+        let mut entry_len = convert::lbytes_len(entry.name.len()) + 1;
+        match &entry.value {
+            EntryValue::File { size, .. } => {
+                entry_len += reef_objects::id::ID_LEN + convert::uvarint_len(*size);
+            }
+            EntryValue::Symlink(_) | EntryValue::Tree(_) => {
+                entry_len += reef_objects::id::ID_LEN;
+            }
+            EntryValue::GitSubmodule(id) => {
+                entry_len += convert::lbytes_len(id.len());
+            }
+        }
+        encoded_len += entry_len;
+    }
+    encoded_len
 }
 
 /// Fetches `id` through the source into the cache, holding one permit and
@@ -391,6 +464,20 @@ impl ReefBackend {
                     (Some(TreeValue::Tree(root_sub)), Some(TreeValue::Tree(head_sub))) => {
                         if root_sub != head_sub {
                             stack.push((path, root_sub.clone(), head_sub.clone()));
+                        }
+                    }
+                    (Some(TreeValue::Tree(root_sub)), Some(head_value)) => {
+                        self.collect_files(&path, root_sub.clone(), root_only)
+                            .await?;
+                        if let TreeValue::File { id, .. } = head_value {
+                            head_only.push((path, id.clone()));
+                        }
+                    }
+                    (Some(root_value), Some(TreeValue::Tree(head_sub))) => {
+                        self.collect_files(&path, head_sub.clone(), head_only)
+                            .await?;
+                        if let TreeValue::File { id, .. } = root_value {
+                            root_only.push((path, id.clone()));
                         }
                     }
                     (Some(_), Some(_)) | (None, None) => {}
@@ -767,11 +854,7 @@ impl Backend for ReefBackend {
             }
             writer.write(&buffer[..read])?;
         }
-        let (id, size) = writer.finish()?;
-        self.store
-            .cache
-            .set_file_size(&id, size)
-            .map_err(|error| write_error("file", error))?;
+        let (id, _size) = writer.finish()?;
         Ok(FileId::new(id.as_bytes().to_vec()))
     }
 
@@ -841,9 +924,15 @@ impl Backend for ReefBackend {
     }
 
     async fn write_tree(&self, _path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
+        if contents.is_empty() {
+            return Ok(self.empty_tree_id.clone());
+        }
         let mut entries: Vec<Entry<'_>> = Vec::new();
+        let mut previous_name: Option<&[u8]> = None;
         for entry in contents.entries() {
             let name = entry.name().as_internal_str();
+            check_tree_entry_name(name, previous_name)?;
+            previous_name = Some(name.as_bytes());
             let value = match entry.value() {
                 TreeValue::File {
                     id,
@@ -888,22 +977,7 @@ impl Backend for ReefBackend {
                 git_mode: None,
             });
         }
-        let mut encoded_len = 1 + convert::uvarint_len(entries.len() as u64);
-        for entry in &entries {
-            let mut entry_len = convert::lbytes_len(entry.name.len()) + 1;
-            match &entry.value {
-                EntryValue::File { size, .. } => {
-                    entry_len += reef_objects::id::ID_LEN + convert::uvarint_len(*size);
-                }
-                EntryValue::Symlink(_) | EntryValue::Tree(_) => {
-                    entry_len += reef_objects::id::ID_LEN;
-                }
-                EntryValue::GitSubmodule(id) => {
-                    entry_len += convert::lbytes_len(id.len());
-                }
-            }
-            encoded_len += entry_len;
-        }
+        let encoded_len = encoded_tree_len(&entries);
         if encoded_len > MAX_OBJECT {
             return Err(write_error(
                 "tree",
@@ -1012,5 +1086,92 @@ impl Backend for ReefBackend {
             .gc(&ids, system_time_ms(keep_newer))
             .map_err(|error| BackendError::Other(Box::new(error)))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct CountingWake(AtomicUsize);
+
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Waker, Arc<CountingWake>) {
+        let counter = Arc::new(CountingWake::default());
+        (Waker::from(Arc::clone(&counter)), counter)
+    }
+
+    fn poll_acquire(acquire: &mut AcquirePermit, waker: &Waker) -> Poll<SemaphorePermit> {
+        let mut context = Context::from_waker(waker);
+        Pin::new(acquire).poll(&mut context)
+    }
+
+    #[test]
+    fn cancelled_waiter_does_not_lose_the_wakeup() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let noop = futures::task::noop_waker();
+        let mut first = semaphore.acquire();
+        let Poll::Ready(permit) = poll_acquire(&mut first, &noop) else {
+            panic!("the sole permit is free");
+        };
+        let (waker_a, _wake_a) = counting_waker();
+        let mut a = semaphore.acquire();
+        assert!(poll_acquire(&mut a, &waker_a).is_pending());
+        let (waker_b, counter_b) = counting_waker();
+        let mut b = semaphore.acquire();
+        assert!(poll_acquire(&mut b, &waker_b).is_pending());
+        drop(a);
+        drop(permit);
+        assert!(
+            counter_b.0.load(Ordering::SeqCst) > 0,
+            "B was not woken although a permit is free"
+        );
+        assert!(
+            poll_acquire(&mut b, &waker_b).is_ready(),
+            "B acquires the freed permit"
+        );
+    }
+
+    #[test]
+    fn twice_polled_waiter_does_not_lose_the_wakeup() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let noop = futures::task::noop_waker();
+        let mut first = semaphore.acquire();
+        let Poll::Ready(permit) = poll_acquire(&mut first, &noop) else {
+            panic!("the sole permit is free");
+        };
+        let (waker_a, _wake_a) = counting_waker();
+        let mut a = semaphore.acquire();
+        assert!(poll_acquire(&mut a, &waker_a).is_pending());
+        assert!(poll_acquire(&mut a, &waker_a).is_pending());
+        let (waker_b, counter_b) = counting_waker();
+        let mut b = semaphore.acquire();
+        assert!(poll_acquire(&mut b, &waker_b).is_pending());
+        drop(permit);
+        let Poll::Ready(a_permit) = poll_acquire(&mut a, &waker_a) else {
+            panic!("A takes the freed permit");
+        };
+        drop(a_permit);
+        assert!(
+            counter_b.0.load(Ordering::SeqCst) > 0,
+            "B was not woken although a permit is free"
+        );
+        assert!(
+            poll_acquire(&mut b, &waker_b).is_ready(),
+            "B acquires the freed permit"
+        );
     }
 }

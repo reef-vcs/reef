@@ -170,6 +170,15 @@ pub(crate) fn jj_commit_to_encoding(commit: &Commit, signature: &[u8]) -> Backen
         .map(tree_id)
         .collect::<Result<_, _>>()?;
     let labels: Vec<&str> = if commit.conflict_labels.is_resolved() {
+        if commit
+            .conflict_labels
+            .as_resolved()
+            .is_some_and(|label| !label.is_empty())
+        {
+            return Err(BackendError::Other(
+                "a resolved conflict label must be empty".into(),
+            ));
+        }
         Vec::new()
     } else {
         commit.conflict_labels.iter().map(String::as_str).collect()

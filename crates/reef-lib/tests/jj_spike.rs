@@ -116,6 +116,12 @@ async fn open_internal_git_repo() {
     assert_eq!(heads[0].description, "");
     assert!(repo.repo_path().ends_with(".jj/repo"));
     assert!(!dir.path().join(".git").exists());
+    assert_eq!(
+        repo.backend_kind(),
+        reef_lib::jj::BackendKind::Git,
+        "an internal git repository is the git backend"
+    );
+    assert!(repo.reef_cache().is_none());
 }
 
 #[tokio::test]
@@ -902,9 +908,74 @@ async fn signed_commit_round_trips_on(backend: TestBackend) {
     assert_eq!(Some(&secure.data), signed_prefix.as_ref());
     let mut unsigned = written.store_commit().as_ref().clone();
     unsigned.secure_sig = None;
-    // The git backend truncates its committer time to seconds.
-    unsigned.committer.timestamp = input.committer.timestamp;
+    if backend == TestBackend::Git {
+        // The git backend truncates its committer time to seconds.
+        unsigned.committer.timestamp = input.committer.timestamp;
+    }
     assert_eq!(unsigned, input, "signing changes only secure_sig");
-    let read = store.get_commit_async(written.id()).await.unwrap();
+    // A fresh repository decodes the commit through the backend instead of
+    // returning the store's cached copy from write_commit.
+    let reopened = Repo::open(dir.path(), &settings()).await.unwrap();
+    let read = reopened
+        .head()
+        .store()
+        .get_commit_async(written.id())
+        .await
+        .unwrap();
     assert_eq!(read.store_commit().secure_sig.as_ref(), Some(&secure));
+}
+
+// N8, R4.03 PR 6: a Reef repository's store/type, store/reef layout and Repo
+// API (`backend_kind`, `reef_cache`) survive a reopen.
+#[tokio::test]
+async fn init_reef_creates_an_openable_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "existing.txt", "here before init\n");
+
+    let created = Repo::init_reef(dir.path(), &settings()).await.unwrap();
+    assert_fresh_op_log(&created.op_log(10).await.unwrap());
+    assert!(!dir.path().join(".git").exists());
+    let store_type = dir.path().join(".jj/repo/store/type");
+    assert_eq!(std::fs::read_to_string(&store_type).unwrap().trim(), "reef");
+    let reef_dir = dir.path().join(".jj/repo/store/reef");
+    assert_eq!(
+        std::fs::read_to_string(reef_dir.join("format")).unwrap(),
+        "1\n"
+    );
+    assert!(reef_dir.join("index.sqlite3").is_file());
+    assert!(reef_dir.join("packs").is_dir());
+    assert_eq!(created.backend_kind(), reef_lib::jj::BackendKind::Reef);
+    assert!(created.reef_cache().is_some());
+
+    let mut repo = open(dir.path()).await;
+    assert_eq!(repo.op_id(), created.op_id());
+    assert_eq!(repo.backend_kind(), reef_lib::jj::BackendKind::Reef);
+    assert!(repo.reef_cache().is_some());
+    assert_eq!(repo.changed_paths_in_wc().await.unwrap(), []);
+    assert!(repo.snapshot("test").await.unwrap().changed);
+    assert_eq!(
+        repo.changed_paths_in_wc().await.unwrap(),
+        [changed("existing.txt", ChangeKind::Added)]
+    );
+
+    let err = Repo::init_reef(dir.path(), &settings())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+}
+
+// N8, R4.03 PR 6: jj's Simple backend is not a Reef repository, so it fails to
+// load rather than being reported as `BackendKind::Git`.
+#[tokio::test]
+async fn simple_store_type_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::init_reef(dir.path(), &settings()).await.unwrap();
+    drop(repo);
+    std::fs::write(dir.path().join(".jj/repo/store/type"), "Simple").unwrap();
+    let err = Repo::open(dir.path(), &settings()).await.err().unwrap();
+    assert!(
+        format!("{err:?}").contains("Simple backend is not a supported Reef repository"),
+        "{err:?}"
+    );
 }
