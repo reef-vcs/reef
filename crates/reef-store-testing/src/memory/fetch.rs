@@ -122,14 +122,15 @@ pub(crate) fn fetch_commits(
     let mut planner = CommitPlanner::new(&valid);
     while let Some(ids) = planner.wants() {
         for id in ids {
-            let info = repo
-                .objects
-                .get(&id)
-                .and_then(|stored| match decode(&stored.encoding) {
-                    Ok(Object::Commit(commit)) => Some((commit.parents.clone(), None)),
-                    _ => None,
-                });
-            planner.feed(id, info);
+            match repo.objects.get(&id) {
+                None => planner.feed(id, None),
+                Some(stored) => match decode(&stored.encoding) {
+                    Ok(Object::Commit(commit)) => {
+                        planner.feed(id, Some((commit.parents.clone(), None)));
+                    }
+                    _ => planner.feed_other(id),
+                },
+            }
         }
     }
     let plan = planner.finish();
@@ -251,14 +252,15 @@ mod tests {
         let mut planner = CommitPlanner::new(&valid);
         while let Some(ids) = planner.wants() {
             for id in ids {
-                let info =
-                    repo.objects
-                        .get(&id)
-                        .and_then(|stored| match decode(&stored.encoding) {
-                            Ok(Object::Commit(commit)) => Some((commit.parents.clone(), None)),
-                            _ => None,
-                        });
-                planner.feed(id, info);
+                match repo.objects.get(&id) {
+                    None => planner.feed(id, None),
+                    Some(stored) => match decode(&stored.encoding) {
+                        Ok(Object::Commit(commit)) => {
+                            planner.feed(id, Some((commit.parents.clone(), None)));
+                        }
+                        _ => planner.feed_other(id),
+                    },
+                }
             }
         }
         let plan = planner.finish();

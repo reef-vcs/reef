@@ -4,7 +4,7 @@
 
 use reef_api::store::v1;
 use reef_store_core::attest::{
-    Existing, att_chain, merge, response_witnesses, validate_list, validate_put,
+    Existing, att_chain, merge, response_witnesses, stored_bytes, validate_list, validate_put,
 };
 use reef_store_core::errors::{invalid_page_token, repository_not_found};
 use reef_store_core::limits::MAX_BATCH_BYTES;
@@ -32,21 +32,6 @@ fn wire_attestation(stored: &StoredAtt, preferred: &[String]) -> v1::StoredAttes
     }
 }
 
-fn stored_bytes(stored: &StoredAtt) -> usize {
-    let witnesses: usize = stored
-        .witnesses
-        .iter()
-        .map(|w| w.envelope.len().saturating_add(w.public_key.len()))
-        .fold(0usize, usize::saturating_add);
-    stored
-        .envelope
-        .len()
-        .saturating_add(stored.public_key.len())
-        .saturating_add(stored.certificate.len())
-        .saturating_add(stored.issuer_public_key.len())
-        .saturating_add(witnesses)
-}
-
 /// `PutAttestations` (ADR 0127 decision 11).
 pub(crate) fn put_attestations(
     shared: &Shared,
@@ -69,18 +54,11 @@ pub(crate) fn put_attestations(
                     .iter()
                     .map(|witness| witness.key_id.clone())
                     .collect(),
-                change_ids: existing_entry.change_ids.iter().cloned().collect(),
+                change_ids: existing_entry.change_ids.clone(),
             };
             let merged = merge(index, Some(&existing), &checked, &request.change_ids)?;
             let mut updated = existing_entry;
-            // Keep the stored order of links the row already held.
-            let mut ordered = updated.change_ids.clone();
-            for change_id in merged.change_ids {
-                if !ordered.contains(&change_id) {
-                    ordered.push(change_id);
-                }
-            }
-            updated.change_ids = ordered;
+            updated.change_ids = merged.change_ids;
             if merged.new_sequence {
                 updated.witnesses.extend(merged.witnesses);
                 let sequence = repo.attestation_sequence + 1;
@@ -201,7 +179,13 @@ pub(crate) fn list_attestations(
         if chosen.len() >= limit {
             break;
         }
-        let size = stored_bytes(stored);
+        let size = stored_bytes(
+            &stored.envelope,
+            &stored.public_key,
+            &stored.certificate,
+            &stored.issuer_public_key,
+            &stored.witnesses,
+        );
         if !chosen.is_empty() && bytes + size > MAX_BATCH_BYTES {
             break;
         }

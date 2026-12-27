@@ -12,10 +12,10 @@ use reef_objects::{Object, ObjectId, decode};
 use reef_store_core::closure::{ClosureWalk, Node, WalkOutcome};
 use reef_store_core::errors::{exhausted, repository_not_found};
 use reef_store_core::limits::RETAIN_FLOOR_MS;
-use reef_store_core::names::parse_object_id;
+use reef_store_core::names::{parse_object_id, special};
 use reef_store_core::objects::{
-    PartStep, Partial as CorePartial, ValidPart, inspect, part_step, validate_check, validate_put,
-    verify_assembled,
+    PartStep, Partial as CorePartial, ValidPart, completes_part, inspect, part_step,
+    validate_check, validate_put, verify_assembled,
 };
 use reef_store_core::refs::CommitFacts;
 use tonic::Status;
@@ -30,10 +30,6 @@ pub(crate) fn now_ms(offset: Duration) -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     i64::try_from((since + offset).as_millis()).unwrap_or(i64::MAX)
-}
-
-fn special(id: ObjectId) -> bool {
-    id == ObjectId::ROOT_COMMIT || id == ObjectId::EMPTY_TREE
 }
 
 fn complete_cached(repo: &Repo, id: ObjectId) -> bool {
@@ -292,13 +288,11 @@ pub(crate) fn put_objects(
     let mut part_results = Vec::with_capacity(valid.parts.len());
     for part in &valid.parts {
         let key = (caller.token_id.clone(), part.id);
-        let staged = repo.partials.get(&key);
-        let held = staged.map_or(0usize, |partial| partial.bytes.len());
-        let offset = usize::try_from(part.offset).unwrap_or(usize::MAX);
-        let size = usize::try_from(part.size).unwrap_or(usize::MAX);
-        let completes = staged.is_some_and(|partial| partial.size == part.size)
-            && offset == held
-            && held + part.data.len() == size;
+        let existing = repo.partials.get(&key).map(|partial| CorePartial {
+            size: partial.size,
+            received: partial.bytes.len() as u64,
+        });
+        let completes = completes_part(existing.as_ref(), part);
         match apply_part(&mut repo, &caller.token_id, part, retain) {
             Ok(result) => part_results.push(result),
             Err(status) => {

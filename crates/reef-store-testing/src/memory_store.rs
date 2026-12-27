@@ -25,6 +25,51 @@ fn tokens() -> Tokens {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_declared_v1_path_is_not_implemented_and_an_undeclared_one_is_unknown() {
+    let store = MemoryStore::builder()
+        .token(READ, Scope::Read)
+        .token(WRITE, Scope::Write)
+        .token(WRITE_TWO, Scope::Write)
+        .token(ADMIN, Scope::Admin)
+        .start()
+        .await
+        .expect("store starts");
+    let endpoint = store.endpoint();
+    let suite = Suite::connect(&endpoint, &tokens(), Duration::from_secs(10))
+        .await
+        .expect("suite connects");
+
+    let declared = reef_api::methods().next().expect("a reef.api.v1 method");
+    let status = suite
+        .call_unknown(declared, ADMIN)
+        .await
+        .expect_err("a declared reef.api.v1 path is not served yet");
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    let detail = reef_api::error::detail(&status).expect("ErrorDetail");
+    assert_eq!(detail.kind, i32::from(reef_api::v1::ErrorKind::Unsupported));
+    assert_eq!(detail.reason, reef_api::error::NOT_IMPLEMENTED);
+    assert_eq!(
+        detail.metadata.get("method").map(String::as_str),
+        Some(declared)
+    );
+
+    let undeclared = "/reef.api.v1.NoSuchService/Nope";
+    let status = suite
+        .call_unknown(undeclared, ADMIN)
+        .await
+        .expect_err("an undeclared path is refused");
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    let detail = reef_api::error::detail(&status).expect("ErrorDetail");
+    assert_eq!(detail.kind, i32::from(reef_api::v1::ErrorKind::Unsupported));
+    assert_eq!(detail.reason, reef_api::error::UNKNOWN_METHOD);
+    assert_eq!(
+        detail.metadata.get("method").map(String::as_str),
+        Some(undeclared)
+    );
+    store.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_unreferenced_object_quota_refuses_then_clears_on_a_ref() {
     let store = MemoryStore::builder()
         .token(READ, Scope::Read)
