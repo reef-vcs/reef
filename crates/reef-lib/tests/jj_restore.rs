@@ -71,6 +71,7 @@ async fn repo_with_files(dir: &Path, backend: TestBackend) -> Repo {
 #[tokio::test]
 async fn default_working_copy_is_recreated_at_a_new_root() {
     for backend in TestBackend::ALL {
+        backend.announce();
         default_working_copy_is_recreated_at_a_new_root_on(backend).await;
     }
 }
@@ -118,6 +119,7 @@ async fn default_working_copy_is_recreated_at_a_new_root_on(backend: TestBackend
 #[tokio::test]
 async fn a_workspace_whose_state_is_gone_gets_a_new_working_copy() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_workspace_whose_state_is_gone_gets_a_new_working_copy_on(backend).await;
     }
 }

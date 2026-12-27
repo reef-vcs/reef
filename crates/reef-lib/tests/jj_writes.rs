@@ -314,6 +314,7 @@ fn id(hex: &CommitIdHex) -> CommitId {
 #[tokio::test]
 async fn writes_are_tagged_before_gc() {
     for backend in TestBackend::ALL {
+        backend.announce();
         let _ = writes_are_tagged_fixture(backend).await;
     }
 }
@@ -321,6 +322,7 @@ async fn writes_are_tagged_before_gc() {
 #[tokio::test]
 async fn writes_are_tagged() {
     for backend in REPO_GC_BACKENDS {
+        backend.announce();
         let (mut fx, cut) = writes_are_tagged_fixture(backend).await;
         let before = fx.op();
         fx.repo.gc(cut).await.unwrap();
@@ -458,6 +460,7 @@ async fn new_commit_op(fx: &mut Fixture, meta: &OpMeta) -> jj_lib::operation::Op
 #[tokio::test]
 async fn describe_commit() {
     for backend in TestBackend::ALL {
+        backend.announce();
         describe_commit_on(backend).await;
     }
 }
@@ -518,6 +521,7 @@ async fn describe_commit_on(backend: TestBackend) {
 #[tokio::test]
 async fn abandon_commit_plain() {
     for backend in TestBackend::ALL {
+        backend.announce();
         abandon_commit_plain_on(backend).await;
     }
 }
@@ -586,6 +590,7 @@ async fn abandon_commit_plain_on(backend: TestBackend) {
 #[tokio::test]
 async fn abandon_commit_resolves_divergence() {
     for backend in TestBackend::ALL {
+        backend.announce();
         abandon_commit_resolves_divergence_on(backend).await;
     }
 }
@@ -701,6 +706,7 @@ async fn abandon_commit_resolves_divergence_on(backend: TestBackend) {
 #[tokio::test]
 async fn rewrites_refuse_immutable_and_hidden() {
     for backend in TestBackend::ALL {
+        backend.announce();
         rewrites_refuse_immutable_and_hidden_on(backend).await;
     }
 }
@@ -771,6 +777,7 @@ impl Fixture {
 #[tokio::test]
 async fn a_destination_holds_what_landed_on_it() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_destination_holds_what_landed_on_it_on(backend).await;
     }
 }
@@ -846,6 +853,7 @@ async fn a_destination_holds_what_landed_on_it_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_fork_remotes_branch_of_a_destination_does_not_lock_its_work() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_fork_remotes_branch_of_a_destination_does_not_lock_its_work_on(backend).await;
     }
 }
@@ -894,6 +902,7 @@ async fn a_fork_remotes_branch_of_a_destination_does_not_lock_its_work_on(backen
 #[tokio::test]
 async fn a_conflicted_destination_trunk_skips_still_holds_what_landed() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_conflicted_destination_trunk_skips_still_holds_what_landed_on(backend).await;
     }
 }
@@ -935,6 +944,7 @@ async fn a_conflicted_destination_trunk_skips_still_holds_what_landed_on(backend
 #[tokio::test]
 async fn a_conflicted_destination_under_its_remote_trunk_holds_what_landed() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_conflicted_destination_under_its_remote_trunk_holds_what_landed_on(backend).await;
     }
 }
@@ -976,6 +986,7 @@ async fn a_conflicted_destination_under_its_remote_trunk_holds_what_landed_on(
 #[tokio::test]
 async fn revert_operation() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_operation_on(backend).await;
     }
 }
@@ -1044,6 +1055,7 @@ async fn revert_operation_on(backend: TestBackend) {
 #[tokio::test]
 async fn revert_reports_dependents_built_on_it() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_reports_dependents_built_on_it_on(backend).await;
     }
 }
@@ -1107,6 +1119,7 @@ async fn revert_reports_dependents_built_on_it_on(backend: TestBackend) {
 #[tokio::test]
 async fn revert_restores_what_it_rebased_itself() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_restores_what_it_rebased_itself_on(backend).await;
     }
 }
@@ -1133,6 +1146,7 @@ async fn revert_restores_what_it_rebased_itself_on(backend: TestBackend) {
 #[tokio::test]
 async fn empty_children_are_not_dependents() {
     for backend in TestBackend::ALL {
+        backend.announce();
         empty_children_are_not_dependents_on(backend).await;
     }
 }
@@ -1160,6 +1174,7 @@ async fn empty_children_are_not_dependents_on(backend: TestBackend) {
 #[tokio::test]
 async fn empty_children_pass_their_below_up() {
     for backend in TestBackend::ALL {
+        backend.announce();
         empty_children_pass_their_below_up_on(backend).await;
     }
 }
@@ -1219,6 +1234,7 @@ async fn empty_children_pass_their_below_up_on(backend: TestBackend) {
 #[tokio::test]
 async fn dependents_name_the_nearest_written_change() {
     for backend in TestBackend::ALL {
+        backend.announce();
         dependents_name_the_nearest_written_change_on(backend).await;
     }
 }
@@ -1257,6 +1273,7 @@ async fn dependents_name_the_nearest_written_change_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_divergent_change_is_one_dependent() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_divergent_change_is_one_dependent_on(backend).await;
     }
 }
@@ -1293,6 +1310,7 @@ async fn a_divergent_change_is_one_dependent_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_dependent_that_no_longer_applies_is_conflicted() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_dependent_that_no_longer_applies_is_conflicted_on(backend).await;
     }
 }
@@ -1322,6 +1340,7 @@ async fn a_dependent_that_no_longer_applies_is_conflicted_on(backend: TestBacken
 #[tokio::test]
 async fn too_many_dependents_is_refused() {
     for backend in TestBackend::ALL {
+        backend.announce();
         too_many_dependents_is_refused_on(backend).await;
     }
 }
@@ -1362,6 +1381,7 @@ async fn too_many_dependents_is_refused_on(backend: TestBackend) {
 #[tokio::test]
 async fn find_undos_finds_by_id() {
     for backend in TestBackend::ALL {
+        backend.announce();
         find_undos_finds_by_id_on(backend).await;
     }
 }
@@ -1411,6 +1431,7 @@ async fn find_undos_finds_by_id_on(backend: TestBackend) {
 #[tokio::test]
 async fn undo_today_refuses_a_rebased_change_written_since() {
     for backend in TestBackend::ALL {
+        backend.announce();
         undo_today_refuses_a_rebased_change_written_since_on(backend).await;
     }
 }
@@ -1447,6 +1468,7 @@ async fn undo_today_refuses_a_rebased_change_written_since_on(backend: TestBacke
 #[tokio::test]
 async fn an_undo_records_who_undid_it() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_undo_records_who_undid_it_on(backend).await;
     }
 }
@@ -1473,6 +1495,7 @@ async fn an_undo_records_who_undid_it_on(backend: TestBackend) {
 #[tokio::test]
 async fn revert_refusals() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_refusals_on(backend).await;
     }
 }
@@ -1625,6 +1648,7 @@ async fn revert_refusals_on(backend: TestBackend) {
 #[tokio::test]
 async fn revert_never_moves_a_landed_history() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_never_moves_a_landed_history_on(backend).await;
     }
 }
@@ -1705,6 +1729,7 @@ async fn revert_never_moves_a_landed_history_on(backend: TestBackend) {
 #[tokio::test]
 async fn check_revert_refuses_what_revert_refuses() {
     for backend in TestBackend::ALL {
+        backend.announce();
         check_revert_refuses_what_revert_refuses_on(backend).await;
     }
 }
@@ -1802,6 +1827,7 @@ async fn check_revert_refuses_what_revert_refuses_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_landing_taken_back_by_hand_is_moved_off() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_landing_taken_back_by_hand_is_moved_off_on(backend).await;
     }
 }
@@ -1933,6 +1959,7 @@ fn remote_target(fx: &Fixture, name: &str, remote: &str) -> RefTarget {
 #[tokio::test]
 async fn revert_keeps_trunks_remote_history() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_keeps_trunks_remote_history_on(backend).await;
     }
 }
@@ -2042,6 +2069,7 @@ async fn revert_keeps_trunks_remote_history_on(backend: TestBackend) {
 #[tokio::test]
 async fn revert_keeps_a_bookmark_moved_onto_trunk() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_keeps_a_bookmark_moved_onto_trunk_on(backend).await;
     }
 }
@@ -2084,6 +2112,7 @@ async fn revert_keeps_a_bookmark_moved_onto_trunk_on(backend: TestBackend) {
 #[tokio::test]
 async fn revert_keeps_a_recorded_landing() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_keeps_a_recorded_landing_on(backend).await;
     }
 }
@@ -2134,6 +2163,7 @@ async fn revert_keeps_a_recorded_landing_on(backend: TestBackend) {
 #[tokio::test]
 async fn revert_keeps_a_conflicted_trunk() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_keeps_a_conflicted_trunk_on(backend).await;
     }
 }
@@ -2257,6 +2287,7 @@ async fn revert_keeps_git_refs() {
 #[tokio::test]
 async fn record_transitions_before_gc() {
     for backend in TestBackend::ALL {
+        backend.announce();
         let _ = record_transitions_fixture(backend).await;
     }
 }
@@ -2264,6 +2295,7 @@ async fn record_transitions_before_gc() {
 #[tokio::test]
 async fn record_transitions() {
     for backend in REPO_GC_BACKENDS {
+        backend.announce();
         let (mut fx, record, meta) = record_transitions_fixture(backend).await;
         std::thread::sleep(std::time::Duration::from_millis(5));
         let cut = SystemTime::now();
@@ -2387,6 +2419,7 @@ fn hex_change(commit: &Commit) -> reef_lib::jj::ChangeIdHex {
 #[tokio::test(flavor = "multi_thread")]
 async fn preview_and_land() {
     for backend in TestBackend::ALL {
+        backend.announce();
         preview_and_land_on(backend).await;
     }
 }
@@ -2513,6 +2546,7 @@ async fn preview_and_land_on(backend: TestBackend) {
 #[tokio::test(flavor = "multi_thread")]
 async fn tree_changes_lists_what_differs() {
     for backend in TestBackend::ALL {
+        backend.announce();
         tree_changes_lists_what_differs_on(backend).await;
     }
 }
@@ -2559,6 +2593,7 @@ async fn tree_changes_lists_what_differs_on(backend: TestBackend) {
 #[tokio::test(flavor = "multi_thread")]
 async fn version_diff_compares_the_changes_own_paths() {
     for backend in TestBackend::ALL {
+        backend.announce();
         version_diff_compares_the_changes_own_paths_on(backend).await;
     }
 }
@@ -2669,6 +2704,7 @@ async fn version_diff_compares_the_changes_own_paths_on(backend: TestBackend) {
 #[tokio::test]
 async fn version_diff_cuts_the_differing_paths_past_the_cap() {
     for backend in TestBackend::ALL {
+        backend.announce();
         version_diff_cuts_the_differing_paths_past_the_cap_on(backend).await;
     }
 }
@@ -2706,6 +2742,7 @@ async fn version_diff_cuts_the_differing_paths_past_the_cap_on(backend: TestBack
 #[tokio::test(flavor = "multi_thread")]
 async fn single_parent_names_the_base() {
     for backend in TestBackend::ALL {
+        backend.announce();
         single_parent_names_the_base_on(backend).await;
     }
 }
@@ -2737,6 +2774,7 @@ async fn single_parent_names_the_base_on(backend: TestBackend) {
 #[tokio::test(flavor = "multi_thread")]
 async fn parents_tree_id_names_the_merged_parents() {
     for backend in TestBackend::ALL {
+        backend.announce();
         parents_tree_id_names_the_merged_parents_on(backend).await;
     }
 }
@@ -2799,6 +2837,7 @@ async fn parents_tree_id_names_the_merged_parents_on(backend: TestBackend) {
 #[tokio::test(flavor = "multi_thread")]
 async fn tree_files_lists_what_the_filter_keeps() {
     for backend in TestBackend::ALL {
+        backend.announce();
         tree_files_lists_what_the_filter_keeps_on(backend).await;
     }
 }
@@ -2872,6 +2911,7 @@ async fn tree_files_lists_what_the_filter_keeps_on(backend: TestBackend) {
 #[tokio::test(flavor = "multi_thread")]
 async fn chains_trials_and_land_chain() {
     for backend in TestBackend::ALL {
+        backend.announce();
         chains_trials_and_land_chain_on(backend).await;
     }
 }
@@ -3036,6 +3076,7 @@ async fn chains_trials_and_land_chain_on(backend: TestBackend) {
 #[tokio::test(flavor = "multi_thread")]
 async fn projects_summaries_and_refuses_empties() {
     for backend in TestBackend::ALL {
+        backend.announce();
         projects_summaries_and_refuses_empties_on(backend).await;
     }
 }
@@ -3205,6 +3246,7 @@ async fn projects_summaries_and_refuses_empties_on(backend: TestBackend) {
 #[tokio::test]
 async fn stacks_resolve_and_land_as_chains() {
     for backend in TestBackend::ALL {
+        backend.announce();
         stacks_resolve_and_land_as_chains_on(backend).await;
     }
 }
@@ -3360,6 +3402,7 @@ async fn stacks_resolve_and_land_as_chains_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_chain_leaves_out_a_child_of_a_member_left_out() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_chain_leaves_out_a_child_of_a_member_left_out_on(backend).await;
     }
 }
@@ -3416,6 +3459,7 @@ async fn a_chain_leaves_out_a_child_of_a_member_left_out_on(backend: TestBackend
 #[tokio::test(flavor = "multi_thread")]
 async fn carry_check_follows_only_a_dependencys_rewrite() {
     for backend in TestBackend::ALL {
+        backend.announce();
         carry_check_follows_only_a_dependencys_rewrite_on(backend).await;
     }
 }
@@ -3547,6 +3591,7 @@ async fn tree_of(fx: &Fixture, files: &[(&str, &str)]) -> jj_lib::merged_tree::M
 #[tokio::test]
 async fn one_commit_reverts_on_a_moved_head() {
     for backend in TestBackend::ALL {
+        backend.announce();
         one_commit_reverts_on_a_moved_head_on(backend).await;
     }
 }
@@ -3616,6 +3661,7 @@ async fn one_commit_reverts_on_a_moved_head_on(backend: TestBackend) {
 #[tokio::test]
 async fn commits_revert_newest_first() {
     for backend in TestBackend::ALL {
+        backend.announce();
         commits_revert_newest_first_on(backend).await;
     }
 }
@@ -3639,6 +3685,7 @@ async fn commits_revert_newest_first_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_conflicting_revert_names_its_paths() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_conflicting_revert_names_its_paths_on(backend).await;
     }
 }
@@ -3663,6 +3710,7 @@ async fn a_conflicting_revert_names_its_paths_on(backend: TestBackend) {
 #[tokio::test]
 async fn an_empty_revert_is_refused() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_empty_revert_is_refused_on(backend).await;
     }
 }
@@ -3684,6 +3732,7 @@ async fn an_empty_revert_is_refused_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_commit_off_the_first_parent_path_is_refused() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_commit_off_the_first_parent_path_is_refused_on(backend).await;
     }
 }
@@ -3727,6 +3776,7 @@ async fn a_commit_off_the_first_parent_path_is_refused_on(backend: TestBackend) 
 #[tokio::test]
 async fn a_merge_reverts_what_it_brought_onto_the_destination() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_merge_reverts_what_it_brought_onto_the_destination_on(backend).await;
     }
 }
@@ -3777,6 +3827,7 @@ async fn a_merge_reverts_what_it_brought_onto_the_destination_on(backend: TestBa
 #[tokio::test]
 async fn revert_requests_are_checked_first() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revert_requests_are_checked_first_on(backend).await;
     }
 }

@@ -232,6 +232,7 @@ async fn init_in_git_repo_refuses_non_git_dirs() {
 #[tokio::test]
 async fn open_from_subdirectory() {
     for backend in TestBackend::ALL {
+        backend.announce();
         open_from_subdirectory_on(backend).await;
     }
 }
@@ -252,6 +253,7 @@ async fn open_from_subdirectory_on(backend: TestBackend) {
 #[tokio::test]
 async fn open_relative_path() {
     for backend in TestBackend::ALL {
+        backend.announce();
         open_relative_path_on(backend).await;
     }
 }
@@ -305,6 +307,7 @@ async fn open_non_repo_fails() {
 #[tokio::test]
 async fn snapshot_records_new_file() {
     for backend in TestBackend::ALL {
+        backend.announce();
         snapshot_records_new_file_on(backend).await;
     }
 }
@@ -340,6 +343,7 @@ async fn snapshot_records_new_file_on(backend: TestBackend) {
 #[tokio::test]
 async fn snapshot_records_operation_host_and_user_from_spec() {
     for backend in TestBackend::ALL {
+        backend.announce();
         snapshot_records_operation_host_and_user_from_spec_on(backend).await;
     }
 }
@@ -377,6 +381,7 @@ async fn snapshot_records_operation_host_and_user_from_spec_on(backend: TestBack
 #[tokio::test]
 async fn snapshot_respects_gitignore() {
     for backend in TestBackend::ALL {
+        backend.announce();
         snapshot_respects_gitignore_on(backend).await;
     }
 }
@@ -402,6 +407,7 @@ async fn snapshot_respects_gitignore_on(backend: TestBackend) {
 #[tokio::test]
 async fn snapshot_reports_large_file_as_untracked() {
     for backend in TestBackend::ALL {
+        backend.announce();
         snapshot_reports_large_file_as_untracked_on(backend).await;
     }
 }
@@ -446,6 +452,7 @@ async fn snapshot_reports_large_file_as_untracked_on(backend: TestBackend) {
 #[tokio::test]
 async fn op_log_walks_parents_newest_first() {
     for backend in TestBackend::ALL {
+        backend.announce();
         op_log_walks_parents_newest_first_on(backend).await;
     }
 }
@@ -475,6 +482,7 @@ async fn op_log_walks_parents_newest_first_on(backend: TestBackend) {
 #[tokio::test]
 async fn undo_restores_previous_view_and_disk() {
     for backend in TestBackend::ALL {
+        backend.announce();
         undo_restores_previous_view_and_disk_on(backend).await;
     }
 }
@@ -509,6 +517,7 @@ async fn undo_restores_previous_view_and_disk_on(backend: TestBackend) {
 #[tokio::test]
 async fn undo_snapshots_unsaved_edits_first() {
     for backend in TestBackend::ALL {
+        backend.announce();
         undo_snapshots_unsaved_edits_first_on(backend).await;
     }
 }
@@ -540,6 +549,7 @@ async fn undo_snapshots_unsaved_edits_first_on(backend: TestBackend) {
 #[tokio::test]
 async fn undo_refuses_to_remove_the_workspace() {
     for backend in TestBackend::ALL {
+        backend.announce();
         undo_refuses_to_remove_the_workspace_on(backend).await;
     }
 }
@@ -560,6 +570,7 @@ async fn undo_refuses_to_remove_the_workspace_on(backend: TestBackend) {
 #[tokio::test]
 async fn stale_working_copy_detected() {
     for backend in TestBackend::ALL {
+        backend.announce();
         stale_working_copy_detected_on(backend).await;
     }
 }
@@ -598,6 +609,7 @@ async fn stale_working_copy_detected_on(backend: TestBackend) {
 #[tokio::test]
 async fn sibling_operation_is_reported() {
     for backend in TestBackend::ALL {
+        backend.announce();
         sibling_operation_is_reported_on(backend).await;
     }
 }
@@ -669,6 +681,7 @@ async fn sibling_operation_is_reported_on(backend: TestBackend) {
 #[tokio::test]
 async fn unsaved_state_after_commit_adopts() {
     for backend in TestBackend::ALL {
+        backend.announce();
         unsaved_state_after_commit_adopts_on(backend).await;
     }
 }
@@ -856,6 +869,7 @@ async fn timing_report() {
 #[tokio::test]
 async fn signed_commit_round_trips() {
     for backend in TestBackend::ALL {
+        backend.announce();
         signed_commit_round_trips_on(backend).await;
     }
 }

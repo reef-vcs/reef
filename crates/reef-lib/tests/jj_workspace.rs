@@ -208,6 +208,7 @@ fn wc_commit_id(repo: &Repo) -> String {
 #[tokio::test]
 async fn create_workspace_edit_points_at_commit() {
     for backend in TestBackend::ALL {
+        backend.announce();
         create_workspace_edit_points_at_commit_on(backend).await;
     }
 }
@@ -240,6 +241,7 @@ async fn create_workspace_edit_points_at_commit_on(backend: TestBackend) {
 #[tokio::test]
 async fn create_workspace_new_on_makes_empty_child() {
     for backend in TestBackend::ALL {
+        backend.announce();
         create_workspace_new_on_makes_empty_child_on(backend).await;
     }
 }
@@ -262,6 +264,7 @@ async fn create_workspace_new_on_makes_empty_child_on(backend: TestBackend) {
 #[tokio::test]
 async fn workspace_state_outside_tree() {
     for backend in TestBackend::ALL {
+        backend.announce();
         workspace_state_outside_tree_on(backend).await;
     }
 }
@@ -283,6 +286,7 @@ async fn workspace_state_outside_tree_on(backend: TestBackend) {
 #[tokio::test]
 async fn create_workspace_refuses_existing_name_and_state_dir() {
     for backend in TestBackend::ALL {
+        backend.announce();
         create_workspace_refuses_existing_name_and_state_dir_on(backend).await;
     }
 }
@@ -378,6 +382,7 @@ async fn create_workspace_refuses_existing_name_and_state_dir_on(backend: TestBa
 #[tokio::test]
 async fn reset_then_snapshot_is_noop() {
     for backend in TestBackend::ALL {
+        backend.announce();
         reset_then_snapshot_is_noop_on(backend).await;
     }
 }
@@ -399,6 +404,7 @@ async fn reset_then_snapshot_is_noop_on(backend: TestBackend) {
 #[tokio::test]
 async fn open_workspace_after_drop() {
     for backend in TestBackend::ALL {
+        backend.announce();
         open_workspace_after_drop_on(backend).await;
     }
 }
@@ -430,6 +436,7 @@ async fn open_workspace_after_drop_on(backend: TestBackend) {
 #[tokio::test]
 async fn forget_workspace_removes_pointer_and_abandons_empty() {
     for backend in TestBackend::ALL {
+        backend.announce();
         forget_workspace_removes_pointer_and_abandons_empty_on(backend).await;
     }
 }
@@ -504,6 +511,7 @@ async fn forget_workspace_removes_pointer_and_abandons_empty_on(backend: TestBac
 #[tokio::test]
 async fn forget_refuses_default_from_a_reef_workspace() {
     for backend in TestBackend::ALL {
+        backend.announce();
         forget_refuses_default_from_a_reef_workspace_on(backend).await;
     }
 }
@@ -538,6 +546,7 @@ async fn forget_refuses_default_from_a_reef_workspace_on(backend: TestBackend) {
 #[tokio::test]
 async fn two_workspaces_same_change_both_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         two_workspaces_same_change_both_snapshot_on(backend).await;
     }
 }
@@ -630,6 +639,7 @@ async fn jj_cli_lists_reef_workspace() {
 #[tokio::test]
 async fn reopened_workspace_snapshots_after_others_moved_head() {
     for backend in TestBackend::ALL {
+        backend.announce();
         reopened_workspace_snapshots_after_others_moved_head_on(backend).await;
     }
 }
@@ -679,6 +689,7 @@ async fn two_on_one_change(backend: TestBackend) -> (Fixture, Repo, PathBuf, Rep
 #[tokio::test]
 async fn stale_adopts_when_clean() {
     for backend in TestBackend::ALL {
+        backend.announce();
         stale_adopts_when_clean_on(backend).await;
     }
 }
@@ -727,6 +738,7 @@ async fn stale_adopts_when_clean_on(backend: TestBackend) {
 #[tokio::test]
 async fn stale_diverges_when_dirty() {
     for backend in TestBackend::ALL {
+        backend.announce();
         stale_diverges_when_dirty_on(backend).await;
     }
 }
@@ -900,6 +912,7 @@ async fn carry_snapshot(
 #[tokio::test]
 async fn stale_carries_onto_the_rewrite() {
     for backend in TestBackend::ALL {
+        backend.announce();
         stale_carries_onto_the_rewrite_on(backend).await;
     }
 }
@@ -969,6 +982,7 @@ async fn stale_carries_onto_the_rewrite_on(backend: TestBackend) {
 #[tokio::test]
 async fn carry_leaves_overlap_as_a_conflict() {
     for backend in TestBackend::ALL {
+        backend.announce();
         carry_leaves_overlap_as_a_conflict_on(backend).await;
     }
 }
@@ -1056,6 +1070,7 @@ async fn unsaved_conflicted_carry(
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_is_adopted() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unsaved_conflicted_check_out_is_adopted_on(backend).await;
     }
 }
@@ -1094,6 +1109,7 @@ async fn an_unsaved_conflicted_check_out_is_adopted_on(backend: TestBackend) {
 #[tokio::test]
 async fn an_edit_after_an_unsaved_conflicted_check_out_is_kept() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_edit_after_an_unsaved_conflicted_check_out_is_kept_on(backend).await;
     }
 }
@@ -1131,6 +1147,7 @@ async fn an_edit_after_an_unsaved_conflicted_check_out_is_kept_on(backend: TestB
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict_on(backend).await;
     }
 }
@@ -1235,6 +1252,7 @@ fn both() -> (Vec<String>, usize) {
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both_on(backend).await;
     }
 }
@@ -1283,6 +1301,7 @@ async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both_on(
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_an_edited_saved_conflict_keeps_both() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unsaved_conflicted_check_out_beside_an_edited_saved_conflict_keeps_both_on(backend)
             .await;
     }
@@ -1334,6 +1353,7 @@ async fn an_unsaved_conflicted_check_out_beside_an_edited_saved_conflict_keeps_b
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_is_adopted() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unsaved_conflicted_check_out_beside_a_saved_conflict_is_adopted_on(backend).await;
     }
 }
@@ -1377,6 +1397,7 @@ async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_is_adopted_on(
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_with_long_markers_keeps_the_conflict() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unsaved_conflicted_check_out_with_long_markers_keeps_the_conflict_on(backend).await;
     }
 }
@@ -1438,6 +1459,7 @@ async fn an_unsaved_conflicted_check_out_with_long_markers_keeps_the_conflict_on
 #[tokio::test]
 async fn a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan_on(backend).await;
     }
 }
@@ -1507,6 +1529,7 @@ async fn a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan_on(back
 #[tokio::test]
 async fn an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict_on(backend).await;
     }
 }
@@ -1574,6 +1597,7 @@ async fn an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict_on(back
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_follows_a_later_write() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unsaved_conflicted_check_out_follows_a_later_write_on(backend).await;
     }
 }
@@ -1619,6 +1643,7 @@ async fn an_unsaved_conflicted_check_out_follows_a_later_write_on(backend: TestB
 #[tokio::test]
 async fn an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk_on(backend).await;
     }
 }
@@ -1708,6 +1733,7 @@ async fn an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk_on(bac
 #[tokio::test]
 async fn markers_of_an_older_rebase_are_not_read_back() {
     for backend in TestBackend::ALL {
+        backend.announce();
         markers_of_an_older_rebase_are_not_read_back_on(backend).await;
     }
 }
@@ -1786,6 +1812,7 @@ async fn record(
 #[tokio::test]
 async fn carry_merges_modes_and_deletions() {
     for backend in TestBackend::ALL {
+        backend.announce();
         carry_merges_modes_and_deletions_on(backend).await;
     }
 }
@@ -1885,6 +1912,7 @@ async fn carry_merges_modes_and_deletions_on(backend: TestBackend) {
 #[tokio::test]
 async fn two_writes_carry_as_one_move() {
     for backend in TestBackend::ALL {
+        backend.announce();
         two_writes_carry_as_one_move_on(backend).await;
     }
 }
@@ -1915,6 +1943,7 @@ async fn two_writes_carry_as_one_move_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_move_that_is_not_reefs_takes_arm_four() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_move_that_is_not_reefs_takes_arm_four_on(backend).await;
     }
 }
@@ -2024,6 +2053,7 @@ async fn a_move_that_is_not_reefs_takes_arm_four_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_snapshot_below_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_snapshot_below_carries_on(backend).await;
     }
 }
@@ -2180,6 +2210,7 @@ async fn assert_diverges(fx: &Fixture, y: &mut Repo, expected: &CommitIdHex) {
 #[tokio::test]
 async fn a_merge_beside_a_snapshot_below_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_merge_beside_a_snapshot_below_carries_on(backend).await;
     }
 }
@@ -2240,6 +2271,7 @@ async fn a_merge_beside_a_snapshot_below_carries_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_merge_with_a_side_older_than_the_last_snapshot_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_merge_with_a_side_older_than_the_last_snapshot_carries_on(backend).await;
     }
 }
@@ -2278,6 +2310,7 @@ async fn a_merge_with_a_side_older_than_the_last_snapshot_carries_on(backend: Te
 #[tokio::test]
 async fn a_merge_after_the_write_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_merge_after_the_write_carries_on(backend).await;
     }
 }
@@ -2312,6 +2345,7 @@ async fn a_merge_after_the_write_carries_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_merge_keeps_arm_four_for_moves_that_are_not_reefs_on(backend).await;
     }
 }
@@ -2383,6 +2417,7 @@ async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs_on(backend: TestBac
 #[tokio::test]
 async fn a_merge_of_three_heads_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_merge_of_three_heads_carries_on(backend).await;
     }
 }
@@ -2418,6 +2453,7 @@ async fn a_merge_of_three_heads_carries_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_criss_cross_merge_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_criss_cross_merge_carries_on(backend).await;
     }
 }
@@ -2458,6 +2494,7 @@ async fn a_criss_cross_merge_carries_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_merge_of_many_heads_keeps_arm_four() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_merge_of_many_heads_keeps_arm_four_on(backend).await;
     }
 }
@@ -2593,6 +2630,7 @@ async fn assert_keeps(fx: &Fixture, y: &mut Repo, y_root: &Path, expected: &Comm
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rewrite() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_keeps_its_snapshot_over_an_older_rewrite_on(backend).await;
     }
 }
@@ -2624,6 +2662,7 @@ async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rewrite_on(backend: 
 #[tokio::test]
 async fn a_clean_workspace_follows_a_clients_rewrite_of_its_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_a_clients_rewrite_of_its_snapshot_on(backend).await;
     }
 }
@@ -2710,6 +2749,7 @@ async fn below_rewritten_beside_a_snapshot(
 #[tokio::test]
 async fn a_clean_workspace_follows_a_merge_that_rebased_its_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_a_merge_that_rebased_its_snapshot_on(backend).await;
     }
 }
@@ -2726,6 +2766,7 @@ async fn a_clean_workspace_follows_a_merge_that_rebased_its_snapshot_on(backend:
 #[tokio::test]
 async fn a_clean_workspace_follows_a_merge_of_three_heads_that_rebased_its_snapshot_twice() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_a_merge_of_three_heads_that_rebased_its_snapshot_twice_on(
             backend,
         )
@@ -2769,6 +2810,7 @@ async fn assert_follows_the_rebase(fx: &Fixture, y: &mut Repo, y_root: &Path, c2
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rebase() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_keeps_its_snapshot_over_an_older_rebase_on(backend).await;
     }
 }
@@ -2818,6 +2860,7 @@ fn jj_undo_description(to: &ReadonlyRepo) -> String {
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_a_jj_undo() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_keeps_its_snapshot_over_a_jj_undo_on(backend).await;
     }
 }
@@ -2836,6 +2879,7 @@ async fn a_clean_workspace_keeps_its_snapshot_over_a_jj_undo_on(backend: TestBac
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_op_restore() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_keeps_its_snapshot_over_an_op_restore_on(backend).await;
     }
 }
@@ -2854,6 +2898,7 @@ async fn a_clean_workspace_keeps_its_snapshot_over_an_op_restore_on(backend: Tes
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_a_clients_abandon() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_keeps_its_snapshot_over_a_clients_abandon_on(backend).await;
     }
 }
@@ -2880,6 +2925,7 @@ async fn a_clean_workspace_keeps_its_snapshot_over_a_clients_abandon_on(backend:
 #[tokio::test]
 async fn a_busy_workspace_keeps_its_snapshot_over_a_jj_undo() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_busy_workspace_keeps_its_snapshot_over_a_jj_undo_on(backend).await;
     }
 }
@@ -2972,6 +3018,7 @@ async fn reefs_undo(fx: &mut Fixture, op: &reef_lib::jj::OperationIdHex) {
 #[tokio::test]
 async fn a_stale_describe_beside_an_undo_keeps_the_snapshot_in_either_merge_order() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_stale_describe_beside_an_undo_keeps_the_snapshot_in_either_merge_order_on(backend).await;
     }
 }
@@ -2990,6 +3037,7 @@ async fn a_stale_describe_beside_an_undo_keeps_the_snapshot_in_either_merge_orde
 #[tokio::test]
 async fn a_clean_workspace_follows_reefs_undo_of_its_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_reefs_undo_of_its_snapshot_on(backend).await;
     }
 }
@@ -3039,6 +3087,7 @@ async fn assert_follows(fx: &Fixture, y: &mut Repo, last: &CommitIdHex) {
 #[tokio::test]
 async fn a_clean_workspace_follows_a_rewrite_on_either_side_of_a_merge() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_a_rewrite_on_either_side_of_a_merge_on(backend).await;
     }
 }
@@ -3070,6 +3119,7 @@ async fn a_clean_workspace_follows_a_rewrite_on_either_side_of_a_merge_on(backen
 #[tokio::test]
 async fn a_clean_workspace_follows_a_rewrite_after_a_fork_since_its_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_a_rewrite_after_a_fork_since_its_snapshot_on(backend).await;
     }
 }
@@ -3103,6 +3153,7 @@ async fn a_clean_workspace_follows_a_rewrite_after_a_fork_since_its_snapshot_on(
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_op_revert() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_keeps_its_snapshot_over_an_op_revert_on(backend).await;
     }
 }
@@ -3127,6 +3178,7 @@ async fn a_clean_workspace_keeps_its_snapshot_over_an_op_revert_on(backend: Test
 #[tokio::test]
 async fn a_clean_workspace_follows_reefs_abandon_of_its_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_reefs_abandon_of_its_snapshot_on(backend).await;
     }
 }
@@ -3149,6 +3201,7 @@ async fn a_clean_workspace_follows_reefs_abandon_of_its_snapshot_on(backend: Tes
 #[tokio::test]
 async fn a_clean_workspace_follows_reefs_move_off_its_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_reefs_move_off_its_snapshot_on(backend).await;
     }
 }
@@ -3176,6 +3229,7 @@ async fn a_clean_workspace_follows_reefs_move_off_its_snapshot_on(backend: TestB
 #[tokio::test]
 async fn a_clean_workspace_follows_a_landing_of_its_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_a_landing_of_its_snapshot_on(backend).await;
     }
 }
@@ -3302,6 +3356,7 @@ const PAST_THE_LIMIT: usize = 1100;
 #[tokio::test]
 async fn a_client_that_loaded_the_head_long_before_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_client_that_loaded_the_head_long_before_carries_on(backend).await;
     }
 }
@@ -3321,6 +3376,7 @@ async fn a_client_that_loaded_the_head_long_before_carries_on(backend: TestBacke
 #[tokio::test]
 async fn a_move_further_back_than_the_limit_diverges() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_move_further_back_than_the_limit_diverges_on(backend).await;
     }
 }
@@ -3343,6 +3399,7 @@ async fn a_move_further_back_than_the_limit_diverges_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_clean_workspace_follows_a_rewrite_past_the_carry_limit() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clean_workspace_follows_a_rewrite_past_the_carry_limit_on(backend).await;
     }
 }
@@ -3377,6 +3434,7 @@ async fn a_clean_workspace_follows_a_rewrite_past_the_carry_limit_on(backend: Te
 #[tokio::test]
 async fn a_wrong_clock_changes_no_carry() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_wrong_clock_changes_no_carry_on(backend).await;
     }
 }
@@ -3415,6 +3473,7 @@ async fn a_wrong_clock_changes_no_carry_on(backend: TestBackend) {
 #[tokio::test]
 async fn two_stale_clients_below_a_wrong_clock_carry() {
     for backend in TestBackend::ALL {
+        backend.announce();
         two_stale_clients_below_a_wrong_clock_carry_on(backend).await;
     }
 }
@@ -3467,6 +3526,7 @@ async fn operations_stamped_ahead(fx: &mut Fixture, count: usize, ahead_ms: i64)
 #[tokio::test]
 async fn a_stretch_stamped_ahead_below_a_stale_client_carries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_stretch_stamped_ahead_below_a_stale_client_carries_on(backend).await;
     }
 }
@@ -3487,6 +3547,7 @@ async fn a_stretch_stamped_ahead_below_a_stale_client_carries_on(backend: TestBa
 #[tokio::test]
 async fn operations_in_one_millisecond_carry() {
     for backend in TestBackend::ALL {
+        backend.announce();
         operations_in_one_millisecond_carry_on(backend).await;
     }
 }
@@ -3512,6 +3573,7 @@ async fn operations_in_one_millisecond_carry_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_clock_set_back_between_two_writes_changes_no_carry() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_clock_set_back_between_two_writes_changes_no_carry_on(backend).await;
     }
 }
@@ -3548,6 +3610,7 @@ async fn a_clock_set_back_between_two_writes_changes_no_carry_on(backend: TestBa
 #[tokio::test]
 async fn a_wrong_clock_keeps_arm_four() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_wrong_clock_keeps_arm_four_on(backend).await;
     }
 }
@@ -3582,6 +3645,7 @@ async fn a_wrong_clock_keeps_arm_four_on(backend: TestBackend) {
 #[tokio::test]
 async fn carry_is_idempotent() {
     for backend in TestBackend::ALL {
+        backend.announce();
         carry_is_idempotent_on(backend).await;
     }
 }
@@ -3683,6 +3747,7 @@ async fn carry_is_idempotent_on(backend: TestBackend) {
 #[tokio::test]
 async fn carry_does_not_overwrite_an_edit_after_the_scan() {
     for backend in TestBackend::ALL {
+        backend.announce();
         carry_does_not_overwrite_an_edit_after_the_scan_on(backend).await;
     }
 }
@@ -3759,6 +3824,7 @@ async fn carry_does_not_overwrite_an_edit_after_the_scan_on(backend: TestBackend
 #[tokio::test]
 async fn forgotten_workspace_is_recovered() {
     for backend in TestBackend::ALL {
+        backend.announce();
         forgotten_workspace_is_recovered_on(backend).await;
     }
 }
@@ -3816,6 +3882,7 @@ async fn forgotten_workspace_is_recovered_on(backend: TestBackend) {
 #[tokio::test]
 async fn workspaces_on_commit_wc_change_and_parents() {
     for backend in TestBackend::ALL {
+        backend.announce();
         workspaces_on_commit_wc_change_and_parents_on(backend).await;
     }
 }
@@ -3855,6 +3922,7 @@ async fn workspaces_on_commit_wc_change_and_parents_on(backend: TestBackend) {
 #[tokio::test]
 async fn move_pointer_then_check_out_tree() {
     for backend in TestBackend::ALL {
+        backend.announce();
         move_pointer_then_check_out_tree_on(backend).await;
     }
 }
@@ -3919,6 +3987,7 @@ async fn move_pointer_then_check_out_tree_on(backend: TestBackend) {
 #[tokio::test]
 async fn move_pointer_edits_abandons_and_refuses() {
     for backend in TestBackend::ALL {
+        backend.announce();
         move_pointer_edits_abandons_and_refuses_on(backend).await;
     }
 }
@@ -4360,6 +4429,7 @@ async fn point_submodule(
 #[tokio::test]
 async fn a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_scan() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_scan_on(backend).await;
     }
 }
@@ -4408,6 +4478,7 @@ async fn a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_sc
 #[tokio::test]
 async fn a_check_out_after_a_later_write_keeps_a_moved_submodule() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_check_out_after_a_later_write_keeps_a_moved_submodule_on(backend).await;
     }
 }
@@ -4453,6 +4524,7 @@ async fn a_check_out_after_a_later_write_keeps_a_moved_submodule_on(backend: Tes
 #[tokio::test]
 async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_unfinished_carry_after_a_read_back_takes_a_writes_resolution_on(backend).await;
     }
 }
@@ -4530,6 +4602,7 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution_on(back
 #[tokio::test]
 async fn an_onto_moved_read_back_plan_keeps_the_scanned_tree_for_unfinished() {
     for backend in TestBackend::ALL {
+        backend.announce();
         an_onto_moved_read_back_plan_keeps_the_scanned_tree_for_unfinished_on(backend).await;
     }
 }

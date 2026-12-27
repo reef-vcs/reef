@@ -2,8 +2,9 @@
 //! (R4.03 PR 6, ADR 0128 decision 6).
 
 #![allow(
+    clippy::print_stderr,
     dead_code,
-    reason = "shared by several test binaries; not every binary uses every helper"
+    reason = "shared helpers; a failing test names the backend it ran on"
 )]
 
 use std::path::Path;
@@ -31,6 +32,12 @@ pub(crate) const REPO_GC_BACKENDS: [TestBackend; 1] = [TestBackend::Git];
 impl TestBackend {
     /// Both backends, git first.
     pub(crate) const ALL: [TestBackend; 2] = [TestBackend::Git, TestBackend::Reef];
+
+    /// Prints the backend before a test body runs, so a failure in stderr names
+    /// which backend broke.
+    pub(crate) fn announce(self) {
+        eprintln!("running on {self:?}");
+    }
 
     /// Initializes a repository at `root` with this backend.
     pub(crate) async fn init(

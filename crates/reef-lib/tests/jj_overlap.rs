@@ -64,6 +64,7 @@ async fn write_files(tx: &mut Transaction, parent: &Commit, files: &[(&str, &str
 #[tokio::test]
 async fn cut_lists_and_a_cleared_cache_give_the_same_answer() {
     for backend in TestBackend::ALL {
+        backend.announce();
         cut_lists_and_a_cleared_cache_give_the_same_answer_on(backend).await;
     }
 }
@@ -279,6 +280,7 @@ async fn tip_on(repo: &mut Repo, lower: &Commit) -> (Arc<ReadonlyRepo>, Commit) 
 #[tokio::test]
 async fn the_landed_cache_misses_when_the_mutable_set_changes() {
     for backend in TestBackend::ALL {
+        backend.announce();
         the_landed_cache_misses_when_the_mutable_set_changes_on(backend).await;
     }
 }
@@ -298,6 +300,7 @@ async fn the_landed_cache_misses_when_the_mutable_set_changes_on(backend: TestBa
 #[tokio::test]
 async fn the_landed_cache_misses_when_trunk_moves() {
     for backend in TestBackend::ALL {
+        backend.announce();
         the_landed_cache_misses_when_trunk_moves_on(backend).await;
     }
 }
@@ -317,6 +320,7 @@ async fn the_landed_cache_misses_when_trunk_moves_on(backend: TestBackend) {
 #[tokio::test]
 async fn one_landed_cache_serves_two_repositories() {
     for backend in TestBackend::ALL {
+        backend.announce();
         one_landed_cache_serves_two_repositories_on(backend).await;
     }
 }
@@ -339,6 +343,7 @@ async fn one_landed_cache_serves_two_repositories_on(backend: TestBackend) {
 #[tokio::test]
 async fn the_landed_cache_is_bounded_across_operations() {
     for backend in TestBackend::ALL {
+        backend.announce();
         the_landed_cache_is_bounded_across_operations_on(backend).await;
     }
 }
@@ -370,6 +375,7 @@ async fn the_landed_cache_is_bounded_across_operations_on(backend: TestBackend) 
 #[tokio::test]
 async fn a_cut_landed_read_is_not_cached() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_cut_landed_read_is_not_cached_on(backend).await;
     }
 }
@@ -400,6 +406,7 @@ async fn a_cut_landed_read_is_not_cached_on(backend: TestBackend) {
 #[tokio::test]
 async fn one_commits_serves_many_finds() {
     for backend in TestBackend::ALL {
+        backend.announce();
         one_commits_serves_many_finds_on(backend).await;
     }
 }

@@ -210,6 +210,7 @@ fn merge_options() -> MergeOptions {
 #[tokio::test]
 async fn read_reports_terms_files_and_labels() {
     for backend in TestBackend::ALL {
+        backend.announce();
         read_reports_terms_files_and_labels_on(backend).await;
     }
 }
@@ -248,6 +249,7 @@ async fn read_reports_terms_files_and_labels_on(backend: TestBackend) {
 #[tokio::test]
 async fn read_reports_each_file_kind() {
     for backend in TestBackend::ALL {
+        backend.announce();
         read_reports_each_file_kind_on(backend).await;
     }
 }
@@ -321,6 +323,7 @@ async fn read_reports_each_file_kind_on(backend: TestBackend) {
 #[tokio::test]
 async fn three_sided_conflicts_report_five_terms() {
     for backend in TestBackend::ALL {
+        backend.announce();
         three_sided_conflicts_report_five_terms_on(backend).await;
     }
 }
@@ -342,6 +345,7 @@ async fn three_sided_conflicts_report_five_terms_on(backend: TestBackend) {
 #[tokio::test]
 async fn ids_follow_the_conflicted_content() {
     for backend in TestBackend::ALL {
+        backend.announce();
         ids_follow_the_conflicted_content_on(backend).await;
     }
 }
@@ -388,6 +392,7 @@ async fn ids_follow_the_conflicted_content_on(backend: TestBackend) {
 #[tokio::test]
 async fn sources_are_verified_by_content() {
     for backend in TestBackend::ALL {
+        backend.announce();
         sources_are_verified_by_content_on(backend).await;
     }
 }
@@ -432,6 +437,7 @@ async fn sources_are_verified_by_content_on(backend: TestBackend) {
 #[tokio::test]
 async fn forged_labels_do_not_verify() {
     for backend in TestBackend::ALL {
+        backend.announce();
         forged_labels_do_not_verify_on(backend).await;
     }
 }
@@ -480,6 +486,7 @@ async fn forged_labels_do_not_verify_on(backend: TestBackend) {
 #[tokio::test]
 async fn wide_conflicts_carry_paths_only() {
     for backend in TestBackend::ALL {
+        backend.announce();
         wide_conflicts_carry_paths_only_on(backend).await;
     }
 }
@@ -513,6 +520,7 @@ async fn wide_conflicts_carry_paths_only_on(backend: TestBackend) {
 #[tokio::test]
 async fn children_inherit_and_edits_introduce() {
     for backend in TestBackend::ALL {
+        backend.announce();
         children_inherit_and_edits_introduce_on(backend).await;
     }
 }
@@ -531,6 +539,7 @@ async fn children_inherit_and_edits_introduce_on(backend: TestBackend) {
 #[tokio::test]
 async fn hunks_rebuild_each_side() {
     for backend in TestBackend::ALL {
+        backend.announce();
         hunks_rebuild_each_side_on(backend).await;
     }
 }
@@ -591,6 +600,7 @@ async fn hunks_rebuild_each_side_on(backend: TestBackend) {
 #[tokio::test]
 async fn unlabeled_conflicts_verify_through_parents() {
     for backend in TestBackend::ALL {
+        backend.announce();
         unlabeled_conflicts_verify_through_parents_on(backend).await;
     }
 }
@@ -662,6 +672,7 @@ fn short_label(commit: &Commit, origin: &str) -> String {
 #[tokio::test]
 async fn unlinked_and_absent_matches_do_not_verify() {
     for backend in TestBackend::ALL {
+        backend.announce();
         unlinked_and_absent_matches_do_not_verify_on(backend).await;
     }
 }
@@ -720,6 +731,7 @@ async fn unlinked_and_absent_matches_do_not_verify_on(backend: TestBackend) {
 #[tokio::test]
 async fn pages_follow_jj_path_order() {
     for backend in TestBackend::ALL {
+        backend.announce();
         pages_follow_jj_path_order_on(backend).await;
     }
 }

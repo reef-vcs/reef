@@ -309,6 +309,7 @@ async fn conflicted(fx: &mut Fixture) -> Commit {
 #[tokio::test]
 async fn read_file_entries() {
     for backend in TestBackend::ALL {
+        backend.announce();
         read_file_entries_on(backend).await;
     }
 }
@@ -418,6 +419,7 @@ async fn read_file_entries_on(backend: TestBackend) {
 #[tokio::test]
 async fn list_files() {
     for backend in TestBackend::ALL {
+        backend.announce();
         list_files_on(backend).await;
     }
 }
@@ -553,6 +555,7 @@ async fn list_files_on(backend: TestBackend) {
 #[tokio::test]
 async fn edits_apply_in_order() {
     for backend in TestBackend::ALL {
+        backend.announce();
         edits_apply_in_order_on(backend).await;
     }
 }
@@ -842,6 +845,7 @@ async fn edits_apply_in_order_on(backend: TestBackend) {
 #[tokio::test]
 async fn edit_commit() {
     for backend in TestBackend::ALL {
+        backend.announce();
         edit_commit_on(backend).await;
     }
 }
@@ -953,6 +957,7 @@ async fn edit_commit_on(backend: TestBackend) {
 #[tokio::test]
 async fn content_over_a_conflict_keeps_jjs_bit() {
     for backend in TestBackend::ALL {
+        backend.announce();
         content_over_a_conflict_keeps_jjs_bit_on(backend).await;
     }
 }
@@ -995,6 +1000,7 @@ async fn content_over_a_conflict_keeps_jjs_bit_on(backend: TestBackend) {
 #[tokio::test]
 async fn new_change_on() {
     for backend in TestBackend::ALL {
+        backend.announce();
         new_change_on_on(backend).await;
     }
 }
@@ -1051,6 +1057,7 @@ async fn new_change_on_on(backend: TestBackend) {
 #[tokio::test]
 async fn edits_respect_store_mounts() {
     for backend in TestBackend::ALL {
+        backend.announce();
         edits_respect_store_mounts_on(backend).await;
     }
 }
@@ -1113,6 +1120,7 @@ async fn edits_respect_store_mounts_on(backend: TestBackend) {
 #[tokio::test]
 async fn edits_are_undoable() {
     for backend in TestBackend::ALL {
+        backend.announce();
         edits_are_undoable_on(backend).await;
     }
 }
@@ -1206,6 +1214,7 @@ async fn edits_are_undoable_on(backend: TestBackend) {
 #[tokio::test]
 async fn walk_and_changed_files() {
     for backend in TestBackend::ALL {
+        backend.announce();
         walk_and_changed_files_on(backend).await;
     }
 }

@@ -95,6 +95,7 @@ async fn file(repo: &Repo, path: &str) -> Option<String> {
 #[tokio::test]
 async fn in_memory_working_copy_follows_a_narrowed_snapshot() {
     for backend in TestBackend::ALL {
+        backend.announce();
         in_memory_working_copy_follows_a_narrowed_snapshot_on(backend).await;
     }
 }
@@ -117,6 +118,7 @@ async fn in_memory_working_copy_follows_a_narrowed_snapshot_on(backend: TestBack
 #[tokio::test]
 async fn narrowed_scan_covers_only_the_reported_paths() {
     for backend in TestBackend::ALL {
+        backend.announce();
         narrowed_scan_covers_only_the_reported_paths_on(backend).await;
     }
 }
@@ -142,6 +144,7 @@ async fn narrowed_scan_covers_only_the_reported_paths_on(backend: TestBackend) {
 #[tokio::test]
 async fn a_reported_directory_covers_everything_under_it() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_reported_directory_covers_everything_under_it_on(backend).await;
     }
 }
@@ -170,6 +173,7 @@ async fn a_reported_directory_covers_everything_under_it_on(backend: TestBackend
 #[tokio::test]
 async fn a_path_that_cannot_be_narrowed_to_scans_everything() {
     for backend in TestBackend::ALL {
+        backend.announce();
         a_path_that_cannot_be_narrowed_to_scans_everything_on(backend).await;
     }
 }
@@ -192,6 +196,7 @@ async fn a_path_that_cannot_be_narrowed_to_scans_everything_on(backend: TestBack
 #[tokio::test]
 async fn another_spelling_is_resolved() {
     for backend in TestBackend::ALL {
+        backend.announce();
         another_spelling_is_resolved_on(backend).await;
     }
 }
@@ -219,6 +224,7 @@ async fn another_spelling_is_resolved_on(backend: TestBackend) {
 #[tokio::test]
 async fn full_reason_says_why_a_scan_was_not_narrowed() {
     for backend in TestBackend::ALL {
+        backend.announce();
         full_reason_says_why_a_scan_was_not_narrowed_on(backend).await;
     }
 }
