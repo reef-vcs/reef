@@ -1,7 +1,8 @@
 //! The read side over jj-lib (R2.02, ADR 0030): revisions as revsets with
 //! Reef's aliases, the log, changes, diffs, operation kinds and effects, and
 //! operation lookup. Each test builds its repository with jj-lib
-//! transactions on an internal git store in its own temporary directory.
+//! transactions in its own temporary directory, on both the internal git
+//! store and the Reef backend (the git-specific cases stay on git).
 
 #![allow(
     clippy::expect_used,
@@ -28,6 +29,9 @@ use reef_lib::jj::{CommitIdHex, Repo};
 use reef_lib::jj::{diff, effects, log, oplog};
 use tempfile::TempDir;
 
+mod common;
+use common::TestBackend;
+
 const EMAIL: &str = "reef-test@example.com";
 
 fn settings() -> UserSettings {
@@ -45,13 +49,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(backend: TestBackend) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("main");
         std::fs::create_dir(&root).expect("create main");
-        let repo = Repo::init_internal_git(&root, &settings())
-            .await
-            .expect("init repo");
+        let repo = backend.init(&root, &settings()).await.expect("init repo");
         Self { _dir: dir, repo }
     }
 
@@ -154,7 +156,14 @@ fn change_hex(commit: &Commit) -> String {
 // 1
 #[tokio::test]
 async fn revisions_follow_jj_order() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revisions_follow_jj_order_on(backend).await;
+    }
+}
+
+async fn revisions_follow_jj_order_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], "a").await;
     let b = new_commit(&mut tx, &[], "b").await;
@@ -224,7 +233,14 @@ async fn revisions_follow_jj_order() {
 // 2
 #[tokio::test]
 async fn revisions_are_exactly_one() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revisions_are_exactly_one_on(backend).await;
+    }
+}
+
+async fn revisions_are_exactly_one_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let mut commits = Vec::new();
     for n in 0..17 {
@@ -327,7 +343,14 @@ async fn revisions_are_exactly_one() {
 // 3
 #[tokio::test]
 async fn aliases() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        aliases_on(backend).await;
+    }
+}
+
+async fn aliases_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let main = new_commit(&mut tx, &[], "main").await;
     let master = new_commit(&mut tx, &[], "master").await;
@@ -388,6 +411,55 @@ async fn aliases() {
         (hex(&master), "master")
     );
 
+    // A conflicted `main` is skipped: without origin's HEAD, `master` is
+    // the next normal candidate.
+    let mut tx = fx.tx();
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new("main"),
+        RefTarget::from_legacy_form(
+            [main.id().clone()],
+            [master.id().clone(), develop.id().clone()],
+        ),
+    );
+    fx.commit(tx, "conflict main").await;
+    assert_eq!(revset::trunk(&fx.head()).unwrap().bookmark, "master");
+
+    // No candidate at all: trunk() is root().
+    let mut tx = fx.tx();
+    for name in ["main", "master", "develop"] {
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new(name), RefTarget::absent());
+    }
+    tx.repo_mut().set_remote_bookmark(
+        RefName::new("main").to_remote_symbol(RemoteName::new("origin")),
+        RemoteRef::absent(),
+    );
+    fx.commit(tx, "no trunk").await;
+    assert_eq!(revset::trunk(&fx.head()), None);
+    assert_eq!(
+        fx.resolve("trunk()").await.unwrap().as_str(),
+        fx.head().store().root_commit_id().hex()
+    );
+}
+
+// 3b. The origin/HEAD precedence is git-only: trunk() reads origin's HEAD from
+// git's refs, and a Reef-backend repository has no git object store (ADR 0128).
+#[tokio::test]
+async fn aliases_follow_origin_head() {
+    let mut fx = Fixture::new(TestBackend::Git).await;
+    let mut tx = fx.tx();
+    let main = new_commit(&mut tx, &[], "main").await;
+    let master = new_commit(&mut tx, &[], "master").await;
+    let develop = new_commit(&mut tx, &[], "develop").await;
+    bookmark(&mut tx, "main", &main);
+    bookmark(&mut tx, "master", &master);
+    remote_bookmark(&mut tx, "main", "origin", &develop);
+    fx.commit(tx, "setup").await;
+    let mut tx = fx.tx();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), RefTarget::absent());
+    fx.commit(tx, "drop main").await;
+
     // origin's HEAD naming `develop`, and a local `develop`: it beats `master`.
     let output = std::process::Command::new("git")
         .arg("--git-dir")
@@ -421,29 +493,19 @@ async fn aliases() {
     );
     fx.commit(tx, "conflict main").await;
     assert_eq!(revset::trunk(&fx.head()).unwrap().bookmark, "develop");
-
-    // No candidate at all: trunk() is root().
-    let mut tx = fx.tx();
-    for name in ["main", "master", "develop"] {
-        tx.repo_mut()
-            .set_local_bookmark_target(RefName::new(name), RefTarget::absent());
-    }
-    tx.repo_mut().set_remote_bookmark(
-        RefName::new("main").to_remote_symbol(RemoteName::new("origin")),
-        RemoteRef::absent(),
-    );
-    fx.commit(tx, "no trunk").await;
-    assert_eq!(revset::trunk(&fx.head()), None);
-    assert_eq!(
-        fx.resolve("trunk()").await.unwrap().as_str(),
-        fx.head().store().root_commit_id().hex()
-    );
 }
 
 // 4
 #[tokio::test]
 async fn at_sign_needs_a_workspace() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        at_sign_needs_a_workspace_on(backend).await;
+    }
+}
+
+async fn at_sign_needs_a_workspace_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     new_commit(&mut tx, &[], "x").await;
     fx.commit(tx, "setup").await;
@@ -502,7 +564,14 @@ async fn at_sign_needs_a_workspace() {
 /// thread, so a regression aborts this test binary rather than passing.
 #[tokio::test]
 async fn deeply_nested_revsets_are_refused() {
-    let fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        deeply_nested_revsets_are_refused_on(backend).await;
+    }
+}
+
+async fn deeply_nested_revsets_are_refused_on(backend: TestBackend) {
+    let fx = Fixture::new(backend).await;
     let head = fx.head();
     let depth = 100_000;
     for text in [
@@ -602,7 +671,14 @@ async fn log_ids(
 // 5
 #[tokio::test]
 async fn default_log_set() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        default_log_set_on(backend).await;
+    }
+}
+
+async fn default_log_set_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let default_wc = fx.repo.wc_commit().unwrap();
     let mut tx = fx.tx();
     let trunk = new_commit(&mut tx, &[], "trunk").await;
@@ -649,7 +725,14 @@ async fn default_log_set() {
 // 6
 #[tokio::test]
 async fn log_pages_resume() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        log_pages_resume_on(backend).await;
+    }
+}
+
+async fn log_pages_resume_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let mut last = new_commit(&mut tx, &[], "c0").await;
     for n in 1..25 {
@@ -700,8 +783,16 @@ async fn log_pages_resume() {
 // 7
 #[tokio::test]
 async fn change_fields() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        change_fields_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every change field")]
+async fn change_fields_on(backend: TestBackend) {
     use jj_lib::backend::{MillisSinceEpoch, Signature, Timestamp};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root_tree = head.store().root_commit().tree();
     let mut tx = fx.tx();
@@ -832,11 +923,26 @@ async fn diff_of(
 }
 
 // 8
+// ADR 0128 decision 7 defines the Reef backend's `get_copy_records` as exact
+// renames only: "reports a rename for each path only in `head` whose file id
+// equals that of a path only in `root` (the first such path in byte order)."
+// Its Consequences add: "`get_copy_records` finds exact renames only. `GetDiff`
+// on a Reef-backend repository shows a renamed and edited file as a delete and
+// an add, where git's similarity detection paired them." Git's similarity
+// detection reports `copy` as Copied from `source`; Reef reports both `copy`
+// and `new/name` as Renamed from `old/name`. Both expectations are asserted.
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one fixture, every summary case")]
 async fn diff_summary_and_copies() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        diff_summary_and_copies_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every summary case")]
+async fn diff_summary_and_copies_on(backend: TestBackend) {
     use diff::{ChangeKind, DiffBase, DiffFormat, EntryKind};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let long: Vec<u8> = (0..200)
@@ -895,11 +1001,15 @@ async fn diff_summary_and_copies() {
         .iter()
         .map(|f| (f.path.as_str(), f.kind.unwrap(), f.old_path.as_deref()))
         .collect();
+    let copy_summary = match backend {
+        TestBackend::Git => ("copy", ChangeKind::Copied, Some("source")),
+        TestBackend::Reef => ("copy", ChangeKind::Renamed, Some("old/name")),
+    };
     assert_eq!(
         got,
         [
             ("added", ChangeKind::Added, None),
-            ("copy", ChangeKind::Copied, Some("source")),
+            copy_summary,
             ("delete", ChangeKind::Deleted, None),
             ("exec", ChangeKind::Modified, None),
             ("link", ChangeKind::Modified, None),
@@ -910,6 +1020,12 @@ async fn diff_summary_and_copies() {
             ("srcx/b", ChangeKind::Modified, None),
         ]
     );
+    if backend == TestBackend::Reef {
+        assert!(
+            !got.iter().any(|(_, kind, _)| *kind == ChangeKind::Copied),
+            "decision 7 gives the Reef backend exact renames only, none Copied: {got:?}"
+        );
+    }
     assert_eq!(page.total, 10);
     assert_eq!(page.from, [hex(&first)]);
     let exec = &page.files[3];
@@ -938,7 +1054,21 @@ async fn diff_summary_and_copies() {
     );
     assert_ne!(old.file_id, [] as [u8; 0]);
     assert_eq!(old.file_id, new.file_id, "the same content");
-    assert_eq!(pair("copy").old.as_ref().unwrap().path, "source");
+    let copy_pair = pair("copy");
+    match backend {
+        TestBackend::Git => {
+            assert_eq!(copy_pair.kind, ChangeKind::Copied);
+            assert_eq!(copy_pair.old.as_ref().unwrap().path, "source");
+        }
+        TestBackend::Reef => {
+            assert_eq!(copy_pair.kind, ChangeKind::Renamed);
+            assert_eq!(copy_pair.old.as_ref().unwrap().path, "old/name");
+            assert!(
+                !pairs.iter().any(|p| p.kind == ChangeKind::Copied),
+                "decision 7 gives the Reef backend exact renames only: {pairs:?}"
+            );
+        }
+    }
     assert!(pair("added").old.is_none());
     assert!(pair("delete").new.is_none());
     let link = pair("link").new.as_ref().unwrap();
@@ -1031,10 +1161,17 @@ async fn diff_summary_and_copies() {
 
 // 9
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one fixture, every hunk case")]
 async fn diff_hunks() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        diff_hunks_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every hunk case")]
+async fn diff_hunks_on(backend: TestBackend) {
     use diff::{DiffBase, DiffFormat};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let lines = |n: usize, tag: &str| -> Vec<u8> {
@@ -1203,13 +1340,20 @@ fn change_effects(
 
 // 10
 #[tokio::test]
+async fn effects() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        effects_on(backend).await;
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one history, every effect case in order"
 )]
-async fn effects() {
+async fn effects_on(backend: TestBackend) {
     use effects::ChangeEffectKind::{Abandoned, Created, Hidden, Rewritten};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let wc = fx.repo.wc_commit().unwrap();
 
     // A rewrite of the working-copy commit, as a snapshot records it.
@@ -1674,7 +1818,14 @@ fn operations_are_classified() {
 // 12
 #[tokio::test]
 async fn operation_lookup() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        operation_lookup_on(backend).await;
+    }
+}
+
+async fn operation_lookup_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     for n in 0..17 {
         let mut tx = fx.tx();
         new_commit(&mut tx, &[], &format!("c{n}")).await;
@@ -1739,8 +1890,15 @@ async fn operation_lookup() {
 // 13
 #[tokio::test]
 async fn op_walk_resumes() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        op_walk_resumes_on(backend).await;
+    }
+}
+
+async fn op_walk_resumes_on(backend: TestBackend) {
     use futures::StreamExt as _;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     for n in 0..6 {
         let mut tx = fx.tx();
         new_commit(&mut tx, &[], &format!("c{n}")).await;
@@ -1844,7 +2002,14 @@ async fn record(fx: &mut Fixture, name: &str) -> String {
 // R2.09 1
 #[tokio::test]
 async fn walk_after_is_parents_first() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        walk_after_is_parents_first_on(backend).await;
+    }
+}
+
+async fn walk_after_is_parents_first_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let start = fx.head().op_id().hex();
     let mut ids = Vec::new();
     for n in 0..5 {
@@ -1874,7 +2039,14 @@ async fn walk_after_is_parents_first() {
 // R2.09 2
 #[tokio::test]
 async fn walk_after_on_concurrent_heads() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        walk_after_on_concurrent_heads_on(backend).await;
+    }
+}
+
+async fn walk_after_on_concurrent_heads_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let base_id = record(&mut fx, "base").await;
     let base = fx.head();
     let b1 = record(&mut fx, "b1").await;
@@ -1934,7 +2106,14 @@ async fn walk_after_on_concurrent_heads() {
 // R2.09 3
 #[tokio::test]
 async fn walk_after_reports_unreached() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        walk_after_reports_unreached_on(backend).await;
+    }
+}
+
+async fn walk_after_reports_unreached_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     record(&mut fx, "base").await;
     let base = fx.head();
     let kept = record(&mut fx, "kept").await;
@@ -1978,8 +2157,15 @@ async fn walk_after_reports_unreached() {
 // 9a (an amendment): past git's rename limit, a rename is a delete and an add.
 #[tokio::test]
 async fn renames_stop_at_the_limit() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        renames_stop_at_the_limit_on(backend).await;
+    }
+}
+
+async fn renames_stop_at_the_limit_on(backend: TestBackend) {
     use diff::{ChangeKind, DiffBase, DiffFormat};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let long: Vec<u8> = (0..200)
@@ -2042,7 +2228,14 @@ async fn paged_paths(fx: &Fixture, to: &Commit, limit: usize) -> Vec<String> {
 // directory and a file named like it neither skip nor repeat a path.
 #[tokio::test]
 async fn diff_pages_follow_path_order() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        diff_pages_follow_path_order_on(backend).await;
+    }
+}
+
+async fn diff_pages_follow_path_order_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let tree = tree_with(
@@ -2070,8 +2263,15 @@ async fn diff_pages_follow_path_order() {
 // side at the line before, as git writes it.
 #[tokio::test]
 async fn cut_hunks_start_empty_sides_before() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        cut_hunks_start_empty_sides_before_on(backend).await;
+    }
+}
+
+async fn cut_hunks_start_empty_sides_before_on(backend: TestBackend) {
     use diff::{DiffBase, DiffFormat};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let head = fx.head();
     let root = head.store().root_commit();
     let old = tree_with(&head, &root.tree(), &[("f", Entry::File(b"a\nx\nb\n"))]).await;
@@ -2102,8 +2302,15 @@ async fn cut_hunks_start_empty_sides_before() {
 // rewrite of the commit visible before, through the intermediate one.
 #[tokio::test]
 async fn effects_follow_rewrites_within_an_operation() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        effects_follow_rewrites_within_an_operation_on(backend).await;
+    }
+}
+
+async fn effects_follow_rewrites_within_an_operation_on(backend: TestBackend) {
     use effects::ChangeEffectKind::Rewritten;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let wc = fx.repo.wc_commit().unwrap();
     let mut tx = fx.tx();
     let once = tx

@@ -1201,11 +1201,10 @@ mod tests {
     #[tokio::test]
     async fn default_start_skips_a_conflicted_bookmark() {
         use jj_lib::backend::CommitId;
-        use jj_lib::default_backend_factories::{
-            default_backend_factories, default_working_copy_factories,
-        };
+        use jj_lib::default_backend_factories::default_working_copy_factories;
         use jj_lib::merge::Merge;
         use jj_lib::ref_name::RefName;
+        use reef_lib::jj::{NoSources, store_factories};
 
         let (tmp, repo, commit) = repo_with(&[MAIN, MASTER]).await;
         let other = repo.wc_change().unwrap().commit_id;
@@ -1217,7 +1216,7 @@ mod tests {
             .unwrap()
             .load(
                 &settings,
-                &default_backend_factories(),
+                &store_factories(Arc::new(NoSources)),
                 &default_working_copy_factories(),
             )
             .unwrap();

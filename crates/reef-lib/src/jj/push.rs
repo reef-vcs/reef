@@ -544,7 +544,7 @@ pub async fn with_current_git_config(
     let loader = jj_lib::repo::RepoLoader::init_from_file_system(
         repo.settings(),
         repo_path,
-        &jj_lib::default_backend_factories::default_backend_factories(),
+        &super::factories::store_factories(Arc::new(super::factories::NoSources)),
     )?;
     let operation = loader.load_operation(repo.op_id()).await?;
     Ok(loader.load_at(&operation).await?)

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use jj_lib::backend::CommitId;
 use jj_lib::default_backend_factories::{
-    default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
+    default_working_copy_factories, default_workspace_loader_factory,
 };
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_store::RefTarget;
@@ -35,11 +35,14 @@ use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::undo::Landings;
 use reef_lib::jj::workspace::CommitLookupError;
 use reef_lib::jj::{
-    ChangeIdHex, CommitIdHex, CreateWorkspaceError, ForgetWorkspaceError, IgnoreSources, OpenError,
-    Repo, StartPoint, commit_snapshot,
+    ChangeIdHex, CommitIdHex, CreateWorkspaceError, ForgetWorkspaceError, IgnoreSources, NoSources,
+    OpenError, Repo, StartPoint, commit_snapshot, store_factories,
 };
 use reef_lib::jj::{OpKind, OpMeta, Unfinished};
 use tempfile::TempDir;
+
+mod common;
+use common::TestBackend;
 
 fn settings() -> UserSettings {
     user_settings(&Identity {
@@ -62,24 +65,22 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
-        Self::with_settings(&settings()).await
+    async fn new(backend: TestBackend) -> Self {
+        Self::with_settings(backend, &settings()).await
     }
 
-    async fn with_settings(settings: &UserSettings) -> Self {
+    async fn with_settings(backend: TestBackend, settings: &UserSettings) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("main");
         std::fs::create_dir(&root).expect("create main");
-        let main = Repo::init_internal_git(&root, settings)
-            .await
-            .expect("init repo");
+        let main = backend.init(&root, settings).await.expect("init repo");
         Self { dir, main }
     }
 
     /// `main/` with `a.txt` and `dir/b.txt` snapshotted; returns the
     /// working-copy commit holding them.
-    async fn with_files() -> (Self, CommitIdHex) {
-        let mut fixture = Self::new().await;
+    async fn with_files(backend: TestBackend) -> (Self, CommitIdHex) {
+        let mut fixture = Self::new(backend).await;
         let root = fixture.main.workspace_root().to_owned();
         write(&root, "a.txt", "a\n");
         write(&root, "dir/b.txt", "b\n");
@@ -128,7 +129,7 @@ impl Fixture {
             .unwrap()
             .load(
                 &settings(),
-                &default_backend_factories(),
+                &store_factories(Arc::new(NoSources)),
                 &default_working_copy_factories(),
             )
             .expect("load workspace");
@@ -206,7 +207,14 @@ fn wc_commit_id(repo: &Repo) -> String {
 // 1
 #[tokio::test]
 async fn create_workspace_edit_points_at_commit() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        create_workspace_edit_points_at_commit_on(backend).await;
+    }
+}
+
+async fn create_workspace_edit_points_at_commit_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (ws, root, _) = fx.create("reef-x", StartPoint::Edit(commit.clone())).await;
 
     assert_eq!(wc_commit_id(&ws), commit.as_str());
@@ -232,7 +240,14 @@ async fn create_workspace_edit_points_at_commit() {
 // 2
 #[tokio::test]
 async fn create_workspace_new_on_makes_empty_child() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        create_workspace_new_on_makes_empty_child_on(backend).await;
+    }
+}
+
+async fn create_workspace_new_on_makes_empty_child_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let base_change = fx.change_of(&commit).await;
     let (ws, _, _) = fx.create("reef-x", StartPoint::NewOn(commit.clone())).await;
 
@@ -248,7 +263,14 @@ async fn create_workspace_new_on_makes_empty_child() {
 // 3
 #[tokio::test]
 async fn workspace_state_outside_tree() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        workspace_state_outside_tree_on(backend).await;
+    }
+}
+
+async fn workspace_state_outside_tree_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (_ws, root, state) = fx.create("reef-x", StartPoint::Edit(commit)).await;
 
     assert!(!root.join(".jj").exists(), "no .jj in the workspace");
@@ -263,7 +285,14 @@ async fn workspace_state_outside_tree() {
 
 #[tokio::test]
 async fn create_workspace_refuses_existing_name_and_state_dir() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        create_workspace_refuses_existing_name_and_state_dir_on(backend).await;
+    }
+}
+
+async fn create_workspace_refuses_existing_name_and_state_dir_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (_ws, _, state) = fx.create("reef-x", StartPoint::Edit(commit.clone())).await;
 
     let (root, other_state) = fx.paths("reef-y");
@@ -304,7 +333,10 @@ async fn create_workspace_refuses_existing_name_and_state_dir() {
     );
     assert_eq!(fx.main.op_id(), op_before, "no operation written");
 
-    let unknown: CommitIdHex = "ab".repeat(20).parse().unwrap();
+    let unknown: CommitIdHex = "ab"
+        .repeat(fx.main.head().store().commit_id_length())
+        .parse()
+        .unwrap();
     let error = fx
         .main
         .create_workspace(
@@ -349,7 +381,14 @@ async fn create_workspace_refuses_existing_name_and_state_dir() {
 // 4
 #[tokio::test]
 async fn reset_then_snapshot_is_noop() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        reset_then_snapshot_is_noop_on(backend).await;
+    }
+}
+
+async fn reset_then_snapshot_is_noop_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (mut ws, root, _) = fx.create("reef-x", StartPoint::Edit(commit.clone())).await;
     // What a backend would materialize from the base (R1.02).
     write(&root, "a.txt", "a\n");
@@ -364,7 +403,14 @@ async fn reset_then_snapshot_is_noop() {
 // 5
 #[tokio::test]
 async fn open_workspace_after_drop() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        open_workspace_after_drop_on(backend).await;
+    }
+}
+
+async fn open_workspace_after_drop_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (ws, root, state) = fx.create("reef-x", StartPoint::NewOn(commit)).await;
     drop(ws);
 
@@ -389,7 +435,14 @@ async fn open_workspace_after_drop() {
 // 6
 #[tokio::test]
 async fn forget_workspace_removes_pointer_and_abandons_empty() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        forget_workspace_removes_pointer_and_abandons_empty_on(backend).await;
+    }
+}
+
+async fn forget_workspace_removes_pointer_and_abandons_empty_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (empty, _, _) = fx.create("reef-x", StartPoint::NewOn(commit.clone())).await;
     let (mut edited, edited_root, _) = fx.create("reef-y", StartPoint::NewOn(commit)).await;
     let empty_commit = wc_commit_id(&empty);
@@ -457,7 +510,14 @@ async fn forget_workspace_removes_pointer_and_abandons_empty() {
 
 #[tokio::test]
 async fn forget_refuses_default_from_a_reef_workspace() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        forget_refuses_default_from_a_reef_workspace_on(backend).await;
+    }
+}
+
+async fn forget_refuses_default_from_a_reef_workspace_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (mut ws, _, _) = fx.create("reef-x", StartPoint::NewOn(commit)).await;
 
     let error = ws
@@ -485,7 +545,14 @@ async fn forget_refuses_default_from_a_reef_workspace() {
 // 8
 #[tokio::test]
 async fn two_workspaces_same_change_both_snapshot() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        two_workspaces_same_change_both_snapshot_on(backend).await;
+    }
+}
+
+async fn two_workspaces_same_change_both_snapshot_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let change = fx.change_of(&commit).await;
     let [a, b] = fx.diverge(&commit).await;
     assert_ne!(a, b);
@@ -529,7 +596,7 @@ async fn jj_cli_lists_reef_workspace() {
         return;
     }
     println!("using jj CLI {:?}", version.trim());
-    let (mut fx, commit) = Fixture::with_files().await;
+    let (mut fx, commit) = Fixture::with_files(TestBackend::Git).await;
     let (_ws, root, _) = fx.create("reef-x", StartPoint::Edit(commit)).await;
     let jj = |dir: &Path, args: &[&str]| {
         std::process::Command::new("jj")
@@ -571,7 +638,14 @@ async fn jj_cli_lists_reef_workspace() {
 // rewritten, so it is fresh.
 #[tokio::test]
 async fn reopened_workspace_snapshots_after_others_moved_head() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        reopened_workspace_snapshots_after_others_moved_head_on(backend).await;
+    }
+}
+
+async fn reopened_workspace_snapshots_after_others_moved_head_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (ws, root, state) = fx.create("reef-x", StartPoint::NewOn(commit.clone())).await;
     let created_at = ws.op_id();
     drop(ws);
@@ -599,8 +673,8 @@ async fn reopened_workspace_snapshots_after_others_moved_head() {
 
 /// Two Reef workspaces on one empty change: `reef-x` creates it on the
 /// user's working-copy commit and `reef-y` edits it.
-async fn two_on_one_change() -> (Fixture, Repo, PathBuf, Repo, PathBuf) {
-    let mut fx = Fixture::new().await;
+async fn two_on_one_change(backend: TestBackend) -> (Fixture, Repo, PathBuf, Repo, PathBuf) {
+    let mut fx = Fixture::new(backend).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx.create("reef-x", StartPoint::NewOn(base)).await;
     let change = x.wc_change().unwrap().commit_id;
@@ -614,7 +688,14 @@ async fn two_on_one_change() -> (Fixture, Repo, PathBuf, Repo, PathBuf) {
 // of its commit; no operation is written.
 #[tokio::test]
 async fn stale_adopts_when_clean() {
-    let (_fx, mut x, x_root, mut y, y_root) = two_on_one_change().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        stale_adopts_when_clean_on(backend).await;
+    }
+}
+
+async fn stale_adopts_when_clean_on(backend: TestBackend) {
+    let (_fx, mut x, x_root, mut y, y_root) = two_on_one_change(backend).await;
     let shared = y.wc_change().unwrap().commit_id;
     write(&x_root, "from-x.txt", "x\n");
     let snapshot = x.snapshot("reef: snapshot workspace x").await.unwrap();
@@ -656,7 +737,14 @@ async fn stale_adopts_when_clean() {
 // are lost.
 #[tokio::test]
 async fn stale_diverges_when_dirty() {
-    let (fx, mut x, x_root, mut y, y_root) = two_on_one_change().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        stale_diverges_when_dirty_on(backend).await;
+    }
+}
+
+async fn stale_diverges_when_dirty_on(backend: TestBackend) {
+    let (fx, mut x, x_root, mut y, y_root) = two_on_one_change(backend).await;
     let shared = y.wc_change().unwrap();
     write(&x_root, "from-x.txt", "x\n");
     write(&y_root, "from-y.txt", "y\n");
@@ -823,7 +911,14 @@ async fn carry_snapshot(
 // write: it reads the operation log (ADR 0084).
 #[tokio::test]
 async fn stale_carries_onto_the_rewrite() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        stale_carries_onto_the_rewrite_on(backend).await;
+    }
+}
+
+async fn stale_carries_onto_the_rewrite_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n"), ("b.txt", "b\n")]).await;
     let change = y.wc_change().unwrap().change_id;
     let c2 = write_on(
@@ -886,7 +981,14 @@ async fn stale_carries_onto_the_rewrite() {
 // carried commit holds a conflict, materialized on disk, in one commit.
 #[tokio::test]
 async fn carry_leaves_overlap_as_a_conflict() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        carry_leaves_overlap_as_a_conflict_on(backend).await;
+    }
+}
+
+async fn carry_leaves_overlap_as_a_conflict_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "one\n"), ("b.txt", "b\n")]).await;
     let change = y.wc_change().unwrap().change_id;
     let c2 = write_on(&mut fx, &c, &[content("a.txt", "two\n")]).await;
@@ -967,7 +1069,14 @@ async fn unsaved_conflicted_carry(
 // conflict stays.
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_is_adopted() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unsaved_conflicted_check_out_is_adopted_on(backend).await;
+    }
+}
+
+async fn an_unsaved_conflicted_check_out_is_adopted_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, _, c, committed) = unsaved_conflicted_carry(&mut fx).await;
 
     let pending = y
@@ -999,7 +1108,14 @@ async fn an_unsaved_conflicted_check_out_is_adopted() {
 // workspace's own, not the commit's: it is not adopted over.
 #[tokio::test]
 async fn an_edit_after_an_unsaved_conflicted_check_out_is_kept() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_edit_after_an_unsaved_conflicted_check_out_is_kept_on(backend).await;
+    }
+}
+
+async fn an_edit_after_an_unsaved_conflicted_check_out_is_kept_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c, _) = unsaved_conflicted_carry(&mut fx).await;
     write(&y_root, "a.txt", "resolved\n");
 
@@ -1030,8 +1146,17 @@ async fn an_edit_after_an_unsaved_conflicted_check_out_is_kept() {
 // conflict: the next snapshot records nothing.
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict_on(backend).await;
+    }
+}
+
+async fn an_unsaved_conflicted_check_out_beside_an_edit_keeps_the_conflict_on(
+    backend: TestBackend,
+) {
     for row_moved in [false, true] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, c, carried) = unsaved_conflicted_carry(&mut fx).await;
         write(&y_root, "b.txt", "b\n");
         let expected = if row_moved { &carried.commit_id } else { &c };
@@ -1126,10 +1251,19 @@ fn both() -> (Vec<String>, usize) {
 // with long markers, and so does the scan after it.
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both_on(backend).await;
+    }
+}
+
+async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both_on(
+    backend: TestBackend,
+) {
     for (x, a) in [(LONG, SHORT), (SHORT, LONG), (SHORT, SHORT)] {
         for row_moved in [false, true] {
             let case = format!("x {x:?}, a {a:?}, row moved: {row_moved}");
-            let mut fx = Fixture::new().await;
+            let mut fx = Fixture::new(backend).await;
             let (mut y, y_root, saved, unsaved) =
                 unsaved_conflicted_carry_beside_a_saved_conflict(&mut fx, x, a).await;
             write(&y_root, "b.txt", "b\n");
@@ -1166,8 +1300,18 @@ async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_keeps_both() {
 // since, is recorded in that conflict, and stays on disk.
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_an_edited_saved_conflict_keeps_both() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unsaved_conflicted_check_out_beside_an_edited_saved_conflict_keeps_both_on(backend)
+            .await;
+    }
+}
+
+async fn an_unsaved_conflicted_check_out_beside_an_edited_saved_conflict_keeps_both_on(
+    backend: TestBackend,
+) {
     for row_moved in [false, true] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, saved, unsaved) =
             unsaved_conflicted_carry_beside_a_saved_conflict(&mut fx, LONG, SHORT).await;
         let x = std::fs::read_to_string(y_root.join("x.txt")).unwrap();
@@ -1208,9 +1352,18 @@ async fn an_unsaved_conflicted_check_out_beside_an_edited_saved_conflict_keeps_b
 // conflict is adopted, and the saved state then knows both conflicts.
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_is_adopted() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unsaved_conflicted_check_out_beside_a_saved_conflict_is_adopted_on(backend).await;
+    }
+}
+
+async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_is_adopted_on(
+    backend: TestBackend,
+) {
     for (x, a) in [(LONG, SHORT), (SHORT, LONG), (SHORT, SHORT)] {
         let case = format!("x {x:?}, a {a:?}");
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, _, _, unsaved) =
             unsaved_conflicted_carry_beside_a_saved_conflict(&mut fx, x, a).await;
 
@@ -1243,8 +1396,17 @@ async fn an_unsaved_conflicted_check_out_beside_a_saved_conflict_is_adopted() {
 // with no other conflict, is read back too.
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_with_long_markers_keeps_the_conflict() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unsaved_conflicted_check_out_with_long_markers_keeps_the_conflict_on(backend).await;
+    }
+}
+
+async fn an_unsaved_conflicted_check_out_with_long_markers_keeps_the_conflict_on(
+    backend: TestBackend,
+) {
     for row_moved in [false, true] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "one\n")]).await;
         write_on(&mut fx, &c, &[content("a.txt", LONG[0])]).await;
         write(&y_root, "a.txt", LONG[1]);
@@ -1296,10 +1458,17 @@ async fn an_unsaved_conflicted_check_out_with_long_markers_keeps_the_conflict() 
 // next snapshot records the edit.
 #[tokio::test]
 async fn a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan_on(backend).await;
+    }
+}
+
+async fn a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan_on(backend: TestBackend) {
     for path in ["a.txt", "x.txt"] {
         for other_edit in [false, true] {
             let case = format!("{path}, beside another edit: {other_edit}");
-            let mut fx = Fixture::new().await;
+            let mut fx = Fixture::new(backend).await;
             let (mut y, y_root, _, unsaved) =
                 unsaved_conflicted_carry_beside_a_saved_conflict(&mut fx, LONG, SHORT).await;
             if other_edit {
@@ -1359,9 +1528,16 @@ async fn a_read_back_check_out_does_not_overwrite_an_edit_after_the_scan() {
 // an edit of the conflict: recording the read-back writes no file.
 #[tokio::test]
 async fn an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict_on(backend).await;
+    }
+}
+
+async fn an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict_on(backend: TestBackend) {
     for other_edit in [false, true] {
         let case = format!("beside another edit: {other_edit}");
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, _, unsaved) = unsaved_conflicted_carry(&mut fx).await;
         if other_edit {
             write(&y_root, "b.txt", "b\n");
@@ -1420,7 +1596,14 @@ async fn an_edit_inside_the_markers_after_the_scan_stays_in_the_conflict() {
 // read back, and the write's file reaches the disk.
 #[tokio::test]
 async fn an_unsaved_conflicted_check_out_follows_a_later_write() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unsaved_conflicted_check_out_follows_a_later_write_on(backend).await;
+    }
+}
+
+async fn an_unsaved_conflicted_check_out_follows_a_later_write_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, unsaved) = unsaved_conflicted_carry(&mut fx).await;
     let written = write_on(&mut fx, &unsaved.commit_id, &[content("c.txt", "c\n")]).await;
     y.set_head(Arc::clone(fx.main.head()));
@@ -1459,7 +1642,14 @@ async fn an_unsaved_conflicted_check_out_follows_a_later_write() {
 // is an edit of the conflict, not of its marker text.
 #[tokio::test]
 async fn an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk_on(backend).await;
+    }
+}
+
+async fn an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, first) = unsaved_conflicted_carry(&mut fx).await;
     write_on(&mut fx, &first.commit_id, &[content("c.txt", "c\n")]).await;
     write(&y_root, "b.txt", "b\n");
@@ -1542,7 +1732,14 @@ async fn an_unfinished_carry_after_a_read_back_keeps_a_resolution_on_disk() {
 // read back against it, so the second rebase's side is kept.
 #[tokio::test]
 async fn markers_of_an_older_rebase_are_not_read_back() {
-    let (mut fx, _) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        markers_of_an_older_rebase_are_not_read_back_on(backend).await;
+    }
+}
+
+async fn markers_of_an_older_rebase_are_not_read_back_on(backend: TestBackend) {
+    let (mut fx, _) = Fixture::with_files(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "two\n")]).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     write_on(&mut fx, &base, &[content("a.txt", "three\n")]).await;
@@ -1614,13 +1811,22 @@ async fn record(
 // the size limit stays untracked and on disk.
 #[tokio::test]
 async fn carry_merges_modes_and_deletions() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        carry_merges_modes_and_deletions_on(backend).await;
+    }
+}
+
+async fn carry_merges_modes_and_deletions_on(backend: TestBackend) {
     let identity = Identity {
         name: "Reef Test".into(),
         email: "reef-test@example.com".into(),
     };
-    let mut fx =
-        Fixture::with_settings(&user_settings_with_max_new_file_size(&identity, 1024).unwrap())
-            .await;
+    let mut fx = Fixture::with_settings(
+        backend,
+        &user_settings_with_max_new_file_size(&identity, 1024).unwrap(),
+    )
+    .await;
     let (mut y, y_root, c) = busy_workspace(
         &mut fx,
         &[
@@ -1705,7 +1911,14 @@ async fn carry_merges_modes_and_deletions() {
 // view's.
 #[tokio::test]
 async fn two_writes_carry_as_one_move() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        two_writes_carry_as_one_move_on(backend).await;
+    }
+}
+
+async fn two_writes_carry_as_one_move_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let c2 = write_on(&mut fx, &c, &[content("api.txt", "api\n")]).await;
     let c3 = write_on(&mut fx, &c2, &[content("api2.txt", "api\n")]).await;
@@ -1729,8 +1942,15 @@ async fn two_writes_carry_as_one_move() {
 // not the shape of the change, decides.
 #[tokio::test]
 async fn a_move_that_is_not_reefs_takes_arm_four() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_move_that_is_not_reefs_takes_arm_four_on(backend).await;
+    }
+}
+
+async fn a_move_that_is_not_reefs_takes_arm_four_on(backend: TestBackend) {
     // (a) another jj client rewrote the commit.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     fx.main
         .edit_commit(
@@ -1762,7 +1982,7 @@ async fn a_move_that_is_not_reefs_takes_arm_four() {
 
     // (b) Reef's write, but the row names a commit the view never had for
     // this workspace.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     write_on(&mut fx, &c, &[content("api.txt", "api\n")]).await;
     write(&y_root, "late.txt", "late\n");
@@ -1784,7 +2004,7 @@ async fn a_move_that_is_not_reefs_takes_arm_four() {
 
     // (c) two workspaces on one change: x's snapshot is not y's to follow.
     let x_id = "00000000000000aa";
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx
         .create(&format!("reef-{x_id}"), StartPoint::NewOn(base))
@@ -1832,8 +2052,15 @@ async fn a_move_that_is_not_reefs_takes_arm_four() {
 // rebased commit.
 #[tokio::test]
 async fn a_snapshot_below_carries() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_snapshot_below_carries_on(backend).await;
+    }
+}
+
+async fn a_snapshot_below_carries_on(backend: TestBackend) {
     let x_id = "00000000000000aa";
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx
         .create(&format!("reef-{x_id}"), StartPoint::NewOn(base))
@@ -1982,8 +2209,15 @@ async fn assert_diverges(fx: &Fixture, y: &mut Repo, expected: &CommitIdHex) {
 // client's side never moved it: the move is still Reef's.
 #[tokio::test]
 async fn a_merge_beside_a_snapshot_below_carries() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_merge_beside_a_snapshot_below_carries_on(backend).await;
+    }
+}
+
+async fn a_merge_beside_a_snapshot_below_carries_on(backend: TestBackend) {
     let x_id = "00000000000000aa";
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx
         .create(&format!("reef-{x_id}"), StartPoint::NewOn(base))
@@ -2036,7 +2270,14 @@ async fn a_merge_beside_a_snapshot_below_carries() {
 // It still never moved it.
 #[tokio::test]
 async fn a_merge_with_a_side_older_than_the_last_snapshot_carries() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_merge_with_a_side_older_than_the_last_snapshot_carries_on(backend).await;
+    }
+}
+
+async fn a_merge_with_a_side_older_than_the_last_snapshot_carries_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c0) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let fork = Arc::clone(fx.main.head());
     write(&y_root, "b.txt", "b\n");
@@ -2068,7 +2309,14 @@ async fn a_merge_with_a_side_older_than_the_last_snapshot_carries() {
 // left this workspace's commit alone, is walked through to the write.
 #[tokio::test]
 async fn a_merge_after_the_write_carries() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_merge_after_the_write_carries_on(backend).await;
+    }
+}
+
+async fn a_merge_after_the_write_carries_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let c2 = write_on(&mut fx, &c, &[content("api.txt", "api\n")]).await;
     let fork = Arc::clone(fx.main.head());
@@ -2096,8 +2344,15 @@ async fn a_merge_after_the_write_carries() {
 // merge is beside another workspace's snapshot of the same change.
 #[tokio::test]
 async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_merge_keeps_arm_four_for_moves_that_are_not_reefs_on(backend).await;
+    }
+}
+
+async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs_on(backend: TestBackend) {
     // (a) only the other client moved the commit; Reef's side is unrelated.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let fork = Arc::clone(fx.main.head());
     let base = fx.main.wc_change().unwrap().commit_id;
@@ -2111,7 +2366,7 @@ async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs() {
     assert_diverges(&fx, &mut y, &c).await;
 
     // (b) both sides moved it: Reef's write and the other client's rewrite.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let fork = Arc::clone(fx.main.head());
     write_on(&mut fx, &c, &[content("api.txt", "api\n")]).await;
@@ -2123,7 +2378,7 @@ async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs() {
     // (c) two workspaces on one change: x's snapshot is not y's to follow,
     // with a merge beside it either.
     let x_id = "00000000000000aa";
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx
         .create(&format!("reef-{x_id}"), StartPoint::NewOn(base.clone()))
@@ -2161,7 +2416,14 @@ async fn a_merge_keeps_arm_four_for_moves_that_are_not_reefs() {
 // moved this workspace's commit: the move is still Reef's.
 #[tokio::test]
 async fn a_merge_of_three_heads_carries() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_merge_of_three_heads_carries_on(backend).await;
+    }
+}
+
+async fn a_merge_of_three_heads_carries_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let fork = Arc::clone(fx.main.head());
     let base = fx.main.wc_change().unwrap().commit_id;
@@ -2190,7 +2452,14 @@ async fn a_merge_of_three_heads_carries() {
 // ancestors. Only Reef moved this workspace's commit.
 #[tokio::test]
 async fn a_criss_cross_merge_carries() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_criss_cross_merge_carries_on(backend).await;
+    }
+}
+
+async fn a_criss_cross_merge_carries_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let fork = Arc::clone(fx.main.head());
     let base = fx.main.wc_change().unwrap().commit_id;
@@ -2224,11 +2493,18 @@ async fn a_criss_cross_merge_carries() {
 // when the merge itself moved it.
 #[tokio::test]
 async fn a_merge_of_many_heads_keeps_arm_four() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_merge_of_many_heads_keeps_arm_four_on(backend).await;
+    }
+}
+
+async fn a_merge_of_many_heads_keeps_arm_four_on(backend: TestBackend) {
     // (a) three heads: Reef's write, a bookmark, and another client's
     // rewrite. jj keeps the commit of the head it merges into, so each
     // order is tried: Reef's commit kept, and the other client's.
     for reefs_first in [true, false] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
         let fork = Arc::clone(fx.main.head());
         let base = fx.main.wc_change().unwrap().commit_id;
@@ -2249,7 +2525,7 @@ async fn a_merge_of_many_heads_keeps_arm_four() {
     }
 
     // (b) a criss-cross of Reef's write and another client's rewrite.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let fork = Arc::clone(fx.main.head());
     let base = fx.main.wc_change().unwrap().commit_id;
@@ -2268,7 +2544,7 @@ async fn a_merge_of_many_heads_keeps_arm_four() {
     // another client described x's commit meanwhile, so the merge rebased
     // y's commit again. Neither head has the commit the merge has.
     let x_id = "00000000000000aa";
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx
@@ -2353,7 +2629,14 @@ async fn assert_keeps(fx: &Fixture, y: &mut Repo, y_root: &Path, expected: &Comm
 // from its last snapshot: checking it out would take two.txt off disk.
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rewrite() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_keeps_its_snapshot_over_an_older_rewrite_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rewrite_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("one.txt", "one\n")]).await;
     let stale = Arc::clone(fx.main.head());
     write(&y_root, "two.txt", "two\n");
@@ -2378,7 +2661,14 @@ async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rewrite() {
 // the move is not Reef's.
 #[tokio::test]
 async fn a_clean_workspace_follows_a_clients_rewrite_of_its_snapshot() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_a_clients_rewrite_of_its_snapshot_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_a_clients_rewrite_of_its_snapshot_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("one.txt", "one\n")]).await;
     let emptied = concurrent_rewrite(fx.main.head(), &c).await;
     fx.main.set_head(emptied);
@@ -2408,10 +2698,11 @@ async fn a_clean_workspace_follows_a_clients_rewrite_of_its_snapshot() {
 /// on. `main` is left at the merge of the operation heads, Reef's and the
 /// clients', rotated left by `order` and each merged into the first.
 async fn below_rewritten_beside_a_snapshot(
+    backend: TestBackend,
     order: usize,
     base_described: bool,
 ) -> (Fixture, Repo, PathBuf, CommitIdHex) {
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx
         .create("reef-00000000000000aa", StartPoint::NewOn(base.clone()))
@@ -2457,7 +2748,14 @@ async fn below_rewritten_beside_a_snapshot(
 // below.
 #[tokio::test]
 async fn a_clean_workspace_follows_a_merge_that_rebased_its_snapshot() {
-    let (fx, mut y, y_root, c2) = below_rewritten_beside_a_snapshot(0, false).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_a_merge_that_rebased_its_snapshot_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_a_merge_that_rebased_its_snapshot_on(backend: TestBackend) {
+    let (fx, mut y, y_root, c2) = below_rewritten_beside_a_snapshot(backend, 0, false).await;
     assert_follows_the_rebase(&fx, &mut y, &y_root, &c2).await;
 }
 
@@ -2467,7 +2765,19 @@ async fn a_clean_workspace_follows_a_merge_that_rebased_its_snapshot() {
 // the merge wrote itself; the move is still from the snapshot.
 #[tokio::test]
 async fn a_clean_workspace_follows_a_merge_of_three_heads_that_rebased_its_snapshot_twice() {
-    let (fx, mut y, y_root, c2) = below_rewritten_beside_a_snapshot(0, true).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_a_merge_of_three_heads_that_rebased_its_snapshot_twice_on(
+            backend,
+        )
+        .await;
+    }
+}
+
+async fn a_clean_workspace_follows_a_merge_of_three_heads_that_rebased_its_snapshot_twice_on(
+    backend: TestBackend,
+) {
+    let (fx, mut y, y_root, c2) = below_rewritten_beside_a_snapshot(backend, 0, true).await;
     assert_follows_the_rebase(&fx, &mut y, &y_root, &c2).await;
 }
 
@@ -2499,7 +2809,14 @@ async fn assert_follows_the_rebase(fx: &Fixture, y: &mut Repo, y_root: &Path, c2
 // kept the client's rebase of the commit before two.txt.
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rebase() {
-    let (fx, mut y, y_root, c2) = below_rewritten_beside_a_snapshot(1, false).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_keeps_its_snapshot_over_an_older_rebase_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_keeps_its_snapshot_over_an_older_rebase_on(backend: TestBackend) {
+    let (fx, mut y, y_root, c2) = below_rewritten_beside_a_snapshot(backend, 1, false).await;
     assert_keeps(&fx, &mut y, &y_root, &c2).await;
 }
 
@@ -2542,7 +2859,14 @@ fn jj_undo_description(to: &ReadonlyRepo) -> String {
 // and it rewrote nothing: a clean `y` keeps two.txt and diverges.
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_a_jj_undo() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_keeps_its_snapshot_over_a_jj_undo_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_keeps_its_snapshot_over_a_jj_undo_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c, c2, before) = snapshotted_twice(&mut fx).await;
     restore_as_client(&mut fx, &before, &jj_undo_description(&before)).await;
     let now = reef_lib::jj::view_wc_commit(fx.main.head(), &format!("reef-{Y}")).unwrap();
@@ -2554,7 +2878,14 @@ async fn a_clean_workspace_keeps_its_snapshot_over_a_jj_undo() {
 // Issue #357: the same with `jj op restore` to the operation before C2.
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_op_restore() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_keeps_its_snapshot_over_an_op_restore_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_keeps_its_snapshot_over_an_op_restore_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, c2, before) = snapshotted_twice(&mut fx).await;
     let description = format!("restore to operation {}", before.op_id().hex());
     restore_as_client(&mut fx, &before, &description).await;
@@ -2566,7 +2897,14 @@ async fn a_clean_workspace_keeps_its_snapshot_over_an_op_restore() {
 // on a new commit made from nothing of C2's.
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_a_clients_abandon() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_keeps_its_snapshot_over_a_clients_abandon_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_keeps_its_snapshot_over_a_clients_abandon_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, c2, _) = snapshotted_twice(&mut fx).await;
     let id = CommitId::try_from_hex(c2.as_str()).unwrap();
     let head = Arc::clone(fx.main.head());
@@ -2586,7 +2924,14 @@ async fn a_clean_workspace_keeps_its_snapshot_over_a_clients_abandon() {
 // diverges with both files on disk.
 #[tokio::test]
 async fn a_busy_workspace_keeps_its_snapshot_over_a_jj_undo() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_busy_workspace_keeps_its_snapshot_over_a_jj_undo_on(backend).await;
+    }
+}
+
+async fn a_busy_workspace_keeps_its_snapshot_over_a_jj_undo_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, c2, before) = snapshotted_twice(&mut fx).await;
     write(&y_root, "three.txt", "three\n");
     restore_as_client(&mut fx, &before, &jj_undo_description(&before)).await;
@@ -2635,9 +2980,10 @@ async fn a_busy_workspace_keeps_its_snapshot_over_a_jj_undo() {
 /// the merge of the two heads: the client's merged into Reef's, or with
 /// `clients_first` Reef's into the client's.
 async fn undone_beside_a_stale_describe(
+    backend: TestBackend,
     clients_first: bool,
 ) -> (Fixture, Repo, PathBuf, CommitIdHex) {
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("one.txt", "one\n")]).await;
     let stale = Arc::clone(fx.main.head());
     write(&y_root, "two.txt", "two\n");
@@ -2671,8 +3017,17 @@ async fn reefs_undo(fx: &mut Fixture, op: &reef_lib::jj::OperationIdHex) {
 // clean `y` keeps two.txt.
 #[tokio::test]
 async fn a_stale_describe_beside_an_undo_keeps_the_snapshot_in_either_merge_order() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_stale_describe_beside_an_undo_keeps_the_snapshot_in_either_merge_order_on(backend).await;
+    }
+}
+
+async fn a_stale_describe_beside_an_undo_keeps_the_snapshot_in_either_merge_order_on(
+    backend: TestBackend,
+) {
     for clients_first in [false, true] {
-        let (fx, mut y, y_root, c2) = undone_beside_a_stale_describe(clients_first).await;
+        let (fx, mut y, y_root, c2) = undone_beside_a_stale_describe(backend, clients_first).await;
         assert_keeps(&fx, &mut y, &y_root, &c2).await;
     }
 }
@@ -2681,7 +3036,14 @@ async fn a_stale_describe_beside_an_undo_keeps_the_snapshot_in_either_merge_orde
 // Reef to leave C2.
 #[tokio::test]
 async fn a_clean_workspace_follows_reefs_undo_of_its_snapshot() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_reefs_undo_of_its_snapshot_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_reefs_undo_of_its_snapshot_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("one.txt", "one\n")]).await;
     write(&y_root, "two.txt", "two\n");
     y.set_head(Arc::clone(fx.main.head()));
@@ -2724,8 +3086,15 @@ async fn assert_follows(fx: &Fixture, y: &mut Repo, last: &CommitIdHex) {
 // both in its history, so the rewrite counts whichever head comes first.
 #[tokio::test]
 async fn a_clean_workspace_follows_a_rewrite_on_either_side_of_a_merge() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_a_rewrite_on_either_side_of_a_merge_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_a_rewrite_on_either_side_of_a_merge_on(backend: TestBackend) {
     for rewrite_first in [true, false] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, _, c2, _) = snapshotted_twice(&mut fx).await;
         let at = Arc::clone(fx.main.head());
         let emptied = concurrent_rewrite(&at, &c2).await;
@@ -2749,8 +3118,17 @@ async fn a_clean_workspace_follows_a_rewrite_on_either_side_of_a_merge() {
 // commit only the fork's set holds, so it counts in either merge order.
 #[tokio::test]
 async fn a_clean_workspace_follows_a_rewrite_after_a_fork_since_its_snapshot() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_a_rewrite_after_a_fork_since_its_snapshot_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_a_rewrite_after_a_fork_since_its_snapshot_on(
+    backend: TestBackend,
+) {
     for rewrite_first in [true, false] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, _, c2, _) = snapshotted_twice(&mut fx).await;
         let described = concurrent_describe(fx.main.head(), &c2).await;
         let c2_described = reef_lib::jj::view_wc_commit(&described, &format!("reef-{Y}")).unwrap();
@@ -2774,7 +3152,14 @@ async fn a_clean_workspace_follows_a_rewrite_after_a_fork_since_its_snapshot() {
 // rewritten. A clean `y` keeps two.txt.
 #[tokio::test]
 async fn a_clean_workspace_keeps_its_snapshot_over_an_op_revert() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_keeps_its_snapshot_over_an_op_revert_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_keeps_its_snapshot_over_an_op_revert_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c, c2, before) = snapshotted_twice(&mut fx).await;
     let snapshot = Arc::clone(fx.main.head());
     let mut tx = snapshot.start_transaction();
@@ -2792,7 +3177,14 @@ async fn a_clean_workspace_keeps_its_snapshot_over_an_op_revert() {
 // Its abandon of `y`'s last snapshot puts `y` on a new empty commit.
 #[tokio::test]
 async fn a_clean_workspace_follows_reefs_abandon_of_its_snapshot() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_reefs_abandon_of_its_snapshot_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_reefs_abandon_of_its_snapshot_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, c2, _) = snapshotted_twice(&mut fx).await;
     let meta = OpMeta::new(OpKind::Abandon, format!("reef: abandon commit {c2}"));
     fx.main.abandon_commit(&c2, &meta).await.unwrap();
@@ -2808,7 +3200,14 @@ async fn a_clean_workspace_follows_reefs_abandon_of_its_snapshot() {
 // `y`'s place.
 #[tokio::test]
 async fn a_clean_workspace_follows_reefs_move_off_its_snapshot() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_reefs_move_off_its_snapshot_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_reefs_move_off_its_snapshot_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, c2, _) = snapshotted_twice(&mut fx).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let meta = OpMeta::new(OpKind::MoveWorkspace, format!("reef: move workspace {Y}")).workspace(Y);
@@ -2829,7 +3228,14 @@ async fn a_clean_workspace_follows_reefs_move_off_its_snapshot() {
 // snapshot.
 #[tokio::test]
 async fn a_clean_workspace_follows_a_landing_of_its_snapshot() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_a_landing_of_its_snapshot_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_a_landing_of_its_snapshot_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let (mut x, x_root, _) = fx
         .create("reef-00000000000000aa", StartPoint::NewOn(base))
@@ -2878,14 +3284,14 @@ fn settings_at(stamp: &str) -> UserSettings {
 
 /// Another jj client with `settings`, loaded at the head of `main/`.
 async fn other_client(fx: &Fixture, settings: &UserSettings) -> Arc<ReadonlyRepo> {
-    let factories = (
-        default_backend_factories(),
-        default_working_copy_factories(),
-    );
     let workspace = default_workspace_loader_factory()
         .create(fx.main.workspace_root())
         .unwrap()
-        .load(settings, &factories.0, &factories.1)
+        .load(
+            settings,
+            &store_factories(Arc::new(NoSources)),
+            &default_working_copy_factories(),
+        )
         .unwrap();
     workspace.repo_loader().load_at_head(None).await.unwrap()
 }
@@ -2949,7 +3355,14 @@ const PAST_THE_LIMIT: usize = 1100;
 // one of those since the snapshot: the ones before count for nothing.
 #[tokio::test]
 async fn a_client_that_loaded_the_head_long_before_carries() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_client_that_loaded_the_head_long_before_carries_on(backend).await;
+    }
+}
+
+async fn a_client_that_loaded_the_head_long_before_carries_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let stale = Arc::clone(fx.main.head());
     operations_on(&mut fx, &stale, PAST_THE_LIMIT).await;
@@ -2962,7 +3375,14 @@ async fn a_client_that_loaded_the_head_long_before_carries() {
 // walk judges takes ADR 0018's fourth arm.
 #[tokio::test]
 async fn a_move_further_back_than_the_limit_diverges() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_move_further_back_than_the_limit_diverges_on(backend).await;
+    }
+}
+
+async fn a_move_further_back_than_the_limit_diverges_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     write_on(&mut fx, &c, &[content("api.txt", "api\n")]).await;
     let written = Arc::clone(fx.main.head());
@@ -2978,7 +3398,14 @@ async fn a_move_further_back_than_the_limit_diverges() {
 // snapshot all the same, so `y` checks it out.
 #[tokio::test]
 async fn a_clean_workspace_follows_a_rewrite_past_the_carry_limit() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clean_workspace_follows_a_rewrite_past_the_carry_limit_on(backend).await;
+    }
+}
+
+async fn a_clean_workspace_follows_a_rewrite_past_the_carry_limit_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("one.txt", "one\n")]).await;
     let emptied = concurrent_rewrite(fx.main.head(), &c).await;
     fx.main.set_head(emptied);
@@ -3006,6 +3433,13 @@ async fn a_clean_workspace_follows_a_rewrite_past_the_carry_limit() {
 // own clock is wrong.
 #[tokio::test]
 async fn a_wrong_clock_changes_no_carry() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_wrong_clock_changes_no_carry_on(backend).await;
+    }
+}
+
+async fn a_wrong_clock_changes_no_carry_on(backend: TestBackend) {
     let (ahead, behind) = ("2030-01-01T00:00:00+00:00", "2001-01-01T00:00:00+00:00");
     for (loaded_at, stale) in [
         (Some(ahead), None),
@@ -3014,7 +3448,7 @@ async fn a_wrong_clock_changes_no_carry() {
         (None, Some(behind)),
         (Some(ahead), Some(behind)),
     ] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, _) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
         let base = fx.main.wc_change().unwrap().commit_id;
         if let Some(stamp) = loaded_at {
@@ -3038,7 +3472,14 @@ async fn a_wrong_clock_changes_no_carry() {
 // stamped ahead, which is read first, and one at the operation before it.
 #[tokio::test]
 async fn two_stale_clients_below_a_wrong_clock_carry() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        two_stale_clients_below_a_wrong_clock_carry_on(backend).await;
+    }
+}
+
+async fn two_stale_clients_below_a_wrong_clock_carry_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let base = fx.main.wc_change().unwrap().commit_id;
     let below = Arc::clone(fx.main.head());
@@ -3084,7 +3525,14 @@ async fn operations_stamped_ahead(fx: &mut Fixture, count: usize, ahead_ms: i64)
 // same as with a right clock.
 #[tokio::test]
 async fn a_stretch_stamped_ahead_below_a_stale_client_carries() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_stretch_stamped_ahead_below_a_stale_client_carries_on(backend).await;
+    }
+}
+
+async fn a_stretch_stamped_ahead_below_a_stale_client_carries_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     operations_stamped_ahead(&mut fx, 4200, 3_600_000).await;
     let stale = Arc::clone(fx.main.head());
@@ -3098,8 +3546,16 @@ async fn a_stretch_stamped_ahead_below_a_stale_client_carries() {
 // that jj orders them by id. Each round has other ids.
 #[tokio::test]
 async fn operations_in_one_millisecond_carry() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        operations_in_one_millisecond_carry_on(backend).await;
+    }
+}
+
+async fn operations_in_one_millisecond_carry_on(backend: TestBackend) {
     for _ in 0..20 {
-        let mut fx = Fixture::with_settings(&settings_at("2026-01-01T00:00:00+00:00")).await;
+        let mut fx =
+            Fixture::with_settings(backend, &settings_at("2026-01-01T00:00:00+00:00")).await;
         let (mut y, y_root, _) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
         let base = fx.main.wc_change().unwrap().commit_id;
         concurrent_bookmark(fx.main.head(), "first", &base).await;
@@ -3116,7 +3572,14 @@ async fn operations_in_one_millisecond_carry() {
 // back in between, so the first write is stamped after the second.
 #[tokio::test]
 async fn a_clock_set_back_between_two_writes_changes_no_carry() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_clock_set_back_between_two_writes_changes_no_carry_on(backend).await;
+    }
+}
+
+async fn a_clock_set_back_between_two_writes_changes_no_carry_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let ahead = settings_at("2030-01-01T00:00:00+00:00");
     let mut early = Repo::open(fx.main.workspace_root(), &ahead).await.unwrap();
@@ -3146,6 +3609,13 @@ async fn a_clock_set_back_between_two_writes_changes_no_carry() {
 // millisecond.
 #[tokio::test]
 async fn a_wrong_clock_keeps_arm_four() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_wrong_clock_keeps_arm_four_on(backend).await;
+    }
+}
+
+async fn a_wrong_clock_keeps_arm_four_on(backend: TestBackend) {
     let now = settings();
     let stamps = [
         (&now, Some("2030-01-01T00:00:00+00:00")),
@@ -3154,7 +3624,7 @@ async fn a_wrong_clock_keeps_arm_four() {
     let one_millisecond = settings_at("2026-01-01T00:00:00+00:00");
     let ties = std::iter::repeat_n((&one_millisecond, None), 8);
     for (daemons, others) in stamps.into_iter().chain(ties) {
-        let mut fx = Fixture::with_settings(daemons).await;
+        let mut fx = Fixture::with_settings(backend, daemons).await;
         let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
         let other = match others {
             Some(stamp) => other_client(&fx, &settings_at(stamp)).await,
@@ -3174,8 +3644,15 @@ async fn a_wrong_clock_keeps_arm_four() {
 // operation, also when the first merge conflicted.
 #[tokio::test]
 async fn carry_is_idempotent() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        carry_is_idempotent_on(backend).await;
+    }
+}
+
+async fn carry_is_idempotent_on(backend: TestBackend) {
     for conflict in [false, true] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, c) =
             busy_workspace(&mut fx, &[("a.txt", "one\n"), ("b.txt", "b\n")]).await;
         let change = y.wc_change().unwrap().change_id;
@@ -3269,7 +3746,14 @@ async fn carry_is_idempotent() {
 // the scan took keeps the new edit, as a conflict with the write.
 #[tokio::test]
 async fn carry_does_not_overwrite_an_edit_after_the_scan() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        carry_does_not_overwrite_an_edit_after_the_scan_on(backend).await;
+    }
+}
+
+async fn carry_does_not_overwrite_an_edit_after_the_scan_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, c) = busy_workspace(&mut fx, &[("a.txt", "a\n")]).await;
     let c2 = write_on(&mut fx, &c, &[content("a.txt", "api a\n")]).await;
     write(&y_root, "late.txt", "late\n");
@@ -3339,7 +3823,14 @@ async fn carry_does_not_overwrite_an_edit_after_the_scan() {
 // commit's parents.
 #[tokio::test]
 async fn forgotten_workspace_is_recovered() {
-    let (mut fx, mut x, x_root, mut y, _) = two_on_one_change().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        forgotten_workspace_is_recovered_on(backend).await;
+    }
+}
+
+async fn forgotten_workspace_is_recovered_on(backend: TestBackend) {
+    let (mut fx, mut x, x_root, mut y, _) = two_on_one_change(backend).await;
     let before = x.wc_change().unwrap();
     let parents = fx.main.commit_parents(&before.commit_id).await.unwrap();
     fx.main
@@ -3390,7 +3881,14 @@ async fn forgotten_workspace_is_recovered() {
 // commit's parents.
 #[tokio::test]
 async fn workspaces_on_commit_wc_change_and_parents() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        workspaces_on_commit_wc_change_and_parents_on(backend).await;
+    }
+}
+
+async fn workspaces_on_commit_wc_change_and_parents_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (edit, _, _) = fx.create("reef-x", StartPoint::Edit(commit.clone())).await;
     let (new, _, _) = fx.create("reef-y", StartPoint::NewOn(commit.clone())).await;
     assert_eq!(
@@ -3423,7 +3921,14 @@ async fn workspaces_on_commit_wc_change_and_parents() {
 // its own working copy, writes only the files that differ.
 #[tokio::test]
 async fn move_pointer_then_check_out_tree() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        move_pointer_then_check_out_tree_on(backend).await;
+    }
+}
+
+async fn move_pointer_then_check_out_tree_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (mut ws, root, _) = fx.create("reef-x", StartPoint::NewOn(commit.clone())).await;
     write(&root, "a.txt", "a\n");
     write(&root, "dir/b.txt", "b\n");
@@ -3481,7 +3986,14 @@ async fn move_pointer_then_check_out_tree() {
 
 #[tokio::test]
 async fn move_pointer_edits_abandons_and_refuses() {
-    let (mut fx, commit) = Fixture::with_files().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        move_pointer_edits_abandons_and_refuses_on(backend).await;
+    }
+}
+
+async fn move_pointer_edits_abandons_and_refuses_on(backend: TestBackend) {
+    let (mut fx, commit) = Fixture::with_files(backend).await;
     let (ws, _, _) = fx.create("reef-x", StartPoint::NewOn(commit.clone())).await;
     let empty = wc_commit_id(&ws);
     let before = fx.main.op_id();
@@ -3580,7 +4092,7 @@ fn git_available() -> bool {
 // internal-git one is not colocated.
 #[tokio::test]
 async fn colocated_repository_imports_git_branches() {
-    let (internal, _) = Fixture::with_files().await;
+    let (internal, _) = Fixture::with_files(TestBackend::Git).await;
     assert!(!internal.main.is_colocated());
     if !git_available() {
         eprintln!("skipped: no git on PATH");
@@ -3916,8 +4428,17 @@ async fn point_submodule(
 // state is not saved, and the edit stays on disk.
 #[tokio::test]
 async fn a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_scan() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_scan_on(backend).await;
+    }
+}
+
+async fn a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_scan_on(
+    backend: TestBackend,
+) {
     for path in ["d.txt", "a.txt"] {
-        let mut fx = Fixture::new().await;
+        let mut fx = Fixture::new(backend).await;
         let (mut y, y_root, _, unsaved) =
             unsaved_conflicted_carry_with(&mut fx, &[("d.txt", "d\n")]).await;
         let written = write_on(&mut fx, &unsaved.commit_id, &[content("d.txt", "d2\n")]).await;
@@ -3956,7 +4477,14 @@ async fn a_check_out_after_a_later_write_does_not_overwrite_an_edit_after_the_sc
 // the check-out writes, and cannot make the snapshot fail.
 #[tokio::test]
 async fn a_check_out_after_a_later_write_keeps_a_moved_submodule() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_check_out_after_a_later_write_keeps_a_moved_submodule_on(backend).await;
+    }
+}
+
+async fn a_check_out_after_a_later_write_keeps_a_moved_submodule_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let files: Vec<_> = [("a.txt", "one\n"), ("d.txt", "d\n")].into_iter().collect();
     let (mut y, y_root, c) = busy_workspace(&mut fx, &files).await;
     let root = Arc::clone(fx.main.head()).store().root_commit_id().clone();
@@ -3995,7 +4523,14 @@ async fn a_check_out_after_a_later_write_keeps_a_moved_submodule() {
 // resolution, instead of reading the markers as text and nesting a conflict.
 #[tokio::test]
 async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_unfinished_carry_after_a_read_back_takes_a_writes_resolution_on(backend).await;
+    }
+}
+
+async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, first) = unsaved_conflicted_carry(&mut fx).await;
     write_on(&mut fx, &first.commit_id, &[content("c.txt", "c\n")]).await;
     write(&y_root, "b.txt", "b\n");
@@ -4066,7 +4601,16 @@ async fn an_unfinished_carry_after_a_read_back_takes_a_writes_resolution() {
 // resolution instead of nesting a conflict.
 #[tokio::test]
 async fn an_onto_moved_read_back_plan_keeps_the_scanned_tree_for_unfinished() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_onto_moved_read_back_plan_keeps_the_scanned_tree_for_unfinished_on(backend).await;
+    }
+}
+
+async fn an_onto_moved_read_back_plan_keeps_the_scanned_tree_for_unfinished_on(
+    backend: TestBackend,
+) {
+    let mut fx = Fixture::new(backend).await;
     let (mut y, y_root, _, first) = unsaved_conflicted_carry(&mut fx).await;
     write(&y_root, "b.txt", "b\n");
     y.set_head(Arc::clone(fx.main.head()));

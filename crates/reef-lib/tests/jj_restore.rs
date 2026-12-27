@@ -16,6 +16,9 @@ use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::{CreateWorkspaceError, RecreateWorkingCopyError, Repo, StartPoint};
 use reef_lib::jj::{OpKind, OpMeta};
 
+mod common;
+use common::TestBackend;
+
 fn settings() -> UserSettings {
     user_settings(&Identity {
         name: "Reef Test".into(),
@@ -55,10 +58,10 @@ fn copy_repo(from: &Path, to: &Path) {
 }
 
 /// A repository at `main/` with two files snapshotted.
-async fn repo_with_files(dir: &Path) -> Repo {
+async fn repo_with_files(dir: &Path, backend: TestBackend) -> Repo {
     let root = dir.join("main");
     std::fs::create_dir(&root).unwrap();
-    let mut repo = Repo::init_internal_git(&root, &settings()).await.unwrap();
+    let mut repo = backend.init(&root, &settings()).await.unwrap();
     write(&root, "a.txt", "a\n");
     write(&root, "dir/b.txt", "b\n");
     assert!(repo.snapshot("snapshot").await.unwrap().changed);
@@ -67,8 +70,15 @@ async fn repo_with_files(dir: &Path) -> Repo {
 
 #[tokio::test]
 async fn default_working_copy_is_recreated_at_a_new_root() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        default_working_copy_is_recreated_at_a_new_root_on(backend).await;
+    }
+}
+
+async fn default_working_copy_is_recreated_at_a_new_root_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    let main = repo_with_files(dir.path()).await;
+    let main = repo_with_files(dir.path(), backend).await;
     let wc = main.wc_change().unwrap();
     let other = dir.path().join("other");
     copy_repo(main.repo_path(), &other.join(".jj/repo"));
@@ -108,8 +118,15 @@ async fn default_working_copy_is_recreated_at_a_new_root() {
 
 #[tokio::test]
 async fn a_workspace_whose_state_is_gone_gets_a_new_working_copy() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_workspace_whose_state_is_gone_gets_a_new_working_copy_on(backend).await;
+    }
+}
+
+async fn a_workspace_whose_state_is_gone_gets_a_new_working_copy_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    let mut main = repo_with_files(dir.path()).await;
+    let mut main = repo_with_files(dir.path(), backend).await;
     let base = main.wc_change().unwrap().commit_id;
     let (root, state) = (dir.path().join("ws"), dir.path().join("wc"));
     std::fs::create_dir(&root).unwrap();

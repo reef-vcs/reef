@@ -28,6 +28,9 @@ watchman = ["jj-lib/watchman", "dep:watchman_client"]
 
 [dependencies]
 reef-error.workspace = true      # `reef_lib::error` (R2.05)
+reef-objects = { workspace = true, features = ["git"] }  # `ReefBackend` over the object format (R4.03)
+reef-pack.workspace = true       # the local object cache behind `ReefBackend` (R4.03)
+async-trait.workspace = true     # jj-lib's `Backend` trait macro (R4.03)
 jj-lib.workspace = true
 watchman_client = { workspace = true, optional = true }
 gix.workspace = true
@@ -50,6 +53,7 @@ libc.workspace = true            # fcntl(F_GETPATH): a reported path's spelling 
 
 [dev-dependencies]
 reef-testing.workspace = true
+rusqlite.workspace = true         # the dropped `file_sizes` row test in tests/reef_backend.rs
 tokio.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true

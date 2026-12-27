@@ -3,6 +3,7 @@
 
 #![allow(
     clippy::expect_used,
+    clippy::unwrap_used,
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
@@ -28,6 +29,9 @@ use reef_lib::jj::undo::{UNDO_OP_DESC_PREFIX, UndoError};
 use reef_lib::jj::{IgnoreSources, InitError, OpenError, Repo, StartPoint, commit_snapshot};
 use reef_lib::jj::{OpKind, OpMeta};
 
+mod common;
+use common::TestBackend;
+
 const MIB: usize = 1 << 20;
 
 fn settings() -> UserSettings {
@@ -47,6 +51,17 @@ async fn init_internal_git(root: &Path) {
     )
     .await
     .expect("init internal git repo");
+}
+
+async fn init_repo(backend: TestBackend, root: &Path) {
+    match backend {
+        TestBackend::Git => init_internal_git(root).await,
+        TestBackend::Reef => {
+            Repo::init_reef(root, &settings())
+                .await
+                .expect("init reef repo");
+        }
+    }
 }
 
 async fn init_colocated_git(root: &Path) {
@@ -101,6 +116,12 @@ async fn open_internal_git_repo() {
     assert_eq!(heads[0].description, "");
     assert!(repo.repo_path().ends_with(".jj/repo"));
     assert!(!dir.path().join(".git").exists());
+    assert_eq!(
+        repo.backend_kind(),
+        reef_lib::jj::BackendKind::Git,
+        "an internal git repository is the git backend"
+    );
+    assert!(repo.reef_cache().is_none());
 }
 
 #[tokio::test]
@@ -210,8 +231,15 @@ async fn init_in_git_repo_refuses_non_git_dirs() {
 
 #[tokio::test]
 async fn open_from_subdirectory() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        open_from_subdirectory_on(backend).await;
+    }
+}
+
+async fn open_from_subdirectory_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let sub = dir.path().join("sub").join("dir");
     std::fs::create_dir_all(&sub).unwrap();
 
@@ -224,8 +252,15 @@ async fn open_from_subdirectory() {
 
 #[tokio::test]
 async fn open_relative_path() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        open_relative_path_on(backend).await;
+    }
+}
+
+async fn open_relative_path_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let sub = dir.path().join("sub");
     std::fs::create_dir_all(&sub).unwrap();
     // A path relative to the test's current directory, without changing it
@@ -271,8 +306,15 @@ async fn open_non_repo_fails() {
 
 #[tokio::test]
 async fn snapshot_records_new_file() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        snapshot_records_new_file_on(backend).await;
+    }
+}
+
+async fn snapshot_records_new_file_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
     write(dir.path(), "a.txt", "hello\n");
 
@@ -300,6 +342,13 @@ async fn snapshot_records_new_file() {
 /// otherwise.
 #[tokio::test]
 async fn snapshot_records_operation_host_and_user_from_spec() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        snapshot_records_operation_host_and_user_from_spec_on(backend).await;
+    }
+}
+
+async fn snapshot_records_operation_host_and_user_from_spec_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity {
         name: "Reef".into(),
@@ -314,9 +363,7 @@ async fn snapshot_records_operation_host_and_user_from_spec() {
         git_executable: "git",
     })
     .unwrap();
-    let mut repo = Repo::init_internal_git(dir.path(), &settings)
-        .await
-        .unwrap();
+    let mut repo = backend.init(dir.path(), &settings).await.unwrap();
     write(dir.path(), "a.txt", "hello\n");
     let outcome = repo.snapshot("test").await.unwrap();
     let head = &repo.op_log(1).await.unwrap()[0];
@@ -333,8 +380,15 @@ async fn snapshot_records_operation_host_and_user_from_spec() {
 
 #[tokio::test]
 async fn snapshot_respects_gitignore() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        snapshot_respects_gitignore_on(backend).await;
+    }
+}
+
+async fn snapshot_respects_gitignore_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
     write(dir.path(), ".gitignore", "ignored/\n");
     write(dir.path(), "ignored/secret.txt", "no\n");
@@ -352,8 +406,15 @@ async fn snapshot_respects_gitignore() {
 
 #[tokio::test]
 async fn snapshot_reports_large_file_as_untracked() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        snapshot_reports_large_file_as_untracked_on(backend).await;
+    }
+}
+
+async fn snapshot_reports_large_file_as_untracked_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
 
     write(dir.path(), "big.bin", vec![b'x'; 2 * MIB]);
@@ -390,8 +451,15 @@ async fn snapshot_reports_large_file_as_untracked() {
 
 #[tokio::test]
 async fn op_log_walks_parents_newest_first() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        op_log_walks_parents_newest_first_on(backend).await;
+    }
+}
+
+async fn op_log_walks_parents_newest_first_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
     let mut snapshot_ops = Vec::new();
     for i in 0..3 {
@@ -413,8 +481,15 @@ async fn op_log_walks_parents_newest_first() {
 
 #[tokio::test]
 async fn undo_restores_previous_view_and_disk() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        undo_restores_previous_view_and_disk_on(backend).await;
+    }
+}
+
+async fn undo_restores_previous_view_and_disk_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
     let before = repo.op_id();
     write(dir.path(), "a.txt", "hello\n");
@@ -441,8 +516,15 @@ async fn undo_restores_previous_view_and_disk() {
 
 #[tokio::test]
 async fn undo_snapshots_unsaved_edits_first() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        undo_snapshots_unsaved_edits_first_on(backend).await;
+    }
+}
+
+async fn undo_snapshots_unsaved_edits_first_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
     write(dir.path(), "a.txt", "v1\n");
     let first = repo.snapshot("test").await.unwrap();
@@ -466,8 +548,15 @@ async fn undo_snapshots_unsaved_edits_first() {
 
 #[tokio::test]
 async fn undo_refuses_to_remove_the_workspace() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        undo_refuses_to_remove_the_workspace_on(backend).await;
+    }
+}
+
+async fn undo_refuses_to_remove_the_workspace_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
     let before = repo.op_id();
 
@@ -480,8 +569,15 @@ async fn undo_refuses_to_remove_the_workspace() {
 
 #[tokio::test]
 async fn stale_working_copy_detected() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        stale_working_copy_detected_on(backend).await;
+    }
+}
+
+async fn stale_working_copy_detected_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut first = open(dir.path()).await;
     let mut second = open(dir.path()).await;
     write(dir.path(), "a.txt", "hello\n");
@@ -512,8 +608,15 @@ async fn stale_working_copy_detected() {
 // head merges them.
 #[tokio::test]
 async fn sibling_operation_is_reported() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        sibling_operation_is_reported_on(backend).await;
+    }
+}
+
+async fn sibling_operation_is_reported_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut first = open(dir.path()).await;
     let mut second = open(dir.path()).await;
     write(dir.path(), "a.txt", "hello\n");
@@ -577,8 +680,15 @@ async fn sibling_operation_is_reported() {
 // snapshot by adopting the commit, not by diverging from it.
 #[tokio::test]
 async fn unsaved_state_after_commit_adopts() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        unsaved_state_after_commit_adopts_on(backend).await;
+    }
+}
+
+async fn unsaved_state_after_commit_adopts_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
-    init_internal_git(dir.path()).await;
+    init_repo(backend, dir.path()).await;
     let mut repo = open(dir.path()).await;
     write(dir.path(), "a.txt", "hello\n");
     let head = Arc::clone(repo.head());
@@ -752,4 +862,134 @@ async fn timing_report() {
     for (step, time) in rows {
         println!("| {step} | {:.1} ms |", time.as_secs_f64() * 1000.0);
     }
+}
+
+// ADR 0128 decision 7: a signed commit carries the signature over the prefix
+// and reads back with the same `secure_sig` on both backends.
+#[tokio::test]
+async fn signed_commit_round_trips() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        signed_commit_round_trips_on(backend).await;
+    }
+}
+
+async fn signed_commit_round_trips_on(backend: TestBackend) {
+    use jj_lib::backend::{
+        ChangeId, Commit as BackendCommit, MillisSinceEpoch, Signature, Timestamp,
+    };
+    use jj_lib::merge::Merge;
+    use jj_lib::repo::Repo as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = backend.init(dir.path(), &settings()).await.unwrap();
+    let store = Arc::clone(repo.head().store());
+    let signature = |name: &str, millis: i64| Signature {
+        name: name.into(),
+        email: format!("{name}@example.com"),
+        timestamp: Timestamp {
+            timestamp: MillisSinceEpoch(millis),
+            tz_offset: 60,
+        },
+    };
+    let input = BackendCommit {
+        parents: vec![store.root_commit_id().clone()],
+        predecessors: vec![],
+        root_tree: Merge::resolved(store.empty_tree_id().clone()),
+        conflict_labels: Merge::resolved(String::new()),
+        change_id: ChangeId::new(vec![7; store.change_id_length()]),
+        description: "signed".into(),
+        author: signature("Author", 1_700_000_000_123),
+        committer: signature("Committer", 1_700_000_000_456),
+        secure_sig: None,
+    };
+    let signature_bytes = b"reef test signature".to_vec();
+    let mut signed_prefix = None;
+    let mut sign = |data: &[u8]| -> jj_lib::signing::SignResult<Vec<u8>> {
+        signed_prefix = Some(data.to_vec());
+        Ok(signature_bytes.clone())
+    };
+    let written = store
+        .write_commit(input.clone(), Some(&mut sign))
+        .await
+        .unwrap();
+    let secure = written
+        .store_commit()
+        .secure_sig
+        .clone()
+        .expect("a secure signature");
+    assert_eq!(secure.sig, signature_bytes);
+    assert_eq!(Some(&secure.data), signed_prefix.as_ref());
+    let mut unsigned = written.store_commit().as_ref().clone();
+    unsigned.secure_sig = None;
+    if backend == TestBackend::Git {
+        // The git backend truncates its committer time to seconds.
+        unsigned.committer.timestamp = input.committer.timestamp;
+    }
+    assert_eq!(unsigned, input, "signing changes only secure_sig");
+    // A fresh repository decodes the commit through the backend instead of
+    // returning the store's cached copy from write_commit.
+    let reopened = Repo::open(dir.path(), &settings()).await.unwrap();
+    let read = reopened
+        .head()
+        .store()
+        .get_commit_async(written.id())
+        .await
+        .unwrap();
+    assert_eq!(read.store_commit().secure_sig.as_ref(), Some(&secure));
+}
+
+// N8, R4.03 PR 6: a Reef repository's store/type, store/reef layout and Repo
+// API (`backend_kind`, `reef_cache`) survive a reopen.
+#[tokio::test]
+async fn init_reef_creates_an_openable_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "existing.txt", "here before init\n");
+
+    let created = Repo::init_reef(dir.path(), &settings()).await.unwrap();
+    assert_fresh_op_log(&created.op_log(10).await.unwrap());
+    assert!(!dir.path().join(".git").exists());
+    let store_type = dir.path().join(".jj/repo/store/type");
+    assert_eq!(std::fs::read_to_string(&store_type).unwrap().trim(), "reef");
+    let reef_dir = dir.path().join(".jj/repo/store/reef");
+    assert_eq!(
+        std::fs::read_to_string(reef_dir.join("format")).unwrap(),
+        "1\n"
+    );
+    assert!(reef_dir.join("index.sqlite3").is_file());
+    assert!(reef_dir.join("packs").is_dir());
+    assert_eq!(created.backend_kind(), reef_lib::jj::BackendKind::Reef);
+    assert!(created.reef_cache().is_some());
+
+    let mut repo = open(dir.path()).await;
+    assert_eq!(repo.op_id(), created.op_id());
+    assert_eq!(repo.backend_kind(), reef_lib::jj::BackendKind::Reef);
+    assert!(repo.reef_cache().is_some());
+    assert_eq!(repo.changed_paths_in_wc().await.unwrap(), []);
+    assert!(repo.snapshot("test").await.unwrap().changed);
+    assert_eq!(
+        repo.changed_paths_in_wc().await.unwrap(),
+        [changed("existing.txt", ChangeKind::Added)]
+    );
+
+    let err = Repo::init_reef(dir.path(), &settings())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+}
+
+// N8, R4.03 PR 6: jj's Simple backend is not a Reef repository, so it fails to
+// load rather than being reported as `BackendKind::Git`.
+#[tokio::test]
+async fn simple_store_type_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::init_reef(dir.path(), &settings()).await.unwrap();
+    drop(repo);
+    std::fs::write(dir.path().join(".jj/repo/store/type"), "Simple").unwrap();
+    let err = Repo::open(dir.path(), &settings()).await.err().unwrap();
+    assert!(
+        format!("{err:?}").contains("Simple backend is not a supported Reef repository"),
+        "{err:?}"
+    );
 }

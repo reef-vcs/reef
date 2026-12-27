@@ -1,8 +1,8 @@
 //! Files without a working copy over jj-lib (R2.04, ADR 0032): reading a
 //! file and listing a directory at a commit, edits applied in order to an
 //! overlay, and recorded as a rewritten commit or a new change. Each test
-//! builds its repository with jj-lib transactions on an internal git store
-//! in its own temporary directory.
+//! builds its repository with jj-lib transactions in its own temporary
+//! directory, on both the internal git store and the Reef backend.
 
 #![allow(
     clippy::expect_used,
@@ -35,6 +35,9 @@ use reef_lib::jj::undo::{Landings, UndoError};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, Repo};
 use tempfile::TempDir;
 
+mod common;
+use common::TestBackend;
+
 const EMAIL: &str = "reef-test@example.com";
 
 struct Fixture {
@@ -43,7 +46,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(backend: TestBackend) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("main");
         std::fs::create_dir(&root).expect("create main");
@@ -52,9 +55,7 @@ impl Fixture {
             email: EMAIL.into(),
         })
         .expect("settings");
-        let repo = Repo::init_internal_git(&root, &settings)
-            .await
-            .expect("init repo");
+        let repo = backend.init(&root, &settings).await.expect("init repo");
         Self { _dir: dir, repo }
     }
 
@@ -307,7 +308,14 @@ async fn conflicted(fx: &mut Fixture) -> Commit {
 // 1
 #[tokio::test]
 async fn read_file_entries() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        read_file_entries_on(backend).await;
+    }
+}
+
+async fn read_file_entries_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let big: Vec<u8> = (0..3 * (1 << 20) + 17)
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
@@ -409,9 +417,16 @@ async fn read_file_entries() {
 
 // 2
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one fixture, every listing case")]
 async fn list_files() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        list_files_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every listing case")]
+async fn list_files_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let commit = new_commit(
         &mut tx,
@@ -538,9 +553,16 @@ async fn list_files() {
 
 // 4
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one fixture, every edit action")]
 async fn edits_apply_in_order() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        edits_apply_in_order_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every edit action")]
+async fn edits_apply_in_order_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(
         &mut tx,
@@ -822,7 +844,14 @@ async fn edits_apply_in_order() {
 // 5
 #[tokio::test]
 async fn edit_commit() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        edit_commit_on(backend).await;
+    }
+}
+
+async fn edit_commit_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("f", Entry::File(b"1\n2\n3\n"))]).await;
     let mid = new_commit(&mut tx, &[&base], &[("m", Entry::File(b"m\n"))]).await;
@@ -927,7 +956,14 @@ async fn edit_commit() {
 // 5, the executable bit of a conflict
 #[tokio::test]
 async fn content_over_a_conflict_keeps_jjs_bit() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        content_over_a_conflict_keeps_jjs_bit_on(backend).await;
+    }
+}
+
+async fn content_over_a_conflict_keeps_jjs_bit_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("x", Entry::Exec(b"base\n"))]).await;
     let modified = new_commit(&mut tx, &[&base], &[("x", Entry::Exec(b"modified\n"))]).await;
@@ -963,7 +999,14 @@ async fn content_over_a_conflict_keeps_jjs_bit() {
 // 6
 #[tokio::test]
 async fn new_change_on() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        new_change_on_on(backend).await;
+    }
+}
+
+async fn new_change_on_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let trunk = new_commit(&mut tx, &[], &[("f", Entry::File(b"f\n"))]).await;
     tx.repo_mut()
@@ -1013,7 +1056,14 @@ async fn new_change_on() {
 // 7
 #[tokio::test]
 async fn edits_respect_store_mounts() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        edits_respect_store_mounts_on(backend).await;
+    }
+}
+
+async fn edits_respect_store_mounts_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let spec = "[[store]]\nname = \"deps\"\nlockfile = \"package-lock.json\"\nmount = \"node_modules\"\nbuild = [\"npm\", \"ci\"]\n";
     let mut tx = fx.tx();
     let base = new_commit(
@@ -1069,7 +1119,14 @@ async fn edits_respect_store_mounts() {
 // 8
 #[tokio::test]
 async fn edits_are_undoable() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        edits_are_undoable_on(backend).await;
+    }
+}
+
+async fn edits_are_undoable_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let trunk = new_commit(&mut tx, &[], &[("f", Entry::File(b"f\n"))]).await;
     let change = new_commit(&mut tx, &[&trunk], &[("g", Entry::File(b"g\n"))]).await;
@@ -1155,9 +1212,16 @@ async fn edits_are_undoable() {
 // R2.14's tree reads: `walk_files`, `changed_files`, `tree_file` and
 // `read_file_id`.
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one fixture, every read")]
 async fn walk_and_changed_files() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        walk_and_changed_files_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture, every read")]
+async fn walk_and_changed_files_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let parent = new_commit(
         &mut tx,

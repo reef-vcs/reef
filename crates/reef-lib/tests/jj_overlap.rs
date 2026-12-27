@@ -26,6 +26,9 @@ use reef_lib::jj::overlap::{self, Commits, PathCache, Policy};
 use reef_lib::jj::revset::RevsetScope;
 use reef_lib::jj::settings::{Identity, user_settings};
 
+mod common;
+use common::TestBackend;
+
 const EMAIL: &str = "reef-test@example.com";
 
 /// A commit on `parent` writing each of `files` with `text`.
@@ -60,15 +63,20 @@ async fn write_files(tx: &mut Transaction, parent: &Commit, files: &[(&str, &str
 
 #[tokio::test]
 async fn cut_lists_and_a_cleared_cache_give_the_same_answer() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        cut_lists_and_a_cleared_cache_give_the_same_answer_on(backend).await;
+    }
+}
+
+async fn cut_lists_and_a_cleared_cache_give_the_same_answer_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
     let settings = user_settings(&Identity {
         name: "Reef Test".into(),
         email: EMAIL.into(),
     })
     .unwrap();
-    let mut repo = Repo::init_internal_git(dir.path(), &settings)
-        .await
-        .unwrap();
+    let mut repo = backend.init(dir.path(), &settings).await.unwrap();
     let mut tx = repo.head().start_transaction();
     let root = tx.repo().store().root_commit();
     let base = write(&mut tx, &root, &["base.txt"], "base\n").await;
@@ -162,16 +170,14 @@ struct Case {
     tip: Commit,
 }
 
-async fn case() -> Case {
+async fn case(backend: TestBackend) -> Case {
     let dir = tempfile::tempdir().unwrap();
     let settings = user_settings(&Identity {
         name: "Reef Test".into(),
         email: EMAIL.into(),
     })
     .unwrap();
-    let mut repo = Repo::init_internal_git(dir.path(), &settings)
-        .await
-        .unwrap();
+    let mut repo = backend.init(dir.path(), &settings).await.unwrap();
     let mut tx = repo.head().start_transaction();
     let root = tx.repo().store().root_commit();
     let base = write(&mut tx, &root, &["base.txt"], "base\n").await;
@@ -273,7 +279,14 @@ async fn tip_on(repo: &mut Repo, lower: &Commit) -> (Arc<ReadonlyRepo>, Commit) 
 
 #[tokio::test]
 async fn the_landed_cache_misses_when_the_mutable_set_changes() {
-    let mut case = case().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        the_landed_cache_misses_when_the_mutable_set_changes_on(backend).await;
+    }
+}
+
+async fn the_landed_cache_misses_when_the_mutable_set_changes_on(backend: TestBackend) {
+    let mut case = case(backend).await;
     let lower = case.lower.id().hex();
     let cache = PathCache::default();
     let first = find_ids(&case.head, case.dir.path(), &cache, &|| false).await;
@@ -286,7 +299,14 @@ async fn the_landed_cache_misses_when_the_mutable_set_changes() {
 
 #[tokio::test]
 async fn the_landed_cache_misses_when_trunk_moves() {
-    let mut case = case().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        the_landed_cache_misses_when_trunk_moves_on(backend).await;
+    }
+}
+
+async fn the_landed_cache_misses_when_trunk_moves_on(backend: TestBackend) {
+    let mut case = case(backend).await;
     let lower = case.lower.id().hex();
     let cache = PathCache::default();
     let first = find_ids(&case.head, case.dir.path(), &cache, &|| false).await;
@@ -299,8 +319,15 @@ async fn the_landed_cache_misses_when_trunk_moves() {
 
 #[tokio::test]
 async fn one_landed_cache_serves_two_repositories() {
-    let a = case().await;
-    let mut b = case().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        one_landed_cache_serves_two_repositories_on(backend).await;
+    }
+}
+
+async fn one_landed_cache_serves_two_repositories_on(backend: TestBackend) {
+    let a = case(backend).await;
+    let mut b = case(backend).await;
     let b_head = move_main_to(&mut b.repo, &b.base).await;
     let a_lower = a.lower.id().hex();
     let b_lower = b.lower.id().hex();
@@ -315,7 +342,14 @@ async fn one_landed_cache_serves_two_repositories() {
 
 #[tokio::test]
 async fn the_landed_cache_is_bounded_across_operations() {
-    let mut case = case().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        the_landed_cache_is_bounded_across_operations_on(backend).await;
+    }
+}
+
+async fn the_landed_cache_is_bounded_across_operations_on(backend: TestBackend) {
+    let mut case = case(backend).await;
     let lower = case.lower.id().hex();
     let cache = PathCache::default();
     let mut head = Arc::clone(&case.head);
@@ -340,7 +374,14 @@ async fn the_landed_cache_is_bounded_across_operations() {
 
 #[tokio::test]
 async fn a_cut_landed_read_is_not_cached() {
-    let case = case().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_cut_landed_read_is_not_cached_on(backend).await;
+    }
+}
+
+async fn a_cut_landed_read_is_not_cached_on(backend: TestBackend) {
+    let case = case(backend).await;
     let lower = case.lower.id().hex();
     // Cut at each call count until one cuts the landed read and leaves the
     // change listed. A complete read at the same head and cache must then
@@ -364,15 +405,20 @@ async fn a_cut_landed_read_is_not_cached() {
 
 #[tokio::test]
 async fn one_commits_serves_many_finds() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        one_commits_serves_many_finds_on(backend).await;
+    }
+}
+
+async fn one_commits_serves_many_finds_on(backend: TestBackend) {
     let dir = tempfile::tempdir().unwrap();
     let settings = user_settings(&Identity {
         name: "Reef Test".into(),
         email: EMAIL.into(),
     })
     .unwrap();
-    let mut repo = Repo::init_internal_git(dir.path(), &settings)
-        .await
-        .unwrap();
+    let mut repo = backend.init(dir.path(), &settings).await.unwrap();
     let mut tx = repo.head().start_transaction();
     let root_commit = tx.repo().store().root_commit();
     let base = write(&mut tx, &root_commit, &["base.txt"], "base\n").await;

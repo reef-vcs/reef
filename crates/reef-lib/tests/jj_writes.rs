@@ -1,8 +1,8 @@
 //! The write side over jj-lib (R2.03, ADR 0031): the `reef.*` attributes
 //! every write records, describing and abandoning commits (resolving a
 //! divergent change), and reverting one operation with its refusals. Each
-//! test builds its repository with jj-lib transactions on an internal git
-//! store in its own temporary directory.
+//! test builds its repository with jj-lib transactions in its own temporary
+//! directory, on both the internal git store and the Reef backend.
 
 #![allow(
     clippy::expect_used,
@@ -33,6 +33,9 @@ use reef_lib::jj::undo::{self, Landings, UndoError};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, OperationIdHex, Repo, StartPoint};
 use tempfile::TempDir;
 
+mod common;
+use common::{REPO_GC_BACKENDS, TestBackend};
+
 const EMAIL: &str = "reef-test@example.com";
 
 fn settings() -> UserSettings {
@@ -50,13 +53,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(backend: TestBackend) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("main");
         std::fs::create_dir(&root).expect("create main");
-        let repo = Repo::init_internal_git(&root, &settings())
-            .await
-            .expect("init repo");
+        let repo = backend.init(&root, &settings()).await.expect("init repo");
         Self { dir, repo }
     }
 
@@ -311,8 +312,35 @@ fn id(hex: &CommitIdHex) -> CommitId {
 
 // 1
 #[tokio::test]
+async fn writes_are_tagged_before_gc() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let _ = writes_are_tagged_fixture(backend).await;
+    }
+}
+
+#[tokio::test]
 async fn writes_are_tagged() {
-    let mut fx = Fixture::new().await;
+    for backend in REPO_GC_BACKENDS {
+        backend.announce();
+        let (mut fx, cut) = writes_are_tagged_fixture(backend).await;
+        let before = fx.op();
+        fx.repo.gc(cut).await.unwrap();
+        assert_ne!(fx.op(), before, "GC rewrote the log");
+        let entries = fx.repo.op_log(50).await.unwrap();
+        let undo = entries
+            .iter()
+            .find(|entry| entry.attributes.get(ATTR_KIND).map(String::as_str) == Some("undo"))
+            .expect("the undo survives GC");
+        assert_eq!(
+            undo.attributes.get(ATTR_AGENT).map(String::as_str),
+            Some("tester")
+        );
+    }
+}
+
+async fn writes_are_tagged_fixture(backend: TestBackend) -> (Fixture, SystemTime) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let other = new_commit(&mut tx, &[], &[("b", "1")], "other").await;
@@ -411,19 +439,7 @@ async fn writes_are_tagged() {
     let external = new_commit_op(&mut fx, &OpMeta::new(OpKind::External, "outside")).await;
     assert!(oplog::entry(&external).attributes.is_empty());
 
-    // GC rewrites the log and keeps the attributes.
-    let before = fx.op();
-    fx.repo.gc(cut).await.unwrap();
-    assert_ne!(fx.op(), before, "GC rewrote the log");
-    let entries = fx.repo.op_log(50).await.unwrap();
-    let undo = entries
-        .iter()
-        .find(|entry| entry.attributes.get(ATTR_KIND).map(String::as_str) == Some("undo"))
-        .expect("the undo survives GC");
-    assert_eq!(
-        undo.attributes.get(ATTR_AGENT).map(String::as_str),
-        Some("tester")
-    );
+    (fx, cut)
 }
 
 /// One operation recorded with `meta`: a describe of a fresh commit, so
@@ -443,7 +459,14 @@ async fn new_commit_op(fx: &mut Fixture, meta: &OpMeta) -> jj_lib::operation::Op
 // 2
 #[tokio::test]
 async fn describe_commit() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        describe_commit_on(backend).await;
+    }
+}
+
+async fn describe_commit_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
     let b = new_commit(&mut tx, &[&a], &[("a", "1"), ("b", "1")], "b").await;
@@ -497,7 +520,14 @@ async fn describe_commit() {
 // 3
 #[tokio::test]
 async fn abandon_commit_plain() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        abandon_commit_plain_on(backend).await;
+    }
+}
+
+async fn abandon_commit_plain_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
     let b = new_commit(&mut tx, &[&a], &[("a", "1"), ("b", "1")], "b").await;
@@ -559,7 +589,14 @@ async fn abandon_commit_plain() {
 // 4
 #[tokio::test]
 async fn abandon_commit_resolves_divergence() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        abandon_commit_resolves_divergence_on(backend).await;
+    }
+}
+
+async fn abandon_commit_resolves_divergence_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("f", "base")], "base").await;
     let ours = new_commit(&mut tx, &[&base], &[("f", "ours")], "work").await;
@@ -619,7 +656,7 @@ async fn abandon_commit_resolves_divergence() {
     // Several candidates: the newest by committer time takes over, a tie
     // goes to the higher commit id, and one that descends from the
     // abandoned commit is skipped however new it is.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("f", "base")], "base").await;
     let lost = new_commit(&mut tx, &[&base], &[("f", "0")], "w").await;
@@ -636,7 +673,7 @@ async fn abandon_commit_resolves_divergence() {
         Some(hex(&newer)),
         "not {older:?}, {middle:?} or the descendant {descendant:?}"
     );
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("f", "base")], "base").await;
     let lost = new_commit(&mut tx, &[&base], &[("f", "0")], "w").await;
@@ -656,7 +693,7 @@ async fn abandon_commit_resolves_divergence() {
     );
 
     // Only a descendant left: a plain abandon.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("f", "base")], "base").await;
     let parent = new_commit(&mut tx, &[&base], &[("f", "1")], "w").await;
@@ -668,7 +705,14 @@ async fn abandon_commit_resolves_divergence() {
 // 5
 #[tokio::test]
 async fn rewrites_refuse_immutable_and_hidden() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        rewrites_refuse_immutable_and_hidden_on(backend).await;
+    }
+}
+
+async fn rewrites_refuse_immutable_and_hidden_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let old = new_commit(&mut tx, &[], &[("a", "1")], "old").await;
     let tagged = new_commit(&mut tx, &[&old], &[("a", "2")], "tagged").await;
@@ -732,7 +776,14 @@ impl Fixture {
 // side ahead of it stays writable as before.
 #[tokio::test]
 async fn a_destination_holds_what_landed_on_it() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_destination_holds_what_landed_on_it_on(backend).await;
+    }
+}
+
+async fn a_destination_holds_what_landed_on_it_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let landed = new_commit(&mut tx, &[&base], &[("a", "2")], "landed").await;
@@ -801,7 +852,14 @@ async fn a_destination_holds_what_landed_on_it() {
 // while `release@origin` still refuses.
 #[tokio::test]
 async fn a_fork_remotes_branch_of_a_destination_does_not_lock_its_work() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_fork_remotes_branch_of_a_destination_does_not_lock_its_work_on(backend).await;
+    }
+}
+
+async fn a_fork_remotes_branch_of_a_destination_does_not_lock_its_work_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let landed = new_commit(&mut tx, &[&base], &[("a", "2")], "landed").await;
@@ -843,7 +901,14 @@ async fn a_fork_remotes_branch_of_a_destination_does_not_lock_its_work() {
 // what landed on `main` as a destination is still landed, every side.
 #[tokio::test]
 async fn a_conflicted_destination_trunk_skips_still_holds_what_landed() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_conflicted_destination_trunk_skips_still_holds_what_landed_on(backend).await;
+    }
+}
+
+async fn a_conflicted_destination_trunk_skips_still_holds_what_landed_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let x = new_commit(&mut tx, &[&base], &[("x", "1")], "x").await;
@@ -878,7 +943,16 @@ async fn a_conflicted_destination_trunk_skips_still_holds_what_landed() {
 /// bookmark's own remote side.
 #[tokio::test]
 async fn a_conflicted_destination_under_its_remote_trunk_holds_what_landed() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_conflicted_destination_under_its_remote_trunk_holds_what_landed_on(backend).await;
+    }
+}
+
+async fn a_conflicted_destination_under_its_remote_trunk_holds_what_landed_on(
+    backend: TestBackend,
+) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let x = new_commit(&mut tx, &[&base], &[("x", "1")], "x").await;
@@ -911,7 +985,14 @@ async fn a_conflicted_destination_under_its_remote_trunk_holds_what_landed() {
 // 6
 #[tokio::test]
 async fn revert_operation() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_operation_on(backend).await;
+    }
+}
+
+async fn revert_operation_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
     let other = new_commit(&mut tx, &[], &[("o", "1")], "other").await;
@@ -956,7 +1037,7 @@ async fn revert_operation() {
     assert!(fx.visible(leaf.id()));
 
     // A resolving abandon, reverted, makes the change divergent again.
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("f", "base")], "base").await;
     let ours = new_commit(&mut tx, &[&base], &[("f", "ours")], "work").await;
@@ -973,7 +1054,14 @@ async fn revert_operation() {
 // 19
 #[tokio::test]
 async fn revert_reports_dependents_built_on_it() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_reports_dependents_built_on_it_on(backend).await;
+    }
+}
+
+async fn revert_reports_dependents_built_on_it_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     fx.commit(tx, "a").await;
@@ -1030,7 +1118,14 @@ async fn revert_reports_dependents_built_on_it() {
 // 20
 #[tokio::test]
 async fn revert_restores_what_it_rebased_itself() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_restores_what_it_rebased_itself_on(backend).await;
+    }
+}
+
+async fn revert_restores_what_it_rebased_itself_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     let b0 = new_commit(&mut tx, &[&a0], &[("a", "0"), ("b", "0")], "b").await;
@@ -1050,7 +1145,14 @@ async fn revert_restores_what_it_rebased_itself() {
 // 22
 #[tokio::test]
 async fn empty_children_are_not_dependents() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        empty_children_are_not_dependents_on(backend).await;
+    }
+}
+
+async fn empty_children_are_not_dependents_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     fx.commit(tx, "a").await;
@@ -1071,7 +1173,14 @@ async fn empty_children_are_not_dependents() {
 // the nearest written change below.
 #[tokio::test]
 async fn empty_children_pass_their_below_up() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        empty_children_pass_their_below_up_on(backend).await;
+    }
+}
+
+async fn empty_children_pass_their_below_up_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     fx.commit(tx, "a").await;
@@ -1124,7 +1233,14 @@ async fn empty_children_pass_their_below_up() {
 // 23
 #[tokio::test]
 async fn dependents_name_the_nearest_written_change() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        dependents_name_the_nearest_written_change_on(backend).await;
+    }
+}
+
+async fn dependents_name_the_nearest_written_change_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     fx.commit(tx, "a").await;
@@ -1156,7 +1272,14 @@ async fn dependents_name_the_nearest_written_change() {
 // one row per change holds.
 #[tokio::test]
 async fn a_divergent_change_is_one_dependent() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_divergent_change_is_one_dependent_on(backend).await;
+    }
+}
+
+async fn a_divergent_change_is_one_dependent_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     fx.commit(tx, "a").await;
@@ -1186,7 +1309,14 @@ async fn a_divergent_change_is_one_dependent() {
 // 24
 #[tokio::test]
 async fn a_dependent_that_no_longer_applies_is_conflicted() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_dependent_that_no_longer_applies_is_conflicted_on(backend).await;
+    }
+}
+
+async fn a_dependent_that_no_longer_applies_is_conflicted_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     fx.commit(tx, "a").await;
@@ -1209,7 +1339,14 @@ async fn a_dependent_that_no_longer_applies_is_conflicted() {
 // 25
 #[tokio::test]
 async fn too_many_dependents_is_refused() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        too_many_dependents_is_refused_on(backend).await;
+    }
+}
+
+async fn too_many_dependents_is_refused_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     fx.commit(tx, "a").await;
@@ -1243,7 +1380,14 @@ async fn too_many_dependents_is_refused() {
 // 26
 #[tokio::test]
 async fn find_undos_finds_by_id() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        find_undos_finds_by_id_on(backend).await;
+    }
+}
+
+async fn find_undos_finds_by_id_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
     let other = new_commit(&mut tx, &[], &[("o", "1")], "other").await;
@@ -1286,7 +1430,14 @@ async fn find_undos_finds_by_id() {
 // then wrote, is refused as superseded. This stays true after PR 2.
 #[tokio::test]
 async fn undo_today_refuses_a_rebased_change_written_since() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        undo_today_refuses_a_rebased_change_written_since_on(backend).await;
+    }
+}
+
+async fn undo_today_refuses_a_rebased_change_written_since_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a0 = new_commit(&mut tx, &[], &[("a", "0")], "a").await;
     let b0 = new_commit(&mut tx, &[&a0], &[("a", "0"), ("b", "0")], "b").await;
@@ -1316,7 +1467,14 @@ async fn undo_today_refuses_a_rebased_change_written_since() {
 // R3.26: an undo's operation records who undid it and on whose authority.
 #[tokio::test]
 async fn an_undo_records_who_undid_it() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_undo_records_who_undid_it_on(backend).await;
+    }
+}
+
+async fn an_undo_records_who_undid_it_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
     fx.commit(tx, "setup").await;
@@ -1335,12 +1493,19 @@ async fn an_undo_records_who_undid_it() {
 
 // 7
 #[tokio::test]
+async fn revert_refusals() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_refusals_on(backend).await;
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one repository walked through every refusal in turn"
 )]
-async fn revert_refusals() {
-    let mut fx = Fixture::new().await;
+async fn revert_refusals_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let a = new_commit(&mut tx, &[], &[("a", "1")], "a").await;
     bookmark(&mut tx, "bm", &a);
@@ -1482,7 +1647,14 @@ async fn revert_refusals() {
 // landing destination's, is never reverted; a review branch's is.
 #[tokio::test]
 async fn revert_never_moves_a_landed_history() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_never_moves_a_landed_history_on(backend).await;
+    }
+}
+
+async fn revert_never_moves_a_landed_history_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "main", &base);
@@ -1556,7 +1728,14 @@ async fn revert_never_moves_a_landed_history() {
 // the scenes of the `revert_*` tests, and writes no operation.
 #[tokio::test]
 async fn check_revert_refuses_what_revert_refuses() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        check_revert_refuses_what_revert_refuses_on(backend).await;
+    }
+}
+
+async fn check_revert_refuses_what_revert_refuses_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "main", &base);
@@ -1647,7 +1826,14 @@ async fn check_revert_refuses_what_revert_refuses() {
 // the refusal says the bookmark no longer holds the commit.
 #[tokio::test]
 async fn a_landing_taken_back_by_hand_is_moved_off() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_landing_taken_back_by_hand_is_moved_off_on(backend).await;
+    }
+}
+
+async fn a_landing_taken_back_by_hand_is_moved_off_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "main", &base);
@@ -1735,8 +1921,8 @@ fn set_remote(tx: &mut Transaction, name: &str, remote: &str, target: RefTarget)
 /// A fixture whose `main` and `main@origin` were at `base`, then an
 /// operation that made `c` on it, then a landing of `l` on local `main`:
 /// local `main` is an ancestor of nothing `origin` gets next.
-async fn diverged_trunk() -> (Fixture, Commit, Commit, OperationIdHex) {
-    let mut fx = Fixture::new().await;
+async fn diverged_trunk(backend: TestBackend) -> (Fixture, Commit, Commit, OperationIdHex) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "main", &base);
@@ -1772,6 +1958,13 @@ fn remote_target(fx: &Fixture, name: &str, remote: &str) -> RefTarget {
 // review branch does not.
 #[tokio::test]
 async fn revert_keeps_trunks_remote_history() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_keeps_trunks_remote_history_on(backend).await;
+    }
+}
+
+async fn revert_keeps_trunks_remote_history_on(backend: TestBackend) {
     // Trunk's remotes count with no landing recorded.
     let refused = async |fx: &mut Fixture, op: &OperationIdHex, bookmark: &str| {
         let plan = undo::plan_revert(&fx.head(), op, false, &Landings::default()).await;
@@ -1791,7 +1984,7 @@ async fn revert_keeps_trunks_remote_history() {
     };
 
     // The forge fast-forwarded main to c.
-    let (mut fx, _, c, c_op) = diverged_trunk().await;
+    let (mut fx, _, c, c_op) = diverged_trunk(backend).await;
     let mut tx = fx.tx();
     set_remote(&mut tx, "main", "origin", RefTarget::normal(c.id().clone()));
     fx.commit(tx, "fetch").await;
@@ -1803,7 +1996,7 @@ async fn revert_keeps_trunks_remote_history() {
     );
 
     // The forge merged c.
-    let (mut fx, base, c, c_op) = diverged_trunk().await;
+    let (mut fx, base, c, c_op) = diverged_trunk(backend).await;
     let mut tx = fx.tx();
     let merged = new_commit(&mut tx, &[&base, &c], &[("a", "1"), ("c", "1")], "merge").await;
     set_remote(
@@ -1817,7 +2010,7 @@ async fn revert_keeps_trunks_remote_history() {
     assert!(fx.visible(c.id()));
 
     // Another remote, conflicted, c on one side.
-    let (mut fx, base, c, c_op) = diverged_trunk().await;
+    let (mut fx, base, c, c_op) = diverged_trunk(backend).await;
     let mut tx = fx.tx();
     let other = new_commit(&mut tx, &[&base], &[("a", "1"), ("o", "1")], "other").await;
     set_remote(
@@ -1850,7 +2043,7 @@ async fn revert_keeps_trunks_remote_history() {
     assert!(!fx.visible(review.id()));
 
     // So does a destination's remote, with no local bookmark.
-    let (mut fx, _, c, c_op) = diverged_trunk().await;
+    let (mut fx, _, c, c_op) = diverged_trunk(backend).await;
     let mut tx = fx.tx();
     set_remote(
         &mut tx,
@@ -1875,7 +2068,14 @@ async fn revert_keeps_trunks_remote_history() {
 // moved it back, or moved a review branch, is.
 #[tokio::test]
 async fn revert_keeps_a_bookmark_moved_onto_trunk() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_keeps_a_bookmark_moved_onto_trunk_on(backend).await;
+    }
+}
+
+async fn revert_keeps_a_bookmark_moved_onto_trunk_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "main", &base);
@@ -1911,7 +2111,14 @@ async fn revert_keeps_a_bookmark_moved_onto_trunk() {
 // history after the destination is renamed or deleted.
 #[tokio::test]
 async fn revert_keeps_a_recorded_landing() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_keeps_a_recorded_landing_on(backend).await;
+    }
+}
+
+async fn revert_keeps_a_recorded_landing_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "release", &base);
@@ -1955,7 +2162,14 @@ async fn revert_keeps_a_recorded_landing() {
 // yet every side of it is landed, with no landing recorded.
 #[tokio::test]
 async fn revert_keeps_a_conflicted_trunk() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_keeps_a_conflicted_trunk_on(backend).await;
+    }
+}
+
+async fn revert_keeps_a_conflicted_trunk_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     bookmark(&mut tx, "main", &base);
@@ -2071,12 +2285,41 @@ async fn revert_keeps_git_refs() {
 // across a rewrite, and not one on a side branch; `find_transitions`
 // finds the operation by transition id.
 #[tokio::test]
+async fn record_transitions_before_gc() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let _ = record_transitions_fixture(backend).await;
+    }
+}
+
+#[tokio::test]
 async fn record_transitions() {
+    for backend in REPO_GC_BACKENDS {
+        backend.announce();
+        let (mut fx, record, meta) = record_transitions_fixture(backend).await;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let cut = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let later = fx.repo.record_transitions(&meta).await.unwrap();
+        let outcome = fx.repo.gc(cut).await.unwrap();
+        assert!(outcome.operations_abandoned > 0);
+        assert!(outcome.rewritten.iter().any(|(old, _)| *old == later));
+        assert_ne!(fx.op(), later);
+        assert_eq!(
+            reef_lib::jj::lifecycle::transitions_of(&fx.attributes()),
+            vec![record]
+        );
+    }
+}
+
+async fn record_transitions_fixture(
+    backend: TestBackend,
+) -> (Fixture, reef_lib::jj::lifecycle::TransitionRecord, OpMeta) {
     use reef_lib::jj::lifecycle::{
         self, LifecycleState, TransitionCause, TransitionRecord, on_trunk,
     };
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1")], "base").await;
     let landed = new_commit(&mut tx, &[&base], &[("a", "2")], "landed").await;
@@ -2165,16 +2408,7 @@ async fn record_transitions() {
     assert!(lifecycle::local_bookmark_exists(&fx.head(), "main"));
     assert!(!lifecycle::local_bookmark_exists(&fx.head(), "nosuch"));
 
-    // GC keeps the attribute on the kept copy of a newer operation.
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let cut = SystemTime::now();
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let later = fx.repo.record_transitions(&meta).await.unwrap();
-    let outcome = fx.repo.gc(cut).await.unwrap();
-    assert!(outcome.operations_abandoned > 0);
-    assert!(outcome.rewritten.iter().any(|(old, _)| *old == later));
-    assert_ne!(fx.op(), later);
-    assert_eq!(lifecycle::transitions_of(&fx.attributes()), vec![record]);
+    (fx, record, meta)
 }
 
 fn hex_change(commit: &Commit) -> reef_lib::jj::ChangeIdHex {
@@ -2183,11 +2417,18 @@ fn hex_change(commit: &Commit) -> reef_lib::jj::ChangeIdHex {
 
 // R3.13: previewing and landing a change on a bookmark.
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "one fixture through each case")]
 async fn preview_and_land() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        preview_and_land_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture through each case")]
+async fn preview_and_land_on(backend: TestBackend) {
     use reef_lib::jj::land::{self, LandError, LandTarget};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n2\n3\n")], "base").await;
     let ours = new_commit(&mut tx, &[&base], &[("a", "1\n2\n3\n"), ("b", "b")], "ours").await;
@@ -2304,10 +2545,17 @@ async fn preview_and_land() {
 // that does not exist.
 #[tokio::test(flavor = "multi_thread")]
 async fn tree_changes_lists_what_differs() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        tree_changes_lists_what_differs_on(backend).await;
+    }
+}
+
+async fn tree_changes_lists_what_differs_on(backend: TestBackend) {
     use jj_lib::object_id::ObjectId;
     use reef_lib::jj::land::{self, LandError};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n")], "base").await;
     let one = new_commit(&mut tx, &[&base], &[("a", "2\n")], "one").await;
@@ -2331,19 +2579,30 @@ async fn tree_changes_lists_what_differs() {
         Some(BTreeSet::new())
     );
     assert!(matches!(
-        land::tree_changes(&repo, &tree(&one), &"0".repeat(40))
-            .await
-            .unwrap_err(),
+        land::tree_changes(
+            &repo,
+            &tree(&one),
+            &"0".repeat(repo.store().commit_id_length() * 2)
+        )
+        .await
+        .unwrap_err(),
         LandError::NoTree(_)
     ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn version_diff_compares_the_changes_own_paths() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        version_diff_compares_the_changes_own_paths_on(backend).await;
+    }
+}
+
+async fn version_diff_compares_the_changes_own_paths_on(backend: TestBackend) {
     use jj_lib::object_id::ObjectId;
     use reef_lib::jj::land;
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let f = "1\n2\n3\n4\n5\n";
     let f_first = "one\n2\n3\n4\n5\n";
@@ -2429,7 +2688,10 @@ async fn version_diff_compares_the_changes_own_paths() {
     assert_eq!(diff(x.clone(), merged, false).await.edited, paths(&["f"]));
     assert_eq!(diff(reverted, x.clone(), false).await.edited, paths(&["a"]));
     assert_eq!(diff(x.clone(), kept, false).await.edited, paths(&["f"]));
-    let missing: CommitIdHex = "1".repeat(40).parse().unwrap();
+    let missing: CommitIdHex = "1"
+        .repeat(repo.store().commit_id_length() * 2)
+        .parse()
+        .unwrap();
     assert!(
         land::version_diff(&repo, &missing, &hex(&x), false)
             .await
@@ -2441,9 +2703,16 @@ async fn version_diff_compares_the_changes_own_paths() {
 // still compared, and only the differing list says it was cut.
 #[tokio::test]
 async fn version_diff_cuts_the_differing_paths_past_the_cap() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        version_diff_cuts_the_differing_paths_past_the_cap_on(backend).await;
+    }
+}
+
+async fn version_diff_cuts_the_differing_paths_past_the_cap_on(backend: TestBackend) {
     use reef_lib::jj::land;
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let names: Vec<String> = (0..=land::MAX_COMPARED_PATHS)
         .map(|n| format!("d{}/f{n}", n / 1000))
@@ -2472,10 +2741,17 @@ async fn version_diff_cuts_the_differing_paths_past_the_cap() {
 // R3.22: a behavioral diff's base is the commit's only parent and its tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_parent_names_the_base() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        single_parent_names_the_base_on(backend).await;
+    }
+}
+
+async fn single_parent_names_the_base_on(backend: TestBackend) {
     use jj_lib::object_id::ObjectId;
     use reef_lib::jj::files::single_parent;
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n")], "base").await;
     let one = new_commit(&mut tx, &[&base], &[("a", "2\n")], "one").await;
@@ -2497,10 +2773,17 @@ async fn single_parent_names_the_base() {
 // name as the diff does.
 #[tokio::test(flavor = "multi_thread")]
 async fn parents_tree_id_names_the_merged_parents() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        parents_tree_id_names_the_merged_parents_on(backend).await;
+    }
+}
+
+async fn parents_tree_id_names_the_merged_parents_on(backend: TestBackend) {
     use jj_lib::object_id::ObjectId;
     use reef_lib::jj::files::parents_tree_id;
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n")], "base").await;
     let one = new_commit(&mut tx, &[&base], &[("a", "2\n")], "one").await;
@@ -2553,10 +2836,17 @@ async fn parents_tree_id_names_the_merged_parents() {
 // accepts, and the cap.
 #[tokio::test(flavor = "multi_thread")]
 async fn tree_files_lists_what_the_filter_keeps() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        tree_files_lists_what_the_filter_keeps_on(backend).await;
+    }
+}
+
+async fn tree_files_lists_what_the_filter_keeps_on(backend: TestBackend) {
     use jj_lib::object_id::ObjectId;
     use reef_lib::jj::land::{self, LandError, TreeFilter};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(
         &mut tx,
@@ -2607,7 +2897,7 @@ async fn tree_files_lists_what_the_filter_keeps() {
         None
     );
 
-    let missing = "0".repeat(40);
+    let missing = "0".repeat(repo.store().commit_id_length() * 2);
     assert!(matches!(
         land::tree_files(&repo, &missing, &filter, 100)
             .await
@@ -2619,12 +2909,19 @@ async fn tree_files_lists_what_the_filter_keeps() {
 // R3.14: a chain of changes previewed, a trial commit, and the chain landed
 // in one operation.
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "one fixture through each case")]
 async fn chains_trials_and_land_chain() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        chains_trials_and_land_chain_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture through each case")]
+async fn chains_trials_and_land_chain_on(backend: TestBackend) {
     use jj_lib::object_id::ObjectId;
     use reef_lib::jj::land::{self, LandError, LandPlan, LandTarget, PlannedMember};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n2\n3\n")], "base").await;
     let one = new_commit(&mut tx, &[&base], &[("a", "1\n2\n3\n"), ("b", "b")], "one").await;
@@ -2696,7 +2993,12 @@ async fn chains_trials_and_land_chain() {
     );
     assert!(matches!(
         fx.repo
-            .write_trial(&hex(&base), &"0".repeat(40), "x", &trial_meta)
+            .write_trial(
+                &hex(&base),
+                &"0".repeat(fx.head().store().commit_id_length() * 2),
+                "x",
+                &trial_meta
+            )
             .await
             .unwrap_err(),
         LandError::NoTree(_)
@@ -2772,12 +3074,19 @@ async fn chains_trials_and_land_chain() {
 // operation, keeping change ids and trees, and refuses a change that would
 // land empty.
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "one fixture through each case")]
 async fn projects_summaries_and_refuses_empties() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        projects_summaries_and_refuses_empties_on(backend).await;
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one fixture through each case")]
+async fn projects_summaries_and_refuses_empties_on(backend: TestBackend) {
     use jj_lib::repo::Repo as _;
     use reef_lib::jj::land::{self, LandError, LandPlan, LandTarget, PlannedMember, Summary};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "a")], "base").await;
     let one = new_commit(
@@ -2935,15 +3244,22 @@ async fn projects_summaries_and_refuses_empties() {
 // destination, parents first; a chain lands a member on the members below
 // it, and leaves out a member whose parent it left out.
 #[tokio::test]
+async fn stacks_resolve_and_land_as_chains() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        stacks_resolve_and_land_as_chains_on(backend).await;
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one stack through every read and its landing"
 )]
-async fn stacks_resolve_and_land_as_chains() {
+async fn stacks_resolve_and_land_as_chains_on(backend: TestBackend) {
     use jj_lib::object_id::ObjectId;
     use reef_lib::jj::land::{self, LandError, LandPlan, LandTarget, PlannedMember};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n2\n3\n")], "base").await;
     let bottom = new_commit(
@@ -3085,9 +3401,16 @@ async fn stacks_resolve_and_land_as_chains() {
 // R3.10: a chain leaves out a member whose parent it left out.
 #[tokio::test]
 async fn a_chain_leaves_out_a_child_of_a_member_left_out() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_chain_leaves_out_a_child_of_a_member_left_out_on(backend).await;
+    }
+}
+
+async fn a_chain_leaves_out_a_child_of_a_member_left_out_on(backend: TestBackend) {
     use reef_lib::jj::land::{self, LandTarget};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n2\n3\n")], "base").await;
     let first = new_commit(
@@ -3135,9 +3458,16 @@ async fn a_chain_leaves_out_a_child_of_a_member_left_out() {
 // commits of the same parent changes, with its own diff unchanged.
 #[tokio::test(flavor = "multi_thread")]
 async fn carry_check_follows_only_a_dependencys_rewrite() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        carry_check_follows_only_a_dependencys_rewrite_on(backend).await;
+    }
+}
+
+async fn carry_check_follows_only_a_dependencys_rewrite_on(backend: TestBackend) {
     use reef_lib::jj::lifecycle::{CarryCheck, NotCarried, carry_check};
 
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a", "1\n2\n3\n")], "base").await;
     let x = new_commit(&mut tx, &[&base], &[("a", "1\n2\n3\n"), ("x", "x")], "x").await;
@@ -3230,7 +3560,10 @@ async fn carry_check_follows_only_a_dependencys_rewrite() {
     );
     // A recorded commit garbage collection took is a verdict, not an error
     // (R3.11 second review, finding 2).
-    let collected: CommitIdHex = "ab".repeat(20).parse().unwrap();
+    let collected: CommitIdHex = "ab"
+        .repeat(head.store().commit_id_length())
+        .parse()
+        .unwrap();
     assert_eq!(
         carry_check(&head, &collected, &hex(&y2), &[])
             .await
@@ -3257,7 +3590,14 @@ async fn tree_of(fx: &Fixture, files: &[(&str, &str)]) -> jj_lib::merged_tree::M
 
 #[tokio::test]
 async fn one_commit_reverts_on_a_moved_head() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        one_commit_reverts_on_a_moved_head_on(backend).await;
+    }
+}
+
+async fn one_commit_reverts_on_a_moved_head_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(
         &mut tx,
@@ -3320,7 +3660,14 @@ async fn one_commit_reverts_on_a_moved_head() {
 
 #[tokio::test]
 async fn commits_revert_newest_first() {
-    let mut fx = Fixture::new().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        commits_revert_newest_first_on(backend).await;
+    }
+}
+
+async fn commits_revert_newest_first_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
     let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
@@ -3337,8 +3684,15 @@ async fn commits_revert_newest_first() {
 
 #[tokio::test]
 async fn a_conflicting_revert_names_its_paths() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_conflicting_revert_names_its_paths_on(backend).await;
+    }
+}
+
+async fn a_conflicting_revert_names_its_paths_on(backend: TestBackend) {
     use reef_lib::jj::revert::RevertError;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a.txt", "one\n")], "base").await;
     let a = new_commit(&mut tx, &[&base], &[("a.txt", "x\n")], "A").await;
@@ -3355,8 +3709,15 @@ async fn a_conflicting_revert_names_its_paths() {
 
 #[tokio::test]
 async fn an_empty_revert_is_refused() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        an_empty_revert_is_refused_on(backend).await;
+    }
+}
+
+async fn an_empty_revert_is_refused_on(backend: TestBackend) {
     use reef_lib::jj::revert::RevertError;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
     let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
@@ -3370,8 +3731,15 @@ async fn an_empty_revert_is_refused() {
 
 #[tokio::test]
 async fn a_commit_off_the_first_parent_path_is_refused() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_commit_off_the_first_parent_path_is_refused_on(backend).await;
+    }
+}
+
+async fn a_commit_off_the_first_parent_path_is_refused_on(backend: TestBackend) {
     use reef_lib::jj::revert::RevertError;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
     let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
@@ -3407,8 +3775,15 @@ async fn a_commit_off_the_first_parent_path_is_refused() {
 
 #[tokio::test]
 async fn a_merge_reverts_what_it_brought_onto_the_destination() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        a_merge_reverts_what_it_brought_onto_the_destination_on(backend).await;
+    }
+}
+
+async fn a_merge_reverts_what_it_brought_onto_the_destination_on(backend: TestBackend) {
     use reef_lib::jj::revert::RevertError;
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
     let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
@@ -3451,8 +3826,15 @@ async fn a_merge_reverts_what_it_brought_onto_the_destination() {
 
 #[tokio::test]
 async fn revert_requests_are_checked_first() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        revert_requests_are_checked_first_on(backend).await;
+    }
+}
+
+async fn revert_requests_are_checked_first_on(backend: TestBackend) {
     use reef_lib::jj::revert::{RevertError, plan};
-    let mut fx = Fixture::new().await;
+    let mut fx = Fixture::new(backend).await;
     let mut tx = fx.tx();
     let base = new_commit(&mut tx, &[], &[("a.txt", "a0\n")], "base").await;
     let a = new_commit(&mut tx, &[&base], &[("a.txt", "a1\n")], "A").await;
@@ -3496,7 +3878,7 @@ async fn revert_requests_are_checked_first() {
             "{expected:?}: {error:?}"
         );
     }
-    let unknown = "ab".repeat(20);
+    let unknown = "ab".repeat(head.store().commit_id_length());
     let error = plan(
         &head,
         "main",

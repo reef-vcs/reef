@@ -8,17 +8,20 @@ use std::sync::Arc;
 use jj_lib::backend::{Backend as _, BackendError, SymlinkId};
 use jj_lib::commit::Commit;
 use jj_lib::default_backend_factories::{
-    default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
+    default_working_copy_factories, default_workspace_loader_factory,
 };
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceName;
-use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoaderError};
+use jj_lib::repo::{BackendInitializer, ReadonlyRepo, Repo as _, RepoLoaderError};
 use jj_lib::repo_path::RepoPath;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::workspace::{Workspace, WorkspaceInitError, WorkspaceLoadError};
+use reef_pack::ObjectCache;
 
+use super::factories::{BackendKind, NoSources, store_factories};
 use super::oplog::{IMPORT_GIT_HEAD, OpKind, OpMeta};
+use super::reef_backend::ReefBackend;
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
 macro_rules! hex_id {
@@ -330,6 +333,37 @@ impl Repo {
         Ok(repo)
     }
 
+    /// Creates a jj repository with [`ReefBackend`] (`.jj/repo/store/reef`, 32-byte
+    /// BLAKE3 object ids) in the existing directory `path`, with one empty
+    /// working-copy commit, and opens it. Files already in `path` are not
+    /// snapshotted. There is no remote source yet (ADR 0128 decision 13, R4.03
+    /// PR 6 is local only).
+    #[tracing::instrument(skip_all, fields(path = %path.display()))]
+    pub async fn init_reef(path: &Path, settings: &UserSettings) -> Result<Self, InitError> {
+        let backend_initializer: &BackendInitializer<'_> = &|_settings, store_path| {
+            Ok(Box::new(ReefBackend::init(store_path, None)?) as Box<dyn jj_lib::backend::Backend>)
+        };
+        let signer = jj_lib::signing_factory::signer_from_settings(settings)
+            .map_err(WorkspaceInitError::from)?;
+        let (workspace, repo) = Workspace::init_with_backend(
+            settings,
+            path,
+            WorkspaceName::DEFAULT,
+            backend_initializer,
+            signer,
+        )
+        .await
+        .map_err(InitError::from)
+        .inspect_err(|error| crate::log_failure!(error))?;
+        let repo = Self { workspace, repo };
+        tracing::info!(
+            repo = %repo.workspace_root().display(),
+            op_id = %repo.op_id(),
+            "repository created"
+        );
+        Ok(repo)
+    }
+
     /// Creates a jj repository colocated with a new git repository at
     /// `path/.git` (git and jj share the working copy, as `jj git init
     /// --colocate` does), in the existing directory `path`, with one empty
@@ -476,7 +510,7 @@ impl Repo {
             .ok_or_else(|| OpenError::NotAJjRepo(path.to_owned()))?;
         let workspace = default_workspace_loader_factory().create(root)?.load(
             settings,
-            &default_backend_factories(),
+            &store_factories(Arc::new(NoSources)),
             &default_working_copy_factories(),
         )?;
         let repo = workspace.repo_loader().load_at_head(None).await?;
@@ -491,6 +525,23 @@ impl Repo {
     /// The `.jj/repo` directory.
     pub fn repo_path(&self) -> &Path {
         self.workspace.repo_path()
+    }
+
+    /// Which object backend the repository's store uses (ADR 0128 decision 6).
+    pub fn backend_kind(&self) -> BackendKind {
+        if self.repo.store().backend_impl::<ReefBackend>().is_some() {
+            BackendKind::Reef
+        } else {
+            BackendKind::Git
+        }
+    }
+
+    /// The local object cache of a Reef-backend repository, `None` on a git backend.
+    pub fn reef_cache(&self) -> Option<Arc<ObjectCache>> {
+        self.repo
+            .store()
+            .backend_impl::<ReefBackend>()
+            .map(|backend| Arc::clone(backend.cache()))
     }
 
     /// The name of this workspace, `default` for the first one.
