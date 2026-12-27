@@ -30,7 +30,7 @@ use reef_lib::jj::{diff, effects, log, oplog};
 use tempfile::TempDir;
 
 mod common;
-use common::TestBackend;
+use common::{GIT_ONLY, TestBackend};
 
 const EMAIL: &str = "reef-test@example.com";
 
@@ -446,7 +446,7 @@ async fn aliases_on(backend: TestBackend) {
 // git's refs, and a Reef-backend repository has no git object store (ADR 0128).
 #[tokio::test]
 async fn aliases_follow_origin_head() {
-    let mut fx = Fixture::new(TestBackend::Git).await;
+    let mut fx = Fixture::new(GIT_ONLY).await;
     let mut tx = fx.tx();
     let main = new_commit(&mut tx, &[], "main").await;
     let master = new_commit(&mut tx, &[], "master").await;

@@ -88,7 +88,7 @@ fn index_files(root: &Path, dir: &str) -> Vec<String> {
 /// snapshots, a describe and an abandon. Returns the recent operations'
 /// ids, oldest first.
 /// A repository whose operations are ten days old, then recent ones. Every
-/// test here calls `Repo::gc` and runs on `REPO_GC_BACKENDS` until PR 7.
+/// test here calls `Repo::gc` and runs on `REPO_GC_BACKENDS`.
 async fn history(backend: TestBackend) -> (TempDir, Repo, Vec<OperationIdHex>) {
     let dir = tempfile::tempdir().unwrap();
     let old = SystemTime::now() - 10 * DAY;

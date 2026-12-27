@@ -7,19 +7,41 @@ use reef_api::v1::repository_service_server::RepositoryService;
 use reef_api::v1::{
     ForgetRepositoryRequest, ForgetRepositoryResponse, GetRepositoryRequest, GetRepositoryResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, RegisterRepositoryRequest,
-    RegisterRepositoryResponse, Repository, ResetStorePositionRequest, ResetStorePositionResponse,
+    RegisterRepositoryResponse, ResetStorePositionRequest, ResetStorePositionResponse,
 };
+use reef_lib::jj::BackendKind;
 use tonic::{Request, Response, Status};
 
-use super::convert::known;
+use super::convert::{self, known};
 use super::page::{PageRequest, oldest_first};
 use crate::daemon::AppState;
 use crate::error::status;
+use crate::model::RepositoryRecord;
 
 /// Serves `RepositoryService`.
 #[derive(Debug)]
 pub struct RepositoriesService {
     state: Arc<AppState>,
+}
+
+/// The object backend of a registered repository, read from its loaded
+/// repository (ADR 0128 decision 12): never a stored column. A repository
+/// whose thread is not open (its directory is gone or unreadable) falls back
+/// to the copied `store/type`, read on the blocking pool through the safe
+/// helper, so listing and forgetting it still work; `None` when that cannot
+/// name a backend, never a guess.
+pub(super) async fn backend_kind(
+    state: &AppState,
+    record: &RepositoryRecord,
+) -> Option<BackendKind> {
+    if let Some(handle) = state.repos.get(record.id) {
+        return Some(handle.backend_kind());
+    }
+    let jj = record.jj_repo_path.clone();
+    tokio::task::spawn_blocking(move || crate::repo::read_store_type(&jj))
+        .await
+        .ok()
+        .flatten()
 }
 
 impl RepositoriesService {
@@ -47,8 +69,9 @@ impl RepositoryService for RepositoriesService {
             .map_err(status)?;
         let record = &registered.record;
         tracing::Span::current().record("repo", tracing::field::display(record.id));
+        let backend = backend_kind(self.state.as_ref(), record).await;
         Ok(Response::new(RegisterRepositoryResponse {
-            repository: Some(Repository::from(record)),
+            repository: Some(convert::repository(record, backend)),
             already_registered: registered.already_registered,
             initialized_jj: registered.initialized_jj,
         }))
@@ -65,8 +88,9 @@ impl RepositoryService for RepositoriesService {
             .resolve_repo(&request.into_inner().repo)
             .map_err(status)?;
         tracing::Span::current().record("repo", tracing::field::display(record.id));
+        let backend = backend_kind(self.state.as_ref(), &record).await;
         Ok(Response::new(GetRepositoryResponse {
-            repository: Some(Repository::from(&record)),
+            repository: Some(convert::repository(&record, backend)),
         }))
     }
 
@@ -87,8 +111,13 @@ impl RepositoryService for RepositoriesService {
             .page(self.state.db.repositories().map_err(status)?, |record| {
                 oldest_first(record.registered_at.0, &record.id.as_hex())
             });
+        let mut repositories = Vec::with_capacity(records.len());
+        for record in &records {
+            let backend = backend_kind(self.state.as_ref(), record).await;
+            repositories.push(convert::repository(record, backend));
+        }
         Ok(Response::new(ListRepositoriesResponse {
-            repositories: records.iter().map(Repository::from).collect(),
+            repositories,
             next_page_token,
         }))
     }
@@ -108,6 +137,7 @@ impl RepositoryService for RepositoriesService {
         self.state.history.forget(record.id);
         // No upload commits meanwhile: its row and file would outlive the
         // repository (R3.02).
+        let backend = backend_kind(self.state.as_ref(), &record).await;
         let artifacts = self.state.artifacts.lock(record.id);
         let forgotten = manager
             .forget_repository_holding(record.id, Some(artifacts))
@@ -115,7 +145,7 @@ impl RepositoryService for RepositoriesService {
             .map_err(status)?;
         self.state.artifacts.forget(record.id);
         Ok(Response::new(ForgetRepositoryResponse {
-            repository: Some(Repository::from(&forgotten)),
+            repository: Some(convert::repository(&forgotten, backend)),
         }))
     }
 

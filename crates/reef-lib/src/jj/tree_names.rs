@@ -17,6 +17,7 @@ use std::path::Path;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 
+use super::factories::BackendKind;
 use super::repo::{CommitIdHex, Repo};
 use super::workspace::CommitLookupError;
 use crate::error::{Classify, ErrorKind};
@@ -78,8 +79,15 @@ impl Repo {
         checked: &mut CheckedTrees,
     ) -> Result<(), TreeNameError> {
         let found = self.commit_by_id(commit).await?;
-        let Ok(backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
-            return Ok(());
+        let backend = match self.backend_kind() {
+            // The Reef tree decoder refuses empty, `.`, `..`, `/` and NUL
+            // names on every read, so no tree it reads can reach jj's
+            // unchecked path (ADR 0128 decision 12).
+            BackendKind::Reef => return Ok(()),
+            BackendKind::Git => match jj_lib::git::get_git_backend(self.repo.store()) {
+                Ok(backend) => backend,
+                Err(_) => return Ok(()),
+            },
         };
         let roots = found
             .tree()

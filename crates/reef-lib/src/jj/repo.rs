@@ -233,13 +233,29 @@ pub enum ReadError {
     Backend(#[from] BackendError),
 }
 
+/// Which object backend a store uses, read from the loaded backend (ADR 0128
+/// decision 6). Every caller that used to ask "is this git" branches once on
+/// this.
+pub(crate) fn backend_kind_of(store: &Store) -> BackendKind {
+    if store.backend_impl::<ReefBackend>().is_some() {
+        BackendKind::Reef
+    } else {
+        BackendKind::Git
+    }
+}
+
 /// [`Repo::reread_packs`]. gix answers "exists" from the pack indexes it
 /// has loaded, and lists `objects/pack` again only when a lookup misses.
 /// This looks up an id no object has, through the handle the backend
-/// writes with.
+/// writes with. A Reef backend has no gix pack cache: its cache looks rows
+/// up in SQLite on every read.
 pub(crate) async fn reread_packs(store: &Store) -> Result<(), BackendError> {
-    let Ok(git) = jj_lib::git::get_git_backend(store) else {
-        return Ok(());
+    let git = match backend_kind_of(store) {
+        BackendKind::Reef => return Ok(()),
+        BackendKind::Git => match jj_lib::git::get_git_backend(store) {
+            Ok(git) => git,
+            Err(_) => return Ok(()),
+        },
     };
     let no_object = SymlinkId::new(vec![0xff; git.commit_id_length()]);
     match git.read_symlink(RepoPath::root(), &no_object).await {
@@ -473,16 +489,21 @@ impl Repo {
     /// colocated repository, whose git refs [`Repo::import_git_refs`] brings
     /// into jj's view.
     pub fn is_colocated(&self) -> bool {
-        let Ok(git_backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
-            return false;
-        };
-        let dot_git = self.workspace_root().join(".git");
-        match (
-            std::fs::canonicalize(git_backend.git_repo_path()),
-            std::fs::canonicalize(&dot_git),
-        ) {
-            (Ok(store), Ok(dot_git)) => store == dot_git,
-            _ => false,
+        match self.backend_kind() {
+            BackendKind::Reef => false,
+            BackendKind::Git => {
+                let Ok(git_backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
+                    return false;
+                };
+                let dot_git = self.workspace_root().join(".git");
+                match (
+                    std::fs::canonicalize(git_backend.git_repo_path()),
+                    std::fs::canonicalize(&dot_git),
+                ) {
+                    (Ok(store), Ok(dot_git)) => store == dot_git,
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -529,11 +550,7 @@ impl Repo {
 
     /// Which object backend the repository's store uses (ADR 0128 decision 6).
     pub fn backend_kind(&self) -> BackendKind {
-        if self.repo.store().backend_impl::<ReefBackend>().is_some() {
-            BackendKind::Reef
-        } else {
-            BackendKind::Git
-        }
+        backend_kind_of(self.repo.store())
     }
 
     /// The local object cache of a Reef-backend repository, `None` on a git backend.
@@ -542,6 +559,15 @@ impl Repo {
             .store()
             .backend_impl::<ReefBackend>()
             .map(|backend| Arc::clone(backend.cache()))
+    }
+
+    /// Clears every `on_store` flag in the Reef object cache at `reef_dir`
+    /// (`.jj/repo/store/reef`), opening it offline. Restore calls it on a
+    /// restored Reef repository: every object then counts as local only, so
+    /// nothing is lost and nothing is evicted until a store marks it
+    /// complete again (ADR 0128 decision 11).
+    pub fn clear_reef_on_store(reef_dir: &Path) -> Result<(), reef_pack::CacheError> {
+        ObjectCache::open(reef_dir)?.clear_on_store()
     }
 
     /// The name of this workspace, `default` for the first one.

@@ -3,7 +3,6 @@
 
 use std::io::Read as _;
 use std::path::Path;
-use std::time::Duration;
 
 use crate::cache::{CacheError, ObjectCache};
 use crate::hook::{self, HookPoint};
@@ -30,7 +29,15 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
         let source = cache.index.conn();
         let mut target = index::connect(&dest_index)?;
         let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
-        backup.run_to_completion(256, Duration::ZERO, None)?;
+        // Copy in one step: one read transaction over the source. In WAL
+        // mode live writers keep committing meanwhile, and unlike a chunked
+        // run_to_completion, another connection's commit cannot restart the
+        // copy from page 1.
+        if backup.step(-1)? != rusqlite::backup::StepResult::Done {
+            return Err(CacheError::Busy(
+                "the index backup did not finish in one step; run the backup again".to_owned(),
+            ));
+        }
         drop(backup);
         target.execute_batch(
             "UPDATE objects SET on_store = 0; \

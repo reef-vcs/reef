@@ -21,13 +21,14 @@ pub(crate) enum TestBackend {
     Reef,
 }
 
-/// The backends `Repo::gc` tests run on in R4.03 PR 6. The Reef backend joins
-/// in R4.03 PR 7 (Backend::gc), when `GcError::NotGitBackend` goes.
-#[allow(
-    clippy::doc_markdown,
-    reason = "the named deferral label names Backend::gc verbatim"
-)]
-pub(crate) const REPO_GC_BACKENDS: [TestBackend; 1] = [TestBackend::Git];
+/// The backends `Repo::gc` tests run on: both, since R4.03 PR 7 runs
+/// `Backend::gc` through the trait (ADR 0128 decision 10).
+pub(crate) const REPO_GC_BACKENDS: [TestBackend; 2] = TestBackend::ALL;
+
+/// The backend git-only tests run on: tests that need git's own object store,
+/// the `git` or `jj` CLI, or colocated git refs run on this backend only
+/// (ADR 0128 decisions 6 and 17). Pin a git-only test with this named marker.
+pub(crate) const GIT_ONLY: TestBackend = TestBackend::Git;
 
 impl TestBackend {
     /// Both backends, git first.

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 pub use reef_daemon::testing::{
-    StoppedDaemon, SyntheticRepo, TestDaemon, init_synthetic_repo, short_tmp, test_settings,
+    GIT_ONLY, StoppedDaemon, SyntheticRepo, TestBackend, TestDaemon, init_synthetic_repo,
+    init_synthetic_repo_on, short_tmp, test_settings,
 };
 use tempfile::TempDir;
 

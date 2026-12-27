@@ -51,6 +51,9 @@ pub enum HookPoint {
     GcBeforeDelete,
     /// After `backup_to` copied the index and before it copies the packs' prefixes.
     BackupAfterIndexCopy,
+    /// After a locally written object (a file, tree, symlink or commit) was
+    /// buffered by `ObjectCache::insert_local`.
+    AfterLocalInsert,
 }
 
 impl HookPoint {
@@ -78,6 +81,7 @@ impl HookPoint {
             HookPoint::GcAfterMark => "GcAfterMark",
             HookPoint::GcBeforeDelete => "GcBeforeDelete",
             HookPoint::BackupAfterIndexCopy => "BackupAfterIndexCopy",
+            HookPoint::AfterLocalInsert => "AfterLocalInsert",
         }
     }
 }

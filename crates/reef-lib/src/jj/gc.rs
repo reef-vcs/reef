@@ -25,7 +25,6 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::{StreamExt as _, TryStreamExt as _};
 use jj_lib::backend::BackendError;
 use jj_lib::default_index::{DefaultIndexStore, DefaultIndexStoreInitError};
-use jj_lib::git_backend::GitBackend;
 use jj_lib::local_working_copy::{LocalWorkingCopy, TreeState, TreeStateSettings};
 use jj_lib::lock::{FileLock, FileLockError};
 use jj_lib::object_id::ObjectId as _;
@@ -40,6 +39,7 @@ use jj_lib::working_copy::{WorkingCopyFreshness, WorkingCopyStateError};
 use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoaderFactory as _};
 use prost::Message as _;
 
+use super::factories::BackendKind;
 use super::oplog::system_time;
 use super::repo::{OpenError, OperationIdHex, ReadError, Repo};
 use super::workspace::REEF_WORKSPACE_PREFIX;
@@ -63,7 +63,8 @@ pub struct GcOutcome {
     pub operations_abandoned: usize,
     /// Rebuilding the index from the surviving operations.
     pub reindex: Duration,
-    /// jj's backend GC: its no-gc refs and `git gc`.
+    /// jj's backend GC: git's no-gc refs and `git gc`, or the Reef cache's
+    /// collection and compaction.
     pub git_gc: Duration,
     /// What GC did with each of the user's jj workspaces (every one not
     /// named `reef-*`), in name order. Empty when `abandon_blocked`.
@@ -158,7 +159,7 @@ enum Reached {
     Start,
     /// The op heads moved: reload at the new head.
     OpHeadsMoved,
-    /// `git gc` ran: reopen on a new store (#289).
+    /// The backend's GC ran: reopen on a new store (#289).
     GitGc,
 }
 
@@ -179,10 +180,6 @@ pub enum GcError {
     /// external `git` (`git.executable-path`).
     #[error("backend GC")]
     Backend(#[from] BackendError),
-    /// The store is not git-backed. Phases 1 to 3 are (ADR 0011); the
-    /// variant exists so another backend fails loudly.
-    #[error("the repository's store is not git-backed")]
-    NotGitBackend,
     /// The repository could not be reloaded at head.
     #[error("reload the repository")]
     Reload(#[from] OpenError),
@@ -214,7 +211,6 @@ impl Classify for GcError {
             Self::OpHeads(error) => classify_by_source(error),
             Self::Index(error) => classify_by_source(error),
             Self::Backend(error) => classify_by_source(error),
-            Self::NotGitBackend => ErrorKind::Internal,
             Self::Reload(error) => error.kind(),
             Self::Checkout { source, .. } => classify_by_source(source),
         }
@@ -306,7 +302,7 @@ impl Repo {
                 if let Err(error) = &reloaded {
                     tracing::error!(
                         error = %ErrorChain(error),
-                        "cannot reopen the repository after git gc; it must be reopened before it writes"
+                        "cannot reopen the repository after backend GC; it must be reopened before it writes"
                     );
                 }
                 outcome.reopened = reloaded.is_ok();
@@ -460,16 +456,14 @@ impl Repo {
         })
     }
 
-    /// Runs the git backend's GC over the rebuilt index's heads, as jj-lib
+    /// Runs the backend's GC over the rebuilt index's heads, as jj-lib
     /// 0.46's `GitBackend::gc(index, …)` collected them itself: commits
     /// reachable from them stay, and so does any object newer than
-    /// `keep_newer` (jj-lib drops the root commit from the heads).
+    /// `keep_newer` (jj-lib drops the root commit from the heads). A
+    /// `ReefBackend` collects its local cache and compacts packs (ADR 0128
+    /// decision 10); a git backend runs `git gc`.
     async fn git_gc(&self, keep_newer: SystemTime) -> Result<(), GcError> {
-        let git = self
-            .repo
-            .store()
-            .backend_impl::<GitBackend>()
-            .ok_or(GcError::NotGitBackend)?;
+        let backend = self.repo.store().backend();
         let heads: Vec<_> = self
             .repo
             .readonly_index()
@@ -477,7 +471,7 @@ impl Repo {
             .all_heads_for_gc()
             .map_err(|err| BackendError::Other(err.into()))?
             .collect();
-        jj_lib::backend::Backend::gc(git, &heads, keep_newer).await?;
+        jj_lib::backend::Backend::gc(backend, &heads, keep_newer).await?;
         Ok(())
     }
 
@@ -953,13 +947,17 @@ impl Repo {
     }
 
     /// The directories [`Repo::gc`] shrinks, for measuring it: the operation
-    /// store (`.jj/repo/op_store`) and the git objects directory
-    /// (`.jj/repo/store/git/objects`, or `<root>/.git/objects` when
-    /// colocated).
+    /// store (`.jj/repo/op_store`) and the object backend's directory (git's
+    /// objects directory, or the Reef cache under `store/reef`).
     pub fn gc_measured_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.repo_path().join("op_store")];
-        if let Ok(git) = jj_lib::git::get_git_backend(self.repo.store()) {
-            dirs.push(git.git_repo_path().join("objects"));
+        match self.backend_kind() {
+            BackendKind::Reef => dirs.push(self.repo_path().join("store").join("reef")),
+            BackendKind::Git => {
+                if let Ok(git) = jj_lib::git::get_git_backend(self.repo.store()) {
+                    dirs.push(git.git_repo_path().join("objects"));
+                }
+            }
         }
         dirs
     }

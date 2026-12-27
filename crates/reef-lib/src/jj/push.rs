@@ -50,9 +50,10 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError};
 use jj_lib::transaction::TransactionCommitError;
 
+use super::factories::BackendKind;
 use super::log::Describer;
 use super::oplog::OpMeta;
-use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
+use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo, backend_kind_of};
 use super::revset::{Destinations, RevisionError, RevsetScope};
 use super::rewrite::{self, RewriteError};
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -524,11 +525,15 @@ pub fn check_remote(name: &str) -> Result<(), PushError> {
 }
 
 /// The configured remotes of `repo`, sorted; [`PushError::NoGitBackend`]
-/// without a git backend.
+/// on a Reef-backend repository or any other without a git backend
+/// (ADR 0128 decision 17).
 pub fn remote_names(repo: &ReadonlyRepo) -> Result<Vec<String>, PushError> {
-    jj_lib::git::get_all_remote_names(repo.store())
-        .map(|names| names.iter().map(|name| name.as_str().to_owned()).collect())
-        .map_err(|_| PushError::NoGitBackend)
+    match backend_kind_of(repo.store()) {
+        BackendKind::Reef => Err(PushError::NoGitBackend),
+        BackendKind::Git => jj_lib::git::get_all_remote_names(repo.store())
+            .map(|names| names.iter().map(|name| name.as_str().to_owned()).collect())
+            .map_err(|_| PushError::NoGitBackend),
+    }
 }
 
 /// `repo` at its operation over stores opened again from `repo_path` (the
@@ -538,9 +543,13 @@ pub fn remote_names(repo: &ReadonlyRepo) -> Result<Vec<String>, PushError> {
 /// remote added after the daemon loaded the repository would not exist for
 /// the plan or for `push_refs`.
 pub async fn with_current_git_config(
-    repo: &ReadonlyRepo,
+    repo: &Arc<ReadonlyRepo>,
     repo_path: &std::path::Path,
 ) -> Result<Arc<ReadonlyRepo>, PushError> {
+    if backend_kind_of(repo.store()) == BackendKind::Reef {
+        // A Reef-backend repository has no git configuration to read now.
+        return Ok(Arc::clone(repo));
+    }
     let loader = jj_lib::repo::RepoLoader::init_from_file_system(
         repo.settings(),
         repo_path,
@@ -1178,6 +1187,9 @@ pub fn push(
     plan: &PushPlan,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Pushed, PushError> {
+    if backend_kind_of(repo.store()) == BackendKind::Reef {
+        return Err(PushError::NoGitBackend);
+    }
     let mut options: GitSubprocessOptions =
         jj_lib::git::GitSettings::from_settings(repo.settings())?.to_subprocess_options();
     options.environment = push_environment(env, core_ssh_command(repo).as_deref());

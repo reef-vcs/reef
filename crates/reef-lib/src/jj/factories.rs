@@ -57,6 +57,16 @@ pub enum BackendKind {
     Reef,
 }
 
+impl BackendKind {
+    /// The backend's name: `git` or `reef`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Reef => "reef",
+        }
+    }
+}
+
 /// jj-lib's default store factories plus the `reef` backend. Its factory reads
 /// `remote.toml` under the store directory and resolves the source through
 /// `sources`; a repository without `remote.toml` resolves to no remote.

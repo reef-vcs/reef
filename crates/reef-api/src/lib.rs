@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 79;
+pub const API_REVISION: u32 = 80;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -317,6 +317,8 @@ pub const API_DIGESTS: &[&str] = &[
     // `RepositoryService.ResetStorePosition` and its messages (ADR 0127
     // decisions 13 and 14).
     "7341d363805824a4b6a3611f004a2c3a4081b1dc57631590b5afaec2dc352410",
+    // R4.03 PR 7: `Repository.backend` (ADR 0128 decision 12).
+    "a967d52ca3da99838db0561261918326c0f6e8367b94614c1c051a9cfa74cb3e",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

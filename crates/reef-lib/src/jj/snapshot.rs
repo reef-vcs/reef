@@ -80,6 +80,7 @@ use jj_lib::workspace::LockedWorkspace;
 
 use super::ignore::IgnoreSources;
 use super::oplog::{OpKind, OpMeta};
+use super::reef_backend::ReefBackend;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, ReadError, Repo};
 use super::revset::{self, Destinations, ImmutableHead, RevisionError};
 use super::settings::{SettingsError, max_new_file_size};
@@ -461,6 +462,21 @@ impl PendingSnapshot<'_> {
     /// What to record when [`PendingSnapshot::changed`].
     pub fn plan(&self) -> &SnapshotPlan {
         &self.plan
+    }
+
+    /// Flushes the Reef object cache this scan wrote its files and trees
+    /// into, so a commit made through a different store instance (after the
+    /// repository reopened) sees them. No-op on the git backend.
+    pub fn flush_reef_cache(&self) -> Result<(), SnapshotError> {
+        if let Some(backend) = self.scanned.store().backend_impl::<ReefBackend>() {
+            backend.cache().flush().map_err(|error| {
+                SnapshotError::Backend(BackendError::WriteObject {
+                    object_type: "snapshot",
+                    source: Box::new(error),
+                })
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether the scan was carried onto a write's commit
