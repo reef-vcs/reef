@@ -225,7 +225,7 @@ impl ClosureWalk {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use rand::{RngExt as _, SeedableRng as _};
     use rand_chacha::ChaCha8Rng;
@@ -234,7 +234,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::objects::{Edge, Expect, Facts, Known, batch_complete, verify};
+    use crate::objects::{Edge, Facts, Known, batch_complete, verify};
 
     fn encode(object: &Object<'_>) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -560,18 +560,163 @@ mod tests {
         all
     }
 
-    /// The independent oracle for ADR 0127 decision 7's edge rules, written
-    /// out apart from `objects::satisfies`.
-    fn oracle_satisfies(expect: Expect, facts: &Facts) -> bool {
+    /// The oracle's copy of one object's facts, decoded from the canonical
+    /// encoding without the code under test's `inspect`/`verify`.
+    #[derive(Clone)]
+    struct OFacts {
+        kind: Kind,
+        content_size: Option<u64>,
+        level: Option<u8>,
+    }
+
+    /// The oracle's copy of one edge requirement (ADR 0127 decision 7).
+    #[derive(Clone, Copy)]
+    enum OExpect {
+        Commit,
+        Tree,
+        Symlink,
+        File(u64),
+        Chunk {
+            parent_level: u8,
+            last: bool,
+            size: u64,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    struct OEdge {
+        id: ObjectId,
+        expect: OExpect,
+    }
+
+    #[derive(Clone)]
+    struct Spec {
+        facts: OFacts,
+        edges: Vec<OEdge>,
+    }
+
+    /// Extracts facts and edges straight from `reef_objects::decode`, apart
+    /// from `crate::objects::describe` and `Verified.edges`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one written-out match over the five object kinds, from decode alone"
+    )]
+    fn oracle_spec(encoding: &[u8]) -> Spec {
+        match reef_objects::decode(encoding).expect("a generated object decodes") {
+            Object::Blob(bytes) => Spec {
+                facts: OFacts {
+                    kind: Kind::Blob,
+                    content_size: Some(bytes.len() as u64),
+                    level: None,
+                },
+                edges: Vec::new(),
+            },
+            Object::Symlink(_) => Spec {
+                facts: OFacts {
+                    kind: Kind::Symlink,
+                    content_size: None,
+                    level: None,
+                },
+                edges: Vec::new(),
+            },
+            Object::ChunkList(list) => {
+                let count = list.children.len();
+                let edges = list
+                    .children
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (child, size))| OEdge {
+                        id: *child,
+                        expect: OExpect::Chunk {
+                            parent_level: list.level,
+                            last: index + 1 == count,
+                            size: *size,
+                        },
+                    })
+                    .collect();
+                Spec {
+                    facts: OFacts {
+                        kind: Kind::ChunkList,
+                        content_size: Some(list.total_size),
+                        level: Some(list.level),
+                    },
+                    edges,
+                }
+            }
+            Object::Tree(tree) => {
+                let mut edges = Vec::new();
+                for entry in &tree.entries {
+                    match &entry.value {
+                        EntryValue::File { id, size, .. } => edges.push(OEdge {
+                            id: *id,
+                            expect: OExpect::File(*size),
+                        }),
+                        EntryValue::Symlink(id) => edges.push(OEdge {
+                            id: *id,
+                            expect: OExpect::Symlink,
+                        }),
+                        EntryValue::Tree(id) => {
+                            if *id != ObjectId::EMPTY_TREE {
+                                edges.push(OEdge {
+                                    id: *id,
+                                    expect: OExpect::Tree,
+                                });
+                            }
+                        }
+                        EntryValue::GitSubmodule(_) => {}
+                    }
+                }
+                Spec {
+                    facts: OFacts {
+                        kind: Kind::Tree,
+                        content_size: None,
+                        level: None,
+                    },
+                    edges,
+                }
+            }
+            Object::Commit(commit) => {
+                let mut edges = Vec::new();
+                for parent in &commit.parents {
+                    if *parent != ObjectId::ROOT_COMMIT {
+                        edges.push(OEdge {
+                            id: *parent,
+                            expect: OExpect::Commit,
+                        });
+                    }
+                }
+                for tree in &commit.trees {
+                    if *tree != ObjectId::EMPTY_TREE {
+                        edges.push(OEdge {
+                            id: *tree,
+                            expect: OExpect::Tree,
+                        });
+                    }
+                }
+                Spec {
+                    facts: OFacts {
+                        kind: Kind::Commit,
+                        content_size: None,
+                        level: None,
+                    },
+                    edges,
+                }
+            }
+        }
+    }
+
+    /// ADR 0127 decision 7's edge rules, written apart from
+    /// `objects::satisfies`.
+    fn oracle_satisfies(expect: OExpect, facts: &OFacts) -> bool {
         match expect {
-            Expect::Commit => facts.kind == Kind::Commit,
-            Expect::Tree => facts.kind == Kind::Tree,
-            Expect::Symlink => facts.kind == Kind::Symlink,
-            Expect::File { size } => {
+            OExpect::Commit => facts.kind == Kind::Commit,
+            OExpect::Tree => facts.kind == Kind::Tree,
+            OExpect::Symlink => facts.kind == Kind::Symlink,
+            OExpect::File(size) => {
                 matches!(facts.kind, Kind::Blob | Kind::ChunkList)
                     && facts.content_size == Some(size)
             }
-            Expect::Chunk {
+            OExpect::Chunk {
                 parent_level,
                 last,
                 size,
@@ -595,26 +740,67 @@ mod tests {
         }
     }
 
-    /// A fresh, obviously correct recursive completeness check over the whole
-    /// stored closure: not `ClosureWalk` and not `batch_complete`.
-    fn oracle_complete(store: &Store, id: ObjectId, memo: &mut HashMap<ObjectId, bool>) -> bool {
+    /// ADR 0129 decision 6's insert rule: a new object is complete when each
+    /// child in this batch is complete the same way and each child stored
+    /// earlier satisfies its expectation and holds a true stored flag (a
+    /// stale false flag stays false until a lazy walk).
+    fn oracle_batch(
+        specs: &HashMap<ObjectId, Spec>,
+        stored_flags: &HashMap<ObjectId, bool>,
+        new_ids: &HashSet<ObjectId>,
+        id: ObjectId,
+        memo: &mut HashMap<ObjectId, bool>,
+    ) -> bool {
         if let Some(known) = memo.get(&id) {
             return *known;
         }
-        let Some((_, edges)) = store.get(&id) else {
+        let Some(spec) = specs.get(&id) else {
             return false;
         };
-        let complete = edges.iter().all(|edge| {
-            let Some((facts, _)) = store.get(&edge.id) else {
+        let complete = spec.edges.iter().all(|edge| {
+            let Some(child) = specs.get(&edge.id) else {
                 return false;
             };
-            oracle_satisfies(edge.expect, facts) && oracle_complete(store, edge.id, memo)
+            if !oracle_satisfies(edge.expect, &child.facts) {
+                return false;
+            }
+            if new_ids.contains(&edge.id) {
+                oracle_batch(specs, stored_flags, new_ids, edge.id, memo)
+            } else {
+                stored_flags.get(&edge.id).copied().unwrap_or(false)
+            }
+        });
+        memo.insert(id, complete);
+        complete
+    }
+
+    /// Whole stored-closure completeness, for every flag after the lazy walks.
+    fn oracle_complete(
+        specs: &HashMap<ObjectId, Spec>,
+        id: ObjectId,
+        memo: &mut HashMap<ObjectId, bool>,
+    ) -> bool {
+        if let Some(known) = memo.get(&id) {
+            return *known;
+        }
+        let Some(spec) = specs.get(&id) else {
+            return false;
+        };
+        let complete = spec.edges.iter().all(|edge| {
+            let Some(child) = specs.get(&edge.id) else {
+                return false;
+            };
+            oracle_satisfies(edge.expect, &child.facts) && oracle_complete(specs, edge.id, memo)
         });
         memo.insert(id, complete);
         complete
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the property test's generator, decision-6 oracle, lazy walks and whole-closure oracle read in order"
+    )]
     fn complete_flags_equal_a_full_walk() {
         for seed in 0..200u64 {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -625,6 +811,7 @@ mod tests {
             };
             let objects = random_dag(&mut rng, count);
             let mut store: Store = HashMap::new();
+            let mut specs: HashMap<ObjectId, Spec> = HashMap::new();
             let mut flags: HashMap<ObjectId, bool> = HashMap::new();
             let mut order: Vec<usize> = (0..objects.len()).collect();
             for i in (1..order.len()).rev() {
@@ -662,31 +849,40 @@ mod tests {
                 for index in &batch_indices {
                     let checked = &objects[*index];
                     store.insert(checked.id, (checked.facts, checked.edges.clone()));
+                    specs.insert(checked.id, oracle_spec(&checked.encoding));
                 }
-                // Before any lazy walk runs, every flag batch_complete just
-                // returned must match the independent oracle in both
-                // directions.
-                let mut memo = HashMap::new();
-                for (index, computed_flag) in batch_indices.iter().zip(computed) {
+                // Before any lazy walk runs, batch_complete is checked against
+                // ADR 0129 decision 6's insert rule: a child in this batch
+                // recurses, and a child stored earlier uses its stored flag.
+                let new_ids: HashSet<ObjectId> = batch_indices
+                    .iter()
+                    .map(|index| objects[*index].id)
+                    .collect();
+                let mut batch_memo = HashMap::new();
+                for (index, computed_flag) in batch_indices.iter().zip(&computed) {
                     let checked = &objects[*index];
-                    let expected = oracle_complete(&store, checked.id, &mut memo);
+                    let expected =
+                        oracle_batch(&specs, &flags, &new_ids, checked.id, &mut batch_memo);
                     assert_eq!(
-                        computed_flag,
+                        *computed_flag,
                         expected,
-                        "seed {seed}, batch {step}, object {}: batch_complete said {computed_flag} but the oracle says {expected}",
+                        "seed {seed}, batch {step}, object {}: batch_complete said {computed_flag} but the decision-6 oracle says {expected}",
                         checked.id.hex()
                     );
-                    flags.insert(checked.id, computed_flag);
+                }
+                for (index, computed_flag) in batch_indices.iter().zip(computed) {
+                    flags.insert(objects[*index].id, computed_flag);
                 }
                 // Then let lazy walks mark what they can, as CheckObjects does,
                 // and check both the walk's answer and every final flag against
-                // the same oracle.
+                // the whole stored-closure oracle.
+                let mut memo = HashMap::new();
                 for id in flags
                     .iter()
                     .filter_map(|(id, complete)| (!*complete).then_some(*id))
                     .collect::<Vec<_>>()
                 {
-                    let expected = oracle_complete(&store, id, &mut memo);
+                    let expected = oracle_complete(&specs, id, &mut memo);
                     let outcome = drive(ClosureWalk::new(&[id], None), &store, Some(&flags));
                     assert_eq!(
                         outcome.clean(),
@@ -698,7 +894,7 @@ mod tests {
                     if outcome.clean() {
                         for newly in outcome.newly_complete {
                             assert!(
-                                oracle_complete(&store, newly, &mut memo),
+                                oracle_complete(&specs, newly, &mut memo),
                                 "seed {seed}, batch {step}: lazy walk completed {}, which the oracle says is incomplete",
                                 newly.hex()
                             );
@@ -707,7 +903,7 @@ mod tests {
                     }
                 }
                 for id in flags.keys().copied().collect::<Vec<_>>() {
-                    let expected = oracle_complete(&store, id, &mut memo);
+                    let expected = oracle_complete(&specs, id, &mut memo);
                     let actual = flags[&id];
                     assert_eq!(
                         actual,

@@ -275,6 +275,10 @@ impl RefPlan {
             if fact.complete && fact.is_commit {
                 continue;
             }
+            let listed = fact
+                .walk
+                .as_ref()
+                .is_some_and(|walk| !walk.missing.is_empty() || !walk.invalid.is_empty());
             if let Some(walk) = &fact.walk {
                 for id in &walk.missing {
                     add(&mut missing, *id);
@@ -282,10 +286,13 @@ impl RefPlan {
                 for id in &walk.invalid {
                     add(&mut invalid, *id);
                 }
-            } else if fact.is_commit {
-                add(&mut missing, id);
-            } else {
-                add(&mut invalid, id);
+            }
+            if !listed {
+                if fact.is_commit {
+                    add(&mut missing, id);
+                } else {
+                    add(&mut invalid, id);
+                }
             }
         }
         if !missing.is_empty() || !invalid.is_empty() {
@@ -828,6 +835,128 @@ mod tests {
         assert_eq!(
             metadata.get("missing").map(String::as_str),
             Some(tree.hex().as_str())
+        );
+        assert_eq!(metadata.get("missing_count").map(String::as_str), Some("1"));
+    }
+
+    /// Builds a commit over a tree over a blob, and drives a `ClosureWalk` on the
+    /// commit, either withholding the tree's answer or stopping at `budget`.
+    fn cut_short_walk(budget: Option<usize>, withhold_answer: bool) -> (ObjectId, WalkOutcome) {
+        use reef_objects::{Commit, Entry, EntryValue, Object, Person, Tree};
+
+        let encode = |object: &Object<'_>| {
+            let mut bytes = Vec::new();
+            object.encode(&mut bytes);
+            bytes
+        };
+        let blob = encode(&Object::Blob(b"content"));
+        let blob_id = ObjectId::of(&blob);
+        let tree = encode(&Object::Tree(Tree {
+            entries: vec![Entry {
+                name: "f",
+                value: EntryValue::File {
+                    id: blob_id,
+                    executable: false,
+                    size: 7,
+                },
+                git_mode: None,
+            }],
+        }));
+        let tree_id = ObjectId::of(&tree);
+        let person = Person {
+            name: "T",
+            email: "t@example.test",
+            millis: 0,
+            tz_minutes: 0,
+        };
+        let commit = encode(&Object::Commit(Commit {
+            parents: vec![ObjectId::ROOT_COMMIT],
+            predecessors: Vec::new(),
+            trees: vec![tree_id],
+            labels: Vec::new(),
+            change_id: [0x11; 16],
+            description: "incomplete commit",
+            author: person.clone(),
+            committer: person,
+            git_origin: &[],
+            signature: &[],
+        }));
+        let commit_id = ObjectId::of(&commit);
+        let (commit_facts, commit_edges) =
+            crate::objects::inspect(&commit).expect("commit decodes");
+        let (tree_facts, tree_edges) = crate::objects::inspect(&tree).expect("tree decodes");
+        let mut walk = crate::closure::ClosureWalk::new(&[commit_id], budget);
+        while let Some(ids) = walk.wants() {
+            for id in ids {
+                if id == commit_id {
+                    walk.feed(
+                        id,
+                        Some(crate::closure::Node {
+                            facts: commit_facts,
+                            complete: false,
+                            edges: Some(commit_edges.clone()),
+                        }),
+                    );
+                } else if id == tree_id && !withhold_answer {
+                    walk.feed(
+                        id,
+                        Some(crate::closure::Node {
+                            facts: tree_facts,
+                            complete: false,
+                            edges: Some(tree_edges.clone()),
+                        }),
+                    );
+                }
+            }
+        }
+        (commit_id, walk.finish())
+    }
+
+    fn update_to_cut_short_commit(outcome: &WalkOutcome, commit: ObjectId) -> Status {
+        let valid =
+            validate_update_refs(request(vec![update(bookmark("main"), "", &commit.hex())]))
+                .expect("valid");
+        let Planned::Plan(plan) = RefPlan::new(valid, BTreeMap::new()).expect("plan") else {
+            panic!("expected a plan");
+        };
+        let facts = BTreeMap::from([(
+            commit,
+            CommitFacts {
+                complete: false,
+                is_commit: true,
+                change_id: Some([0x11; 16]),
+                walk: Some(outcome.clone()),
+            },
+        )]);
+        plan.check_objects(&facts).expect_err("step 3 refuses")
+    }
+
+    #[test]
+    fn an_unanswered_walk_refuses_an_incomplete_commit() {
+        let (commit, outcome) = cut_short_walk(None, true);
+        assert!(outcome.unanswered);
+        assert!(outcome.missing.is_empty() && outcome.invalid.is_empty());
+        let status = update_to_cut_short_commit(&outcome, commit);
+        let (why, _, metadata) = reason(&status);
+        assert_eq!(why, reef_api::error::OBJECTS_MISSING);
+        assert_eq!(
+            metadata.get("missing").map(String::as_str),
+            Some(commit.hex().as_str())
+        );
+        assert_eq!(metadata.get("missing_count").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn an_exhausted_walk_refuses_an_incomplete_commit() {
+        let (commit, outcome) = cut_short_walk(Some(1), false);
+        assert!(outcome.exhausted);
+        assert!(outcome.missing.is_empty() && outcome.invalid.is_empty());
+        let status = update_to_cut_short_commit(&outcome, commit);
+        let (why, _, metadata) = reason(&status);
+        assert_eq!(why, reef_api::error::OBJECTS_MISSING);
+        assert_eq!(
+            metadata.get("missing").map(String::as_str),
+            Some(commit.hex().as_str())
         );
         assert_eq!(metadata.get("missing_count").map(String::as_str), Some("1"));
     }
