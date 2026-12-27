@@ -203,6 +203,7 @@ async fn operation(repo: &ReadonlyRepo, id: &OperationIdHex) -> reef_lib::jj::Op
 #[tokio::test]
 async fn load_at_shared_matches_load_at() {
     for backend in REPO_GC_BACKENDS {
+        backend.announce();
         load_at_shared_matches_load_at_on(backend).await;
     }
 }
@@ -279,6 +280,7 @@ async fn load_at_shared_matches_load_at_on(backend: TestBackend) {
 #[tokio::test]
 async fn load_at_shared_writes_nothing() {
     for backend in REPO_GC_BACKENDS {
+        backend.announce();
         load_at_shared_writes_nothing_on(backend).await;
     }
 }
@@ -339,14 +341,49 @@ async fn load_at_shared_writes_nothing_on(backend: TestBackend) {
 
 // 3
 #[tokio::test]
-async fn locate_finds_by_time() {
-    for backend in REPO_GC_BACKENDS {
-        locate_finds_by_time_on(backend).await;
+async fn locate_finds_by_time_before_gc() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let _ = locate_finds_by_time_fixture(backend).await;
     }
 }
 
-async fn locate_finds_by_time_on(backend: TestBackend) {
-    let (_dir, mut repo, recent) = history(backend).await;
+#[tokio::test]
+async fn locate_finds_by_time() {
+    for backend in REPO_GC_BACKENDS {
+        backend.announce();
+        let (_dir, mut repo, recent) = locate_finds_by_time_fixture(backend).await;
+        // After GC, a time before the oldest kept operation is before what the
+        // log keeps, not the root's empty view.
+        let outcome = repo.gc(SystemTime::now() - 7 * DAY).await.unwrap();
+        assert!(outcome.operations_abandoned > 0, "{outcome:?}");
+        let head = Arc::clone(repo.head());
+        match oplog::locate(&head, &[], SystemTime::now() - 9 * DAY, 1000)
+            .await
+            .unwrap()
+        {
+            Located::BeforeRetained { oldest_end } => {
+                assert!(oldest_end > SystemTime::now() - DAY, "{oldest_end:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A walk from a pre-GC copy reaches the collected operations.
+        let error = oplog::locate(
+            &head,
+            &[recent[2].clone()],
+            SystemTime::now() - 9 * DAY,
+            1000,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, OpLookupError::Collected), "{error:?}");
+    }
+}
+
+async fn locate_finds_by_time_fixture(
+    backend: TestBackend,
+) -> (TempDir, Repo, Vec<OperationIdHex>) {
+    let (dir, repo, recent) = history(backend).await;
     let head = Arc::clone(repo.head());
     let entries: Vec<oplog::OpEntry> = {
         let mut entries = Vec::new();
@@ -393,28 +430,5 @@ async fn locate_finds_by_time_on(backend: TestBackend) {
         other => panic!("{other:?}"),
     }
 
-    // After GC, a time before the oldest kept operation is before what the
-    // log keeps, not the root's empty view.
-    let outcome = repo.gc(SystemTime::now() - 7 * DAY).await.unwrap();
-    assert!(outcome.operations_abandoned > 0, "{outcome:?}");
-    let head = Arc::clone(repo.head());
-    match oplog::locate(&head, &[], SystemTime::now() - 9 * DAY, 1000)
-        .await
-        .unwrap()
-    {
-        Located::BeforeRetained { oldest_end } => {
-            assert!(oldest_end > SystemTime::now() - DAY, "{oldest_end:?}");
-        }
-        other => panic!("{other:?}"),
-    }
-    // A walk from a pre-GC copy reaches the collected operations.
-    let error = oplog::locate(
-        &head,
-        &[recent[2].clone()],
-        SystemTime::now() - 9 * DAY,
-        1000,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(error, OpLookupError::Collected), "{error:?}");
+    (dir, repo, recent)
 }

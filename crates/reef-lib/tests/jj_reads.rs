@@ -157,6 +157,7 @@ fn change_hex(commit: &Commit) -> String {
 #[tokio::test]
 async fn revisions_follow_jj_order() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revisions_follow_jj_order_on(backend).await;
     }
 }
@@ -233,6 +234,7 @@ async fn revisions_follow_jj_order_on(backend: TestBackend) {
 #[tokio::test]
 async fn revisions_are_exactly_one() {
     for backend in TestBackend::ALL {
+        backend.announce();
         revisions_are_exactly_one_on(backend).await;
     }
 }
@@ -342,6 +344,7 @@ async fn revisions_are_exactly_one_on(backend: TestBackend) {
 #[tokio::test]
 async fn aliases() {
     for backend in TestBackend::ALL {
+        backend.announce();
         aliases_on(backend).await;
     }
 }
@@ -407,6 +410,19 @@ async fn aliases_on(backend: TestBackend) {
         (trunk.commit_id, trunk.bookmark.as_str()),
         (hex(&master), "master")
     );
+
+    // A conflicted `main` is skipped: without origin's HEAD, `master` is
+    // the next normal candidate.
+    let mut tx = fx.tx();
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new("main"),
+        RefTarget::from_legacy_form(
+            [main.id().clone()],
+            [master.id().clone(), develop.id().clone()],
+        ),
+    );
+    fx.commit(tx, "conflict main").await;
+    assert_eq!(revset::trunk(&fx.head()).unwrap().bookmark, "master");
 
     // No candidate at all: trunk() is root().
     let mut tx = fx.tx();
@@ -483,6 +499,7 @@ async fn aliases_follow_origin_head() {
 #[tokio::test]
 async fn at_sign_needs_a_workspace() {
     for backend in TestBackend::ALL {
+        backend.announce();
         at_sign_needs_a_workspace_on(backend).await;
     }
 }
@@ -548,6 +565,7 @@ async fn at_sign_needs_a_workspace_on(backend: TestBackend) {
 #[tokio::test]
 async fn deeply_nested_revsets_are_refused() {
     for backend in TestBackend::ALL {
+        backend.announce();
         deeply_nested_revsets_are_refused_on(backend).await;
     }
 }
@@ -654,6 +672,7 @@ async fn log_ids(
 #[tokio::test]
 async fn default_log_set() {
     for backend in TestBackend::ALL {
+        backend.announce();
         default_log_set_on(backend).await;
     }
 }
@@ -707,6 +726,7 @@ async fn default_log_set_on(backend: TestBackend) {
 #[tokio::test]
 async fn log_pages_resume() {
     for backend in TestBackend::ALL {
+        backend.announce();
         log_pages_resume_on(backend).await;
     }
 }
@@ -764,6 +784,7 @@ async fn log_pages_resume_on(backend: TestBackend) {
 #[tokio::test]
 async fn change_fields() {
     for backend in TestBackend::ALL {
+        backend.announce();
         change_fields_on(backend).await;
     }
 }
@@ -913,6 +934,7 @@ async fn diff_of(
 #[tokio::test]
 async fn diff_summary_and_copies() {
     for backend in TestBackend::ALL {
+        backend.announce();
         diff_summary_and_copies_on(backend).await;
     }
 }
@@ -1141,6 +1163,7 @@ async fn diff_summary_and_copies_on(backend: TestBackend) {
 #[tokio::test]
 async fn diff_hunks() {
     for backend in TestBackend::ALL {
+        backend.announce();
         diff_hunks_on(backend).await;
     }
 }
@@ -1319,6 +1342,7 @@ fn change_effects(
 #[tokio::test]
 async fn effects() {
     for backend in TestBackend::ALL {
+        backend.announce();
         effects_on(backend).await;
     }
 }
@@ -1795,6 +1819,7 @@ fn operations_are_classified() {
 #[tokio::test]
 async fn operation_lookup() {
     for backend in TestBackend::ALL {
+        backend.announce();
         operation_lookup_on(backend).await;
     }
 }
@@ -1866,6 +1891,7 @@ async fn operation_lookup_on(backend: TestBackend) {
 #[tokio::test]
 async fn op_walk_resumes() {
     for backend in TestBackend::ALL {
+        backend.announce();
         op_walk_resumes_on(backend).await;
     }
 }
@@ -1977,6 +2003,7 @@ async fn record(fx: &mut Fixture, name: &str) -> String {
 #[tokio::test]
 async fn walk_after_is_parents_first() {
     for backend in TestBackend::ALL {
+        backend.announce();
         walk_after_is_parents_first_on(backend).await;
     }
 }
@@ -2013,6 +2040,7 @@ async fn walk_after_is_parents_first_on(backend: TestBackend) {
 #[tokio::test]
 async fn walk_after_on_concurrent_heads() {
     for backend in TestBackend::ALL {
+        backend.announce();
         walk_after_on_concurrent_heads_on(backend).await;
     }
 }
@@ -2079,6 +2107,7 @@ async fn walk_after_on_concurrent_heads_on(backend: TestBackend) {
 #[tokio::test]
 async fn walk_after_reports_unreached() {
     for backend in TestBackend::ALL {
+        backend.announce();
         walk_after_reports_unreached_on(backend).await;
     }
 }
@@ -2129,6 +2158,7 @@ async fn walk_after_reports_unreached_on(backend: TestBackend) {
 #[tokio::test]
 async fn renames_stop_at_the_limit() {
     for backend in TestBackend::ALL {
+        backend.announce();
         renames_stop_at_the_limit_on(backend).await;
     }
 }
@@ -2199,6 +2229,7 @@ async fn paged_paths(fx: &Fixture, to: &Commit, limit: usize) -> Vec<String> {
 #[tokio::test]
 async fn diff_pages_follow_path_order() {
     for backend in TestBackend::ALL {
+        backend.announce();
         diff_pages_follow_path_order_on(backend).await;
     }
 }
@@ -2233,6 +2264,7 @@ async fn diff_pages_follow_path_order_on(backend: TestBackend) {
 #[tokio::test]
 async fn cut_hunks_start_empty_sides_before() {
     for backend in TestBackend::ALL {
+        backend.announce();
         cut_hunks_start_empty_sides_before_on(backend).await;
     }
 }
@@ -2271,6 +2303,7 @@ async fn cut_hunks_start_empty_sides_before_on(backend: TestBackend) {
 #[tokio::test]
 async fn effects_follow_rewrites_within_an_operation() {
     for backend in TestBackend::ALL {
+        backend.announce();
         effects_follow_rewrites_within_an_operation_on(backend).await;
     }
 }
