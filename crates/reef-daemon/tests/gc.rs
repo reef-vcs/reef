@@ -18,6 +18,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use common::{
@@ -40,6 +42,7 @@ use reef_daemon::model::WorkspaceId;
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::Repo;
 use reef_lib::jj::revset::RevisionError;
+use reef_pack::testing::{self as pack_testing, HookPoint};
 use reef_testing::synth::{self, Preset, Spec};
 
 const OWNER: &str = "tester@host";
@@ -1310,7 +1313,7 @@ async fn timed_gc_goes_on_past_a_failed_repository() {
     for backend in TestBackend::ALL {
         backend.announce();
         if nix::unistd::geteuid().is_root() {
-            return; // root removes what the mode below protects
+            continue; // root removes what the mode below protects
         }
         let (daemon, first) = fixture_on(backend).await;
         let doomed = create(&daemon, &first, None).await;
@@ -1707,4 +1710,69 @@ async fn reopen_during_writes_loses_nothing() {
         assert!(has_commit(&repo.root, &snapshot.commit_id).await);
         assert!(tree_has(&repo.root, &snapshot.commit_id, "reopened.txt").await);
     }
+}
+
+/// Clears the process-wide cache hook even when the test panics.
+struct HookGuard;
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        pack_testing::set_handler(None);
+    }
+}
+
+/// R4.03 PR 7 (ADR 0128 decisions 8 and 9): a reopen that lands while a
+/// snapshot is still writing leaves the rest of its files and tree in the
+/// old cache's pending buffer. The commit job, on the new store, must still
+/// see the whole tree a fresh store can read. Reef only: the git backend
+/// writes its objects directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn reopen_while_the_scan_writes_loses_nothing() {
+    TestBackend::Reef.announce();
+    let (daemon, repo) = fixture_on(TestBackend::Reef).await;
+    let a = create(&daemon, &repo, None).await;
+    write(&a, "first.txt", "written before the reopen\n");
+    write(&a, "second.txt", "written after the reopen\n");
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&fired);
+    pack_testing::set_handler(Some(Box::new(move |point| {
+        if point == HookPoint::AfterLocalInsert && !flag.swap(true, Ordering::SeqCst) {
+            let _ = reached_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }
+    })));
+    let _guard = HookGuard;
+    let client = daemon.client.clone();
+    let (repo_id, ws_id) = (repo.id.clone(), a.id.clone());
+    let task = tokio::spawn(async move { client.snapshot_workspace(&repo_id, &ws_id, "").await });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || reached_rx.recv_timeout(Duration::from_secs(10))),
+    )
+    .await
+    .expect("the scan reached its first write")
+    .unwrap()
+    .expect("the write hook fired");
+    assert!(fired.load(Ordering::SeqCst));
+    // The real reopen at `RepoHead::reload`: a panicked job marks the
+    // repository for reopening, and the next job waits for it.
+    let handle = daemon
+        .handle
+        .state()
+        .repos
+        .get(repo.id.parse().unwrap())
+        .unwrap();
+    handle.reopen_after_panic();
+    let generation = handle.call(|head| head.generation()).await.unwrap();
+    assert!(generation > 0, "the repository reopened on a new store");
+    release_tx.send(()).unwrap();
+    let snapshot = task.await.unwrap().unwrap();
+    assert!(snapshot.changed);
+    assert_ne!(snapshot.commit_id, a.commit_id);
+    assert!(has_commit(&repo.root, &snapshot.commit_id).await);
+    assert!(tree_has(&repo.root, &snapshot.commit_id, "first.txt").await);
+    assert!(tree_has(&repo.root, &snapshot.commit_id, "second.txt").await);
 }

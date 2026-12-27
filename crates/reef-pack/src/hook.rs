@@ -32,6 +32,7 @@ pub(crate) enum HookPoint {
     GcAfterMark,
     GcBeforeDelete,
     BackupAfterIndexCopy,
+    AfterLocalInsert,
 }
 
 /// Reaches a hook point; a no-op unless the `testing` feature armed a crash or handler there.
