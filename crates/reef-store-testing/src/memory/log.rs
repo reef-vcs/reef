@@ -1,29 +1,24 @@
-//! The store log over `reef.store.v1` (ADR 0127 decisions 10 and 13).
+//! The store log over `reef.store.v1` (ADR 0127 decisions 10 and 13),
+//! driving `reef-store-core`'s subscription checks and `LogFramer`.
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use prost::Message as _;
 use reef_api::store::v1;
+use reef_store_core::errors::{Bound, invalid_page_token, too_many_subscriptions};
+use reef_store_core::limits::KEEPALIVE_MS;
+use reef_store_core::log::{LogFramer, Start, check_live, subscribe_start};
+use reef_store_core::tokens::{Cursor, fingerprint, make, page_size, parse};
 use tokio::time::MissedTickBehavior;
 use tonic::Status;
 use tonic::codegen::BoxStream;
 use tonic::codegen::tokio_stream::Stream;
 
-use crate::memory::refs::invalid_page_token;
-use crate::memory::{
-    MAX_BEHIND, Shared, conflict, failure, fingerprint, invalid_argument, make_token, now_ms,
-    page_size, parse_token, resolved_repo,
-};
+use crate::memory::{Shared, resolved_repo};
 
-/// The most operations one subscription frame carries.
-const FRAME_OPERATIONS: usize = 1000;
-/// The most operation bytes one subscription frame carries, 1 MiB.
-const FRAME_BYTES: usize = 1 << 20;
-
-/// `ListStoreOperations` (ADR 0127 decision 10).
+/// `ListStoreOperations` (ADR 0127 decision 10), paged by keyset cursor.
 pub(crate) fn list_store_operations(
     shared: &Shared,
     request: v1::ListStoreOperationsRequest,
@@ -41,24 +36,27 @@ pub(crate) fn list_store_operations(
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         fingerprint(&refs)
     };
-    let filtered: Vec<&v1::StoreOperation> = repo
-        .operations
-        .iter()
-        .filter(|op| op.sequence > request.after_sequence)
-        .collect();
-    let offset = if request.page_token.is_empty() {
-        0
+    let cursor = if request.page_token.is_empty() {
+        None
     } else {
-        parse_token(&request.page_token, fp, filtered.len()).ok_or_else(invalid_page_token)?
+        match parse(&request.page_token, fp) {
+            Some(Cursor::AfterSequence(sequence)) => Some(sequence),
+            _ => return Err(invalid_page_token()),
+        }
     };
-    let start = offset.min(filtered.len());
-    let end = (start + limit).min(filtered.len());
-    let operations = filtered[start..end]
-        .iter()
-        .map(|op| (*op).clone())
-        .collect();
-    let next_page_token = if end < filtered.len() {
-        make_token(fp, end)
+    let floor = cursor.map_or(request.after_sequence, |after| after.max(request.after_sequence));
+    let mut filtered = repo.operations.iter().filter(|op| op.sequence > floor);
+    let mut operations = Vec::new();
+    while operations.len() < limit {
+        match filtered.next() {
+            Some(op) => operations.push(op.clone()),
+            None => break,
+        }
+    }
+    let next_page_token = if filtered.next().is_some() {
+        operations.last().map_or_else(String::new, |op| {
+            make(fp, &Cursor::AfterSequence(op.sequence))
+        })
     } else {
         String::new()
     };
@@ -66,26 +64,6 @@ pub(crate) fn list_store_operations(
         operations,
         next_page_token,
     })
-}
-
-fn op_matches(op: &v1::StoreOperation, change_ids: &[String], bookmarks: &[String]) -> bool {
-    if change_ids.is_empty() && bookmarks.is_empty() {
-        return true;
-    }
-    op.ref_changes.iter().any(|change| {
-        change
-            .r#ref
-            .as_ref()
-            .is_some_and(|name| match name.name.as_ref() {
-                Some(v1::r#ref::Name::Bookmark(bookmark)) => bookmarks.contains(bookmark),
-                Some(v1::r#ref::Name::ChangeId(change_id)) => change_ids.contains(change_id),
-                None => false,
-            })
-    })
-}
-
-fn op_weight(op: &v1::StoreOperation) -> usize {
-    op.encoded_len()
 }
 
 /// Decrements the open subscription count when its stream ends.
@@ -119,14 +97,8 @@ impl<T> Stream for ChannelStream<T> {
 /// The `STORE_RESTORED` refusal when the store's epoch has changed since the
 /// subscription started.
 fn restored_status(shared: &Shared, subscribed_epoch: u64) -> Option<Status> {
-    let epoch = shared.lock().epoch;
-    (epoch != subscribed_epoch).then(|| {
-        conflict(
-            reef_api::error::STORE_RESTORED,
-            format!("the store is at epoch {epoch}, not {subscribed_epoch}"),
-            BTreeMap::from([("epoch".to_owned(), epoch.to_string())]),
-        )
-    })
+    let data = shared.lock();
+    check_live(subscribed_epoch, data.epoch, 0, 0).err()
 }
 
 /// Builds the live frames for newly appended operations, or `None` when
@@ -141,71 +113,42 @@ fn drain_live(
     bookmarks: &[String],
 ) -> Option<Result<Vec<v1::SubscribeStoreOperationsResponse>, Status>> {
     let data = shared.lock();
-    if data.epoch != subscribed_epoch {
-        return Some(Err(conflict(
-            reef_api::error::STORE_RESTORED,
-            format!(
-                "the store is at epoch {}, not {subscribed_epoch}",
-                data.epoch
-            ),
-            BTreeMap::from([("epoch".to_owned(), data.epoch.to_string())]),
-        )));
-    }
     let repo = data.repos.get(repo_id)?;
     let head = repo.head_sequence;
-    if head.saturating_sub(*cursor) > MAX_BEHIND {
-        return Some(Err(conflict(
-            reef_api::error::TOO_FAR_BEHIND,
-            format!(
-                "the subscription is {} operations behind; at most {MAX_BEHIND}",
-                head - *cursor
-            ),
-            BTreeMap::from([("head_sequence".to_owned(), head.to_string())]),
-        )));
+    if let Err(status) = check_live(subscribed_epoch, data.epoch, head, *cursor) {
+        return Some(Err(status));
     }
+    let attestation = repo.attestation_sequence;
     let mut out = Vec::new();
-    loop {
-        let mut operations = Vec::new();
-        let mut weight = 0usize;
-        let mut last = *cursor;
-        for op in repo.operations.iter().filter(|op| op.sequence > *cursor) {
-            let size = op_weight(op);
-            if !operations.is_empty()
-                && (operations.len() >= FRAME_OPERATIONS || weight + size > FRAME_BYTES)
-            {
-                break;
-            }
-            if op_matches(op, change_ids, bookmarks) {
-                operations.push(op.clone());
-                weight += size;
-            }
-            last = op.sequence;
+    let mut packer = LogFramer::new(change_ids.to_vec(), bookmarks.to_vec(), true);
+    packer.set_meta(attestation, data.epoch);
+    let start_cursor = *cursor;
+    for op in repo
+        .operations
+        .iter()
+        .filter(move |op| op.sequence > start_cursor)
+    {
+        if let Some(frame) = packer.push(Arc::new(op.clone())) {
+            out.push(frame);
         }
-        let attestation = repo.attestation_sequence;
-        if last == *cursor {
-            if attestation != *last_attestation {
-                *last_attestation = attestation;
-                out.push(v1::SubscribeStoreOperationsResponse {
-                    operations: Vec::new(),
-                    head_sequence: *cursor,
-                    attestation_sequence: attestation,
-                    live: true,
-                    epoch: data.epoch,
-                });
-            }
-            break;
-        }
-        *cursor = last;
-        *last_attestation = attestation;
-        if !operations.is_empty() {
+        *cursor = op.sequence;
+    }
+    if let Some(frame) = packer.flush(*cursor, attestation, data.epoch) {
+        out.push(frame);
+    }
+    if *cursor == start_cursor {
+        if attestation != *last_attestation {
+            *last_attestation = attestation;
             out.push(v1::SubscribeStoreOperationsResponse {
-                operations,
+                operations: Vec::new(),
                 head_sequence: *cursor,
                 attestation_sequence: attestation,
                 live: true,
                 epoch: data.epoch,
             });
         }
+    } else {
+        *last_attestation = attestation;
     }
     Some(Ok(out))
 }
@@ -234,36 +177,12 @@ pub(crate) fn subscribe_store_operations(
 ) -> Result<BoxStream<v1::SubscribeStoreOperationsResponse>, Status> {
     let data = shared.lock();
     let repo_id = resolved_repo(&data, &request.repository)?;
-    if request.epoch.is_some() && request.after_sequence.is_none() {
-        return Err(invalid_argument(
-            "",
-            "epoch is set without after_sequence",
-            BTreeMap::new(),
-        ));
-    }
-    if let Some(epoch) = request.epoch
-        && epoch != data.epoch
-    {
-        return Err(conflict(
-            reef_api::error::STORE_RESTORED,
-            format!("the store is at epoch {}, not {epoch}", data.epoch),
-            BTreeMap::from([("epoch".to_owned(), data.epoch.to_string())]),
-        ));
-    }
     let repo = &data.repos[&repo_id];
     let head = repo.head_sequence;
-    let after = request.after_sequence.unwrap_or(head);
-    let cursor_start = after.min(head);
-    if head > after && head - after > MAX_BEHIND {
-        return Err(conflict(
-            reef_api::error::TOO_FAR_BEHIND,
-            format!(
-                "the subscription is {} operations behind; at most {MAX_BEHIND}",
-                head - after
-            ),
-            BTreeMap::from([("head_sequence".to_owned(), head.to_string())]),
-        ));
-    }
+    let Start {
+        cursor: cursor_start,
+        epoch: _,
+    } = subscribe_start(&request, data.epoch, head)?;
     let previous = shared
         .subscriptions
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -271,19 +190,16 @@ pub(crate) fn subscribe_store_operations(
         shared
             .subscriptions
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        return Err(failure(
-            tonic::Code::Unavailable,
-            reef_api::v1::ErrorKind::Unavailable,
-            reef_api::error::TOO_MANY_SUBSCRIPTIONS,
-            "the store holds its limit of subscriptions",
-            BTreeMap::from([("limit".to_owned(), shared.subscription_limit.to_string())]),
+        return Err(too_many_subscriptions(
+            shared.subscription_limit,
+            Bound::Replica,
         ));
     }
     let guard = SubscriptionGuard {
         shared: Arc::clone(&shared),
     };
     let subscribed_epoch = data.epoch;
-    let start_ms = now_ms(data.clock_offset);
+    let start_ms = crate::memory::objects::now_ms(data.clock_offset);
     let mut version = shared.version.subscribe();
     let _ = version.borrow_and_update();
     let mut keepalive = shared.keepalive.subscribe();
@@ -292,51 +208,29 @@ pub(crate) fn subscribe_store_operations(
     let _ = clock.borrow_and_update();
     let mut shutdown = shared.shutdown.subscribe();
     let _ = shutdown.borrow_and_update();
-    let mut frames: Vec<v1::SubscribeStoreOperationsResponse> = Vec::new();
-    let mut cursor = cursor_start;
-    let mut last_attestation = repo.attestation_sequence;
     let change_ids = request.change_ids;
     let bookmarks = request.bookmarks;
-    // Replay everything after the cursor, in frames of at most 1,000
-    // operations and 1 MiB.
-    loop {
-        let repo = &data.repos[&repo_id];
-        let mut operations = Vec::new();
-        let mut weight = 0usize;
-        let mut last = cursor;
-        for op in repo.operations.iter().filter(|op| op.sequence > cursor) {
-            let size = op_weight(op);
-            if !operations.is_empty()
-                && (operations.len() >= FRAME_OPERATIONS || weight + size > FRAME_BYTES)
-            {
-                break;
-            }
-            if op_matches(op, &change_ids, &bookmarks) {
-                operations.push(op.clone());
-                weight += size;
-            }
-            last = op.sequence;
+    let mut frames: Vec<v1::SubscribeStoreOperationsResponse> = Vec::new();
+    let mut cursor = cursor_start;
+    let attestation_sequence = repo.attestation_sequence;
+    let mut packer = LogFramer::new(change_ids.clone(), bookmarks.clone(), false);
+    packer.set_meta(attestation_sequence, data.epoch);
+    for op in repo.operations.iter().filter(|op| op.sequence > cursor_start) {
+        if let Some(frame) = packer.push(Arc::new(op.clone())) {
+            frames.push(frame);
         }
-        if last == cursor {
-            break;
-        }
-        cursor = last;
-        last_attestation = repo.attestation_sequence;
-        if !operations.is_empty() {
-            frames.push(v1::SubscribeStoreOperationsResponse {
-                operations,
-                head_sequence: cursor,
-                attestation_sequence: repo.attestation_sequence,
-                live: false,
-                epoch: data.epoch,
-            });
-        }
+        cursor = op.sequence;
     }
+    if let Some(frame) = packer.flush(cursor, attestation_sequence, data.epoch) {
+        frames.push(frame);
+    }
+    let mut last_attestation = attestation_sequence;
     drop(data);
 
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<v1::SubscribeStoreOperationsResponse, Status>>(8);
-    let keepalive_ms = i64::try_from(crate::memory::KEEPALIVE.as_millis()).unwrap_or(i64::MAX);
+    let keepalive_ms = KEEPALIVE_MS;
+    let keepalive_every = Duration::from_millis(u64::try_from(KEEPALIVE_MS).unwrap_or(15_000));
     tokio::spawn(async move {
         if *shutdown.borrow() {
             return;
@@ -349,8 +243,8 @@ pub(crate) fn subscribe_store_operations(
             last_keepalive_ms = shared.now_ms();
         }
         let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + crate::memory::KEEPALIVE,
-            crate::memory::KEEPALIVE,
+            tokio::time::Instant::now() + keepalive_every,
+            keepalive_every,
         );
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {

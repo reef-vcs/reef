@@ -315,6 +315,50 @@ pub async fn run(endpoint: &Endpoint, tokens: &Tokens) -> Report {
 
 /// Runs every case against `endpoint` with `tokens` and `options`.
 pub async fn run_with(endpoint: &Endpoint, tokens: &Tokens, options: &Options) -> Report {
+    run_selected(endpoint, tokens, options, None).await
+}
+
+/// Runs only the named cases against `endpoint`, in the suite's order. A
+/// partly built server runs the cases it serves (ADR 0129 decision 1).
+pub async fn run_only(
+    endpoint: &Endpoint,
+    tokens: &Tokens,
+    options: &Options,
+    only: &[&str],
+) -> Report {
+    run_selected(endpoint, tokens, options, Some(only)).await
+}
+
+async fn run_case(suite: &Suite, name: &'static str) -> Result<(), CaseError> {
+    match name {
+        "every_rpc_answers" => repository::every_rpc_answers(suite).await,
+        "every_reason_is_reachable" => repository::every_reason_is_reachable(suite).await,
+        "object_states" => objects::object_states(suite).await,
+        "update_refs_needs_complete" => refs::update_refs_needs_complete(suite).await,
+        "writes_retry" => repository::writes_retry(suite).await,
+        "streams_resume" => objects::streams_resume(suite).await,
+        "large_objects_in_parts" => objects::large_objects_in_parts(suite).await,
+        "forgeries_are_refused" => forgeries_are_refused(suite).await,
+        "partial_uploads_are_per_caller" => objects::partial_uploads_are_per_caller(suite).await,
+        "witness_caps" => attestations::witness_caps(suite).await,
+        "subscriptions" => log::subscriptions(suite).await,
+        "retained_until_is_a_day_ahead" => objects::retained_until_is_a_day_ahead(suite).await,
+        "messages_fit" => messages_fit(suite).await,
+        other => unreachable!("the suite has no case {other}"),
+    }
+}
+
+async fn run_selected(
+    endpoint: &Endpoint,
+    tokens: &Tokens,
+    options: &Options,
+    only: Option<&[&str]>,
+) -> Report {
+    let selected: Vec<&'static str> = CASES
+        .iter()
+        .copied()
+        .filter(|name| only.is_none_or(|only| only.contains(name)))
+        .collect();
     let suite = match tokio::time::timeout(
         options.call_timeout,
         Suite::connect(endpoint, tokens, options.call_timeout),
@@ -324,7 +368,7 @@ pub async fn run_with(endpoint: &Endpoint, tokens: &Tokens, options: &Options) -
         Ok(Ok(suite)) => suite,
         Ok(Err(why)) => {
             return Report {
-                cases: CASES
+                cases: selected
                     .iter()
                     .map(|name| CaseReport {
                         name,
@@ -335,7 +379,7 @@ pub async fn run_with(endpoint: &Endpoint, tokens: &Tokens, options: &Options) -
         }
         Err(_) => {
             return Report {
-                cases: CASES
+                cases: selected
                     .iter()
                     .map(|name| CaseReport {
                         name,
@@ -348,30 +392,10 @@ pub async fn run_with(endpoint: &Endpoint, tokens: &Tokens, options: &Options) -
             };
         }
     };
-    let results: Vec<(&'static str, Result<(), CaseError>)> = vec![
-        (CASES[0], repository::every_rpc_answers(&suite).await),
-        (
-            CASES[1],
-            repository::every_reason_is_reachable(&suite).await,
-        ),
-        (CASES[2], objects::object_states(&suite).await),
-        (CASES[3], refs::update_refs_needs_complete(&suite).await),
-        (CASES[4], repository::writes_retry(&suite).await),
-        (CASES[5], objects::streams_resume(&suite).await),
-        (CASES[6], objects::large_objects_in_parts(&suite).await),
-        (CASES[7], forgeries_are_refused(&suite).await),
-        (
-            CASES[8],
-            objects::partial_uploads_are_per_caller(&suite).await,
-        ),
-        (CASES[9], attestations::witness_caps(&suite).await),
-        (CASES[10], log::subscriptions(&suite).await),
-        (
-            CASES[11],
-            objects::retained_until_is_a_day_ahead(&suite).await,
-        ),
-        (CASES[12], messages_fit(&suite).await),
-    ];
+    let mut results: Vec<(&'static str, Result<(), CaseError>)> = Vec::with_capacity(selected.len());
+    for name in selected {
+        results.push((name, run_case(&suite, name).await));
+    }
     Report {
         cases: results
             .into_iter()

@@ -27,6 +27,12 @@ use reef_api::store::v1;
 use reef_evidence::SigningKey;
 use reef_evidence::sigstore::TrustedRoot;
 use reef_objects::ObjectId;
+use reef_store_core::attest::CheckedWitness;
+use reef_store_core::errors::repository_not_found;
+use reef_store_core::grpc::NotImplementedLayer;
+use reef_store_core::limits::MAX_BATCH_BYTES;
+use reef_store_core::log::op_chain;
+use reef_store_core::names::{RefKey, hex_of, parse_object_id};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
@@ -46,46 +52,6 @@ mod log;
 mod objects;
 mod refs;
 
-/// The largest object encoding, 16 MiB (ADR 0128 decision 2).
-pub(crate) const MAX_OBJECT: usize = 16 << 20;
-/// The largest part, and the largest object sent whole, 1 MiB.
-pub(crate) const MAX_PART: usize = 1 << 20;
-/// The most object or attestation bytes in one request or frame, 3 MiB.
-pub(crate) const MAX_BATCH_BYTES: usize = 3 << 20;
-/// The most entries of `PutObjects`' `objects` and `parts` together.
-pub(crate) const MAX_BATCH_ENTRIES: usize = 4096;
-/// The most ids one `CheckObjects` or `FetchObjects` request may name.
-pub(crate) const MAX_CHECK_IDS: usize = 10_000;
-/// The most `FetchCommits` wants or haves.
-pub(crate) const MAX_COMMIT_IDS: usize = 1024;
-/// The most `FetchObjects` haves.
-pub(crate) const MAX_HAVE_IDS: usize = 16;
-/// The most attestations in one `PutAttestations` call.
-pub(crate) const MAX_ATTESTATIONS: usize = 50;
-/// The most witnesses a store keeps per attestation.
-pub(crate) const MAX_WITNESSES: usize = 16;
-/// The most witnesses a response carries per attestation.
-pub(crate) const MAX_RESPONSE_WITNESSES: usize = 4;
-/// The most updates one `UpdateRefs` call may carry.
-pub(crate) const MAX_REF_UPDATES: usize = 1000;
-/// The most entries `REF_MOVED` and `OBJECTS_MISSING` metadata carry, because
-/// `grpc-status-details-bin` is an HTTP/2 trailer.
-pub(crate) const MAX_METADATA_ENTRIES: usize = 20;
-/// The longest `UpdateRefs` description, in bytes.
-pub(crate) const MAX_DESCRIPTION_BYTES: usize = 1024;
-/// The longest `reef-agent` value, in bytes.
-pub(crate) const MAX_AGENT_BYTES: usize = 256;
-/// How long an object reported present or accepted is kept, at least.
-pub(crate) const RETAIN_MS: i64 = 24 * 60 * 60 * 1000;
-/// How often an idle subscription sends an empty keepalive frame.
-pub(crate) const KEEPALIVE: Duration = Duration::from_secs(15);
-/// How many operations behind a subscription may be.
-pub(crate) const MAX_BEHIND: u64 = 10_000;
-/// The default and largest page sizes.
-pub(crate) const PAGE_DEFAULT: usize = 100;
-/// The largest page size.
-pub(crate) const PAGE_MAX: usize = 1000;
-
 /// Why `MemoryStore` could not start.
 #[derive(Debug)]
 pub struct StoreError(String);
@@ -98,97 +64,13 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// One ref's key: a bookmark name or a change id.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum RefKey {
-    /// A bookmark name.
-    Bookmark(String),
-    /// A 32-hex change id.
-    ChangeId(String),
-}
-
-impl RefKey {
-    /// The ref as the protocol names it: `bookmark:<name>` or
-    /// `change:<change id>`.
-    pub(crate) fn label(&self) -> String {
-        match self {
-            RefKey::Bookmark(name) => format!("bookmark:{name}"),
-            RefKey::ChangeId(id) => format!("change:{id}"),
-        }
-    }
-
-    /// The ref as a wire message.
-    pub(crate) fn wire(&self) -> v1::Ref {
-        v1::Ref {
-            name: Some(match self {
-                RefKey::Bookmark(name) => v1::r#ref::Name::Bookmark(name.clone()),
-                RefKey::ChangeId(id) => v1::r#ref::Name::ChangeId(id.clone()),
-            }),
-        }
-    }
-
-    /// The ref `wire` names, when it is well formed.
-    pub(crate) fn from_wire(wire: &v1::Ref) -> Option<RefKey> {
-        match wire.name.as_ref()? {
-            v1::r#ref::Name::Bookmark(name) if is_bookmark_ref(name) => {
-                Some(RefKey::Bookmark(name.clone()))
-            }
-            v1::r#ref::Name::ChangeId(id) if is_lower_hex(id, 32) => {
-                Some(RefKey::ChangeId(id.clone()))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Whether `name` is a repository name: one to four segments joined by `/`,
-/// each matching `[a-z0-9][a-z0-9._-]{0,62}`.
-pub(crate) fn is_repository_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.split('/').count() <= 4
-        && name.split('/').all(|segment| {
-            let mut bytes = segment.bytes();
-            bytes
-                .next()
-                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && segment.len() <= 63
-                && bytes.all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-                })
-        })
-}
-
-/// Whether `name` is a bookmark name: non-empty UTF-8 of at most 255 bytes
-/// with no control characters. `/` and other visible characters are allowed,
-/// as jj and git accept `feature/x`.
-pub(crate) fn is_bookmark_ref(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 255 && !name.chars().any(char::is_control)
-}
-
-/// Whether `text` is `len` lowercase hex digits.
-pub(crate) fn is_lower_hex(text: &str, len: usize) -> bool {
-    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// The 32-byte object id `text` is, when it is 64 lowercase hex digits.
-pub(crate) fn parse_object_id(text: &str) -> Option<ObjectId> {
-    if !is_lower_hex(text, 64) {
-        return None;
-    }
-    let mut bytes = [0u8; 32];
-    for (index, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        bytes[index] = u8::try_from(hi * 16 + lo).ok()?;
-    }
-    ObjectId::from_bytes(&bytes).ok()
-}
-
 /// One ref the store holds.
 #[derive(Clone)]
 pub(crate) struct RefEntry {
     pub(crate) commit_id: String,
     pub(crate) visibility: v1::Visibility,
+    pub(crate) owner_token_id: String,
+    pub(crate) owner_identity_id: String,
     pub(crate) updated_sequence: u64,
 }
 
@@ -207,14 +89,6 @@ pub(crate) struct Partial {
     pub(crate) retained_until_ms: i64,
 }
 
-/// One witness the store holds, with the key id `check_witness` computed.
-#[derive(Clone)]
-pub(crate) struct StoredWitness {
-    pub(crate) key_id: String,
-    pub(crate) envelope: Vec<u8>,
-    pub(crate) public_key: Vec<u8>,
-}
-
 /// One attestation the store holds.
 #[derive(Clone)]
 pub(crate) struct StoredAtt {
@@ -226,11 +100,13 @@ pub(crate) struct StoredAtt {
     pub(crate) certificate: Vec<u8>,
     pub(crate) issuer_public_key: Vec<u8>,
     /// In the order stored; one per key id, at most 16.
-    pub(crate) witnesses: Vec<StoredWitness>,
+    pub(crate) witnesses: Vec<CheckedWitness>,
     pub(crate) change_ids: Vec<String>,
     pub(crate) subject_key: String,
     pub(crate) subject_hex: String,
     pub(crate) predicate_type: String,
+    /// The attestation chain at this row's sequence.
+    pub(crate) chain: [u8; 32],
 }
 
 /// One store repository's state.
@@ -244,6 +120,10 @@ pub(crate) struct Repo {
     pub(crate) head_sequence: u64,
     pub(crate) attestation_sequence: u64,
     pub(crate) operations: Vec<v1::StoreOperation>,
+    /// The log's chain at the head operation.
+    pub(crate) chain: [u8; 32],
+    /// The attestation chain at `attestation_sequence`.
+    pub(crate) att_chain: [u8; 32],
     pub(crate) refs: BTreeMap<RefKey, RefEntry>,
     pub(crate) objects: HashMap<ObjectId, StoredObject>,
     /// Keyed by the token whose upload it is and the object id.
@@ -266,6 +146,8 @@ impl Clone for Repo {
             head_sequence: self.head_sequence,
             attestation_sequence: self.attestation_sequence,
             operations: self.operations.clone(),
+            chain: self.chain,
+            att_chain: self.att_chain,
             refs: self.refs.clone(),
             objects: self.objects.clone(),
             partials: self.partials.clone(),
@@ -326,6 +208,8 @@ pub(crate) struct Shared {
     pub(crate) frame_bytes: AtomicUsize,
     /// Frame cut from `Control::cut_after`; `usize::MAX` means none.
     pub(crate) cut_after: AtomicUsize,
+    /// `MemoryStoreBuilder::unreferenced_object_quota`, off by default.
+    pub(crate) unreferenced_object_quota: Option<usize>,
 }
 
 impl Shared {
@@ -475,7 +359,6 @@ impl MemoryStoreBuilder {
 
     /// Starts the store on a loopback port.
     pub async fn start(self) -> Result<MemoryStore, StoreError> {
-        let _ = self.unreferenced_object_quota;
         let (private, _) =
             SigningKey::generate().map_err(|error| StoreError(format!("signing key: {error}")))?;
         let signing = SigningKey::from_pkcs8_pem(&private)
@@ -518,6 +401,7 @@ impl MemoryStoreBuilder {
             shutdown: watch::channel(false).0,
             frame_bytes: AtomicUsize::new(0),
             cut_after: AtomicUsize::new(usize::MAX),
+            unreferenced_object_quota: self.unreferenced_object_quota,
         });
         let (cert_der, key_der, pin) = certificate()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -560,6 +444,7 @@ impl MemoryStoreBuilder {
             .send_compressed(tonic::codec::CompressionEncoding::Zstd);
         let router = Server::builder()
             .layer(auth)
+            .layer(NotImplementedLayer)
             .add_service(v1::repository_service_server::RepositoryServiceServer::new(
                 handler.clone(),
             ))
@@ -820,8 +705,8 @@ impl Control for StoreControl {
         for _ in 0..count {
             repo.head_sequence += 1;
             let sequence = repo.head_sequence;
-            repo.operations.push(v1::StoreOperation {
-                id: hash_hex(format!("{id}:{sequence}").as_bytes()),
+            let mut operation = v1::StoreOperation {
+                id: String::new(),
                 repository_id: id.clone(),
                 sequence,
                 kind: v1::StoreOperationKind::Transition.into(),
@@ -832,7 +717,11 @@ impl Control for StoreControl {
                 agent: String::new(),
                 ref_changes: Vec::new(),
                 attributes: BTreeMap::new(),
-            });
+            };
+            let chain = op_chain(&repo.chain, &operation);
+            operation.id = hex_of(&chain);
+            repo.chain = chain;
+            repo.operations.push(operation);
         }
         drop(data);
         self.shared.bump();
@@ -899,129 +788,10 @@ fn collect(data: &mut Data, now: i64) {
     }
 }
 
-/// SHA-256 of `bytes`, as 64 lowercase hex digits.
-pub(crate) fn hash_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    digest
-        .as_ref()
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            use fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
-}
-
-/// A stable 64-bit fingerprint of `parts`, for page and resume tokens.
-pub(crate) fn fingerprint(parts: &[&[u8]]) -> u64 {
-    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
-    for part in parts {
-        hasher.update(&(part.len() as u64).to_be_bytes());
-        hasher.update(part);
-    }
-    let digest = hasher.finish();
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest.as_ref()[..8]);
-    u64::from_be_bytes(bytes)
-}
-
-/// An opaque continuation token: a request fingerprint and an offset.
-pub(crate) fn make_token(fp: u64, next: usize) -> String {
-    format!("{fp:016x}{:08x}", u32::try_from(next).unwrap_or(u32::MAX))
-}
-
-/// The offset `token` holds for `fp`, when it is one this store issued.
-pub(crate) fn parse_token(token: &str, fp: u64, limit: usize) -> Option<usize> {
-    if token.len() != 24 || !is_lower_hex(token, 24) {
-        return None;
-    }
-    let fp_text = token.get(..16)?;
-    let next_text = token.get(16..)?;
-    let token_fp = u64::from_str_radix(fp_text, 16).ok()?;
-    let next = usize::from_str_radix(next_text, 16).ok()?;
-    (token_fp == fp && next <= limit).then_some(next)
-}
-
-/// The store's error envelope with `code`, `kind`, `reason` and `metadata`.
-pub(crate) fn failure(
-    code: tonic::Code,
-    kind: reef_api::v1::ErrorKind,
-    reason: &str,
-    message: impl Into<String>,
-    metadata: BTreeMap<String, String>,
-) -> tonic::Status {
-    let message = message.into();
-    let detail = reef_api::v1::ErrorDetail {
-        kind: kind.into(),
-        reason: reason.to_owned(),
-        chain: vec![message.clone()],
-        hint: String::new(),
-        next: Vec::new(),
-        metadata,
-    };
-    reef_api::error::status(code, message, &detail)
-}
-
-/// `REPOSITORY_NOT_FOUND`.
-pub(crate) fn repository_not_found(reference: &str) -> tonic::Status {
-    failure(
-        tonic::Code::NotFound,
-        reef_api::v1::ErrorKind::NotFound,
-        reef_api::error::REPOSITORY_NOT_FOUND,
-        format!("no repository {reference:?}"),
-        BTreeMap::from([("repository".to_owned(), reference.to_owned())]),
-    )
-}
-
-/// An `INVALID_ARGUMENT` with `reason` and `metadata`.
-pub(crate) fn invalid_argument(
-    reason: &str,
-    message: impl Into<String>,
-    metadata: BTreeMap<String, String>,
-) -> tonic::Status {
-    failure(
-        tonic::Code::InvalidArgument,
-        reef_api::v1::ErrorKind::InvalidArgument,
-        reason,
-        message,
-        metadata,
-    )
-}
-
-/// A `FAILED_PRECONDITION` with `reason` and `metadata`.
-pub(crate) fn conflict(
-    reason: &str,
-    message: impl Into<String>,
-    metadata: BTreeMap<String, String>,
-) -> tonic::Status {
-    failure(
-        tonic::Code::FailedPrecondition,
-        reef_api::v1::ErrorKind::Conflict,
-        reason,
-        message,
-        metadata,
-    )
-}
-
 /// The repository `reference` names, or `REPOSITORY_NOT_FOUND`.
 pub(crate) fn resolved_repo(data: &Data, reference: &str) -> Result<String, tonic::Status> {
     data.repo_id(reference)
         .ok_or_else(|| repository_not_found(reference))
-}
-
-/// The requested page size: 0 means 100, more than 1,000 means 1,000.
-pub(crate) fn page_size(page_size: i32) -> Result<usize, tonic::Status> {
-    if page_size < 0 {
-        return Err(invalid_argument(
-            "",
-            "page_size is negative",
-            BTreeMap::new(),
-        ));
-    }
-    Ok(match page_size {
-        0 => PAGE_DEFAULT,
-        n => usize::try_from(n).unwrap_or(PAGE_MAX).min(PAGE_MAX),
-    })
 }
 
 #[cfg(test)]

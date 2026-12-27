@@ -42,7 +42,7 @@ async fn the_unreferenced_object_quota_refuses_then_clears_on_a_ref() {
     let repo = suite.fresh_repo("quota", "main").await.expect("repository");
     let (first, first_enc) = fixtures::empty_commit(1);
     let (second, second_enc) = fixtures::empty_commit(2);
-    let (third, third_enc) = fixtures::empty_commit(3);
+    let (_third, third_enc) = fixtures::empty_commit(3);
     suite
         .put_objects(WRITE, &repo.id, vec![first_enc, second_enc], Vec::new())
         .await
