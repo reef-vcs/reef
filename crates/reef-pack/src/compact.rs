@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt as _;
 
 use reef_objects::{ObjectId, kind_of};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 use crate::cache::{ActivePack, CacheError, LockedFile, ObjectCache, remove_file_synced};
 use crate::hook::{self, HookPoint};
@@ -15,32 +15,6 @@ struct LiveRow {
     id: ObjectId,
     offset: i64,
     stored: i64,
-}
-
-/// Restores `PRAGMA synchronous = NORMAL` on every exit, even an early return.
-struct FullSync<'a> {
-    conn: &'a Connection,
-    active: bool,
-}
-
-impl<'a> FullSync<'a> {
-    fn start(conn: &'a Connection) -> Result<Self, CacheError> {
-        conn.execute_batch("PRAGMA synchronous = FULL")?;
-        Ok(FullSync { conn, active: true })
-    }
-
-    fn finish(mut self) {
-        self.active = false;
-        let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL");
-    }
-}
-
-impl Drop for FullSync<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL");
-        }
-    }
 }
 
 fn restore_active_length(active: &mut ActivePack, length: i64) {
@@ -82,7 +56,7 @@ pub(crate) fn compact(cache: &ObjectCache) -> Result<u32, CacheError> {
 
 #[allow(
     clippy::too_many_lines,
-    reason = "one compaction sequence: lock, copy, sync, one full-sync transaction, unlink"
+    reason = "one compaction sequence: lock, copy, sync, one transaction, unlink"
 )]
 fn compact_one(
     cache: &ObjectCache,
@@ -186,15 +160,7 @@ fn compact_one(
 
     let active_pack_id = active.pack_id;
     let conn = cache.index.conn();
-    let full_sync = match FullSync::start(&conn) {
-        Ok(guard) => guard,
-        Err(error) => {
-            restore_active_length(active, base_length);
-            return Err(error);
-        }
-    };
     if let Err(error) = conn.execute_batch("BEGIN IMMEDIATE") {
-        drop(full_sync);
         restore_active_length(active, base_length);
         return Err(error.into());
     }
@@ -239,18 +205,15 @@ fn compact_one(
         Ok(values) => {
             if let Err(error) = conn.execute_batch("COMMIT") {
                 let _ = conn.execute_batch("ROLLBACK");
-                drop(full_sync);
                 restore_active_length(active, base_length);
                 return Err(error.into());
             }
             hook::hit(HookPoint::CompactionAfterCommit);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-            full_sync.finish();
             values
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK");
-            drop(full_sync);
             restore_active_length(active, base_length);
             return Err(error);
         }
@@ -276,9 +239,7 @@ fn retire_empty(
     old_path: &std::path::Path,
 ) -> Result<bool, CacheError> {
     let conn = cache.index.conn();
-    let full_sync = FullSync::start(&conn)?;
     if let Err(error) = conn.execute_batch("BEGIN IMMEDIATE") {
-        drop(full_sync);
         return Err(error.into());
     }
     let body = (|| -> Result<(), CacheError> {
@@ -299,16 +260,13 @@ fn retire_empty(
         Ok(()) => {
             if let Err(error) = conn.execute_batch("COMMIT") {
                 let _ = conn.execute_batch("ROLLBACK");
-                drop(full_sync);
                 return Err(error.into());
             }
             hook::hit(HookPoint::CompactionAfterCommit);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-            full_sync.finish();
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK");
-            drop(full_sync);
             return Err(error);
         }
     }

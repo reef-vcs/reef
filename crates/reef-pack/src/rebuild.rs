@@ -138,7 +138,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
     let old_index_exists = old_index_path.exists();
     let mut old_git_map: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::new();
     let mut old_pack_lengths: HashMap<String, i64> = HashMap::new();
-    if old_index_exists && let Ok(conn) = Connection::open(&old_index_path) {
+    if old_index_exists && let Ok(conn) = crate::index::connect(&old_index_path) {
         if let Ok(mut statement) = conn.prepare("SELECT kind, git_id, reef_id FROM git_map")
             && let Ok(rows) = statement.query_map([], |row| {
                 Ok((
@@ -226,7 +226,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
 
     // Old index's WAL must be folded in and removed before its main file is replaced.
     if old_index_exists {
-        if let Ok(conn) = Connection::open(&old_index_path) {
+        if let Ok(conn) = crate::index::connect(&old_index_path) {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
         for suffix in ["-wal", "-shm"] {

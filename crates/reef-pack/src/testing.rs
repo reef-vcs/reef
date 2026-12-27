@@ -1,8 +1,10 @@
 //! Deterministic crash and concurrency hooks (brief decision 4), exposed only with the
 //! `testing` feature. Production builds never compile this module.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use crate::cache::ObjectCache;
 
 /// A place in a write, recovery or GC step where a test can abort or pause the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -232,6 +234,22 @@ pub fn set_now_ms(ms: Option<i64>) {
 
 static RESYNC_CANDIDATES_HASHED: AtomicU64 = AtomicU64::new(0);
 static RESYNC_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
+static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Resets the count of index transactions that committed.
+pub fn reset_transactions() {
+    TRANSACTIONS.store(0, Ordering::SeqCst);
+}
+
+/// How many index transactions committed since the last reset.
+pub fn transactions() -> u64 {
+    TRANSACTIONS.load(Ordering::SeqCst)
+}
+
+/// Counts one committed index transaction for the testing counters.
+pub(crate) fn count_transaction() {
+    TRANSACTIONS.fetch_add(1, Ordering::SeqCst);
+}
 
 /// Resets the counts of resync candidates and bytes that reached record verification.
 pub fn reset_resync_candidates_hashed() {
@@ -257,6 +275,29 @@ pub(crate) fn count_resync_candidate_hashed(bytes: u64) {
 pub(crate) fn now_override() -> Option<i64> {
     let value = NOW_OVERRIDE.load(Ordering::SeqCst);
     (value != i64::MIN).then_some(value)
+}
+
+/// The cache's live index connection's `PRAGMA synchronous` value (2 is FULL).
+pub fn index_synchronous(cache: &ObjectCache) -> i64 {
+    cache.index_synchronous()
+}
+
+/// The cache's live index connection's `fullfsync` and `checkpoint_fullfsync` values.
+pub fn index_fullfsync(cache: &ObjectCache) -> (i64, i64) {
+    cache.index_fullfsync()
+}
+
+static PENDING_ENTRY_FLUSH_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Overrides the pending-entry count at which the next insert or `set_file_size` flushes, or
+/// restores the real bound with `None`.
+pub fn set_pending_entry_flush_limit(limit: Option<usize>) {
+    PENDING_ENTRY_FLUSH_LIMIT.store(limit.unwrap_or(usize::MAX), Ordering::SeqCst);
+}
+
+pub(crate) fn pending_entry_flush_limit_override() -> Option<usize> {
+    let value = PENDING_ENTRY_FLUSH_LIMIT.load(Ordering::SeqCst);
+    (value != usize::MAX).then_some(value)
 }
 
 pub(crate) fn hit(point: HookPoint) {
