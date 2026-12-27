@@ -8,16 +8,15 @@ use reef_api::store::v1;
 use reef_objects::{Object, ObjectId, decode};
 use reef_store_core::errors::{invalid_resume_token, repository_not_found};
 use reef_store_core::fetch::{
-    CommitPlanner, Emit, ObjectFramer, TreeWalker, validate_fetch_commits,
-    validate_fetch_objects,
+    CommitPlanner, Emit, ObjectFramer, TreeWalker, validate_fetch_commits, validate_fetch_objects,
 };
 use reef_store_core::tokens::{Cursor, make};
 use tonic::Status;
 use tonic::codegen::BoxStream;
 use tonic::codegen::tokio_stream;
 
-use crate::memory::objects::object_state;
 use crate::memory::Shared;
+use crate::memory::objects::object_state;
 
 struct PlanItem {
     id: ObjectId,
@@ -70,7 +69,10 @@ pub(crate) fn fetch_objects(
             break;
         }
         for id in wants {
-            let encoding = repo.objects.get(&id).map(|stored| Arc::clone(&stored.encoding));
+            let encoding = repo
+                .objects
+                .get(&id)
+                .map(|stored| Arc::clone(&stored.encoding));
             walker.feed(id, encoding.as_deref());
         }
     }
@@ -120,12 +122,13 @@ pub(crate) fn fetch_commits(
     let mut planner = CommitPlanner::new(&valid);
     while let Some(ids) = planner.wants() {
         for id in ids {
-            let info = repo.objects.get(&id).and_then(|stored| {
-                match decode(&stored.encoding) {
+            let info = repo
+                .objects
+                .get(&id)
+                .and_then(|stored| match decode(&stored.encoding) {
                     Ok(Object::Commit(commit)) => Some((commit.parents.clone(), None)),
                     _ => None,
-                }
-            });
+                });
             planner.feed(id, info);
         }
     }
@@ -248,12 +251,13 @@ mod tests {
         let mut planner = CommitPlanner::new(&valid);
         while let Some(ids) = planner.wants() {
             for id in ids {
-                let info = repo.objects.get(&id).and_then(|stored| {
-                    match decode(&stored.encoding) {
-                        Ok(Object::Commit(commit)) => Some((commit.parents.clone(), None)),
-                        _ => None,
-                    }
-                });
+                let info =
+                    repo.objects
+                        .get(&id)
+                        .and_then(|stored| match decode(&stored.encoding) {
+                            Ok(Object::Commit(commit)) => Some((commit.parents.clone(), None)),
+                            _ => None,
+                        });
                 planner.feed(id, info);
             }
         }

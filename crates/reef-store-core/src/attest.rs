@@ -11,9 +11,7 @@ use reef_evidence::witness::{self, MAX_WITNESS_ENVELOPE};
 use reef_evidence::{Invalid, MAX_ENVELOPE_BYTES, Verified, provenance};
 use tonic::Status;
 
-use crate::limits::{
-    MAX_ATTESTATIONS, MAX_BATCH_BYTES, MAX_RESPONSE_WITNESSES, MAX_WITNESSES,
-};
+use crate::limits::{MAX_ATTESTATIONS, MAX_BATCH_BYTES, MAX_RESPONSE_WITNESSES, MAX_WITNESSES};
 
 /// One verified witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,8 +202,8 @@ fn check_attestation(
                 ),
             ));
         }
-        let checked = witness::check_witness(&entry.envelope, &entry.public_key, &id)
-            .map_err(|error| {
+        let checked =
+            witness::check_witness(&entry.envelope, &entry.public_key, &id).map_err(|error| {
                 attestation_invalid(
                     index,
                     Some(witness_index),
@@ -382,10 +380,7 @@ pub fn att_chain(
 
 /// The witnesses one response carries: `preferred` key ids first, then the
 /// earliest stored, at most four.
-pub fn response_witnesses(
-    stored: &[CheckedWitness],
-    preferred: &[String],
-) -> Vec<v1::Witness> {
+pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Vec<v1::Witness> {
     let mut chosen: Vec<&CheckedWitness> = Vec::new();
     let mut used: HashSet<&str> = HashSet::new();
     for key_id in preferred {
@@ -475,11 +470,16 @@ mod tests {
     #[test]
     fn a_seventeenth_key_is_refused() {
         // A new attestation with 17 distinct witnesses.
-        let seventeen: Vec<CheckedWitness> = (0..=u8::try_from(MAX_WITNESSES).expect("16 fits u8")).map(witness).collect();
+        let seventeen: Vec<CheckedWitness> = (0..=u8::try_from(MAX_WITNESSES).expect("16 fits u8"))
+            .map(witness)
+            .collect();
         let status = merge(0, None, &checked("a", seventeen), &[]).expect_err("17 witnesses");
         let detail = reef_api::error::detail(&status).expect("ErrorDetail");
         assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
-        assert_eq!(detail.metadata.get("why").map(String::as_str), Some("witnesses"));
+        assert_eq!(
+            detail.metadata.get("why").map(String::as_str),
+            Some("witnesses")
+        );
         assert_eq!(detail.metadata.get("index").map(String::as_str), Some("0"));
 
         // An existing attestation at 16 keys refusing a 17th key.
@@ -493,9 +493,15 @@ mod tests {
         let status = merge(3, Some(&existing), &added, &[]).expect_err("17th key");
         let detail = reef_api::error::detail(&status).expect("ErrorDetail");
         assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
-        assert_eq!(detail.metadata.get("why").map(String::as_str), Some("witnesses"));
+        assert_eq!(
+            detail.metadata.get("why").map(String::as_str),
+            Some("witnesses")
+        );
         assert_eq!(detail.metadata.get("index").map(String::as_str), Some("3"));
-        assert_eq!(detail.metadata.get("witness").map(String::as_str), Some("0"));
+        assert_eq!(
+            detail.metadata.get("witness").map(String::as_str),
+            Some("0")
+        );
     }
 
     #[test]
@@ -505,8 +511,13 @@ mod tests {
             change_ids: BTreeSet::from(["c1".to_owned()]),
         };
         let incoming = checked("a", vec![witness(1), witness(2)]);
-        let merged = merge(0, Some(&existing), &incoming, &["c2".to_owned(), "c1".to_owned()])
-            .expect("merges");
+        let merged = merge(
+            0,
+            Some(&existing),
+            &incoming,
+            &["c2".to_owned(), "c1".to_owned()],
+        )
+        .expect("merges");
         assert_eq!(merged.witnesses, vec![witness(2)]);
         assert!(merged.new_sequence);
         assert_eq!(merged.change_ids, vec!["c1".to_owned(), "c2".to_owned()]);
@@ -516,8 +527,7 @@ mod tests {
             key_ids: vec![witness(1).key_id, witness(2).key_id],
             change_ids: BTreeSet::from(["c1".to_owned(), "c2".to_owned()]),
         };
-        let merged = merge(0, Some(&existing), &incoming, &["c2".to_owned()])
-            .expect("merges");
+        let merged = merge(0, Some(&existing), &incoming, &["c2".to_owned()]).expect("merges");
         assert_eq!(merged.witnesses.len(), 0);
         assert!(!merged.new_sequence);
         assert_eq!(merged.change_ids, vec!["c1".to_owned(), "c2".to_owned()]);

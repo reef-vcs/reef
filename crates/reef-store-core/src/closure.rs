@@ -226,7 +226,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::objects::{batch_complete, verify, Known};
+    use crate::objects::{Known, batch_complete, verify};
 
     fn encode(object: &Object<'_>) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -280,7 +280,10 @@ mod tests {
         let (facts, edges) = crate::objects::inspect(&tree).expect("tree decodes");
         store.insert(tree_id, (facts, edges));
         let outcome = drive(ClosureWalk::new(&[tree_id], None), &store, None);
-        assert!(!outcome.clean(), "a parent without its child is not complete");
+        assert!(
+            !outcome.clean(),
+            "a parent without its child is not complete"
+        );
         assert_eq!(outcome.missing, vec![blob_id]);
         assert_eq!(outcome.newly_complete.len(), 0);
 
@@ -394,9 +397,7 @@ mod tests {
                 0 => encode(&Object::Blob(
                     format!("blob-{index}-{}", rng.random_range(0..1000)).as_bytes(),
                 )),
-                1 => encode(&Object::Symlink(
-                    format!("link-{index}").as_bytes(),
-                )),
+                1 => encode(&Object::Symlink(format!("link-{index}").as_bytes())),
                 2 => {
                     let choices: Vec<usize> = chunks
                         .iter()
@@ -446,7 +447,9 @@ mod tests {
                 3 => {
                     let mut entries = Vec::new();
                     let take = rng.random_range(0..=4);
-                    let names: Vec<String> = (0..take).map(|position| format!("e{position:02}")).collect();
+                    let names: Vec<String> = (0..take)
+                        .map(|position| format!("e{position:02}"))
+                        .collect();
                     for name in &names {
                         let value = if all.is_empty() {
                             EntryValue::Tree(ObjectId::EMPTY_TREE)
@@ -555,9 +558,7 @@ mod tests {
             let mut at = 0usize;
             let mut step = 0usize;
             while at < order.len() {
-                let take = rng
-                    .random_range(1..=12)
-                    .min(order.len() - at);
+                let take = rng.random_range(1..=12).min(order.len() - at);
                 let batch_indices: Vec<usize> = order[at..at + take].to_vec();
                 at += take;
                 let new: Vec<crate::objects::Verified> = batch_indices
@@ -599,7 +600,8 @@ mod tests {
                     let expected = full_walk_clean(&store, id);
                     let actual = flags[&id];
                     assert_eq!(
-                        actual, expected,
+                        actual,
+                        expected,
                         "seed {seed}, batch {step}, object {}: flag {actual} but a full walk says {expected}",
                         id.hex()
                     );

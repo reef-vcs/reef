@@ -9,9 +9,7 @@ use reef_objects::{EntryValue, FormatError, ID_LEN, Kind, Object, ObjectId, deco
 use tonic::Status;
 
 use crate::errors::invalid_argument;
-use crate::limits::{
-    MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART,
-};
+use crate::limits::{MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART};
 
 /// What a stored object's row records about it, for its parent's edge checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,8 +64,7 @@ pub fn satisfies(expect: Expect, facts: &Facts) -> bool {
         Expect::Tree => facts.kind == Kind::Tree,
         Expect::Symlink => facts.kind == Kind::Symlink,
         Expect::File { size } => {
-            matches!(facts.kind, Kind::Blob | Kind::ChunkList)
-                && facts.content_size == Some(size)
+            matches!(facts.kind, Kind::Blob | Kind::ChunkList) && facts.content_size == Some(size)
         }
         Expect::Chunk {
             parent_level,
@@ -82,16 +79,12 @@ pub fn satisfies(expect: Expect, facts: &Facts) -> bool {
             } else if last {
                 match facts.kind {
                     Kind::Blob => true,
-                    Kind::ChunkList => {
-                        facts.level.is_some_and(|level| level < parent_level)
-                    }
+                    Kind::ChunkList => facts.level.is_some_and(|level| level < parent_level),
                     _ => false,
                 }
             } else {
                 facts.kind == Kind::ChunkList
-                    && facts
-                        .level
-                        .is_some_and(|level| level + 1 == parent_level)
+                    && facts.level.is_some_and(|level| level + 1 == parent_level)
             }
         }
     }
@@ -301,12 +294,19 @@ fn object_invalid_id(id: &ObjectId, why: &str) -> Status {
     )
 }
 
-fn object_too_large(message: impl Into<String>, metadata: std::collections::BTreeMap<String, String>) -> Status {
+fn object_too_large(
+    message: impl Into<String>,
+    metadata: std::collections::BTreeMap<String, String>,
+) -> Status {
     invalid_argument(reef_api::error::OBJECT_TOO_LARGE, message, metadata)
 }
 
 fn batch_too_large(message: impl Into<String>) -> Status {
-    invalid_argument(reef_api::error::BATCH_TOO_LARGE, message, std::collections::BTreeMap::new())
+    invalid_argument(
+        reef_api::error::BATCH_TOO_LARGE,
+        message,
+        std::collections::BTreeMap::new(),
+    )
 }
 
 /// Validates a `PutObjects` request (ADR 0127 decision 7).
@@ -395,7 +395,8 @@ pub fn validate_put(request: v1::PutObjectsRequest) -> Result<ValidPut, Status> 
     }
     let mut wholes = Vec::with_capacity(request.objects.len());
     for (index, object) in request.objects.iter().enumerate() {
-        let verified = verify(object).map_err(|error| object_invalid_whole(index, &error.to_string()))?;
+        let verified =
+            verify(object).map_err(|error| object_invalid_whole(index, &error.to_string()))?;
         wholes.push(verified);
     }
     let mut parts = Vec::with_capacity(request.parts.len());
@@ -799,7 +800,10 @@ mod tests {
         // Without the child, the parent is not complete; a known complete child
         // makes it complete.
         let parent = verify(&tree).expect("tree verifies");
-        assert_eq!(batch_complete(std::slice::from_ref(&parent), &HashMap::new()), vec![false]);
+        assert_eq!(
+            batch_complete(std::slice::from_ref(&parent), &HashMap::new()),
+            vec![false]
+        );
         let known = HashMap::from([(
             ObjectId::of(&blob),
             Known {
@@ -846,7 +850,10 @@ mod tests {
         );
         // Probe at offset 0 with no data tells the caller what is held.
         let probe = part(first.id, size, 0, Vec::new());
-        assert_eq!(part_step(None, &probe).expect("probe"), PartStep::Probe { received: 0 });
+        assert_eq!(
+            part_step(None, &probe).expect("probe"),
+            PartStep::Probe { received: 0 }
+        );
         let held = Partial {
             size,
             received: MAX_PART as u64,
@@ -874,7 +881,10 @@ mod tests {
         );
         // The final part completes it.
         let last = part(first.id, size, MAX_PART as u64, vec![7u8; 5]);
-        assert_eq!(part_step(Some(&held), &last).expect("last"), PartStep::Complete);
+        assert_eq!(
+            part_step(Some(&held), &last).expect("last"),
+            PartStep::Complete
+        );
         // A part whose size differs from the partial upload's is refused.
         let other = part(first.id, size + 1, 0, bytes);
         let status = part_step(Some(&held), &other).expect_err("size differs");

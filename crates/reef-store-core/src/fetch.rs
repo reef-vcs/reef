@@ -162,13 +162,7 @@ pub fn validate_fetch_commits(
     }
     let wants = parse_ids(&request.want_ids, "a commit id")?;
     let haves = parse_ids(&request.have_ids, "a commit id")?;
-    let fingerprint = fetch_fingerprint(
-        b"fetch_commits",
-        &request.repository,
-        &wants,
-        &[],
-        &haves,
-    );
+    let fingerprint = fetch_fingerprint(b"fetch_commits", &request.repository, &wants, &[], &haves);
     let resume = if request.resume_token.is_empty() {
         None
     } else {
@@ -254,8 +248,7 @@ impl TreeWalker {
     /// Supplies the encoding for a wanted id; `None` when not stored.
     pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>) {
         self.want_set.remove(&id);
-        self.encodings
-            .insert(id, encoding.map(Arc::<[u8]>::from));
+        self.encodings.insert(id, encoding.map(Arc::<[u8]>::from));
     }
 
     fn request(&mut self, id: ObjectId) {
@@ -277,9 +270,7 @@ impl TreeWalker {
     }
 
     fn emit_missing(&mut self, id: ObjectId) -> Option<Emit> {
-        self.missing_emitted
-            .insert(id)
-            .then_some(Emit::Missing(id))
+        self.missing_emitted.insert(id).then_some(Emit::Missing(id))
     }
 
     fn emit_object(&mut self, id: ObjectId) -> Option<Emit> {
@@ -542,7 +533,8 @@ impl CommitPlanner {
     }
 
     fn enqueue(&mut self, id: ObjectId) {
-        if id == ObjectId::ROOT_COMMIT || self.queued.contains(&id) || self.known.contains_key(&id) {
+        if id == ObjectId::ROOT_COMMIT || self.queued.contains(&id) || self.known.contains_key(&id)
+        {
             return;
         }
         self.queued.insert(id);
@@ -569,8 +561,13 @@ impl CommitPlanner {
                 for parent in &parents {
                     self.enqueue(*parent);
                 }
-                self.known
-                    .insert(id, Some(CommitInfo { parents, generation }));
+                self.known.insert(
+                    id,
+                    Some(CommitInfo {
+                        parents,
+                        generation,
+                    }),
+                );
             }
             None => {
                 self.known.insert(id, None);

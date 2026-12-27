@@ -8,9 +8,7 @@ use reef_api::store::v1;
 use reef_store_core::errors::{invalid_argument, invalid_page_token, repository_not_found};
 use reef_store_core::log::op_chain;
 use reef_store_core::names::{RefKey, RepoId, hex_of, parse_object_id};
-use reef_store_core::refs::{
-    Planned, Recorded, RefPlan, RefRow, RefWrite, validate_update_refs,
-};
+use reef_store_core::refs::{Planned, Recorded, RefPlan, RefRow, RefWrite, validate_update_refs};
 use reef_store_core::tokens::{Cursor, fingerprint, make, page_size, parse};
 use tonic::Status;
 
@@ -49,9 +47,7 @@ pub(crate) fn list_refs(
         RefKey::Bookmark(name) => {
             !filtering || request.bookmarks.iter().any(|wanted| wanted == name)
         }
-        RefKey::ChangeId(id) => {
-            !filtering || request.change_ids.iter().any(|wanted| wanted == id)
-        }
+        RefKey::ChangeId(id) => !filtering || request.change_ids.iter().any(|wanted| wanted == id),
     });
     let mut page: Vec<(&RefKey, &RefEntry)> = Vec::with_capacity(limit);
     let mut more = false;

@@ -47,11 +47,7 @@ pub fn make(fp: Fingerprint, cursor: &Cursor) -> String {
     match cursor {
         Cursor::Sent(next) => format!("{fp}s{next:016x}"),
         Cursor::AfterSequence(sequence) => format!("{fp}q{sequence:016x}"),
-        Cursor::AfterRef(key) => format!(
-            "{fp}r{}{}",
-            key.kind(),
-            hex_of(key.name().as_bytes())
-        ),
+        Cursor::AfterRef(key) => format!("{fp}r{}{}", key.kind(), hex_of(key.name().as_bytes())),
     }
 }
 
@@ -129,7 +125,11 @@ mod tests {
             let token = make(fp, &Cursor::AfterRef(key.clone()));
             assert_eq!(parse(&token, fp), Some(Cursor::AfterRef(key)));
         }
-        for cursor in [Cursor::Sent(0), Cursor::Sent(42), Cursor::AfterSequence(1_000)] {
+        for cursor in [
+            Cursor::Sent(0),
+            Cursor::Sent(42),
+            Cursor::AfterSequence(1_000),
+        ] {
             let token = make(fp, &cursor);
             assert_eq!(parse(&token, fp), Some(cursor));
         }

@@ -392,7 +392,8 @@ async fn run_selected(
             };
         }
     };
-    let mut results: Vec<(&'static str, Result<(), CaseError>)> = Vec::with_capacity(selected.len());
+    let mut results: Vec<(&'static str, Result<(), CaseError>)> =
+        Vec::with_capacity(selected.len());
     for name in selected {
         results.push((name, run_case(&suite, name).await));
     }

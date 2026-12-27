@@ -105,10 +105,7 @@ pub fn check_live(
         return Err(crate::errors::conflict(
             reef_api::error::STORE_RESTORED,
             format!("the store is at epoch {read_epoch}, not {subscribed_epoch}"),
-            std::collections::BTreeMap::from([(
-                "epoch".to_owned(),
-                read_epoch.to_string(),
-            )]),
+            std::collections::BTreeMap::from([("epoch".to_owned(), read_epoch.to_string())]),
         ));
     }
     let behind = head.saturating_sub(cursor);
@@ -294,7 +291,10 @@ mod tests {
         let status = check_live(1, 1, 10_001, 0).expect_err("behind");
         let found = detail(&status);
         assert_eq!(found.reason, reef_api::error::TOO_FAR_BEHIND);
-        assert_eq!(found.metadata.get("head_sequence").map(String::as_str), Some("10001"));
+        assert_eq!(
+            found.metadata.get("head_sequence").map(String::as_str),
+            Some("10001")
+        );
 
         // subscribe_start applies the same bound and the epoch rule.
         let request = v1::SubscribeStoreOperationsRequest {
@@ -305,7 +305,13 @@ mod tests {
             epoch: Some(1),
         };
         let start = subscribe_start(&request, 1, 10_000).expect("starts");
-        assert_eq!(start, Start { cursor: 0, epoch: 1 });
+        assert_eq!(
+            start,
+            Start {
+                cursor: 0,
+                epoch: 1
+            }
+        );
         let status = subscribe_start(&request, 1, 10_001).expect_err("behind");
         assert_eq!(detail(&status).reason, reef_api::error::TOO_FAR_BEHIND);
         let bare_epoch = v1::SubscribeStoreOperationsRequest {
@@ -359,7 +365,10 @@ mod tests {
         let second = op(2, "second".to_owned());
         let chain_two = op_chain(&chain, &second);
         assert_ne!(chain, chain_two);
-        assert_ne!(op_chain(&CHAIN_START, &base), op_chain(&CHAIN_START, &op(1, "other".to_owned())));
+        assert_ne!(
+            op_chain(&CHAIN_START, &base),
+            op_chain(&CHAIN_START, &op(1, "other".to_owned()))
+        );
         let hex = crate::names::hex_of(&chain);
         assert_eq!(hex.len(), 64);
         assert!(crate::names::is_lower_hex(&hex, 64));

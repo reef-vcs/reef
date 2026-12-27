@@ -329,7 +329,12 @@ fn crate_edges() {
     );
     assert_eq!(
         reef_dependencies(&metadata, "reef-store-testing", &shipped),
-        ["reef-api", "reef-evidence", "reef-objects", "reef-store-core"]
+        [
+            "reef-api",
+            "reef-evidence",
+            "reef-objects",
+            "reef-store-core"
+        ]
     );
     assert_eq!(
         reef_dependencies(&metadata, "reef-broker", &shipped),

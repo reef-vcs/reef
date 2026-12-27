@@ -44,7 +44,9 @@ pub(crate) fn list_store_operations(
             _ => return Err(invalid_page_token()),
         }
     };
-    let floor = cursor.map_or(request.after_sequence, |after| after.max(request.after_sequence));
+    let floor = cursor.map_or(request.after_sequence, |after| {
+        after.max(request.after_sequence)
+    });
     let mut filtered = repo.operations.iter().filter(|op| op.sequence > floor);
     let mut operations = Vec::new();
     while operations.len() < limit {
@@ -215,7 +217,11 @@ pub(crate) fn subscribe_store_operations(
     let attestation_sequence = repo.attestation_sequence;
     let mut packer = LogFramer::new(change_ids.clone(), bookmarks.clone(), false);
     packer.set_meta(attestation_sequence, data.epoch);
-    for op in repo.operations.iter().filter(|op| op.sequence > cursor_start) {
+    for op in repo
+        .operations
+        .iter()
+        .filter(|op| op.sequence > cursor_start)
+    {
         if let Some(frame) = packer.push(Arc::new(op.clone())) {
             frames.push(frame);
         }

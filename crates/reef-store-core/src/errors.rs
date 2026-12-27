@@ -158,7 +158,11 @@ pub fn too_many_subscriptions(limit: usize, bound: Bound) -> Status {
         tonic::Code::Unavailable,
         ErrorKind::Unavailable,
         reef_api::error::TOO_MANY_SUBSCRIPTIONS,
-        format!("the store holds its limit of {} subscriptions ({})", limit, bound.as_str()),
+        format!(
+            "the store holds its limit of {} subscriptions ({})",
+            limit,
+            bound.as_str()
+        ),
         BTreeMap::from([
             ("limit".to_owned(), limit.to_string()),
             ("bound".to_owned(), bound.as_str().to_owned()),

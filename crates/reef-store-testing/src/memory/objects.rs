@@ -282,7 +282,12 @@ pub(crate) fn put_objects(
         return Err(exhausted("unanchored_objects", 1000));
     }
     for verified in &valid.wholes {
-        insert_object(&mut repo, verified.id, Arc::clone(&verified.encoding), retain);
+        insert_object(
+            &mut repo,
+            verified.id,
+            Arc::clone(&verified.encoding),
+            retain,
+        );
     }
     let mut part_results = Vec::with_capacity(valid.parts.len());
     for part in &valid.parts {

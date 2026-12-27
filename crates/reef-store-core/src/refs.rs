@@ -197,7 +197,10 @@ impl RefPlan {
         clippy::new_ret_no_self,
         reason = "the sketch's step-1 constructor returns AlreadyApplied or the plan"
     )]
-    pub fn new(updates: ValidUpdates, current: BTreeMap<RefKey, RefRow>) -> Result<Planned, Status> {
+    pub fn new(
+        updates: ValidUpdates,
+        current: BTreeMap<RefKey, RefRow>,
+    ) -> Result<Planned, Status> {
         let holds: Vec<bool> = updates
             .updates
             .iter()
@@ -253,10 +256,7 @@ impl RefPlan {
     }
 
     /// Steps 3 and 4: completeness and change-id agreement.
-    pub fn check_objects(
-        self,
-        facts: &BTreeMap<ObjectId, CommitFacts>,
-    ) -> Result<RefPlan, Status> {
+    pub fn check_objects(self, facts: &BTreeMap<ObjectId, CommitFacts>) -> Result<RefPlan, Status> {
         let mut missing: Vec<ObjectId> = Vec::new();
         let mut invalid: Vec<ObjectId> = Vec::new();
         let add = |list: &mut Vec<ObjectId>, id: ObjectId| {
@@ -376,9 +376,7 @@ impl RefPlan {
         let mut targets = Vec::new();
         for (update, _held) in self.updates.updates.iter().zip(&self.holds) {
             let existing = self.current.get(&update.key);
-            let old_commit_id = existing
-                .map(|entry| entry.commit.hex())
-                .unwrap_or_default();
+            let old_commit_id = existing.map(|entry| entry.commit.hex()).unwrap_or_default();
             let after_visibility = if update.new.is_none() {
                 existing.map_or(v1::Visibility::Unspecified, |entry| entry.visibility)
             } else {
@@ -422,10 +420,7 @@ impl RefPlan {
             changes.push(v1::RefChange {
                 r#ref: Some(update.key.wire()),
                 old_commit_id,
-                new_commit_id: update
-                    .new
-                    .map(|commit| commit.hex())
-                    .unwrap_or_default(),
+                new_commit_id: update.new.map(|commit| commit.hex()).unwrap_or_default(),
                 visibility: i32::from(after_visibility),
             });
         }
@@ -564,10 +559,7 @@ mod tests {
     #[test]
     fn an_update_that_holds_records_nothing() {
         let target = id(1);
-        let current = BTreeMap::from([(
-            RefKey::Bookmark("b".to_owned()),
-            row(target, "tok", ""),
-        )]);
+        let current = BTreeMap::from([(RefKey::Bookmark("b".to_owned()), row(target, "tok", ""))]);
         // The ref already names the commit.
         let valid = validate_update_refs(request(vec![update(bookmark("b"), "", &target.hex())]))
             .expect("valid");
@@ -576,21 +568,16 @@ mod tests {
             Planned::AlreadyApplied
         ));
         // Deleting a ref that is absent also holds.
-        let current = BTreeMap::from([(
-            RefKey::Bookmark("other".to_owned()),
-            row(target, "tok", ""),
-        )]);
-        let valid =
-            validate_update_refs(request(vec![update(bookmark("missing"), "", "")])).expect("valid");
+        let current =
+            BTreeMap::from([(RefKey::Bookmark("other".to_owned()), row(target, "tok", ""))]);
+        let valid = validate_update_refs(request(vec![update(bookmark("missing"), "", "")]))
+            .expect("valid");
         assert!(matches!(
             RefPlan::new(valid, current).expect("planned"),
             Planned::AlreadyApplied
         ));
         // But moving it does not.
-        let current = BTreeMap::from([(
-            RefKey::Bookmark("b".to_owned()),
-            row(target, "tok", ""),
-        )]);
+        let current = BTreeMap::from([(RefKey::Bookmark("b".to_owned()), row(target, "tok", ""))]);
         let valid = validate_update_refs(request(vec![update(
             bookmark("b"),
             &target.hex(),
@@ -646,11 +633,7 @@ mod tests {
             panic!("expected a plan");
         };
         let applied = plan
-            .apply(
-                &BTreeSet::new(),
-                &caller("tok-b", Some("id-b")),
-                at(7),
-            )
+            .apply(&BTreeSet::new(), &caller("tok-b", Some("id-b")), at(7))
             .expect("applied");
         assert_eq!(applied.writes.len(), 2);
         let RefWrite::Upsert(key, updated) = &applied.writes[0] else {
@@ -679,10 +662,8 @@ mod tests {
         let b = id(11);
         let c = id(12);
         let change_hex = "ab".repeat(16);
-        let current = BTreeMap::from([(
-            RefKey::Bookmark("protected".to_owned()),
-            row(a, "tok", ""),
-        )]);
+        let current =
+            BTreeMap::from([(RefKey::Bookmark("protected".to_owned()), row(a, "tok", ""))]);
         let mut facts = BTreeMap::new();
         facts.insert(
             b,
@@ -713,8 +694,11 @@ mod tests {
             update(bookmark("protected"), &id(50).hex(), &b.hex()),
             update(change_ref(&change_hex), "", &c.hex()),
         ]);
-        let status = RefPlan::new(validate_update_refs(failing).expect("valid"), current.clone())
-            .expect_err("step 2");
+        let status = RefPlan::new(
+            validate_update_refs(failing).expect("valid"),
+            current.clone(),
+        )
+        .expect_err("step 2");
         assert_eq!(reason(&status).0, reef_api::error::REF_MOVED);
 
         // Step 3: with the expectation fixed, the incomplete commit reports.
@@ -722,10 +706,11 @@ mod tests {
             update(bookmark("protected"), &a.hex(), &b.hex()),
             update(change_ref(&change_hex), "", &c.hex()),
         ]);
-        let Planned::Plan(plan) =
-            RefPlan::new(validate_update_refs(ordered).expect("valid"), current.clone())
-                .expect("plan")
-        else {
+        let Planned::Plan(plan) = RefPlan::new(
+            validate_update_refs(ordered).expect("valid"),
+            current.clone(),
+        )
+        .expect("plan") else {
             panic!("expected a plan");
         };
         let plan = plan.check_objects(&facts).expect_err("step 3");
@@ -774,7 +759,10 @@ mod tests {
         let applied = plan
             .apply(&BTreeSet::new(), &caller("tok", None), at(2))
             .expect("step 6");
-        assert_eq!(applied.operation.kind, i32::from(v1::StoreOperationKind::Refs));
+        assert_eq!(
+            applied.operation.kind,
+            i32::from(v1::StoreOperationKind::Refs)
+        );
         assert_eq!(applied.operation.ref_changes.len(), 2);
         assert_eq!(applied.targets, vec![b, c]);
         assert_eq!(applied.operation.description, "d");
