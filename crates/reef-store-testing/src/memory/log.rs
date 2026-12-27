@@ -115,6 +115,9 @@ fn drain_live(
     bookmarks: &[String],
 ) -> Option<Result<Vec<v1::SubscribeStoreOperationsResponse>, Status>> {
     let data = shared.lock();
+    if let Err(status) = check_live(subscribed_epoch, data.epoch, *cursor, *cursor) {
+        return Some(Err(status));
+    }
     let repo = data.repos.get(repo_id)?;
     let head = repo.head_sequence;
     if let Err(status) = check_live(subscribed_epoch, data.epoch, head, *cursor) {
