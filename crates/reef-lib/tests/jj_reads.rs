@@ -902,12 +902,19 @@ async fn diff_of(
 }
 
 // 8
-// Git's similarity detection reports a copy from a modified file; ADR 0128
-// decision 7 gives the Reef backend exact renames only, so this test runs on
-// the git backend (`copy_records_are_exact_renames` covers the Reef rule).
+// ADR 0128 decision 7 defines the Reef backend's `get_copy_records` as exact
+// renames only: "reports a rename for each path only in `head` whose file id
+// equals that of a path only in `root` (the first such path in byte order)."
+// Its Consequences add: "`get_copy_records` finds exact renames only. `GetDiff`
+// on a Reef-backend repository shows a renamed and edited file as a delete and
+// an add, where git's similarity detection paired them." Git's similarity
+// detection reports `copy` as Copied from `source`; Reef reports both `copy`
+// and `new/name` as Renamed from `old/name`. Both expectations are asserted.
 #[tokio::test]
 async fn diff_summary_and_copies() {
-    diff_summary_and_copies_on(TestBackend::Git).await;
+    for backend in TestBackend::ALL {
+        diff_summary_and_copies_on(backend).await;
+    }
 }
 
 #[expect(clippy::too_many_lines, reason = "one fixture, every summary case")]
@@ -972,11 +979,15 @@ async fn diff_summary_and_copies_on(backend: TestBackend) {
         .iter()
         .map(|f| (f.path.as_str(), f.kind.unwrap(), f.old_path.as_deref()))
         .collect();
+    let copy_summary = match backend {
+        TestBackend::Git => ("copy", ChangeKind::Copied, Some("source")),
+        TestBackend::Reef => ("copy", ChangeKind::Renamed, Some("old/name")),
+    };
     assert_eq!(
         got,
         [
             ("added", ChangeKind::Added, None),
-            ("copy", ChangeKind::Copied, Some("source")),
+            copy_summary,
             ("delete", ChangeKind::Deleted, None),
             ("exec", ChangeKind::Modified, None),
             ("link", ChangeKind::Modified, None),
@@ -987,6 +998,12 @@ async fn diff_summary_and_copies_on(backend: TestBackend) {
             ("srcx/b", ChangeKind::Modified, None),
         ]
     );
+    if backend == TestBackend::Reef {
+        assert!(
+            !got.iter().any(|(_, kind, _)| *kind == ChangeKind::Copied),
+            "decision 7 gives the Reef backend exact renames only, none Copied: {got:?}"
+        );
+    }
     assert_eq!(page.total, 10);
     assert_eq!(page.from, [hex(&first)]);
     let exec = &page.files[3];
@@ -1015,7 +1032,21 @@ async fn diff_summary_and_copies_on(backend: TestBackend) {
     );
     assert_ne!(old.file_id, [] as [u8; 0]);
     assert_eq!(old.file_id, new.file_id, "the same content");
-    assert_eq!(pair("copy").old.as_ref().unwrap().path, "source");
+    let copy_pair = pair("copy");
+    match backend {
+        TestBackend::Git => {
+            assert_eq!(copy_pair.kind, ChangeKind::Copied);
+            assert_eq!(copy_pair.old.as_ref().unwrap().path, "source");
+        }
+        TestBackend::Reef => {
+            assert_eq!(copy_pair.kind, ChangeKind::Renamed);
+            assert_eq!(copy_pair.old.as_ref().unwrap().path, "old/name");
+            assert!(
+                !pairs.iter().any(|p| p.kind == ChangeKind::Copied),
+                "decision 7 gives the Reef backend exact renames only: {pairs:?}"
+            );
+        }
+    }
     assert!(pair("added").old.is_none());
     assert!(pair("delete").new.is_none());
     let link = pair("link").new.as_ref().unwrap();
