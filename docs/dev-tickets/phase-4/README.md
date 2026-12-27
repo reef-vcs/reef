@@ -4,7 +4,7 @@ Source of truth for scope: [`docs/dev-phases.md`](../../dev-phases.md#phase-4-sh
 
 R4.01 (store protocol) and R4.03 (Reef object backend) are the foundation: every other Phase 4 row builds on one of them. Their designs are [ADR 0127](../../adr/0127-store-protocol.md) and [ADR 0128](../../adr/0128-reef-object-backend.md), both accepted on 2026-12-25. The briefs implement those records decision by decision and add what the code needed that the records did not say.
 
-R4.02 (store server) is the first row built on the foundation: the server for R4.01's protocol, over R4.03's object format. Its design is [ADR 0129](../../adr/0129-store-server.md), proposed on 2026-12-27, and its brief is [R4.02-store-server.md](R4.02-store-server.md).
+R4.02 (store server) is the first row built on the foundation: the server for R4.01's protocol, over R4.03's object format. Its design is [ADR 0129](../../adr/0129-store-server.md), accepted on 2026-12-27, and its brief is [R4.02-store-server.md](R4.02-store-server.md).
 
 ## What Phase 3 left behind and what every Phase 4 brief builds on
 
@@ -88,7 +88,7 @@ These were decided while writing the briefs (2026-12-24), from ADRs 0127 and 012
 - **R4.09 pins whose witnesses count.** A daemon counts only its own authority's witnesses until a repository can pin other authorities and stores; R4.09 adds that pinning, under ADR 0127 decision 11's rule, and decides who may add a witness to an attestation that already exists (0127, open questions).
 - **R4.18's restore raises the store's epoch.** A daemon that sees a higher epoch, or a lower sequence in the same epoch, imports nothing and stops following that store until an operator runs `reef repo store-reset` (ADR 0127 decision 13). The store's signing key, which R4.18 already backs up for landing receipts, also signs witnesses (decision 11).
 
-These were decided while writing the R4.02 brief (2026-12-27), from ADR 0129, which is proposed. `dev-phases.md`'s R4.02 and R4.18 rows were edited to match in the same change.
+These were decided while writing the R4.02 brief (2026-12-27), from ADR 0129, accepted on 2026-12-27. `dev-phases.md`'s R4.02 and R4.18 rows were edited to match in the same change.
 
 - **R4.02 builds the server on a protocol core shared with `MemoryStore`, and keeps no state outside Postgres and one bucket.** "Rust service, Postgres metadata, S3-compatible blob storage" is a stateless `reef-store` binary over a new publishable crate, `reef-store-core`, which holds every storage-free rule of the protocol and which `MemoryStore` drives too; a differential test compares the two (ADR 0129 decision 1). Postgres holds every row, and the bucket holds verified object encodings in segments, a ledger of every position the store has shown, and an ownership fence (decisions 4, 5 and 8). The store's epoch becomes per repository, and a store-wide raise happens at `restore-finish --takeover`; this amends ADR 0127 decision 13 (see "Amended records"). "Health and readiness endpoints and operational metrics in Prometheus format" are on a loopback ops port outside the auth layer, and "Docker image" is a distroless image of the release's musl binary (decisions 14 and 16). R4.02 also issues the store's tokens and seals its signing key, which R4.09 and R4.11 build on (decisions 11 and 12).
 - **R4.18 inherits four restore rules from R4.02.** It never rolls back the bucket's `meta/`, `l/` or `trash/` keys; restores Postgres only to a point within the retention window, less `gc.skew_margin`, when `restore-finish` runs; ends every restore with `restore-finish --takeover`, which raises the epochs unless `--same-history` proves nothing shown was lost; and, when both layers are restored, puts the bucket's restore point at or after the database's and before the database's plus the window (ADR 0129 decision 8). design.md's "an object storage backup taken before the database backup" holds only for a bucket kept live; R4.02's PR 2 corrects `docs/design.md`.
@@ -117,9 +117,9 @@ ADR 0127 and ADR 0128 amend thirteen accepted records, 0055 by both. Each amende
 | [0063](../../adr/0063-change-lifecycle.md) | 0127 | the store's record wins for a change with a ref on it |
 | [0064](../../adr/0064-landing-service-local.md) | 0127 | a landing request is deduplicated by its request id |
 
-### ADR 0129, when it is accepted
+### Records ADR 0129 amends
 
-ADR 0129 is `proposed`; merging the pull request that adds it accepts nothing. The pull request that accepts it adds the same back-references: an `Amended by` line in each amended record's header, and `accepted (amended by …)` in the [ADR index](../../adr/README.md). Four accepted records are amended:
+ADR 0129 was accepted on 2026-12-27. It amends four accepted records, each of which names it in an `Amended by` line in its header and in the [ADR index](../../adr/README.md):
 
 | ADR | Amended by | What |
 | --- | --- | --- |
@@ -127,5 +127,3 @@ ADR 0129 is `proposed`; merging the pull request that adds it accepts nothing. T
 | [0049](../../adr/0049-remote-listener.md) | 0129 | for the store's listener only: 256 handshakes at once (decision 3); a revoked token's streams end with the revocation's notice, or within 30 s (decision 5); the 16-stream cap per token counts fetch streams only (decision 8); 4,096 connections per replica and 256 per address, counted after PROXY protocol, and no backoff for an address that showed a live token within 10 minutes (decision 11) |
 | [0056](../../adr/0056-evidence-artifact-store-and-retention.md) | 0129 | decision 2's "R4.02's blob storage" is the store's bucket, with the prefix `r/<repo>/a/` reserved for R4.07's `ArtifactBytes` |
 | [0127](../../adr/0127-store-protocol.md) | 0129 | decision 13: the epoch a response, frame or `Repository` carries is its repository's, `reef-store repo-reset` raises one repository's epoch, `GetStoreInfo` reports the store's floor, and a store-wide raise happens at `restore-finish --takeover`; decision 15: the subscription limit is per serving process, `TOO_MANY_SUBSCRIPTIONS` gains `bound` metadata and `UNAVAILABLE` gains `cause`; decision 10: an operation id is the hex of the log's hash chain at that operation |
-
-None of them is edited before then.

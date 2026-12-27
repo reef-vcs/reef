@@ -1,6 +1,6 @@
 # 0129. Store server
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-27
 - Ticket: R4.02
 - Amends:
