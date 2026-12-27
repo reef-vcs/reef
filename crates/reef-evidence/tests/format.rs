@@ -16,7 +16,7 @@ use common::{Expect, KEY_ID, PKCS8_V1_PEM, TREE, claim, key, refusals, signed, s
 use reef_evidence::keys::{PKCS8_V1_PREFIX, SMALL_ORDER, SPKI_PREFIX};
 use reef_evidence::{
     Behavior, Claim, Invalid, KeyId, Outcome, PAYLOAD_TYPE, PublicKey, SigningKey, Statement,
-    TestState, Verified, pae,
+    TestState, TreeDigest, Verified, pae,
 };
 use serde_json::{Value, json};
 
@@ -256,6 +256,7 @@ fn round_trip_and_determinism() {
     );
     let index = &verified.index;
     assert_eq!(index.tree_id, TREE);
+    assert_eq!(index.digest, "gitTree");
     assert_eq!(index.kind, "test");
     assert_eq!(index.result, Outcome::Pass);
     assert_eq!(index.target.as_deref(), Some("crates/reef-lib:jj_writes"));
@@ -467,4 +468,54 @@ fn behavior_refusals_say_why() {
         let error = Verified::check(&fixture.envelope, &fixture.public_key).unwrap_err();
         assert!(error.to_string().contains(message), "{file}: {error}");
     }
+}
+
+// R4.03 PR 8: the digest key decides, not the id's length; a gitTree reader
+// refuses a reefTree statement (fails closed), and a third key is refused.
+#[test]
+fn tree_digest_refuses_a_third_key() {
+    assert!(TreeDigest::from_key("sha256", &"a".repeat(64)).is_err());
+    let bad = common::signed_with(|s| {
+        s["subject"][0]["digest"] = json!({"blake3Tree": "a".repeat(64)});
+    });
+    let error = Verified::check(&bad, &common::spki()).unwrap_err();
+    assert_eq!(error.check(), Some("subject"));
+    let both = common::signed_with(|s| {
+        s["subject"][0]["digest"] = json!({"gitTree": TREE, "reefTree": "a".repeat(64)});
+    });
+    let error = Verified::check(&both, &common::spki()).unwrap_err();
+    assert_eq!(error.check(), Some("subject"));
+}
+
+#[test]
+fn a_git_tree_reader_refuses_a_reef_tree_statement() {
+    let reef = "a".repeat(64);
+    let bytes = common::signed_with(|s| {
+        s["subject"][0]["digest"] = json!({"reefTree": reef});
+    });
+    let verified = Verified::check(&bytes, &common::spki()).unwrap();
+    assert_eq!(verified.index.digest, "reefTree");
+    assert_eq!(verified.index.tree_id, reef);
+    assert_eq!(
+        verified.statement.tree_id(),
+        None,
+        "a gitTree reader fails closed on a reefTree statement"
+    );
+    assert_eq!(
+        verified.statement.tree_digest(),
+        Some(TreeDigest::reef(&reef).unwrap())
+    );
+
+    // The same 64-hex id keyed gitTree is Git, not Reef: the key decides.
+    let git64 = common::signed_with(|s| {
+        s["subject"][0]["digest"] = json!({"gitTree": reef});
+    });
+    let verified = Verified::check(&git64, &common::spki()).unwrap();
+    assert_eq!(verified.index.digest, "gitTree");
+    assert_eq!(
+        verified.statement.tree_digest(),
+        Some(TreeDigest::git(&reef).unwrap())
+    );
+    assert_eq!(verified.statement.tree_id(), Some(reef.as_str()));
+    assert!(TreeDigest::reef(&"a".repeat(40)).is_err());
 }

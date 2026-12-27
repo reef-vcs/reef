@@ -26,7 +26,9 @@ use reef_api::v1::{
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
+use reef_daemon::testing::{
+    SyntheticRepo, TestBackend, TestDaemon, no_automatic_snapshots, test_settings,
+};
 use reef_evidence::{Artifact, Claim, Outcome, SigningKey, TreeDigest};
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_testing::synth::Preset;
@@ -39,20 +41,52 @@ const FIXTURES: &str = concat!(
     "/../reef-evidence/tests/fixtures"
 );
 
-async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, SyntheticRepo) {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
-        no_automatic_snapshots(config);
-        config.file.history.enabled = false;
-        config.file.gc.undo_window = Duration::ZERO;
-        configure(config);
-    })
-    .await;
+async fn fixture_with_on(
+    backend: TestBackend,
+    configure: impl FnOnce(&mut Config),
+) -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+            config.file.gc.undo_window = Duration::ZERO;
+            configure(config);
+        })
+        .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
 
-async fn fixture() -> (TestDaemon, SyntheticRepo) {
-    fixture_with(|_| {}).await
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    fixture_with_on(backend, |_| {}).await
+}
+
+fn digest_key(backend: TestBackend) -> &'static str {
+    match backend {
+        TestBackend::Git => "gitTree",
+        TestBackend::Reef => "reefTree",
+    }
+}
+
+fn digest(backend: TestBackend, tree: &str) -> TreeDigest {
+    match backend {
+        TestBackend::Git => TreeDigest::git(tree).unwrap(),
+        TestBackend::Reef => TreeDigest::reef(tree).unwrap(),
+    }
+}
+
+/// The digest key of the statement in `envelope`.
+fn statement_key(envelope: &[u8]) -> String {
+    let envelope: reef_evidence::Envelope = serde_json::from_slice(envelope).unwrap();
+    let payload: Value =
+        serde_json::from_slice(&envelope.payload_bytes().unwrap()).unwrap();
+    payload["subject"][0]["digest"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone()
 }
 
 async fn create(client: &Client, repo: &str) -> Workspace {
@@ -117,10 +151,15 @@ fn claim(kind: &str, result: Outcome, target: Option<&str>) -> Claim {
     }
 }
 
-/// `claim` about `tree`, signed by `key`.
-fn envelope(claim: &Claim, tree: &str, key: &SigningKey) -> Vec<u8> {
+/// `claim` about `tree` on `backend`, signed by `key`.
+fn envelope(
+    backend: TestBackend,
+    claim: &Claim,
+    tree: &str,
+    key: &SigningKey,
+) -> Vec<u8> {
     claim
-        .sign(&TreeDigest::git(tree).unwrap(), key)
+        .sign(&digest(backend, tree), key)
         .unwrap()
         .to_bytes()
 }
@@ -147,10 +186,17 @@ async fn add(
     key: &SigningKey,
     revision: &str,
 ) -> AddEvidenceResponse {
-    client
+    let expected = statement_key(&envelope);
+    let response = client
         .add_evidence(add_request(ws, envelope, key, revision))
         .await
-        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response.evidence.as_ref().unwrap().tree_digest,
+        expected,
+        "every evidence row names its statement's digest key"
+    );
+    response
 }
 
 fn list(ws: &Workspace) -> ListEvidenceRequest {
@@ -188,12 +234,16 @@ fn counts(daemon: &TestDaemon) -> (u64, u64, u64) {
 // 9
 #[tokio::test(flavor = "multi_thread")]
 async fn add_and_get() {
-    let (daemon, repo) = fixture_with(|config| config.file.provenance.enabled = false).await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) =
+        fixture_with_on(backend, |config| config.file.provenance.enabled = false).await;
     let client = daemon.client.clone().with_agent("tester-agent").unwrap();
     let ws = create(&client, &repo.id).await;
     let at = edit(&client, &ws, "a.txt", "a\n").await;
     let signer = key(1);
     let bytes = envelope(
+        backend,
         &claim("test", Outcome::Pass, Some("unit")),
         &at.tree_id,
         &signer,
@@ -203,6 +253,7 @@ async fn add_and_get() {
     let evidence = first.evidence.unwrap();
     assert_eq!(evidence.evidence_id, sha256(&bytes));
     assert_eq!(evidence.tree_id, at.tree_id);
+    assert_eq!(evidence.tree_digest, digest_key(backend));
     assert_eq!(evidence.kind, "test");
     assert_eq!(evidence.result(), EvidenceResult::Pass);
     assert_eq!(evidence.target, "unit");
@@ -241,11 +292,23 @@ async fn add_and_get() {
         assert_eq!(got.signature(), SignatureCheck::Valid);
     }
 
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT digest FROM evidence WHERE id = ?1",
+            [&evidence.evidence_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, digest_key(backend), "the digest column names the key");
+    drop(conn);
+
     // Trend data: the median add and get over 50 calls.
     let mut adds = Vec::new();
     let mut gets = Vec::new();
     for n in 0..50 {
         let bytes = envelope(
+            backend,
             &claim("test", Outcome::Pass, Some(&format!("t{n}"))),
             &at.tree_id,
             &signer,
@@ -264,15 +327,14 @@ async fn add_and_get() {
         median(gets)
     );
     daemon.stop().await;
+    }
 }
 
 /// A conflicted merge commit of two sides of `on`, made outside the
 /// daemon as a user's `jj` would; its id.
 fn conflicted_commit(root: &Path, on: &str) -> String {
     use jj_lib::backend::{CopyId, TreeValue};
-    use jj_lib::default_backend_factories::{
-        default_backend_factories, default_working_copy_factories,
-    };
+    use jj_lib::default_backend_factories::default_working_copy_factories;
     use jj_lib::object_id::ObjectId as _;
     use jj_lib::repo::Repo as _;
     use jj_lib::repo_path::RepoPathBuf;
@@ -282,7 +344,7 @@ fn conflicted_commit(root: &Path, on: &str) -> String {
         .unwrap()
         .load(
             &settings,
-            &default_backend_factories(),
+            &reef_lib::jj::store_factories(Arc::new(reef_lib::jj::NoSources)),
             &default_working_copy_factories(),
         )
         .unwrap();
@@ -334,9 +396,7 @@ fn conflicted_commit(root: &Path, on: &str) -> String {
 /// a file, so it differs from that base; `(merge, base)`.
 fn merge_commit(root: &Path, on: &str) -> (String, String) {
     use jj_lib::backend::{CopyId, TreeValue};
-    use jj_lib::default_backend_factories::{
-        default_backend_factories, default_working_copy_factories,
-    };
+    use jj_lib::default_backend_factories::default_working_copy_factories;
     use jj_lib::object_id::ObjectId;
     use jj_lib::repo::Repo as _;
     use jj_lib::repo_path::RepoPathBuf;
@@ -346,7 +406,7 @@ fn merge_commit(root: &Path, on: &str) -> (String, String) {
         .unwrap()
         .load(
             &settings,
-            &default_backend_factories(),
+            &reef_lib::jj::store_factories(Arc::new(reef_lib::jj::NoSources)),
             &default_working_copy_factories(),
         )
         .unwrap();
@@ -411,7 +471,9 @@ fn merge_commit(root: &Path, on: &str) -> (String, String) {
 // revision records no link.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_records_the_commits_base() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let ws = create(client, &repo.id).await;
     let at = edit(client, &ws, "a.txt", "a\n").await;
@@ -419,6 +481,7 @@ async fn a_link_records_the_commits_base() {
     let merged = change(client, &ws, &merge).await;
     let signer = key(1);
     let bytes = envelope(
+        backend,
         &claim("signoff", Outcome::Pass, None),
         &merged.tree_id,
         &signer,
@@ -439,7 +502,12 @@ async fn a_link_records_the_commits_base() {
         }
     );
 
-    let bytes = envelope(&claim("signoff", Outcome::Pass, None), &at.tree_id, &signer);
+    let bytes = envelope(
+        backend,
+        &claim("signoff", Outcome::Pass, None),
+        &at.tree_id,
+        &signer,
+    );
     let added = add(client, &ws, bytes, &signer, "").await;
     let unlinked = added.evidence.unwrap().evidence_id;
     let links = daemon
@@ -453,13 +521,16 @@ async fn a_link_records_the_commits_base() {
         "an add by tree alone records no link: {links:?}"
     );
     daemon.stop().await;
+    }
 }
 
 // 10
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "every refusal in turn")]
 async fn add_refusals_through_the_api() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let ws = create(client, &repo.id).await;
     let at = edit(client, &ws, "a.txt", "a\n").await;
@@ -509,8 +580,13 @@ async fn add_refusals_through_the_api() {
 
     let signer = key(1);
     // A tree the repository does not hold.
-    let missing = "1".repeat(40);
-    let bytes = envelope(&claim("test", Outcome::Pass, None), &missing, &signer);
+    let missing = "1".repeat(if backend == TestBackend::Reef { 64 } else { 40 });
+    let bytes = envelope(
+        backend,
+        &claim("test", Outcome::Pass, None),
+        &missing,
+        &signer,
+    );
     let error = client
         .add_evidence(add_request(&ws, bytes, &signer, ""))
         .await
@@ -519,8 +595,13 @@ async fn add_refusals_through_the_api() {
     assert_eq!(error.reason(), reef_api::error::TREE_NOT_FOUND);
     assert_eq!(meta(&error, "tree_id"), missing);
     // A blob's id where a tree's belongs.
-    let blob = blob_id(&repo.root, &at.commit_id, "a.txt");
-    let bytes = envelope(&claim("test", Outcome::Pass, None), &blob, &signer);
+    let blob = blob_id(client, &ws, &at.commit_id, "a.txt").await;
+    let bytes = envelope(
+        backend,
+        &claim("test", Outcome::Pass, None),
+        &blob,
+        &signer,
+    );
     let error = client
         .add_evidence(add_request(&ws, bytes, &signer, ""))
         .await
@@ -529,7 +610,12 @@ async fn add_refusals_through_the_api() {
     assert!(error.to_string().contains("not a tree"), "{error}");
 
     // A revision with another tree.
-    let bytes = envelope(&claim("test", Outcome::Pass, None), &at.tree_id, &signer);
+    let bytes = envelope(
+        backend,
+        &claim("test", Outcome::Pass, None),
+        &at.tree_id,
+        &signer,
+    );
     let error = client
         .add_evidence(add_request(&ws, bytes.clone(), &signer, &parent.commit_id))
         .await
@@ -593,26 +679,36 @@ async fn add_refusals_through_the_api() {
         "{error}"
     );
     daemon.stop().await;
+    }
 }
 
-/// The git blob id of `path` in `commit`.
-fn blob_id(root: &Path, commit: &str, path: &str) -> String {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", &format!("{commit}:{path}")])
-        .env("GIT_DIR", root.join(".jj/repo/store/git"))
-        .output()
+/// The store id of the file `path` in `commit`.
+async fn blob_id(client: &Client, ws: &Workspace, commit: &str, path: &str) -> String {
+    let listing = client
+        .list_files(v1::ListFilesRequest {
+            workspace: ws.id.clone(),
+            revision: commit.to_owned(),
+            recursive: true,
+            skip_snapshot: true,
+            ..v1::ListFilesRequest::default()
+        })
+        .await
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    listing
+        .entries
+        .into_iter()
+        .find(|entry| entry.path == path)
+        .map(|entry| entry.file_id)
+        .unwrap_or_else(|| panic!("{path} is in the listing"))
 }
 
 // 11
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "one change through its rewrites")]
 async fn links_survive_rewrites() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let ws = create(client, &repo.id).await;
     let c = edit(client, &ws, "a.txt", "a\n").await;
@@ -621,7 +717,12 @@ async fn links_survive_rewrites() {
     let added = add(
         client,
         &ws,
-        envelope(&claim("test", Outcome::Pass, None), &tree, &signer),
+        envelope(
+            backend,
+            &claim("test", Outcome::Pass, None),
+            &tree,
+            &signer,
+        ),
         &signer,
         &c.commit_id,
     )
@@ -747,6 +848,7 @@ async fn links_survive_rewrites() {
         "`current` is only for a listing by change"
     );
     daemon.stop().await;
+    }
 }
 
 /// An object test 12 added: its id, tree, result, kind and key id.
@@ -756,7 +858,9 @@ type Added = (String, String, Outcome, String, String);
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "each filter, then pages")]
 async fn list_filters_and_pages() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let ws = create(client, &repo.id).await;
     let at = edit(client, &ws, "a.txt", "a\n").await;
@@ -776,7 +880,7 @@ async fn list_filters_and_pages() {
         let added = add(
             client,
             &ws,
-            envelope(&claim(kind, result, Some(&target)), tree, signer),
+            envelope(backend, &claim(kind, result, Some(&target)), tree, signer),
             signer,
             "",
         )
@@ -907,6 +1011,7 @@ async fn list_filters_and_pages() {
                 client,
                 &ws,
                 envelope(
+                    backend,
                     &claim("test", Outcome::Pass, Some(&target)),
                     &trees[0],
                     signer,
@@ -994,6 +1099,7 @@ async fn list_filters_and_pages() {
     assert_eq!(ids(&snapshotted), BTreeSet::new(), "the new tree has none");
     assert_ne!(change(client, &ws, "@").await.tree_id, at.tree_id);
     daemon.stop().await;
+    }
 }
 
 // 13
@@ -1003,7 +1109,9 @@ async fn list_filters_and_pages() {
     reason = "an envelope, then columns, then the repair"
 )]
 async fn tampering_shows_invalid() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let ws = create(client, &repo.id).await;
     let at = edit(client, &ws, "a.txt", "a\n").await;
@@ -1011,7 +1119,12 @@ async fn tampering_shows_invalid() {
     let mut added = Vec::new();
     let mut envelopes = Vec::new();
     for kind in ["test", "lint", "build"] {
-        let bytes = envelope(&claim(kind, Outcome::Pass, None), &at.tree_id, &signer);
+        let bytes = envelope(
+            backend,
+            &claim(kind, Outcome::Pass, None),
+            &at.tree_id,
+            &signer,
+        );
         let response = add(client, &ws, bytes.clone(), &signer, "").await;
         added.push(response.evidence.unwrap().evidence_id);
         envelopes.push(bytes);
@@ -1062,7 +1175,7 @@ async fn tampering_shows_invalid() {
     let parent = change(client, &ws, "@-").await;
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE evidence SET result = 'fail', kind = 'build', tree_id = ?1 WHERE id = ?2",
+        "UPDATE evidence SET result = 'fail', kind = 'build', tree_id = ?1, digest = 'bogus' WHERE id = ?2",
         rusqlite::params![parent.tree_id, added[1]],
     )
     .unwrap();
@@ -1081,6 +1194,11 @@ async fn tampering_shows_invalid() {
     assert_eq!(got.kind, "lint", "the payload's kind");
     assert_eq!(got.result(), EvidenceResult::Pass, "the payload's result");
     assert_eq!(got.tree_id, at.tree_id, "the payload's tree");
+    assert_eq!(
+        got.tree_digest,
+        digest_key(backend),
+        "the payload's digest key"
+    );
     let got = client.get_evidence(&repo.id, &added[2]).await.unwrap();
     let got = got.evidence.unwrap();
     assert_eq!(got.signature(), SignatureCheck::Invalid);
@@ -1122,14 +1240,20 @@ async fn tampering_shows_invalid() {
         assert_eq!(evidence.signature(), SignatureCheck::Valid, "{evidence:?}");
     }
     daemon.stop().await;
+    }
 }
 
 // 14
 #[tokio::test(flavor = "multi_thread")]
 async fn survives_gc_backup_and_forget() {
+    for backend in TestBackend::ALL {
+        backend.announce();
     // The counts below are evidence's own: provenance's held keys (R3.04),
     // which edits naming the workspace record, would join `evidence_keys`.
-    let (daemon, repo) = fixture_with(|config| config.file.provenance.enabled = false).await;
+    let (daemon, repo) = fixture_with_on(backend, |config| {
+        config.file.provenance.enabled = false;
+    })
+    .await;
     let client = &daemon.client;
     let ws = create(client, &repo.id).await;
     let c = edit(client, &ws, "unique.txt", "only here\n").await;
@@ -1137,7 +1261,12 @@ async fn survives_gc_backup_and_forget() {
     let id = add(
         client,
         &ws,
-        envelope(&claim("test", Outcome::Pass, None), &c.tree_id, &signer),
+        envelope(
+            backend,
+            &claim("test", Outcome::Pass, None),
+            &c.tree_id,
+            &signer,
+        ),
         &signer,
         &c.commit_id,
     )
@@ -1196,7 +1325,7 @@ async fn survives_gc_backup_and_forget() {
     // Forget deletes this repository's evidence and links, keeps the keys,
     // and leaves another repository's alone.
     let other_root = daemon.tmp.path().join("other");
-    reef_daemon::testing::init_synthetic_repo(&other_root, Preset::Small);
+    reef_daemon::testing::init_synthetic_repo_on(&other_root, Preset::Small, backend);
     let other = client
         .register_repository(&other_root, v1::IfNotJj::InitAlongsideGit)
         .await
@@ -1209,6 +1338,7 @@ async fn survives_gc_backup_and_forget() {
         client,
         &other_ws,
         envelope(
+            backend,
             &claim("test", Outcome::Pass, None),
             &other_change.tree_id,
             &signer,
@@ -1228,6 +1358,7 @@ async fn survives_gc_backup_and_forget() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].change_ids, [other_change.change_id]);
     daemon.stop().await;
+    }
 }
 
 fn remote_on(config: &mut Config) {
@@ -1301,51 +1432,64 @@ async fn remote_and_access() {
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
         .init();
-    let (daemon, repo) = fixture_with(remote_on).await;
-    let ws = create(&daemon.client, &repo.id).await;
-    let at = edit(&daemon.client, &ws, "a.txt", "a\n").await;
-    let signer = key(1);
-    let (writer, writer_id) = remote_client(&daemon, "writer", RemoteScope::Write).await;
-    let added = add(
-        &writer,
-        &ws,
-        envelope(&claim("test", Outcome::Pass, None), &at.tree_id, &signer),
-        &signer,
-        "@",
-    )
-    .await
-    .evidence
-    .unwrap();
-    assert_eq!(added.remote_token_id, writer_id);
-
-    let (reader, _) = remote_client(&daemon, "reader", RemoteScope::Read).await;
-    let error = reader
-        .add_evidence(add_request(
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_with_on(backend, remote_on).await;
+        let ws = create(&daemon.client, &repo.id).await;
+        let at = edit(&daemon.client, &ws, "a.txt", "a\n").await;
+        let signer = key(1);
+        let (writer, writer_id) = remote_client(&daemon, "writer", RemoteScope::Write).await;
+        let added = add(
+            &writer,
             &ws,
-            envelope(&claim("lint", Outcome::Pass, None), &at.tree_id, &signer),
+            envelope(
+                backend,
+                &claim("test", Outcome::Pass, None),
+                &at.tree_id,
+                &signer,
+            ),
             &signer,
-            "",
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
-    let listed = reader
-        .list_evidence(
-            ListEvidenceRequest {
-                repo: repo.id.clone(),
-                ..ListEvidenceRequest::default()
-            },
-            0,
+            "@",
         )
         .await
+        .evidence
         .unwrap();
-    assert_eq!(listed.items.len(), 1);
-    let got = reader
-        .get_evidence(&repo.id, &added.evidence_id)
-        .await
-        .unwrap();
-    assert_eq!(got.evidence.unwrap().remote_token_id, writer_id);
-    daemon.stop().await;
+        assert_eq!(added.remote_token_id, writer_id);
+
+        let (reader, _) = remote_client(&daemon, "reader", RemoteScope::Read).await;
+        let error = reader
+            .add_evidence(add_request(
+                &ws,
+                envelope(
+                    backend,
+                    &claim("lint", Outcome::Pass, None),
+                    &at.tree_id,
+                    &signer,
+                ),
+                &signer,
+                "",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
+        let listed = reader
+            .list_evidence(
+                ListEvidenceRequest {
+                    repo: repo.id.clone(),
+                    ..ListEvidenceRequest::default()
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.items.len(), 1);
+        let got = reader
+            .get_evidence(&repo.id, &added.evidence_id)
+            .await
+            .unwrap();
+        assert_eq!(got.evidence.unwrap().remote_token_id, writer_id);
+        daemon.stop().await;
+    }
 
     let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
     let audit: Vec<&str> = text
@@ -1358,4 +1502,99 @@ async fn remote_and_access() {
             .any(|line| line.contains("remote write") && line.contains("AddEvidence")),
         "{audit:#?}"
     );
+}
+
+// R4.03 PR 8 test 2: the key decides, not the length; a gitTree reader
+// refuses a reefTree statement (fails closed), and a third key is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_tree_reader_refuses_a_reef_tree_statement() {
+    TestBackend::Reef.announce();
+    let (daemon, repo) = fixture_on(TestBackend::Reef).await;
+    let client = &daemon.client;
+    let ws = create(client, &repo.id).await;
+    let at = edit(client, &ws, "a.txt", "a\n").await;
+    let signer = key(1);
+
+    // A reefTree statement about the change's tree is accepted, and the
+    // row's digest column names reefTree.
+    let reef_bytes = envelope(
+        TestBackend::Reef,
+        &claim("test", Outcome::Pass, None),
+        &at.tree_id,
+        &signer,
+    );
+    let evidence = add(client, &ws, reef_bytes, &signer, &at.commit_id)
+        .await
+        .evidence
+        .unwrap();
+    assert_eq!(evidence.tree_digest, "reefTree");
+    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    let digest: String = conn
+        .query_row(
+            "SELECT digest FROM evidence WHERE id = ?1",
+            [&evidence.evidence_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, "reefTree");
+    drop(conn);
+
+    // Decoded, the statement is Reef: the gitTree-only reader refuses it,
+    // while the key-aware reader sees Reef with the same 64-hex id.
+    let full = client
+        .get_evidence(&repo.id, &evidence.evidence_id)
+        .await
+        .unwrap()
+        .evidence
+        .unwrap();
+    let envelope: reef_evidence::Envelope = serde_json::from_slice(&full.envelope).unwrap();
+    let statement: reef_evidence::Statement =
+        serde_json::from_slice(&envelope.payload_bytes().unwrap()).unwrap();
+    assert_eq!(
+        statement.tree_id(),
+        None,
+        "a gitTree reader fails closed on a reefTree statement"
+    );
+    let parsed = statement.tree_digest().unwrap();
+    assert_eq!(parsed, TreeDigest::reef(&at.tree_id).unwrap());
+    assert_eq!(parsed.key(), "reefTree");
+    assert_eq!(parsed.as_str(), at.tree_id);
+
+    // The same 64-hex id keyed gitTree is refused on this Reef repository:
+    // the key, not the length, decides, and mislabeled evidence fails closed.
+    let mislabeled = claim("test", Outcome::Pass, None)
+        .sign(&TreeDigest::git(&at.tree_id).unwrap(), &signer)
+        .unwrap()
+        .to_bytes();
+    let before = counts(&daemon);
+    let error = client
+        .add_evidence(add_request(&ws, mislabeled, &signer, ""))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), reef_api::error::TREE_NOT_FOUND, "{error}");
+    assert_eq!(meta(&error, "tree_id"), at.tree_id);
+    assert_eq!(counts(&daemon), before, "nothing was stored");
+
+    // A third key is refused by the format, and a 64-hex gitTree id is Git,
+    // not Reef.
+    assert!(TreeDigest::from_key("sha256", &"a".repeat(64)).is_err());
+    assert_eq!(TreeDigest::git(&at.tree_id).unwrap().key(), "gitTree");
+    daemon.stop().await;
+
+    // A reefTree statement on a git repository is refused too.
+    TestBackend::Git.announce();
+    let (daemon, repo) = fixture_on(TestBackend::Git).await;
+    let client = &daemon.client;
+    let ws = create(client, &repo.id).await;
+    let _at = edit(client, &ws, "a.txt", "a\n").await;
+    let reef_bytes = claim("test", Outcome::Pass, None)
+        .sign(&TreeDigest::reef(&"a".repeat(64)).unwrap(), &signer)
+        .unwrap()
+        .to_bytes();
+    let error = client
+        .add_evidence(add_request(&ws, reef_bytes, &signer, ""))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), reef_api::error::TREE_NOT_FOUND, "{error}");
+    daemon.stop().await;
 }

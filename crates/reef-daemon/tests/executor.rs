@@ -15,18 +15,23 @@
 )]
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use reef_api::v1::{
     self, CancelJobRequest, ClaimJobRequest, CompleteJobRequest, CreateIdentityRequest,
-    CreateWorkspaceRequest, ExecutorInfo, GetJobRequest, IdentityKind, Job, JobOutcome, JobState,
-    ListEvidenceRequest, ListJobsRequest, PresenceKind, RemoteScope, SignedEvidence,
-    SubmitJobRequest, SubscribePresenceRequest, UpdateJobRequest, Workspace, submit_job_request,
+    CreateWorkspaceRequest, EditFilesRequest, ExecutorInfo, FileEdit, GetJobRequest, IdentityKind,
+    Job, JobOutcome, JobState, LandChangeRequest, LandingOutcome, ListEvidenceRequest,
+    ListJobsRequest, PresenceKind, RemoteScope, SignedEvidence, SubmitJobRequest,
+    SubscribePresenceRequest, TransitionChangeRequest, UpdateJobRequest, Workspace,
+    edit_files_request, file_edit, submit_job_request,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_daemon::testing::{
+    SyntheticRepo, TestBackend, TestDaemon, no_automatic_snapshots, test_settings,
+};
 use reef_evidence::session::Actor;
 use reef_evidence::{Artifact, Claim, Outcome, SigningKey, TreeDigest};
 use reef_testing::synth::Preset;
@@ -48,6 +53,70 @@ async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, Synth
 
 async fn fixture() -> (TestDaemon, SyntheticRepo) {
     fixture_with(|_| {}).await
+}
+
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+            config.file.gc.undo_window = Duration::ZERO;
+        })
+        .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    (daemon, repo)
+}
+
+/// A new commit on `on` writing each of `files`, outside any workspace.
+async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]) -> v1::Change {
+    client
+        .edit_files(EditFilesRequest {
+            repo: repo.to_owned(),
+            target: Some(edit_files_request::Target::NewOn(on.to_owned())),
+            edits: files
+                .iter()
+                .map(|(path, text)| FileEdit {
+                    path: (*path).to_owned(),
+                    action: Some(file_edit::Action::Content(text.as_bytes().to_vec())),
+                    executable: None,
+                })
+                .collect(),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+        .change
+        .unwrap()
+}
+
+/// Sets a local bookmark from outside the daemon, as `jj bookmark set` would.
+async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
+    use jj_lib::backend::CommitId;
+    use jj_lib::default_backend_factories::default_working_copy_factories;
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::RefName;
+    let (root, name, commit) = (repo.root.clone(), name.to_owned(), commit.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let settings = test_settings();
+        let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&root)
+            .unwrap()
+            .load(
+                &settings,
+                &reef_lib::jj::store_factories(Arc::new(reef_lib::jj::NoSources)),
+                &default_working_copy_factories(),
+            )
+            .unwrap();
+        let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
+        let mut tx = repo.start_transaction();
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new(name),
+            RefTarget::normal(CommitId::try_from_hex(&commit).unwrap()),
+        );
+        pollster::block_on(tx.commit("bookmark set")).unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 async fn create(client: &Client, repo: &str) -> Workspace {
@@ -87,10 +156,14 @@ fn executor(name: &str, kinds: &[&str], labels: &[&str]) -> ExecutorInfo {
     }
 }
 
-fn claim_request(info: ExecutorInfo, wait: Duration) -> ClaimJobRequest {
+fn claim_request_with(
+    info: ExecutorInfo,
+    wait: Duration,
+    protocol_version: u32,
+) -> ClaimJobRequest {
     ClaimJobRequest {
         executor: Some(info),
-        protocol_version: 1,
+        protocol_version,
         repos: Vec::new(),
         wait: Some(prost_types::Duration {
             seconds: i64::try_from(wait.as_secs()).unwrap(),
@@ -100,13 +173,17 @@ fn claim_request(info: ExecutorInfo, wait: Duration) -> ClaimJobRequest {
     }
 }
 
+fn claim_request(info: ExecutorInfo, wait: Duration) -> ClaimJobRequest {
+    claim_request_with(info, wait, 1)
+}
+
 /// Claims at once; `None` when nothing matched.
 async fn claim(client: &Client, info: ExecutorInfo) -> Option<(Job, String)> {
     let response = client
         .claim_job(claim_request(info, Duration::ZERO))
         .await
         .unwrap();
-    assert_eq!(response.protocol_version, 1);
+    assert_eq!(response.protocol_version, reef_api::EXECUTOR_PROTOCOL);
     response.job.map(|job| (job, response.claim_token))
 }
 
@@ -151,11 +228,12 @@ fn claim_of(kind: &str, result: Outcome, target: Option<&str>, started: SystemTi
 }
 
 fn signed(claim: &Claim, tree: &str, key: &SigningKey) -> SignedEvidence {
+    signed_with_digest(claim, &TreeDigest::git(tree).unwrap(), key)
+}
+
+fn signed_with_digest(claim: &Claim, digest: &TreeDigest, key: &SigningKey) -> SignedEvidence {
     SignedEvidence {
-        envelope: claim
-            .sign(&TreeDigest::git(tree).unwrap(), key)
-            .unwrap()
-            .to_bytes(),
+        envelope: claim.sign(digest, key).unwrap().to_bytes(),
         public_key: key.public_key().spki().to_vec(),
     }
 }
@@ -431,7 +509,7 @@ async fn claims_match_and_order() {
         .await
         .unwrap();
     assert!(response.job.is_none() && response.claim_token.is_empty());
-    assert_eq!(response.protocol_version, 1);
+    assert_eq!(response.protocol_version, reef_api::EXECUTOR_PROTOCOL);
 
     let (low, _) = submit(client, submit_request(&ws, &["test"], &["a"])).await;
     let (high, _) = submit(
@@ -2047,5 +2125,177 @@ async fn timings() {
         median(batches),
         read
     );
+    daemon.stop().await;
+}
+
+// R4.03 PR 8 test 1: a job on a Reef-backend repository is protocol 2,
+// names the tree's digest key, and its evidence satisfies policy at the gate.
+#[expect(clippy::too_many_lines, reason = "a job, its evidence and its landing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_on_a_reef_backend_repository_runs() {
+    TestBackend::Reef.announce();
+    let (daemon, repo) = fixture_on(TestBackend::Reef).await;
+    let client = &daemon.client;
+    client
+        .create_identity(CreateIdentityRequest {
+            name: "alice".to_owned(),
+            kind: IdentityKind::Person.into(),
+            ..CreateIdentityRequest::default()
+        })
+        .await
+        .unwrap();
+    let policy = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.local]
+identities = ["alice"]
+actors = ["executor"]
+
+[[require]]
+name = "tests"
+kinds = ["test"]
+attestors = ["local"]
+
+[landing]
+checks = "proposal"
+"#;
+    let base = commit_on(client, &repo.id, "root()", &[("README.md", "base\n")]).await;
+    let main = commit_on(
+        client,
+        &repo.id,
+        &base.commit_id,
+        &[("reef-policy.toml", policy)],
+    )
+    .await;
+    bookmark(&repo, "main", &main.commit_id).await;
+    let change = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            to: v1::LifecycleState::Proposed.into(),
+            destination: String::new(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .unwrap();
+
+    let (job, created) = submit(
+        client,
+        SubmitJobRequest {
+            repo: repo.id.clone(),
+            source: Some(submit_job_request::Source::Revision(change.commit_id.clone())),
+            kinds: vec!["test".to_owned()],
+            ..SubmitJobRequest::default()
+        },
+    )
+    .await;
+    assert!(created);
+    assert_eq!(job.protocol_version, 2, "a Reef job needs protocol 2");
+    let spec = job.spec.clone().unwrap();
+    assert_eq!(spec.tree_digest, "reefTree");
+    assert_eq!(spec.tree_id, change.tree_id);
+
+    // A protocol 2 executor claims it, runs it, and returns reefTree evidence.
+    let response = client
+        .claim_job(claim_request_with(
+            executor("r2", &["test"], &[]),
+            Duration::ZERO,
+            2,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.protocol_version, 2);
+    let (claimed, token) = (response.job.unwrap(), response.claim_token);
+    assert_eq!(claimed.job_id, job.job_id);
+    let key = client
+        .issue_session_key("alice", Actor::Executor, None, "")
+        .await
+        .unwrap()
+        .signing_key;
+    let evidence = signed_with_digest(
+        &claim_of("test", Outcome::Pass, None, now()),
+        &TreeDigest::reef(&spec.tree_id).unwrap(),
+        &key,
+    );
+    let completed = complete(client, &claimed, &token, JobOutcome::Done, vec![evidence])
+        .await
+        .unwrap();
+    assert_eq!(completed.job.unwrap().outcome(), JobOutcome::Done);
+    assert_eq!(completed.accepted.len(), 1);
+
+    let listed = client
+        .list_evidence(
+            ListEvidenceRequest {
+                repo: repo.id.clone(),
+                tree_id: spec.tree_id.clone(),
+                ..ListEvidenceRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tree_digest, "reefTree");
+
+    // The evidence satisfies the policy at the gate.
+    let response = client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let landing = response.landing.unwrap();
+    assert_eq!(
+        landing.outcome(),
+        LandingOutcome::Landed,
+        "{landing:#?}"
+    );
+    daemon.stop().await;
+}
+
+// R4.03 PR 8 test 3: a protocol 1 executor is never given a Reef job.
+#[tokio::test(flavor = "multi_thread")]
+async fn protocol_1_executors_are_not_given_reef_jobs() {
+    TestBackend::Reef.announce();
+    let (daemon, repo) = fixture_on(TestBackend::Reef).await;
+    let client = &daemon.client;
+    let ws = create(client, &repo.id).await;
+    let (job, _) = submit(client, submit_request(&ws, &["test"], &[])).await;
+    assert_eq!(job.protocol_version, 2);
+    assert_eq!(job.spec.as_ref().unwrap().tree_digest, "reefTree");
+
+    let response = client
+        .claim_job(claim_request_with(
+            executor("p1", &["test"], &[]),
+            Duration::ZERO,
+            1,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        response.job.is_none(),
+        "a protocol 1 executor is not given a Reef job"
+    );
+    assert_eq!(response.protocol_version, 2);
+
+    let response = client
+        .claim_job(claim_request_with(
+            executor("p2", &["test"], &[]),
+            Duration::ZERO,
+            2,
+        ))
+        .await
+        .unwrap();
+    let claimed = response.job.unwrap();
+    assert_eq!(claimed.job_id, job.job_id);
+    assert_eq!(claimed.protocol_version, 2);
     daemon.stop().await;
 }

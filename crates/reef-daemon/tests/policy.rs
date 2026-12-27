@@ -11,6 +11,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use reef_api::v1::{
@@ -21,7 +22,9 @@ use reef_api::v1::{
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
+use reef_daemon::testing::{
+    SyntheticRepo, TestBackend, TestDaemon, no_automatic_snapshots, test_settings,
+};
 use reef_evidence::session::Actor;
 use reef_evidence::{Claim, Outcome, SigningKey, TreeDigest};
 use reef_testing::synth::Preset;
@@ -67,6 +70,17 @@ async fn fixture() -> (TestDaemon, SyntheticRepo) {
         remote_on(config);
     })
     .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    (daemon, repo)
+}
+
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+        })
+        .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
@@ -175,9 +189,7 @@ async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]
 /// would.
 fn set_bookmark(root: &Path, name: &str, commit: &str) {
     use jj_lib::backend::CommitId;
-    use jj_lib::default_backend_factories::{
-        default_backend_factories, default_working_copy_factories,
-    };
+    use jj_lib::default_backend_factories::default_working_copy_factories;
     use jj_lib::op_store::RefTarget;
     use jj_lib::ref_name::RefName;
     let settings = test_settings();
@@ -186,7 +198,7 @@ fn set_bookmark(root: &Path, name: &str, commit: &str) {
         .unwrap()
         .load(
             &settings,
-            &default_backend_factories(),
+            &reef_lib::jj::store_factories(Arc::new(reef_lib::jj::NoSources)),
             &default_working_copy_factories(),
         )
         .unwrap();
@@ -241,6 +253,32 @@ async fn add_outcome(
 ) -> v1::Evidence {
     let envelope = claim(kind, result)
         .sign(&TreeDigest::git(tree).unwrap(), key)
+        .unwrap()
+        .to_bytes();
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope,
+            public_key: key.public_key().spki().to_vec(),
+            revision: String::new(),
+        })
+        .await
+        .unwrap()
+        .evidence
+        .unwrap()
+}
+
+/// Adds `kind` evidence about `tree` keyed by `digest`.
+async fn add_digest(
+    client: &Client,
+    repo: &str,
+    digest: &TreeDigest,
+    kind: &str,
+    key: &SigningKey,
+) -> v1::Evidence {
+    let envelope = claim(kind, Outcome::Pass)
+        .sign(digest, key)
         .unwrap()
         .to_bytes();
     client
@@ -1910,4 +1948,70 @@ async fn simulation_remote() {
         reef_daemon::policy::CONCURRENT_EVALUATIONS
     );
     daemon.stop().await;
+}
+
+// R4.03 PR 8 test 4: evidence carries its digest key, and a `when` on
+// `evidence.digest == "reefTree"` blocks gitTree evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_is_an_input() {
+    const REEF_ONLY: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[attestors.reef]
+identities = ["alice"]
+actors = ["executor"]
+when = 'e.digest == "reefTree"'
+
+[[require]]
+name = "reef-tests"
+kinds = ["test"]
+attestors = ["reef"]
+"#;
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        create_identity(client, "alice", Kind::Person).await;
+        let root = change_at(client, &repo.id, "root()").await;
+        let base = commit_on(
+            client,
+            &repo.id,
+            &root.commit_id,
+            &[("README.md", "base\n")],
+        )
+        .await;
+        let main = commit_on(
+            client,
+            &repo.id,
+            &base.commit_id,
+            &[("reef-policy.toml", REEF_ONLY)],
+        )
+        .await;
+        bookmark(&repo, "main", &main.commit_id).await;
+        let change = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+        let key = client
+            .issue_session_key("alice", Actor::Executor, None, "")
+            .await
+            .unwrap()
+            .signing_key;
+        let digest = match backend {
+            TestBackend::Git => TreeDigest::git(&change.tree_id).unwrap(),
+            TestBackend::Reef => TreeDigest::reef(&change.tree_id).unwrap(),
+        };
+        let evidence = add_digest(client, &repo.id, &digest, "test", &key).await;
+        assert_eq!(evidence.tree_digest, digest.key());
+        let evaluation = evaluated(client, on(&repo.id, &change.commit_id)).await;
+        let read = input(&evaluation);
+        assert_eq!(read.evidence.len(), 1);
+        assert_eq!(read.evidence[0].digest, digest.key());
+        let expected = match backend {
+            TestBackend::Git => PolicyDecision::Block,
+            TestBackend::Reef => PolicyDecision::Allow,
+        };
+        assert_eq!(evaluation.decision(), expected, "{evaluation:#?}");
+        daemon.stop().await;
+    }
 }

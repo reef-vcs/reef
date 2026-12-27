@@ -27,7 +27,7 @@ use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::service::landing::LandingHandler;
 use reef_daemon::testing::{
-    SyntheticRepo, TestDaemon, hold_landing_enqueue, landing_enqueue_reached,
+    SyntheticRepo, TestBackend, TestDaemon, hold_landing_enqueue, landing_enqueue_reached,
     no_automatic_snapshots, test_settings,
 };
 use reef_evidence::session::Actor;
@@ -73,16 +73,15 @@ expr = 'landing.overlap_total == 0'
 message = "touches nothing the destination changed"
 "#;
 
-/// Git-only until R4.03 PR 8: before PR 8 evidence would be signed as
-/// `gitTree` over a BLAKE3 tree id, which `reef-evidence` accepts as a
-/// SHA-256 git id, so the suite would pass on mislabeled evidence.
-async fn fixture() -> (TestDaemon, SyntheticRepo) {
-    reef_daemon::testing::GIT_ONLY.announce();
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
-        no_automatic_snapshots(config);
-        config.file.history.enabled = false;
-    })
-    .await;
+/// The landing suite runs on both object backends (R4.03 PR 8): evidence on
+/// a Reef-backend repository names `reefTree`, never a mislabeled gitTree.
+async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+        })
+        .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
@@ -134,9 +133,7 @@ async fn commit_on(client: &Client, repo: &str, on: &str, files: &[(&str, &str)]
 /// daemon, as `jj bookmark set` would.
 fn set_bookmark(root: &Path, name: &str, commit: Option<&str>) {
     use jj_lib::backend::CommitId;
-    use jj_lib::default_backend_factories::{
-        default_backend_factories, default_working_copy_factories,
-    };
+    use jj_lib::default_backend_factories::default_working_copy_factories;
     use jj_lib::op_store::RefTarget;
     use jj_lib::ref_name::RefName;
     let settings = test_settings();
@@ -145,7 +142,7 @@ fn set_bookmark(root: &Path, name: &str, commit: Option<&str>) {
         .unwrap()
         .load(
             &settings,
-            &default_backend_factories(),
+            &reef_lib::jj::store_factories(Arc::new(reef_lib::jj::NoSources)),
             &default_working_copy_factories(),
         )
         .unwrap();
@@ -189,13 +186,20 @@ fn claim(kind: &str) -> Claim {
     }
 }
 
-/// Adds `test` evidence about `tree`, signed by `key`.
-async fn add(client: &Client, repo: &str, tree: &str, key: &SigningKey) -> v1::Evidence {
-    let envelope = claim("test")
-        .sign(&TreeDigest::git(tree).unwrap(), key)
-        .unwrap()
-        .to_bytes();
-    client
+/// Adds `test` evidence about `tree` on `backend`, signed by `key`.
+async fn add(
+    client: &Client,
+    repo: &str,
+    tree: &str,
+    key: &SigningKey,
+    backend: TestBackend,
+) -> v1::Evidence {
+    let digest = match backend {
+        TestBackend::Git => TreeDigest::git(tree).unwrap(),
+        TestBackend::Reef => TreeDigest::reef(tree).unwrap(),
+    };
+    let envelope = claim("test").sign(&digest, key).unwrap().to_bytes();
+    let evidence = client
         .add_evidence(AddEvidenceRequest {
             repo: repo.to_owned(),
             workspace: String::new(),
@@ -206,7 +210,16 @@ async fn add(client: &Client, repo: &str, tree: &str, key: &SigningKey) -> v1::E
         .await
         .unwrap()
         .evidence
-        .unwrap()
+        .unwrap();
+    let key_name = match backend {
+        TestBackend::Git => "gitTree",
+        TestBackend::Reef => "reefTree",
+    };
+    assert_eq!(
+        evidence.tree_digest, key_name,
+        "every evidence row names the backend's digest key"
+    );
+    evidence
 }
 
 /// Alice's executor key: what [`POLICY`] trusts.
@@ -277,12 +290,14 @@ async fn setup(daemon: &TestDaemon, repo: &SyntheticRepo, policy: &str) -> Setup
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "one landing through every read")]
 async fn lands_with_trusted_evidence() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
     propose(client, &repo.id, &change.commit_id, "").await;
     let key = trusted_key(client).await;
-    let evidence = add(client, &repo.id, &change.tree_id, &key).await;
+    let evidence = add(client, &repo.id, &change.tree_id, &key, backend).await;
 
     let response = landed(client, land(&repo.id, &change.commit_id)).await;
     let landing = response.landing.clone().unwrap();
@@ -400,12 +415,16 @@ async fn lands_with_trusted_evidence() {
             .unwrap_err();
         assert_eq!(reason(&error).1, "OPERATION_NOT_UNDOABLE", "{error:?}");
     }
+    daemon.stop().await;
+    }
 }
 
 // 4. Exit criterion 2.
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_untrusted_evidence() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -415,8 +434,8 @@ async fn refuses_untrusted_evidence() {
         .unwrap()
         .signing_key;
     let bare = SigningKey::from_seed(&[9; 32]).unwrap();
-    let from_agent = add(client, &repo.id, &change.tree_id, &agent).await;
-    let unbound = add(client, &repo.id, &change.tree_id, &bare).await;
+    let from_agent = add(client, &repo.id, &change.tree_id, &agent, backend).await;
+    let unbound = add(client, &repo.id, &change.tree_id, &bare, backend).await;
 
     let blocked = landed(client, land(&repo.id, &change.commit_id))
         .await
@@ -457,12 +476,16 @@ async fn refuses_untrusted_evidence() {
         .unwrap();
     assert_eq!(retried.id, blocked.id);
     assert_eq!(retried.attempts, 2);
+    daemon.stop().await;
+    }
 }
 
 // 7. The policy is the destination's, and none lands nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_policy_lands_nothing() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let main = commit_on(client, &repo.id, "root()", &[("README.md", "base\n")]).await;
     bookmark(&repo, "main", Some(&main.commit_id)).await;
@@ -485,12 +508,16 @@ async fn no_policy_lands_nothing() {
         blocked.changes[0].evaluation.as_ref().unwrap().decision(),
         PolicyDecision::NoPolicy
     );
+    daemon.stop().await;
+    }
 }
 
 // 5. Rebases, overlaps and conflicts.
 #[tokio::test(flavor = "multi_thread")]
 async fn rebases_when_destination_moved() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -566,12 +593,16 @@ async fn rebases_when_destination_moved() {
     assert_eq!(head_of(client, &repo.id, "main").await, theirs.commit_id);
     let untouched = change_at(client, &repo.id, &clash.commit_id).await;
     assert!(!untouched.conflict);
+    daemon.stop().await;
+    }
 }
 
 // 12. Parents, destinations, and the gate's request errors.
 #[tokio::test(flavor = "multi_thread")]
 async fn gate_refusals() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
 
@@ -648,13 +679,17 @@ async fn gate_refusals() {
         reason(&long),
         (Code::InvalidArgument, "INVALID_WAIT".to_owned())
     );
+    daemon.stop().await;
+    }
 }
 
 // 6, 9. A workspace that proposed `@`: amended at the gate, then landed,
 // with a new working-copy commit on the landed one (S-121).
 #[tokio::test(flavor = "multi_thread")]
 async fn workspace_on_landed_commit() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, .. } = setup(&daemon, &repo, OPEN).await;
     let ws = client
@@ -738,6 +773,8 @@ async fn workspace_on_landed_commit() {
         .await
         .unwrap();
     assert_eq!(head_of(client, &repo.id, "main").await, head);
+    daemon.stop().await;
+    }
 }
 
 const DAY: Duration = Duration::from_hours(24);
@@ -752,19 +789,25 @@ fn ms_ago(ago: Duration) -> i64 {
 // pin.
 #[tokio::test(flavor = "multi_thread")]
 async fn pins_survive_retention() {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
-        no_automatic_snapshots(config);
-        config.file.history.enabled = false;
-        config.file.gc.undo_window = DAY;
-        config.file.evidence.retention = DAY;
-    })
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(
+        backend,
+        Preset::Small,
+        |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+            config.file.gc.undo_window = DAY;
+            config.file.evidence.retention = DAY;
+        },
+    )
     .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     let client = &daemon.client;
     let Setup { change, .. } = setup(&daemon, &repo, POLICY).await;
     propose(client, &repo.id, &change.commit_id, "").await;
     let key = trusted_key(client).await;
-    let used = add(client, &repo.id, &change.tree_id, &key).await;
+    let used = add(client, &repo.id, &change.tree_id, &key, backend).await;
     let landing = landed(client, land(&repo.id, &change.commit_id))
         .await
         .landing
@@ -773,7 +816,7 @@ async fn pins_survive_retention() {
     // Evidence nobody landed with, on the same tree; then main moves on, so
     // the landed tree is no longer live.
     let bare = SigningKey::from_seed(&[7; 32]).unwrap();
-    let unused = add(client, &repo.id, &change.tree_id, &bare).await;
+    let unused = add(client, &repo.id, &change.tree_id, &bare, backend).await;
     let next = commit_on(client, &repo.id, &change.commit_id, &[("n.txt", "n\n")]).await;
     bookmark(&repo, "main", Some(&next.commit_id)).await;
     {
@@ -813,12 +856,15 @@ async fn pins_survive_retention() {
         std::slice::from_ref(&used.evidence_id)
     );
     daemon.stop().await;
+    }
 }
 
 // 15. `EvaluatePolicy` shows a policy the landing it would make.
 #[tokio::test(flavor = "multi_thread")]
 async fn evaluate_policy_previews_the_landing() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -842,6 +888,8 @@ async fn evaluate_policy_previews_the_landing() {
     assert!(input.landing.rebased);
     assert_eq!(input.landing.overlap, ["a.txt"]);
     assert_eq!(evaluation.decision(), PolicyDecision::Block);
+    daemon.stop().await;
+    }
 }
 
 /// The change's latest landing, once it is no longer queued.
@@ -869,7 +917,9 @@ async fn finished(client: &Client, repo: &str, change: &str) -> v1::Landing {
 // 8. The queue lands in order, and resumes at start.
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_order_and_restart() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
     let second = commit_on(client, &repo.id, &main.commit_id, &[("x.txt", "x\n")]).await;
@@ -923,6 +973,7 @@ async fn queue_order_and_restart() {
         resumed.changes[0].landed_commit_id
     );
     daemon.stop().await;
+    }
 }
 
 // ---- R4.01 PR 1 test 4: landing request ids (ADR 0127 decision 14) ----
@@ -932,15 +983,18 @@ const REQUEST_ID: &str = "request-0000000001";
 
 /// A daemon with its remote listener on, a synthetic repository, and the
 /// listener's address and certificate fingerprint.
-async fn remote_fixture() -> (TestDaemon, SyntheticRepo, SocketAddr, String) {
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
-        no_automatic_snapshots(config);
-        config.file.history.enabled = false;
-        config.file.remote.enabled = true;
-        "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
-        config.file.remote.names = vec!["localhost".to_owned()];
-    })
-    .await;
+async fn remote_fixture_on(
+    backend: TestBackend,
+) -> (TestDaemon, SyntheticRepo, SocketAddr, String) {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+            config.file.remote.enabled = true;
+            "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
+            config.file.remote.names = vec!["localhost".to_owned()];
+        })
+        .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     let deadline = Instant::now() + Duration::from_secs(10);
     let addr = loop {
@@ -1016,7 +1070,9 @@ async fn proposed_workspace(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_request_id_returns_the_landed_landing() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -1059,11 +1115,15 @@ async fn a_repeated_request_id_returns_the_landed_landing() {
         .unwrap()
         .items;
     assert_eq!(listed.len(), 1, "one landing in all");
+    daemon.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_request_id_is_not_judged_again() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -1078,7 +1138,7 @@ async fn a_repeated_request_id_is_not_judged_again() {
 
     // Evidence that would land it now.
     let key = trusted_key(client).await;
-    add(client, &repo.id, &change.tree_id, &key).await;
+    add(client, &repo.id, &change.tree_id, &key, backend).await;
     let again = client.land_change(request).await.unwrap();
     let repeat = again.landing.clone().unwrap();
     assert_eq!(repeat.id, blocked.id);
@@ -1091,11 +1151,15 @@ async fn a_repeated_request_id_is_not_judged_again() {
     let still = change_at(client, &repo.id, &change.commit_id).await;
     assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
     assert_eq!(head_of(client, &repo.id, "main").await, main.commit_id);
+    daemon.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_request_id_with_another_revision_is_refused() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
     let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
@@ -1146,11 +1210,15 @@ async fn a_repeated_request_id_with_another_revision_is_refused() {
     assert_eq!(head_of(client, &repo.id, "main").await, head);
     let still = change_at(client, &repo.id, &other.commit_id).await;
     assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
+    daemon.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_request_id_from_another_workspace_is_refused() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, .. } = setup(&daemon, &repo, OPEN).await;
     let w1 = proposed_workspace(client, &repo, &main.commit_id, OWNER, "w1.txt").await;
@@ -1181,11 +1249,15 @@ async fn a_repeated_request_id_from_another_workspace_is_refused() {
         head_of(client, &repo.id, "main").await,
         landing.changes[0].landed_commit_id
     );
+    daemon.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_request_id_is_per_caller() {
-    let (daemon, repo, addr, fingerprint) = remote_fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo, addr, fingerprint) = remote_fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { change, .. } = setup(&daemon, &repo, POLICY).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -1205,7 +1277,7 @@ async fn a_repeated_request_id_is_per_caller() {
 
     // Evidence that would land it now; token B's call is judged anew.
     let key = trusted_key(client).await;
-    add(client, &repo.id, &change.tree_id, &key).await;
+    add(client, &repo.id, &change.tree_id, &key, backend).await;
     let response = token_b.land_change(request).await.unwrap();
     let landing = response.landing.clone().unwrap();
     assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
@@ -1218,11 +1290,15 @@ async fn a_repeated_request_id_is_per_caller() {
         head_of(client, &repo.id, "main").await,
         landing.changes[0].landed_commit_id
     );
+    daemon.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_calls_with_one_request_id_record_one_landing() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
     propose(&daemon.client, &repo.id, &change.commit_id, "").await;
     let request = LandChangeRequest {
@@ -1265,6 +1341,8 @@ async fn concurrent_calls_with_one_request_id_record_one_landing() {
         )
         .unwrap();
     assert_eq!(landings, 1, "one landing recorded");
+    daemon.stop().await;
+    }
 }
 
 // R4.01 PR 1 review B1: the request lock outlives the cancelled handler
@@ -1272,7 +1350,9 @@ async fn concurrent_calls_with_one_request_id_record_one_landing() {
 // and returns the first call's landing instead of judging again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -1347,13 +1427,17 @@ async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
         head_of(client, &repo.id, "main").await,
         finished_landing.changes[0].landed_commit_id
     );
+    daemon.stop().await;
+    }
 }
 
 // R4.01 PR 1 brief's replacement rule: a row older than 24 hours does not
 // dedupe a call with its key, and the call replaces it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reused_request_id_older_than_a_day_is_judged_again() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
     let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
@@ -1397,13 +1481,17 @@ async fn a_reused_request_id_older_than_a_day_is_judged_again() {
     assert_eq!(rows[0].request_id, REQUEST_ID);
     assert_eq!(rows[0].commit_id, other.commit_id);
     assert_eq!(rows[0].landing_id, landing.id);
+    daemon.stop().await;
+    }
 }
 
 // R4.01 PR 1 review N3: a request_id that is not empty or 16 to 64
 // characters of [A-Za-z0-9_-] is INVALID_ARGUMENT naming the field.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_request_id_is_refused() {
-    let (daemon, repo) = fixture().await;
+    for backend in TestBackend::ALL {
+        backend.announce();
+    let (daemon, repo) = fixture_on(backend).await;
     let client = &daemon.client;
     let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
     propose(client, &repo.id, &change.commit_id, "").await;
@@ -1446,4 +1534,6 @@ async fn a_malformed_request_id_is_refused() {
         reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
         0
     );
+    daemon.stop().await;
+    }
 }

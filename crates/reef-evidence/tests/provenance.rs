@@ -21,7 +21,8 @@ use reef_evidence::provenance::{
     Context, PROVENANCE_PREDICATE_TYPE, Record, check, context_digest, sign,
 };
 use reef_evidence::session::{Authority, IssuerKind, check_certificate};
-use reef_evidence::{Invalid, PAYLOAD_TYPE, SigningKey, Verified, pae};
+use reef_evidence::provenance::CommitDigest;
+use reef_evidence::{Invalid, PAYLOAD_TYPE, SigningKey, TreeDigest, Verified, pae};
 use serde_json::{Value, json};
 
 /// The held key's seed.
@@ -55,9 +56,9 @@ fn context() -> Context {
 
 fn record() -> Record {
     Record {
-        commit_id: "5d41402abc4b2a76b9719d911017c592ae2b6a3e".into(),
+        commit: CommitDigest::git("5d41402abc4b2a76b9719d911017c592ae2b6a3e").unwrap(),
         change_id: "8f3a0c2d91e4b6751c2d0e9f4a7b3c18".into(),
-        tree_id: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()),
+        tree: Some(TreeDigest::git("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap()),
         workspace: "0123456789abcdef".into(),
         kind: "watcher".into(),
         session: "ses_41c9e07ab2d35f18".into(),
@@ -430,7 +431,7 @@ fn provenance_sign_and_check() {
 
     // Absent optional fields are left out, and an empty context is valid.
     let bare = Record {
-        tree_id: None,
+        tree: None,
         agent: None,
         context: Context::default(),
         ..record()
@@ -458,8 +459,8 @@ fn provenance_sign_and_check() {
 
     // A 64-digit (SHA-256) commit and tree are accepted.
     let wide = Record {
-        commit_id: "a".repeat(64),
-        tree_id: Some("b".repeat(64)),
+        commit: CommitDigest::git(&"a".repeat(64)).unwrap(),
+        tree: Some(TreeDigest::git(&"b".repeat(64)).unwrap()),
         ..record()
     };
     assert_eq!(
@@ -559,4 +560,41 @@ fn provenance_context_digest() {
     let mut later = context();
     later.declared_on_ms = Some(1_793_960_000_000);
     assert_eq!(context_digest(&later), base);
+}
+
+// R4.03 PR 8: provenance accepts reefCommit and reefTree, refuses a third
+// key, and keeps the key with the id.
+#[test]
+fn reef_digests_are_accepted() {
+    let reef = Record {
+        commit: CommitDigest::reef(&"c".repeat(64)).unwrap(),
+        tree: Some(TreeDigest::reef(&"d".repeat(64)).unwrap()),
+        ..record()
+    };
+    let envelope = sign(&key(), &reef).unwrap().to_bytes();
+    let checked = check(&envelope, &spki()).unwrap();
+    assert_eq!(checked.record, reef);
+    assert_eq!(checked.record.commit.key(), "reefCommit");
+    let text = String::from_utf8(checked.payload).unwrap();
+    assert!(text.contains("\"reefCommit\":\""), "{text}");
+    assert!(text.contains("\"reefTree\":\""), "{text}");
+
+    // A third commit key is refused by the checker and the constructor.
+    let mut value = statement();
+    value["subject"][0]["digest"] = json!({"blake3Commit": "a".repeat(64)});
+    let error = check(&signed(&serde_json::to_vec(&value).unwrap()), &spki()).unwrap_err();
+    assert_eq!(error.check(), Some("subject"));
+    assert!(CommitDigest::from_key("blake3Commit", &"a".repeat(64)).is_err());
+
+    // Both commit keys at once is refused too.
+    let mut value = statement();
+    value["subject"][0]["digest"]["reefCommit"] = json!("a".repeat(64));
+    let error = check(&signed(&serde_json::to_vec(&value).unwrap()), &spki()).unwrap_err();
+    assert_eq!(error.check(), Some("subject"));
+
+    // A third tree key in the predicate is refused.
+    let mut value = statement();
+    value["predicate"]["tree"] = json!({"blake3Tree": "d".repeat(64)});
+    let error = check(&signed(&serde_json::to_vec(&value).unwrap()), &spki()).unwrap_err();
+    assert_eq!(error.field(), Some("tree"));
 }
