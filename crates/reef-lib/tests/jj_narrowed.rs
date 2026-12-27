@@ -193,6 +193,7 @@ async fn a_path_that_cannot_be_narrowed_to_scans_everything_on(backend: TestBack
 
 // 12, the jj half: on a case-insensitive volume a write through another
 // spelling is found under the tracked one.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn another_spelling_is_resolved() {
     for backend in TestBackend::ALL {
