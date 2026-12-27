@@ -29,7 +29,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const MEMBERS: [&str; 17] = [
+const MEMBERS: [&str; 18] = [
     "reef-api",
     "reef-broker",
     "reef-client",
@@ -42,6 +42,7 @@ const MEMBERS: [&str; 17] = [
     "reef-pack",
     "reef-policy",
     "reef-shell",
+    "reef-store-core",
     "reef-store-testing",
     "reef-symbols",
     "reef-testing",
@@ -222,6 +223,34 @@ const NOT_IN_PACK: [&str; 8] = [
     "tokio",
 ];
 
+/// What the store's protocol core must not link (R4.02, ADR 0129 decision 1):
+/// storage, TLS, a daemon, jj, or a service it only talks to over gRPC. It
+/// names nothing `reef-api`'s edge already reaches (tonic, hyper, hyper-util,
+/// h2, axum, tower, tokio).
+const NOT_IN_STORE_CORE: [&str; 21] = [
+    "jj-lib",
+    "jj-core",
+    "jj-default-index",
+    "jj-dsl",
+    "jj-git-backend",
+    "jj-local-util",
+    "reef-lib",
+    "reef-daemon",
+    "reef-pack",
+    "reef-broker",
+    "reef-client",
+    "rusqlite",
+    "gix",
+    "tokio-postgres",
+    "postgres-protocol",
+    "deadpool-postgres",
+    "prometheus-client",
+    "rustls",
+    "tokio-rustls",
+    "rcgen",
+    "quick-xml",
+];
+
 #[test]
 fn workspace_members_are_the_listed_crates() {
     let metadata = metadata();
@@ -292,9 +321,15 @@ fn crate_edges() {
             "reef-objects"
         ]
     );
+    // R4.02: the store's protocol rules live once in reef-store-core, and
+    // MemoryStore drives them.
+    assert_eq!(
+        reef_dependencies(&metadata, "reef-store-core", &shipped),
+        ["reef-api", "reef-evidence", "reef-objects"]
+    );
     assert_eq!(
         reef_dependencies(&metadata, "reef-store-testing", &shipped),
-        ["reef-api", "reef-evidence", "reef-objects"]
+        ["reef-api", "reef-evidence", "reef-objects", "reef-store-core"]
     );
     assert_eq!(
         reef_dependencies(&metadata, "reef-broker", &shipped),
@@ -379,7 +414,13 @@ fn tls_is_ring_only() {
     let metadata = resolved_metadata();
     // `reef-evidence` with its `sigstore` feature (R3.42): `sigstore-verify`
     // without its default aws-lc backend, on Reef's ring provider.
-    for root in ["reef-vcs", "reef-daemon", "reef-client", "reef-evidence"] {
+    for root in [
+        "reef-vcs",
+        "reef-daemon",
+        "reef-client",
+        "reef-evidence",
+        "reef-store-core",
+    ] {
         assert_unreachable(&metadata, root, &NO_TLS_BACKEND, false);
     }
 }
@@ -435,6 +476,94 @@ fn reef_store_testing_links_no_jj_lib_or_daemon() {
         reached > 5,
         "reef-store-testing: only {reached} packages reached"
     );
+}
+
+/// R4.02: the protocol core links no storage, TLS, jj or daemon, and no Reef
+/// crate but those its edges name (ADR 0129 decision 1).
+#[test]
+fn reef_store_core_links_no_storage_tls_or_jj() {
+    let metadata = resolved_metadata();
+    let reached = assert_unreachable_but(
+        &metadata,
+        "reef-store-core",
+        &NOT_IN_STORE_CORE,
+        &["reef-api", "reef-error", "reef-evidence", "reef-objects"],
+    );
+    assert!(
+        reached > 5,
+        "reef-store-core: only {reached} packages reached"
+    );
+    assert_unreachable(&metadata, "reef-store-core", &NO_TLS_BACKEND, false);
+}
+
+/// R4.02: the publishable store crates reach no unpublished crate, so
+/// `cargo package` works (ADR 0129 decision 1).
+#[test]
+fn store_crates_reach_no_unpublished_crate() {
+    let metadata = resolved_metadata();
+    assert_publishable(&metadata, "reef-store-core");
+}
+
+fn assert_publishable(metadata: &Value, root: &str) {
+    let reachable = reachable_packages(metadata, root);
+    let mut unpublished: Vec<&str> = reachable
+        .iter()
+        .copied()
+        .filter(|name| {
+            package(metadata, name)["publish"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        })
+        .collect();
+    unpublished.sort_unstable();
+    unpublished.dedup();
+    assert!(
+        unpublished.is_empty(),
+        "{root} reaches unpublished crates: {unpublished:?}"
+    );
+}
+
+/// The names of every package reachable from `root` over normal and build
+/// edges on every target, including `root`.
+fn reachable_packages<'a>(metadata: &'a Value, root: &str) -> Vec<&'a str> {
+    let names: BTreeMap<&str, &str> = metadata["packages"]
+        .as_array()
+        .expect("packages is an array")
+        .iter()
+        .map(|p| {
+            (
+                p["id"].as_str().expect("id"),
+                p["name"].as_str().expect("name"),
+            )
+        })
+        .collect();
+    let nodes: BTreeMap<&str, &Value> = metadata["resolve"]["nodes"]
+        .as_array()
+        .expect("resolve.nodes is an array")
+        .iter()
+        .map(|node| (node["id"].as_str().expect("node id"), node))
+        .collect();
+    let start = names
+        .iter()
+        .find_map(|(id, name)| (*name == root).then_some(*id))
+        .unwrap_or_else(|| panic!("package {root} not found"));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut queue = VecDeque::from([start]);
+    seen.insert(start);
+    while let Some(id) = queue.pop_front() {
+        for dep in nodes[id]["deps"].as_array().expect("deps is an array") {
+            let shipped = dep["dep_kinds"]
+                .as_array()
+                .expect("dep_kinds is an array")
+                .iter()
+                .any(|kind| kind["kind"].is_null() || kind["kind"] == "build");
+            let pkg = dep["pkg"].as_str().expect("dep pkg");
+            if shipped && seen.insert(pkg) {
+                queue.push_back(pkg);
+            }
+        }
+    }
+    seen.into_iter().map(|id| names[id]).collect()
 }
 
 /// R4.03: the object format links nothing of jj, gRPC, tokio or SQLite, and no Reef crate
