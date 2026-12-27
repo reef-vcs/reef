@@ -62,11 +62,17 @@ pub(crate) struct Index {
     conn: Mutex<Connection>,
 }
 
+/// Opens an index database at `path` with the pragmas every connection needs.
+pub(crate) fn connect(path: &Path) -> Result<Connection, CacheError> {
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
 impl Index {
     /// Creates a new index database at `path` with ADR 0128 decision 8's pragmas and schema.
     pub(crate) fn create_at(path: &Path) -> Result<Index, CacheError> {
-        let conn = Connection::open(path)?;
-        configure(&conn)?;
+        let conn = connect(path)?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", USER_VERSION)?;
@@ -106,8 +112,7 @@ impl Index {
                 path.display()
             )));
         }
-        let conn = Connection::open(&path)?;
-        configure(&conn)?;
+        let conn = connect(&path)?;
         let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if application_id != APPLICATION_ID || user_version != USER_VERSION {
@@ -141,6 +146,8 @@ impl Index {
                     let _ = conn.execute_batch("ROLLBACK");
                     return Err(error.into());
                 }
+                #[cfg(feature = "testing")]
+                crate::testing::count_transaction();
                 Ok(value)
             }
             Err(error) => {
@@ -148,6 +155,27 @@ impl Index {
                 Err(error)
             }
         }
+    }
+
+    /// The connection's `PRAGMA synchronous` value (2 is FULL), for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn synchronous(&self) -> i64 {
+        self.conn()
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap_or(-1)
+    }
+
+    /// The connection's `fullfsync` and `checkpoint_fullfsync` values, for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn fullfsync(&self) -> (i64, i64) {
+        let conn = self.conn();
+        let full = conn
+            .query_row("PRAGMA fullfsync", [], |row| row.get(0))
+            .unwrap_or(-1);
+        let checkpoint = conn
+            .query_row("PRAGMA checkpoint_fullfsync", [], |row| row.get(0))
+            .unwrap_or(-1);
+        (full, checkpoint)
     }
 
     /// Whether `id` has a row in `objects`.
@@ -166,7 +194,12 @@ impl Index {
 
 fn configure(conn: &Connection) -> Result<(), CacheError> {
     conn.busy_timeout(Duration::from_millis(5_000))?;
-    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    // On macOS, synchronous = FULL ends in fsync(), which does not flush the drive's write cache;
+    // fullfsync selects F_FULLFSYNC there. Both pragmas are no-ops on other platforms.
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON; \
+         PRAGMA foreign_keys = ON;",
+    )?;
     Ok(())
 }
 

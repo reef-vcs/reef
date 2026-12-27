@@ -227,6 +227,8 @@ fn write_tree_after_gc_reads_the_root_object() {
         ("b-large", file(large_id.clone(), true)),
     ]);
     let tree_id = pollster::block_on(backend.write_tree(RepoPath::root(), &tree_contents)).unwrap();
+    // File sizes buffer until a flush; commit them before inspecting the index directly.
+    backend.cache().flush().unwrap();
 
     let tree_object = ObjectId::from_bytes(tree_id.as_bytes()).unwrap();
     let small_object = ObjectId::from_bytes(small_id.as_bytes()).unwrap();

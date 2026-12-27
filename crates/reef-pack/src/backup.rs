@@ -5,10 +5,9 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::Connection;
-
 use crate::cache::{CacheError, ObjectCache};
 use crate::hook::{self, HookPoint};
+use crate::index;
 
 /// What one [`ObjectCache::backup_to`] call copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +28,7 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
     let dest_index = dest.join("index.sqlite3");
     {
         let source = cache.index.conn();
-        let mut target = Connection::open(&dest_index)?;
+        let mut target = index::connect(&dest_index)?;
         let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
         backup.run_to_completion(256, Duration::ZERO, None)?;
         drop(backup);
@@ -42,7 +41,7 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
     hook::hit(HookPoint::BackupAfterIndexCopy);
 
     let pack_rows: Vec<(String, i64)> = {
-        let conn = Connection::open(&dest_index)?;
+        let conn = index::connect(&dest_index)?;
         let mut statement =
             conn.prepare("SELECT name, length FROM packs WHERE state != 2 ORDER BY pack")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;

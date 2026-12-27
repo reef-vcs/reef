@@ -200,6 +200,83 @@ fn a_partial_walk_deletes_no_local_only_row() {
     common::assert_index_sound(&cache, dir.path());
 }
 
+#[test]
+fn gc_same_instance_refresh_and_tree() {
+    let _serial = serial();
+    let (dir, cache) = fresh_cache();
+    let (head, eh) = blob(b"head");
+    let (x, ex) = blob(b"x content");
+    testing::set_now_ms(Some(1_000));
+    cache.insert(&eh, false).unwrap();
+    cache.insert(&ex, false).unwrap();
+    cache.flush().unwrap();
+    let c2 = Arc::clone(&cache);
+    let ex2 = ex.clone();
+    let tree_id = Arc::new(Mutex::new(None));
+    let t2 = Arc::clone(&tree_id);
+    testing::set_handler(Some(Box::new(move |point| {
+        if point == HookPoint::GcAfterMark && t2.lock().unwrap().is_none() {
+            testing::set_now_ms(Some(2_000));
+            c2.insert(&ex2, false).unwrap();
+            let (tid, encoding) = tree(&[TreeEntry::File {
+                name: "x".to_owned(),
+                id: reef_objects::ObjectId::of(&ex2),
+                executable: false,
+                size: 9,
+            }]);
+            c2.insert_local(&encoding, false).unwrap();
+            *t2.lock().unwrap() = Some(tid);
+        }
+    })));
+    let stats = cache.gc(&[head], 1_000).unwrap();
+    testing::set_handler(None);
+    assert!(stats.deleted >= 1);
+    assert_eq!(
+        cache.get(&x).unwrap().as_deref(),
+        Some(ex.as_slice()),
+        "x is unreadable before the flush"
+    );
+    assert_eq!(cache.file_size(&x).unwrap(), Some(9));
+    cache.flush().unwrap();
+    assert_eq!(
+        cache.get(&x).unwrap().as_deref(),
+        Some(ex.as_slice()),
+        "x is lost after the flush"
+    );
+    let tid = tree_id.lock().unwrap().unwrap();
+    assert!(cache.get(&tid).unwrap().is_some());
+    drop(dir);
+}
+
+#[test]
+fn gc_other_instance_refresh() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (head, eh) = blob(b"head2");
+    let (x, ex) = blob(b"x2 content");
+    testing::set_now_ms(Some(1_000));
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&eh, false).unwrap();
+        cache.insert(&ex, false).unwrap();
+        cache.flush().unwrap();
+    }
+    let a = ObjectCache::open(dir.path()).unwrap();
+    let b = ObjectCache::open(dir.path()).unwrap();
+    testing::set_now_ms(Some(2_000));
+    a.insert(&ex, false).unwrap();
+    let stats = b.gc(&[head], 1_500).unwrap();
+    assert_eq!(stats.deleted, 1, "GC deletes x's old row");
+    assert_eq!(a.get(&x).unwrap().as_deref(), Some(ex.as_slice()));
+    a.flush().unwrap();
+    assert_eq!(
+        b.get(&x).unwrap().as_deref(),
+        Some(ex.as_slice()),
+        "x is lost after a's flush"
+    );
+    testing::set_now_ms(None);
+}
+
 const COMPACTION_POINTS: [CrashPoint; 5] = [
     CrashPoint::CompactionLockHeld,
     CrashPoint::CompactionCopied,

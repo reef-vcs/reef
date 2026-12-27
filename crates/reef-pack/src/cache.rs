@@ -27,6 +27,9 @@ use crate::source::ObjectSink;
 
 /// Flush once this many bytes are buffered for the active pack (8 MiB).
 const FLUSH_BYTES: usize = 8 * 1024 * 1024;
+/// Flush once pending file sizes and claims reach this many entries, so a reader that only
+/// buffers sizes stays bounded.
+const PENDING_ENTRY_FLUSH_LIMIT: usize = 65_536;
 /// The pack format version written to `format`.
 const FORMAT: &[u8] = b"1\n";
 
@@ -120,6 +123,15 @@ struct PendingEntry {
     added_at_ms: i64,
 }
 
+/// A `file_sizes` row waiting in memory for the next flush.
+#[derive(Clone, Copy)]
+enum PendingFileSize {
+    /// A file's content length (source 1), which replaces any row already stored.
+    Content(u64),
+    /// A tree entry's recorded size (source 2), kept only when no row exists yet.
+    Tree(u64),
+}
+
 #[derive(Clone)]
 struct Claim {
     kind: MapKind,
@@ -158,6 +170,7 @@ pub(crate) struct WriterState {
     buffer: Vec<u8>,
     new_records: Vec<Prepared>,
     refreshes: Vec<Refresh>,
+    pending_claims: usize,
     buffer_written: bool,
 }
 
@@ -168,9 +181,18 @@ impl WriterState {
             buffer: Vec::new(),
             new_records: Vec::new(),
             refreshes: Vec::new(),
+            pending_claims: 0,
             buffer_written: false,
         }
     }
+}
+
+fn pending_entry_flush_limit() -> usize {
+    #[cfg(feature = "testing")]
+    if let Some(limit) = crate::testing::pending_entry_flush_limit_override() {
+        return limit;
+    }
+    PENDING_ENTRY_FLUSH_LIMIT
 }
 
 /// One backend instance's local object cache. Several may share a directory, in one process or
@@ -180,6 +202,7 @@ pub struct ObjectCache {
     pub(crate) index: Index,
     pub(crate) writer: Mutex<WriterState>,
     pending: RwLock<HashMap<ObjectId, PendingEntry>>,
+    pending_sizes: RwLock<HashMap<ObjectId, PendingFileSize>>,
     // A shared lock on `format` held for this instance's life; `rebuild_index` takes it
     // exclusively so it never replaces the index under a live instance.
     _instance_lock: LockedFile,
@@ -324,6 +347,22 @@ fn write_pending(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn read_pending_sizes(
+    pending: &RwLock<HashMap<ObjectId, PendingFileSize>>,
+) -> RwLockReadGuard<'_, HashMap<ObjectId, PendingFileSize>> {
+    pending
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_pending_sizes(
+    pending: &RwLock<HashMap<ObjectId, PendingFileSize>>,
+) -> RwLockWriteGuard<'_, HashMap<ObjectId, PendingFileSize>> {
+    pending
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl ObjectCache {
     /// Creates the cache directory's `format`, `packs/` and `index.sqlite3` (or opens them if
     /// they exist) and recovers any dead packs. A directory that already holds packs but no
@@ -402,6 +441,7 @@ impl ObjectCache {
             index,
             writer: Mutex::new(WriterState::new()),
             pending: RwLock::new(HashMap::new()),
+            pending_sizes: RwLock::new(HashMap::new()),
             _instance_lock: instance_lock,
         })
     }
@@ -439,14 +479,17 @@ impl ObjectCache {
                     entry.on_store = true;
                     set_prepared_on_store(&mut writer, &id, true);
                 }
-                self.index
-                    .immediate(|conn| apply_metadata(conn, &prepared))?;
+                queue_file_sizes(&prepared, &mut write_pending_sizes(&self.pending_sizes));
+                let over = self.pending_entry_count(&writer) >= pending_entry_flush_limit();
+                drop(pending);
+                if over {
+                    self.flush_locked(&mut writer)?;
+                }
                 return Ok(id);
             }
             let exists = self.index.exists(&id)?;
             if exists {
-                self.index
-                    .immediate(|conn| apply_metadata(conn, &prepared))?;
+                queue_file_sizes(&prepared, &mut write_pending_sizes(&self.pending_sizes));
                 pending.insert(
                     id,
                     PendingEntry {
@@ -457,15 +500,23 @@ impl ObjectCache {
                         added_at_ms,
                     },
                 );
+                let claims = prepared.claims.len();
                 writer.refreshes.push(Refresh { prepared });
+                writer.pending_claims = writer.pending_claims.saturating_add(claims);
+                let over = self.pending_entry_count(&writer) >= pending_entry_flush_limit();
+                drop(pending);
+                if over {
+                    self.flush_locked(&mut writer)?;
+                }
                 return Ok(id);
             }
         }
         self.ensure_pack(&mut writer)?;
-        self.index
-            .immediate(|conn| apply_metadata(conn, &prepared))?;
+        queue_file_sizes(&prepared, &mut write_pending_sizes(&self.pending_sizes));
+        let claims = prepared.claims.len();
         writer.buffer.extend_from_slice(&prepared.record);
         writer.new_records.push(prepared);
+        writer.pending_claims = writer.pending_claims.saturating_add(claims);
         write_pending(&self.pending).insert(
             id,
             PendingEntry {
@@ -476,10 +527,18 @@ impl ObjectCache {
                 added_at_ms,
             },
         );
-        if writer.buffer.len() >= FLUSH_BYTES {
+        if writer.buffer.len() >= FLUSH_BYTES
+            || self.pending_entry_count(&writer) >= pending_entry_flush_limit()
+        {
             self.flush_locked(&mut writer)?;
         }
         Ok(id)
+    }
+
+    fn pending_entry_count(&self, writer: &WriterState) -> usize {
+        read_pending_sizes(&self.pending_sizes)
+            .len()
+            .saturating_add(writer.pending_claims)
     }
 
     /// Gets an object's verified encoding: pending first, then the index and its pack.
@@ -615,8 +674,13 @@ impl ObjectCache {
         }))
     }
 
-    /// The content size recorded for a file id, if any.
+    /// The content size recorded for a file id, if any. Pending writes are consulted first, as
+    /// [`ObjectCache::stat`] consults pending inserts.
     pub fn file_size(&self, id: &ObjectId) -> Result<Option<u64>, CacheError> {
+        let pending = read_pending_sizes(&self.pending_sizes).get(id).copied();
+        if let Some(PendingFileSize::Content(size)) = pending {
+            return Ok(Some(size));
+        }
         let conn = self.index.conn();
         let size: Option<i64> = conn
             .query_row(
@@ -625,28 +689,36 @@ impl ObjectCache {
                 |row| row.get(0),
             )
             .optional()?;
-        size.map(|value| {
-            u64::try_from(value).map_err(|_| CacheError::Corrupt("a negative file size".to_owned()))
+        if let Some(value) = size {
+            return u64::try_from(value)
+                .map(Some)
+                .map_err(|_| CacheError::Corrupt("a negative file size".to_owned()));
+        }
+        Ok(match pending {
+            Some(PendingFileSize::Tree(size)) => Some(size),
+            _ => None,
         })
-        .transpose()
     }
 
-    /// Records a content length from this machine's own content (source 1), replacing any
-    /// tree-derived size.
+    /// Buffers a content length from this machine's own content (source 1), replacing any
+    /// tree-derived size; the next flush commits it in the flush's transaction.
     pub fn set_file_size(&self, id: &ObjectId, size: u64) -> Result<(), CacheError> {
-        let size = i64::try_from(size)
-            .map_err(|_| CacheError::InvalidArgument("a file size exceeds i64".to_owned()))?;
-        self.index.immediate(|conn| {
-            conn.execute(
-                "INSERT INTO file_sizes (id, size, source) VALUES (?1, ?2, 1) \
-                 ON CONFLICT(id) DO UPDATE SET size = excluded.size, source = 1",
-                params![id.as_bytes().as_slice(), size],
-            )?;
-            Ok(())
-        })
+        if i64::try_from(size).is_err() {
+            return Err(CacheError::InvalidArgument(
+                "a file size exceeds i64".to_owned(),
+            ));
+        }
+        let mut writer = lock_writer(&self.writer);
+        write_pending_sizes(&self.pending_sizes).insert(*id, PendingFileSize::Content(size));
+        if self.pending_entry_count(&writer) >= pending_entry_flush_limit() {
+            self.flush_locked(&mut writer)?;
+        }
+        Ok(())
     }
 
-    /// Writes buffered records to the active pack, syncs it and commits their rows.
+    /// Writes buffered records to the active pack, syncs it and commits their rows and pending
+    /// file sizes with `synchronous = FULL` (and `fullfsync` on macOS), so once it returns they
+    /// survive a power loss.
     pub fn flush(&self) -> Result<(), CacheError> {
         let mut writer = lock_writer(&self.writer);
         self.flush_locked(&mut writer)
@@ -657,10 +729,16 @@ impl ObjectCache {
         reason = "one flush sequence: write, sync, one transaction, hooks in order"
     )]
     fn flush_locked(&self, writer: &mut WriterState) -> Result<(), CacheError> {
-        if writer.new_records.is_empty() && writer.refreshes.is_empty() {
+        let pending_sizes: Vec<(ObjectId, PendingFileSize)> =
+            read_pending_sizes(&self.pending_sizes)
+                .iter()
+                .map(|(&id, &size)| (id, size))
+                .collect();
+        let has_objects = !writer.new_records.is_empty() || !writer.refreshes.is_empty();
+        if !has_objects && pending_sizes.is_empty() {
             return Ok(());
         }
-        if writer.pack.is_none() {
+        if has_objects && writer.pack.is_none() {
             self.ensure_pack(writer)?;
         }
         if !writer.new_records.is_empty() && !writer.buffer_written {
@@ -685,91 +763,95 @@ impl ObjectCache {
         }
         let now = now_ms();
         let outcome = {
-            let Some(pack) = writer.pack.as_mut() else {
-                return Err(CacheError::Corrupt("no active pack".to_owned()));
-            };
+            let pack = writer.pack.as_mut();
             self.index.immediate(|conn| {
-                let base_length = pack.length;
                 let mut added_len = 0i64;
                 let mut added_live = 0i64;
-                let mut offset = base_length;
-                for prepared in &writer.new_records {
-                    let changed = conn.execute(
-                        "INSERT OR IGNORE INTO objects \
-                         (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            prepared.id.as_bytes().as_slice(),
-                            i64::from(prepared.kind.byte()),
-                            pack.pack_id,
-                            offset,
-                            prepared.stored_len,
-                            i64::from(prepared.raw_len),
-                            now,
-                            i64::from(prepared.on_store),
-                        ],
-                    )?;
-                    if changed == 1 {
-                        added_live = added_live.saturating_add(prepared.stored_len);
-                    }
-                    apply_metadata(conn, prepared)?;
-                    offset = offset.saturating_add(prepared.stored_len);
-                    added_len = added_len.saturating_add(prepared.stored_len);
-                }
-                let mut extra_written = false;
-                for refresh in &writer.refreshes {
-                    let updated = conn.execute(
-                        "UPDATE objects SET added_at = ?1 WHERE id = ?2",
-                        params![now, refresh.prepared.id.as_bytes().as_slice()],
-                    )?;
-                    if updated == 1 {
-                        if refresh.prepared.on_store {
-                            conn.execute(
-                                "UPDATE objects SET on_store = 1 WHERE id = ?1",
-                                params![refresh.prepared.id.as_bytes().as_slice()],
-                            )?;
-                        }
-                        apply_metadata(conn, &refresh.prepared)?;
-                    } else {
-                        let row_offset = base_length.saturating_add(added_len);
-                        pack.file.write_all_at(
-                            &refresh.prepared.record,
-                            u64::try_from(row_offset).unwrap_or(u64::MAX),
-                        )?;
-                        extra_written = true;
+                if has_objects {
+                    let Some(pack) = pack else {
+                        return Err(CacheError::Corrupt("no active pack".to_owned()));
+                    };
+                    let base_length = pack.length;
+                    let mut offset = base_length;
+                    for prepared in &writer.new_records {
                         let changed = conn.execute(
                             "INSERT OR IGNORE INTO objects \
                              (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![
-                                refresh.prepared.id.as_bytes().as_slice(),
-                                i64::from(refresh.prepared.kind.byte()),
+                                prepared.id.as_bytes().as_slice(),
+                                i64::from(prepared.kind.byte()),
                                 pack.pack_id,
-                                row_offset,
-                                refresh.prepared.stored_len,
-                                i64::from(refresh.prepared.raw_len),
+                                offset,
+                                prepared.stored_len,
+                                i64::from(prepared.raw_len),
                                 now,
-                                i64::from(refresh.prepared.on_store),
+                                i64::from(prepared.on_store),
                             ],
                         )?;
                         if changed == 1 {
-                            added_live = added_live.saturating_add(refresh.prepared.stored_len);
+                            added_live = added_live.saturating_add(prepared.stored_len);
                         }
-                        apply_metadata(conn, &refresh.prepared)?;
-                        added_len = added_len.saturating_add(refresh.prepared.stored_len);
+                        apply_claims(conn, prepared)?;
+                        offset = offset.saturating_add(prepared.stored_len);
+                        added_len = added_len.saturating_add(prepared.stored_len);
+                    }
+                    let mut extra_written = false;
+                    for refresh in &writer.refreshes {
+                        let updated = conn.execute(
+                            "UPDATE objects SET added_at = ?1 WHERE id = ?2",
+                            params![now, refresh.prepared.id.as_bytes().as_slice()],
+                        )?;
+                        if updated == 1 {
+                            if refresh.prepared.on_store {
+                                conn.execute(
+                                    "UPDATE objects SET on_store = 1 WHERE id = ?1",
+                                    params![refresh.prepared.id.as_bytes().as_slice()],
+                                )?;
+                            }
+                            apply_claims(conn, &refresh.prepared)?;
+                        } else {
+                            let row_offset = base_length.saturating_add(added_len);
+                            pack.file.write_all_at(
+                                &refresh.prepared.record,
+                                u64::try_from(row_offset).unwrap_or(u64::MAX),
+                            )?;
+                            extra_written = true;
+                            let changed = conn.execute(
+                                "INSERT OR IGNORE INTO objects \
+                                 (id, kind, pack, offset, stored, raw_len, added_at, on_store) \
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                params![
+                                    refresh.prepared.id.as_bytes().as_slice(),
+                                    i64::from(refresh.prepared.kind.byte()),
+                                    pack.pack_id,
+                                    row_offset,
+                                    refresh.prepared.stored_len,
+                                    i64::from(refresh.prepared.raw_len),
+                                    now,
+                                    i64::from(refresh.prepared.on_store),
+                                ],
+                            )?;
+                            if changed == 1 {
+                                added_live = added_live.saturating_add(refresh.prepared.stored_len);
+                            }
+                            apply_claims(conn, &refresh.prepared)?;
+                            added_len = added_len.saturating_add(refresh.prepared.stored_len);
+                        }
+                    }
+                    if added_len != 0 || added_live != 0 {
+                        conn.execute(
+                            "UPDATE packs SET length = length + ?1, live = live + ?2 WHERE pack = ?3",
+                            params![added_len, added_live, pack.pack_id],
+                        )?;
+                    }
+                    if extra_written {
+                        hook::hit(HookPoint::AfterAppend);
+                        pack.file.sync_data()?;
+                        hook::hit(HookPoint::AfterFdatasync);
                     }
                 }
-                if added_len != 0 || added_live != 0 {
-                    conn.execute(
-                        "UPDATE packs SET length = length + ?1, live = live + ?2 WHERE pack = ?3",
-                        params![added_len, added_live, pack.pack_id],
-                    )?;
-                }
-                if extra_written {
-                    hook::hit(HookPoint::AfterAppend);
-                    pack.file.sync_data()?;
-                    hook::hit(HookPoint::AfterFdatasync);
-                }
+                apply_pending_file_sizes(conn, &pending_sizes)?;
                 hook::hit(HookPoint::InsideTransaction);
                 Ok((added_len, added_live))
             })
@@ -783,9 +865,11 @@ impl ObjectCache {
                 }
                 writer.new_records.clear();
                 writer.refreshes.clear();
+                writer.pending_claims = 0;
                 writer.buffer.clear();
                 writer.buffer_written = false;
                 write_pending(&self.pending).clear();
+                write_pending_sizes(&self.pending_sizes).clear();
                 let needs_seal = writer
                     .pack
                     .as_ref()
@@ -796,7 +880,7 @@ impl ObjectCache {
                 Ok(())
             }
             Err(error) => {
-                if let Some(pack) = writer.pack.as_mut() {
+                if has_objects && let Some(pack) = writer.pack.as_mut() {
                     let _ = pack.file.set_len(u64::try_from(pack.length).unwrap_or(0));
                     let _ = pack.file.sync_data();
                 }
@@ -1001,6 +1085,18 @@ impl ObjectCache {
     pub fn git_map(&self) -> GitMap<'_> {
         GitMap::new(&self.index)
     }
+
+    /// The index connection's `PRAGMA synchronous` value (2 is FULL), for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn index_synchronous(&self) -> i64 {
+        self.index.synchronous()
+    }
+
+    /// The index connection's `fullfsync` pragmas, for the durability test.
+    #[cfg(feature = "testing")]
+    pub(crate) fn index_fullfsync(&self) -> (i64, i64) {
+        self.index.fullfsync()
+    }
 }
 
 impl ObjectSink for ObjectCache {
@@ -1089,29 +1185,54 @@ fn prepare(
     })
 }
 
-fn apply_metadata(conn: &Connection, prepared: &Prepared) -> Result<(), CacheError> {
+fn queue_file_sizes(prepared: &Prepared, pending: &mut HashMap<ObjectId, PendingFileSize>) {
     if let Some(size) = prepared.content_size {
-        let size = i64::try_from(size)
-            .map_err(|_| CacheError::Corrupt("a content size exceeds i64".to_owned()))?;
-        conn.execute(
-            "INSERT INTO file_sizes (id, size, source) VALUES (?1, ?2, 1) \
-             ON CONFLICT(id) DO UPDATE SET size = excluded.size, source = 1",
-            params![prepared.id.as_bytes().as_slice(), size],
-        )?;
+        pending.insert(prepared.id, PendingFileSize::Content(size));
     }
     if prepared.local_tree || prepared.on_store {
-        for (file_id, size) in &prepared.tree_entries {
-            let size = i64::try_from(*size)
-                .map_err(|_| CacheError::Corrupt("a tree file size exceeds i64".to_owned()))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO file_sizes (id, size, source) VALUES (?1, ?2, 2)",
-                params![file_id.as_bytes().as_slice(), size],
-            )?;
+        for &(file_id, size) in &prepared.tree_entries {
+            pending
+                .entry(file_id)
+                .or_insert(PendingFileSize::Tree(size));
         }
     }
+}
+
+fn apply_pending_file_sizes(
+    conn: &Connection,
+    pending: &[(ObjectId, PendingFileSize)],
+) -> Result<(), CacheError> {
+    for &(id, pending_size) in pending {
+        match pending_size {
+            PendingFileSize::Content(size) => {
+                let size = i64::try_from(size)
+                    .map_err(|_| CacheError::Corrupt("a content size exceeds i64".to_owned()))?;
+                conn.execute(
+                    "INSERT INTO file_sizes (id, size, source) VALUES (?1, ?2, 1) \
+                     ON CONFLICT(id) DO UPDATE SET size = excluded.size, source = 1",
+                    params![id.as_bytes().as_slice(), size],
+                )?;
+            }
+            PendingFileSize::Tree(size) => {
+                let size = i64::try_from(size)
+                    .map_err(|_| CacheError::Corrupt("a tree file size exceeds i64".to_owned()))?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO file_sizes (id, size, source) VALUES (?1, ?2, 2)",
+                    params![id.as_bytes().as_slice(), size],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_claims(conn: &Connection, prepared: &Prepared) -> Result<(), CacheError> {
     for claim in &prepared.claims {
         conn.execute(
-            "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) \
+             SELECT ?1, ?2, ?3 WHERE NOT EXISTS (\
+               SELECT 1 FROM git_map WHERE kind = ?1 AND git_id = ?2 AND reef_id = ?3\
+             )",
             params![
                 claim.kind.as_u8(),
                 claim.git_id.as_slice(),
