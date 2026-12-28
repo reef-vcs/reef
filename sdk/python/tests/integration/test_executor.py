@@ -43,7 +43,7 @@ def claim(client: reef.Client) -> tuple[str, str]:
         protocol_version=1,
         wait=timedelta(seconds=10),
     )
-    assert response.protocol_version == 1
+    assert response.protocol_version == 2
     assert response.job.job_id, "a job within the wait"
     return response.job.job_id, response.claim_token
 
