@@ -1066,16 +1066,17 @@ fn verify_reef_disk(
                         "{path}: the disk has a file where the listing does not"
                     )));
                 };
-                let meta = std::fs::symlink_metadata(entry.path())?;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(entry.path())?;
+                // From the open file, so the mode and the bytes are one inode's.
+                let meta = file.metadata()?;
                 if !meta.is_file() {
                     return Err(MaterializeError::Disk(format!(
                         "{path}: the disk entry is not a regular file"
                     )));
                 }
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(entry.path())?;
                 let (got, size) = reef_objects::chunk::file_id(file)?;
                 if got != *id {
                     return Err(MaterializeError::Disk(format!(
