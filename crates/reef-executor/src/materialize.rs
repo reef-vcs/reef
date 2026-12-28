@@ -553,6 +553,17 @@ fn parse_submodule_id(text: &str, path: &str) -> Result<Vec<u8>, MaterializeErro
     })
 }
 
+/// Refuses any Reef listing path whose components `reef_objects::git::components`
+/// refuses: empty, `.`, `..`, `.git` in any case, or NUL. Called before the
+/// cache or job directory is touched.
+fn check_reef_paths(entries: &[ReefEntry]) -> Result<(), MaterializeError> {
+    for entry in entries {
+        git::components(&entry.path)
+            .map_err(|error| MaterializeError::Listing(format!("{}: {error}", entry.path)))?;
+    }
+    Ok(())
+}
+
 /// A directory tree node, for re-encoding a Reef tree from its listing.
 enum ReefNode {
     Leaf(usize),
@@ -598,9 +609,6 @@ fn reef_tree_id(entries: &[ReefEntry]) -> Result<ReefObjectId, String> {
     let mut root: BTreeMap<String, ReefNode> = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let parts: Vec<&str> = entry.path.split('/').collect();
-        if parts.iter().any(|part| part.is_empty()) {
-            return Err(format!("{}: invalid entry path", entry.path));
-        }
         let mut dir = &mut root;
         for part in &parts[..parts.len() - 1] {
             let node = dir
@@ -690,6 +698,7 @@ async fn materialize_reef(
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
+    check_reef_paths(&entries)?;
 
     let _guard = cache.lock.read().await;
     // Cached files are re-hashed for their size and id; the rest are
@@ -1033,6 +1042,43 @@ fn verify_reef_disk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reef_listing_refuses_dot_git_and_parent_components_before_writing() {
+        let work = tempfile::tempdir().unwrap();
+        let tree_dir = work.path().join("tree");
+        for bad in [
+            ".git/config",
+            "nested/.GIT/config",
+            "../escape",
+            "a/../b",
+            "plain\0name",
+        ] {
+            let entries = vec![ReefEntry {
+                path: bad.to_owned(),
+                value: ReefValue::File {
+                    id: ReefObjectId::EMPTY_TREE,
+                    executable: false,
+                    size: 0,
+                },
+            }];
+            let error = check_reef_paths(&entries).unwrap_err();
+            assert!(
+                matches!(error, MaterializeError::Listing(_)),
+                "{bad}: {error}"
+            );
+            assert!(!tree_dir.exists(), "nothing is written for {bad}");
+        }
+        let good = vec![ReefEntry {
+            path: "nested/file.txt".to_owned(),
+            value: ReefValue::File {
+                id: ReefObjectId::EMPTY_TREE,
+                executable: false,
+                size: 0,
+            },
+        }];
+        check_reef_paths(&good).unwrap();
+    }
 
     #[test]
     fn eviction_removes_the_least_recently_used() {
