@@ -292,12 +292,10 @@ async fn scan_ms_after_one_change(preset: Preset, backend: WatcherBackend) -> Ve
     tokio::task::spawn_blocking(move || common::init_synthetic_repo(&at, preset))
         .await
         .unwrap();
-    let mut child = common::daemon_command(&state, &[("REEF_CONFIG", config.to_str().unwrap())])
-        .spawn()
-        .unwrap();
+    let mut child = common::spawn_daemon(&state, &[("REEF_CONFIG", config.to_str().unwrap())]);
     let socket = state.join("daemon.sock");
     assert!(
-        common::wait_for_socket(&mut child, &socket),
+        common::wait_until_listening(&mut child, &socket),
         "the daemon started"
     );
     let client = Client::connect(&socket).await.unwrap();
@@ -502,15 +500,13 @@ async fn missing_binary_is_unavailable() {
         .await
         .unwrap();
 
-    let mut child = common::daemon_command(
+    let mut child = common::spawn_daemon(
         &state,
         &[("REEF_CONFIG", config.to_str().unwrap()), ("PATH", "")],
-    )
-    .spawn()
-    .unwrap();
+    );
     let socket = state.join("daemon.sock");
     assert!(
-        common::wait_for_socket(&mut child, &socket),
+        common::wait_until_listening(&mut child, &socket),
         "the daemon started"
     );
     let client = Client::connect(&socket).await.unwrap();

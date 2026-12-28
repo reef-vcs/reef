@@ -1,6 +1,6 @@
 //! `reef_daemon::logging` as the `reef-daemon` binary uses it (R0.09). Each
 //! test runs the binary on a fresh state directory with a controlled
-//! environment until its socket is bound, stops it with SIGTERM, and reads
+//! environment until its socket accepts, stops it with SIGTERM, and reads
 //! its stderr.
 
 #![allow(

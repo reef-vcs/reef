@@ -34,10 +34,21 @@ use reef_evidence::session::{
 };
 use reef_evidence::{Claim, Outcome, SigningKey, TreeDigest};
 use reef_testing::synth::Preset;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
 
 const OWNER: &str = "tester@host";
+
+/// Bounds [`fixture`] while the witness backfill is held. The hold decides
+/// the outcome: a start that waited for the backfill would never return, and
+/// this only turns that hang into a failure. It is minutes because the
+/// fixture also generates a repository, and a loaded runner has taken over
+/// 100 s for one of these tests (#706).
+const HUNG_FIXTURE: Duration = Duration::from_mins(10);
+
+/// The same guard for one call to a running daemon, short enough that CI's
+/// retries name the test well inside the job's time limit.
+const HUNG_CALL: Duration = Duration::from_secs(60);
 
 async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, SyntheticRepo) {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
@@ -92,6 +103,17 @@ fn claim(target: &str) -> Claim {
         artifacts: Vec::new(),
         annotations: Map::new(),
     }
+}
+
+/// The marker a finished backfill pass leaves.
+fn backfill_marker(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'witness-backfill'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .unwrap()
 }
 
 async fn add(
@@ -623,14 +645,10 @@ async fn backfill_witnesses_rows_after_the_current_key() {
             );
         }
     }
-    let recorded: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'witness-backfill'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
-    assert!(recorded.is_some(), "the backfill records that it ran");
+    assert!(
+        backfill_marker(&conn).is_some(),
+        "the backfill records that it ran"
+    );
     let total: i64 = conn
         .query_row("SELECT count(*) FROM attestation_witnesses", [], |row| {
             row.get(0)
@@ -794,22 +812,18 @@ async fn a_garbage_collected_row_is_witnessed_again() {
 async fn start_does_not_wait_for_the_backfill() {
     let hold = hold_witness_backfill().await;
     drain_witness_backfill_signals();
-    let (daemon, _repo) = tokio::time::timeout(Duration::from_secs(10), fixture())
+    let (daemon, _repo) = tokio::time::timeout(HUNG_FIXTURE, fixture())
         .await
-        .expect("daemon start returned while the backfill was held");
+        .expect("daemon start waited for the held backfill");
     witness_backfill_reached().await;
+    let conn = Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+    assert_eq!(backfill_marker(&conn), None, "no pass ran before release");
     drop(hold);
     witness_backfill_done().await;
-    let path = daemon.state_dir().join("reef.sqlite3");
-    let conn = Connection::open(&path).unwrap();
-    let recorded: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'witness-backfill'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
-    assert!(recorded.is_some(), "the backfill finishes after release");
+    assert!(
+        backfill_marker(&conn).is_some(),
+        "the backfill finishes after release"
+    );
     drop(conn);
     daemon.stop().await;
 }
@@ -818,13 +832,13 @@ async fn start_does_not_wait_for_the_backfill() {
 async fn rotation_and_adds_do_not_wait_for_the_backfill() {
     let hold = hold_witness_backfill().await;
     drain_witness_backfill_signals();
-    let (daemon, repo) = tokio::time::timeout(Duration::from_secs(10), fixture())
+    let (daemon, repo) = tokio::time::timeout(HUNG_FIXTURE, fixture())
         .await
         .expect("fixture waited for the backfill");
     witness_backfill_reached().await;
     let client = &daemon.client;
     let rotated = tokio::time::timeout(
-        Duration::from_secs(5),
+        HUNG_CALL,
         client.rotate_authority(RotateAuthorityRequest::default()),
     )
     .await
@@ -833,12 +847,9 @@ async fn rotation_and_adds_do_not_wait_for_the_backfill() {
     let current = rotated.current.unwrap();
     let (ws, tree) = workspace(client, &repo.id).await;
     let key = SigningKey::from_seed(&[0x88; 32]).unwrap();
-    let added = tokio::time::timeout(
-        Duration::from_secs(5),
-        add(client, &ws, &tree, "during-backfill", &key),
-    )
-    .await
-    .expect("AddEvidence waited for the backfill");
+    let added = tokio::time::timeout(HUNG_CALL, add(client, &ws, &tree, "during-backfill", &key))
+        .await
+        .expect("AddEvidence waited for the backfill");
     let path = daemon.state_dir().join("reef.sqlite3");
     let conn = Connection::open(&path).unwrap();
     let rows = witnesses_of(&conn, &repo.id, &added.evidence_id);
@@ -850,6 +861,7 @@ async fn rotation_and_adds_do_not_wait_for_the_backfill() {
         &current.key_id,
         &current.public_key,
     );
+    assert_eq!(backfill_marker(&conn), None, "no pass ran before release");
     drop(hold);
     witness_backfill_done().await;
     daemon.stop().await;
@@ -874,20 +886,17 @@ async fn shutdown_stops_the_backfill_without_the_marker() {
     drain_witness_backfill_signals();
     let daemon = stopped.start().await;
     witness_backfill_reached().await;
-    let stopped = tokio::time::timeout(Duration::from_secs(10), daemon.stop_keeping())
+    let stopped = tokio::time::timeout(HUNG_CALL, daemon.stop_keeping())
         .await
         .expect("stop waited for the backfill");
     drop(hold);
     witness_backfill_done().await;
     let conn = Connection::open(&path).unwrap();
-    let recorded: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'witness-backfill'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
-    assert!(recorded.is_none(), "shutdown leaves the marker unset");
+    assert_eq!(
+        backfill_marker(&conn),
+        None,
+        "shutdown leaves the marker unset"
+    );
     assert!(witnesses_of(&conn, &repo.id, &row).is_empty());
     drop(conn);
     drop(stopped);

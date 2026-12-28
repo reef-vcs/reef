@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use common::{
     TestDaemon, daemon_command, init_synthetic_repo, log_files, run_binary, short_tempdir,
-    terminate, test_settings, wait_for_socket,
+    spawn_daemon, terminate, test_settings, wait_until_listening,
 };
 use futures::FutureExt as _;
 use reef_api::v1::Backend;
@@ -205,8 +205,11 @@ fn is_root() -> bool {
 fn state_dir_with_group_or_other_bits_is_tightened() {
     let tmp = short_tempdir();
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = daemon_command(tmp.path(), &[]).spawn().unwrap();
-    assert!(wait_for_socket(&mut child, &tmp.path().join("daemon.sock")));
+    let mut child = spawn_daemon(tmp.path(), &[]);
+    assert!(wait_until_listening(
+        &mut child,
+        &tmp.path().join("daemon.sock")
+    ));
     let output = terminate(child);
     assert!(
         output.status.success(),
@@ -227,7 +230,7 @@ fn state_dir_with_group_or_other_bits_is_tightened() {
 /// stderr after checking it exited 7 and created nothing there.
 #[cfg(feature = "privileged-tests")]
 fn refused_start(state_dir: &std::path::Path, vars: &[(&str, &str)]) -> String {
-    let child = daemon_command(state_dir, vars).spawn().unwrap();
+    let child = spawn_daemon(state_dir, vars);
     let output = common::wait_with_timeout(child);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(7), "{stderr}");
@@ -389,9 +392,9 @@ fn binary_runs_and_stops_on_sigterm() {
     // Not created beforehand: the binary creates it, privately.
     let state = tmp.path().join("state");
     let socket = state.join("daemon.sock");
-    let mut child = daemon_command(&state, &[]).spawn().unwrap();
+    let mut child = spawn_daemon(&state, &[]);
     assert!(
-        wait_for_socket(&mut child, &socket),
+        wait_until_listening(&mut child, &socket),
         "the daemon exited early"
     );
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -416,8 +419,11 @@ fn binary_runs_and_stops_on_sigterm() {
 #[test]
 fn binary_refuses_a_second_instance_with_the_holder_pid() {
     let tmp = short_tempdir();
-    let mut first = daemon_command(tmp.path(), &[]).spawn().unwrap();
-    assert!(wait_for_socket(&mut first, &tmp.path().join("daemon.sock")));
+    let mut first = spawn_daemon(tmp.path(), &[]);
+    assert!(wait_until_listening(
+        &mut first,
+        &tmp.path().join("daemon.sock")
+    ));
     let second = daemon_command(tmp.path(), &[]).output().unwrap();
     assert_eq!(second.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&second.stderr);

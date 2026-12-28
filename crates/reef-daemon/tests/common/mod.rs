@@ -13,6 +13,8 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+use std::ops::{Deref, DerefMut};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -28,7 +30,7 @@ use tempfile::TempDir;
 pub mod load;
 pub mod spawned;
 
-/// How long the binary gets to bind its socket, and to exit after SIGTERM.
+/// How long the binary gets to exit after SIGTERM.
 pub const BINARY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `ms` milliseconds as a request's `google.protobuf.Duration`, for the
@@ -94,11 +96,47 @@ pub fn daemon_command(state_dir: &Path, vars: &[(&str, &str)]) -> Command {
     command
 }
 
-/// Waits until `socket` exists. False if the child exited first.
-pub fn wait_for_socket(child: &mut Child, socket: &Path) -> bool {
-    let deadline = Instant::now() + BINARY_TIMEOUT;
+/// A `reef-daemon` child, killed when dropped, so a test that fails leaves
+/// no daemon running.
+#[derive(Debug)]
+pub struct DaemonChild(Option<Child>);
+
+impl Deref for DaemonChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for DaemonChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for DaemonChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Starts [`daemon_command`].
+pub fn spawn_daemon(state_dir: &Path, vars: &[(&str, &str)]) -> DaemonChild {
+    DaemonChild(Some(daemon_command(state_dir, vars).spawn().unwrap()))
+}
+
+/// Waits until a connection to `socket` is accepted. False if the child
+/// exited first.
+pub fn wait_until_listening(child: &mut Child, socket: &Path) -> bool {
+    let deadline = Instant::now() + spawned::START_TIMEOUT;
     while Instant::now() < deadline {
-        if socket.exists() {
+        // Not `socket.exists()`: the file appears at `bind`, and a connect is
+        // refused until `listen`.
+        if UnixStream::connect(socket).is_ok() {
             return true;
         }
         if child.try_wait().unwrap().is_some() {
@@ -106,12 +144,16 @@ pub fn wait_for_socket(child: &mut Child, socket: &Path) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("no socket at {} after {BINARY_TIMEOUT:?}", socket.display());
+    panic!(
+        "nothing listening at {} after {:?}",
+        socket.display(),
+        spawned::START_TIMEOUT
+    );
 }
 
 /// Sends SIGTERM and collects the output, failing if the child takes longer
 /// than [`BINARY_TIMEOUT`] to exit.
-pub fn terminate(child: Child) -> Output {
+pub fn terminate(child: DaemonChild) -> Output {
     kill(
         Pid::from_raw(i32::try_from(child.id()).unwrap()),
         Signal::SIGTERM,
@@ -121,25 +163,25 @@ pub fn terminate(child: Child) -> Output {
 }
 
 /// Collects the output of a child that is exiting by itself.
-pub fn wait_with_timeout(mut child: Child) -> Output {
+pub fn wait_with_timeout(mut child: DaemonChild) -> Output {
     let deadline = Instant::now() + BINARY_TIMEOUT;
     while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("reef-daemon did not exit within {BINARY_TIMEOUT:?}");
-        }
+        assert!(
+            Instant::now() < deadline,
+            "reef-daemon did not exit within {BINARY_TIMEOUT:?}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
-    child.wait_with_output().unwrap()
+    child.0.take().unwrap().wait_with_output().unwrap()
 }
 
-/// Runs the binary on a fresh state directory until its socket is bound,
+/// Runs the binary on a fresh state directory until its socket accepts,
 /// then stops it with SIGTERM. Returns the output and the state directory.
-/// If the binary exits before binding (bad options), returns that output.
+/// If the binary exits before listening (bad options), returns that output.
 pub fn run_binary(vars: &[(&str, &str)]) -> (Output, TempDir) {
     let tmp = short_tempdir();
-    let mut child = daemon_command(tmp.path(), vars).spawn().unwrap();
-    let output = if wait_for_socket(&mut child, &tmp.path().join("daemon.sock")) {
+    let mut child = spawn_daemon(tmp.path(), vars);
+    let output = if wait_until_listening(&mut child, &tmp.path().join("daemon.sock")) {
         terminate(child)
     } else {
         wait_with_timeout(child)
