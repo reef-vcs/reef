@@ -39,11 +39,16 @@ use serde_json::{Map, Value};
 
 const OWNER: &str = "tester@host";
 
-/// Bounds a call made while the witness backfill is held. The hold decides
-/// the outcome: a call that waited for the backfill would never return, and
-/// this only turns that hang into a failure. It is minutes because a loaded
-/// runner has taken over 100 s for one of these tests (#706).
-const HUNG: Duration = Duration::from_mins(10);
+/// Bounds [`fixture`] while the witness backfill is held. The hold decides
+/// the outcome: a start that waited for the backfill would never return, and
+/// this only turns that hang into a failure. It is minutes because the
+/// fixture also generates a repository, and a loaded runner has taken over
+/// 100 s for one of these tests (#706).
+const HUNG_FIXTURE: Duration = Duration::from_mins(10);
+
+/// The same guard for one call to a running daemon, short enough that CI's
+/// retries name the test well inside the job's time limit.
+const HUNG_CALL: Duration = Duration::from_secs(60);
 
 async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, SyntheticRepo) {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
@@ -807,7 +812,7 @@ async fn a_garbage_collected_row_is_witnessed_again() {
 async fn start_does_not_wait_for_the_backfill() {
     let hold = hold_witness_backfill().await;
     drain_witness_backfill_signals();
-    let (daemon, _repo) = tokio::time::timeout(HUNG, fixture())
+    let (daemon, _repo) = tokio::time::timeout(HUNG_FIXTURE, fixture())
         .await
         .expect("daemon start waited for the held backfill");
     witness_backfill_reached().await;
@@ -827,13 +832,13 @@ async fn start_does_not_wait_for_the_backfill() {
 async fn rotation_and_adds_do_not_wait_for_the_backfill() {
     let hold = hold_witness_backfill().await;
     drain_witness_backfill_signals();
-    let (daemon, repo) = tokio::time::timeout(HUNG, fixture())
+    let (daemon, repo) = tokio::time::timeout(HUNG_FIXTURE, fixture())
         .await
         .expect("fixture waited for the backfill");
     witness_backfill_reached().await;
     let client = &daemon.client;
     let rotated = tokio::time::timeout(
-        HUNG,
+        HUNG_CALL,
         client.rotate_authority(RotateAuthorityRequest::default()),
     )
     .await
@@ -842,7 +847,7 @@ async fn rotation_and_adds_do_not_wait_for_the_backfill() {
     let current = rotated.current.unwrap();
     let (ws, tree) = workspace(client, &repo.id).await;
     let key = SigningKey::from_seed(&[0x88; 32]).unwrap();
-    let added = tokio::time::timeout(HUNG, add(client, &ws, &tree, "during-backfill", &key))
+    let added = tokio::time::timeout(HUNG_CALL, add(client, &ws, &tree, "during-backfill", &key))
         .await
         .expect("AddEvidence waited for the backfill");
     let path = daemon.state_dir().join("reef.sqlite3");
@@ -881,7 +886,7 @@ async fn shutdown_stops_the_backfill_without_the_marker() {
     drain_witness_backfill_signals();
     let daemon = stopped.start().await;
     witness_backfill_reached().await;
-    let stopped = tokio::time::timeout(HUNG, daemon.stop_keeping())
+    let stopped = tokio::time::timeout(HUNG_CALL, daemon.stop_keeping())
         .await
         .expect("stop waited for the backfill");
     drop(hold);
