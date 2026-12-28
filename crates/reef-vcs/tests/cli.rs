@@ -24,7 +24,7 @@ use assert_cmd::assert::OutputAssertExt as _;
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use reef_daemon::model::WorkspaceState;
+use reef_daemon::model::{Timestamp, WorkspaceState};
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, init_synthetic_repo, short_tmp};
 use reef_testing::synth::Preset;
 use serde_json::Value;
@@ -2778,10 +2778,11 @@ async fn here_follows_next_to_clean_for_two_mismatched_stores() {
 }
 
 /// #652: a workspace in its lease grace whose only block is a store
-/// mismatch renews first. With a 15 s lease and 60 s grace, following
-/// `next` alone renews once, then runs the move (and the build its refusal
-/// names), and reaches a workspace with no mark; it never reaches
-/// `ws inspect` and converges in a bounded number of steps.
+/// mismatch renews first. Following `next` alone renews once, then runs the
+/// move (and the build its refusal names), and reaches a workspace with no
+/// mark; it never reaches `ws inspect` and converges in a bounded number of
+/// steps. The test moves the expiry into the past itself and gives the lease
+/// an hour, so no step races a lapse (#706).
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -2791,11 +2792,7 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
         config.file.workspace.backend =
             reef_daemon::backend::BackendChoice::Named(reef_daemon::backend::BackendKind::Copy);
-        let lease = &mut config.file.lease;
-        lease.default = Duration::from_secs(60);
-        lease.grace = Duration::from_secs(60);
-        lease.heartbeat = Duration::from_millis(500);
-        lease.tick = Duration::from_millis(500);
+        config.file.lease.grace = Duration::from_hours(1);
     })
     .await;
     let spec = store_spec("mkdir -p \"$REEF_STORE_DIR\"");
@@ -2817,7 +2814,7 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
                 "--repo",
                 &repo.id,
                 "--lease",
-                "15s",
+                "1h",
                 "--hold-while",
                 "none",
             ],
@@ -2827,24 +2824,19 @@ async fn here_renews_first_for_a_store_mismatch_in_grace() {
     let id = ws["id"].as_str().unwrap().to_owned();
     let path = PathBuf::from(ws["path"].as_str().unwrap());
     assert_eq!(ws["stores"][0]["verified"], true, "{ws}");
-    assert_eq!(ws["lease"]["length_ms"], 15_000, "{ws}");
-    assert_eq!(ws["lease"]["grace_ms"], 60_000, "{ws}");
+    assert_eq!(ws["lease"]["length_ms"], 3_600_000, "{ws}");
+    assert_eq!(ws["lease"]["grace_ms"], 3_600_000, "{ws}");
 
     std::fs::write(path.join("deps.lock"), "v2\n").unwrap();
     json(&run(reef(&daemon), &["ws", "snapshot", &id]).await);
 
-    let deadline = Instant::now() + Duration::from_secs(75);
-    let first = loop {
-        let here = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
-        if here["lease"]["state"] == "in_grace" {
-            break here;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "never entered the lease grace: {here}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let db = &daemon.handle.state().db;
+    let lease = db.active_lease(id.parse().unwrap()).unwrap().unwrap();
+    let lapsed = Timestamp(Timestamp::now().0 - 1_000);
+    db.touch_lease(lease.id, lease.last_heartbeat_at, lapsed)
+        .unwrap();
+    let first = json(&run(reef_at(&daemon, &path), &["-o", "json", "here"]).await);
+    assert_eq!(first["lease"]["state"], "in_grace", "{first}");
     assert_eq!(first["attention"], "store-hash-mismatch", "{first}");
     assert_eq!(
         first["next"],
