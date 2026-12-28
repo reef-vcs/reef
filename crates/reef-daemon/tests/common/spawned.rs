@@ -24,7 +24,7 @@ use super::{SyntheticRepo, init_synthetic_repo, short_tempdir};
 
 /// How long a spawned daemon gets to answer `Status`: past its own start,
 /// which loads every active workspace and reopens every repository.
-const START_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A `reef-daemon` process and a client connected to it. Killed with
 /// SIGKILL on drop if still running; on Linux, mounts it left under its
