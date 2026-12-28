@@ -590,6 +590,7 @@ fn a_git_mode_of_its_entrys_type_round_trips() {
         (FILE, "100664"),
         (FILE, sixteen_bytes.as_str()),
         (EXECUTABLE, "0100755"),
+        (EXECUTABLE, "100754"),
         (EXECUTABLE, "100775"),
         (SYMLINK, "0120000"),
         (SYMLINK, "120777"),
@@ -633,6 +634,9 @@ fn a_git_mode_that_is_not_its_entrys_is_refused() {
         (SUBMODULE, "160000", CANONICAL),
         (FILE, "100755", TYPE),
         (FILE, "0100755", TYPE),
+        // Only the owner's bit, 0o100, makes a mode executable.
+        (FILE, "100754", TYPE),
+        (EXECUTABLE, "100645", TYPE),
         (FILE, "120000", TYPE),
         (FILE, "40000", TYPE),
         (FILE, "644", TYPE),
