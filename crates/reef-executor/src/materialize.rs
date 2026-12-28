@@ -1148,12 +1148,125 @@ fn verify_reef_disk(
 
 #[cfg(test)]
 mod tests {
+    use reef_api::v1::file_service_server::{FileService, FileServiceServer};
+    use tokio_stream::wrappers::UnixListenerStream;
+    use tonic::{Request, Response, Status};
+
     use super::*;
 
-    #[test]
-    fn reef_listing_refuses_dot_git_and_parent_components_before_writing() {
-        let work = tempfile::tempdir().unwrap();
-        let tree_dir = work.path().join("tree");
+    /// A daemon whose one commit lists a single file at `path`, whatever
+    /// the path: a real daemon cannot be made to list `.git`.
+    struct OneFile {
+        path: String,
+    }
+
+    const COMMIT: &str = "c0";
+    const CONTENT: &[u8] = b"[core]\n";
+
+    fn content_id() -> ReefObjectId {
+        reef_objects::chunk::file_id(CONTENT).unwrap().0
+    }
+
+    #[tonic::async_trait]
+    impl FileService for OneFile {
+        async fn list_files(
+            &self,
+            _: Request<v1::ListFilesRequest>,
+        ) -> Result<Response<v1::ListFilesResponse>, Status> {
+            Ok(Response::new(v1::ListFilesResponse {
+                commit_id: COMMIT.to_owned(),
+                entries: vec![v1::FileEntry {
+                    path: self.path.clone(),
+                    r#type: EntryType::File.into(),
+                    file_id: content_id().hex(),
+                }],
+                ..v1::ListFilesResponse::default()
+            }))
+        }
+
+        async fn read_file(
+            &self,
+            _: Request<v1::ReadFileRequest>,
+        ) -> Result<Response<v1::ReadFileResponse>, Status> {
+            Ok(Response::new(v1::ReadFileResponse {
+                commit_id: COMMIT.to_owned(),
+                size: CONTENT.len() as u64,
+                content: CONTENT.to_vec(),
+                ..v1::ReadFileResponse::default()
+            }))
+        }
+
+        async fn edit_files(
+            &self,
+            _: Request<v1::EditFilesRequest>,
+        ) -> Result<Response<v1::EditFilesResponse>, Status> {
+            Err(Status::unimplemented("an executor never edits"))
+        }
+    }
+
+    /// Runs [`materialize_reef`] in `work` on a job whose tree is the one
+    /// file at `path`. The job names that tree's true id, so only the path
+    /// can refuse it; a Reef tree cannot encode `..` or NUL, so those jobs
+    /// name no real tree.
+    async fn materialize_one_file(
+        work: &Path,
+        path: &str,
+    ) -> (Result<Tree, MaterializeError>, PathBuf, PathBuf) {
+        let socket = work.join("sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let fake = OneFile {
+            path: path.to_owned(),
+        };
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FileServiceServer::new(fake))
+                .serve_with_incoming(UnixListenerStream::new(listener)),
+        );
+        let client = Client::connect(&socket).await.unwrap();
+        let tree_id = if path.contains("..") || path.contains('\0') {
+            "0".repeat(64)
+        } else {
+            let entry = ReefEntry {
+                path: path.to_owned(),
+                value: ReefValue::File {
+                    id: content_id(),
+                    executable: false,
+                    size: CONTENT.len() as u64,
+                },
+            };
+            reef_tree_id(&[entry]).unwrap().hex()
+        };
+        let spec = v1::JobSpec {
+            commit_id: COMMIT.to_owned(),
+            tree_id,
+            ..v1::JobSpec::default()
+        };
+        let cache_dir = work.join("cache");
+        let cache = BlobCache::new(cache_dir.clone(), 1 << 20).unwrap();
+        let into = work.join("tree");
+        let result = materialize_reef(
+            &client,
+            "repo",
+            &spec,
+            &into,
+            &cache,
+            Verify::Disk,
+            &|_, _| {},
+        )
+        .await;
+        server.abort();
+        (result, into, cache_dir)
+    }
+
+    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn reef_listing_refuses_dot_git_and_parent_components_before_writing() {
         for bad in [
             ".git/config",
             "nested/.GIT/config",
@@ -1161,30 +1274,21 @@ mod tests {
             "a/../b",
             "plain\0name",
         ] {
-            let entries = vec![ReefEntry {
-                path: bad.to_owned(),
-                value: ReefValue::File {
-                    id: ReefObjectId::EMPTY_TREE,
-                    executable: false,
-                    size: 0,
-                },
-            }];
-            let error = check_reef_paths(&entries).unwrap_err();
+            let work = tempfile::tempdir().unwrap();
+            let (result, into, cache) = materialize_one_file(work.path(), bad).await;
+            let error = result.unwrap_err();
             assert!(
                 matches!(error, MaterializeError::Listing(_)),
                 "{bad}: {error}"
             );
-            assert!(!tree_dir.exists(), "nothing is written for {bad}");
+            assert!(!into.exists(), "{bad}: the job directory was written");
+            assert_eq!(names(&cache), ["tmp"], "{bad}: the cache was written");
+            assert!(names(&cache.join("tmp")).is_empty(), "{bad}");
         }
-        let good = vec![ReefEntry {
-            path: "nested/file.txt".to_owned(),
-            value: ReefValue::File {
-                id: ReefObjectId::EMPTY_TREE,
-                executable: false,
-                size: 0,
-            },
-        }];
-        check_reef_paths(&good).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let (result, into, _) = materialize_one_file(work.path(), "nested/config").await;
+        result.unwrap();
+        assert_eq!(std::fs::read(into.join("nested/config")).unwrap(), CONTENT);
     }
 
     #[test]
