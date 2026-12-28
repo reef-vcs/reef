@@ -129,7 +129,7 @@ fn job_message(
     identities: &HashMap<String, String>,
     count: u32,
     coverage: Vec<v1::JobCoverage>,
-) -> v1::Job {
+) -> Result<v1::Job, Status> {
     use crate::executor::presence as m;
     let executor = job.executor.as_ref().map(|executor| v1::JobExecutor {
         info: Some(v1::ExecutorInfo {
@@ -149,13 +149,14 @@ fn job_message(
     });
     let time = |at: Option<Timestamp>| at.map(timestamp);
     let ms = |value: i64| Duration::from_millis(u64::try_from(value).unwrap_or(0));
-    v1::Job {
+    let tree_digest = crate::executor::submit::tree_digest_of(job.protocol).map_err(status)?;
+    Ok(v1::Job {
         job_id: job.id.clone(),
         repo_id: job.repo_id.as_hex(),
         spec: Some(v1::JobSpec {
             tree_id: job.tree_id.clone(),
             kinds: job.kinds.clone(),
-            tree_digest: crate::executor::submit::tree_digest_of(job.protocol).to_owned(),
+            tree_digest: tree_digest.to_owned(),
             targets: job.targets.clone(),
             budget: Some(v1::Budget {
                 wall_time: Some(super::convert::proto_duration(ms(job.wall_time_ms))),
@@ -200,7 +201,7 @@ fn job_message(
         message: job.message.clone().unwrap_or_default(),
         evidence_count: count,
         coverage,
-    }
+    })
 }
 
 /// The names of the identities `jobs`' executors are linked to, by id.
@@ -227,12 +228,12 @@ fn summary(state: &AppState, job: &JobRow) -> Result<v1::Job, Status> {
         .job_evidence_counts(&[(job.repo_id, job.id.clone())])
         .map_err(status)?;
     let identities = identity_names(state, &[job]);
-    Ok(job_message(
+    job_message(
         job,
         &identities,
         counts.get(&job.id).copied().unwrap_or(0),
         Vec::new(),
-    ))
+    )
 }
 
 /// One accepted object as the API reports it.
@@ -618,7 +619,7 @@ impl ExecutorService for ExecutorHandler {
         let identities = identity_names(state, &[&job]);
         let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
         Ok(Response::new(GetJobResponse {
-            job: Some(job_message(&job, &identities, count, entries)),
+            job: Some(job_message(&job, &identities, count, entries)?),
         }))
     }
 
@@ -708,18 +709,19 @@ impl ExecutorService for ExecutorHandler {
             )
             .map_err(status)?;
         let identities = identity_names(state, &jobs.iter().collect::<Vec<_>>());
+        let jobs = jobs
+            .iter()
+            .map(|job| {
+                job_message(
+                    job,
+                    &identities,
+                    counts.get(&job.id).copied().unwrap_or(0),
+                    Vec::new(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Response::new(ListJobsResponse {
-            jobs: jobs
-                .iter()
-                .map(|job| {
-                    job_message(
-                        job,
-                        &identities,
-                        counts.get(&job.id).copied().unwrap_or(0),
-                        Vec::new(),
-                    )
-                })
-                .collect(),
+            jobs,
             next_page_token,
         }))
     }

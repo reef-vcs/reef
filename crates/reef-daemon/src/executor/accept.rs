@@ -80,7 +80,7 @@ pub struct Incoming {
 /// that base as `behavior.baseTree` (R3.22, S-338): `JOB_EVIDENCE_MISMATCH`
 /// with the first that is not.
 pub fn bind(job: &JobRow, verified: &[Verified]) -> Result<(), ExecutorError> {
-    let expected_digest = super::submit::tree_digest_of(job.protocol);
+    let expected_digest = super::submit::tree_digest_of(job.protocol)?;
     for (index, object) in verified.iter().enumerate() {
         if object.index.tree_id != job.tree_id {
             return Err(ExecutorError::Mismatch {

@@ -211,6 +211,12 @@ pub enum ExecutorError {
         /// The repository id, in hex.
         repo: String,
     },
+    /// A job names a protocol version with no known tree digest key.
+    #[error("job protocol {protocol} has no known tree digest key")]
+    UnknownProtocol {
+        /// The protocol version recorded on the job.
+        protocol: u32,
+    },
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -231,6 +237,7 @@ impl Classify for ExecutorError {
             Self::TokenNotLinked | Self::NotOwned { .. } => ErrorKind::PermissionDenied,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::RepositoryNotOpen { .. } => ErrorKind::Unavailable,
+            Self::UnknownProtocol { .. } => ErrorKind::Internal,
             Self::NotClaimed { .. }
             | Self::Finished { .. }
             | Self::Mismatch { .. }
@@ -357,7 +364,10 @@ impl ExecutorError {
                 (reason, metadata)
             }
             Self::Tree(source) => return source.reason(),
-            Self::Db(_) | Self::Task(_) | Self::RepositoryNotOpen { .. } => return None,
+            Self::Db(_)
+            | Self::Task(_)
+            | Self::RepositoryNotOpen { .. }
+            | Self::UnknownProtocol { .. } => return None,
         })
     }
 }

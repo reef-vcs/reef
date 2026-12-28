@@ -42,13 +42,14 @@ pub const MAX_QUEUE_TIMEOUT: Duration = Duration::from_hours(7 * 24);
 /// 0128 decision 16): its evidence names `reefTree`.
 pub const REEF_PROTOCOL: u32 = 2;
 
-/// The digest key jobs and evidence use for a repository's object backend:
-/// `gitTree` on a git backend, `reefTree` on a Reef one.
-pub fn tree_digest_of(protocol: u32) -> &'static str {
-    if protocol >= REEF_PROTOCOL {
-        "reefTree"
-    } else {
-        "gitTree"
+/// The digest key jobs and evidence use for a job's protocol version:
+/// protocol 1 is `gitTree`, protocol 2 is `reefTree`; any other protocol
+/// has no key and is an error, never a guess.
+pub fn tree_digest_of(protocol: u32) -> Result<&'static str, ExecutorError> {
+    match protocol {
+        1 => Ok("gitTree"),
+        REEF_PROTOCOL => Ok("reefTree"),
+        other => Err(ExecutorError::UnknownProtocol { protocol: other }),
     }
 }
 
@@ -510,6 +511,20 @@ mod tests {
                 br#"{"kinds":["lint","test"],"requirements":["os=linux"],"targets":["a","b"],"tree_id":"t"}"#
             )
         );
+    }
+
+    #[test]
+    fn tree_digest_keys_match_protocol_exactly() {
+        assert_eq!(tree_digest_of(1).unwrap(), "gitTree");
+        assert_eq!(tree_digest_of(2).unwrap(), "reefTree");
+        assert!(matches!(
+            tree_digest_of(3),
+            Err(ExecutorError::UnknownProtocol { protocol: 3 })
+        ));
+        assert!(matches!(
+            tree_digest_of(0),
+            Err(ExecutorError::UnknownProtocol { protocol: 0 })
+        ));
     }
 
     // R3.22: a behavioral-diff job needs a base, no other job takes one,
