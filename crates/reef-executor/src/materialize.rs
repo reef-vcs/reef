@@ -982,36 +982,63 @@ fn lay_out_reef(
     Ok((bytes, checks_file))
 }
 
-/// Checks the laid-out Reef tree on disk: every file's id and size and
-/// every symlink's id recomputed from disk, and the tree re-encoded from
-/// those entries against `tree_id`.
+/// Checks the laid-out Reef tree on disk the way git's `disk_tree_id`
+/// walks it: every file's id and size and every symlink's id are
+/// recomputed from disk without following links, a file's executable bit
+/// comes from its mode on disk, every directory or file the listing does
+/// not name is refused, and the tree re-encoded from the disk entries must
+/// equal `tree_id`.
 fn verify_reef_disk(
     dir: &Path,
     entries: &[(String, ReefValue, Option<PathBuf>)],
     tree_id: &str,
 ) -> Result<(), MaterializeError> {
     use std::os::unix::ffi::OsStrExt as _;
-    let mut disk_entries = Vec::with_capacity(entries.len());
-    for (path, value, _) in entries {
-        let target = dir.join(path);
-        let value = match value {
-            ReefValue::File { id, executable, .. } => {
-                let (got, size) = reef_objects::chunk::file_id(std::fs::File::open(&target)?)?;
-                if got != *id {
-                    return Err(MaterializeError::Disk(format!(
-                        "{path}: the laid-out bytes hash to {}, not the listed {}",
-                        got.hex(),
-                        id.hex()
-                    )));
-                }
-                ReefValue::File {
-                    id: *id,
-                    executable: *executable,
-                    size,
-                }
+    let mut expected: BTreeMap<&str, &ReefValue> = entries
+        .iter()
+        .map(|(path, value, _)| (path.as_str(), value))
+        .collect();
+    let mut expected_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (path, _, _) in entries {
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut prefix = String::new();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
             }
-            ReefValue::Symlink(id) => {
-                let link = std::fs::read_link(&target)?;
+            prefix.push_str(part);
+            expected_dirs.insert(prefix.clone());
+        }
+    }
+    let mut disk_entries = Vec::with_capacity(entries.len());
+    let mut stack = vec![(dir.to_owned(), String::new())];
+    while let Some((current, prefix)) = stack.pop() {
+        for entry in std::fs::read_dir(&current)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Ok(name) = std::str::from_utf8(name.as_bytes()) else {
+                return Err(MaterializeError::Disk(format!(
+                    "a name under {prefix:?} is not UTF-8"
+                )));
+            };
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                let Some(value) = expected.remove(path.as_str()) else {
+                    return Err(MaterializeError::Disk(format!(
+                        "{path}: the disk holds a symlink the listing does not name"
+                    )));
+                };
+                let ReefValue::Symlink(id) = value else {
+                    return Err(MaterializeError::Disk(format!(
+                        "{path}: the disk has a symlink where the listing does not"
+                    )));
+                };
+                let link = std::fs::read_link(entry.path())?;
                 let got = reef_symlink_id(link.as_os_str().as_bytes());
                 if got != *id {
                     return Err(MaterializeError::Disk(format!(
@@ -1020,14 +1047,89 @@ fn verify_reef_disk(
                         id.hex()
                     )));
                 }
-                ReefValue::Symlink(*id)
+                disk_entries.push(ReefEntry {
+                    path,
+                    value: ReefValue::Symlink(got),
+                });
+            } else if file_type.is_file() {
+                let Some(value) = expected.remove(path.as_str()) else {
+                    return Err(MaterializeError::Disk(format!(
+                        "{path}: the disk holds a file the listing does not name"
+                    )));
+                };
+                let ReefValue::File { id, .. } = value else {
+                    return Err(MaterializeError::Disk(format!(
+                        "{path}: the disk has a file where the listing does not"
+                    )));
+                };
+                let meta = std::fs::symlink_metadata(entry.path())?;
+                if !meta.is_file() {
+                    return Err(MaterializeError::Disk(format!(
+                        "{path}: the disk entry is not a regular file"
+                    )));
+                }
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(entry.path())?;
+                let (got, size) = reef_objects::chunk::file_id(file)?;
+                if got != *id {
+                    return Err(MaterializeError::Disk(format!(
+                        "{path}: the laid-out bytes hash to {}, not the listed {}",
+                        got.hex(),
+                        id.hex()
+                    )));
+                }
+                let executable = meta.permissions().mode() & 0o111 != 0;
+                disk_entries.push(ReefEntry {
+                    path,
+                    value: ReefValue::File {
+                        id: *id,
+                        executable,
+                        size,
+                    },
+                });
+            } else if file_type.is_dir() {
+                match expected.remove(path.as_str()) {
+                    Some(ReefValue::Submodule(bytes)) => {
+                        let mut children = std::fs::read_dir(entry.path())?;
+                        if children.next().is_some() {
+                            return Err(MaterializeError::Disk(format!(
+                                "{path}: the submodule directory is not empty"
+                            )));
+                        }
+                        disk_entries.push(ReefEntry {
+                            path,
+                            value: ReefValue::Submodule(bytes.clone()),
+                        });
+                    }
+                    Some(_) => {
+                        return Err(MaterializeError::Disk(format!(
+                            "{path}: the disk has a directory where the listing does not"
+                        )));
+                    }
+                    None => {
+                        if !expected_dirs.contains(&path) {
+                            return Err(MaterializeError::Disk(format!(
+                                "{path}: the disk holds a directory the listing does not name"
+                            )));
+                        }
+                        stack.push((entry.path(), path));
+                    }
+                }
+            } else {
+                return Err(MaterializeError::Disk(format!(
+                    "{path}: the disk holds an entry that is not a file, directory or symlink"
+                )));
             }
-            ReefValue::Submodule(bytes) => ReefValue::Submodule(bytes.clone()),
-        };
-        disk_entries.push(ReefEntry {
-            path: path.clone(),
-            value,
-        });
+        }
+    }
+    if !expected.is_empty() {
+        let missing: Vec<&str> = expected.keys().copied().collect();
+        return Err(MaterializeError::Disk(format!(
+            "the disk is missing {}",
+            missing.join(", ")
+        )));
     }
     let disk = reef_tree_id(&disk_entries).map_err(MaterializeError::Disk)?;
     if disk.hex() != tree_id {
@@ -1078,6 +1180,58 @@ mod tests {
             },
         }];
         check_reef_paths(&good).unwrap();
+    }
+
+    #[test]
+    fn reef_disk_check_checks_modes_links_and_extra_entries() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().join("tree");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file.txt"), b"hi\n").unwrap();
+        std::fs::set_permissions(dir.join("file.txt"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let (id, size) = reef_objects::chunk::file_id(&b"hi\n"[..]).unwrap();
+        let entries = vec![(
+            "file.txt".to_owned(),
+            ReefValue::File {
+                id,
+                executable: false,
+                size,
+            },
+            None,
+        )];
+        let tree_id = reef_tree_id(&[ReefEntry {
+            path: "file.txt".to_owned(),
+            value: ReefValue::File {
+                id,
+                executable: false,
+                size,
+            },
+        }])
+        .unwrap()
+        .hex();
+        verify_reef_disk(&dir, &entries, &tree_id).unwrap();
+
+        // A file the listing does not name.
+        std::fs::write(dir.join("extra.txt"), b"extra\n").unwrap();
+        let error = verify_reef_disk(&dir, &entries, &tree_id).unwrap_err();
+        assert!(matches!(error, MaterializeError::Disk(_)), "{error}");
+        std::fs::remove_file(dir.join("extra.txt")).unwrap();
+
+        // The executable bit comes from the disk, not the listing.
+        std::fs::set_permissions(dir.join("file.txt"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let error = verify_reef_disk(&dir, &entries, &tree_id).unwrap_err();
+        assert!(matches!(error, MaterializeError::Disk(_)), "{error}");
+        std::fs::set_permissions(dir.join("file.txt"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+
+        // A regular file that turned into a symlink is refused.
+        std::fs::remove_file(dir.join("file.txt")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join("file.txt")).unwrap();
+        let error = verify_reef_disk(&dir, &entries, &tree_id).unwrap_err();
+        assert!(matches!(error, MaterializeError::Disk(_)), "{error}");
     }
 
     #[test]
