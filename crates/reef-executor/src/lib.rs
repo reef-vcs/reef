@@ -7,7 +7,8 @@
 //!    `executor`;
 //! 2. reads the job's tree through `FileService` into a private directory,
 //!    and checks the listing, every blob and the laid-out disk against git
-//!    object ids ([`materialize`], `reef_objects::git`);
+//!    object ids on a git tree, or Reef ids and sizes with `reef_objects` on
+//!    a Reef tree ([`materialize`]);
 //! 3. matches each requested kind and target to a declared check, from the
 //!    executor's own `executor.toml` or the tree's `reef-checks.toml`
 //!    ([`config`], [`declare`]);
@@ -41,8 +42,9 @@ pub use error::Error;
 /// The executor's name in `ExecutorInfo.version` and in its annotations.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The executor protocol version this executor speaks.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The executor protocol version this executor speaks: 2, which verifies a
+/// Reef tree (`reefTree`, ADR 0128 decision 16) as well as git trees.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The repository file that declares checks at a tree.
 pub const CHECKS_FILE: &str = "reef-checks.toml";

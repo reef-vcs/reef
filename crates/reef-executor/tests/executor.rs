@@ -27,7 +27,7 @@ use reef_api::v1::{
 use reef_daemon::client::Client;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::config::Config as DaemonConfig;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_daemon::testing::{SyntheticRepo, TestBackend, TestDaemon, no_automatic_snapshots};
 use reef_executor::config::{Config, SandboxKind, SandboxSection};
 use reef_executor::job::{Context, Hidden};
 use reef_executor::materialize::{self, BlobCache, MaterializeError};
@@ -2353,5 +2353,163 @@ report = { format = "junit", path = "report.xml" }
         let notes = annotations(client, &repo.id, object).await;
         assert_eq!(notes["base"]["cached"], false, "job {n}");
     }
+    daemon.stop().await;
+}
+
+/// A daemon and synthetic repository on the Reef object backend.
+async fn reef_fixture() -> (TestDaemon, SyntheticRepo) {
+    TestBackend::Reef.announce();
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(TestBackend::Reef, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+        })
+        .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    (daemon, repo)
+}
+
+// R4.03 PR 8: protocol 2 verifies each file's id and size with reef_objects
+// and the tree against JobSpec.tree_id; a job it cannot verify is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn materialize_verifies_a_reef_tree() {
+    let (daemon, repo) = reef_fixture().await;
+    let client = &daemon.client;
+    let ws = create(client, &repo.id).await;
+    write(&ws, "plain.txt", b"hello\n");
+    write(&ws, "nested/deep/file.rs", b"fn main() {}\n");
+    write(&ws, "empty", b"");
+    // Over one chunk: exercises the chunker's FileId.
+    let big: Vec<u8> = (0..300_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    write(&ws, "big.bin", &big);
+    std::os::unix::fs::symlink("plain.txt", Path::new(&ws.path).join("link")).unwrap();
+    let job = submit(client, &ws, &["test"], &[]).await;
+    assert_eq!(job.protocol_version, 2);
+    let spec = job.spec.clone().unwrap();
+    assert_eq!(spec.tree_digest, "reefTree");
+    let work = tempfile::tempdir().unwrap();
+    let cache = BlobCache::new(work.path().join("blobs"), 1 << 30).unwrap();
+    let progress = |_: u64, _: u64| {};
+    let tree = materialize::materialize(
+        client,
+        &repo.id,
+        &spec,
+        &work.path().join("one"),
+        &cache,
+        reef_executor::config::Verify::Disk,
+        &progress,
+    )
+    .await
+    .unwrap();
+    assert!(tree.fetched >= 5, "{tree:?}");
+    let laid = work.path().join("one");
+    assert_eq!(std::fs::read(laid.join("big.bin")).unwrap(), big);
+    assert_eq!(
+        std::fs::read_link(laid.join("link")).unwrap(),
+        PathBuf::from("plain.txt")
+    );
+
+    // A cache file changed after it was verified: the disk check fails.
+    let (id, _) = reef_objects::chunk::file_id(&b"hello\n"[..]).unwrap();
+    let hex = id.hex();
+    let cached = work.path().join("blobs").join(&hex[..2]).join(&hex[2..]);
+    std::fs::write(&cached, b"tampered\n").unwrap();
+    let error = materialize::materialize(
+        client,
+        &repo.id,
+        &spec,
+        &work.path().join("two"),
+        &cache,
+        reef_executor::config::Verify::Disk,
+        &progress,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MaterializeError::Disk(_) | MaterializeError::Blob(_)),
+        "{error}"
+    );
+    std::fs::write(&cached, b"hello\n").unwrap();
+
+    // A tree id that is not the listing's fails the tree check.
+    let mut wrong = spec.clone();
+    wrong.tree_id = "0".repeat(64);
+    let error = materialize::materialize(
+        client,
+        &repo.id,
+        &wrong,
+        &work.path().join("three"),
+        &cache,
+        reef_executor::config::Verify::Disk,
+        &progress,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, MaterializeError::Listing(_)), "{error}");
+
+    // A digest key the executor does not know is refused, never assumed git.
+    let mut unknown = spec.clone();
+    unknown.tree_digest = "sha256".into();
+    let error = materialize::materialize(
+        client,
+        &repo.id,
+        &unknown,
+        &work.path().join("four"),
+        &cache,
+        reef_executor::config::Verify::Disk,
+        &progress,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, MaterializeError::Listing(_)), "{error}");
+    daemon.stop().await;
+}
+
+// The reference executor speaks protocol 2 and runs a job on a Reef-backend
+// repository end to end, returning reefTree evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_end_to_end_on_a_reef_backend() {
+    let (daemon, repo) = reef_fixture().await;
+    let client = &daemon.client;
+    let ws = create(client, &repo.id).await;
+    write(&ws, "a.txt", b"hello\n");
+    let config = "[[check]]\nname = \"t\"\nkind = \"test\"\nrun = [\"true\"]\n";
+    let exec = executor(&daemon, client.clone(), config, false);
+    let job = submit(client, &ws, &["test"], &[]).await;
+    assert_eq!(job.protocol_version, 2);
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(report.job_id, job.job_id);
+    assert_eq!(report.outcome, "done", "{report:?}");
+    assert_eq!(report.pass, 1, "{report:?}");
+    let objects = client
+        .list_evidence(
+            ListEvidenceRequest {
+                repo: repo.id.clone(),
+                job_id: job.job_id.clone(),
+                ..ListEvidenceRequest::default()
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].tree_digest, "reefTree");
+    assert_eq!(objects[0].signature(), v1::SignatureCheck::Valid);
+    let full = client
+        .get_evidence(&repo.id, &objects[0].evidence_id)
+        .await
+        .unwrap()
+        .evidence
+        .unwrap();
+    let envelope: reef_evidence::Envelope = serde_json::from_slice(&full.envelope).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_slice(&envelope.payload_bytes().unwrap()).unwrap();
+    assert!(
+        payload["subject"][0]["digest"]["reefTree"].is_string(),
+        "{payload}"
+    );
     daemon.stop().await;
 }

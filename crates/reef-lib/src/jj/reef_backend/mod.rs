@@ -204,12 +204,14 @@ fn write_error(
     }
 }
 
-fn wrong_kind(id: &ObjectId, expected: &str) -> BackendError {
-    read_error(
-        expected,
-        id.hex(),
-        io::Error::other(format!("the object is not a {expected}")),
-    )
+/// An object of the wrong kind: `tree_presence` tells this from a corrupt
+/// read by its classification, which must not be an `io::Error`'s `Io`.
+#[derive(Debug, thiserror::Error)]
+#[error("the object is not a {0}")]
+struct WrongKind(&'static str);
+
+fn wrong_kind(id: &ObjectId, expected: &'static str) -> BackendError {
+    read_error(expected, id.hex(), WrongKind(expected))
 }
 
 fn check_tree_entry_name(name: &str, previous: Option<&[u8]>) -> BackendResult<()> {

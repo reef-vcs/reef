@@ -204,6 +204,19 @@ pub enum ExecutorError {
     /// The tree or revision a submission names: R3.01's reasons.
     #[error(transparent)]
     Tree(EvidenceError),
+    /// The repository's thread is not open, so its backend cannot be read:
+    /// a job must never guess `gitTree` for it.
+    #[error("repository {repo} is not open")]
+    RepositoryNotOpen {
+        /// The repository id, in hex.
+        repo: String,
+    },
+    /// A job names a protocol version with no known tree digest key.
+    #[error("job protocol {protocol} has no known tree digest key")]
+    UnknownProtocol {
+        /// The protocol version recorded on the job.
+        protocol: u32,
+    },
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -220,7 +233,7 @@ impl Classify for ExecutorError {
             | Self::InvalidId { .. }
             | Self::Ambiguous { .. }
             | Self::InvalidUpdate { .. } => ErrorKind::InvalidArgument,
-            Self::TooMany { .. } => ErrorKind::Unavailable,
+            Self::TooMany { .. } | Self::RepositoryNotOpen { .. } => ErrorKind::Unavailable,
             Self::TokenNotLinked | Self::NotOwned { .. } => ErrorKind::PermissionDenied,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::NotClaimed { .. }
@@ -229,7 +242,7 @@ impl Classify for ExecutorError {
             | Self::Incomplete { .. } => ErrorKind::Conflict,
             Self::Evidence { source, .. } | Self::Tree(source) => source.kind(),
             Self::Db(error) => error.kind(),
-            Self::Task(_) => ErrorKind::Internal,
+            Self::Task(_) | Self::UnknownProtocol { .. } => ErrorKind::Internal,
         }
     }
 }
@@ -260,6 +273,9 @@ impl Advise for ExecutorError {
                 }
                 "base" => {
                     "A behavioral-diff object must name the job's base_tree_id as behavior.baseTree; compare against exactly that tree."
+                }
+                "tree_digest" => {
+                    "Evidence about a job's tree must name the job's tree_digest key: gitTree on a git repository, reefTree on a Reef one."
                 }
                 _ => "Send evidence only of the kinds the job requested.",
             })),
@@ -346,7 +362,10 @@ impl ExecutorError {
                 (reason, metadata)
             }
             Self::Tree(source) => return source.reason(),
-            Self::Db(_) | Self::Task(_) => return None,
+            Self::Db(_)
+            | Self::Task(_)
+            | Self::RepositoryNotOpen { .. }
+            | Self::UnknownProtocol { .. } => return None,
         })
     }
 }

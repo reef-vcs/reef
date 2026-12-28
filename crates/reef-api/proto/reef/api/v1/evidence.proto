@@ -5,8 +5,9 @@
 //
 // An evidence object is a DSSE envelope with exactly one ed25519 signature
 // whose payload is an in-toto Statement v1 with one subject, `{"name":
-// "tree", "digest": {"gitTree": <tree id>}}`, and predicate type
-// `urn:reef-vcs:evidence:v1`. Its id is the SHA-256, in lowercase hex, of
+// "tree", "digest": {"gitTree": <tree id>}}` or `{"reefTree": <tree id>}`
+// (ADR 0128 decision 16), and predicate type `urn:reef-vcs:evidence:v1`.
+// The digest key decides the object id's algorithm, never its length. Its id is the SHA-256, in lowercase hex, of
 // the envelope in canonical form: compact JSON with exactly `payload`,
 // `payloadType` and `signatures` (`keyid`, `sig`), padded standard base64,
 // and no trailing newline. A key id is the SHA-256 of the signer's DER
@@ -36,10 +37,12 @@ service EvidenceService {
   // SubjectPublicKeyInfo, neither small-order nor non-canonical, whose id
   // is the signature's `keyid`); the signature over the DSSE
   // pre-authentication encoding of the payload; and only then the payload
-  // (a Statement v1 with one `gitTree` subject, Reef's predicate type, and
-  // the predicate's fields within their bounds). Then the subject's tree
-  // must be in the repository, and `revision`, when set, must resolve to a
-  // commit with that tree. The envelope is stored in canonical form with
+  // (a Statement v1 with one `gitTree` or `reefTree` subject, Reef's
+  // predicate type, and the predicate's fields within their bounds). Then
+  // the subject's tree must be in the repository, under its digest key: a
+  // git-backend repository accepts only `gitTree` and a Reef-backend one
+  // only `reefTree` (fail closed); and `revision`, when set, must resolve
+  // to a commit with that tree. The envelope is stored in canonical form with
   // its key and, when `revision` is set, a link to the revision's change,
   // in one transaction, with an index of the artifacts its predicate names
   // (by digest), each of which already stored is marked used. Adding an
@@ -164,7 +167,8 @@ message EvidenceArtifact {
 message Evidence {
   // The SHA-256 of `envelope`, 64 lowercase hex digits.
   string evidence_id = 1;
-  // The tree the claim is about: the subject's `gitTree`, lowercase hex.
+  // The tree the claim is about: the subject's `gitTree` or `reefTree`,
+  // lowercase hex.
   string tree_id = 2;
   // What was checked: `test`, `build`, `lint`, `policy`, or another kind
   // of the open vocabulary `^[a-z][a-z0-9-]{0,62}$`.
@@ -220,6 +224,12 @@ message Evidence {
   // For `behavioral-diff` evidence (R3.22): the outcome changes the
   // predicate's `behavior` signs; unset otherwise.
   EvidenceBehavior behavior = 20;
+  // The subject's digest key (ADR 0128 decision 16): `gitTree` for a git
+  // tree id, `reefTree` for a Reef BLAKE3 tree id. The key decides, not the
+  // id's length; a git SHA-256 id and a BLAKE3 id are both 32 bytes. New
+  // rows on a Reef-backend repository name `reefTree`; existing git rows
+  // keep `gitTree`.
+  string tree_digest = 21;
 }
 
 // A behavioral diff's outcome changes (R3.22): every test in either tree's

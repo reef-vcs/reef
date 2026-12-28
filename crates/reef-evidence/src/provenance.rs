@@ -43,7 +43,7 @@ use serde_json::{Map, Value};
 
 use crate::envelope::Envelope;
 use crate::keys::{KeyId, PublicKey, SigningKey};
-use crate::statement::{ResourceDescriptor, format_time, parse_time};
+use crate::statement::{ResourceDescriptor, TreeDigest, format_time, parse_time};
 use crate::verify::{Opened, predicate_error, statement_value};
 use crate::{Invalid, PAYLOAD_TYPE, STATEMENT_TYPE};
 
@@ -55,6 +55,79 @@ pub const SUBJECT_NAME: &str = "commit";
 
 /// The subject's digest algorithm: a git commit id.
 pub const GIT_COMMIT: &str = "gitCommit";
+
+/// The subject's digest algorithm: a Reef commit id (ADR 0128 decision 16).
+pub const REEF_COMMIT: &str = "reefCommit";
+
+/// The subject's commit digest, chosen by its key: `gitCommit` or
+/// `reefCommit`, never by the id's length (ADR 0128 decision 16).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CommitDigest {
+    /// A git commit id (`gitCommit`): 40 (SHA-1) or 64 (SHA-256) lowercase
+    /// hex digits.
+    Git(String),
+    /// A Reef commit id (`reefCommit`): 64 lowercase hex digits, BLAKE3.
+    Reef(String),
+}
+
+impl CommitDigest {
+    /// The git commit `hex`; [`Invalid::Subject`] when it is not 40 or 64
+    /// lowercase hex digits.
+    pub fn git(hex: &str) -> Result<CommitDigest, Invalid> {
+        if is_object_id(hex) {
+            Ok(CommitDigest::Git(hex.to_owned()))
+        } else {
+            Err(Invalid::Subject(format!(
+                "{GIT_COMMIT} {hex:?} is not 40 or 64 lowercase hex digits"
+            )))
+        }
+    }
+
+    /// A Reef commit id (`reefCommit`): 64 lowercase hex digits,
+    /// [`Invalid::Subject`] otherwise.
+    pub fn reef(hex: &str) -> Result<CommitDigest, Invalid> {
+        if crate::is_lower_hex(hex, 64) {
+            Ok(CommitDigest::Reef(hex.to_owned()))
+        } else {
+            Err(Invalid::Subject(format!(
+                "{REEF_COMMIT} {hex:?} is not 64 lowercase hex digits"
+            )))
+        }
+    }
+
+    /// The digest `hex` under `key`: `gitCommit` or `reefCommit`, and no
+    /// third key (ADR 0128 decision 16).
+    pub fn from_key(key: &str, hex: &str) -> Result<CommitDigest, Invalid> {
+        match key {
+            GIT_COMMIT => CommitDigest::git(hex),
+            REEF_COMMIT => CommitDigest::reef(hex),
+            other => Err(Invalid::Subject(format!(
+                "the digest key {other:?} is neither {GIT_COMMIT:?} nor {REEF_COMMIT:?}"
+            ))),
+        }
+    }
+
+    /// The `DigestSet` key (`gitCommit` or `reefCommit`).
+    pub fn key(&self) -> &'static str {
+        match self {
+            CommitDigest::Git(_) => GIT_COMMIT,
+            CommitDigest::Reef(_) => REEF_COMMIT,
+        }
+    }
+
+    /// The id, in lowercase hex.
+    pub fn as_str(&self) -> &str {
+        match self {
+            CommitDigest::Git(id) | CommitDigest::Reef(id) => id,
+        }
+    }
+}
+
+impl std::fmt::Display for CommitDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// The longest `kind`, in bytes.
 pub const MAX_KIND_BYTES: usize = 32;
@@ -100,12 +173,12 @@ impl Context {
 /// What a record says, as values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    /// The commit the daemon recorded: 40 or 64 lowercase hex digits.
-    pub commit_id: String,
+    /// The commit the daemon recorded: gitCommit or reefCommit.
+    pub commit: CommitDigest,
     /// Its change id, 32 lowercase hex digits.
     pub change_id: String,
     /// Its tree, absent when the tree is conflicted.
-    pub tree_id: Option<String>,
+    pub tree: Option<TreeDigest>,
     /// The Reef workspace, 16 lowercase hex digits.
     pub workspace: String,
     /// What recorded it: a snapshot kind, or `edit`. An open vocabulary.
@@ -339,15 +412,18 @@ impl Record {
             subject: vec![ResourceDescriptor {
                 name: Some(SUBJECT_NAME.to_owned()),
                 uri: None,
-                digest: BTreeMap::from([(GIT_COMMIT.to_owned(), self.commit_id.clone())]),
+                digest: BTreeMap::from([(
+                    self.commit.key().to_owned(),
+                    self.commit.as_str().to_owned(),
+                )]),
                 media_type: None,
                 annotations: None,
             }],
             predicate_type: PROVENANCE_PREDICATE_TYPE.to_owned(),
             predicate: ProvenancePredicate {
                 change: self.change_id.clone(),
-                tree: self.tree_id.as_ref().map(|tree| {
-                    BTreeMap::from([(crate::statement::GIT_TREE.to_owned(), tree.clone())])
+                tree: self.tree.as_ref().map(|tree| {
+                    BTreeMap::from([(tree.key().to_owned(), tree.as_str().to_owned())])
                 }),
                 workspace: self.workspace.clone(),
                 kind: self.kind.clone(),
@@ -437,19 +513,20 @@ fn parse_record(payload: &[u8]) -> Result<Record, Invalid> {
             ));
         }
     }
-    let commit_id = subject_commit(root.get("subject"))?;
+    let commit = subject_commit(root.get("subject"))?;
     let Some(Value::Object(predicate)) = root.get("predicate") else {
         return Err(Invalid::Predicate {
             field: String::new(),
             message: "the predicate is missing or not a JSON object".into(),
         });
     };
-    record_of(commit_id, predicate)
+    record_of(commit, predicate)
 }
 
-/// The subject's commit id: exactly one subject, named `commit`, whose
-/// digest is only a `gitCommit` of 40 or 64 lowercase hex digits.
-fn subject_commit(subject: Option<&Value>) -> Result<String, Invalid> {
+/// The subject's commit: exactly one subject, named `commit`, whose digest
+/// is one of `gitCommit` (40 or 64 lowercase hex digits) or `reefCommit`
+/// (64 lowercase hex digits).
+fn subject_commit(subject: Option<&Value>) -> Result<CommitDigest, Invalid> {
     let bad = |message: String| Err(Invalid::Subject(message));
     let Some(Value::Array(subjects)) = subject else {
         return bad("subject is missing or not an array".into());
@@ -467,16 +544,26 @@ fn subject_commit(subject: Option<&Value>) -> Result<String, Invalid> {
     let Some(Value::Object(digest)) = only.get("digest") else {
         return bad("the subject has no digest object".into());
     };
-    if let Some(other) = digest.keys().find(|key| *key != GIT_COMMIT) {
+    if let Some(other) = digest
+        .keys()
+        .find(|key| *key != GIT_COMMIT && *key != REEF_COMMIT)
+    {
         return bad(format!(
-            "the subject's digest has {other:?}; it has only {GIT_COMMIT}"
+            "the subject's digest has {other:?}; it may have only {GIT_COMMIT:?} or {REEF_COMMIT:?}"
         ));
     }
-    match digest.get(GIT_COMMIT) {
-        Some(Value::String(commit)) if is_object_id(commit) => Ok(commit.clone()),
-        _ => bad(format!(
-            "the subject's {GIT_COMMIT} is not 40 or 64 lowercase hex digits"
-        )),
+    if digest.len() != 1 {
+        return bad(format!(
+            "the subject's digest has {} keys; a provenance record is about one commit",
+            digest.len()
+        ));
+    }
+    let Some((key, value)) = digest.iter().next() else {
+        return bad("the subject's digest has no commit id".into());
+    };
+    match value {
+        Value::String(commit) => CommitDigest::from_key(key, commit),
+        _ => bad(format!("{key} is not a string")),
     }
 }
 
@@ -517,29 +604,41 @@ fn time(object: &Map<String, Value>, key: &str, field: &str) -> Result<i64, Inva
     })
 }
 
-/// The predicate's fields as a record about `commit_id`.
-fn record_of(commit_id: String, predicate: &Map<String, Value>) -> Result<Record, Invalid> {
+/// The predicate's fields as a record about `commit`.
+fn record_of(commit: CommitDigest, predicate: &Map<String, Value>) -> Result<Record, Invalid> {
     let change = string(predicate, "change", "change")?;
     if !crate::is_lower_hex(change, 32) {
         return Err(predicate_error("change", "32 lowercase hex digits"));
     }
-    let tree_id = match predicate.get("tree") {
+    let tree = match predicate.get("tree") {
         None => None,
         Some(Value::Object(tree)) => {
-            if let Some(other) = tree.keys().find(|key| *key != crate::statement::GIT_TREE) {
+            if let Some(other) = tree.keys().find(|key| {
+                *key != crate::statement::GIT_TREE && *key != crate::statement::REEF_TREE
+            }) {
                 return Err(predicate_error(
                     "tree",
-                    format!("{other:?}; the tree has only gitTree"),
+                    format!("{other:?}; the tree may have only gitTree or reefTree"),
                 ));
             }
-            let id = string(tree, crate::statement::GIT_TREE, "tree")?;
-            if !is_object_id(id) {
+            if tree.len() != 1 {
                 return Err(predicate_error(
                     "tree",
-                    "gitTree is 40 or 64 lowercase hex digits",
+                    "the tree has exactly one digest key",
                 ));
             }
-            Some(id.to_owned())
+            let Some((key, value)) = tree.iter().next() else {
+                return Err(predicate_error("tree", "the tree has no id"));
+            };
+            let Value::String(id) = value else {
+                return Err(predicate_error("tree", format!("{key} is not a string")));
+            };
+            Some(TreeDigest::from_key(key, id).map_err(|_| {
+                predicate_error(
+                    "tree",
+                    format!("{key} is not a valid tree id (gitTree is 40 or 64 lowercase hex digits, reefTree 64)"),
+                )
+            })?)
         }
         Some(_) => return Err(predicate_error("tree", "not a JSON object")),
     };
@@ -578,9 +677,9 @@ fn record_of(commit_id: String, predicate: &Map<String, Value>) -> Result<Record
         None => return Err(predicate_error("context", "required")),
     };
     Ok(Record {
-        commit_id,
+        commit,
         change_id: change.to_owned(),
-        tree_id,
+        tree,
         workspace: workspace.to_owned(),
         kind: kind.to_owned(),
         session: session.to_owned(),

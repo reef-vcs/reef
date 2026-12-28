@@ -63,6 +63,9 @@ pub struct EvidenceRow {
     pub envelope: Vec<u8>,
     /// Which reader the envelope needs: `reef_evidence::FORMAT`.
     pub format: u32,
+    /// The subject's digest key: `gitTree` or `reefTree` (ADR 0128
+    /// decision 16). Existing rows keep migration 0056's default, `gitTree`.
+    pub digest: String,
     /// The subject's tree.
     pub tree_id: String,
     /// The predicate's `kind`.
@@ -182,7 +185,7 @@ pub struct EvidenceFilter {
 
 const COLUMNS: &str = "e.repo_id, e.id, e.envelope, e.format, e.tree_id, e.kind, e.result, \
      e.target, e.key_id, e.started_at, e.finished_at, e.added_at, e.added_by_agent, \
-     e.remote_token_id, k.public_key, e.web_session";
+     e.remote_token_id, k.public_key, e.web_session, e.digest";
 
 /// The evidence rows and their keys: a row whose key is missing still reads.
 const FROM: &str = "evidence e LEFT JOIN evidence_keys k ON k.id = e.key_id";
@@ -235,6 +238,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<StoredEvidence> {
             added_by_agent: text_at(row, 12)?,
             remote_token_id: text_at(row, 13)?,
             web_session: text_at(row, 15)?,
+            digest: text_at(row, 16)?.unwrap_or_default(),
         },
         public_key: bytes_at(row, 14)?,
     })
@@ -250,6 +254,10 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<StoredEvidence> {
 /// repairs a row changed behind the daemon. A key row is repaired the same
 /// way; its id is the SHA-256 of its public key, so there is one right
 /// value. Either way `created` is false.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one key, evidence and link insert/repair path in one transaction"
+)]
 pub fn insert_evidence_in(
     tx: &Transaction<'_>,
     key: &EvidenceKeyRow,
@@ -289,11 +297,12 @@ pub fn insert_evidence_in(
         let repaired = tx.execute(
             "UPDATE evidence SET envelope = ?3, format = ?4, tree_id = ?5, kind = ?6,
                                  result = ?7, target = ?8, key_id = ?9, started_at = ?10,
-                                 finished_at = ?11
+                                 finished_at = ?11, digest = ?12
              WHERE repo_id = ?1 AND id = ?2
                AND (envelope IS NOT ?3 OR format IS NOT ?4 OR tree_id IS NOT ?5
                     OR kind IS NOT ?6 OR result IS NOT ?7 OR target IS NOT ?8
-                    OR key_id IS NOT ?9 OR started_at IS NOT ?10 OR finished_at IS NOT ?11)",
+                    OR key_id IS NOT ?9 OR started_at IS NOT ?10 OR finished_at IS NOT ?11
+                    OR digest IS NOT ?12)",
             params![
                 row.repo_id,
                 row.id,
@@ -306,6 +315,7 @@ pub fn insert_evidence_in(
                 row.key_id,
                 row.started_at,
                 row.finished_at,
+                row.digest,
             ],
         )?;
         if repaired > 0 {
@@ -318,8 +328,8 @@ pub fn insert_evidence_in(
         tx.execute(
             "INSERT INTO evidence(repo_id, id, envelope, format, tree_id, kind, result, target,
                                   key_id, started_at, finished_at, added_at, added_by_agent,
-                                  remote_token_id, web_session)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                  remote_token_id, web_session, digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 row.repo_id,
                 row.id,
@@ -336,6 +346,7 @@ pub fn insert_evidence_in(
                 row.added_by_agent,
                 row.remote_token_id,
                 row.web_session,
+                row.digest,
             ],
         )?;
     }
@@ -830,6 +841,7 @@ pub(crate) mod tests {
             id: id.to_owned(),
             envelope: b"{}".to_vec(),
             format: 1,
+            digest: "gitTree".into(),
             tree_id: "t1".into(),
             kind: "test".into(),
             result: "pass".into(),

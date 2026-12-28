@@ -24,6 +24,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use reef_api::v1;
+use reef_evidence::TreeDigest;
 use reef_evidence::provenance::{Checked, Record, check, context_digest};
 use reef_evidence::session::Custody;
 
@@ -144,9 +145,9 @@ fn matches(stored: &StoredProvenance, checked: &Verified) -> bool {
     checked.canonical
         && checked.id == row.id
         && row.format == 1
-        && row.commit_id == record.commit_id
+        && row.commit_id == record.commit.as_str()
         && row.change_id == record.change_id
-        && row.tree_id == record.tree_id
+        && row.tree_id.as_deref() == record.tree.as_ref().map(TreeDigest::as_str)
         && row.workspace_id == record.workspace
         && row.session_id == record.session
         && u64::try_from(row.sequence).ok() == Some(record.sequence)
@@ -246,6 +247,29 @@ pub fn read_records(
         .collect())
 }
 
+/// The subject digest key of a stored provenance envelope's payload,
+/// without checking its signature: what an invalid record can still show.
+fn unchecked_commit_key(envelope: &[u8]) -> Option<&'static str> {
+    let envelope: reef_evidence::Envelope = serde_json::from_slice(envelope).ok()?;
+    let payload = envelope.payload_bytes()?;
+    let value: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    let digest = value
+        .get("subject")?
+        .as_array()?
+        .first()?
+        .get("digest")?
+        .as_object()?;
+    if digest.len() != 1 {
+        return None;
+    }
+    let key = digest.keys().next()?;
+    match key.as_str() {
+        "gitCommit" => Some("gitCommit"),
+        "reefCommit" => Some("reefCommit"),
+        _ => None,
+    }
+}
+
 fn record_message(
     stored: &StoredProvenance,
     checked: Option<&Verified>,
@@ -278,14 +302,22 @@ fn record_message(
             );
         }
         message.commit_id.clone_from(&row.commit_id);
+        if let Some(key) = unchecked_commit_key(&row.envelope) {
+            key.clone_into(&mut message.commit_digest);
+        }
         message.recorded_at = Some(timestamp(recorded_at));
         message.identity = Some(unverified_identity(witnessed_at));
         return message;
     };
     let record = &checked.record;
-    message.commit_id.clone_from(&record.commit_id);
+    record.commit.as_str().clone_into(&mut message.commit_id);
+    record.commit.key().clone_into(&mut message.commit_digest);
     message.change_id.clone_from(&record.change_id);
-    message.tree_id = record.tree_id.clone().unwrap_or_default();
+    message.tree_id = record
+        .tree
+        .as_ref()
+        .map(|tree| tree.as_str().to_owned())
+        .unwrap_or_default();
     message.workspace_id.clone_from(&record.workspace);
     message.session_id.clone_from(&record.session);
     message.sequence = record.sequence;
@@ -337,9 +369,9 @@ mod tests {
 
     fn record() -> Record {
         Record {
-            commit_id: "a".repeat(40),
+            commit: reef_evidence::provenance::CommitDigest::git(&"a".repeat(40)).unwrap(),
             change_id: "b".repeat(32),
-            tree_id: Some("c".repeat(40)),
+            tree: Some(reef_evidence::TreeDigest::git(&"c".repeat(40)).unwrap()),
             workspace: "d".repeat(16),
             kind: "snapshot".to_owned(),
             session: format!("ses_{}", "e".repeat(16)),

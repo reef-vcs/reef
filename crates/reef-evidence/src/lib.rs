@@ -54,6 +54,7 @@ pub mod witness;
 
 pub use envelope::{Envelope, Signature, pae};
 pub use keys::{KeyError, KeyId, PublicKey, SigningKey};
+pub use provenance::CommitDigest;
 pub use statement::{
     Artifact, Behavior, Claim, Outcome, Predicate, ResourceDescriptor, Statement, TestChange,
     TestState, TreeDigest,
@@ -62,7 +63,7 @@ pub use verify::{Index, Verified};
 
 /// The format of the evidence objects this crate writes and checks: a
 /// stored row's `format` column. Format 1 is fixed (ADR 0055): Statement
-/// v1, [`PAYLOAD_TYPE`], one signature, a `gitTree` subject,
+/// v1, [`PAYLOAD_TYPE`], one signature, a `gitTree` or `reefTree` subject,
 /// [`PREDICATE_TYPE`], SHA-256 ids over the canonical envelope, and SPKI key
 /// ids.
 pub const FORMAT: u32 = 1;
@@ -232,7 +233,7 @@ impl Invalid {
                 "The payload is an in-toto Statement v1 as UTF-8 JSON, with _type https://in-toto.io/Statement/v1, no duplicate keys, and at most 32 levels of nesting."
             }
             Invalid::Subject(_) => {
-                "Name exactly one subject, {\"name\": \"tree\", \"digest\": {\"gitTree\": <lowercase hex tree id>}}, and no other digest."
+                "Name exactly one subject, {\"name\": \"tree\", \"digest\": {\"gitTree\": <hex>}} or {\"reefTree\": <hex>}, and no other digest key: gitTree is 40 or 64 lowercase hex digits, reefTree 64."
             }
             Invalid::PredicateType(_) => "Set predicateType to urn:reef-vcs:evidence:v1.",
             Invalid::Predicate { .. } => {

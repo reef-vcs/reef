@@ -929,8 +929,17 @@ async fn add(ctx: &Ctx, args: AddArgs, prepared: Prepared) -> Result<(), CliErro
                 .as_ref()
                 .map(|c| c.tree_id.as_str())
                 .unwrap_or_default();
-            let tree = format::TreeDigest::git(tree_id)
-                .map_err(|error| invalid_claim(error.to_string()))?;
+            let repository = ctx
+                .call(ctx.client.get_repository(&scope.repo_id))
+                .await
+                .map_err(|error| advice.refine(error))?
+                .repository
+                .unwrap_or_default();
+            let tree = match repository.backend.as_str() {
+                "reef" => format::TreeDigest::reef(tree_id),
+                _ => format::TreeDigest::git(tree_id),
+            }
+            .map_err(|error| invalid_claim(error.to_string()))?;
             // A session key lives in this function only: it signs the one
             // envelope and is dropped, its PKCS#8 text wiped.
             let issued;

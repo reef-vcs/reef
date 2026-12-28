@@ -80,6 +80,7 @@ pub struct Incoming {
 /// that base as `behavior.baseTree` (R3.22, S-338): `JOB_EVIDENCE_MISMATCH`
 /// with the first that is not.
 pub fn bind(job: &JobRow, verified: &[Verified]) -> Result<(), ExecutorError> {
+    let expected_digest = super::submit::tree_digest_of(job.protocol)?;
     for (index, object) in verified.iter().enumerate() {
         if object.index.tree_id != job.tree_id {
             return Err(ExecutorError::Mismatch {
@@ -88,6 +89,15 @@ pub fn bind(job: &JobRow, verified: &[Verified]) -> Result<(), ExecutorError> {
                 evidence_id: object.id.clone(),
                 actual: object.index.tree_id.clone(),
                 expected: job.tree_id.clone(),
+            });
+        }
+        if object.index.digest != expected_digest {
+            return Err(ExecutorError::Mismatch {
+                index,
+                field: "tree_digest",
+                evidence_id: object.id.clone(),
+                actual: object.index.digest.clone(),
+                expected: expected_digest.to_owned(),
             });
         }
         if !job.kinds.contains(&object.index.kind) {

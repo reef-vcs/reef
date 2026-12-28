@@ -50,3 +50,5 @@ reef-testing.workspace = true
 jj-lib.workspace = true          # tree ids to compare the git tree hash against
 pollster.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tonic.workspace = true           # materialize's fake daemon
+tokio-stream.workspace = true    # which it serves on a Unix socket

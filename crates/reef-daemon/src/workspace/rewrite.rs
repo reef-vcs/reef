@@ -1294,6 +1294,7 @@ async fn record_edit_provenance(
         commit_id: commit.as_str(),
         change_id: change_id.as_str(),
         tree_id: tree_id.as_deref(),
+        backend: head.repo.backend_kind(),
         kind: "edit",
         recorded_at: Timestamp::now(),
     });

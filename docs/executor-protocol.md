@@ -1,6 +1,6 @@
-# Executor protocol 1
+# Executor protocol 2
 
-This document is what an executor author builds against. An executor is a program that runs checks (tests, builds, lints) on a tree and reports signed results to Reef. It needs nothing from Reef's source but this page, [evidence.md](evidence.md) (the evidence format), [identity.md](identity.md) (session keys), and the API's protobuf schema (`reef schema api`, or `crates/reef-api/proto/reef/api/v1/executor.proto`). The decisions behind it are [ADR 0059](adr/0059-executor-protocol.md).
+This document is what an executor author builds against. An executor is a program that runs checks (tests, builds, lints) on a tree and reports signed results to Reef. It needs nothing from Reef's source but this page, [evidence.md](evidence.md) (the evidence format), [identity.md](identity.md) (session keys), and the API's protobuf schema (`reef schema api`, or `crates/reef-api/proto/reef/api/v1/executor.proto`). The decisions behind it are [ADR 0059](adr/0059-executor-protocol.md); a protocol 2 executor that verifies a Reef tree also needs [ADR 0128](adr/0128-reef-object-backend.md) decisions 1 to 5 (the object kinds and encodings, BLAKE3 ids, the FastCDC chunker, the tree encoding and its limits) and [docs/object-format.md](object-format.md).
 
 ## 1. Roles
 
@@ -24,7 +24,7 @@ Every error carries `google.rpc.Status` details with a `reef.api.v1.ErrorDetail`
 
 ```text
 loop:
-    response = ClaimJob(executor = {name, version, kinds, labels}, protocol_version = 1,
+    response = ClaimJob(executor = {name, version, kinds, labels}, protocol_version = 2,
                         wait = 60s, lease = 60s)
     if response.job is unset: continue            # nothing matched within the wait
     job, token = response.job, response.claim_token
@@ -51,9 +51,9 @@ Any means that yields exactly `spec.tree_id`:
 
 A job submitted by tree alone has no `commit_id`, so an executor that reads through `FileService` cannot get its tree and completes it `FAILED`. A requester that wants any executor to be able to run a job submits it by revision.
 
-Whatever the means, check the tree yourself rather than trusting anyone's word for it. With `FileService`, the recursive listing's entries (path, type and `file_id`, which is the git object id) hash, as git hashes trees, to `tree_id`; each blob's bytes hash, as a git blob, to its `file_id`; and what you laid out on disk can be hashed back to `tree_id` before anything runs. `reef executor` does all three ([executor.md](executor.md#getting-the-tree)).
+Whatever the means, check the tree yourself rather than trusting anyone's word for it. With `FileService`, a `gitTree` job's recursive listing entries (path, type and `file_id`, which is the git object id) hash, as git hashes trees, to `tree_id`; each blob's bytes hash, as a git blob, to its `file_id`; and what you laid out on disk can be hashed back to `tree_id` before anything runs. A `reefTree` job (protocol 2) is checked with `reef_objects` instead: each file's id and size is recomputed from its bytes with the Reef chunker, each symlink's id from its target, every tree is re-encoded from its entries and sizes, and the root tree id must equal `tree_id`; an unknown `tree_digest` is refused, never assumed to be git. `reef executor` does all of these ([executor.md](executor.md#getting-the-tree)).
 
-Evidence must be about `tree_id` and nothing else: the daemon refuses an object about another tree (`JOB_EVIDENCE_MISMATCH`, `field` `tree`).
+Evidence must be about `tree_id` and nothing else, under the job's `tree_digest` key: the daemon refuses an object about another tree (`JOB_EVIDENCE_MISMATCH`, `field` `tree`) or naming another digest key (`JOB_EVIDENCE_MISMATCH`, `field` `tree_digest`).
 
 ## 5. Messages and states
 
@@ -61,7 +61,8 @@ Evidence must be about `tree_id` and nothing else: the daemon refuses an object 
 
 | Field | Meaning | Bounds |
 | --- | --- | --- |
-| `tree_id` | The tree to check: the `gitTree` value evidence about it names | Lowercase hex of the repository's object id length |
+| `tree_id` | The tree to check: the value `tree_digest` names | Lowercase hex of the repository's object id length |
+| `tree_digest` | The digest key of `tree_id`: `gitTree` on a git-backend repository or `reefTree` on a Reef-backend one (ADR 0128 decision 16); evidence about the tree names the same key | `gitTree` or `reefTree` |
 | `kinds` | Evidence kinds expected | 1 to 16, `^[a-z][a-z0-9-]{0,62}$`, sorted, unique |
 | `targets` | Targets in the executor's own naming; empty for the whole check of each kind | 0 to 1,000, 1 to 512 bytes, no control characters, sorted, unique; `kinds × max(1, targets)` at most 1,000 |
 | `budget.wall_time` | How long one attempt may run, from its claim | 1 s to the daemon's `[executor] max_wall_time` (6 h by default) |
@@ -116,9 +117,9 @@ A claim check fails with `JOB_NOT_CLAIMED` and metadata `state`: `wrong_token`, 
 
 ## 6. Evidence
 
-Evidence is [R3.01's format](evidence.md): an in-toto Statement v1 with predicate `urn:reef-vcs:evidence:v1` about one `gitTree`, in a DSSE envelope signed once with ed25519. `reef schema evidence` prints its JSON Schema.
+Evidence is [R3.01's format](evidence.md): an in-toto Statement v1 with predicate `urn:reef-vcs:evidence:v1` about one `gitTree` or `reefTree`, in a DSSE envelope signed once with ed25519. `reef schema evidence` prints its JSON Schema.
 
-- **The binding.** Each object must be about the job's `tree_id` and of one of its kinds; its target may be anything. `JOB_EVIDENCE_MISMATCH` names the first that is not (`index`, `field`, `evidence_id`). A `behavioral-diff` object must carry `behavior` naming the job's `base_tree_id` (`JOB_EVIDENCE_MISMATCH`, `field` `base`).
+- **The binding.** Each object must be about the job's `tree_id`, name the job's `tree_digest` key (`gitTree` or `reefTree`), and be of one of its kinds; its target may be anything. `JOB_EVIDENCE_MISMATCH` names the first that is not (`index`, `field`, `evidence_id`). A `behavioral-diff` object must carry `behavior` naming the job's `base_tree_id` (`JOB_EVIDENCE_MISMATCH`, `field` `base`).
 - **All or nothing.** Each envelope goes through `AddEvidence`'s checks; one refused object (`INVALID_EVIDENCE` or `SIGNATURE_INVALID` with `index`, or a mismatch) stores nothing from the call.
 - **Artifacts first.** Upload logs and reports with `UploadArtifact` (resumable, by digest) before sending the evidence that names them. The protocol carries no bytes. An artifact never uploaded is not refused; it reads `absent`.
 - **Completeness.** `DONE` is accepted only when the job holds, for every requested pair (`kinds × targets`, or each kind with no target when none were requested), an object of exactly that kind and target, from any call of any attempt, including the completing call. Otherwise `JOB_INCOMPLETE` names up to ten missing `kind:target` pairs, and the job stays running. Finer objects (`crates/reef-lib/parser::tests::empty` under `crates/reef-lib`) are welcome beyond the summaries. A summary is your verdict on the whole target: pass only when everything under it passed. Reef counts only objects whose target is a requested pair's, or the whole check, which stands for every target ([policy](policy.md#targets)); finer objects are kept and listed, and count for nothing.
@@ -162,7 +163,7 @@ No protocol can check these; a repository trusts an executor's identity on the a
 
 ## 9. Versioning
 
-This is protocol **1**. `ClaimJobResponse.protocol_version` and `reef schema` (`reef.executor_protocol`) report the daemon's. The version is separate from the API revision: it moves only when an executor that speaks the old version would do the wrong thing with a new job, and such a job records the version it needs, so `ClaimJob` gives it only to executors that declare at least that version. An added field that an old executor can ignore and still produce correct evidence does not move it. Protocol 1 only grows: no field is removed, renumbered or reinterpreted. R3.22's base left the version at 1: only an executor that declares `behavioral-diff` claims such a job, and the daemon refuses an object that does not name the job's base, so an executor that ignores the field stores nothing wrong.
+This is protocol **2**. `ClaimJobResponse.protocol_version` and `reef schema` (`reef.executor_protocol`) report the daemon's. The version is separate from the API revision: it moves only when an executor that speaks the old version would do the wrong thing with a new job, and such a job records the version it needs, so `ClaimJob` gives it only to executors that declare at least that version. An added field that an old executor can ignore and still produce correct evidence does not move it. R3.22's base left the version at 1: only an executor that declares `behavioral-diff` claims such a job, and the daemon refuses an object that does not name the job's base, so an executor that ignores the field stores nothing wrong. Protocol 2 adds a job on a Reef-backend repository (ADR 0128 decision 16): its `tree_digest` is `reefTree`, its evidence names `reefTree`, and its tree must be verified with `reef_objects`. Such a job records `protocol_version` 2, so a protocol 1 executor is never given one; git jobs stay protocol 1 and name `gitTree`.
 
 ## 10. Conformance checklist
 
@@ -171,7 +172,7 @@ Each rule names the assertion in `crates/reef-daemon/tests/executor.rs` that exe
 - [ ] A request carries no command, script, image or environment: `job_requests_carry_no_command` (reef-api).
 - [ ] Specs are validated with the bounds in section 5, each refusal naming its `field`: `submit_and_refusals`.
 - [ ] An identical open job is returned (`created` false, priority raised); `duplicate` makes a new one; a finished job does not dedupe; past the cap, `TOO_MANY_JOBS`: `submit_and_refusals`.
-- [ ] A claim matches kinds, requirements, repositories and protocol version, by priority then age: `claims_match_and_order`.
+- [ ] A claim matches kinds, requirements, repositories and protocol version, by priority then age: `claims_match_and_order`; a protocol 1 executor is never given a Reef job: `protocol_1_executors_are_not_given_reef_jobs`.
 - [ ] A waiting claim returns soon after a submit; `wait` 0 returns at once with the protocol version: `claims_match_and_order`.
 - [ ] Two claims of one job: one wins: `claims_match_and_order`.
 - [ ] `UpdateJob` extends the lease; a lapse requeues with the old token `lapsed`; `release` requeues; the last attempt's lapse expires with `ATTEMPTS`: `leases_lapse_and_restart`.

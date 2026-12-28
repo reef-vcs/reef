@@ -374,9 +374,15 @@ async fn steps(
         verify: tree.verify.as_str(),
         repository_checks: tree_checks.digest().map(str::to_owned),
     };
-    let tree_digest = TreeDigest::git(&spec.tree_id).map_err(|error| Error::Config {
-        message: format!("the job's tree id: {error}"),
-    })?;
+    let tree_key = if spec.tree_digest.is_empty() {
+        "gitTree"
+    } else {
+        spec.tree_digest.as_str()
+    };
+    let tree_digest =
+        TreeDigest::from_key(tree_key, &spec.tree_id).map_err(|error| Error::Config {
+            message: format!("the job's tree id and digest key: {error}"),
+        })?;
     let side = Side::tree(&dir, &spec.tree_id);
     let mut runner = Runner {
         ctx,

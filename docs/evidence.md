@@ -6,7 +6,7 @@ A signature that verifies says that the holder of a key signed the claim. It doe
 
 ## The format
 
-An evidence object is a [DSSE](https://github.com/secure-systems-lab/dsse) v1 envelope with exactly one ed25519 signature. Its payload is an [in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md) about one git tree, with Reef's predicate type `urn:reef-vcs:evidence:v1`:
+An evidence object is a [DSSE](https://github.com/secure-systems-lab/dsse) v1 envelope with exactly one ed25519 signature. Its payload is an [in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md) about one tree, with Reef's predicate type `urn:reef-vcs:evidence:v1`:
 
 ```json
 {
@@ -25,7 +25,7 @@ An evidence object is a [DSSE](https://github.com/secure-systems-lab/dsse) v1 en
 }
 ```
 
-- **Subject**: exactly one, named exactly `tree`, whose only digest is `gitTree`: the tree id in lowercase hex, as `git rev-parse <commit>^{tree}` prints it (40 digits in a SHA-1 repository, 64 in a SHA-256 one). The tree must be in the repository the evidence is added to.
+- **Subject**: exactly one, named exactly `tree`, whose only digest key is `gitTree` or `reefTree` ([ADR 0128](adr/0128-reef-object-backend.md) decision 16). The key decides the algorithm, never the id's length: `gitTree` is a git tree id in lowercase hex, as `git rev-parse <commit>^{tree}` prints it (40 digits in a SHA-1 repository, 64 in a SHA-256 one); `reefTree` is a Reef BLAKE3 tree id, 64 lowercase hex digits. The tree must be in the repository the evidence is added to, under its key: a git-backend repository accepts only `gitTree` and a Reef-backend repository only `reefTree`, so a mislabeled statement is refused, and a reader that knows only `gitTree` refuses a `reefTree` statement (fails closed). New evidence on a Reef-backend repository names `reefTree`; existing git rows keep `gitTree`. A third key is refused by the format.
 - **`kind`** (required): what was checked. `test`, `build`, `lint`, `policy` and `behavioral-diff` (R3.22) mean what they say; any other kind matching `^[a-z][a-z0-9-]{0,62}$` is accepted.
 - **`result`** (required): `pass`, `fail`, or `error`. `error` means the check reached no verdict (the runner crashed, timed out, or ran out of budget); it is not a failure of the tree.
 - **`target`** (optional): the test or build target covered, in your own naming, 1 to 512 bytes without control characters. Leave it out for the whole check of that kind. A whole-check object stands for every target of its kind in [policy](policy.md#targets), and an object on one target overrides it there. Name targets as the policy's `[targets]` does, a directory path such as `crates/reef-lib`, when a policy checks the kind per target. Results finer than a target (a check, a test) belong in an artifact or in finer objects, which policy does not count.

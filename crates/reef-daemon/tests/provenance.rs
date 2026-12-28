@@ -28,7 +28,7 @@ use reef_daemon::client::Client;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::config::Config;
 use reef_daemon::provenance::FailAt;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_daemon::testing::{SyntheticRepo, TestBackend, TestDaemon, no_automatic_snapshots};
 use reef_testing::synth::Preset;
 
 const OWNER: &str = "tester@host";
@@ -176,6 +176,7 @@ async fn records_on_snapshots() {
     assert_eq!(record.agent, OWNER);
     assert_eq!(record.change_id.len(), 32);
     assert_eq!(record.tree_id.len(), 40);
+    assert_eq!(record.commit_digest, "gitCommit");
     assert_ne!(record.envelope, Vec::<u8>::new());
     assert_eq!(status(&record), IdentityStatus::Bound);
     let key = key_of(&record);
@@ -1170,6 +1171,7 @@ async fn timings() {
                 commit_id: &commit,
                 change_id: &change,
                 tree_id: None,
+                backend: reef_lib::jj::BackendKind::Git,
                 kind: "watcher",
                 recorded_at: reef_daemon::model::Timestamp::now(),
             });
@@ -1302,11 +1304,12 @@ fn forge(
     session: &str,
     key: &reef_evidence::SigningKey,
 ) {
-    use reef_evidence::provenance::{Context, Record, context_digest, sign};
+    use reef_evidence::TreeDigest;
+    use reef_evidence::provenance::{CommitDigest, Context, Record, context_digest, sign};
     let record = Record {
-        commit_id: commit.to_owned(),
+        commit: CommitDigest::git(commit).unwrap(),
         change_id: like.change_id.clone(),
-        tree_id: Some(like.tree_id.clone()),
+        tree: Some(TreeDigest::git(&like.tree_id).unwrap()),
         workspace: like.workspace_id.clone(),
         kind: "explicit".into(),
         session: session.to_owned(),
@@ -1331,7 +1334,7 @@ fn forge(
             format: 1,
             commit_id: commit.to_owned(),
             change_id: record.change_id.clone(),
-            tree_id: record.tree_id.clone(),
+            tree_id: record.tree.as_ref().map(|tree| tree.as_str().to_owned()),
             workspace_id: record.workspace.clone(),
             session_id: session.to_owned(),
             sequence: 99,
@@ -1478,4 +1481,37 @@ async fn gc_switches_and_floor() {
         assert_eq!(ran.reports[0].provenance_compacted, 0, "{label}");
         assert_eq!(db.provenance_counts().unwrap().0, 4, "{label}");
     }
+}
+
+// R4.03 PR 8: a new provenance row on a Reef-backend repository names
+// reefCommit (and reefTree), never gitCommit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reef_backend_record_names_reef_commit() {
+    TestBackend::Reef.announce();
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(TestBackend::Reef, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+        })
+        .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let client = &daemon.client;
+    let ws = create(client, &repo.id, None).await;
+    let commit = write(client, &ws, "a.txt", "a\n").await;
+    let record = by_commit(client, &repo.id, &commit).await;
+    assert_eq!(record.signature(), SignatureCheck::Valid);
+    assert_eq!(record.commit_digest, "reefCommit");
+    assert_eq!(record.tree_id.len(), 64);
+    let envelope: reef_evidence::Envelope = serde_json::from_slice(&record.envelope).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_slice(&envelope.payload_bytes().unwrap()).unwrap();
+    assert!(
+        payload["subject"][0]["digest"]["reefCommit"].is_string(),
+        "{payload}"
+    );
+    assert!(
+        payload["predicate"]["tree"]["reefTree"].is_string(),
+        "{payload}"
+    );
+    daemon.stop().await;
 }

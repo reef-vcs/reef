@@ -129,9 +129,12 @@ fn provenance(c: &mut Criterion) {
     let key = SigningKey::from_seed(&[4; 32]).unwrap();
     let spki = key.public_key().spki().to_vec();
     let record = Record {
-        commit_id: "5d41402abc4b2a76b9719d911017c592ae2b6a3e".into(),
+        commit: reef_evidence::provenance::CommitDigest::git(
+            "5d41402abc4b2a76b9719d911017c592ae2b6a3e",
+        )
+        .unwrap(),
         change_id: "8f3a0c2d91e4b6751c2d0e9f4a7b3c18".into(),
-        tree_id: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()),
+        tree: Some(TreeDigest::git("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap()),
         workspace: "0123456789abcdef".into(),
         kind: "watcher".into(),
         session: "ses_41c9e07ab2d35f18".into(),
