@@ -52,7 +52,9 @@ pub enum Object<'a> {
 }
 pub struct ChunkList { pub level: u8, pub total_size: u64, pub children: Vec<(ObjectId, u64)> }
 pub struct Tree<'a> { pub entries: Vec<Entry<'a>> }
-pub struct Entry<'a> { pub name: &'a str, pub value: EntryValue<'a>, pub git_mode: Option<u32> }
+pub struct Entry<'a> { pub name: &'a str, pub value: EntryValue<'a>, pub git_mode: Option<GitMode<'a>> }
+/// A non-canonical git mode's bytes, checked against its entry's type (ADR 0128, amendment of 2026-12-27).
+pub struct GitMode<'a>(&'a [u8]);
 pub enum EntryValue<'a> {
     File { id: ObjectId, executable: bool, size: u64 },
     Symlink(ObjectId),

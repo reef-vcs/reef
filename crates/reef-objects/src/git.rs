@@ -12,7 +12,7 @@ use std::path::Path;
 use reef_error::{Classify, ErrorKind};
 use sha2::Digest as _;
 
-use crate::object::FormatError;
+use crate::object::{FormatError, octal_value};
 
 /// A git hash kind: SHA-1 (20-byte ids, collision-detecting) or SHA-256 (32-byte ids).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,15 +94,19 @@ pub enum TreeError {
     /// An id that is not the right number of hex digits.
     #[error("{0:?} is not a git object id")]
     BadId(String),
+    /// A tree entry's mode that is not octal digits.
+    #[error("{0:?} is not a git mode")]
+    BadMode(String),
 }
 
 impl Classify for TreeError {
     fn kind(&self) -> ErrorKind {
         match self {
             TreeError::Collision(_) => ErrorKind::Internal,
-            TreeError::BadPath(_) | TreeError::Clash(_) | TreeError::BadId(_) => {
-                ErrorKind::InvalidArgument
-            }
+            TreeError::BadPath(_)
+            | TreeError::Clash(_)
+            | TreeError::BadId(_)
+            | TreeError::BadMode(_) => ErrorKind::InvalidArgument,
         }
     }
 }
@@ -247,18 +251,19 @@ pub fn file_blob_id(kind: GitHash, path: &Path) -> std::io::Result<Result<Object
     Ok(hasher.finish(&path.display().to_string()))
 }
 
-/// A tree entry for [`tree_id`]: a name, an octal mode and the entry's git id.
+/// A tree entry for [`tree_id`]: a name, a mode and the entry's git id.
 #[derive(Clone, Copy, Debug)]
 pub struct GitEntry<'a> {
     /// The entry's name in bytes.
     pub name: &'a [u8],
-    /// The entry's git mode, the numeric value of git's octal mode (for example `0o100644`).
-    pub mode: u32,
+    /// The entry's git mode, the octal digits git writes before the space (for example
+    /// `100644`, or a zero-padded `040000`).
+    pub mode: &'a [u8],
     /// The entry's git object id: 20 bytes for SHA-1, 32 for SHA-256.
     pub id: &'a [u8],
 }
 
-/// The id of a tree with `entries`, in git's order and with git's mode spelling.
+/// The id of a tree with `entries`, in git's order, each mode written as it is given.
 pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, TreeError> {
     let id_len = kind.id_len();
     let mut ordered: Vec<(Vec<u8>, &GitEntry<'_>)> = Vec::with_capacity(entries.len());
@@ -270,10 +275,12 @@ pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, Tree
                 id_len * 8
             )));
         }
+        let mode = octal_value(entry.mode)
+            .ok_or_else(|| TreeError::BadMode(String::from_utf8_lossy(entry.mode).into_owned()))?;
         let mut key = entry.name.to_vec();
         // Git treats every entry whose file type is a directory as a directory for sorting,
-        // not only the canonical mode (fsck's verify_ordered); a git_mode may be 0o40755.
-        if entry.mode & 0o170_000 == 0o040_000 {
+        // not only the canonical mode (fsck's verify_ordered); a git_mode may be `40755`.
+        if mode & 0o170_000 == 0o040_000 {
             key.push(b'/');
         }
         ordered.push((key, entry));
@@ -281,7 +288,7 @@ pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, Tree
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
     let mut body = Vec::new();
     for (_, entry) in ordered {
-        body.extend_from_slice(format!("{:o}", entry.mode).as_bytes());
+        body.extend_from_slice(entry.mode);
         body.push(b' ');
         body.extend_from_slice(entry.name);
         body.push(0);
@@ -636,7 +643,7 @@ mod tests {
         );
         let entry = GitEntry {
             name: b"hello",
-            mode: 0o100_644,
+            mode: b"100644",
             id: &hello(),
         };
         assert_eq!(
@@ -670,7 +677,7 @@ mod tests {
             GitHash::Sha1,
             &[GitEntry {
                 name: b"x",
-                mode: 0o100_644,
+                mode: b"100644",
                 id: &hello,
             }],
         )
@@ -680,12 +687,12 @@ mod tests {
             &[
                 GitEntry {
                     name: b"a",
-                    mode: 0o40_000,
+                    mode: b"40000",
                     id: &subtree,
                 },
                 GitEntry {
                     name: b"a.b",
-                    mode: 0o100_644,
+                    mode: b"100644",
                     id: &hello,
                 },
             ],

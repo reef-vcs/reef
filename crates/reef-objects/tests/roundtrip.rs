@@ -45,15 +45,20 @@ fn tree_of(names: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn tree_with_mode(mode: Option<u64>) -> Vec<u8> {
+/// A tree of one entry `a` of type `base`, carrying `mode` as its `git_mode`.
+fn tree_with_mode(base: u8, mode: &[u8]) -> Vec<u8> {
     let mut out = vec![0x04, 1];
     lbytes(b"a", &mut out);
-    out.push(if mode.is_some() { 0x81 } else { 0x01 });
-    out.extend_from_slice(&id_bytes(0xaa));
-    uvarint(1, &mut out);
-    if let Some(mode) = mode {
-        uvarint(mode, &mut out);
+    out.push(base | 0x80);
+    if base == 0x05 {
+        lbytes(&[0x22; 20], &mut out);
+    } else {
+        out.extend_from_slice(&id_bytes(0xaa));
     }
+    if base == 0x01 || base == 0x02 {
+        uvarint(1, &mut out);
+    }
+    lbytes(mode, &mut out);
     out
 }
 
@@ -316,15 +321,6 @@ fn non_canonical_is_refused() {
     }
     assert!(decode(&tree_of(&[b"a", b"b"])).is_ok());
 
-    // git_mode: canonical modes are not encoded; an over-u32 mode is refused; non-canonical ok.
-    assert!(decode(&tree_with_mode(Some(0o100_644))).is_err());
-    // 0o100_755 is the executable type's canonical mode, not the regular file's: it is a
-    // non-canonical mode on a regular file entry.
-    assert!(decode(&tree_with_mode(Some(0o100_755))).is_ok());
-    assert!(decode(&tree_with_mode(Some(0o100_664))).is_ok());
-    assert!(decode(&tree_with_mode(Some(0o40_755))).is_ok());
-    assert!(decode(&tree_with_mode(Some(1 << 32))).is_err());
-
     // Submodule ids are 20 or 32 bytes.
     for length in [0, 19, 21, 31, 33] {
         assert!(
@@ -577,5 +573,85 @@ fn non_canonical_is_refused() {
     assert!(kind_of(&[0x06]).is_err());
     for byte in 1..=5u8 {
         assert_eq!(kind_of(&[byte]).unwrap().byte(), byte);
+    }
+}
+
+const FILE: u8 = 0x01;
+const EXECUTABLE: u8 = 0x02;
+const SYMLINK: u8 = 0x03;
+const TREE: u8 = 0x04;
+const SUBMODULE: u8 = 0x05;
+
+#[test]
+fn a_git_mode_of_its_entrys_type_round_trips() {
+    let sixteen_bytes = format!("{:0>16}", "100664");
+    for (base, mode) in [
+        (FILE, "0100644"),
+        (FILE, "100664"),
+        (FILE, sixteen_bytes.as_str()),
+        (EXECUTABLE, "0100755"),
+        (EXECUTABLE, "100754"),
+        (EXECUTABLE, "100775"),
+        (SYMLINK, "0120000"),
+        (SYMLINK, "120777"),
+        (TREE, "040000"),
+        (TREE, "40755"),
+        (SUBMODULE, "0160000"),
+        (SUBMODULE, "167777"),
+    ] {
+        let encoding = tree_with_mode(base, mode.as_bytes());
+        let object = decode(&encoding)
+            .unwrap_or_else(|error| panic!("type {base:#04x} mode {mode}: {error}"));
+        let mut again = Vec::new();
+        object.encode(&mut again);
+        assert_eq!(again, encoding, "type {base:#04x} mode {mode}");
+    }
+}
+
+#[test]
+fn a_git_mode_that_is_not_its_entrys_is_refused() {
+    const LENGTH: &str = "a git_mode is not 1 to 16 bytes";
+    const DIGIT: &str = "a git_mode byte is not an octal digit";
+    const BOUND: &str = "a git_mode exceeds 0o177777";
+    const CANONICAL: &str = "a git_mode is its type's canonical spelling";
+    const TYPE: &str = "a git_mode does not have its entry's type";
+
+    let seventeen_bytes = format!("{:0>17}", "100664");
+    for (base, mode, why) in [
+        (FILE, "", LENGTH),
+        (FILE, seventeen_bytes.as_str(), LENGTH),
+        (FILE, "100648", DIGIT),
+        (FILE, "+100664", DIGIT),
+        (FILE, "0o100664", DIGIT),
+        (FILE, "100664 ", DIGIT),
+        // A regular file's type bits under 0o170000, so only the bound refuses these.
+        (FILE, "1100644", BOUND),
+        (FILE, "7777777777100644", BOUND),
+        (FILE, "100644", CANONICAL),
+        (EXECUTABLE, "100755", CANONICAL),
+        (SYMLINK, "120000", CANONICAL),
+        (TREE, "40000", CANONICAL),
+        (SUBMODULE, "160000", CANONICAL),
+        (FILE, "100755", TYPE),
+        (FILE, "0100755", TYPE),
+        // Only the owner's bit, 0o100, makes a mode executable.
+        (FILE, "100754", TYPE),
+        (EXECUTABLE, "100645", TYPE),
+        (FILE, "120000", TYPE),
+        (FILE, "40000", TYPE),
+        (FILE, "644", TYPE),
+        (EXECUTABLE, "100644", TYPE),
+        (EXECUTABLE, "100664", TYPE),
+        // S-454: the git id of the tree where `a` is a regular file holding the target.
+        (SYMLINK, "100644", TYPE),
+        (TREE, "100644", TYPE),
+        (TREE, "140000", TYPE),
+        (SUBMODULE, "40000", TYPE),
+    ] {
+        assert_eq!(
+            decode(&tree_with_mode(base, mode.as_bytes())),
+            Err(FormatError::Invalid(why)),
+            "type {base:#04x} mode {mode:?}"
+        );
     }
 }

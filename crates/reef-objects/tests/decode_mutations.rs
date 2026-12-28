@@ -19,11 +19,25 @@ use reef_objects::object::{Object, decode, kind_of};
 const MUTATIONS: usize = 200_000;
 const SEED: u64 = 0x0403_2026_1225_5EED;
 
+/// A tree whose entries carry zero-padded modes, so mutations reach the digits.
+fn padded_mode_tree() -> Vec<u8> {
+    let mut tree = vec![0x04, 2];
+    tree.extend_from_slice(b"\x01a\x84");
+    tree.extend_from_slice(&[0x24; 32]);
+    tree.extend_from_slice(b"\x06040000");
+    tree.extend_from_slice(b"\x05a.txt\x81");
+    tree.extend_from_slice(&[0x21; 32]);
+    tree.extend_from_slice(b"\x06\x070100644");
+    assert!(decode(&tree).is_ok(), "the padded-mode seed decodes");
+    tree
+}
+
 fn mutation_corpus() -> Vec<Vec<u8>> {
     let mut corpus = Vec::new();
     for vector in load_objects_json().objects {
         corpus.push(unhex(&vector.encoding));
     }
+    corpus.push(padded_mode_tree());
     for (_name, object) in object_corpus() {
         let mut encoding = Vec::new();
         object.encode(&mut encoding);

@@ -79,7 +79,68 @@ pub struct Entry<'a> {
     /// What the entry holds.
     pub value: EntryValue<'a>,
     /// The entry's mode in the git tree it was imported from, when it is not canonical.
-    pub git_mode: Option<u32>,
+    pub git_mode: Option<GitMode<'a>>,
+}
+
+impl<'a> Entry<'a> {
+    /// The mode git's tree holds for this entry, as the bytes before the space: its
+    /// `git_mode`, or else its type's canonical spelling.
+    pub fn mode_bytes(&self) -> &'a [u8] {
+        self.git_mode
+            .map_or_else(|| canonical_mode(&self.value), GitMode::as_bytes)
+    }
+}
+
+/// A git mode that is not the canonical spelling for its entry's type: the bytes a git tree
+/// held before the space (ADR 0128, amendment of 2026-12-27).
+///
+/// It is checked against the entry it is built for, so it belongs on that entry: moved to one
+/// of another type, it encodes to bytes [`decode`] refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitMode<'a>(&'a [u8]);
+
+impl<'a> GitMode<'a> {
+    /// Checks `bytes` as the `git_mode` of an entry holding `value`: 1 to 16 octal digits of
+    /// at most `0o177777`, of `value`'s type and executable bit, and not that type's canonical
+    /// spelling. The decoder accepts exactly the modes this does.
+    pub fn new(value: &EntryValue<'_>, bytes: &'a [u8]) -> Result<GitMode<'a>, FormatError> {
+        if !(1..=16).contains(&bytes.len()) {
+            return Err(FormatError::Invalid("a git_mode is not 1 to 16 bytes"));
+        }
+        let mode = octal_value(bytes).ok_or(FormatError::Invalid(
+            "a git_mode byte is not an octal digit",
+        ))?;
+        if mode > 0o177_777 {
+            return Err(FormatError::Invalid("a git_mode exceeds 0o177777"));
+        }
+        if bytes == canonical_mode(value) {
+            return Err(FormatError::Invalid(
+                "a git_mode is its type's canonical spelling",
+            ));
+        }
+        // The type jj reads for a mode (gitoxide's `EntryMode::kind`), so two trees that
+        // differ only in an entry's type cannot share a git id.
+        let file_type = mode & 0o170_000;
+        let of_its_type = match value {
+            EntryValue::File { executable, .. } => {
+                file_type == 0o100_000 && (mode & 0o100 != 0) == *executable
+            }
+            EntryValue::Symlink(_) => file_type == 0o120_000,
+            EntryValue::Tree(_) => file_type == 0o040_000,
+            EntryValue::GitSubmodule(_) => file_type == 0o160_000,
+        };
+        if !of_its_type {
+            return Err(FormatError::Invalid(
+                "a git_mode does not have its entry's type",
+            ));
+        }
+        Ok(GitMode(bytes))
+    }
+
+    /// The mode as git's tree holds it.
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
 }
 
 /// What a tree entry holds.
@@ -259,7 +320,7 @@ impl Object<'_> {
                         }
                     }
                     if let Some(mode) = git_mode {
-                        put_uvarint(u64::from(mode), out);
+                        put_lbytes(mode.as_bytes(), out);
                     }
                 }
             }
@@ -338,7 +399,7 @@ impl Commit<'_> {
 }
 
 /// A tree entry's type byte, with the `git_mode` bit when the entry carries one.
-fn mode_bit(base: u8, git_mode: Option<u32>) -> u8 {
+fn mode_bit(base: u8, git_mode: Option<GitMode<'_>>) -> u8 {
     if git_mode.is_some() {
         base | 0x80
     } else {
@@ -346,15 +407,31 @@ fn mode_bit(base: u8, git_mode: Option<u32>) -> u8 {
     }
 }
 
-/// The canonical git mode of a tree entry type (ADR 0128 decision 2).
-fn canonical_mode(base: u8) -> u32 {
-    match base {
-        0x01 => 0o100_644,
-        0x02 => 0o100_755,
-        0x03 => 0o120_000,
-        0x04 => 0o40_000,
-        _ => 0o160_000,
+/// The canonical git mode of a tree entry's type, as git spells it (ADR 0128 decision 2).
+fn canonical_mode(value: &EntryValue<'_>) -> &'static [u8] {
+    match value {
+        EntryValue::File {
+            executable: false, ..
+        } => b"100644",
+        EntryValue::File {
+            executable: true, ..
+        } => b"100755",
+        EntryValue::Symlink(_) => b"120000",
+        EntryValue::Tree(_) => b"40000",
+        EntryValue::GitSubmodule(_) => b"160000",
     }
+}
+
+/// The value of a git mode's octal digits; `None` when there are none, one is not `0` to `7`,
+/// or the value overflows.
+pub(crate) fn octal_value(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() {
+        return None;
+    }
+    digits.iter().try_fold(0u64, |value, &digit| match digit {
+        b'0'..=b'7' => Some(value.checked_mul(8)? + u64::from(digit - b'0')),
+        _ => None,
+    })
 }
 
 fn put_uvarint(mut value: u64, out: &mut Vec<u8>) {
@@ -564,15 +641,7 @@ fn decode_tree(encoding: &[u8]) -> Result<Object<'_>, FormatError> {
             _ => return Err(FormatError::Invalid("unknown tree entry type")),
         };
         let git_mode = if has_mode {
-            let raw = r.uvarint("a git mode")?;
-            let mode =
-                u32::try_from(raw).map_err(|_| FormatError::Invalid("a git mode exceeds u32"))?;
-            if mode == canonical_mode(base) {
-                return Err(FormatError::Invalid(
-                    "a git_mode equals its type's canonical mode",
-                ));
-            }
-            Some(mode)
+            Some(GitMode::new(&value, r.lbytes("a git mode")?)?)
         } else {
             None
         };

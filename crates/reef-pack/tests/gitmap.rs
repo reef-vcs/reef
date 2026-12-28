@@ -10,7 +10,7 @@ mod common;
 
 use reef_objects::ObjectId;
 use reef_objects::git::{self, GitEntry, GitHash};
-use reef_objects::object::{Commit, Entry, EntryValue, Object, Person, Tree};
+use reef_objects::object::{Commit, Entry, EntryValue, GitMode, Object, Person, Tree};
 use reef_pack::{MapKind, ObjectCache, Recorded};
 
 fn git_id(seed: u8) -> [u8; 20] {
@@ -151,7 +151,7 @@ fn claim_survives_its_own_check_when_checked_before_flush() {
         GitHash::Sha1,
         &[GitEntry {
             name: b"a",
-            mode: 0o100_644,
+            mode: b"100644",
             id: &blob_git,
         }],
     )
@@ -194,5 +194,67 @@ fn claim_survives_its_own_check_when_checked_before_flush() {
     assert!(
         claims.is_empty(),
         "a claim persists after its pairing was checked: {claims:?}"
+    );
+}
+
+/// The tree is the one `reef-objects`' `git::ids_match_git` pins, with `0100644` and `040000`
+/// entries; both ids are real git's.
+#[test]
+fn a_rebuild_recomputes_gits_id_for_a_tree_with_padded_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let (blob_id, blob) = common::blob(b"hello\n");
+    let file = EntryValue::File {
+        id: blob_id,
+        executable: false,
+        size: 6,
+    };
+    let (subtree_id, subtree) = common::tree(&[common::TreeEntry::File {
+        name: "x".to_owned(),
+        id: blob_id,
+        executable: false,
+        size: 6,
+    }]);
+    let directory = EntryValue::Tree(subtree_id);
+    let mut root = Vec::new();
+    Object::Tree(Tree {
+        entries: vec![
+            Entry {
+                name: "a",
+                git_mode: Some(GitMode::new(&directory, b"040000").unwrap()),
+                value: directory,
+            },
+            Entry {
+                name: "a.txt",
+                git_mode: Some(GitMode::new(&file, b"0100644").unwrap()),
+                value: file,
+            },
+        ],
+    })
+    .encode(&mut root);
+    let root_id = ObjectId::of(&root);
+    cache.insert(&blob, false).unwrap();
+    cache.insert(&subtree, false).unwrap();
+    cache.insert(&root, false).unwrap();
+    cache.flush().unwrap();
+    drop(cache);
+
+    ObjectCache::rebuild_index(dir.path()).unwrap();
+
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    let mut recomputed: Vec<String> = cache
+        .git_map()
+        .to_git(MapKind::Tree, &root_id)
+        .unwrap()
+        .iter()
+        .map(|id| git::hex(id))
+        .collect();
+    recomputed.sort();
+    assert_eq!(
+        recomputed,
+        [
+            "1833680f6e6be61b1e2edd7117fa9a14167730e5",
+            "a70ac3cdaa954d5034d72d66ca03ef230d3977385519d38da2831ad95c42d72d",
+        ]
     );
 }
