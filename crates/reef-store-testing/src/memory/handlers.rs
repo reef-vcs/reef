@@ -13,11 +13,15 @@ use reef_api::store::v1::{
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 
-use crate::memory::objects::{now_ms, ts};
-use crate::memory::{
-    MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART, Repo, Shared,
-    hash_hex, invalid_argument, is_bookmark_ref, is_repository_name, resolved_repo,
+use reef_store_core::errors::{failure, invalid_argument};
+use reef_store_core::limits::{
+    MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART,
 };
+use reef_store_core::log::{CHAIN_START, op_chain};
+use reef_store_core::names::{hex_of, is_bookmark_ref, is_repository_name};
+
+use crate::memory::objects::{now_ms, ts};
+use crate::memory::{Repo, Shared, resolved_repo};
 
 /// The store's service implementation, shared by all five services.
 #[derive(Clone)]
@@ -105,7 +109,7 @@ impl RepositoryService for Store {
                 };
                 return Ok(Response::new(response));
             }
-            return Err(crate::memory::failure(
+            return Err(failure(
                 tonic::Code::AlreadyExists,
                 reef_api::v1::ErrorKind::AlreadyExists,
                 reef_api::error::REPOSITORY_EXISTS,
@@ -117,7 +121,7 @@ impl RepositoryService for Store {
             ));
         }
         if request.object_format != 1 {
-            return Err(crate::memory::failure(
+            return Err(failure(
                 tonic::Code::Unimplemented,
                 reef_api::v1::ErrorKind::Unsupported,
                 reef_api::error::FORMAT_UNSUPPORTED,
@@ -131,8 +135,8 @@ impl RepositoryService for Store {
         let now = now_ms(data.clock_offset);
         let id = format!("{:016x}", data.next_repo);
         data.next_repo += 1;
-        let operation = v1::StoreOperation {
-            id: hash_hex(format!("{id}:1").as_bytes()),
+        let mut operation = v1::StoreOperation {
+            id: String::new(),
             repository_id: id.clone(),
             sequence: 1,
             kind: v1::StoreOperationKind::Repository.into(),
@@ -144,6 +148,8 @@ impl RepositoryService for Store {
             ref_changes: Vec::new(),
             attributes: BTreeMap::new(),
         };
+        let chain = op_chain(&CHAIN_START, &operation);
+        operation.id = hex_of(&chain);
         let repo = Repo {
             id: id.clone(),
             name: request.name,
@@ -153,6 +159,7 @@ impl RepositoryService for Store {
             head_sequence: 1,
             attestation_sequence: 0,
             operations: vec![operation.clone()],
+            chain,
             ..Repo::default()
         };
         let response = v1::CreateRepositoryResponse {

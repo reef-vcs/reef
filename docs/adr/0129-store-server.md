@@ -1102,3 +1102,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 - **A real point-in-time recovery rehearsal** (R4.18). R4.02's tests restore a base backup and roll rows back by hand. R4.18 runs the full recovery procedure, including `restore-finish --takeover`, in CI.
 - **Which S3-compatible servers are supported** (R4.18). The store refuses a bucket without conditional writes. `tests/repository.rs::conditional_writes_against_the_service` makes checking another server one test run; R4.18 runs it against the servers its documentation names.
 - **MinIO's image** (R4.18). The reference deployment and CI pin MinIO by digest. If its community images are no longer maintained when R4.18 hardens the reference deployment, R4.18 picks another S3-compatible server. The store needs only the five operations and read-after-write listing.
+
+## Amendment, 2026-12-27 (R4.02 PR 1): the quota refuses at n
+
+Decision 1's `MemoryStoreBuilder::unreferenced_object_quota(n)` refuses `PutObjects` with `RESOURCE_EXHAUSTED`, `limit` `unanchored_objects`, while `n` or more stored objects are reached by no ref: the same at-or-over comparison as decision 10's `quota.unanchored_objects` and decision 7 step (b). Decision 1's own text above is unchanged; the two stores agree on the boundary.

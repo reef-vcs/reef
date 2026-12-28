@@ -43,6 +43,7 @@ reef-web = { path = "crates/reef-web", version = "0.5.1" }
 reef-daemon = { path = "crates/reef-daemon", version = "0.5.1" }
 reef-executor = { path = "crates/reef-executor", version = "0.5.1" }
 reef-testing = { path = "crates/reef-testing", version = "0.5.1" }   # unpublished; see reef-daemon's `testing` feature
+reef-store-core = { path = "crates/reef-store-core", version = "0.5.1" }   # the store protocol's storage-free rules (R4.02)
 reef-store-testing = { path = "crates/reef-store-testing", version = "0.5.1" }   # unpublished; the store conformance suite
 
 # Core

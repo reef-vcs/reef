@@ -26,6 +26,7 @@ bench = false
 reef-api.workspace = true
 reef-objects.workspace = true
 reef-evidence = { workspace = true, features = ["sigstore"] }
+reef-store-core.workspace = true
 tokio.workspace = true
 tonic = { workspace = true, features = ["zstd"] }
 tonic-prost.workspace = true

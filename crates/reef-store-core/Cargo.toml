@@ -1,0 +1,37 @@
+[package]
+name = "reef-store-core"
+description = "Reef store core: the storage-free rules of the reef.store.v1 protocol (R4.02, ADR 0129 decision 1). Reef is version control for fleets of coding agents."
+readme = "README.md"
+keywords = ["vcs", "version-control", "agents", "store", "grpc"]
+categories = ["development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+# The protocol's storage-free rules, shared by MemoryStore and the store server (ADR 0129
+# decision 1). No storage, TLS or jj-lib: `reef-testing`'s crate_graph test keeps them out.
+[dependencies]
+reef-api.workspace = true
+reef-objects.workspace = true
+reef-evidence = { workspace = true, features = ["sigstore"] }
+tonic.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+ring.workspace = true
+blake3.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+rand_chacha.workspace = true
+pollster.workspace = true

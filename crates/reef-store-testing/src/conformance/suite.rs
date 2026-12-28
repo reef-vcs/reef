@@ -465,7 +465,8 @@ impl Suite {
     }
 
     /// Calls `path` on the server; used to check that an undeclared method is
-    /// refused before any handler.
+    /// refused before any handler and that a declared `reef.api.v1` path is
+    /// `NOT_IMPLEMENTED`.
     pub(crate) async fn call_unknown(&self, path: &'static str, token: &str) -> Result<(), Status> {
         let mut grpc = tonic::client::Grpc::new(self.channel.clone());
         let codec =

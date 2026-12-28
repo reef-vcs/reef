@@ -410,7 +410,7 @@ The crates, modules and signatures of [ADR 0129](../../adr/0129-store-server.md)
 
 | Crate | New | Holds | May depend on | Must not link |
 | --- | --- | --- | --- | --- |
-| `reef-store-core` | yes, publishable | The protocol's storage-free rules: limits, names, errors, tokens, object verification and edge rules, `ClosureWalk`, `RefPlan`, fetch planners and framers, subscription checks, the attestation check and merge, `NotImplementedLayer` | `reef-api`, `reef-objects`, `reef-evidence` (`sigstore`), `tonic`, `prost`, `ring`, `tower`, `http` | `NOT_IN_STORE_CORE`: the jj crates, `reef-lib`, `reef-daemon`, `reef-pack`, `reef-broker`, `reef-client`, `rusqlite`, `gix`, `tokio-postgres`, `postgres-protocol`, `deadpool-postgres`, `prometheus-client`, `rustls`, `tokio-rustls`, `rcgen`, `quick-xml`; and `NO_TLS_BACKEND` |
+| `reef-store-core` | yes, publishable | The protocol's storage-free rules: limits, names, errors, tokens, object verification and edge rules, `ClosureWalk`, `RefPlan`, fetch planners and framers, subscription checks, the attestation check and merge, `NotImplementedLayer` | `reef-api`, `reef-objects`, `reef-evidence` (`sigstore`), `tonic`, `prost`, `prost-types`, `ring`, `blake3`, `tower`, `http` | `NOT_IN_STORE_CORE`: the jj crates, `reef-lib`, `reef-daemon`, `reef-pack`, `reef-broker`, `reef-client`, `rusqlite`, `gix`, `tokio-postgres`, `postgres-protocol`, `deadpool-postgres`, `prometheus-client`, `rustls`, `tokio-rustls`, `rcgen`, `quick-xml`; and `NO_TLS_BACKEND` |
 | `reef-store` | yes, publishable, binary `reef-store` | The server: Postgres, the bucket, the chained ledger, the ownership fence, the feed, the collector, keys, tokens, TLS and PROXY protocol, the ops listener, the CLI | `reef-api`, `reef-broker`, `reef-client` (logging), `reef-error`, `reef-evidence`, `reef-objects`, `reef-store-core`, `tokio-postgres`, `deadpool-postgres`, `prometheus-client`, `hyper`, `hyper-util` (`client-legacy`, `http1`), `tokio-rustls`, `quick-xml`, `rcgen`, `ring` | the jj crates, `reef-lib`, `reef-daemon`, `reef-pack`, `rusqlite`, `gix`, `reef-store-testing`, `reef-testing`; `NO_TLS_BACKEND`; any `publish = false` crate |
 | `reef-store-testing` | no | `MemoryStore` as an adapter over the core; `conformance`, plus `run_only` | adds `reef-store-core` | as today |
 
@@ -460,7 +460,8 @@ pub fn repository_ref(text: &str) -> RepositoryRef<'_>;
 pub fn is_repository_name(name: &str) -> bool;  pub fn is_bookmark_ref(name: &str) -> bool;
 pub fn is_lower_hex(text: &str, len: usize) -> bool;  pub fn parse_object_id(hex: &str) -> Option<ObjectId>;
 pub fn parse_change_id(hex: &str) -> Option<[u8; 16]>;  pub fn visible_agent(agent: &str) -> bool;
-pub fn hash_hex(bytes: &[u8]) -> String;                           // ring SHA-256, memory.rs:892
+pub fn special(id: ObjectId) -> bool;                              // ROOT_COMMIT or EMPTY_TREE
+pub fn hash_hex(bytes: &[u8]) -> String;  pub fn hex_of(bytes: &[u8]) -> String; // ring SHA-256, and lowercase hex
 
 // errors.rs: memory.rs:935-1010 and the per-module builders, in one place.
 pub fn failure(code: tonic::Code, kind: reef_api::v1::ErrorKind, reason: &str, message: impl Into<String>,
@@ -476,6 +477,7 @@ pub fn too_many_subscriptions(limit: usize, bound: Bound) -> Status;   // UNAVAI
 pub fn unavailable_cause(cause: &str, retry_after_ms: u64) -> Status;  // metadata cause: not_owner, repository_blocked
 pub fn exhausted(limit: &str, retry_after_ms: u64) -> Status;       // RESOURCE_EXHAUSTED, empty reason
 pub fn unavailable(retry_after_ms: u64) -> Status;
+pub fn invalid_page_token() -> Status;  pub fn invalid_resume_token() -> Status;
 
 // tokens.rs: one opaque format for page and resume tokens.
 #[derive(Clone, Copy, PartialEq, Eq)] pub struct Fingerprint(u64);
@@ -506,6 +508,7 @@ pub fn validate_check(request: &v1::CheckObjectsRequest) -> Result<Vec<ObjectId>
 pub struct Partial { pub size: u64, pub received: u64 }
 pub enum PartStep { Probe { received: u64 }, Ignore { received: u64 }, Append { received: u64 }, Complete }
 pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartStep, Status>;  // apply_part's rules
+pub fn completes_part(existing: Option<&Partial>, part: &ValidPart) -> bool; // part_step's Complete rule
 pub fn verify_assembled(id: ObjectId, bytes: &[u8]) -> Result<Verified, Status>;   // OBJECT_INVALID with `id`
 pub struct Known { pub facts: Facts, pub complete: bool }
 pub fn batch_complete(new: &[Verified], known: &HashMap<ObjectId, Known>) -> Vec<bool>;  // children first
@@ -515,7 +518,7 @@ pub fn edge_ids(edges: &[Edge]) -> Vec<u8>;  pub fn parse_edge_ids(bytes: &[u8])
 pub struct Node { pub facts: Facts, pub complete: bool, pub edges: Option<Vec<Edge>> } // edges: Some when !complete
 pub struct ClosureWalk { /* frontier, visited, missing, invalid, budget */ }
 pub struct WalkOutcome { pub missing: Vec<ObjectId>, pub invalid: Vec<ObjectId>,
-                         pub newly_complete: Vec<ObjectId>, pub exhausted: bool }
+                         pub newly_complete: Vec<ObjectId>, pub exhausted: bool, pub unanswered: bool }
 impl ClosureWalk {
     pub fn new(roots: &[ObjectId], budget: Option<usize>) -> ClosureWalk;
     pub fn wants(&mut self) -> Option<Vec<ObjectId>>;               // the next round's ids; None: done
@@ -523,6 +526,7 @@ impl ClosureWalk {
     pub fn finish(self) -> WalkOutcome;                             // clean: newly_complete is every visited incomplete object
 }
 /// Children-first order of a closure's unanchored part, for 0129 decision 6's batches.
+/// PR 4 adds this, where anchoring lands (R4.02 PR 1 implements no anchoring).
 pub struct AnchorWalk { /* stack, seen, post-order */ }
 impl AnchorWalk {
     pub fn new(targets: &[ObjectId]) -> AnchorWalk;
@@ -539,6 +543,7 @@ pub fn validate_update_refs(request: v1::UpdateRefsRequest) -> Result<ValidUpdat
 pub struct RefRow { pub commit: ObjectId, pub visibility: v1::Visibility, pub owner_token_id: String,
                     pub owner_identity_id: String, pub updated_sequence: u64 }
 pub enum Planned { AlreadyApplied, Plan(RefPlan) }                  // step 1: the answer has operation None
+// RefPlan::apply leaves operation.id empty for the caller to chain with log::op_chain.
 pub struct RefPlan { /* updates, current, holds */ }
 pub struct CommitFacts { pub complete: bool, pub is_commit: bool, pub change_id: Option<[u8; 16]>,
                          pub walk: Option<WalkOutcome> }           // walk: phase 2's, for OBJECTS_MISSING's lists
@@ -555,14 +560,17 @@ pub struct Applied { pub operation: v1::StoreOperation, pub writes: Vec<RefWrite
 
 // fetch.rs: memory/fetch.rs:133-604 as sans-IO walkers.
 pub struct ValidFetchObjects { pub repository: String, pub ids: Vec<ObjectId>, pub closure: v1::Closure,
-                               pub prefixes: Vec<String>, pub haves: Vec<ObjectId>, pub resume: Option<u64> }
+                               pub prefixes: Vec<String>, pub haves: Vec<ObjectId>, pub resume: Option<u64>,
+                               pub fingerprint: Fingerprint }     // repository is already the resolved 16-hex id
+pub struct ValidFetchCommits { pub repository: String, pub wants: Vec<ObjectId>, pub haves: Vec<ObjectId>,
+                               pub resume: Option<u64>, pub fingerprint: Fingerprint }
 pub fn validate_fetch_objects(request: &v1::FetchObjectsRequest) -> Result<ValidFetchObjects, Status>;
 pub fn validate_fetch_commits(request: &v1::FetchCommitsRequest) -> Result<ValidFetchCommits, Status>;
 pub enum Emit { Object(ObjectId), Missing(ObjectId) }
 pub struct TreeWalker { /* DFS stack, have trees by path */ }
 impl TreeWalker {
     pub fn new(request: &ValidFetchObjects) -> TreeWalker;
-    pub fn wants(&mut self) -> Vec<ObjectId>;                        // trees (and have trees) it must decode next
+    pub fn wants(&mut self) -> Vec<ObjectId>;                        // every id this round can name: a decoded tree's children, or a blocked id
     pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>);
     pub fn next(&mut self) -> Option<Emit>;                          // DFS pre-order, entries in tree order
 }
@@ -570,14 +578,19 @@ pub struct CommitPlanner { /* wants, haves, parents, generations */ }
 impl CommitPlanner {
     pub fn new(request: &ValidFetchCommits) -> CommitPlanner;
     pub fn wants(&mut self) -> Option<Vec<ObjectId>>;
-    pub fn feed(&mut self, id: ObjectId, commit: Option<(Vec<ObjectId>, Option<u64>)>); // parents, stored generation
+    pub fn feed(&mut self, id: ObjectId, commit: Option<(Vec<ObjectId>, Option<u64>)>); // parents, stored generation; None: not a stored commit
+    pub fn feed_other(&mut self, id: ObjectId);                      // stored, not a commit (a parent id naming a blob or tree)
     pub fn finish(self) -> CommitPlan;                               // ordered by (generation, id)
 }
 pub struct CommitPlan { pub order: Vec<ObjectId>, pub missing: Vec<ObjectId>, pub unknown_haves: Vec<ObjectId> }
+pub struct Frame { pub objects: Vec<Vec<u8>>, pub complete: Vec<bool>, pub parts: Vec<v1::ObjectPart>,
+                   pub resume_next: usize, pub missing_ids: Vec<Vec<u8>>, pub unknown_have_ids: Vec<Vec<u8>> }
+impl Frame { pub fn done_for(&self, len: usize) -> bool; }
 pub struct ObjectFramer { /* budget, the frame_bytes knob */ }
 impl ObjectFramer {
     pub fn new(frame_bytes: usize) -> ObjectFramer;
-    pub fn push(&mut self, encoding: Arc<[u8]>, complete: bool) -> Vec<Frame>;  // whole objects, or one object's parts
+    pub fn start_at(&mut self, start: usize);                                 // resume cursor of the next push
+    pub fn push(&mut self, id: ObjectId, encoding: Arc<[u8]>, complete: bool) -> Vec<Frame>; // whole objects, or one object's parts
     pub fn missing(&mut self, id: ObjectId);  pub fn finish(self) -> Vec<Frame>;
 }
 
@@ -603,11 +616,14 @@ pub struct Checked { pub id: String, pub canonical: Vec<u8>, pub public_key: Vec
                      pub issuer_public_key: Vec<u8>, pub witnesses: Vec<CheckedWitness>,
                      pub subject_key: String, pub subject_hex: String, pub predicate_type: String }
 pub fn validate_put(request: &v1::PutAttestationsRequest, root: &TrustedRoot) -> Result<Vec<Checked>, Status>;
-pub struct Existing { pub key_ids: Vec<String>, pub change_ids: BTreeSet<String> }
+pub struct Existing { pub key_ids: Vec<String>, pub change_ids: Vec<String> } // stored order
 pub struct Merge { pub witnesses: Vec<CheckedWitness>, pub change_ids: Vec<String>, pub new_sequence: bool }
 pub fn merge(index: usize, existing: Option<&Existing>, checked: &Checked, change_ids: &[String]) -> Result<Merge, Status>;
 pub fn att_chain(previous: &[u8; 32], attestation_id: &str, witness_key_ids: &[String]) -> [u8; 32];
 pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Vec<v1::Witness>; // preferred, then earliest
+pub fn stored_bytes(envelope: &[u8], public_key: &[u8], certificate: &[u8], issuer_public_key: &[u8],
+                    witnesses: &[CheckedWitness]) -> usize;                  // ListAttestations' 3 MiB page measure
+pub struct ListFilter { pub limit: usize }
 pub fn validate_list(request: &v1::ListAttestationsRequest) -> Result<ListFilter, Status>;
 
 // grpc.rs
