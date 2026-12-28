@@ -988,6 +988,10 @@ fn lay_out_reef(
 /// comes from its mode on disk, every directory or file the listing does
 /// not name is refused, and the tree re-encoded from the disk entries must
 /// equal `tree_id`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one disk walk that checks each entry kind and extra entries"
+)]
 fn verify_reef_disk(
     dir: &Path,
     entries: &[(String, ReefValue, Option<PathBuf>)],

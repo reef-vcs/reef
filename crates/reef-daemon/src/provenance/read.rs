@@ -303,7 +303,7 @@ fn record_message(
         }
         message.commit_id.clone_from(&row.commit_id);
         if let Some(key) = unchecked_commit_key(&row.envelope) {
-            message.commit_digest = key.to_owned();
+            key.clone_into(&mut message.commit_digest);
         }
         message.recorded_at = Some(timestamp(recorded_at));
         message.identity = Some(unverified_identity(witnessed_at));

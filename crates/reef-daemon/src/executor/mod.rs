@@ -233,18 +233,16 @@ impl Classify for ExecutorError {
             | Self::InvalidId { .. }
             | Self::Ambiguous { .. }
             | Self::InvalidUpdate { .. } => ErrorKind::InvalidArgument,
-            Self::TooMany { .. } => ErrorKind::Unavailable,
+            Self::TooMany { .. } | Self::RepositoryNotOpen { .. } => ErrorKind::Unavailable,
             Self::TokenNotLinked | Self::NotOwned { .. } => ErrorKind::PermissionDenied,
             Self::NotFound { .. } => ErrorKind::NotFound,
-            Self::RepositoryNotOpen { .. } => ErrorKind::Unavailable,
-            Self::UnknownProtocol { .. } => ErrorKind::Internal,
             Self::NotClaimed { .. }
             | Self::Finished { .. }
             | Self::Mismatch { .. }
             | Self::Incomplete { .. } => ErrorKind::Conflict,
             Self::Evidence { source, .. } | Self::Tree(source) => source.kind(),
             Self::Db(error) => error.kind(),
-            Self::Task(_) => ErrorKind::Internal,
+            Self::Task(_) | Self::UnknownProtocol { .. } => ErrorKind::Internal,
         }
     }
 }
