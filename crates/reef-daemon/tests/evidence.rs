@@ -1422,6 +1422,7 @@ async fn remote_and_access() {
         .init();
     for backend in TestBackend::ALL {
         backend.announce();
+        sink.0.lock().unwrap().clear();
         let (daemon, repo) = fixture_with_on(backend, remote_on).await;
         let ws = create(&daemon.client, &repo.id).await;
         let at = edit(&daemon.client, &ws, "a.txt", "a\n").await;
@@ -1477,19 +1478,19 @@ async fn remote_and_access() {
             .unwrap();
         assert_eq!(got.evidence.unwrap().remote_token_id, writer_id);
         daemon.stop().await;
-    }
 
-    let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    let audit: Vec<&str> = text
-        .lines()
-        .filter(|line| line.contains("reef_daemon::remote::audit"))
-        .collect();
-    assert!(
-        audit
-            .iter()
-            .any(|line| line.contains("remote write") && line.contains("AddEvidence")),
-        "{audit:#?}"
-    );
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let audit: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("reef_daemon::remote::audit"))
+            .collect();
+        assert!(
+            audit
+                .iter()
+                .any(|line| line.contains("remote write") && line.contains("AddEvidence")),
+            "{backend:?}: {audit:#?}"
+        );
+    }
 }
 
 // R4.03 PR 8 test 2: the key decides, not the length; a gitTree reader
