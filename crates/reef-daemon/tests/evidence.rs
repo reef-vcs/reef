@@ -1559,8 +1559,10 @@ async fn a_git_tree_reader_refuses_a_reef_tree_statement() {
         .add_evidence(add_request(&ws, mislabeled, &signer, ""))
         .await
         .unwrap_err();
-    assert_eq!(error.reason(), reef_api::error::TREE_NOT_FOUND, "{error}");
-    assert_eq!(meta(&error, "tree_id"), at.tree_id);
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{error}");
+    assert_eq!(error.reason(), reef_api::error::INVALID_EVIDENCE, "{error}");
+    assert_eq!(meta(&error, "check"), "subject", "{error}");
+    assert!(error.to_string().contains("reefTree"), "{error}");
     assert_eq!(counts(&daemon), before, "nothing was stored");
 
     // A third key is refused by the format, and a 64-hex gitTree id is Git,
@@ -1583,6 +1585,9 @@ async fn a_git_tree_reader_refuses_a_reef_tree_statement() {
         .add_evidence(add_request(&ws, reef_bytes, &signer, ""))
         .await
         .unwrap_err();
-    assert_eq!(error.reason(), reef_api::error::TREE_NOT_FOUND, "{error}");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{error}");
+    assert_eq!(error.reason(), reef_api::error::INVALID_EVIDENCE, "{error}");
+    assert_eq!(meta(&error, "check"), "subject", "{error}");
+    assert!(error.to_string().contains("gitTree"), "{error}");
     daemon.stop().await;
 }

@@ -955,10 +955,10 @@ impl EvidenceService for EvidenceHandler {
             BackendKind::Reef => reef_evidence::statement::REEF_TREE,
         };
         if verified.index.digest != expected {
-            return Err(status(EvidenceError::TreeNotFound {
-                tree_id: verified.index.tree_id.clone(),
-                not_a_tree: false,
-            }));
+            return Err(status(EvidenceError::Invalid(Invalid::Subject(format!(
+                "the subject names {} but this repository's trees are keyed {expected}",
+                verified.index.digest
+            )))));
         }
         let link = link_of(state, &target, verified.index.tree_id.clone(), revision).await?;
         let presence = presence_key(
