@@ -1,6 +1,6 @@
 # Reef object format
 
-The Reef object backend's format is fixed by [ADR 0128](adr/0128-reef-object-backend.md), decisions 1 to 5 and 15. This page restates it for the specification work of R6.02, with the pinned vectors. `reef-objects` is the reference implementation; its vectors are in [chunking.json](../crates/reef-objects/tests/vectors/chunking.json) and [objects.json](../crates/reef-objects/tests/vectors/objects.json), written by `cargo run -p reef-objects --example write_vectors` and recomputed by the tests.
+The Reef object backend's format is fixed by [ADR 0128](adr/0128-reef-object-backend.md), decisions 1 to 5 and 15, and its amendment of 2026-12-27 (#698). This page restates it for the specification work of R6.02, with the pinned vectors. `reef-objects` is the reference implementation; its vectors are in [chunking.json](../crates/reef-objects/tests/vectors/chunking.json) and [objects.json](../crates/reef-objects/tests/vectors/objects.json), written by `cargo run -p reef-objects --example write_vectors` and recomputed by the tests.
 
 ## Object ids
 
@@ -29,12 +29,14 @@ A decoder refuses a non-minimal `uvarint`, trailing bytes, and any rule below th
 | Blob | `0x01` | the content | at most 262,144 bytes |
 | Chunk list | `0x02` | `level:u8`, `total_size:uvarint`, `count:uvarint`, then `count` × (`child:id`, `child_size:uvarint`) | `count` 2 to 1,024; `level` 0 to 4; every `child_size` ≥ 1 and they sum to `total_size`; a level-0 list's children are blobs; a level-n list's children are level-(n−1) chunk lists, except the last, which may be any lower-level list or a blob; an encoding is at most 41,997 bytes |
 | Symlink | `0x03` | the target | at most 65,535 bytes; reading a symlink requires UTF-8 |
-| Tree | `0x04` | `count:uvarint`, then `count` entries: `name:lbytes`, `type:u8`, payload, and `git_mode:uvarint` when the type's high bit is set | names UTF-8, non-empty, not `.` or `..`, without `/` or NUL, strictly ascending by bytes |
+| Tree | `0x04` | `count:uvarint`, then `count` entries: `name:lbytes`, `type:u8`, payload, and `git_mode:lbytes` when the type's high bit is set | names UTF-8, non-empty, not `.` or `..`, without `/` or NUL, strictly ascending by bytes |
 | Commit | `0x05` | `parents`: `uvarint` count and ids; `predecessors`: count and ids; `trees`: count and ids; `labels`: count and `lbytes` each; `change_id`: 16 bytes; `description:lbytes`; `author`; `committer`; `git_origin:lbytes`; `signature:lbytes` | at least one parent; `trees` count odd; `labels` count 0, or equal to `trees` count when that is above 1; text fields UTF-8 |
 
 A tree entry's type is `0x01` regular file (payload `id`, then `size:uvarint`, the content's length in bytes), `0x02` executable file (the same), `0x03` symlink (`id`, of the symlink object), `0x04` tree (`id`), or `0x05` git submodule (payload `lbytes`, 20 or 32 bytes, the commit id jj holds in `TreeValue::GitSubmodule`).
 
-`type | 0x80` adds `git_mode`, the entry's mode in the git tree it was imported from, present only when that mode is not the canonical one for the type: `0o100644` (file), `0o100755` (executable), `0o120000` (symlink), `0o40000` (tree), `0o160000` (submodule). The value is the numeric value of git's octal mode. jj-lib never sees or writes it.
+`type | 0x80` adds `git_mode`, the entry's mode in the git tree it was imported from: the bytes that tree held before the space, 1 to 16 of them, each `0` to `7`, with a value (read as octal, leading zeros ignored) of at most `0o177777`. It is present only when those bytes are not the canonical spelling for the type: `100644` (file), `100755` (executable), `120000` (symlink), `40000` (tree), `160000` (submodule). So a zero-padded `040000` or `0100644` is stored. jj-lib never sees or writes it.
+
+A `git_mode` also has its entry's type, and a decoder refuses one that does not. With `v` its value, `v & 0o170000` is `0o100000` for both file types (with `v & 0o100` clear for `0x01` and set for `0x02`), `0o120000` for `0x03`, `0o040000` for `0x04`, and `0o160000` for `0x05`.
 
 A signature is `name:lbytes`, `email:lbytes`, `millis:i64be`, `tz_minutes:i32be`, as jj's `Signature` and `Timestamp`. `trees` is the commit's `root_tree` in `Merge`'s order (add, remove, add, …); empty `labels` stands for a resolved merge. `git_origin` is empty or the raw body of the git commit this commit was converted from. `signature` is empty or the bytes jj's signing function returned for the encoding up to and excluding the `signature` field; it is last, so the signed data is a prefix.
 
@@ -111,4 +113,4 @@ A commit references its parents and its trees; a tree references its file, symli
 - a tree's id is git's `tree <len>\0` hash of its entries in git's order (a directory sorted as its name plus `/`), with modes in git's octal spelling;
 - a commit's id is git's `commit <len>\0` hash of `git_origin`.
 
-`origin_tree` reads the raw object id from the first line of a commit body, its lowercase-hex `tree` header. `origin_signature(kind, git_origin)` returns a commit body's signature and the body without that header, reading `gpgsig` for SHA-1 and `gpgsig-sha256` for SHA-256 and keeping each line's terminator in the signature. `reef_objects::git::tree_id` recomputes git's id for any Reef tree from its content, including `git_mode` entries such as `100664`; a directory is sorted as `name/` by its file type, not only at the canonical `40000` mode.
+`origin_tree` reads the raw object id from the first line of a commit body, its lowercase-hex `tree` header. `origin_signature(kind, git_origin)` returns a commit body's signature and the body without that header, reading `gpgsig` for SHA-1 and `gpgsig-sha256` for SHA-256 and keeping each line's terminator in the signature. `reef_objects::git::tree_id` recomputes git's id for any Reef tree from its content, writing each entry's mode bytes as they are (a `git_mode` such as `100664` or `040000`, else the canonical spelling); a directory is sorted as `name/` by its file type, not only at the canonical `40000` mode.
