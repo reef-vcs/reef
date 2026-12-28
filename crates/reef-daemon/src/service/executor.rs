@@ -20,6 +20,7 @@ use reef_api::v1::{
     submit_job_request,
 };
 use reef_evidence::Verified;
+use reef_lib::jj::BackendKind;
 use reef_lib::jj::files::{self, TreePresence};
 use reef_lib::jj::revset;
 use tonic::{Request, Response, Status};
@@ -154,6 +155,7 @@ fn job_message(
         spec: Some(v1::JobSpec {
             tree_id: job.tree_id.clone(),
             kinds: job.kinds.clone(),
+            tree_digest: crate::executor::submit::tree_digest_of(job.protocol).to_owned(),
             targets: job.targets.clone(),
             budget: Some(v1::Budget {
                 wall_time: Some(super::convert::proto_duration(ms(job.wall_time_ms))),
@@ -569,9 +571,14 @@ impl ExecutorService for ExecutorHandler {
         };
         let (base_commit_id, base_tree_id) = base.unzip();
         let budget = request.budget.unwrap_or_default();
+        let tree_digest = match target.handle.backend_kind() {
+            BackendKind::Git => "gitTree",
+            BackendKind::Reef => "reefTree",
+        };
         let job = NewJob {
             repo_id: target.repo.id,
             tree_id,
+            tree_digest,
             commit_id,
             change_id,
             base_tree_id,

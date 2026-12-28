@@ -1171,6 +1171,7 @@ async fn timings() {
                 commit_id: &commit,
                 change_id: &change,
                 tree_id: None,
+                backend: reef_lib::jj::BackendKind::Git,
                 kind: "watcher",
                 recorded_at: reef_daemon::model::Timestamp::now(),
             });
@@ -1303,11 +1304,12 @@ fn forge(
     session: &str,
     key: &reef_evidence::SigningKey,
 ) {
-    use reef_evidence::provenance::{Context, Record, context_digest, sign};
+    use reef_evidence::TreeDigest;
+    use reef_evidence::provenance::{CommitDigest, Context, Record, context_digest, sign};
     let record = Record {
-        commit_id: commit.to_owned(),
+        commit: CommitDigest::git(commit).unwrap(),
         change_id: like.change_id.clone(),
-        tree_id: Some(like.tree_id.clone()),
+        tree: Some(TreeDigest::git(&like.tree_id).unwrap()),
         workspace: like.workspace_id.clone(),
         kind: "explicit".into(),
         session: session.to_owned(),
@@ -1332,7 +1334,7 @@ fn forge(
             format: 1,
             commit_id: commit.to_owned(),
             change_id: record.change_id.clone(),
-            tree_id: record.tree_id.clone(),
+            tree_id: record.tree.as_ref().map(|tree| tree.as_str().to_owned()),
             workspace_id: record.workspace.clone(),
             session_id: session.to_owned(),
             sequence: 99,
@@ -1486,15 +1488,12 @@ async fn gc_switches_and_floor() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reef_backend_record_names_reef_commit() {
     TestBackend::Reef.announce();
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(
-        TestBackend::Reef,
-        Preset::Small,
-        |config| {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(TestBackend::Reef, Preset::Small, |config| {
             no_automatic_snapshots(config);
             config.file.history.enabled = false;
-        },
-    )
-    .await;
+        })
+        .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     let client = &daemon.client;
     let ws = create(client, &repo.id, None).await;

@@ -6159,6 +6159,8 @@ pub struct Evidence {
     pub id: String,
     /// The tree the claim is about.
     pub tree_id: String,
+    /// The subject's digest key: `gitTree` or `reefTree`.
+    pub tree_digest: String,
     /// What was checked: `test`, `build`, `lint`, `policy`, or another kind.
     pub kind: String,
     /// `pass`, `fail`, or `error` (no verdict).
@@ -6231,6 +6233,7 @@ impl From<&v1::Evidence> for Evidence {
         Self {
             id: evidence.evidence_id.clone(),
             tree_id: evidence.tree_id.clone(),
+            tree_digest: evidence.tree_digest.clone(),
             kind: evidence.kind.clone(),
             result: name(evidence_result_name(evidence.result)),
             target: text(&evidence.target),
@@ -6979,6 +6982,8 @@ pub struct ProvenanceRecord {
     pub id: String,
     /// The commit the daemon recorded.
     pub commit_id: String,
+    /// The subject's digest key: `gitCommit` or `reefCommit`.
+    pub commit_digest: String,
     /// Its change, in hex.
     pub change_id: String,
     /// Its tree; `null` when conflicted.
@@ -7027,6 +7032,7 @@ impl From<&v1::ProvenanceRecord> for ProvenanceRecord {
         Self {
             id: record.id.clone(),
             commit_id: record.commit_id.clone(),
+            commit_digest: record.commit_digest.clone(),
             change_id: record.change_id.clone(),
             tree_id: text(&record.tree_id),
             workspace_id: record.workspace_id.clone(),
@@ -7121,6 +7127,8 @@ fn job_progress(progress: Option<&v1::JobProgress>) -> Option<Progress> {
 pub struct JobSpec {
     /// The tree to check.
     pub tree_id: String,
+    /// The tree's digest key: `gitTree` or `reefTree`.
+    pub tree_digest: String,
     /// The evidence kinds expected.
     pub kinds: Vec<String>,
     /// The targets; empty for the whole check of each kind.
@@ -7266,6 +7274,7 @@ impl From<&v1::Job> for Job {
             end_reason: name(job_end_reason_name(job.end_reason)),
             spec: JobSpec {
                 tree_id: spec.tree_id,
+                tree_digest: spec.tree_digest,
                 kinds: spec.kinds,
                 targets: spec.targets,
                 wall_time_ms: duration_ms(budget.wall_time.as_ref()),

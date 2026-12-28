@@ -75,12 +75,11 @@ async fn fixture() -> (TestDaemon, SyntheticRepo) {
 }
 
 async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
-    let (daemon, repo) =
-        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
-            no_automatic_snapshots(config);
-            config.file.history.enabled = false;
-        })
-        .await;
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+        no_automatic_snapshots(config);
+        config.file.history.enabled = false;
+    })
+    .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
@@ -1929,7 +1928,7 @@ async fn simulation_remote() {
     );
     // Each evaluation takes one of the daemon's turns: with three held
     // elsewhere it runs, with all four held it waits.
-    let turns = std::sync::Arc::clone(&daemon.handle.state().policy.turns);
+    let turns = Arc::clone(&daemon.handle.state().policy.turns);
     let three = turns.acquire_many(3).await.unwrap();
     let alone = simulated(&reader, simulate(&repo.id, PROPOSED)).await;
     assert_eq!(alone.landings.len(), 8);

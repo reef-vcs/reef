@@ -918,6 +918,7 @@ fn convert(
             let (job, fresh) = jobs.get(&message.evidence_id).cloned().unwrap_or_default();
             evidence.push(input::Evidence {
                 id: message.evidence_id.clone(),
+                digest: message.tree_digest.clone(),
                 kind: message.kind.clone(),
                 result: word(
                     v1::EvidenceResult::try_from(message.result)

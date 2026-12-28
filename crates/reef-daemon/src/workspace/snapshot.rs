@@ -1226,6 +1226,7 @@ impl Pipeline<'_> {
                     workspace_id,
                     kind,
                     &committed,
+                    head.repo.backend_kind(),
                 );
                 // The next job starts from this operation (R1.03). A reload
                 // is not needed: nothing else in the daemon writes, and
@@ -1347,6 +1348,7 @@ fn record_provenance(
     workspace_id: WorkspaceId,
     kind: &str,
     committed: &SnapshotCommit,
+    backend: reef_lib::jj::BackendKind,
 ) {
     let Some(provenance) = provenance else {
         return;
@@ -1361,6 +1363,7 @@ fn record_provenance(
         commit_id: committed.commit_id.as_str(),
         change_id: committed.change_id.as_str(),
         tree_id: committed.tree_id.as_deref(),
+        backend,
         kind,
         recorded_at: Timestamp::from(committed.end_time),
     });

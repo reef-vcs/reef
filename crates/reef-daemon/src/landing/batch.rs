@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use reef_lib::error::ErrorChain;
+use reef_lib::jj::BackendKind;
 use reef_lib::jj::land::{self, LandError, LandPlan, LandTarget, PlannedMember};
 use reef_lib::jj::lifecycle::{LifecycleState, TransitionCause, TransitionRecord};
 use reef_lib::jj::oplog::{self, OpMeta};
@@ -1550,9 +1551,18 @@ pub(crate) fn submit_needs(
             // A behavioral kind with no base reaches `check`'s refusal,
             // which the caller logs (R3.22).
             let base = ask.base.filter(|_| kind == reef_evidence::BEHAVIORAL_DIFF);
+            let tree_digest = match state
+                .repos
+                .get(ask.repo)
+                .map(|handle| handle.backend_kind())
+            {
+                Some(BackendKind::Reef) => "reefTree",
+                _ => "gitTree",
+            };
             let job = NewJob {
                 repo_id: ask.repo,
                 tree_id: ask.tree.to_owned(),
+                tree_digest,
                 commit_id: Some(ask.commit.to_owned()),
                 change_id: Some(ask.change.to_owned()),
                 base_tree_id: base.map(|base| base.tree.clone()),

@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 80;
+pub const API_REVISION: u32 = 81;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -319,6 +319,9 @@ pub const API_DIGESTS: &[&str] = &[
     "7341d363805824a4b6a3611f004a2c3a4081b1dc57631590b5afaec2dc352410",
     // R4.03 PR 7: `Repository.backend` (ADR 0128 decision 12).
     "a967d52ca3da99838db0561261918326c0f6e8367b94614c1c051a9cfa74cb3e",
+    // R4.03 PR 8: `Evidence.tree_digest`, `ProvenanceRecord.commit_digest`
+    // and `JobSpec.tree_digest` (ADR 0128 decision 16); executor protocol 2.
+    "2fa5e1701bcc95a00a75b81d8755d644cf56520fc3fe1917df70b5fee1b4ac7f",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -392,7 +395,7 @@ pub fn methods() -> impl Iterator<Item = &'static str> {
 /// `docs/executor-protocol.md`). Separate from [`API_REVISION`]: it moves
 /// only when an executor speaking the old version would do the wrong thing
 /// with a new job. `ClaimJobResponse.protocol_version` reports it.
-pub const EXECUTOR_PROTOCOL: u32 = 1;
+pub const EXECUTOR_PROTOCOL: u32 = 2;
 
 /// The gRPC request metadata key naming the agent a write is for (R2.03):
 /// visible ASCII, at most [`AGENT_MAX_BYTES`] bytes. Every RPC that records

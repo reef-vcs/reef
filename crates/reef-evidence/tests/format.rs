@@ -478,12 +478,12 @@ fn tree_digest_refuses_a_third_key() {
     let bad = common::signed_with(|s| {
         s["subject"][0]["digest"] = json!({"blake3Tree": "a".repeat(64)});
     });
-    let error = Verified::check(&bad, &common::spki()).unwrap_err();
+    let error = Verified::check(&bad, &spki()).unwrap_err();
     assert_eq!(error.check(), Some("subject"));
     let both = common::signed_with(|s| {
         s["subject"][0]["digest"] = json!({"gitTree": TREE, "reefTree": "a".repeat(64)});
     });
-    let error = Verified::check(&both, &common::spki()).unwrap_err();
+    let error = Verified::check(&both, &spki()).unwrap_err();
     assert_eq!(error.check(), Some("subject"));
 }
 
@@ -493,7 +493,7 @@ fn a_git_tree_reader_refuses_a_reef_tree_statement() {
     let bytes = common::signed_with(|s| {
         s["subject"][0]["digest"] = json!({"reefTree": reef});
     });
-    let verified = Verified::check(&bytes, &common::spki()).unwrap();
+    let verified = Verified::check(&bytes, &spki()).unwrap();
     assert_eq!(verified.index.digest, "reefTree");
     assert_eq!(verified.index.tree_id, reef);
     assert_eq!(
@@ -510,7 +510,7 @@ fn a_git_tree_reader_refuses_a_reef_tree_statement() {
     let git64 = common::signed_with(|s| {
         s["subject"][0]["digest"] = json!({"gitTree": reef});
     });
-    let verified = Verified::check(&git64, &common::spki()).unwrap();
+    let verified = Verified::check(&git64, &spki()).unwrap();
     assert_eq!(verified.index.digest, "gitTree");
     assert_eq!(
         verified.statement.tree_digest(),

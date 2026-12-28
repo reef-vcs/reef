@@ -279,7 +279,7 @@ async fn claim_loop(
                 if response.protocol_version > crate::PROTOCOL_VERSION {
                     tracing::debug!(
                         daemon = response.protocol_version,
-                        "the daemon speaks a newer protocol; this executor speaks 1"
+                        "the daemon speaks a newer protocol; this executor speaks 2"
                     );
                 }
                 if let Some(job) = response.job {

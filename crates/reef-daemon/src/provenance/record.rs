@@ -13,8 +13,10 @@
 
 use std::sync::PoisonError;
 
-use reef_evidence::provenance::{Context, Record, context_digest, sign};
+use reef_evidence::TreeDigest;
+use reef_evidence::provenance::{CommitDigest, Context, Record, context_digest, sign};
 use reef_evidence::session::Actor;
+use reef_lib::jj::BackendKind;
 
 use super::session::{For, IDENTITY_REVOKED, TOKEN_REVOKED};
 use super::{FailAt, Held, Provenance, ProvenanceError, RENEW_BEFORE, audit};
@@ -34,6 +36,10 @@ pub struct Commit<'a> {
     pub change_id: &'a str,
     /// Its tree, unless conflicted.
     pub tree_id: Option<&'a str>,
+    /// The repository's object backend: a Reef-backend repository names
+    /// `reefCommit` and `reefTree`, a git one `gitCommit` and `gitTree`
+    /// (ADR 0128 decision 16).
+    pub backend: BackendKind,
     /// What recorded it: a snapshot kind, or `edit`.
     pub kind: &'a str,
     /// When the operation that wrote it ended. The record says when the
@@ -123,10 +129,25 @@ impl Provenance {
         // The witness time is the signature's: a key issued for this very
         // record has a window that starts after the operation ended.
         let recorded_at = Timestamp(commit.recorded_at.0.max(Timestamp::now().0));
+        let invalid = |error: reef_evidence::Invalid| {
+            ProvenanceError::Task(format!("invalid provenance digest: {error}"))
+        };
+        let commit_digest = match commit.backend {
+            BackendKind::Git => CommitDigest::git(commit.commit_id),
+            BackendKind::Reef => CommitDigest::reef(commit.commit_id),
+        }
+        .map_err(invalid)?;
+        let tree = match (commit.backend, commit.tree_id) {
+            (_, None) => None,
+            (BackendKind::Git, Some(id)) => Some(TreeDigest::git(id)),
+            (BackendKind::Reef, Some(id)) => Some(TreeDigest::reef(id)),
+        }
+        .transpose()
+        .map_err(invalid)?;
         let record = Record {
-            commit_id: commit.commit_id.to_owned(),
+            commit: commit_digest,
             change_id: commit.change_id.to_owned(),
-            tree_id: commit.tree_id.map(str::to_owned),
+            tree,
             workspace: commit.at.workspace_id.as_hex(),
             kind: commit.kind.to_owned(),
             session: session.session_id.clone(),
@@ -162,9 +183,9 @@ impl Provenance {
             id: reef_evidence::sha256_hex(&envelope),
             envelope,
             format: 1,
-            commit_id: record.commit_id.clone(),
+            commit_id: record.commit.as_str().to_owned(),
             change_id: record.change_id.clone(),
-            tree_id: record.tree_id.clone(),
+            tree_id: record.tree.as_ref().map(|tree| tree.as_str().to_owned()),
             workspace_id: record.workspace.clone(),
             session_id: record.session.clone(),
             sequence: session.next_sequence,

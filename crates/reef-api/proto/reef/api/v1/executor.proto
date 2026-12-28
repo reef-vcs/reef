@@ -1,5 +1,6 @@
-// The executor protocol, version 1 (R3.05, ADR 0059; docs/executor-protocol.md).
-// A requester asks for checks on a tree. An executor, a process outside
+// The executor protocol, version 2 on Reef-backend repositories (R3.05,
+// ADR 0059; ADR 0128 decision 16; docs/executor-protocol.md). A requester
+// asks for checks on a tree. An executor, a process outside
 // Reef, claims the job under a lease, runs the checks however it likes, and
 // returns signed evidence (evidence.proto). Reef schedules; the executor
 // executes.
@@ -207,7 +208,7 @@ message Budget {
 // A job's request, as recorded. Lists are sorted and deduplicated.
 message JobSpec {
   // The tree to check: lowercase hex of the repository's object id, the
-  // `gitTree` value evidence about it names.
+  // value `tree_digest` names.
   string tree_id = 1;
   // The evidence kinds expected, 1 to 16: `^[a-z][a-z0-9-]{0,62}$`.
   repeated string kinds = 2;
@@ -237,6 +238,11 @@ message JobSpec {
   string base_tree_id = 9;
   // A commit with `base_tree_id`, for executors that read trees by commit.
   string base_commit_id = 10;
+  // The digest key of `tree_id` (ADR 0128 decision 16): `gitTree` for a
+  // git-backend repository, whose jobs need protocol 1, or `reefTree` for
+  // a Reef-backend repository, whose jobs need protocol 2. Evidence about
+  // the tree names the same key. The key decides, not the id's length.
+  string tree_digest = 11;
 }
 
 // An attempt's progress, as the executor last reported it.

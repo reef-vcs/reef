@@ -261,6 +261,9 @@ impl Advise for ExecutorError {
                 "base" => {
                     "A behavioral-diff object must name the job's base_tree_id as behavior.baseTree; compare against exactly that tree."
                 }
+                "tree_digest" => {
+                    "Evidence about a job's tree must name the job's tree_digest key: gitTree on a git repository, reefTree on a Reef one."
+                }
                 _ => "Send evidence only of the kinds the job requested.",
             })),
             Self::Incomplete { .. } => Some(Advice::hint(

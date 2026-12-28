@@ -35,6 +35,9 @@ pub const SUBJECT_NAME: &str = "tree";
 /// The subject's `DigestSet` key for a git tree id.
 pub const GIT_TREE: &str = "gitTree";
 
+/// The subject's `DigestSet` key for a Reef tree id (ADR 0128 decision 16).
+pub const REEF_TREE: &str = "reefTree";
+
 /// An in-toto Statement v1 carrying Reef's predicate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "evidence.Statement")]
@@ -55,13 +58,28 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// The subject's git tree id: the first subject's `gitTree`, which a
-    /// checked statement has exactly one of.
+    /// The subject's git tree id: the first subject's `gitTree`. A reader
+    /// that knows only `gitTree` reads through this and refuses a `reefTree`
+    /// statement (`None`), so it fails closed (ADR 0128 decision 16).
     pub fn tree_id(&self) -> Option<&str> {
-        self.subject
-            .first()
-            .and_then(|subject| subject.digest.get(GIT_TREE))
-            .map(String::as_str)
+        let subject = self.subject.first()?;
+        if subject.digest.len() != 1 {
+            return None;
+        }
+        subject.digest.get(GIT_TREE).map(String::as_str)
+    }
+
+    /// The subject's tree digest, chosen by its key: `gitTree` or
+    /// `reefTree`, never by the id's length. `None` when the subject is not
+    /// exactly one known digest key or the id is not valid for it.
+    pub fn tree_digest(&self) -> Option<TreeDigest> {
+        let subject = self.subject.first()?;
+        let mut digest = subject.digest.iter();
+        let (key, hex) = digest.next()?;
+        if digest.next().is_some() {
+            return None;
+        }
+        TreeDigest::from_key(key, hex).ok()
     }
 }
 
@@ -245,17 +263,23 @@ pub struct Behavior {
     pub unknown: BTreeMap<String, Value>,
 }
 
-/// A git tree id, the evidence's subject: 40 (SHA-1) or 64 (SHA-256)
-/// lowercase hex digits.
+/// A tree digest, the evidence's subject. The key decides what the id is,
+/// never its length: a git SHA-256 id and a Reef BLAKE3 id are both 64
+/// lowercase hex digits (ADR 0128 decision 16).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TreeDigest(String);
+pub enum TreeDigest {
+    /// A git tree id (`gitTree`): 40 (SHA-1) or 64 (SHA-256) lowercase hex.
+    Git(String),
+    /// A Reef tree id (`reefTree`): 64 lowercase hex, BLAKE3.
+    Reef(String),
+}
 
 impl TreeDigest {
     /// The git tree `hex`; [`Invalid::Subject`] when it is not 40 or 64
     /// lowercase hex digits.
     pub fn git(hex: &str) -> Result<TreeDigest, Invalid> {
         if crate::is_lower_hex(hex, 40) || crate::is_lower_hex(hex, 64) {
-            Ok(TreeDigest(hex.to_owned()))
+            Ok(TreeDigest::Git(hex.to_owned()))
         } else {
             Err(Invalid::Subject(format!(
                 "gitTree {hex:?} is not 40 or 64 lowercase hex digits"
@@ -263,15 +287,49 @@ impl TreeDigest {
         }
     }
 
+    /// A Reef tree id (`reefTree`): 64 lowercase hex digits,
+    /// [`Invalid::Subject`] otherwise.
+    pub fn reef(hex: &str) -> Result<TreeDigest, Invalid> {
+        if crate::is_lower_hex(hex, 64) {
+            Ok(TreeDigest::Reef(hex.to_owned()))
+        } else {
+            Err(Invalid::Subject(format!(
+                "reefTree {hex:?} is not 64 lowercase hex digits"
+            )))
+        }
+    }
+
+    /// The digest `hex` under `key`: `gitTree` or `reefTree`, and no
+    /// third key (ADR 0128 decision 16).
+    pub fn from_key(key: &str, hex: &str) -> Result<TreeDigest, Invalid> {
+        match key {
+            GIT_TREE => TreeDigest::git(hex),
+            REEF_TREE => TreeDigest::reef(hex),
+            other => Err(Invalid::Subject(format!(
+                "the digest key {other:?} is neither {GIT_TREE:?} nor {REEF_TREE:?}"
+            ))),
+        }
+    }
+
+    /// The `DigestSet` key (`gitTree` or `reefTree`).
+    pub fn key(&self) -> &'static str {
+        match self {
+            TreeDigest::Git(_) => GIT_TREE,
+            TreeDigest::Reef(_) => REEF_TREE,
+        }
+    }
+
     /// The id, in lowercase hex.
     pub fn as_str(&self) -> &str {
-        &self.0
+        match self {
+            TreeDigest::Git(id) | TreeDigest::Reef(id) => id,
+        }
     }
 }
 
 impl std::fmt::Display for TreeDigest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -405,7 +463,7 @@ impl Claim {
             subject: vec![ResourceDescriptor {
                 name: Some(SUBJECT_NAME.to_owned()),
                 uri: None,
-                digest: BTreeMap::from([(GIT_TREE.to_owned(), tree.as_str().to_owned())]),
+                digest: BTreeMap::from([(tree.key().to_owned(), tree.as_str().to_owned())]),
                 media_type: None,
                 annotations: None,
             }],

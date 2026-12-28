@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 
 use crate::envelope::{Envelope, decode_base64};
 use crate::keys::{KeyId, PublicKey};
-use crate::statement::{Artifact, GIT_TREE, Outcome, Statement, TreeDigest, parse_time};
+use crate::statement::{Artifact, GIT_TREE, Outcome, REEF_TREE, Statement, TreeDigest, parse_time};
 use crate::{
     Invalid, MAX_ARTIFACTS, MAX_DEPTH, MAX_ENVELOPE_BYTES, MAX_TARGET_BYTES, PAYLOAD_TYPE,
     PREDICATE_TYPE, STATEMENT_TYPE, pae,
@@ -34,8 +34,10 @@ use crate::{
 /// payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
-    /// The subject's git tree id.
+    /// The subject's tree id.
     pub tree_id: String,
+    /// The subject's digest key: `gitTree` or `reefTree`.
+    pub digest: String,
     /// The predicate's `kind`.
     pub kind: String,
     /// Its `result`.
@@ -273,15 +275,26 @@ fn check_subject(subject: Option<&Value>) -> Result<(), Invalid> {
     let Some(Value::Object(digest)) = only.get("digest") else {
         return bad("the subject has no digest object".into());
     };
-    if let Some(other) = digest.keys().find(|key| *key != GIT_TREE) {
+    if let Some(other) = digest
+        .keys()
+        .find(|key| *key != GIT_TREE && *key != REEF_TREE)
+    {
         return bad(format!(
-            "the subject's digest has {other:?}; format 1 has only gitTree"
+            "the subject's digest has {other:?}; it may have only {GIT_TREE:?} or {REEF_TREE:?}"
         ));
     }
-    match digest.get(GIT_TREE) {
-        Some(Value::String(tree)) => TreeDigest::git(tree).map(drop),
-        Some(_) => bad("gitTree is not a string".into()),
-        None => bad("the subject's digest has no gitTree".into()),
+    if digest.len() != 1 {
+        return bad(format!(
+            "the subject's digest has {} keys; evidence is about one tree",
+            digest.len()
+        ));
+    }
+    let Some((key, value)) = digest.iter().next() else {
+        return bad("the subject's digest has no tree id".into());
+    };
+    match value {
+        Value::String(tree) => TreeDigest::from_key(key, tree).map(drop),
+        _ => bad(format!("{key} is not a string")),
     }
 }
 
@@ -612,11 +625,12 @@ pub fn index_of(statement: &Statement) -> Result<Index, Invalid> {
     let time = |field: &str, text: &str| {
         parse_time(text).ok_or_else(|| predicate_error(field, "not an RFC 3339 time"))
     };
+    let digest = statement
+        .tree_digest()
+        .ok_or_else(|| Invalid::Subject("no gitTree or reefTree".into()))?;
     Ok(Index {
-        tree_id: statement
-            .tree_id()
-            .ok_or_else(|| Invalid::Subject("no gitTree".into()))?
-            .to_owned(),
+        tree_id: digest.as_str().to_owned(),
+        digest: digest.key().to_owned(),
         kind: predicate.kind.clone(),
         result: predicate.result,
         target: predicate.target.clone(),

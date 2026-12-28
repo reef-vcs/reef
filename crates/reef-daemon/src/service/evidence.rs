@@ -34,6 +34,7 @@ use reef_api::v1::{
 };
 use reef_evidence::{Envelope, Index, Invalid, Outcome, Statement, Verified};
 use reef_lib::error::{Classify, ErrorKind};
+use reef_lib::jj::BackendKind;
 use reef_lib::jj::files::{self, TreePresence};
 use reef_lib::jj::revset;
 use tonic::{Request, Response, Status};
@@ -333,6 +334,7 @@ pub(crate) fn evidence_rows(
         id: verified.id.clone(),
         envelope: verified.canonical.clone(),
         format: reef_evidence::FORMAT,
+        digest: index.digest.clone(),
         tree_id: index.tree_id.clone(),
         kind: index.kind.clone(),
         result: index.result.as_str().to_owned(),
@@ -490,9 +492,10 @@ fn evidence_message(
     let predicate_type = statement
         .map(|statement| statement.predicate_type)
         .unwrap_or_default();
-    let (tree_id, kind, result, target, started_at, finished_at) = match &index {
+    let (tree_id, tree_digest, kind, result, target, started_at, finished_at) = match &index {
         Some(index) => (
             index.tree_id.clone(),
+            index.digest.clone(),
             index.kind.clone(),
             result_message(index.result.as_str()),
             index.target.clone(),
@@ -501,6 +504,7 @@ fn evidence_message(
         ),
         None => (
             row.tree_id.clone(),
+            row.digest.clone(),
             row.kind.clone(),
             result_message(&row.result),
             row.target.clone(),
@@ -512,6 +516,7 @@ fn evidence_message(
     let message = v1::Evidence {
         evidence_id: row.id.clone(),
         tree_id,
+        tree_digest,
         kind,
         result: result.into(),
         target: target.unwrap_or_default(),
@@ -550,6 +555,7 @@ fn evidence_message(
 /// Whether the row's index columns are what the verified payload says.
 fn columns_match(index: &Index, row: &EvidenceRow) -> bool {
     index.tree_id == row.tree_id
+        && index.digest == row.digest
         && index.kind == row.kind
         && index.result.as_str() == row.result
         && index.target == row.target
@@ -940,6 +946,20 @@ impl EvidenceService for EvidenceHandler {
             .await
             .map_err(|error| task(&error))?
             .map_err(|invalid| status(EvidenceError::from(invalid)))?;
+        // The key decides, not the length: a git-backend repository reads
+        // only gitTree statements and a Reef-backend one only reefTree
+        // statements, so a mislabeled tree id is refused (ADR 0128
+        // decision 16).
+        let expected = match target.handle.backend_kind() {
+            BackendKind::Git => reef_evidence::statement::GIT_TREE,
+            BackendKind::Reef => reef_evidence::statement::REEF_TREE,
+        };
+        if verified.index.digest != expected {
+            return Err(status(EvidenceError::TreeNotFound {
+                tree_id: verified.index.tree_id.clone(),
+                not_a_tree: false,
+            }));
+        }
         let link = link_of(state, &target, verified.index.tree_id.clone(), revision).await?;
         let presence = presence_key(
             state,

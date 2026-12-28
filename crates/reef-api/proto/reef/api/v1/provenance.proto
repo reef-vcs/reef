@@ -7,8 +7,10 @@
 // (R3.07).
 //
 // A record is an in-toto Statement v1 with predicate type
-// `urn:reef-vcs:provenance:v1` about one git commit (`gitCommit`), in the
-// same DSSE envelope as evidence (evidence.proto). Records are found by
+// `urn:reef-vcs:provenance:v1` about one commit (`gitCommit` or
+// `reefCommit`, ADR 0128 decision 16), in the same DSSE envelope as
+// evidence (evidence.proto). The key decides the id's algorithm, never its
+// length. Records are found by
 // change: a describe, rebase or squash writes a new commit with no record
 // of its own, so "who produced this change" is every record of its change
 // id. Nothing is written into the commit, so a git push carries none.
@@ -193,6 +195,11 @@ message ProvenanceRecord {
   KeyIdentity identity = 14;
   // The canonical envelope; set by GetProvenance only.
   bytes envelope = 15;
+  // The subject's digest key (ADR 0128 decision 16): `gitCommit` for a git
+  // commit id or `reefCommit` for a Reef BLAKE3 commit id. New rows on a
+  // Reef-backend repository name `reefCommit`; existing git rows keep
+  // `gitCommit`. The key decides, not the id's length.
+  string commit_digest = 16;
 }
 
 // DeclareProvenance's request.

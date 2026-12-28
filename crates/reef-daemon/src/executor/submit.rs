@@ -38,6 +38,33 @@ pub const MIN_QUEUE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The longest queue timeout a request may ask for.
 pub const MAX_QUEUE_TIMEOUT: Duration = Duration::from_hours(7 * 24);
 
+/// The executor protocol a job on a Reef-backend repository needs (ADR
+/// 0128 decision 16): its evidence names `reefTree`.
+pub const REEF_PROTOCOL: u32 = 2;
+
+/// The digest key jobs and evidence use for a repository's object backend:
+/// `gitTree` on a git backend, `reefTree` on a Reef one.
+pub fn tree_digest_of(protocol: u32) -> &'static str {
+    if protocol >= REEF_PROTOCOL {
+        "reefTree"
+    } else {
+        "gitTree"
+    }
+}
+
+/// The protocol version a job with this digest key needs: 1 for `gitTree`,
+/// 2 for `reefTree`; git jobs are unchanged by protocol 2.
+fn protocol_of(tree_digest: &str) -> Result<u32, ExecutorError> {
+    match tree_digest {
+        "gitTree" => Ok(1),
+        "reefTree" => Ok(REEF_PROTOCOL),
+        other => Err(invalid(
+            "tree_id",
+            format!("unknown tree digest key {other:?}"),
+        )),
+    }
+}
+
 /// A job request, its tree resolved and checked.
 #[derive(Clone, Debug)]
 pub struct NewJob {
@@ -45,6 +72,9 @@ pub struct NewJob {
     pub repo_id: RepoId,
     /// The tree, checked present.
     pub tree_id: String,
+    /// The tree's digest key: `gitTree` or `reefTree`, from the repository's
+    /// object backend.
+    pub tree_digest: &'static str,
     /// A commit with that tree, when submitted by revision.
     pub commit_id: Option<String>,
     /// The change, when submitted by revision.
@@ -208,7 +238,7 @@ pub fn check(
             return Err(invalid("base", "a base tree needs a commit with it"));
         }
         (true, Some(tree), Some(_)) => {
-            if let Err(error) = reef_evidence::TreeDigest::git(tree) {
+            if let Err(error) = reef_evidence::TreeDigest::from_key(job.tree_digest, tree) {
                 return Err(invalid("base", error.to_string()));
             }
         }
@@ -307,6 +337,7 @@ impl Executor {
             SpecLimits::from(&self.settings),
             self.settings.queue_timeout,
         )?;
+        let protocol = protocol_of(job.tree_digest)?;
         let digest = spec_digest(&job.tree_id, &spec);
         let now = self.now();
         let limit = self.settings.max_open_jobs;
@@ -340,7 +371,7 @@ impl Executor {
                 let row = JobRow {
                     repo_id: job.repo_id,
                     id: format!("job_{:016x}", rand::rng().random::<u64>()),
-                    protocol: reef_api::EXECUTOR_PROTOCOL,
+                    protocol,
                     tree_id: job.tree_id.clone(),
                     commit_id: job.commit_id.clone(),
                     change_id: job.change_id.clone(),
@@ -399,6 +430,7 @@ mod tests {
         NewJob {
             repo_id: "00000000000000aa".parse().unwrap(),
             tree_id: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(),
+            tree_digest: "gitTree",
             commit_id: None,
             change_id: None,
             base_tree_id: None,

@@ -511,6 +511,9 @@ pub struct File {
 pub struct Evidence {
     /// The evidence id.
     pub id: String,
+    /// The subject's digest key: `gitTree` for a git tree id, `reefTree`
+    /// for a Reef BLAKE3 tree id (ADR 0128 decision 16).
+    pub digest: String,
     /// What was checked: `test`, `build`, `lint`, `signoff`, ...
     pub kind: String,
     /// `pass`, `fail` or `error` (no verdict).

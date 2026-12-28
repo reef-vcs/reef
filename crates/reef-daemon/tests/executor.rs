@@ -56,13 +56,12 @@ async fn fixture() -> (TestDaemon, SyntheticRepo) {
 }
 
 async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
-    let (daemon, repo) =
-        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
-            no_automatic_snapshots(config);
-            config.file.history.enabled = false;
-            config.file.gc.undo_window = Duration::ZERO;
-        })
-        .await;
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+        no_automatic_snapshots(config);
+        config.file.history.enabled = false;
+        config.file.gc.undo_window = Duration::ZERO;
+    })
+    .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
@@ -110,7 +109,7 @@ async fn bookmark(repo: &SyntheticRepo, name: &str, commit: &str) {
         let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
         let mut tx = repo.start_transaction();
         tx.repo_mut().set_local_bookmark_target(
-            RefName::new(name),
+            RefName::new(&name),
             RefTarget::normal(CommitId::try_from_hex(&commit).unwrap()),
         );
         pollster::block_on(tx.commit("bookmark set")).unwrap();
@@ -1517,7 +1516,7 @@ async fn ci_identity(client: &Client, name: &str) {
 
 /// A log sink for the secrets test.
 #[derive(Clone, Default)]
-struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Sink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2187,7 +2186,9 @@ checks = "proposal"
         client,
         SubmitJobRequest {
             repo: repo.id.clone(),
-            source: Some(submit_job_request::Source::Revision(change.commit_id.clone())),
+            source: Some(submit_job_request::Source::Revision(
+                change.commit_id.clone(),
+            )),
             kinds: vec!["test".to_owned()],
             ..SubmitJobRequest::default()
         },
@@ -2253,11 +2254,7 @@ checks = "proposal"
         .await
         .unwrap();
     let landing = response.landing.unwrap();
-    assert_eq!(
-        landing.outcome(),
-        LandingOutcome::Landed,
-        "{landing:#?}"
-    );
+    assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
     daemon.stop().await;
 }
 

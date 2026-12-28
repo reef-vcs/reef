@@ -76,12 +76,11 @@ message = "touches nothing the destination changed"
 /// The landing suite runs on both object backends (R4.03 PR 8): evidence on
 /// a Reef-backend repository names `reefTree`, never a mislabeled gitTree.
 async fn fixture_on(backend: TestBackend) -> (TestDaemon, SyntheticRepo) {
-    let (daemon, repo) =
-        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
-            no_automatic_snapshots(config);
-            config.file.history.enabled = false;
-        })
-        .await;
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+        no_automatic_snapshots(config);
+        config.file.history.enabled = false;
+    })
+    .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
@@ -292,130 +291,130 @@ async fn setup(daemon: &TestDaemon, repo: &SyntheticRepo, policy: &str) -> Setup
 async fn lands_with_trusted_evidence() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let key = trusted_key(client).await;
-    let evidence = add(client, &repo.id, &change.tree_id, &key, backend).await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let key = trusted_key(client).await;
+        let evidence = add(client, &repo.id, &change.tree_id, &key, backend).await;
 
-    let response = landed(client, land(&repo.id, &change.commit_id)).await;
-    let landing = response.landing.clone().unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    assert_eq!(landing.destination, "main");
-    assert_eq!(landing.destination_before, main.commit_id);
-    let first = &landing.changes[0];
-    assert!(!first.rebased, "a fast-forward");
-    assert_eq!(first.landed_commit_id, change.commit_id);
-    assert_eq!(landing.destination_after, change.commit_id);
-    assert_eq!(
-        first.pinned_evidence_ids,
-        std::slice::from_ref(&evidence.evidence_id)
-    );
-    let evaluation = first.evaluation.as_ref().unwrap();
-    assert_eq!(evaluation.decision(), PolicyDecision::Allow);
-    assert_eq!(
-        evaluation.source.as_ref().unwrap().commit_id,
-        main.commit_id
-    );
-    assert_eq!(head_of(client, &repo.id, "main").await, change.commit_id);
+        let response = landed(client, land(&repo.id, &change.commit_id)).await;
+        let landing = response.landing.clone().unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        assert_eq!(landing.destination, "main");
+        assert_eq!(landing.destination_before, main.commit_id);
+        let first = &landing.changes[0];
+        assert!(!first.rebased, "a fast-forward");
+        assert_eq!(first.landed_commit_id, change.commit_id);
+        assert_eq!(landing.destination_after, change.commit_id);
+        assert_eq!(
+            first.pinned_evidence_ids,
+            std::slice::from_ref(&evidence.evidence_id)
+        );
+        let evaluation = first.evaluation.as_ref().unwrap();
+        assert_eq!(evaluation.decision(), PolicyDecision::Allow);
+        assert_eq!(
+            evaluation.source.as_ref().unwrap().commit_id,
+            main.commit_id
+        );
+        assert_eq!(head_of(client, &repo.id, "main").await, change.commit_id);
 
-    // The enqueue and the land, as transitions with cause LANDING; the land
-    // in the operation that moved main.
-    let enqueue = response.enqueue.unwrap();
-    assert_eq!(enqueue.kind(), OperationKind::Transition);
-    let operation = response.operation.unwrap();
-    assert_eq!(operation.kind(), OperationKind::Land);
-    assert_eq!(operation.landing_id, landing.id);
-    assert_eq!(operation.transitions.len(), 1);
-    assert_eq!(operation.transitions[0].to(), State::Landed);
-    assert_eq!(operation.transitions[0].commit_id, change.commit_id);
-    let transitions = client
-        .list_transitions(
-            ListTransitionsRequest {
-                repo: repo.id.clone(),
-                changes: vec![change.change_id.clone()],
-                ..ListTransitionsRequest::default()
-            },
-            0,
-        )
-        .await
-        .unwrap()
-        .items;
-    let causes: Vec<(State, TransitionCause)> = transitions
-        .iter()
-        .map(|transition| (transition.to(), transition.cause()))
-        .collect();
-    assert_eq!(
-        causes,
-        [
-            (State::Landed, TransitionCause::Landing),
-            (State::Queued, TransitionCause::Landing),
-            (State::Proposed, TransitionCause::Request),
-        ]
-    );
-    let after = change_at(client, &repo.id, &change.commit_id).await;
-    assert_eq!(after.lifecycle.unwrap().state(), State::Landed);
-
-    // Read back, with the policy bytes.
-    let got = client
-        .get_landing(GetLandingRequest {
-            repo: repo.id.clone(),
-            change: change.change_id.clone(),
-            include_policy: true,
-            ..GetLandingRequest::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(got.landing.unwrap().id, landing.id);
-    assert_eq!(got.policy, POLICY);
-    let listed = client
-        .list_landings(
-            ListLandingsRequest {
-                repo: repo.id.clone(),
-                outcomes: vec![Outcome::Landed.into()],
-                ..ListLandingsRequest::default()
-            },
-            0,
-        )
-        .await
-        .unwrap()
-        .items;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(
-        listed[0].changes[0]
-            .evaluation
-            .as_ref()
+        // The enqueue and the land, as transitions with cause LANDING; the land
+        // in the operation that moved main.
+        let enqueue = response.enqueue.unwrap();
+        assert_eq!(enqueue.kind(), OperationKind::Transition);
+        let operation = response.operation.unwrap();
+        assert_eq!(operation.kind(), OperationKind::Land);
+        assert_eq!(operation.landing_id, landing.id);
+        assert_eq!(operation.transitions.len(), 1);
+        assert_eq!(operation.transitions[0].to(), State::Landed);
+        assert_eq!(operation.transitions[0].commit_id, change.commit_id);
+        let transitions = client
+            .list_transitions(
+                ListTransitionsRequest {
+                    repo: repo.id.clone(),
+                    changes: vec![change.change_id.clone()],
+                    ..ListTransitionsRequest::default()
+                },
+                0,
+            )
+            .await
             .unwrap()
-            .rules
-            .len(),
-        0,
-        "a listing leaves the rules out"
-    );
+            .items;
+        let causes: Vec<(State, TransitionCause)> = transitions
+            .iter()
+            .map(|transition| (transition.to(), transition.cause()))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                (State::Landed, TransitionCause::Landing),
+                (State::Queued, TransitionCause::Landing),
+                (State::Proposed, TransitionCause::Request),
+            ]
+        );
+        let after = change_at(client, &repo.id, &change.commit_id).await;
+        assert_eq!(after.lifecycle.unwrap().state(), State::Landed);
 
-    // Landing it again: it is landed.
-    let again = client
-        .land_change(land(&repo.id, &change.commit_id))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&again),
-        (Code::FailedPrecondition, "NOT_PROPOSED".to_owned())
-    );
-
-    // Undo refuses the enqueue and the land.
-    for op in [enqueue.id, operation.id] {
-        let error = client
-            .undo_operation(UndoOperationRequest {
+        // Read back, with the policy bytes.
+        let got = client
+            .get_landing(GetLandingRequest {
                 repo: repo.id.clone(),
-                operation_id: op,
-                ..UndoOperationRequest::default()
+                change: change.change_id.clone(),
+                include_policy: true,
+                ..GetLandingRequest::default()
             })
             .await
+            .unwrap();
+        assert_eq!(got.landing.unwrap().id, landing.id);
+        assert_eq!(got.policy, POLICY);
+        let listed = client
+            .list_landings(
+                ListLandingsRequest {
+                    repo: repo.id.clone(),
+                    outcomes: vec![Outcome::Landed.into()],
+                    ..ListLandingsRequest::default()
+                },
+                0,
+            )
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].changes[0]
+                .evaluation
+                .as_ref()
+                .unwrap()
+                .rules
+                .len(),
+            0,
+            "a listing leaves the rules out"
+        );
+
+        // Landing it again: it is landed.
+        let again = client
+            .land_change(land(&repo.id, &change.commit_id))
+            .await
             .unwrap_err();
-        assert_eq!(reason(&error).1, "OPERATION_NOT_UNDOABLE", "{error:?}");
-    }
-    daemon.stop().await;
+        assert_eq!(
+            reason(&again),
+            (Code::FailedPrecondition, "NOT_PROPOSED".to_owned())
+        );
+
+        // Undo refuses the enqueue and the land.
+        for op in [enqueue.id, operation.id] {
+            let error = client
+                .undo_operation(UndoOperationRequest {
+                    repo: repo.id.clone(),
+                    operation_id: op,
+                    ..UndoOperationRequest::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(reason(&error).1, "OPERATION_NOT_UNDOABLE", "{error:?}");
+        }
+        daemon.stop().await;
     }
 }
 
@@ -424,59 +423,59 @@ async fn lands_with_trusted_evidence() {
 async fn refuses_untrusted_evidence() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let agent = client
-        .issue_session_key("", Actor::Agent, None, "")
-        .await
-        .unwrap()
-        .signing_key;
-    let bare = SigningKey::from_seed(&[9; 32]).unwrap();
-    let from_agent = add(client, &repo.id, &change.tree_id, &agent, backend).await;
-    let unbound = add(client, &repo.id, &change.tree_id, &bare, backend).await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let agent = client
+            .issue_session_key("", Actor::Agent, None, "")
+            .await
+            .unwrap()
+            .signing_key;
+        let bare = SigningKey::from_seed(&[9; 32]).unwrap();
+        let from_agent = add(client, &repo.id, &change.tree_id, &agent, backend).await;
+        let unbound = add(client, &repo.id, &change.tree_id, &bare, backend).await;
 
-    let blocked = landed(client, land(&repo.id, &change.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(blocked.outcome(), Outcome::Blocked);
-    assert_eq!(blocked.reason(), Reason::Policy);
-    let evaluation = blocked.changes[0].evaluation.as_ref().unwrap();
-    assert_eq!(evaluation.decision(), PolicyDecision::Block);
-    let tests = evaluation
-        .rules
-        .iter()
-        .find(|rule| rule.name == "tests")
-        .unwrap();
-    let rejected: Vec<(&str, &str)> = tests.missing[0]
-        .rejected
-        .iter()
-        .map(|r| (r.evidence_id.as_str(), r.why.as_str()))
-        .collect();
-    assert!(
-        rejected.contains(&(from_agent.evidence_id.as_str(), "untrusted")),
-        "{rejected:?}"
-    );
-    assert!(
-        rejected.contains(&(unbound.evidence_id.as_str(), "key_unbound")),
-        "{rejected:?}"
-    );
-    assert_eq!(tests.missing[0].rejected_total, 2);
-    // Nothing queued, nothing moved, the change still proposed.
-    assert_eq!(head_of(client, &repo.id, "main").await, main.commit_id);
-    let still = change_at(client, &repo.id, &change.commit_id).await;
-    assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
+        let blocked = landed(client, land(&repo.id, &change.commit_id))
+            .await
+            .landing
+            .unwrap();
+        assert_eq!(blocked.outcome(), Outcome::Blocked);
+        assert_eq!(blocked.reason(), Reason::Policy);
+        let evaluation = blocked.changes[0].evaluation.as_ref().unwrap();
+        assert_eq!(evaluation.decision(), PolicyDecision::Block);
+        let tests = evaluation
+            .rules
+            .iter()
+            .find(|rule| rule.name == "tests")
+            .unwrap();
+        let rejected: Vec<(&str, &str)> = tests.missing[0]
+            .rejected
+            .iter()
+            .map(|r| (r.evidence_id.as_str(), r.why.as_str()))
+            .collect();
+        assert!(
+            rejected.contains(&(from_agent.evidence_id.as_str(), "untrusted")),
+            "{rejected:?}"
+        );
+        assert!(
+            rejected.contains(&(unbound.evidence_id.as_str(), "key_unbound")),
+            "{rejected:?}"
+        );
+        assert_eq!(tests.missing[0].rejected_total, 2);
+        // Nothing queued, nothing moved, the change still proposed.
+        assert_eq!(head_of(client, &repo.id, "main").await, main.commit_id);
+        let still = change_at(client, &repo.id, &change.commit_id).await;
+        assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
 
-    // A retry with nothing new counts on the same row.
-    let retried = landed(client, land(&repo.id, &change.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(retried.id, blocked.id);
-    assert_eq!(retried.attempts, 2);
-    daemon.stop().await;
+        // A retry with nothing new counts on the same row.
+        let retried = landed(client, land(&repo.id, &change.commit_id))
+            .await
+            .landing
+            .unwrap();
+        assert_eq!(retried.id, blocked.id);
+        assert_eq!(retried.attempts, 2);
+        daemon.stop().await;
     }
 }
 
@@ -485,30 +484,30 @@ async fn refuses_untrusted_evidence() {
 async fn no_policy_lands_nothing() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let main = commit_on(client, &repo.id, "root()", &[("README.md", "base\n")]).await;
-    bookmark(&repo, "main", Some(&main.commit_id)).await;
-    // The change brings its own permissive policy: it does not judge
-    // itself.
-    let change = commit_on(
-        client,
-        &repo.id,
-        &main.commit_id,
-        &[("reef-policy.toml", OPEN)],
-    )
-    .await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let blocked = landed(client, land(&repo.id, &change.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(blocked.outcome(), Outcome::Blocked);
-    assert_eq!(
-        blocked.changes[0].evaluation.as_ref().unwrap().decision(),
-        PolicyDecision::NoPolicy
-    );
-    daemon.stop().await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let main = commit_on(client, &repo.id, "root()", &[("README.md", "base\n")]).await;
+        bookmark(&repo, "main", Some(&main.commit_id)).await;
+        // The change brings its own permissive policy: it does not judge
+        // itself.
+        let change = commit_on(
+            client,
+            &repo.id,
+            &main.commit_id,
+            &[("reef-policy.toml", OPEN)],
+        )
+        .await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let blocked = landed(client, land(&repo.id, &change.commit_id))
+            .await
+            .landing
+            .unwrap();
+        assert_eq!(blocked.outcome(), Outcome::Blocked);
+        assert_eq!(
+            blocked.changes[0].evaluation.as_ref().unwrap().decision(),
+            PolicyDecision::NoPolicy
+        );
+        daemon.stop().await;
     }
 }
 
@@ -517,83 +516,83 @@ async fn no_policy_lands_nothing() {
 async fn rebases_when_destination_moved() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    // main moves on with a disjoint change.
-    let moved = commit_on(client, &repo.id, &main.commit_id, &[("b.txt", "b\n")]).await;
-    bookmark(&repo, "main", Some(&moved.commit_id)).await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        // main moves on with a disjoint change.
+        let moved = commit_on(client, &repo.id, &main.commit_id, &[("b.txt", "b\n")]).await;
+        bookmark(&repo, "main", Some(&moved.commit_id)).await;
 
-    let landing = landed(client, land(&repo.id, &change.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    let first = &landing.changes[0];
-    assert!(first.rebased);
-    assert_eq!(first.overlap_total, 0);
-    assert_ne!(first.landed_commit_id, change.commit_id);
-    let landed_change = change_at(client, &repo.id, "main").await;
-    assert_eq!(landed_change.change_id, change.change_id, "same change");
-    assert_eq!(
-        landed_change.parent_commit_ids,
-        std::slice::from_ref(&moved.commit_id)
-    );
+        let landing = landed(client, land(&repo.id, &change.commit_id))
+            .await
+            .landing
+            .unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        let first = &landing.changes[0];
+        assert!(first.rebased);
+        assert_eq!(first.overlap_total, 0);
+        assert_ne!(first.landed_commit_id, change.commit_id);
+        let landed_change = change_at(client, &repo.id, "main").await;
+        assert_eq!(landed_change.change_id, change.change_id, "same change");
+        assert_eq!(
+            landed_change.parent_commit_ids,
+            std::slice::from_ref(&moved.commit_id)
+        );
 
-    // An overlapping clean rebase is blocked by the policy's rule.
-    let shared = commit_on(
-        client,
-        &repo.id,
-        &landed_change.commit_id,
-        &[("c.txt", "one\ntwo\nthree\n")],
-    )
-    .await;
-    bookmark(&repo, "main", Some(&shared.commit_id)).await;
-    let ours = commit_on(
-        client,
-        &repo.id,
-        &shared.commit_id,
-        &[("c.txt", "ONE\ntwo\nthree\n")],
-    )
-    .await;
-    let theirs = commit_on(
-        client,
-        &repo.id,
-        &shared.commit_id,
-        &[("c.txt", "one\ntwo\nTHREE\n")],
-    )
-    .await;
-    bookmark(&repo, "main", Some(&theirs.commit_id)).await;
-    propose(client, &repo.id, &ours.commit_id, "").await;
-    let overlap = landed(client, land(&repo.id, &ours.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(overlap.outcome(), Outcome::Blocked);
-    assert_eq!(overlap.reason(), Reason::Policy);
-    assert_eq!(overlap.changes[0].overlap, ["c.txt"]);
+        // An overlapping clean rebase is blocked by the policy's rule.
+        let shared = commit_on(
+            client,
+            &repo.id,
+            &landed_change.commit_id,
+            &[("c.txt", "one\ntwo\nthree\n")],
+        )
+        .await;
+        bookmark(&repo, "main", Some(&shared.commit_id)).await;
+        let ours = commit_on(
+            client,
+            &repo.id,
+            &shared.commit_id,
+            &[("c.txt", "ONE\ntwo\nthree\n")],
+        )
+        .await;
+        let theirs = commit_on(
+            client,
+            &repo.id,
+            &shared.commit_id,
+            &[("c.txt", "one\ntwo\nTHREE\n")],
+        )
+        .await;
+        bookmark(&repo, "main", Some(&theirs.commit_id)).await;
+        propose(client, &repo.id, &ours.commit_id, "").await;
+        let overlap = landed(client, land(&repo.id, &ours.commit_id))
+            .await
+            .landing
+            .unwrap();
+        assert_eq!(overlap.outcome(), Outcome::Blocked);
+        assert_eq!(overlap.reason(), Reason::Policy);
+        assert_eq!(overlap.changes[0].overlap, ["c.txt"]);
 
-    // A conflicting rebase is refused with its paths, and writes nothing.
-    let clash = commit_on(
-        client,
-        &repo.id,
-        &shared.commit_id,
-        &[("c.txt", "one\nTWO?\nTHREE!\n")],
-    )
-    .await;
-    propose(client, &repo.id, &clash.commit_id, "").await;
-    let conflicted = landed(client, land(&repo.id, &clash.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(conflicted.outcome(), Outcome::Blocked);
-    assert_eq!(conflicted.reason(), Reason::Conflicted);
-    assert_eq!(conflicted.changes[0].conflicts, ["c.txt"]);
-    assert_eq!(head_of(client, &repo.id, "main").await, theirs.commit_id);
-    let untouched = change_at(client, &repo.id, &clash.commit_id).await;
-    assert!(!untouched.conflict);
-    daemon.stop().await;
+        // A conflicting rebase is refused with its paths, and writes nothing.
+        let clash = commit_on(
+            client,
+            &repo.id,
+            &shared.commit_id,
+            &[("c.txt", "one\nTWO?\nTHREE!\n")],
+        )
+        .await;
+        propose(client, &repo.id, &clash.commit_id, "").await;
+        let conflicted = landed(client, land(&repo.id, &clash.commit_id))
+            .await
+            .landing
+            .unwrap();
+        assert_eq!(conflicted.outcome(), Outcome::Blocked);
+        assert_eq!(conflicted.reason(), Reason::Conflicted);
+        assert_eq!(conflicted.changes[0].conflicts, ["c.txt"]);
+        assert_eq!(head_of(client, &repo.id, "main").await, theirs.commit_id);
+        let untouched = change_at(client, &repo.id, &clash.commit_id).await;
+        assert!(!untouched.conflict);
+        daemon.stop().await;
     }
 }
 
@@ -602,84 +601,84 @@ async fn rebases_when_destination_moved() {
 async fn gate_refusals() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
 
-    // A draft is not proposed.
-    let draft = client
-        .land_change(land(&repo.id, &change.commit_id))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&draft),
-        (Code::FailedPrecondition, "NOT_PROPOSED".to_owned())
-    );
+        // A draft is not proposed.
+        let draft = client
+            .land_change(land(&repo.id, &change.commit_id))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&draft),
+            (Code::FailedPrecondition, "NOT_PROPOSED".to_owned())
+        );
 
-    // A change on an unproposed parent lands with its stack (R3.10), so the
-    // parent must be proposed: the error names it.
-    let child = commit_on(client, &repo.id, &change.commit_id, &[("d.txt", "d\n")]).await;
-    propose(client, &repo.id, &child.commit_id, "").await;
-    let unproposed = client
-        .land_change(land(&repo.id, &child.commit_id))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&unproposed),
-        (Code::FailedPrecondition, "NOT_PROPOSED".to_owned())
-    );
-    let ClientError::Rpc { metadata, .. } = &unproposed else {
-        panic!("{unproposed:?}");
-    };
-    assert_eq!(
-        metadata.get("change_id").map(String::as_str),
-        Some(change.change_id.as_str())
-    );
+        // A change on an unproposed parent lands with its stack (R3.10), so the
+        // parent must be proposed: the error names it.
+        let child = commit_on(client, &repo.id, &change.commit_id, &[("d.txt", "d\n")]).await;
+        propose(client, &repo.id, &child.commit_id, "").await;
+        let unproposed = client
+            .land_change(land(&repo.id, &child.commit_id))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&unproposed),
+            (Code::FailedPrecondition, "NOT_PROPOSED".to_owned())
+        );
+        let ClientError::Rpc { metadata, .. } = &unproposed else {
+            panic!("{unproposed:?}");
+        };
+        assert_eq!(
+            metadata.get("change_id").map(String::as_str),
+            Some(change.change_id.as_str())
+        );
 
-    // A proposal for a bookmark that is gone.
-    bookmark(&repo, "feature", Some(&main.commit_id)).await;
-    let other = commit_on(client, &repo.id, &main.commit_id, &[("e.txt", "e\n")]).await;
-    propose(client, &repo.id, &other.commit_id, "feature").await;
-    bookmark(&repo, "feature", None).await;
-    let gone = client
-        .land_change(land(&repo.id, &other.commit_id))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&gone),
-        (Code::FailedPrecondition, "DESTINATION_NOT_FOUND".to_owned())
-    );
+        // A proposal for a bookmark that is gone.
+        bookmark(&repo, "feature", Some(&main.commit_id)).await;
+        let other = commit_on(client, &repo.id, &main.commit_id, &[("e.txt", "e\n")]).await;
+        propose(client, &repo.id, &other.commit_id, "feature").await;
+        bookmark(&repo, "feature", None).await;
+        let gone = client
+            .land_change(land(&repo.id, &other.commit_id))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&gone),
+            (Code::FailedPrecondition, "DESTINATION_NOT_FOUND".to_owned())
+        );
 
-    // A change already on its (non-trunk) destination is refused, not
-    // rebased onto itself.
-    bookmark(&repo, "release", Some(&main.commit_id)).await;
-    let released = commit_on(client, &repo.id, &main.commit_id, &[("r.txt", "r\n")]).await;
-    propose(client, &repo.id, &released.commit_id, "release").await;
-    bookmark(&repo, "release", Some(&released.commit_id)).await;
-    let already = landed(client, land(&repo.id, &released.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(already.outcome(), Outcome::Blocked, "{already:#?}");
-    assert_eq!(already.reason(), Reason::Destination);
-    assert_eq!(
-        head_of(client, &repo.id, "release").await,
-        released.commit_id
-    );
+        // A change already on its (non-trunk) destination is refused, not
+        // rebased onto itself.
+        bookmark(&repo, "release", Some(&main.commit_id)).await;
+        let released = commit_on(client, &repo.id, &main.commit_id, &[("r.txt", "r\n")]).await;
+        propose(client, &repo.id, &released.commit_id, "release").await;
+        bookmark(&repo, "release", Some(&released.commit_id)).await;
+        let already = landed(client, land(&repo.id, &released.commit_id))
+            .await
+            .landing
+            .unwrap();
+        assert_eq!(already.outcome(), Outcome::Blocked, "{already:#?}");
+        assert_eq!(already.reason(), Reason::Destination);
+        assert_eq!(
+            head_of(client, &repo.id, "release").await,
+            released.commit_id
+        );
 
-    // A wait over ten minutes.
-    let long = client
-        .land_change(LandChangeRequest {
-            wait_ms: 600_001,
-            ..land(&repo.id, &change.commit_id)
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&long),
-        (Code::InvalidArgument, "INVALID_WAIT".to_owned())
-    );
-    daemon.stop().await;
+        // A wait over ten minutes.
+        let long = client
+            .land_change(LandChangeRequest {
+                wait_ms: 600_001,
+                ..land(&repo.id, &change.commit_id)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&long),
+            (Code::InvalidArgument, "INVALID_WAIT".to_owned())
+        );
+        daemon.stop().await;
     }
 }
 
@@ -689,91 +688,91 @@ async fn gate_refusals() {
 async fn workspace_on_landed_commit() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, .. } = setup(&daemon, &repo, OPEN).await;
-    let ws = client
-        .create_workspace(CreateWorkspaceRequest {
-            repo: repo.id.clone(),
-            owner: OWNER.to_owned(),
-            start: Some(v1::create_workspace_request::Start::NewOn(
-                main.commit_id.clone(),
-            )),
-            ..CreateWorkspaceRequest::default()
-        })
-        .await
-        .unwrap()
-        .workspace
-        .unwrap();
-    std::fs::write(Path::new(&ws.path).join("w.txt"), "w\n").unwrap();
-    client
-        .transition_change(TransitionChangeRequest {
-            repo: repo.id.clone(),
-            workspace: ws.id.clone(),
-            revision: "@".to_owned(),
-            to: State::Proposed.into(),
-            ..TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap();
-    // An edit after proposing: the proposal is amended.
-    std::fs::write(Path::new(&ws.path).join("w.txt"), "w2\n").unwrap();
-    let amended = client
-        .land_change(LandChangeRequest {
-            workspace: ws.id.clone(),
-            ..land(&repo.id, "@")
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&amended),
-        (Code::FailedPrecondition, "PROPOSAL_AMENDED".to_owned())
-    );
-    client
-        .transition_change(TransitionChangeRequest {
-            repo: repo.id.clone(),
-            workspace: ws.id.clone(),
-            revision: "@".to_owned(),
-            to: State::Proposed.into(),
-            ..TransitionChangeRequest::default()
-        })
-        .await
-        .unwrap();
-    let response = landed(
-        client,
-        LandChangeRequest {
-            workspace: ws.id.clone(),
-            ..land(&repo.id, "@")
-        },
-    )
-    .await;
-    let landing = response.landing.unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    let head = head_of(client, &repo.id, "main").await;
-    assert_eq!(head, landing.changes[0].landed_commit_id);
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, .. } = setup(&daemon, &repo, OPEN).await;
+        let ws = client
+            .create_workspace(CreateWorkspaceRequest {
+                repo: repo.id.clone(),
+                owner: OWNER.to_owned(),
+                start: Some(v1::create_workspace_request::Start::NewOn(
+                    main.commit_id.clone(),
+                )),
+                ..CreateWorkspaceRequest::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        std::fs::write(Path::new(&ws.path).join("w.txt"), "w\n").unwrap();
+        client
+            .transition_change(TransitionChangeRequest {
+                repo: repo.id.clone(),
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                to: State::Proposed.into(),
+                ..TransitionChangeRequest::default()
+            })
+            .await
+            .unwrap();
+        // An edit after proposing: the proposal is amended.
+        std::fs::write(Path::new(&ws.path).join("w.txt"), "w2\n").unwrap();
+        let amended = client
+            .land_change(LandChangeRequest {
+                workspace: ws.id.clone(),
+                ..land(&repo.id, "@")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&amended),
+            (Code::FailedPrecondition, "PROPOSAL_AMENDED".to_owned())
+        );
+        client
+            .transition_change(TransitionChangeRequest {
+                repo: repo.id.clone(),
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                to: State::Proposed.into(),
+                ..TransitionChangeRequest::default()
+            })
+            .await
+            .unwrap();
+        let response = landed(
+            client,
+            LandChangeRequest {
+                workspace: ws.id.clone(),
+                ..land(&repo.id, "@")
+            },
+        )
+        .await;
+        let landing = response.landing.unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        let head = head_of(client, &repo.id, "main").await;
+        assert_eq!(head, landing.changes[0].landed_commit_id);
 
-    // The workspace is on a new empty change on top; an edit there does not
-    // move main.
-    let at = client
-        .get_change(GetChangeRequest {
-            repo: repo.id.clone(),
-            workspace: ws.id.clone(),
-            revision: "@".to_owned(),
-            ..GetChangeRequest::default()
-        })
-        .await
-        .unwrap()
-        .change
-        .unwrap();
-    assert_eq!(at.parent_commit_ids, std::slice::from_ref(&head));
-    assert!(at.empty);
-    std::fs::write(Path::new(&ws.path).join("w.txt"), "w3\n").unwrap();
-    client
-        .snapshot_workspace(&repo.id, &ws.id, "")
-        .await
-        .unwrap();
-    assert_eq!(head_of(client, &repo.id, "main").await, head);
-    daemon.stop().await;
+        // The workspace is on a new empty change on top; an edit there does not
+        // move main.
+        let at = client
+            .get_change(GetChangeRequest {
+                repo: repo.id.clone(),
+                workspace: ws.id.clone(),
+                revision: "@".to_owned(),
+                ..GetChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .change
+            .unwrap();
+        assert_eq!(at.parent_commit_ids, std::slice::from_ref(&head));
+        assert!(at.empty);
+        std::fs::write(Path::new(&ws.path).join("w.txt"), "w3\n").unwrap();
+        client
+            .snapshot_workspace(&repo.id, &ws.id, "")
+            .await
+            .unwrap();
+        assert_eq!(head_of(client, &repo.id, "main").await, head);
+        daemon.stop().await;
     }
 }
 
@@ -791,71 +790,68 @@ fn ms_ago(ago: Duration) -> i64 {
 async fn pins_survive_retention() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(
-        backend,
-        Preset::Small,
-        |config| {
-            no_automatic_snapshots(config);
-            config.file.history.enabled = false;
-            config.file.gc.undo_window = DAY;
-            config.file.evidence.retention = DAY;
-        },
-    )
-    .await;
-    daemon.handle.state().manager.scheduler().pause_watcher();
-    let client = &daemon.client;
-    let Setup { change, .. } = setup(&daemon, &repo, POLICY).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let key = trusted_key(client).await;
-    let used = add(client, &repo.id, &change.tree_id, &key, backend).await;
-    let landing = landed(client, land(&repo.id, &change.commit_id))
-        .await
-        .landing
-        .unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    // Evidence nobody landed with, on the same tree; then main moves on, so
-    // the landed tree is no longer live.
-    let bare = SigningKey::from_seed(&[7; 32]).unwrap();
-    let unused = add(client, &repo.id, &change.tree_id, &bare, backend).await;
-    let next = commit_on(client, &repo.id, &change.commit_id, &[("n.txt", "n\n")]).await;
-    bookmark(&repo, "main", Some(&next.commit_id)).await;
-    {
-        let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
-        for id in [&used.evidence_id, &unused.evidence_id] {
-            conn.execute(
-                "UPDATE evidence SET added_at = ?1 WHERE id = ?2",
-                rusqlite::params![ms_ago(30 * DAY), id],
-            )
+        let (daemon, repo) =
+            TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+                no_automatic_snapshots(config);
+                config.file.history.enabled = false;
+                config.file.gc.undo_window = DAY;
+                config.file.evidence.retention = DAY;
+            })
+            .await;
+        daemon.handle.state().manager.scheduler().pause_watcher();
+        let client = &daemon.client;
+        let Setup { change, .. } = setup(&daemon, &repo, POLICY).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let key = trusted_key(client).await;
+        let used = add(client, &repo.id, &change.tree_id, &key, backend).await;
+        let landing = landed(client, land(&repo.id, &change.commit_id))
+            .await
+            .landing
             .unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        // Evidence nobody landed with, on the same tree; then main moves on, so
+        // the landed tree is no longer live.
+        let bare = SigningKey::from_seed(&[7; 32]).unwrap();
+        let unused = add(client, &repo.id, &change.tree_id, &bare, backend).await;
+        let next = commit_on(client, &repo.id, &change.commit_id, &[("n.txt", "n\n")]).await;
+        bookmark(&repo, "main", Some(&next.commit_id)).await;
+        {
+            let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+            for id in [&used.evidence_id, &unused.evidence_id] {
+                conn.execute(
+                    "UPDATE evidence SET added_at = ?1 WHERE id = ?2",
+                    rusqlite::params![ms_ago(30 * DAY), id],
+                )
+                .unwrap();
+            }
         }
-    }
-    let reports = client
-        .collect_garbage(&repo.id, false)
-        .await
-        .unwrap()
-        .reports;
-    assert_eq!(reports[0].evidence_error, "", "{reports:?}");
-    let exists = async |id: &str| client.get_evidence(&repo.id, id).await.is_ok();
-    assert!(
-        exists(&used.evidence_id).await,
-        "the landing's evidence stays"
-    );
-    assert!(!exists(&unused.evidence_id).await, "the rest expires");
-    let after = client
-        .get_landing(GetLandingRequest {
-            repo: repo.id.clone(),
-            id: landing.id.clone(),
-            ..GetLandingRequest::default()
-        })
-        .await
-        .unwrap()
-        .landing
-        .unwrap();
-    assert_eq!(
-        after.changes[0].pinned_evidence_ids,
-        std::slice::from_ref(&used.evidence_id)
-    );
-    daemon.stop().await;
+        let reports = client
+            .collect_garbage(&repo.id, false)
+            .await
+            .unwrap()
+            .reports;
+        assert_eq!(reports[0].evidence_error, "", "{reports:?}");
+        let exists = async |id: &str| client.get_evidence(&repo.id, id).await.is_ok();
+        assert!(
+            exists(&used.evidence_id).await,
+            "the landing's evidence stays"
+        );
+        assert!(!exists(&unused.evidence_id).await, "the rest expires");
+        let after = client
+            .get_landing(GetLandingRequest {
+                repo: repo.id.clone(),
+                id: landing.id.clone(),
+                ..GetLandingRequest::default()
+            })
+            .await
+            .unwrap()
+            .landing
+            .unwrap();
+        assert_eq!(
+            after.changes[0].pinned_evidence_ids,
+            std::slice::from_ref(&used.evidence_id)
+        );
+        daemon.stop().await;
     }
 }
 
@@ -864,31 +860,31 @@ async fn pins_survive_retention() {
 async fn evaluate_policy_previews_the_landing() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let moved = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "theirs\n")]).await;
-    bookmark(&repo, "main", Some(&moved.commit_id)).await;
-    let evaluation = client
-        .evaluate_policy(v1::EvaluatePolicyRequest {
-            repo: repo.id.clone(),
-            revision: change.commit_id.clone(),
-            include_input: true,
-            ..v1::EvaluatePolicyRequest::default()
-        })
-        .await
-        .unwrap()
-        .evaluation
-        .unwrap();
-    let input: reef_policy::Input = serde_json::from_str(&evaluation.input_json).unwrap();
-    assert_eq!(input.change.state, "proposed");
-    assert_eq!(input.landing.destination, "trunk()");
-    assert_eq!(input.landing.destination_commit, moved.commit_id);
-    assert!(input.landing.rebased);
-    assert_eq!(input.landing.overlap, ["a.txt"]);
-    assert_eq!(evaluation.decision(), PolicyDecision::Block);
-    daemon.stop().await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let moved = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "theirs\n")]).await;
+        bookmark(&repo, "main", Some(&moved.commit_id)).await;
+        let evaluation = client
+            .evaluate_policy(v1::EvaluatePolicyRequest {
+                repo: repo.id.clone(),
+                revision: change.commit_id.clone(),
+                include_input: true,
+                ..v1::EvaluatePolicyRequest::default()
+            })
+            .await
+            .unwrap()
+            .evaluation
+            .unwrap();
+        let input: reef_policy::Input = serde_json::from_str(&evaluation.input_json).unwrap();
+        assert_eq!(input.change.state, "proposed");
+        assert_eq!(input.landing.destination, "trunk()");
+        assert_eq!(input.landing.destination_commit, moved.commit_id);
+        assert!(input.landing.rebased);
+        assert_eq!(input.landing.overlap, ["a.txt"]);
+        assert_eq!(evaluation.decision(), PolicyDecision::Block);
+        daemon.stop().await;
     }
 }
 
@@ -919,60 +915,60 @@ async fn finished(client: &Client, repo: &str, change: &str) -> v1::Landing {
 async fn queue_order_and_restart() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
-    let second = commit_on(client, &repo.id, &main.commit_id, &[("x.txt", "x\n")]).await;
-    let third = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
-    for queued in [&change, &second, &third] {
-        propose(client, &repo.id, &queued.commit_id, "").await;
-        let response = landed(
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+        let second = commit_on(client, &repo.id, &main.commit_id, &[("x.txt", "x\n")]).await;
+        let third = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
+        for queued in [&change, &second, &third] {
+            propose(client, &repo.id, &queued.commit_id, "").await;
+            let response = landed(
+                client,
+                LandChangeRequest {
+                    wait_ms: 0,
+                    ..land(&repo.id, &queued.commit_id)
+                },
+            )
+            .await;
+            assert!(response.enqueue.is_some(), "{response:?}");
+        }
+        let mut ends = Vec::new();
+        for queued in [&change, &second, &third] {
+            let landing = finished(client, &repo.id, &queued.change_id).await;
+            assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+            ends.push(landing.finished_at.unwrap());
+        }
+        assert!(
+            ends.windows(2)
+                .all(|w| (w[0].seconds, w[0].nanos) <= (w[1].seconds, w[1].nanos)),
+            "landed in queue order: {ends:?}"
+        );
+
+        // A queued change whose landing row a crash lost lands after a restart.
+        let fourth = commit_on(
             client,
-            LandChangeRequest {
-                wait_ms: 0,
-                ..land(&repo.id, &queued.commit_id)
-            },
+            &repo.id,
+            &head_of(client, &repo.id, "main").await,
+            &[("z.txt", "z\n")],
         )
         .await;
-        assert!(response.enqueue.is_some(), "{response:?}");
-    }
-    let mut ends = Vec::new();
-    for queued in [&change, &second, &third] {
-        let landing = finished(client, &repo.id, &queued.change_id).await;
-        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-        ends.push(landing.finished_at.unwrap());
-    }
-    assert!(
-        ends.windows(2)
-            .all(|w| (w[0].seconds, w[0].nanos) <= (w[1].seconds, w[1].nanos)),
-        "landed in queue order: {ends:?}"
-    );
-
-    // A queued change whose landing row a crash lost lands after a restart.
-    let fourth = commit_on(
-        client,
-        &repo.id,
-        &head_of(client, &repo.id, "main").await,
-        &[("z.txt", "z\n")],
-    )
-    .await;
-    propose(client, &repo.id, &fourth.commit_id, "").await;
-    {
-        let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
-        conn.execute(
-            "UPDATE lifecycle SET state = 'queued' WHERE change_id = ?1",
-            [&fourth.change_id],
-        )
-        .unwrap();
-    }
-    let daemon = daemon.restart().await;
-    let resumed = finished(&daemon.client, &repo.id, &fourth.change_id).await;
-    assert_eq!(resumed.outcome(), Outcome::Landed, "{resumed:#?}");
-    assert_eq!(
-        head_of(&daemon.client, &repo.id, "main").await,
-        resumed.changes[0].landed_commit_id
-    );
-    daemon.stop().await;
+        propose(client, &repo.id, &fourth.commit_id, "").await;
+        {
+            let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+            conn.execute(
+                "UPDATE lifecycle SET state = 'queued' WHERE change_id = ?1",
+                [&fourth.change_id],
+            )
+            .unwrap();
+        }
+        let daemon = daemon.restart().await;
+        let resumed = finished(&daemon.client, &repo.id, &fourth.change_id).await;
+        assert_eq!(resumed.outcome(), Outcome::Landed, "{resumed:#?}");
+        assert_eq!(
+            head_of(&daemon.client, &repo.id, "main").await,
+            resumed.changes[0].landed_commit_id
+        );
+        daemon.stop().await;
     }
 }
 
@@ -986,15 +982,14 @@ const REQUEST_ID: &str = "request-0000000001";
 async fn remote_fixture_on(
     backend: TestBackend,
 ) -> (TestDaemon, SyntheticRepo, SocketAddr, String) {
-    let (daemon, repo) =
-        TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
-            no_automatic_snapshots(config);
-            config.file.history.enabled = false;
-            config.file.remote.enabled = true;
-            "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
-            config.file.remote.names = vec!["localhost".to_owned()];
-        })
-        .await;
+    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(backend, Preset::Small, |config| {
+        no_automatic_snapshots(config);
+        config.file.history.enabled = false;
+        config.file.remote.enabled = true;
+        "127.0.0.1:0".clone_into(&mut config.file.remote.listen);
+        config.file.remote.names = vec!["localhost".to_owned()];
+    })
+    .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     let deadline = Instant::now() + Duration::from_secs(10);
     let addr = loop {
@@ -1072,50 +1067,50 @@ async fn proposed_workspace(
 async fn a_repeated_request_id_returns_the_landed_landing() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let request = LandChangeRequest {
-        request_id: REQUEST_ID.to_owned(),
-        ..land(&repo.id, &change.commit_id)
-    };
-    let first = client.land_change(request.clone()).await.unwrap();
-    let landed_landing = first.landing.clone().unwrap();
-    assert_eq!(
-        landed_landing.outcome(),
-        Outcome::Landed,
-        "{landed_landing:#?}"
-    );
-    let head = head_of(client, &repo.id, "main").await;
-    assert_eq!(head, landed_landing.changes[0].landed_commit_id);
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let request = LandChangeRequest {
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, &change.commit_id)
+        };
+        let first = client.land_change(request.clone()).await.unwrap();
+        let landed_landing = first.landing.clone().unwrap();
+        assert_eq!(
+            landed_landing.outcome(),
+            Outcome::Landed,
+            "{landed_landing:#?}"
+        );
+        let head = head_of(client, &repo.id, "main").await;
+        assert_eq!(head, landed_landing.changes[0].landed_commit_id);
 
-    let again = client.land_change(request).await.unwrap();
-    let repeat = again.landing.clone().unwrap();
-    assert_eq!(repeat.id, landed_landing.id);
-    assert_eq!(repeat.outcome(), Outcome::Landed, "{repeat:#?}");
-    assert_eq!(
-        repeat.changes[0].landed_commit_id,
-        landed_landing.changes[0].landed_commit_id
-    );
-    assert!(again.operation.is_none(), "{again:?}");
-    assert!(again.enqueue.is_none(), "{again:?}");
-    assert!(again.snapshot.is_none(), "{again:?}");
-    assert!(again.stack.is_empty(), "{again:?}");
-    assert_eq!(head_of(client, &repo.id, "main").await, head);
-    let listed = client
-        .list_landings(
-            ListLandingsRequest {
-                repo: repo.id.clone(),
-                ..ListLandingsRequest::default()
-            },
-            0,
-        )
-        .await
-        .unwrap()
-        .items;
-    assert_eq!(listed.len(), 1, "one landing in all");
-    daemon.stop().await;
+        let again = client.land_change(request).await.unwrap();
+        let repeat = again.landing.clone().unwrap();
+        assert_eq!(repeat.id, landed_landing.id);
+        assert_eq!(repeat.outcome(), Outcome::Landed, "{repeat:#?}");
+        assert_eq!(
+            repeat.changes[0].landed_commit_id,
+            landed_landing.changes[0].landed_commit_id
+        );
+        assert!(again.operation.is_none(), "{again:?}");
+        assert!(again.enqueue.is_none(), "{again:?}");
+        assert!(again.snapshot.is_none(), "{again:?}");
+        assert!(again.stack.is_empty(), "{again:?}");
+        assert_eq!(head_of(client, &repo.id, "main").await, head);
+        let listed = client
+            .list_landings(
+                ListLandingsRequest {
+                    repo: repo.id.clone(),
+                    ..ListLandingsRequest::default()
+                },
+                0,
+            )
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(listed.len(), 1, "one landing in all");
+        daemon.stop().await;
     }
 }
 
@@ -1123,35 +1118,35 @@ async fn a_repeated_request_id_returns_the_landed_landing() {
 async fn a_repeated_request_id_is_not_judged_again() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let request = LandChangeRequest {
-        request_id: REQUEST_ID.to_owned(),
-        ..land(&repo.id, &change.commit_id)
-    };
-    let first = client.land_change(request.clone()).await.unwrap();
-    let blocked = first.landing.clone().unwrap();
-    assert_eq!(blocked.outcome(), Outcome::Blocked, "{blocked:#?}");
-    assert_eq!(blocked.reason(), Reason::Policy);
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, POLICY).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let request = LandChangeRequest {
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, &change.commit_id)
+        };
+        let first = client.land_change(request.clone()).await.unwrap();
+        let blocked = first.landing.clone().unwrap();
+        assert_eq!(blocked.outcome(), Outcome::Blocked, "{blocked:#?}");
+        assert_eq!(blocked.reason(), Reason::Policy);
 
-    // Evidence that would land it now.
-    let key = trusted_key(client).await;
-    add(client, &repo.id, &change.tree_id, &key, backend).await;
-    let again = client.land_change(request).await.unwrap();
-    let repeat = again.landing.clone().unwrap();
-    assert_eq!(repeat.id, blocked.id);
-    assert_eq!(repeat.outcome(), Outcome::Blocked, "{repeat:#?}");
-    assert_eq!(repeat.reason(), Reason::Policy);
-    assert_eq!(repeat.attempts, blocked.attempts);
-    assert_eq!(repeat.finished_at, blocked.finished_at);
-    assert!(again.operation.is_none(), "{again:?}");
-    assert!(again.enqueue.is_none(), "{again:?}");
-    let still = change_at(client, &repo.id, &change.commit_id).await;
-    assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
-    assert_eq!(head_of(client, &repo.id, "main").await, main.commit_id);
-    daemon.stop().await;
+        // Evidence that would land it now.
+        let key = trusted_key(client).await;
+        add(client, &repo.id, &change.tree_id, &key, backend).await;
+        let again = client.land_change(request).await.unwrap();
+        let repeat = again.landing.clone().unwrap();
+        assert_eq!(repeat.id, blocked.id);
+        assert_eq!(repeat.outcome(), Outcome::Blocked, "{repeat:#?}");
+        assert_eq!(repeat.reason(), Reason::Policy);
+        assert_eq!(repeat.attempts, blocked.attempts);
+        assert_eq!(repeat.finished_at, blocked.finished_at);
+        assert!(again.operation.is_none(), "{again:?}");
+        assert!(again.enqueue.is_none(), "{again:?}");
+        let still = change_at(client, &repo.id, &change.commit_id).await;
+        assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
+        assert_eq!(head_of(client, &repo.id, "main").await, main.commit_id);
+        daemon.stop().await;
     }
 }
 
@@ -1159,58 +1154,58 @@ async fn a_repeated_request_id_is_not_judged_again() {
 async fn a_repeated_request_id_with_another_revision_is_refused() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
-    let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    propose(client, &repo.id, &other.commit_id, "").await;
-    let request = LandChangeRequest {
-        request_id: REQUEST_ID.to_owned(),
-        ..land(&repo.id, &change.commit_id)
-    };
-    let first = client.land_change(request.clone()).await.unwrap();
-    let landing = first.landing.unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    let head = head_of(client, &repo.id, "main").await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+        let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        propose(client, &repo.id, &other.commit_id, "").await;
+        let request = LandChangeRequest {
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, &change.commit_id)
+        };
+        let first = client.land_change(request.clone()).await.unwrap();
+        let landing = first.landing.unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        let head = head_of(client, &repo.id, "main").await;
 
-    // Reused for another change.
-    let another = client
-        .land_change(LandChangeRequest {
-            revision: other.commit_id.clone(),
-            ..request.clone()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&another),
-        (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
-    );
-    // Reused with an expected commit other than the stored one.
-    let wrong = client
-        .land_change(LandChangeRequest {
-            expected_commit_id: main.commit_id.clone(),
-            ..request.clone()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&wrong),
-        (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
-    );
-    // With the stored commit it is the same request.
-    let same = client
-        .land_change(LandChangeRequest {
-            expected_commit_id: change.commit_id.clone(),
-            ..request
-        })
-        .await
-        .unwrap();
-    assert_eq!(same.landing.unwrap().id, landing.id);
-    assert_eq!(head_of(client, &repo.id, "main").await, head);
-    let still = change_at(client, &repo.id, &other.commit_id).await;
-    assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
-    daemon.stop().await;
+        // Reused for another change.
+        let another = client
+            .land_change(LandChangeRequest {
+                revision: other.commit_id.clone(),
+                ..request.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&another),
+            (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
+        );
+        // Reused with an expected commit other than the stored one.
+        let wrong = client
+            .land_change(LandChangeRequest {
+                expected_commit_id: main.commit_id.clone(),
+                ..request.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&wrong),
+            (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
+        );
+        // With the stored commit it is the same request.
+        let same = client
+            .land_change(LandChangeRequest {
+                expected_commit_id: change.commit_id.clone(),
+                ..request
+            })
+            .await
+            .unwrap();
+        assert_eq!(same.landing.unwrap().id, landing.id);
+        assert_eq!(head_of(client, &repo.id, "main").await, head);
+        let still = change_at(client, &repo.id, &other.commit_id).await;
+        assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
+        daemon.stop().await;
     }
 }
 
@@ -1218,38 +1213,38 @@ async fn a_repeated_request_id_with_another_revision_is_refused() {
 async fn a_repeated_request_id_from_another_workspace_is_refused() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, .. } = setup(&daemon, &repo, OPEN).await;
-    let w1 = proposed_workspace(client, &repo, &main.commit_id, OWNER, "w1.txt").await;
-    let w2 = proposed_workspace(client, &repo, &main.commit_id, OWNER, "w2.txt").await;
-    let first = client
-        .land_change(LandChangeRequest {
-            workspace: w1.id.clone(),
-            request_id: REQUEST_ID.to_owned(),
-            ..land(&repo.id, "@")
-        })
-        .await
-        .unwrap();
-    let landing = first.landing.unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    let reused = client
-        .land_change(LandChangeRequest {
-            workspace: w2.id.clone(),
-            request_id: REQUEST_ID.to_owned(),
-            ..land(&repo.id, "@")
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&reused),
-        (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
-    );
-    assert_eq!(
-        head_of(client, &repo.id, "main").await,
-        landing.changes[0].landed_commit_id
-    );
-    daemon.stop().await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, .. } = setup(&daemon, &repo, OPEN).await;
+        let w1 = proposed_workspace(client, &repo, &main.commit_id, OWNER, "w1.txt").await;
+        let w2 = proposed_workspace(client, &repo, &main.commit_id, OWNER, "w2.txt").await;
+        let first = client
+            .land_change(LandChangeRequest {
+                workspace: w1.id.clone(),
+                request_id: REQUEST_ID.to_owned(),
+                ..land(&repo.id, "@")
+            })
+            .await
+            .unwrap();
+        let landing = first.landing.unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        let reused = client
+            .land_change(LandChangeRequest {
+                workspace: w2.id.clone(),
+                request_id: REQUEST_ID.to_owned(),
+                ..land(&repo.id, "@")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&reused),
+            (Code::InvalidArgument, "REQUEST_ID_REUSED".to_owned())
+        );
+        assert_eq!(
+            head_of(client, &repo.id, "main").await,
+            landing.changes[0].landed_commit_id
+        );
+        daemon.stop().await;
     }
 }
 
@@ -1257,40 +1252,40 @@ async fn a_repeated_request_id_from_another_workspace_is_refused() {
 async fn a_repeated_request_id_is_per_caller() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo, addr, fingerprint) = remote_fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { change, .. } = setup(&daemon, &repo, POLICY).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let (token_a, _id_a) = remote_client(&daemon, addr, &fingerprint, "caller-a").await;
-    let (token_b, id_b) = remote_client(&daemon, addr, &fingerprint, "caller-b").await;
-    let request = LandChangeRequest {
-        request_id: REQUEST_ID.to_owned(),
-        ..land(&repo.id, &change.commit_id)
-    };
-    let blocked = token_a
-        .land_change(request.clone())
-        .await
-        .unwrap()
-        .landing
-        .unwrap();
-    assert_eq!(blocked.outcome(), Outcome::Blocked, "{blocked:#?}");
+        let (daemon, repo, addr, fingerprint) = remote_fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { change, .. } = setup(&daemon, &repo, POLICY).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let (token_a, _id_a) = remote_client(&daemon, addr, &fingerprint, "caller-a").await;
+        let (token_b, id_b) = remote_client(&daemon, addr, &fingerprint, "caller-b").await;
+        let request = LandChangeRequest {
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, &change.commit_id)
+        };
+        let blocked = token_a
+            .land_change(request.clone())
+            .await
+            .unwrap()
+            .landing
+            .unwrap();
+        assert_eq!(blocked.outcome(), Outcome::Blocked, "{blocked:#?}");
 
-    // Evidence that would land it now; token B's call is judged anew.
-    let key = trusted_key(client).await;
-    add(client, &repo.id, &change.tree_id, &key, backend).await;
-    let response = token_b.land_change(request).await.unwrap();
-    let landing = response.landing.clone().unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    assert_ne!(landing.id, blocked.id);
-    let remote = landing.remote.clone().unwrap();
-    assert_eq!(remote.token_id, id_b);
-    assert_eq!(remote.token_name, "caller-b");
-    assert!(response.enqueue.is_some());
-    assert_eq!(
-        head_of(client, &repo.id, "main").await,
-        landing.changes[0].landed_commit_id
-    );
-    daemon.stop().await;
+        // Evidence that would land it now; token B's call is judged anew.
+        let key = trusted_key(client).await;
+        add(client, &repo.id, &change.tree_id, &key, backend).await;
+        let response = token_b.land_change(request).await.unwrap();
+        let landing = response.landing.clone().unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        assert_ne!(landing.id, blocked.id);
+        let remote = landing.remote.clone().unwrap();
+        assert_eq!(remote.token_id, id_b);
+        assert_eq!(remote.token_name, "caller-b");
+        assert!(response.enqueue.is_some());
+        assert_eq!(
+            head_of(client, &repo.id, "main").await,
+            landing.changes[0].landed_commit_id
+        );
+        daemon.stop().await;
     }
 }
 
@@ -1298,50 +1293,50 @@ async fn a_repeated_request_id_is_per_caller() {
 async fn concurrent_calls_with_one_request_id_record_one_landing() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
-    propose(&daemon.client, &repo.id, &change.commit_id, "").await;
-    let request = LandChangeRequest {
-        request_id: REQUEST_ID.to_owned(),
-        ..land(&repo.id, &change.commit_id)
-    };
-    let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let mut handles = Vec::new();
-    for _ in 0..2 {
-        let client = daemon.client.clone();
-        let barrier = Arc::clone(&barrier);
-        let request = request.clone();
-        handles.push(tokio::spawn(async move {
-            barrier.wait().await;
-            client.land_change(request).await
-        }));
-    }
-    let first = handles.remove(0).await.unwrap().unwrap();
-    let second = handles.remove(0).await.unwrap().unwrap();
-    let first = first.landing.unwrap();
-    let second = second.landing.unwrap();
-    assert_eq!(first.outcome(), Outcome::Landed, "{first:#?}");
-    assert_eq!(first.id, second.id);
+        let (daemon, repo) = fixture_on(backend).await;
+        let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+        propose(&daemon.client, &repo.id, &change.commit_id, "").await;
+        let request = LandChangeRequest {
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, &change.commit_id)
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let client = daemon.client.clone();
+            let barrier = Arc::clone(&barrier);
+            let request = request.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                client.land_change(request).await
+            }));
+        }
+        let first = handles.remove(0).await.unwrap().unwrap();
+        let second = handles.remove(0).await.unwrap().unwrap();
+        let first = first.landing.unwrap();
+        let second = second.landing.unwrap();
+        assert_eq!(first.outcome(), Outcome::Landed, "{first:#?}");
+        assert_eq!(first.id, second.id);
 
-    let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
-    let (rows, landing_id): (i64, String) = conn
-        .query_row(
-            "SELECT COUNT(*), MAX(landing_id) FROM landing_requests WHERE request_id = ?1",
-            [REQUEST_ID],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(rows, 1, "one request id row");
-    assert_eq!(landing_id, first.id);
-    let landings: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM landings WHERE repo_id = ?1",
-            [&repo.id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(landings, 1, "one landing recorded");
-    daemon.stop().await;
+        let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+        let (rows, landing_id): (i64, String) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(landing_id) FROM landing_requests WHERE request_id = ?1",
+                [REQUEST_ID],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "one request id row");
+        assert_eq!(landing_id, first.id);
+        let landings: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM landings WHERE repo_id = ?1",
+                [&repo.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(landings, 1, "one landing recorded");
+        daemon.stop().await;
     }
 }
 
@@ -1352,82 +1347,82 @@ async fn concurrent_calls_with_one_request_id_record_one_landing() {
 async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let state = daemon.handle.state();
-    let hold = hold_landing_enqueue().await;
-    let request = LandChangeRequest {
-        request_id: REQUEST_ID.to_owned(),
-        ..land(&repo.id, &change.commit_id)
-    };
-    let first_handler = LandingHandler::new(Arc::clone(state));
-    let first_request = request.clone();
-    let first = tokio::spawn(async move {
-        first_handler
-            .land_change(tonic::Request::new(first_request))
-            .await
-    });
-    landing_enqueue_reached().await;
-    first.abort();
-    assert!(first.await.unwrap_err().is_cancelled());
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let state = daemon.handle.state();
+        let hold = hold_landing_enqueue().await;
+        let request = LandChangeRequest {
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, &change.commit_id)
+        };
+        let first_handler = LandingHandler::new(Arc::clone(state));
+        let first_request = request.clone();
+        let first = tokio::spawn(async move {
+            first_handler
+                .land_change(tonic::Request::new(first_request))
+                .await
+        });
+        landing_enqueue_reached().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
 
-    // The first call's judged task is still inside `enqueue`; a retry with
-    // the same id must wait for its row. With the lock held by the dropped
-    // handler it would run the gate again and reach `enqueue` too.
-    let retry_handler = LandingHandler::new(Arc::clone(state));
-    let final_request = request;
-    let retry_request = final_request.clone();
-    let mut retry = Box::pin(async move {
-        retry_handler
-            .land_change(tonic::Request::new(retry_request))
-            .await
-    });
-    tokio::select! {
-        biased;
-        result = &mut retry => {
-            panic!("retry completed while the first call's row was not yet written: {result:?}")
+        // The first call's judged task is still inside `enqueue`; a retry with
+        // the same id must wait for its row. With the lock held by the dropped
+        // handler it would run the gate again and reach `enqueue` too.
+        let retry_handler = LandingHandler::new(Arc::clone(state));
+        let final_request = request;
+        let retry_request = final_request.clone();
+        let mut retry = Box::pin(async move {
+            retry_handler
+                .land_change(tonic::Request::new(retry_request))
+                .await
+        });
+        tokio::select! {
+            biased;
+            result = &mut retry => {
+                panic!("retry completed while the first call's row was not yet written: {result:?}")
+            }
+            () = tokio::task::yield_now() => {}
         }
-        () = tokio::task::yield_now() => {}
-    }
-    drop(hold);
-    let response = retry.await.unwrap().into_inner();
-    let landing = response.landing.unwrap();
-    assert!(
-        matches!(landing.outcome(), Outcome::Queued | Outcome::Landed),
-        "{landing:#?}"
-    );
-    let rows = reef_daemon::testing::landing_requests(state, &repo.id);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].request_id, REQUEST_ID);
-    assert_eq!(rows[0].landing_id, landing.id);
-    let finished_landing = finished(client, &repo.id, &change.change_id).await;
-    assert_eq!(finished_landing.id, landing.id);
-    assert_eq!(
-        finished_landing.outcome(),
-        Outcome::Landed,
-        "{finished_landing:#?}"
-    );
-    let again = client.land_change(final_request).await.unwrap();
-    assert_eq!(again.landing.unwrap().id, landing.id);
-    let landings = client
-        .list_landings(
-            ListLandingsRequest {
-                repo: repo.id.clone(),
-                ..ListLandingsRequest::default()
-            },
-            0,
-        )
-        .await
-        .unwrap()
-        .items;
-    assert_eq!(landings.len(), 1, "one landing recorded");
-    assert_eq!(
-        head_of(client, &repo.id, "main").await,
-        finished_landing.changes[0].landed_commit_id
-    );
-    daemon.stop().await;
+        drop(hold);
+        let response = retry.await.unwrap().into_inner();
+        let landing = response.landing.unwrap();
+        assert!(
+            matches!(landing.outcome(), Outcome::Queued | Outcome::Landed),
+            "{landing:#?}"
+        );
+        let rows = reef_daemon::testing::landing_requests(state, &repo.id);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].request_id, REQUEST_ID);
+        assert_eq!(rows[0].landing_id, landing.id);
+        let finished_landing = finished(client, &repo.id, &change.change_id).await;
+        assert_eq!(finished_landing.id, landing.id);
+        assert_eq!(
+            finished_landing.outcome(),
+            Outcome::Landed,
+            "{finished_landing:#?}"
+        );
+        let again = client.land_change(final_request).await.unwrap();
+        assert_eq!(again.landing.unwrap().id, landing.id);
+        let landings = client
+            .list_landings(
+                ListLandingsRequest {
+                    repo: repo.id.clone(),
+                    ..ListLandingsRequest::default()
+                },
+                0,
+            )
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(landings.len(), 1, "one landing recorded");
+        assert_eq!(
+            head_of(client, &repo.id, "main").await,
+            finished_landing.changes[0].landed_commit_id
+        );
+        daemon.stop().await;
     }
 }
 
@@ -1437,51 +1432,51 @@ async fn a_cancelled_call_keeps_the_request_lock_until_its_row_is_written() {
 async fn a_reused_request_id_older_than_a_day_is_judged_again() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
-    let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    propose(client, &repo.id, &other.commit_id, "").await;
-    let request = LandChangeRequest {
-        request_id: REQUEST_ID.to_owned(),
-        ..land(&repo.id, &change.commit_id)
-    };
-    let first = client
-        .land_change(request.clone())
-        .await
-        .unwrap()
-        .landing
-        .unwrap();
-    assert_eq!(first.outcome(), Outcome::Landed, "{first:#?}");
-    {
-        let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
-        conn.execute(
-            "UPDATE landing_requests SET created_at = ?1 WHERE request_id = ?2",
-            rusqlite::params![ms_ago(25 * Duration::from_hours(1)), REQUEST_ID],
-        )
-        .unwrap();
-    }
-    let reused = client
-        .land_change(LandChangeRequest {
-            revision: other.commit_id.clone(),
-            ..request
-        })
-        .await
-        .unwrap();
-    let landing = reused.landing.unwrap();
-    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
-    assert_ne!(landing.id, first.id);
-    assert_eq!(
-        head_of(client, &repo.id, "main").await,
-        landing.changes[0].landed_commit_id
-    );
-    let rows = reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].request_id, REQUEST_ID);
-    assert_eq!(rows[0].commit_id, other.commit_id);
-    assert_eq!(rows[0].landing_id, landing.id);
-    daemon.stop().await;
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { main, change } = setup(&daemon, &repo, OPEN).await;
+        let other = commit_on(client, &repo.id, &main.commit_id, &[("y.txt", "y\n")]).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        propose(client, &repo.id, &other.commit_id, "").await;
+        let request = LandChangeRequest {
+            request_id: REQUEST_ID.to_owned(),
+            ..land(&repo.id, &change.commit_id)
+        };
+        let first = client
+            .land_change(request.clone())
+            .await
+            .unwrap()
+            .landing
+            .unwrap();
+        assert_eq!(first.outcome(), Outcome::Landed, "{first:#?}");
+        {
+            let conn = rusqlite::Connection::open(daemon.state_dir().join("reef.sqlite3")).unwrap();
+            conn.execute(
+                "UPDATE landing_requests SET created_at = ?1 WHERE request_id = ?2",
+                rusqlite::params![ms_ago(25 * Duration::from_hours(1)), REQUEST_ID],
+            )
+            .unwrap();
+        }
+        let reused = client
+            .land_change(LandChangeRequest {
+                revision: other.commit_id.clone(),
+                ..request
+            })
+            .await
+            .unwrap();
+        let landing = reused.landing.unwrap();
+        assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+        assert_ne!(landing.id, first.id);
+        assert_eq!(
+            head_of(client, &repo.id, "main").await,
+            landing.changes[0].landed_commit_id
+        );
+        let rows = reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].request_id, REQUEST_ID);
+        assert_eq!(rows[0].commit_id, other.commit_id);
+        assert_eq!(rows[0].landing_id, landing.id);
+        daemon.stop().await;
     }
 }
 
@@ -1491,49 +1486,49 @@ async fn a_reused_request_id_older_than_a_day_is_judged_again() {
 async fn a_malformed_request_id_is_refused() {
     for backend in TestBackend::ALL {
         backend.announce();
-    let (daemon, repo) = fixture_on(backend).await;
-    let client = &daemon.client;
-    let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
-    propose(client, &repo.id, &change.commit_id, "").await;
-    let cases = [
-        "a".repeat(15),
-        "a".repeat(65),
-        format!("request-{}!", "0".repeat(8)),
-        format!("request {}", "0".repeat(9)),
-    ];
-    for bad in cases {
-        let error = client
-            .land_change(LandChangeRequest {
-                request_id: bad.clone(),
-                wait_ms: 0,
-                ..land(&repo.id, &change.commit_id)
-            })
-            .await
-            .unwrap_err();
+        let (daemon, repo) = fixture_on(backend).await;
+        let client = &daemon.client;
+        let Setup { change, .. } = setup(&daemon, &repo, OPEN).await;
+        propose(client, &repo.id, &change.commit_id, "").await;
+        let cases = [
+            "a".repeat(15),
+            "a".repeat(65),
+            format!("request-{}!", "0".repeat(8)),
+            format!("request {}", "0".repeat(9)),
+        ];
+        for bad in cases {
+            let error = client
+                .land_change(LandChangeRequest {
+                    request_id: bad.clone(),
+                    wait_ms: 0,
+                    ..land(&repo.id, &change.commit_id)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                reason(&error),
+                (Code::InvalidArgument, String::new()),
+                "{bad:?}"
+            );
+            let ClientError::Rpc {
+                metadata, message, ..
+            } = &error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(
+                metadata.get("field").map(String::as_str),
+                Some("request_id"),
+                "{bad:?}"
+            );
+            assert!(message.contains("request_id"), "{bad:?}: {message}");
+        }
+        let still = change_at(client, &repo.id, &change.commit_id).await;
+        assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
         assert_eq!(
-            reason(&error),
-            (Code::InvalidArgument, String::new()),
-            "{bad:?}"
+            reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
+            0
         );
-        let ClientError::Rpc {
-            metadata, message, ..
-        } = &error
-        else {
-            panic!("{error:?}");
-        };
-        assert_eq!(
-            metadata.get("field").map(String::as_str),
-            Some("request_id"),
-            "{bad:?}"
-        );
-        assert!(message.contains("request_id"), "{bad:?}: {message}");
-    }
-    let still = change_at(client, &repo.id, &change.commit_id).await;
-    assert_eq!(still.lifecycle.unwrap().state(), State::Proposed);
-    assert_eq!(
-        reef_daemon::testing::landing_requests(daemon.handle.state(), &repo.id).len(),
-        0
-    );
-    daemon.stop().await;
+        daemon.stop().await;
     }
 }

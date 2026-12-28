@@ -17,11 +17,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use reef_evidence::provenance::CommitDigest;
 use reef_evidence::provenance::{
     Context, PROVENANCE_PREDICATE_TYPE, Record, check, context_digest, sign,
 };
 use reef_evidence::session::{Authority, IssuerKind, check_certificate};
-use reef_evidence::provenance::CommitDigest;
 use reef_evidence::{Invalid, PAYLOAD_TYPE, SigningKey, TreeDigest, Verified, pae};
 use serde_json::{Value, json};
 

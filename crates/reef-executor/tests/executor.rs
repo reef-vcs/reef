@@ -2359,22 +2359,18 @@ report = { format = "junit", path = "report.xml" }
 /// A daemon and synthetic repository on the Reef object backend.
 async fn reef_fixture() -> (TestDaemon, SyntheticRepo) {
     TestBackend::Reef.announce();
-    let (daemon, repo) = TestDaemon::with_synthetic_repo_and_on(
-        TestBackend::Reef,
-        Preset::Small,
-        |config| {
+    let (daemon, repo) =
+        TestDaemon::with_synthetic_repo_and_on(TestBackend::Reef, Preset::Small, |config| {
             no_automatic_snapshots(config);
             config.file.history.enabled = false;
-        },
-    )
-    .await;
+        })
+        .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
     (daemon, repo)
 }
 
 // R4.03 PR 8: protocol 2 verifies each file's id and size with reef_objects
 // and the tree against JobSpec.tree_id; a job it cannot verify is refused.
-#[expect(clippy::too_many_lines, reason = "the reef checks, one per tamper")]
 #[tokio::test(flavor = "multi_thread")]
 async fn materialize_verifies_a_reef_tree() {
     let (daemon, repo) = reef_fixture().await;
@@ -2384,7 +2380,9 @@ async fn materialize_verifies_a_reef_tree() {
     write(&ws, "nested/deep/file.rs", b"fn main() {}\n");
     write(&ws, "empty", b"");
     // Over one chunk: exercises the chunker's FileId.
-    let big: Vec<u8> = (0..300_000u32).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let big: Vec<u8> = (0..300_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
     write(&ws, "big.bin", &big);
     std::os::unix::fs::symlink("plain.txt", Path::new(&ws.path).join("link")).unwrap();
     let job = submit(client, &ws, &["test"], &[]).await;
@@ -2429,7 +2427,11 @@ async fn materialize_verifies_a_reef_tree() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, MaterializeError::Disk(_) | MaterializeError::Blob(_)), "{error}");
+    assert!(
+        matches!(error, MaterializeError::Disk(_) | MaterializeError::Blob(_)),
+        "{error}"
+    );
+    std::fs::write(&cached, b"hello\n").unwrap();
 
     // A tree id that is not the listing's fails the tree check.
     let mut wrong = spec.clone();

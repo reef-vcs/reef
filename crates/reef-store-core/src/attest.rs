@@ -139,8 +139,8 @@ fn check_attestation(
                 Ok(checked) => (
                     checked.canonical,
                     checked.id,
-                    provenance::GIT_COMMIT.to_owned(),
-                    checked.record.commit_id,
+                    checked.record.commit.key().to_owned(),
+                    checked.record.commit.as_str().to_owned(),
                     provenance::PROVENANCE_PREDICATE_TYPE.to_owned(),
                 ),
                 Err(_) => {
@@ -448,6 +448,8 @@ pub fn validate_list(request: &v1::ListAttestationsRequest) -> Result<ListFilter
 
 #[cfg(test)]
 mod tests {
+    use reef_evidence::{CommitDigest, SigningKey};
+
     use super::*;
     use crate::limits::MAX_WITNESSES;
 
@@ -470,6 +472,40 @@ mod tests {
             subject_key: "gitTree".to_owned(),
             subject_hex: "ab".repeat(32),
             predicate_type: "urn:reef-vcs:evidence:v1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_provenance_subject_keeps_its_records_commit_key() {
+        let key = SigningKey::from_seed(&[9; 32]).expect("a seed");
+        let root = TrustedRoot::embedded().expect("the embedded trusted root");
+        for commit in [
+            CommitDigest::git(&"ab".repeat(20)).expect("a git id"),
+            CommitDigest::reef(&"ab".repeat(32)).expect("a reef id"),
+        ] {
+            let record = provenance::Record {
+                commit: commit.clone(),
+                change_id: "8f3a0c2d91e4b6751c2d0e9f4a7b3c18".to_owned(),
+                tree: None,
+                workspace: "0123456789abcdef".to_owned(),
+                kind: "watcher".to_owned(),
+                session: "ses_41c9e07ab2d35f18".to_owned(),
+                sequence: 1,
+                agent: None,
+                recorded_on_ms: 1_793_959_923_418,
+                context: provenance::Context::default(),
+            };
+            let request = v1::PutAttestationsRequest {
+                attestations: vec![v1::Attestation {
+                    envelope: provenance::sign(&key, &record).expect("signs").to_bytes(),
+                    public_key: key.public_key().spki().to_vec(),
+                    ..v1::Attestation::default()
+                }],
+                ..v1::PutAttestationsRequest::default()
+            };
+            let stored = validate_put(&request, &root).expect("valid");
+            assert_eq!(stored[0].subject_key, commit.key());
+            assert_eq!(stored[0].subject_hex, commit.as_str());
         }
     }
 
