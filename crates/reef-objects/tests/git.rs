@@ -10,7 +10,8 @@
 )]
 
 use reef_objects::git::{
-    GitEntry, GitHash, blob_id, commit_id, hex, origin_signature, origin_tree, parse_hex, tree_id,
+    GitEntry, GitHash, TreeError, blob_id, commit_id, hex, origin_signature, origin_tree,
+    parse_hex, tree_id,
 };
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -44,6 +45,8 @@ struct Expected {
     root_commit: &'static str,
     child_commit: &'static str,
     commit_body: &'static [u8],
+    padded_body: &'static str,
+    padded_tree: &'static str,
 }
 
 const SHA1: Expected = Expected {
@@ -57,6 +60,9 @@ const SHA1: Expected = Expected {
     root_commit: "f71c95c548099388ca7f700262a1668730b0eb1f",
     child_commit: "b9160532886943b8059725394fea754a9f3e2677",
     commit_body: ROOT_COMMIT_BODY_SHA1,
+    padded_body: "3031303036343420612e74787400ce013625030ba8dba906f756967f9e9ca394464a\
+                  303430303030206100e31a96220fbfbe7601ecc086a36b96dc27a8867e",
+    padded_tree: "1833680f6e6be61b1e2edd7117fa9a14167730e5",
 };
 
 const SHA256: Expected = Expected {
@@ -70,6 +76,10 @@ const SHA256: Expected = Expected {
     root_commit: "abed4001755127026c707cd389b88ce5c74a3b4013409988e02668dd5c91fe41",
     child_commit: "0606d219ab5fe9c1f02d4acc78d543a4d371fd1c1f14c1101f63395046ba91ec",
     commit_body: ROOT_COMMIT_BODY_SHA256,
+    padded_body: "3031303036343420612e747874002cf8d83d9ee29543b34a87727421fdecb7e3f3a1\
+                  83d337639025de576db9ebb43034303030302061\
+                  0061fba3f21d5bd4b757298674dee23839e6758743b64675ecc771c93efc12a21b",
+    padded_tree: "a70ac3cdaa954d5034d72d66ca03ef230d3977385519d38da2831ad95c42d72d",
 };
 
 fn check(kind: GitHash, expected: &Expected) {
@@ -101,7 +111,7 @@ fn check(kind: GitHash, expected: &Expected) {
         kind,
         &[GitEntry {
             name: b"b.txt",
-            mode: 0o100_644,
+            mode: b"100644",
             id: &ids[2],
         }],
     )
@@ -111,32 +121,32 @@ fn check(kind: GitHash, expected: &Expected) {
     let root_entries = [
         GitEntry {
             name: b"dir",
-            mode: 0o40_000,
+            mode: b"40000",
             id: &subtree,
         },
         GitEntry {
             name: b"file.txt",
-            mode: 0o100_644,
+            mode: b"100644",
             id: &ids[1],
         },
         GitEntry {
             name: b"link",
-            mode: 0o120_000,
+            mode: b"120000",
             id: &ids[4],
         },
         GitEntry {
             name: b"odd.txt",
-            mode: 0o100_664,
+            mode: b"100664",
             id: &ids[5],
         },
         GitEntry {
             name: b"run.sh",
-            mode: 0o100_755,
+            mode: b"100755",
             id: &ids[3],
         },
         GitEntry {
             name: b"sub",
-            mode: 0o160_000,
+            mode: b"160000",
             id: &submodule,
         },
     ];
@@ -171,10 +181,61 @@ fn check(kind: GitHash, expected: &Expected) {
     );
 }
 
+/// A raw git tree body as entries.
+fn entries_of(kind: GitHash, mut body: &[u8]) -> Vec<GitEntry<'_>> {
+    let mut entries = Vec::new();
+    while !body.is_empty() {
+        let space = body.iter().position(|&byte| byte == b' ').expect("space");
+        let nul = body.iter().position(|&byte| byte == 0).expect("NUL");
+        let (id, rest) = body[nul + 1..].split_at(kind.id_len());
+        entries.push(GitEntry {
+            mode: &body[..space],
+            name: &body[space + 1..nul],
+            id,
+        });
+        body = rest;
+    }
+    entries
+}
+
+/// The fixture is a tree git itself stored from these bytes, with `git hash-object -t tree -w
+/// --literally`, which `git fsck` reports as `zeroPaddedFilemode`: the file `a.txt` as
+/// `0100644` and the directory `a` as `040000`. Git compares the directory's name as `a/`, so
+/// it sorts second.
+fn check_padded(kind: GitHash, expected: &Expected) {
+    let body = unhex(expected.padded_body);
+    let mut entries = entries_of(kind, &body);
+    let modes: Vec<&[u8]> = entries.iter().map(|entry| entry.mode).collect();
+    assert_eq!(modes, [&b"0100644"[..], b"040000"]);
+    entries.reverse();
+    assert_eq!(
+        hex(&tree_id(kind, &entries).expect("padded tree")),
+        expected.padded_tree
+    );
+}
+
 #[test]
 fn ids_match_git() {
     check(GitHash::Sha1, &SHA1);
     check(GitHash::Sha256, &SHA256);
+    check_padded(GitHash::Sha1, &SHA1);
+    check_padded(GitHash::Sha256, &SHA256);
+}
+
+#[test]
+fn a_mode_that_is_not_octal_has_no_tree_id() {
+    let empty_tree = unhex("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    for mode in [&b""[..], b"10064x", b"100648"] {
+        let entry = GitEntry {
+            name: b"a",
+            mode,
+            id: &empty_tree,
+        };
+        assert!(
+            matches!(tree_id(GitHash::Sha1, &[entry]), Err(TreeError::BadMode(_))),
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]
@@ -185,12 +246,12 @@ fn non_canonical_directory_mode_sorts_like_git() {
     let entries = [
         GitEntry {
             name: b"a",
-            mode: 0o40_755,
+            mode: b"40755",
             id: &empty_tree,
         },
         GitEntry {
             name: b"a.txt",
-            mode: 0o100_644,
+            mode: b"100644",
             id: &hello,
         },
     ];
