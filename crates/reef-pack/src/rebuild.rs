@@ -557,21 +557,8 @@ impl GitResolver<'_> {
         let hash_kind = Self::hash_kind(sha256);
         let mut names: Vec<Vec<u8>> = Vec::with_capacity(tree.entries.len());
         let mut ids: Vec<Vec<u8>> = Vec::with_capacity(tree.entries.len());
-        let mut modes: Vec<u32> = Vec::with_capacity(tree.entries.len());
+        let mut modes: Vec<&[u8]> = Vec::with_capacity(tree.entries.len());
         for entry in &tree.entries {
-            let canonical = match &entry.value {
-                EntryValue::File { executable, .. } => {
-                    if *executable {
-                        0o100_755
-                    } else {
-                        0o100_644
-                    }
-                }
-                EntryValue::Symlink(_) => 0o120_000,
-                EntryValue::Tree(_) => 0o40_000,
-                EntryValue::GitSubmodule(_) => 0o160_000,
-            };
-            let mode = entry.git_mode.unwrap_or(canonical);
             let child = match &entry.value {
                 EntryValue::File { id, .. } => self.git_id(MapKind::File, id, sha256)?,
                 EntryValue::Symlink(sym) => self.git_id(MapKind::Symlink, sym, sha256)?,
@@ -589,7 +576,7 @@ impl GitResolver<'_> {
             };
             names.push(entry.name.as_bytes().to_vec());
             ids.push(child);
-            modes.push(mode);
+            modes.push(entry.mode_bytes());
         }
         let entries: Vec<GitEntry<'_>> = names
             .iter()
@@ -597,7 +584,7 @@ impl GitResolver<'_> {
             .zip(modes.iter())
             .map(|((name, id), mode)| GitEntry {
                 name: name.as_slice(),
-                mode: *mode,
+                mode,
                 id: id.as_slice(),
             })
             .collect();
@@ -1271,7 +1258,7 @@ fn the_index_rebuilds_from_packs() {
         GitHash::Sha1,
         &[GitEntry {
             name: b"a.txt",
-            mode: 0o100_644,
+            mode: b"100644",
             id: &blob_git,
         }],
     )

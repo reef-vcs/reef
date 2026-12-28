@@ -16,6 +16,6 @@ pub use chunk::{
 };
 pub use id::{CONTEXT, ID_LEN, Kind, ObjectId};
 pub use object::{
-    ChunkList, Commit, Entry, EntryValue, FormatError, LIST_FANOUT, MAX_BLOB, MAX_OBJECT,
+    ChunkList, Commit, Entry, EntryValue, FormatError, GitMode, LIST_FANOUT, MAX_BLOB, MAX_OBJECT,
     MAX_WHOLE, Object, Person, Tree, decode, kind_of,
 };

@@ -16,7 +16,7 @@ use reef_objects::chunk::{
 };
 use reef_objects::id::{CONTEXT, Kind, ObjectId};
 use reef_objects::object::{
-    ChunkList, Commit, Entry, EntryValue, Object, Person, Tree, decode, kind_of,
+    ChunkList, Commit, Entry, EntryValue, GitMode, Object, Person, Tree, decode, kind_of,
 };
 use serde::{Deserialize, Serialize};
 
@@ -431,6 +431,10 @@ fn fixed_id(tag: u8) -> ObjectId {
     ObjectId::from_bytes(&[tag; 32]).expect("32 bytes")
 }
 
+fn git_mode(value: &EntryValue<'_>, bytes: &'static [u8]) -> GitMode<'static> {
+    GitMode::new(value, bytes).expect("a git_mode of its entry's type")
+}
+
 /// The object corpus of `roundtrip.rs` and `objects.json`: every kind, conflicts with three
 /// and five terms with and without labels, a signed commit, a submodule entry and a
 /// `git_mode`.
@@ -514,7 +518,7 @@ pub fn object_corpus() -> Vec<(&'static str, Object<'static>)> {
                     Entry {
                         name: "dirmode",
                         value: EntryValue::Tree(fixed_id(0x24)),
-                        git_mode: Some(0o40_755),
+                        git_mode: Some(git_mode(&EntryValue::Tree(fixed_id(0x24)), b"40755")),
                     },
                     Entry {
                         name: "link",
@@ -528,7 +532,14 @@ pub fn object_corpus() -> Vec<(&'static str, Object<'static>)> {
                             executable: false,
                             size: 4,
                         },
-                        git_mode: Some(0o100_664),
+                        git_mode: Some(git_mode(
+                            &EntryValue::File {
+                                id: fixed_id(0x26),
+                                executable: false,
+                                size: 4,
+                            },
+                            b"100664",
+                        )),
                     },
                     Entry {
                         name: "sub",
