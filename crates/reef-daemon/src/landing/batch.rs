@@ -1535,6 +1535,22 @@ pub(crate) fn job_groups(missing: &[Need]) -> Vec<(String, Vec<String>)> {
 /// is new, or why not.
 pub(crate) type Submitted = Result<(crate::db::JobRow, bool), crate::executor::ExecutorError>;
 
+/// The digest key a submission on `repo` must name, from its open
+/// repository's backend. A repository that is not open is an error, never a
+/// guess at `gitTree`.
+fn tree_digest_for(
+    backend: Option<BackendKind>,
+    repo: RepoId,
+) -> Result<&'static str, crate::executor::ExecutorError> {
+    match backend {
+        Some(BackendKind::Git) => Ok("gitTree"),
+        Some(BackendKind::Reef) => Ok("reefTree"),
+        None => Err(crate::executor::ExecutorError::RepositoryNotOpen {
+            repo: repo.as_hex(),
+        }),
+    }
+}
+
 /// Submits the jobs `missing` needs on `ask`'s tree, by revision, as the
 /// landing service (R3.14's batches, R3.45's proposals), and charges each
 /// job to `ask.charged` (R3.20). The executor returns an identical open
@@ -1545,20 +1561,20 @@ pub(crate) fn submit_needs(
     ask: &Ask<'_>,
     missing: &[Need],
 ) -> Vec<(String, Submitted)> {
+    let backend = state
+        .repos
+        .get(ask.repo)
+        .map(|handle| handle.backend_kind());
     job_groups(missing)
         .into_iter()
         .map(|(kind, targets)| {
+            let tree_digest = match tree_digest_for(backend, ask.repo) {
+                Ok(digest) => digest,
+                Err(error) => return (kind, Err(error)),
+            };
             // A behavioral kind with no base reaches `check`'s refusal,
             // which the caller logs (R3.22).
             let base = ask.base.filter(|_| kind == reef_evidence::BEHAVIORAL_DIFF);
-            let tree_digest = match state
-                .repos
-                .get(ask.repo)
-                .map(|handle| handle.backend_kind())
-            {
-                Some(BackendKind::Reef) => "reefTree",
-                _ => "gitTree",
-            };
             let job = NewJob {
                 repo_id: ask.repo,
                 tree_id: ask.tree.to_owned(),
@@ -2642,6 +2658,27 @@ mod tests {
             checked(&evaluation(vec![require(Status::Error, &[], &[])])),
             Checked::Failed(_)
         ));
+    }
+
+    #[test]
+    fn a_repository_that_is_not_open_never_defaults_to_git() {
+        let repo: RepoId = "00000000000000aa".parse().unwrap();
+        assert_eq!(
+            tree_digest_for(Some(BackendKind::Git), repo).unwrap(),
+            "gitTree"
+        );
+        assert_eq!(
+            tree_digest_for(Some(BackendKind::Reef), repo).unwrap(),
+            "reefTree"
+        );
+        let error = tree_digest_for(None, repo).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::executor::ExecutorError::RepositoryNotOpen { .. }
+            ),
+            "{error}"
+        );
     }
 
     #[test]

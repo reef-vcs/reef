@@ -204,6 +204,13 @@ pub enum ExecutorError {
     /// The tree or revision a submission names: R3.01's reasons.
     #[error(transparent)]
     Tree(EvidenceError),
+    /// The repository's thread is not open, so its backend cannot be read:
+    /// a job must never guess `gitTree` for it.
+    #[error("repository {repo} is not open")]
+    RepositoryNotOpen {
+        /// The repository id, in hex.
+        repo: String,
+    },
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -223,6 +230,7 @@ impl Classify for ExecutorError {
             Self::TooMany { .. } => ErrorKind::Unavailable,
             Self::TokenNotLinked | Self::NotOwned { .. } => ErrorKind::PermissionDenied,
             Self::NotFound { .. } => ErrorKind::NotFound,
+            Self::RepositoryNotOpen { .. } => ErrorKind::Unavailable,
             Self::NotClaimed { .. }
             | Self::Finished { .. }
             | Self::Mismatch { .. }
@@ -349,7 +357,7 @@ impl ExecutorError {
                 (reason, metadata)
             }
             Self::Tree(source) => return source.reason(),
-            Self::Db(_) | Self::Task(_) => return None,
+            Self::Db(_) | Self::Task(_) | Self::RepositoryNotOpen { .. } => return None,
         })
     }
 }
