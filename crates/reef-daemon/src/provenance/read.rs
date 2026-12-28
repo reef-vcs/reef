@@ -247,6 +247,29 @@ pub fn read_records(
         .collect())
 }
 
+/// The subject digest key of a stored provenance envelope's payload,
+/// without checking its signature: what an invalid record can still show.
+fn unchecked_commit_key(envelope: &[u8]) -> Option<&'static str> {
+    let envelope: reef_evidence::Envelope = serde_json::from_slice(envelope).ok()?;
+    let payload = envelope.payload_bytes()?;
+    let value: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    let digest = value
+        .get("subject")?
+        .as_array()?
+        .first()?
+        .get("digest")?
+        .as_object()?;
+    if digest.len() != 1 {
+        return None;
+    }
+    let key = digest.keys().next()?;
+    match key.as_str() {
+        "gitCommit" => Some("gitCommit"),
+        "reefCommit" => Some("reefCommit"),
+        _ => None,
+    }
+}
+
 fn record_message(
     stored: &StoredProvenance,
     checked: Option<&Verified>,
@@ -279,6 +302,9 @@ fn record_message(
             );
         }
         message.commit_id.clone_from(&row.commit_id);
+        if let Some(key) = unchecked_commit_key(&row.envelope) {
+            message.commit_digest = key.to_owned();
+        }
         message.recorded_at = Some(timestamp(recorded_at));
         message.identity = Some(unverified_identity(witnessed_at));
         return message;

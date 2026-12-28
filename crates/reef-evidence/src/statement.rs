@@ -1,5 +1,7 @@
-//! The claim: an in-toto Statement v1 about one git tree, with Reef's v1
-//! predicate.
+//! The claim: an in-toto Statement v1 about one tree, with Reef's v1
+//! predicate. The subject's digest key is `gitTree` for a git tree id or
+//! `reefTree` for a Reef BLAKE3 tree id (ADR 0128 decision 16); the example
+//! shows `gitTree`.
 //!
 //! ```json
 //! {"_type":"https://in-toto.io/Statement/v1",
@@ -46,7 +48,8 @@ pub struct Statement {
     #[serde(rename = "_type")]
     #[schemars(extend("const" = "https://in-toto.io/Statement/v1"))]
     pub type_: String,
-    /// Exactly one: the tree, `{"name": "tree", "digest": {"gitTree": <hex>}}`.
+    /// Exactly one: the tree, `{"name": "tree", "digest": {"gitTree": <hex>}}`
+    /// or `{"reefTree": <hex>}`.
     #[schemars(length(min = 1, max = 1))]
     pub subject: Vec<ResourceDescriptor>,
     /// `urn:reef-vcs:evidence:v1`.
@@ -96,8 +99,8 @@ pub struct ResourceDescriptor {
     /// Where an artifact can be fetched; Reef does not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    /// Algorithm to lowercase hex digest: `gitTree` for the subject, and
-    /// `sha256` for an artifact.
+    /// Algorithm to lowercase hex digest: `gitTree` or `reefTree` for the
+    /// subject, and `sha256` for an artifact.
     pub digest: BTreeMap<String, String>,
     /// An artifact's media type, such as `text/plain`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
