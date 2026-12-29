@@ -4081,6 +4081,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tonic-prost",
+ "tower",
 ]
 
 [[package]]
@@ -4102,6 +4103,31 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "reef-sync"
+version = "0.5.1"
+dependencies = [
+ "base64 0.23.1",
+ "http-body-util",
+ "hyper-util",
+ "prost",
+ "rand",
+ "rcgen",
+ "reef-api",
+ "reef-client",
+ "reef-error",
+ "reef-evidence",
+ "reef-objects",
+ "reef-store-core",
+ "reef-store-testing",
+ "rustls",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tower",
 ]
 
 [[package]]

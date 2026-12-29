@@ -1,4 +1,4 @@
-//! The `subscriptions` case (ADR 0127 decision 13).
+//! The `subscriptions` and `log_reach` cases (ADR 0127 decision 13).
 
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,105 @@ async fn frame(
         Ok(result) => need(result?, "the subscription ended before a frame"),
         Err(_) => Err(CaseError::failed("no subscription frame within 16 s")),
     }
+}
+
+/// Writes whose operations are over 4 MiB together are listed in pages a
+/// client can decode (`messages_fit`).
+pub(crate) async fn large_log_fits(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("large-log", "").await?;
+    let (commit, encoding) = fixtures::empty_commit(0x04);
+    ok(
+        "PutObjects of one commit",
+        suite
+            .put_objects(&suite.tokens.write, &repo.id, vec![encoding], Vec::new())
+            .await,
+    )?;
+    // 14 operations of 1,000 names of 238 bytes are about 4.2 MiB. Ten are
+    // some 5 KiB over a page, so a store that cuts later than that puts ten
+    // on one.
+    let filler = "x".repeat(229);
+    let mut written = Vec::new();
+    for call in 0..14 {
+        let updates = (0..1_000)
+            .map(|name| v1::RefUpdate {
+                r#ref: Some(v1::Ref {
+                    name: Some(v1::r#ref::Name::Bookmark(format!(
+                        "{call:03}-{name:04}-{filler}"
+                    ))),
+                }),
+                expected_commit_id: String::new(),
+                new_commit_id: commit.hex(),
+                visibility: 0,
+            })
+            .collect();
+        let response = ok(
+            "UpdateRefs of 1,000 long names",
+            suite
+                .update_refs(
+                    &suite.tokens.write,
+                    v1::UpdateRefsRequest {
+                        repository: repo.id.clone(),
+                        updates,
+                        description: String::new(),
+                        agent: String::new(),
+                    },
+                )
+                .await,
+        )?;
+        written.push(need(response.operation, "UpdateRefs answered no operation")?.sequence);
+    }
+
+    // From the start, and from where ten are left, so that a store whose
+    // page holds nine of them has one over.
+    let before_first = written.first().map_or(0, |first: &u64| first - 1);
+    for (after_sequence, expected) in [(before_first, &written[..]), (written[3], &written[4..])] {
+        let mut listed = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let page = ok(
+                "ListStoreOperations of a log over 4 MiB",
+                suite
+                    .list_store_operations(
+                        &suite.tokens.read,
+                        v1::ListStoreOperationsRequest {
+                            repository: repo.id.clone(),
+                            after_sequence,
+                            page_size: 0,
+                            page_token,
+                        },
+                    )
+                    .await,
+            )?;
+            ensure(
+                !page.operations.is_empty(),
+                "a page of the large log is empty",
+            )?;
+            let bytes: usize = page
+                .operations
+                .iter()
+                .map(prost::Message::encoded_len)
+                .sum();
+            ensure(
+                bytes <= limits::MAX_BATCH_BYTES,
+                format!("a page of the log holds {bytes} bytes of operations"),
+            )?;
+            listed.extend(page.operations.iter().map(|op| op.sequence));
+            page_token = page.next_page_token;
+            if page_token.is_empty() {
+                break;
+            }
+            ensure(
+                listed.last() == Some(&page.head_sequence),
+                "a cut page does not reach exactly its last operation",
+            )?;
+            ensure(listed.len() < expected.len(), "the listing does not end")?;
+        }
+        ensure(
+            listed == expected,
+            format!("the pages list {listed:?}, not {expected:?}"),
+        )?;
+    }
+    Ok(())
 }
 
 /// `subscriptions`: replay after a sequence then live, filters, a keepalive
@@ -505,4 +604,101 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
         }
     }
     finish(&skips)
+}
+
+/// Every page of `repo`'s log after `after_sequence`, one operation a page.
+async fn pages(
+    suite: &Suite,
+    repo: &str,
+    after_sequence: u64,
+) -> Result<Vec<v1::ListStoreOperationsResponse>, CaseError> {
+    let mut pages: Vec<v1::ListStoreOperationsResponse> = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let page = ok(
+            "ListStoreOperations",
+            suite
+                .list_store_operations(
+                    &suite.tokens.read,
+                    v1::ListStoreOperationsRequest {
+                        repository: repo.to_owned(),
+                        after_sequence,
+                        page_size: 1,
+                        page_token: page_token.clone(),
+                    },
+                )
+                .await,
+        )?;
+        page_token.clone_from(&page.next_page_token);
+        pages.push(page);
+        ensure(pages.len() <= 100, "the listing does not end")?;
+        if page_token.is_empty() {
+            return Ok(pages);
+        }
+    }
+}
+
+/// `log_reach`: every page of the log carries the store's epoch and how far
+/// it reaches: no further than the next page's first operation, and on the
+/// last page as far as the repository's head.
+pub(crate) async fn log_reach(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("reach", "main").await?;
+    let (commit, encoding) = fixtures::empty_commit(0x03);
+    ok(
+        "PutObjects of one commit",
+        suite
+            .put_objects(&suite.tokens.write, &repo.id, vec![encoding], Vec::new())
+            .await,
+    )?;
+    for bookmark in ["a", "b", "c"] {
+        ok(
+            "UpdateRefs",
+            update_bookmark(suite, &repo.id, bookmark, "", &commit.hex()).await,
+        )?;
+    }
+    let now = ok(
+        "GetRepository",
+        suite.get_repository(&suite.tokens.read, &repo.id).await,
+    )?;
+    let now = need(now.repository, "GetRepository answered no repository")?;
+
+    let listed = pages(suite, &repo.id, 0).await?;
+    ensure(
+        listed.len() >= 3,
+        "three updates are on fewer than three pages",
+    )?;
+    for page in &listed {
+        ensure(
+            page.epoch == now.epoch,
+            format!("a page's epoch is {}, not {}", page.epoch, now.epoch),
+        )?;
+        let last = page.operations.last().map_or(0, |op| op.sequence);
+        ensure(
+            page.head_sequence >= last,
+            "a page reaches less far than its own operations",
+        )?;
+    }
+    for pair in listed.windows(2) {
+        let next = need(pair[1].operations.first(), "a later page is empty")?;
+        ensure(
+            pair[0].head_sequence < next.sequence,
+            "a page claims to reach an operation that only a later page lists",
+        )?;
+    }
+    let last = need(listed.last(), "no pages")?;
+    ensure(
+        last.head_sequence == now.head_sequence,
+        format!(
+            "the last page reaches {}, not the head {}",
+            last.head_sequence, now.head_sequence
+        ),
+    )?;
+
+    let past = pages(suite, &repo.id, now.head_sequence).await?;
+    ensure(
+        matches!(past.as_slice(), [page] if page.operations.is_empty()
+            && page.head_sequence == now.head_sequence
+            && page.epoch == now.epoch),
+        "a listing after the head does not say that it reaches the head",
+    )
 }
