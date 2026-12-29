@@ -3,15 +3,15 @@
 //! replica may write.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use hyper::body::Bytes;
 use tokio::time::timeout;
 
-use super::Ownership;
-use super::beat::{Answer, Ask, Beat, Found, Outcome};
+use super::beat::{Answer, Ask, Beat, Found, Outcome, names};
 use super::record::{DbIdentity, Id, OwnerRecord, Row};
-use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
+use super::{Ownership, RECORD_LIMIT};
+use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned, Slot};
 use crate::clock::Clock;
 use crate::config::OwnershipConfig;
 use crate::db::{Database, DbError, Pool, Session, commit, meta};
@@ -23,12 +23,20 @@ use crate::locks::{LOCK_SPACE, OWNERSHIP_LOCK};
 const LOCK_SETTINGS: &str = "-c statement_timeout=5s -c lock_timeout=2s \
      -c idle_session_timeout=20s -c idle_in_transaction_session_timeout=10s \
      -c synchronous_commit=on";
-/// The record's PUT and GET: one attempt. The next beat writes the same
-/// pending pair again.
+/// A backend of the server, told from a later one that has its process id.
+#[derive(Clone, Copy)]
+struct Backend {
+    pid: i32,
+    started: SystemTime,
+}
+
+/// The record's PUT and GET: one attempt, in the fence's own slot. The next
+/// beat writes the same pending pair again.
 const RECORD_ATTEMPTS: Attempts<'static> = Attempts {
-    timeout: Duration::from_secs(5),
+    timeout: RECORD_LIMIT,
     retries: 0,
     may_write: &|| true,
+    slot: Slot::Fence,
 };
 
 /// Why a beat ended without an outcome.
@@ -38,7 +46,7 @@ enum BeatError {
     Db(#[from] DbError),
     #[error(transparent)]
     Bucket(#[from] BucketError),
-    #[error("the turn ran out of time")]
+    #[error("no answer in time")]
     OutOfTime,
     #[error("the system's random source failed")]
     Random,
@@ -55,6 +63,8 @@ impl From<tokio_postgres::Error> for BeatError {
 pub(crate) enum Tick {
     /// The generation advanced.
     Advanced,
+    /// The generation advanced, and this replica is not owner-valid from it.
+    Lapsed,
     /// A lost step 4 was committed.
     Recovered,
     /// The record names another database.
@@ -70,8 +80,9 @@ impl Tick {
     pub(crate) fn wait(self, beat: Duration, retry: Duration, poll: Duration) -> Duration {
         match self {
             Self::Advanced => beat,
-            // The recovered advance may give no validity; the next one does.
-            Self::Recovered => Duration::ZERO,
+            // An advance dated before an outage, or a recovered one, may give
+            // no validity; the next one does.
+            Self::Recovered | Self::Lapsed => Duration::ZERO,
             Self::Failed => retry,
             Self::NotOwner | Self::NotHolder => poll,
         }
@@ -83,17 +94,24 @@ impl Tick {
 struct Holder {
     session: Option<Session>,
     holds: bool,
-    /// Set after a beat found the record naming another database: the
-    /// database's `owner_id` then. Only a new one is worth another try.
-    stopped_for: Option<Id>,
+    /// The backend of the session that took the lock, until that session gives
+    /// it up.
+    locked_by: Option<Backend>,
+    /// Set after a beat found the record naming another database. It competes
+    /// again once the record names this one.
+    stopped: bool,
+    /// Set by a turn that answered [`Tick::Lapsed`], for the next.
+    hurried: bool,
 }
 
-/// How long a whole turn of the heartbeat and a whole poll may take. Each
-/// bounds every await inside it, so that none needs a limit of its own.
+/// How long a whole turn of the heartbeat and a whole poll may take, which
+/// bounds every await inside them, and how long one step on the lock's session
+/// may take, which keeps a silent session from using up a turn.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub(crate) turn: Duration,
     pub(crate) poll: Duration,
+    pub(crate) statement: Duration,
 }
 
 pub(crate) struct Owner {
@@ -202,7 +220,8 @@ impl Owner {
     }
 
     /// Reads the generation once, within the poll's limit. A poll that runs
-    /// out of time drops its connection, which closes it.
+    /// out of time closes its connection and every idle one: they were made
+    /// over the same path, and each would cost a later poll its limit.
     pub(crate) async fn poll(&self) -> Result<(), DbError> {
         let poll = async {
             let client = self.pool.get().await?;
@@ -214,9 +233,10 @@ impl Owner {
             }
             Ok(())
         };
-        timeout(self.limits.poll, poll)
-            .await
-            .unwrap_or_else(|_| Err(DbError::Unreachable("no answer to the poll".to_owned())))
+        timeout(self.limits.poll, poll).await.unwrap_or_else(|_| {
+            self.pool.drop_idle();
+            Err(DbError::Unreachable("no answer to the poll".to_owned()))
+        })
     }
 
     /// Takes lock 3 if it is free, and beats once if this replica holds it,
@@ -226,7 +246,7 @@ impl Owner {
         let turn = async {
             let tick = self.turn(&mut holder).await?;
             if matches!(tick, Tick::NotOwner | Tick::Failed) {
-                release(&mut holder).await;
+                self.release(&mut holder).await;
             }
             Ok(tick)
         };
@@ -244,14 +264,9 @@ impl Owner {
     }
 
     async fn turn(&self, holder: &mut Holder) -> Result<Tick, BeatError> {
-        if let Some(stopped) = holder.stopped_for {
-            let client = self.pool.get().await?;
-            let found = meta::read(&*client).await;
-            client.answered();
-            match found? {
-                Some(found) if found.row.owner_id == stopped => return Ok(Tick::NotOwner),
-                _ => holder.stopped_for = None,
-            }
+        let hurried = std::mem::take(&mut holder.hurried);
+        if holder.stopped && !self.record_names_this().await? {
+            return Ok(Tick::NotOwner);
         }
         let session = match &mut holder.session {
             Some(session) if !session.is_closed() => session,
@@ -261,39 +276,112 @@ impl Owner {
             }
         };
         if !holder.holds {
-            let taken = session
-                .query_one(
-                    "SELECT pg_try_advisory_lock($1, $2)",
+            if let Some(abandoned) = holder.locked_by.take() {
+                self.end(session, abandoned).await?;
+            }
+            let taken = self
+                .step(session.query_one(
+                    "SELECT pg_try_advisory_lock($1, $2), pid, backend_start
+                     FROM pg_stat_activity WHERE pid = pg_backend_pid()",
                     &[&LOCK_SPACE, &OWNERSHIP_LOCK],
-                )
+                ))
                 .await?;
             holder.holds = taken.get(0);
             if !holder.holds {
                 return Ok(Tick::NotHolder);
             }
+            holder.locked_by = Some(Backend {
+                pid: taken.get(1),
+                started: taken.get(2),
+            });
         }
-        let mut owner_id = None;
-        let outcome = self.drive(session, &mut owner_id).await?;
+        let outcome = self.drive(session).await?;
+        let was_stopped = std::mem::replace(&mut holder.stopped, outcome == Outcome::NotOwner);
         Ok(match outcome {
+            // One beat is hurried, so that a cause that stays cannot make the
+            // loop spin.
+            Outcome::Advanced if !hurried && !self.is_valid() => {
+                holder.hurried = true;
+                Tick::Lapsed
+            }
             Outcome::Advanced => Tick::Advanced,
             Outcome::Recovered => Tick::Recovered,
             Outcome::Retry => Tick::Failed,
             Outcome::NotOwner => {
-                tracing::warn!(
-                    "the ownership record names another database; this replica stops advancing"
-                );
-                holder.stopped_for = owner_id;
+                if !was_stopped {
+                    tracing::warn!(
+                        "the ownership record names another database; this replica stops \
+                         advancing until it names this one"
+                    );
+                }
                 Tick::NotOwner
             }
         })
     }
 
-    /// Runs one beat, answering each thing it asks for.
-    async fn drive(
+    /// Whether the record names this database, read without the lock. It says
+    /// only that competing is worth it: validity comes from advances alone.
+    async fn record_names_this(&self) -> Result<bool, BeatError> {
+        let client = self.pool.get().await?;
+        let found = meta::read(&*client).await;
+        client.answered();
+        let Some(meta) = found? else {
+            return Ok(false);
+        };
+        Ok(self
+            .read_record()
+            .await?
+            .is_some_and(|found| names(&found.record, &meta.row, &self.identity)))
+    }
+
+    /// Ends a session of this replica's that was given up while it held the
+    /// lock, if it still waits for a request. A server that got its last one,
+    /// behind a peer that passes no answer back, would hold the lock for
+    /// another `idle_session_timeout`. A session that is still busy, as with a
+    /// commit that waits on a standby, is left to finish.
+    async fn end(&self, session: &Session, abandoned: Backend) -> Result<(), BeatError> {
+        self.step(session.execute(
+            "SELECT pg_terminate_backend(pid, 500) FROM pg_stat_activity
+             WHERE pid = $1 AND backend_start = $2 AND state LIKE 'idle%'",
+            &[&abandoned.pid, &abandoned.started],
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// One step on the lock's session, given up after its limit.
+    async fn step<T, E: Into<BeatError>>(
         &self,
-        session: &mut Session,
-        owner_id: &mut Option<Id>,
-    ) -> Result<Outcome, BeatError> {
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, BeatError> {
+        timeout(self.limits.statement, work)
+            .await
+            .map_err(|_| BeatError::OutOfTime)?
+            .map_err(Into::into)
+    }
+
+    /// Gives up the lock, if held.
+    async fn release(&self, holder: &mut Holder) {
+        if holder.holds
+            && let Some(session) = &holder.session
+        {
+            let unlocked = self
+                .step(session.execute(
+                    "SELECT pg_advisory_unlock($1, $2)",
+                    &[&LOCK_SPACE, &OWNERSHIP_LOCK],
+                ))
+                .await;
+            if unlocked.is_ok() {
+                holder.locked_by = None;
+            } else {
+                holder.session = None;
+            }
+        }
+        holder.holds = false;
+    }
+
+    /// Runs one beat, answering each thing it asks for.
+    async fn drive(&self, session: &mut Session) -> Result<Outcome, BeatError> {
         let fresh = Id::random().map_err(|_| BeatError::Random)?;
         let now_ms = self.clock.now_ms();
         let (mut beat, mut ask) = Beat::start(self.identity.clone(), fresh, now_ms);
@@ -302,11 +390,11 @@ impl Owner {
                 Ask::ReadRecord => Answer::Record(self.read_record().await?),
                 Ask::ReadRow => {
                     let sent = self.clock.boot_now();
-                    let found = meta::read(&**session)
+                    let found = self
+                        .step(meta::read(&**session))
                         .await?
                         .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()))?;
                     self.observe(&found.row, sent);
-                    *owner_id = Some(found.row.owner_id);
                     Answer::Row(found.row)
                 }
                 Ask::Prepare {
@@ -314,17 +402,24 @@ impl Owner {
                     pending,
                     seen,
                 } => {
-                    let tx = session.transaction().await?;
-                    let prepared = meta::prepare(&tx, owner_id, pending, seen).await?;
-                    commit(tx).await?;
-                    Answer::Prepared(prepared)
+                    let prepare = async {
+                        let tx = session.transaction().await?;
+                        let prepared = meta::prepare(&tx, owner_id, pending, seen).await?;
+                        commit(tx).await?;
+                        Ok::<_, DbError>(prepared)
+                    };
+                    Answer::Prepared(self.step(prepare).await?)
                 }
                 Ask::Put { record, etag } => Answer::Put(self.put_record(&record, etag).await?),
                 Ask::Finish { owner_id, pending } => {
                     let sent = self.clock.boot_now();
-                    let tx = session.transaction().await?;
-                    let finished = meta::finish(&tx, owner_id, pending).await?;
-                    commit(tx).await?;
+                    let finish = async {
+                        let tx = session.transaction().await?;
+                        let finished = meta::finish(&tx, owner_id, pending).await?;
+                        commit(tx).await?;
+                        Ok::<_, DbError>(finished)
+                    };
+                    let finished = self.step(finish).await?;
                     if finished {
                         self.seen().observe(pending.generation, false, sent);
                     }
@@ -360,22 +455,4 @@ impl Owner {
             .await?;
         Ok(matches!(written, Owned::Landed { .. }))
     }
-}
-
-/// Gives up the lock, if held.
-async fn release(holder: &mut Holder) {
-    if holder.holds
-        && let Some(session) = &holder.session
-    {
-        let unlocked = session
-            .execute(
-                "SELECT pg_advisory_unlock($1, $2)",
-                &[&LOCK_SPACE, &OWNERSHIP_LOCK],
-            )
-            .await;
-        if unlocked.is_err() {
-            holder.session = None;
-        }
-    }
-    holder.holds = false;
 }

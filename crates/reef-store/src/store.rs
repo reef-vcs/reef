@@ -28,8 +28,8 @@ use crate::db::repos::{self, Repository};
 use crate::db::{self, Database, DbError, Pool, Pooled, commit, meta, migrate};
 use crate::keys::{Keks, KeyError};
 use crate::ledger::{Ledger, LedgerError};
-use crate::owner::record::OwnerRecord;
-use crate::owner::{self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, TURN_LIMIT};
+use crate::owner::record::{DbIdentity, OwnerRecord, Row};
+use crate::owner::{self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT};
 
 /// What a refused caller waits before it tries again.
 const RETRY_AFTER_MS: u64 = 1000;
@@ -51,6 +51,8 @@ pub struct Knobs {
     pub turn_limit: Duration,
     /// The longest one poll may take.
     pub poll_limit: Duration,
+    /// The longest one step on the lock's session may take.
+    pub statement_limit: Duration,
 }
 
 impl Default for Knobs {
@@ -62,6 +64,7 @@ impl Default for Knobs {
             background: true,
             turn_limit: TURN_LIMIT,
             poll_limit: POLL_LIMIT,
+            statement_limit: STEP_LIMIT,
         }
     }
 }
@@ -106,6 +109,23 @@ pub enum StartError {
     /// The database holds no store, or `init` did not finish.
     #[error("the database holds no store: run `reef-store init`")]
     NotInitialized,
+    /// The record names this database under another `ownership.instance`.
+    #[error(
+        "the ownership record names this database as instance {recorded:?} (system identifier \
+         {system_identifier}, database oid {database_oid}), and this configuration as \
+         {configured:?}. If this is the database the record means, set ownership.instance = \
+         {recorded:?}; a copy of it must not write this bucket"
+    )]
+    OtherInstance {
+        /// The record's `instance`.
+        recorded: String,
+        /// This configuration's.
+        configured: String,
+        /// The record's and this database's.
+        system_identifier: u64,
+        /// The record's and this database's.
+        database_oid: u32,
+    },
     /// The bucket prefix belongs to another store.
     #[error("the bucket prefix holds another store's ownership record: {0}")]
     OtherStore(String),
@@ -129,6 +149,7 @@ impl StartError {
             | Self::Keys(_)
             | Self::CurrentKeyUnopened(_)
             | Self::RetiredKeysLeft { .. }
+            | Self::OtherInstance { .. }
             | Self::OtherStore(_)
             | Self::Probe(ProbeError::NoConditionalWrites | ProbeError::StaleListing)
             | Self::Db(DbError::Setup(_))
@@ -143,7 +164,7 @@ impl Classify for StartError {
         match self {
             Self::Config(error) => error.kind(),
             Self::Keys(error) | Self::CurrentKeyUnopened(error) => error.kind(),
-            Self::RetiredKeysLeft { .. } => ErrorKind::InvalidArgument,
+            Self::RetiredKeysLeft { .. } | Self::OtherInstance { .. } => ErrorKind::InvalidArgument,
             Self::Db(error) => error.kind(),
             Self::Migrate(error) => error.kind(),
             Self::Bucket(error) => error.kind(),
@@ -180,6 +201,23 @@ pub(crate) async fn read_record(
     owner::parse_record(&body)
         .map(Some)
         .ok_or_else(|| StartError::Record("meta/owner is not an ownership record".to_owned()))
+}
+
+/// Refuses where `record` names this database but for `ownership.instance`.
+pub(crate) fn check_instance(
+    record: &OwnerRecord,
+    row: Row,
+    identity: &DbIdentity,
+) -> Result<(), StartError> {
+    if !owner::renamed(record, &row, identity) {
+        return Ok(());
+    }
+    Err(StartError::OtherInstance {
+        recorded: record.identity.instance.clone(),
+        configured: identity.instance.clone(),
+        system_identifier: identity.system_identifier,
+        database_oid: identity.database_oid,
+    })
 }
 
 /// What a replica's requests share.
@@ -230,23 +268,37 @@ impl Store {
         let client = pool.get().await?;
         let found = meta::read(&*client)
             .await?
-            .filter(|found| found.row.generation > 0)
             .ok_or(StartError::NotInitialized)?;
-        let signing = db::keys::current(&*client)
-            .await?
-            .ok_or(StartError::NotInitialized)?;
-        keks.open(&signing.key_id, &signing.sealed)?;
+        let signing = db::keys::current(&*client).await?;
         client.answered();
+        let signing = signing.filter(|_| found.row.generation > 0);
+        if let Some(signing) = &signing {
+            keks.open(&signing.key_id, &signing.sealed)?;
+        }
 
         let prefix = config.bucket.prefix.clone();
         let bucket = bucket_client(bucket, &mut Registry::default());
         bucket.probe_conditional_writes(&prefix).await?;
-        if let Some(record) = read_record(&bucket, &prefix).await?
+        let record = read_record(&bucket, &prefix).await?;
+        if let Some(record) = &record
             && record.store_id != found.row.store_id
         {
             return Err(StartError::OtherStore(format!("store {}", record.store_id)));
         }
         let identity = owner::identity(&database, &pool, &config.ownership).await?;
+        let renamed = record.as_ref().map_or(Ok(()), |record| {
+            check_instance(record, found.row, &identity)
+        });
+        if signing.is_none() {
+            // `init` did not finish. It refuses another instance, so sending
+            // the operator to it would send them back here.
+            renamed?;
+            return Err(StartError::NotInitialized);
+        }
+        // A replica over a finished store still serves what the ledger holds.
+        if let Err(error) = renamed {
+            tracing::warn!(error = %error, "this replica will not take ownership");
+        }
         let owner = Arc::new(Owner::new(
             database,
             pool.clone(),
@@ -257,6 +309,7 @@ impl Store {
             Limits {
                 turn: knobs.turn_limit,
                 poll: knobs.poll_limit,
+                statement: knobs.statement_limit,
             },
         ));
         let ledger = Ledger::new(pool.clone(), bucket, prefix, owner.clone());
@@ -508,6 +561,10 @@ fn ledger(error: LedgerError) -> Status {
     match error {
         LedgerError::Blocked => unavailable_cause("repository_blocked", RETRY_AFTER_MS),
         LedgerError::NotOwner => not_owner(),
+        LedgerError::Moved => {
+            tracing::warn!("{error}");
+            unavailable(RETRY_AFTER_MS)
+        }
         LedgerError::Db(error) => database(error),
         LedgerError::Bucket(error) => {
             tracing::warn!(error = %error, "a request failed on the bucket");

@@ -10,16 +10,21 @@
 
 mod support;
 
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use hyper::body::Bytes;
 use reef_api::store::v1;
 use reef_store::Store;
-use reef_store::bucket::Condition;
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
+use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 use reef_store::clock::SystemClock;
 use support::TestServices;
-use support::store::{TestStore, caller, cause, create_request};
+use support::store::{TestStore, caller, cause, create_request, until};
+use tokio::time::timeout;
 
 async fn get(replica: &Store, name: &str) -> Result<v1::Repository, tonic::Status> {
     replica
@@ -294,4 +299,116 @@ async fn a_rollback_that_agrees_with_the_ledger_moves_the_mark_down() {
     add_operations(&store, repo_id, 3, 3, "two").await;
     let status = get(&replica, "a").await.unwrap_err();
     assert_eq!(cause(&status), "repository_blocked");
+}
+
+/// A bucket whose ledger PUTs never answer once `armed`, and how many wait.
+struct HeldLedger {
+    inner: Arc<dyn Bucket>,
+    armed: AtomicBool,
+    waiting: AtomicUsize,
+}
+
+#[async_trait]
+impl Bucket for HeldLedger {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        if self.armed.load(Ordering::SeqCst) && key.as_str().contains("/l/") {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        self.inner.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.inner.list(request).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_heartbeat_does_not_wait_for_the_replicas_other_requests() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bucket = Arc::new(HeldLedger {
+        inner: store.s3.clone(),
+        armed: AtomicBool::new(false),
+        waiting: AtomicUsize::new(0),
+    });
+    let replica = Arc::new(
+        store
+            .replica_with(bucket.clone(), Arc::new(SystemClock))
+            .await,
+    );
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    create(&replica, "a").await.unwrap();
+    let (repo, _) = id_of(&store, "a").await;
+    add_operations(&store, repo, 2, 100, "one").await;
+
+    bucket.armed.store(true, Ordering::SeqCst);
+    // Sixteen PUTs each: more than the replica's 64 slots.
+    let reads: Vec<_> = (0..5)
+        .map(|_| {
+            let replica = replica.clone();
+            tokio::spawn(async move { get(&replica, "a").await })
+        })
+        .collect();
+    until("every slot is held", async || {
+        bucket.waiting.load(Ordering::SeqCst) == 64
+    })
+    .await;
+
+    let ended = timeout(Duration::from_secs(3), replica.hooks().beat())
+        .await
+        .expect("the beat does not queue behind the ledger's PUTs");
+    assert_eq!(ended, "advanced");
+    for read in reads {
+        read.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_the_database_no_longer_holds_is_not_shown() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, _) = owner(&store).await;
+    // The head outlives its operation, and then an operation below the head
+    // is the one that is gone.
+    for (name, gone) in [("head", 3), ("hole", 2)] {
+        create(&replica, name).await.unwrap();
+        let (repo, id) = id_of(&store, name).await;
+        add_operations(&store, repo, 2, 3, name).await;
+        store
+            .sql()
+            .await
+            .execute(
+                "DELETE FROM operations WHERE repo_id = $1 AND sequence = $2",
+                &[&repo, &i64::from(gone)],
+            )
+            .await
+            .unwrap();
+
+        let refused = get(&replica, name).await.expect_err(name);
+
+        assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+        assert_eq!(blocked(&store, repo).await, None);
+        assert_eq!(store.object(&key(&id, 3)).await, None, "{name}");
+    }
 }

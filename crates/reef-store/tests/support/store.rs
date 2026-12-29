@@ -31,6 +31,7 @@ pub(crate) const BY_HAND: Knobs = Knobs {
     background: false,
     turn_limit: Duration::from_secs(20),
     poll_limit: Duration::from_secs(10),
+    statement_limit: Duration::from_secs(7),
 };
 
 fn random_hex() -> String {

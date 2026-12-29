@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use hyper::body::Bytes;
 use reef_error::{Classify, ErrorKind};
 
-pub use client::{Attempts, BucketMetrics, Client, Owned, ProbeError};
+pub use client::{Attempts, BucketMetrics, Client, Owned, ProbeError, Slot};
 pub use s3::S3Bucket;
 
 /// An object's whole name in the bucket, its configured prefix included.

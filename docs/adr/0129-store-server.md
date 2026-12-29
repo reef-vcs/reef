@@ -1117,8 +1117,9 @@ A check of decisions 3, 4 and 8 against a model and a real database, made before
 - Step 4 is conditional on the generation and that `write_id`.
 - A PUT is sent only after step 2's commit returned success, or a later read showed the pair.
 - A 412 whose body holds another `write_id` leaves the pending pair in place. A replica's read of generation `g` with no pair is therefore older than every PUT of `g + 1`, which the next rule needs.
-- A replica that fails step 1 releases the lock, and does not compete for it again until `store_meta.owner_id` changes.
-- The record's PUT is one attempt of 5 s. A beat that fails is retried after 1 s with the same pending write. A beat that finds a lost step 4 finishes it and beats again at once.
+- A replica that fails step 1 releases the lock. It then reads the record on each poll, without the lock, and competes again once the record names its database. That read gives no validity.
+- The record's PUT is one attempt of 5 s. A beat that fails is retried after 6 s with the same pending write: longer than a poll, so that another replica can take the lock meanwhile. A beat that finds a lost step 4 finishes it and beats again at once. So does one whose advance leaves the holder not owner-valid, as the first after an outage can, but not twice in a row.
+- The record's GET and PUT wait in a slot of their own, beside decision 13's 64 bucket requests, so a replica's other requests cannot hold up its heartbeat.
 - The lock session sets `idle_session_timeout`, `idle_in_transaction_session_timeout`, `statement_timeout`, `lock_timeout` and TCP keepalives, so that a stalled holder gives up the lock. These serve liveness only. No safety rule depends on them, and no timeout ends a commit that is waiting for a synchronous standby.
 
 **Owner-valid (decision 8).** An advance that a replica sees late is not a new one. Its host may have slept, or the commit of step 4 may have waited on a synchronous standby and become visible long after the PUT landed. A replica that dates the advance to when it sees it can be owner-valid after a takeover.
@@ -1129,7 +1130,7 @@ A check of decisions 3, 4 and 8 against a model and a real database, made before
 - The lock holder follows the same rule. It does not date an advance from its own PUT, because the PUT that landed may be an earlier attempt.
 - A write's locked statement is an observation too, dated before it is sent.
 
-Step 2 is visible before any PUT of its `write_id` is sent. So a read with no pending pair precedes the PUT, validity ends at most 30 s after the PUT landed, and a takeover waits 60 s after the last landing. The rule uses one host's suspend-counting clock and no database clock. With beats every 10 s and polls every 5 s, every replica keeps at least 10 s of validity. A newly started replica that does not hold the lock is owner-valid after it has seen one whole advance, not within one poll.
+Step 2 is visible before any PUT of its `write_id` is sent, on a server that accepts writes: a hot standby shows a commit only once it has replayed it, which `synchronous_commit` does not wait for, so every connection of the service, `migrate` and `init` sets `target_session_attrs=read-write`. So a read with no pending pair precedes the PUT, validity ends at most 30 s after the PUT landed, and a takeover waits 60 s after the last landing. The rule uses one host's suspend-counting clock and no database clock. With beats every 10 s and polls every 5 s, every replica keeps at least 10 s of validity. A newly started replica that does not hold the lock is owner-valid after it has seen one whole advance, not within one poll.
 
 **The write check (decision 8).** A write's locked statement refuses a generation lower than the last one the replica saw. A higher one is an observation, and the write then requires owner-valid. Requiring equality refuses a healthy write whenever a beat falls between two polls.
 
@@ -1137,6 +1138,7 @@ Step 2 is visible before any PUT of its `write_id` is sent. So a read with no pe
 
 - When the chain at the mark does not match, `ensure(p)` first walks down from `min(mark, p)` with GETs. A key with another chain is a conflict. A key with the same chain is the new lower bound. A missing key means keep going. It then keys upward from there.
 - The mark moves by compare-and-set, and may go down.
+- `ensure(p)` answers `UNAVAILABLE` unless it keyed every position through `p`. The database may have lost rows between the read of the head and the read of its chains, and a gap ends the keyed run.
 - A replica that is not owner-valid only GETs, and never raises the mark. Sequence 0 needs no key. The owner check runs before each PUT attempt.
 - `ledger_heads` records no epoch. Whatever raises a repository's epoch (PR 4) resets that repository's marks in the same transaction, or the fast path would show a position that has no key under the new epoch.
 
@@ -1144,13 +1146,16 @@ Step 2 is visible before any PUT of its `write_id` is sent. So a read with no pe
 
 **What remains.** Decision 8's split brain that keeps one identity is narrower, not closed. A replica that first meets such a copy while a pair is pending gains no validity from the shared beat. A replica that read the original before the copy was made and is then moved to it can, so both databases can have an owner-valid replica for up to 30 s. They never both land a later PUT. The owner-only deletions of PR 6 must be safe inside that window.
 
-**`init` (decision 8).** `init` commits `store_meta` with the first pair pending, then creates the record, then the epoch marker, then the first signing key. Run again after a failure, it finishes what is missing, only for the database the record names. It answers "already initialized" only when nothing is missing.
+**`init` (decision 8).** `init` commits `store_meta` with the first pair pending, then creates the record, then the epoch marker, then the first signing key. Run again after a failure, it finishes what is missing, only for the database the record names. It answers "already initialized" only when nothing is missing. Where the record names this database under another `ownership.instance`, `init` and a replica both say so and print the record's identity, instead of "already initialized" from one and "run `reef-store init`" from the other.
 
 **Sessions and TLS (decision 3).** The migration runner and the sessions that `init` and `key` hold locks on have no statement or lock timeout: a replica waits for the one ahead of it however long that takes. `database.tls = "require"` verifies the server's certificate chain and host name.
 
 **Time limits (decisions 3, 8 and 13).** A statement's timeout is the server's, so it ends nothing when the server stops answering. The replica keeps limits of its own.
 
-- A whole turn of the heartbeat has 20 s and a whole poll 10 s, so no step inside either needs its own. A turn that runs out closes its session, and the model lets a beat stop at any point.
+- A whole turn of the heartbeat has 20 s and a whole poll 10 s, so no await inside either can outlive them. A turn that runs out closes its session, and the model lets a beat stop at any point. A poll that runs out closes its connection and every idle one.
+- Each step on the lock's session has 7 s, past the server's `statement_timeout`. A step still unanswered then, a commit among them, is given up with the session.
+- These fit the 30 s of validity. The next beat starts 10 s after an advance, a peer that stops answering fails it within 10 s, and the one after it starts 6 s later, at 26 s.
+- A server that got a session's last statement, behind a peer that passes no answer back, would hold the lock for another `idle_session_timeout`. So a holder that connects again first ends the backend of its own that took the lock, if that backend is idle. A busy one, such as a commit that waits on a standby, is left to finish. To the model this is a lost lock session.
 - Making a connection, with its TCP handshake, TLS and startup exchange, has 10 s. What is sent on it afterwards, such as a migration's wait, is not bounded by this.
 - Every connection sets TCP keepalives and `tcp_user_timeout`, and a request waits 2 s for a pooled one.
 - A connection whose caller stopped waiting for an answer is closed, not returned to the pool.
@@ -1158,7 +1163,8 @@ Step 2 is visible before any PUT of its `write_id` is sent. So a read with no pe
 
 **The key commands (decisions 11 and 14).**
 
-- `key rotate` opens the current key before it writes, and refuses when it cannot. Without this, a host with another KEK retires the key and no replica starts again. `--lost-kek` is for a KEK that is gone: it retires the key unopened.
+- `key rotate` opens the current key before it writes, refuses when it cannot, and seals the new key under the KEK that opened the old one. Without this, a host with another KEK, or one that lists a new KEK first before the replicas hold it, retires the key and no replica starts again. `--lost-kek` is for a KEK that is gone: it retires the key unopened and seals under the first listed KEK.
+- This replaces decision 11's "The first is current". The current KEK is the one the current signing key is sealed under. The first listed KEK seals a new store's key and is where `key rewrap` moves every key; no other command moves them.
 - `key rewrap` leaves a retired key that no listed KEK opens, names it, moves the rest, and exits 2. A current key it cannot open stops the whole run.
 - `init --create-kek` creates the file only after it has found no signing key and no other store. The key is written under another name and linked into place.
 - `key rotate` and `key rewrap` refuse a database newer than the build, as `migrate` and `init` do.

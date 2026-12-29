@@ -63,11 +63,12 @@ impl Store {
 pub struct Hooks<'a>(&'a Store);
 
 impl Hooks<'_> {
-    /// Takes lock 3 if it is free and beats once: `advanced`, `recovered`,
-    /// `not_owner`, `not_holder` or `failed`.
+    /// Takes lock 3 if it is free and beats once: `advanced`, `lapsed`,
+    /// `recovered`, `not_owner`, `not_holder` or `failed`.
     pub async fn beat(&self) -> &'static str {
         match self.0.replica.owner.beat().await {
             Tick::Advanced => "advanced",
+            Tick::Lapsed => "lapsed",
             Tick::Recovered => "recovered",
             Tick::NotOwner => "not_owner",
             Tick::NotHolder => "not_holder",

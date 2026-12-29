@@ -18,7 +18,9 @@ use crate::keys::{self, Keks, KeyError};
 use crate::locks::{FIRST_START_LOCK, LOCK_SPACE, OWNERSHIP_LOCK};
 use crate::owner::record::{DbIdentity, Id, OwnerRecord, Pending, Row};
 use crate::owner::{self, record_body};
-use crate::store::{StartError, bucket_client, read_record, record_key, system_time};
+use crate::store::{
+    StartError, bucket_client, check_instance, read_record, record_key, system_time,
+};
 
 /// The retention window a new store starts with: 14 days.
 const RETENTION_SECS: i64 = 14 * 24 * 60 * 60;
@@ -55,14 +57,14 @@ pub async fn migrate(config: &Config, clock: &dyn Clock) -> Result<usize, StartE
     Ok(migrations::run(&database, system_time(clock.now_ms())).await?)
 }
 
-/// A new signing key, sealed under the current KEK.
-fn new_signing_key(keks: &Keks) -> Result<SigningKeyRow, KeyError> {
+/// A new signing key, sealed under KEK `under`.
+fn new_signing_key(keks: &Keks, under: &str) -> Result<SigningKeyRow, KeyError> {
     let (pem, _) = SigningKey::generate().map_err(|_| KeyError::Random)?;
     let pem = Zeroizing::new(pem);
     let key = SigningKey::from_pkcs8_pem(&pem).map_err(|_| KeyError::Random)?;
     let public_key = key.public_key().spki().to_vec();
     let key_id = KeyId::of(&public_key).to_string();
-    let sealed = keks.seal(&key_id, pem.as_bytes())?;
+    let sealed = keks.seal(under, &key_id, pem.as_bytes())?;
     Ok(SigningKeyRow {
         key_id,
         public_key,
@@ -87,7 +89,7 @@ async fn first_signing_key(
         keks.open(&current.key_id, &current.sealed)?;
         return Ok(current.key_id);
     }
-    let key = new_signing_key(keks)?;
+    let key = new_signing_key(keks, keks.first_id())?;
     db::keys::insert(&tx, &key, system_time(clock.now_ms())).await?;
     commit(tx).await?;
     Ok(key.key_id)
@@ -151,6 +153,7 @@ pub async fn init(
     let has_marker = bucket.get(&marker, None).await?.is_some();
     let has_key = db::keys::current(&*session).await?.is_some();
     if let (Some(record), Some(found)) = (&record, &existing) {
+        check_instance(record, found.row, &identity)?;
         let complete = found.row.generation > 0 && has_marker && has_key;
         // Only the database the record names may finish what is missing.
         let names_this = record.owner_id == found.row.owner_id && record.identity == identity;
@@ -279,8 +282,9 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
 ///
 /// Every replica opens the current key as it starts, so a key sealed under a
 /// KEK they lack stops them all. It therefore refuses unless the KEKs here
-/// open the key it retires, which shows they are the store's. `lost_kek` is
-/// for a KEK that is gone: it retires that key unopened.
+/// open the key it retires, and seals the new one under the KEK that did.
+/// Only `key rewrap` moves keys to another. `lost_kek` is for a KEK that is
+/// gone: it retires that key unopened, and seals under the first.
 pub async fn rotate_key(
     config: &Config,
     clock: &dyn Clock,
@@ -295,19 +299,19 @@ pub async fn rotate_key(
     )
     .await
     .map_err(DbError::from)?;
-    if let Some(current) = db::keys::current(&tx).await?
-        && let Err(error) = keks.open(&current.key_id, &current.sealed)
-    {
-        if !lost_kek {
-            return Err(StartError::CurrentKeyUnopened(error));
+    let mut kek_id = keks.first_id().to_owned();
+    if let Some(current) = db::keys::current(&tx).await? {
+        match keks.open(&current.key_id, &current.sealed) {
+            Ok(_) => kek_id = current.sealed.kek_id,
+            Err(error) if !lost_kek => return Err(StartError::CurrentKeyUnopened(error)),
+            Err(error) => tracing::warn!(
+                key_id = %current.key_id,
+                error = %error,
+                "retiring a signing key that no KEK here opens"
+            ),
         }
-        tracing::warn!(
-            key_id = %current.key_id,
-            error = %error,
-            "retiring a signing key that no KEK here opens"
-        );
     }
-    let key = new_signing_key(&keks)?;
+    let key = new_signing_key(&keks, &kek_id)?;
     db::keys::retire_current(&tx, now).await?;
     db::keys::insert(&tx, &key, now).await?;
     db::keys::notify(&tx).await?;
@@ -333,7 +337,7 @@ pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
     // Read with every row locked, so no rotation changes which it is.
     let current = db::keys::current(&tx).await?.map(|key| key.key_id);
     for key in every {
-        if key.sealed.kek_id == keks.current_id() {
+        if key.sealed.kek_id == keks.first_id() {
             continue;
         }
         let secret = match keks.open(&key.key_id, &key.sealed) {
@@ -344,7 +348,7 @@ pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
             }
             Err(error) => return Err(error.into()),
         };
-        let sealed = keks.seal(&key.key_id, &secret)?;
+        let sealed = keks.seal(keks.first_id(), &key.key_id, &secret)?;
         db::keys::reseal(&tx, &key.key_id, &sealed).await?;
         moved += 1;
     }

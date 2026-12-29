@@ -1,6 +1,8 @@
 //! A peer between a replica and Postgres that a test can make silent, as a
 //! network that drops packets is: the connection stays open and nothing comes
-//! back. It can also end TLS in front of a server that has none.
+//! back. Or it can drop only the server's answers, so that the server goes on
+//! running what it is sent. It can also end TLS in front of a server that has
+//! none.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,10 +24,17 @@ pub(crate) enum Upstream {
 trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 
+/// Which way an open connection goes silent.
+#[derive(Clone, Copy)]
+enum Cut {
+    Both,
+    Answers,
+}
+
 pub(crate) struct Proxy {
     pub(crate) port: u16,
-    /// Bumped to make every open connection silent.
-    cut: Arc<watch::Sender<u64>>,
+    /// Sent to make every open connection silent.
+    cut: Arc<watch::Sender<Cut>>,
     silent: Arc<AtomicBool>,
     held: Arc<AtomicUsize>,
     accept: AbortHandle,
@@ -42,7 +51,7 @@ impl Proxy {
     pub(crate) async fn start(upstream: Upstream, tls: Option<TlsAcceptor>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let cut = Arc::new(watch::Sender::new(0));
+        let cut = Arc::new(watch::Sender::new(Cut::Both));
         let silent = Arc::new(AtomicBool::new(false));
         let held = Arc::new(AtomicUsize::new(0));
         let accept = tokio::spawn({
@@ -79,7 +88,12 @@ impl Proxy {
 
     /// Every open connection goes silent; new ones are forwarded.
     pub(crate) fn cut(&self) {
-        self.cut.send_modify(|cuts| *cuts += 1);
+        self.cut.send_replace(Cut::Both);
+    }
+
+    /// Every open connection still reaches the server, and hears nothing back.
+    pub(crate) fn deafen(&self) {
+        self.cut.send_replace(Cut::Answers);
     }
 
     /// Every open connection goes silent, and new ones are accepted and never
@@ -104,7 +118,7 @@ async fn serve(
     mut client: TcpStream,
     upstream: Upstream,
     tls: Option<TlsAcceptor>,
-    cut: watch::Receiver<u64>,
+    cut: watch::Receiver<Cut>,
 ) {
     let Some(tls) = tls else {
         return relay(client, upstream, cut).await;
@@ -122,7 +136,7 @@ async fn serve(
     }
 }
 
-async fn relay(mut client: impl Duplex, upstream: Upstream, mut cut: watch::Receiver<u64>) {
+async fn relay(mut client: impl Duplex, upstream: Upstream, mut cut: watch::Receiver<Cut>) {
     let mut server: Box<dyn Duplex> = match upstream {
         Upstream::Tcp(host, port) => Box::new(TcpStream::connect((host, port)).await.unwrap()),
         Upstream::Unix(path) => Box::new(UnixStream::connect(path).await.unwrap()),
@@ -131,8 +145,19 @@ async fn relay(mut client: impl Duplex, upstream: Upstream, mut cut: watch::Rece
         _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
         _ = cut.changed() => {}
     }
-    // The server sees the close and gives up the session's locks; the client
-    // sees nothing at all.
-    drop(server);
+    let how = *cut.borrow();
+    match how {
+        // The server sees the close and gives up the session's locks; the
+        // client sees nothing at all.
+        Cut::Both => drop(server),
+        // The server stays, and whatever the client still sends reaches it.
+        // It is told nothing when the client gives up.
+        Cut::Answers => {
+            let (mut from_client, _keep_open) = tokio::io::split(client);
+            let (_unread, mut to_server) = tokio::io::split(server);
+            drop(tokio::io::copy(&mut from_client, &mut to_server).await);
+            std::future::pending::<()>().await;
+        }
+    }
     std::future::pending::<()>().await;
 }

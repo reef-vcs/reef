@@ -16,7 +16,7 @@ use deadpool_postgres::{Manager, ManagerConfig, Object, RecyclingMethod, Runtime
 use reef_error::{Classify, ErrorKind};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_postgres::config::{ChannelBinding, Host, SslMode};
+use tokio_postgres::config::{ChannelBinding, Host, SslMode, TargetSessionAttrs};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Transaction};
 
@@ -28,7 +28,7 @@ const POOL_SETTINGS: &str = "-c statement_timeout=10s -c lock_timeout=2s \
      -c idle_in_transaction_session_timeout=30s -c synchronous_commit=on";
 /// How long making a connection may take: TCP, TLS and Postgres's startup
 /// exchange.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request waits for a pooled connection to come free (ADR 0129
 /// decision 13).
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -43,6 +43,12 @@ pub enum DbError {
     /// No connection could be made.
     #[error("the database could not be reached: {0}")]
     Unreachable(String),
+    /// The server that answered takes no writes.
+    #[error(
+        "the database is read-only, as a standby is, or one with default_transaction_read_only \
+         on: reef-store connects only to a server that accepts writes"
+    )]
+    ReadOnly,
     /// A statement failed.
     #[error("a database request failed: {message}")]
     Query {
@@ -77,7 +83,7 @@ impl Classify for DbError {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Setup(_) => ErrorKind::InvalidArgument,
-            Self::Unreachable(_) | Self::Query { .. } => ErrorKind::Unavailable,
+            Self::Unreachable(_) | Self::ReadOnly | Self::Query { .. } => ErrorKind::Unavailable,
             Self::Corrupt(_) => ErrorKind::Internal,
         }
     }
@@ -85,6 +91,16 @@ impl Classify for DbError {
 
 impl From<tokio_postgres::Error> for DbError {
     fn from(error: tokio_postgres::Error) -> Self {
+        // What `target_session_attrs` refuses carries a permission error that
+        // no system call gave.
+        let refused = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| {
+                io.kind() == std::io::ErrorKind::PermissionDenied && io.raw_os_error().is_none()
+            });
+        if refused {
+            return Self::ReadOnly;
+        }
         // The error's own text is only "db error"; the server's is in it.
         let message = error.as_db_error().map_or_else(
             || match std::error::Error::source(&error) {
@@ -164,6 +180,9 @@ impl Database {
             })
             .channel_binding(ChannelBinding::Disable)
             .application_name("reef-store")
+            // A hot standby shows a commit only once it has replayed it, and
+            // the fence takes a commit it was told of to be visible.
+            .target_session_attrs(TargetSessionAttrs::ReadWrite)
             .connect_timeout(CONNECT_TIMEOUT)
             // A dead peer is found in seconds, whether the connection is idle
             // or holds data the peer never acknowledged.
@@ -233,8 +252,10 @@ impl Database {
     /// what is sent on it may wait as long as `options` let it.
     pub(crate) async fn session(&self, options: &str) -> Result<Session, DbError> {
         let config = self.with_options(options);
-        let unreachable =
-            |error: tokio_postgres::Error| DbError::Unreachable(DbError::from(error).to_string());
+        let unreachable = |error: tokio_postgres::Error| match DbError::from(error) {
+            DbError::ReadOnly => DbError::ReadOnly,
+            other => DbError::Unreachable(other.to_string()),
+        };
         let connect = async {
             let (client, connection) = if let Some(tls) = &self.tls {
                 let (client, connection) =
@@ -264,6 +285,11 @@ impl Pool {
     pub(crate) async fn get(&self) -> Result<Pooled, DbError> {
         Ok(Pooled(Some(self.0.get().await?)))
     }
+
+    /// Closes every connection that waits in the pool.
+    pub(crate) fn drop_idle(&self) {
+        drop(self.0.retain(|_, _| false));
+    }
 }
 
 /// A pooled connection in use. Dropped without [`Pooled::answered`], as when
@@ -272,8 +298,10 @@ impl Pool {
 pub(crate) struct Pooled(Option<Object>);
 
 impl Pooled {
-    /// Every request sent on it was answered, with a result or an error, so it
-    /// goes back to the pool.
+    /// Every request its caller waited for was answered, with a result or an
+    /// error, so it goes back to the pool. A transaction dropped unfinished
+    /// has queued a `ROLLBACK` that nothing waits for, which the server runs
+    /// before the next request.
     pub(crate) fn answered(mut self) {
         drop(self.0.take());
     }

@@ -36,6 +36,10 @@ pub(crate) enum LedgerError {
     /// A key is missing and this replica may not write it.
     #[error("a position is not in the ledger, and this replica is not the bucket's owner")]
     NotOwner,
+    /// The database lost a position between the read of the head and its
+    /// keying, so nothing was keyed there.
+    #[error("the database no longer holds every position up to the one asked for")]
+    Moved,
     #[error(transparent)]
     Bucket(#[from] BucketError),
     #[error(transparent)]
@@ -122,7 +126,13 @@ impl Ledger {
             client.answered();
             marked?;
         }
-        outcome
+        outcome?;
+        // The database may have lost rows since the head was read, and a
+        // position is shown only once it is keyed.
+        if keyed.sequence != position {
+            return Err(LedgerError::Moved);
+        }
+        Ok(())
     }
 }
 
@@ -214,8 +224,8 @@ impl Ensure<'_> {
     }
 
     /// Creates or verifies the key of every position after `from` up to
-    /// `position`. Returns the last of the unbroken run that is keyed, and
-    /// what stopped it.
+    /// `position`, as far as the database holds them without a gap. Returns
+    /// the last of the unbroken run that is keyed, and what stopped it.
     async fn key(&self, from: Mark, position: u64) -> (Mark, Result<(), LedgerError>) {
         let mut keyed = from;
         let mut after = from.sequence;
@@ -227,10 +237,17 @@ impl Ensure<'_> {
                 client.answered();
                 chains
             };
-            let window = match window.await {
+            let mut window = match window.await {
                 Ok(window) => window,
                 Err(error) => return (keyed, Err(error.into())),
             };
+            let held = window
+                .iter()
+                .zip(after + 1..)
+                .take_while(|((sequence, _), expected)| sequence == expected)
+                .count();
+            let gap = (held as u64) < through - after;
+            window.truncate(held);
             let mut puts = stream::iter(window)
                 .map(|(sequence, chain)| async move {
                     (sequence, chain, self.put(sequence, chain).await)
@@ -248,6 +265,9 @@ impl Ensure<'_> {
                     Err(BucketError::Withheld) => return (keyed, Err(LedgerError::NotOwner)),
                     Err(error) => return (keyed, Err(error.into())),
                 }
+            }
+            if gap {
+                break;
             }
             after = through;
         }

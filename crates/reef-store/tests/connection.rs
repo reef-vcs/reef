@@ -21,7 +21,7 @@ use reef_store::testing::{Knobs, ManualClock};
 use tokio::time::{Instant, sleep, timeout};
 
 use support::TestServices;
-use support::store::{TestStore, caller, create_request};
+use support::store::{BY_HAND, TestStore, caller, create_request, until};
 
 /// Loops that run often, with short limits on a turn and a poll.
 fn often() -> Knobs {
@@ -32,6 +32,7 @@ fn often() -> Knobs {
         background: true,
         turn_limit: Duration::from_secs(3),
         poll_limit: Duration::from_secs(2),
+        statement_limit: Duration::from_secs(1),
     }
 }
 
@@ -42,15 +43,6 @@ async fn store_reached_two_ways(services: &TestServices) -> TestStore {
     store.config.ownership.instance = Some("behind-a-peer".to_owned());
     store.init().await;
     store
-}
-
-/// Waits until `done` answers true.
-async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done().await {
-        assert!(Instant::now() < deadline, "{what}: not within 30 s");
-        sleep(Duration::from_millis(50)).await;
-    }
 }
 
 async fn advances(store: &TestStore) {
@@ -130,14 +122,15 @@ async fn a_poll_outlives_connections_that_stop_answering() {
     .await;
 }
 
-/// The backends of this store's replicas that wait for no request.
-async fn idle_backends(store: &TestStore) -> Vec<i32> {
+/// The idle backends whose last statement read a repository, which only a
+/// pooled connection does.
+async fn reading_backends(store: &TestStore) -> Vec<i32> {
     store
         .sql()
         .await
         .query(
             "SELECT pid FROM pg_stat_activity
-             WHERE usename = $1 AND application_name = 'reef-store' AND state = 'idle'
+             WHERE usename = $1 AND state = 'idle' AND query LIKE '%FROM repositories%'
              ORDER BY pid",
             &[&store.name()],
         )
@@ -148,17 +141,10 @@ async fn idle_backends(store: &TestStore) -> Vec<i32> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let mut store = TestStore::new(&services).await;
-    store.config.database.max_connections = 1;
-    store.init().await;
-    let owner = store.owner().await;
-    // The commit itself waits, as it does for a synchronous standby: no timeout
-    // of the pool's ends it.
+/// Makes the commit of every new repository wait, as it does for a synchronous
+/// standby: no timeout of the pool's ends it. The wait lasts as long as the
+/// session returned.
+async fn hold_commits(store: &TestStore) -> tokio_postgres::Client {
     let sql = store.sql().await;
     sql.batch_execute(
         "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS
@@ -173,6 +159,30 @@ async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
     )
     .await
     .unwrap();
+    sql
+}
+
+async fn commit_waits(sql: &tokio_postgres::Client, store: &TestStore) -> bool {
+    sql.query_opt(
+        "SELECT 1 FROM pg_stat_activity
+         WHERE usename = $1 AND wait_event = 'advisory' AND query = 'COMMIT'",
+        &[&store.name()],
+    )
+    .await
+    .unwrap()
+    .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.database.max_connections = 1;
+    store.init().await;
+    let owner = store.owner().await;
+    let sql = hold_commits(&store).await;
 
     let create = timeout(
         Duration::from_secs(2),
@@ -201,12 +211,50 @@ async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
         .expect_err("nothing is named `absent`");
     assert_eq!(answer.code(), tonic::Code::NotFound, "{answer:?}");
 
-    // A connection that was answered goes back to the pool.
-    let before = idle_backends(&store).await;
+    // A connection that was answered goes back to the pool: the same backend
+    // answers the next read.
+    let pooled = reading_backends(&store).await;
+    assert_eq!(pooled.len(), 1, "one connection is in the pool");
     for _ in 0..3 {
         read().await.expect_err("nothing is named `absent`");
     }
-    assert_eq!(idle_backends(&store).await, before);
+    assert_eq!(reading_backends(&store).await, pooled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waits_2_s_for_a_pooled_connection() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.database.max_connections = 1;
+    store.init().await;
+    let owner = store.owner().await;
+    let sql = hold_commits(&store).await;
+    let writer = caller();
+    let held = owner.create_repository(&writer, create_request("held"));
+    let second = async {
+        until("the create holds the only connection", async || {
+            commit_waits(&sql, &store).await
+        })
+        .await;
+        let started = Instant::now();
+        let answer = owner
+            .get_repository(v1::GetRepositoryRequest {
+                repository: "absent".to_owned(),
+            })
+            .await;
+        (started.elapsed(), answer)
+    };
+
+    let (waited, answer) = tokio::select! {
+        created = held => panic!("the commit was not held: {created:?}"),
+        second = second => second,
+    };
+
+    let answer = answer.expect_err("there is no connection to answer with");
+    assert_eq!(answer.code(), tonic::Code::Unavailable, "{answer:?}");
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -253,6 +301,164 @@ async fn a_migration_waits_for_the_one_ahead_of_it() {
         .unwrap();
 
     assert_eq!(behind.await.unwrap().unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_refuses_writes_is_not_used() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let replica = store.owner().await;
+    // What a standby answers: connections are made, and write nothing.
+    let sql = store.sql().await;
+    sql.batch_execute(&format!(
+        "ALTER DATABASE {} SET default_transaction_read_only = on",
+        store.name()
+    ))
+    .await
+    .unwrap();
+    sql.execute(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = $1",
+        &[&store.name()],
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(500)).await;
+
+    assert!(!replica.hooks().poll().await, "polled a read-only server");
+    let read = replica
+        .get_repository(v1::GetRepositoryRequest {
+            repository: "absent".to_owned(),
+        })
+        .await
+        .expect_err("nothing is read from a read-only server");
+    assert_eq!(read.code(), tonic::Code::Unavailable, "{read:?}");
+
+    let config = &store.config;
+    let migrated = reef_store::migrate(config, &SystemClock).await.map(drop);
+    let initialized = reef_store::init(config, store.s3.clone(), &SystemClock, false)
+        .await
+        .map(drop);
+    let opened = Store::open(config, store.s3.clone(), Arc::new(SystemClock))
+        .await
+        .map(drop);
+    for (command, refused) in [
+        ("migrate", migrated),
+        ("init", initialized),
+        ("open", opened),
+    ] {
+        let error = refused.expect_err(command).to_string();
+        println!("{command}: {error}");
+        assert!(
+            error.contains("read-only") && error.contains("standby"),
+            "{command}: {error}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poll_that_runs_out_drops_the_idle_connections() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = store_reached_two_ways(&services).await;
+    let peer = store.proxy(None).await;
+    let knobs = Knobs {
+        poll_limit: Duration::from_secs(1),
+        ..BY_HAND
+    };
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        knobs,
+    )
+    .await
+    .unwrap();
+    // Five reads at once leave five connections idle in the pool.
+    let table = store
+        .hold("LOCK TABLE repositories IN ACCESS EXCLUSIVE MODE")
+        .await;
+    let reads = futures::future::join_all((0..5).map(|_| {
+        replica.get_repository(v1::GetRepositoryRequest {
+            repository: "absent".to_owned(),
+        })
+    }));
+    let release = async {
+        store.until_blocked(5).await;
+        table.rollback().await;
+    };
+    tokio::join!(reads, release);
+
+    peer.cut();
+
+    assert!(
+        !replica.hooks().poll().await,
+        "a silent connection answered"
+    );
+    assert!(
+        replica.hooks().poll().await,
+        "the next poll took another silent connection"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_lock_session_fails_the_beat_before_the_turn_does() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = store_reached_two_ways(&services).await;
+    let peer = store.proxy(None).await;
+    let knobs = Knobs {
+        statement_limit: Duration::from_secs(1),
+        ..BY_HAND
+    };
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        knobs,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replica.hooks().beat().await, "advanced");
+
+    peer.cut();
+
+    let ended = timeout(Duration::from_secs(5), replica.hooks().beat())
+        .await
+        .expect("the statement gives up, not only the turn");
+    assert_eq!(ended, "failed");
+    assert_eq!(replica.hooks().beat().await, "advanced");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_session_whose_answers_are_lost_is_ended_by_the_next() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = store_reached_two_ways(&services).await;
+    let peer = store.proxy(None).await;
+    let knobs = Knobs {
+        statement_limit: Duration::from_secs(1),
+        ..BY_HAND
+    };
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        knobs,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replica.hooks().beat().await, "advanced");
+
+    // The server runs the next statement and keeps the session, and its lock.
+    peer.deafen();
+
+    assert_eq!(replica.hooks().beat().await, "failed");
+    assert_eq!(replica.hooks().beat().await, "advanced");
 }
 
 /// A certificate authority of the test's own, with its certificate as PEM.

@@ -10,18 +10,33 @@ pub(crate) mod record;
 
 use std::time::Duration;
 
+pub(crate) use beat::renamed;
 pub(crate) use driver::{Limits, Owner, Tick, identity, parse_record, record_body};
+
+// How the waits and limits below fit in [`VALIDITY`]. A replica is owner-valid
+// until 30 s after the read that dated the last advance, and the next beat
+// starts [`BEAT`] later. One peer that stops answering fails that beat within
+// 10 s: a step on the lock's session in [`STEP_LIMIT`], the record's PUT and
+// its read back in two [`RECORD_LIMIT`]s, a new connection in 10 s. The beat
+// after it starts [`RETRY`] later, at 10 + 10 + 6 = 26 s, which leaves it 4 s
+// to advance. The lock is free for it: where the server still holds it for the
+// session that was given up, the new session ends that one. [`RETRY`] is longer
+// than [`POLL`], so that another replica, if there is one, tries for the lock
+// in between.
 
 /// How often the holder of the lock advances the generation.
 pub(crate) const BEAT: Duration = Duration::from_secs(10);
-/// How soon it tries again after a beat that failed. While a pair is pending
-/// the date of the next advance does not move, so a beat left until the next
-/// [`BEAT`] would use up a replica's margin.
-pub(crate) const RETRY: Duration = Duration::from_secs(1);
-/// How often a replica reads the generation.
+/// How long the holder waits after a beat that failed: longer than a poll, so
+/// that another replica can take the lock meanwhile.
+pub(crate) const RETRY: Duration = Duration::from_secs(6);
+/// How often a replica reads the generation, and tries for the lock.
 pub(crate) const POLL: Duration = Duration::from_secs(5);
-/// The longest one turn of the heartbeat may take: more than the record's GET,
-/// PUT and read-back at their 5 s each.
+/// The one attempt at the record's GET or PUT.
+pub(crate) const RECORD_LIMIT: Duration = Duration::from_secs(5);
+/// The longest one step on the lock's session may take: past the server's own
+/// `statement_timeout` of 5 s, so that a server that answers is heard.
+pub(crate) const STEP_LIMIT: Duration = Duration::from_secs(7);
+/// The longest one turn of the heartbeat may take, whatever it waits on.
 pub(crate) const TURN_LIMIT: Duration = Duration::from_secs(20);
 /// The longest one poll may take, which leaves a replica two more polls before
 /// it would stop being owner-valid.
@@ -29,6 +44,18 @@ pub(crate) const POLL_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long a replica stays owner-valid.
 pub(crate) const VALIDITY: Duration = Duration::from_secs(30);
+
+/// When the beat after one that failed within `failed` starts, in seconds
+/// after the last advance.
+const fn retried_after(failed: Duration) -> u64 {
+    BEAT.as_secs() + failed.as_secs() + RETRY.as_secs()
+}
+
+const _: () = assert!(RETRY.as_secs() > POLL.as_secs());
+const _: () = assert!(STEP_LIMIT.as_secs() < TURN_LIMIT.as_secs());
+const _: () = assert!(retried_after(STEP_LIMIT) < VALIDITY.as_secs());
+const _: () = assert!(retried_after(RECORD_LIMIT.saturating_mul(2)) < VALIDITY.as_secs());
+const _: () = assert!(retried_after(crate::db::CONNECT_TIMEOUT) < VALIDITY.as_secs());
 
 /// What one replica has seen of its database's owner generation. Times are
 /// [`Clock::boot_now`](crate::clock::Clock::boot_now)'s.
@@ -107,6 +134,15 @@ mod tests {
 
     fn at(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn a_failed_holder_leaves_the_lock_for_longer_than_a_poll() {
+        let wait = Tick::Failed.wait(BEAT, RETRY, POLL);
+        assert!(
+            wait > POLL,
+            "no other replica is sure to try within {wait:?}"
+        );
     }
 
     /// A replica that saw generation `generation` with no pending pair by a

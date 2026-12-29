@@ -26,7 +26,8 @@ const BACKOFF: [Duration; 2] = [Duration::from_millis(100), Duration::from_milli
 /// How many times [`Client::put_own`] writes a key that is refused and then
 /// found empty, before it gives up.
 const PUT_OWN_ROUNDS: usize = 3;
-/// Requests in flight at once, per replica (ADR 0129 decision 13).
+/// Requests in flight at once, per replica (ADR 0129 decision 13), besides
+/// the fence's.
 const IN_FLIGHT: usize = 64;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -90,6 +91,17 @@ pub enum Owned {
     },
 }
 
+/// Which of the client's requests in flight one counts as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Slot {
+    /// One of the replica's 64.
+    #[default]
+    Shared,
+    /// The ownership record's own, so that the fence never queues behind them:
+    /// one heartbeat at a time asks, and every replica's ownership waits on it.
+    Fence,
+}
+
 /// How one request is attempted, where the client's own policy does not fit.
 #[derive(Clone, Copy)]
 pub struct Attempts<'a> {
@@ -100,6 +112,8 @@ pub struct Attempts<'a> {
     /// Asked before each PUT attempt. A PUT it refuses is not sent, and
     /// answers [`BucketError::Withheld`].
     pub may_write: &'a (dyn Fn() -> bool + Send + Sync),
+    /// Where each attempt waits to be sent.
+    pub slot: Slot,
 }
 
 impl Default for Attempts<'_> {
@@ -108,6 +122,7 @@ impl Default for Attempts<'_> {
             timeout: TIMEOUT,
             retries: BACKOFF.len(),
             may_write: &|| true,
+            slot: Slot::Shared,
         }
     }
 }
@@ -139,10 +154,11 @@ impl Classify for ProbeError {
 
 /// A [`Bucket`] with a 10 s timeout per attempt, two retries of a transient
 /// failure (and of a 409 to a conditional write), at most 64 requests in
-/// flight, and metrics.
+/// flight and one of the fence's, and metrics.
 pub struct Client {
     bucket: Arc<dyn Bucket>,
     in_flight: Semaphore,
+    fence: Semaphore,
     metrics: BucketMetrics,
 }
 
@@ -152,6 +168,7 @@ impl Client {
         Self {
             bucket,
             in_flight: Semaphore::new(IN_FLIGHT),
+            fence: Semaphore::new(1),
             metrics,
         }
     }
@@ -341,7 +358,11 @@ impl Client {
         loop {
             // Held for the attempt only, so a waiting retry blocks no one.
             let result = {
-                let _permit = self.in_flight.acquire().await;
+                let slots = match attempts.slot {
+                    Slot::Shared => &self.in_flight,
+                    Slot::Fence => &self.fence,
+                };
+                let _permit = slots.acquire().await;
                 // Asked with the permit held: the wait for one can be long.
                 if !may_send() {
                     return Err(BucketError::Withheld);

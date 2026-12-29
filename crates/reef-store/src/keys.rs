@@ -65,7 +65,8 @@ struct Kek {
     key: LessSafeKey,
 }
 
-/// The KEKs of `signing.kek_files`, the current one first.
+/// The KEKs of `signing.kek_files`. The first seals a new store's key, and is
+/// the one `key rewrap` moves every key to.
 pub(crate) struct Keks(Vec<Kek>);
 
 impl Keks {
@@ -81,22 +82,28 @@ impl Keks {
         Ok(Self(keks))
     }
 
-    /// The id of the current KEK, the one that seals.
-    pub(crate) fn current_id(&self) -> &str {
+    /// The id of the first KEK.
+    pub(crate) fn first_id(&self) -> &str {
         &self.0[0].id
     }
 
-    /// `secret` sealed under the current KEK, bound to `name`, the row's key.
-    pub(crate) fn seal(&self, name: &str, secret: &[u8]) -> Result<Sealed, KeyError> {
-        let current = &self.0[0];
+    fn find(&self, id: &str) -> Result<&Kek, KeyError> {
+        self.0
+            .iter()
+            .find(|kek| kek.id == id)
+            .ok_or_else(|| KeyError::Unknown(id.to_owned()))
+    }
+
+    /// `secret` sealed under KEK `kek_id`, bound to `name`, the row's key.
+    pub(crate) fn seal(&self, kek_id: &str, name: &str, secret: &[u8]) -> Result<Sealed, KeyError> {
+        let kek = self.find(kek_id)?;
         let mut nonce = [0_u8; NONCE_LEN];
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| KeyError::Random)?;
         let mut bytes = nonce.to_vec();
         let mut sealed = secret.to_vec();
-        current
-            .key
+        kek.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(name.as_bytes()),
@@ -106,17 +113,13 @@ impl Keks {
         bytes.append(&mut sealed);
         Ok(Sealed {
             bytes,
-            kek_id: current.id.clone(),
+            kek_id: kek.id.clone(),
         })
     }
 
     /// The secret in `sealed`, which was sealed for `name`.
     pub(crate) fn open(&self, name: &str, sealed: &Sealed) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-        let kek = self
-            .0
-            .iter()
-            .find(|kek| kek.id == sealed.kek_id)
-            .ok_or_else(|| KeyError::Unknown(sealed.kek_id.clone()))?;
+        let kek = self.find(&sealed.kek_id)?;
         let unopenable = || KeyError::Unopenable(kek.id.clone());
         let (nonce, ciphertext) = sealed
             .bytes
@@ -231,7 +234,9 @@ mod tests {
     fn seal_then_open_round_trips_and_a_wrong_kek_fails() {
         let dir = tempfile::tempdir().unwrap();
         let keks = Keks::load(&[kek_file(dir.path(), "kek")]).unwrap();
-        let sealed = keks.seal("a-key-id", b"the private key").unwrap();
+        let sealed = keks
+            .seal(keks.first_id(), "a-key-id", b"the private key")
+            .unwrap();
         assert!(!sealed.bytes.windows(7).any(|part| part == b"private"));
         assert_eq!(*keks.open("a-key-id", &sealed).unwrap(), b"the private key");
         assert!(matches!(
@@ -245,7 +250,7 @@ mod tests {
             Err(KeyError::Unknown(id)) if id == sealed.kek_id
         ));
         let relabelled = Sealed {
-            kek_id: other.current_id().to_owned(),
+            kek_id: other.first_id().to_owned(),
             ..sealed
         };
         assert!(matches!(
@@ -258,14 +263,16 @@ mod tests {
     fn an_older_kek_in_the_list_still_opens() {
         let dir = tempfile::tempdir().unwrap();
         let old = kek_file(dir.path(), "old");
-        let sealed = Keks::load(std::slice::from_ref(&old))
-            .unwrap()
-            .seal("a-key-id", b"secret")
-            .unwrap();
+        let alone = Keks::load(std::slice::from_ref(&old)).unwrap();
+        let sealed = alone.seal(alone.first_id(), "a-key-id", b"secret").unwrap();
         let both = Keks::load(&[kek_file(dir.path(), "new"), old]).unwrap();
         assert_eq!(*both.open("a-key-id", &sealed).unwrap(), b"secret");
-        assert_ne!(
-            both.seal("a-key-id", b"secret").unwrap().kek_id,
+        assert_ne!(both.first_id(), sealed.kek_id);
+        // The list's order does not decide where a key is sealed.
+        assert_eq!(
+            both.seal(&sealed.kek_id, "a-key-id", b"secret")
+                .unwrap()
+                .kek_id,
             sealed.kek_id
         );
     }

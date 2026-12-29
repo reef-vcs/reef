@@ -84,6 +84,23 @@ enum State {
     Done,
 }
 
+/// Whether `record` names the database that `row` and `identity` are of.
+pub(crate) fn names(record: &OwnerRecord, row: &Row, identity: &DbIdentity) -> bool {
+    record.store_id == row.store_id
+        && record.owner_id == row.owner_id
+        && record.identity == *identity
+}
+
+/// Whether `record` names this database, but under another
+/// `ownership.instance`.
+pub(crate) fn renamed(record: &OwnerRecord, row: &Row, identity: &DbIdentity) -> bool {
+    let as_recorded = DbIdentity {
+        instance: record.identity.instance.clone(),
+        ..identity.clone()
+    };
+    record.identity.instance != identity.instance && names(record, row, &as_recorded)
+}
+
 /// One beat in progress.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Beat {
@@ -160,10 +177,7 @@ impl Beat {
         let Some(Found { record, etag }) = found else {
             return not_owner;
         };
-        if record.store_id != row.store_id
-            || record.owner_id != row.owner_id
-            || record.identity != self.identity
-        {
+        if !names(&record, &row, &self.identity) {
             return not_owner;
         }
         if record.generation == row.generation {

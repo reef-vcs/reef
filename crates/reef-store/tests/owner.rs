@@ -397,9 +397,35 @@ async fn a_new_holder_finishes_the_old_holders_put() {
         new_hooks.beat().await
     });
     assert_eq!(old_ended, "failed");
-    assert_eq!(new_ended, "advanced");
+    // It never saw the generation with no pair pending, so this advance gives
+    // it no validity.
+    assert_eq!(new_ended, "lapsed");
     assert_eq!(store.generation().await, (before + 1, false));
     assert_eq!(new.hooks().beat().await, "advanced");
+    assert!(new.hooks().is_owner_valid());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_stopped_by_not_owner_competes_again_once_the_record_is_back() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let replica = store.owner().await;
+    let record = store.record().await;
+    store
+        .client()
+        .delete(&store.key("meta/owner"))
+        .await
+        .unwrap();
+    assert_eq!(replica.hooks().beat().await, "not_owner");
+    assert_eq!(replica.hooks().beat().await, "not_owner");
+
+    write_record(&store, &record).await;
+
+    let (before, _) = store.generation().await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    assert_eq!(store.generation().await, (before + 1, false));
 }
 
 // The driver's half of the fence: the statements and the requests a beat
@@ -572,6 +598,57 @@ async fn an_advance_is_dated_before_its_put() {
     let ended = beat_delayed_past_validity(&store, &replica, &clock).await;
 
     assert!(!replica.hooks().is_owner_valid(), "{ended}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_beat_is_hurried_after_an_advance_worth_nothing() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let clock = Arc::new(ManualClock::default());
+    let replica = store.replica_with(store.s3.clone(), clock.clone()).await;
+
+    assert_eq!(
+        beat_delayed_past_validity(&store, &replica, &clock).await,
+        "lapsed"
+    );
+    // The next one is worth nothing too, and waits as any advance does.
+    assert_eq!(
+        beat_delayed_past_validity(&store, &replica, &clock).await,
+        "advanced"
+    );
+    assert!(!replica.hooks().is_owner_valid());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_advance_worth_nothing_is_followed_at_once() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let faults = store.faults();
+    let clock = Arc::new(ManualClock::default());
+    // The first beat's PUT fails, which leaves its pair pending.
+    faults.fail(RECORD_PUT, FailPoint::Put);
+    let knobs = Knobs {
+        beat: Duration::from_secs(3600),
+        retry: Duration::from_secs(3),
+        poll: Duration::from_secs(3600),
+        background: true,
+        ..Knobs::default()
+    };
+    let replica = Store::open_with(&store.config, faults.clone(), clock.clone(), knobs)
+        .await
+        .unwrap();
+    until_pair_is_pending(&store).await;
+    // The outage lasts past the validity: the retry's advance is dated before it.
+    clock.advance(Duration::from_secs(31));
+
+    until("the replica is owner-valid", async || {
+        replica.hooks().is_owner_valid()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

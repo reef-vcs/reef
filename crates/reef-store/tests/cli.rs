@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use reef_store::StartError;
 use reef_store::bucket::fault::{FailPoint, KeyMatch};
 use reef_store::clock::SystemClock;
+use reef_store::{StartError, Store};
 
 use crate::support::TestServices;
 use crate::support::store::TestStore;
@@ -444,7 +444,7 @@ async fn init_run_again_finishes_what_is_missing() {
     elsewhere.ownership.instance = Some("elsewhere".to_owned());
     let refused = reef_store::init(&elsewhere, store.s3.clone(), &SystemClock, false).await;
     assert!(
-        matches!(refused, Err(StartError::AlreadyInitialized)),
+        matches!(refused, Err(StartError::OtherInstance { .. })),
         "{refused:?}"
     );
 
@@ -497,4 +497,68 @@ async fn init_refuses_a_bucket_without_read_after_write_listing() {
         .await
         .unwrap();
     assert!(written.get::<_, bool>(0), "the probes come first");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_and_a_replica_name_the_instance_the_record_holds() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.ownership.instance = Some("first-name".to_owned());
+    store.init().await;
+    let mut renamed = store.config.clone();
+    renamed.ownership.instance = Some("second-name".to_owned());
+    let init = || reef_store::init(&renamed, store.s3.clone(), &SystemClock, false);
+    let open = || Store::open(&renamed, store.s3.clone(), Arc::new(SystemClock));
+    let names_both = |error: StartError| {
+        let text = error.to_string();
+        assert!(
+            text.contains("first-name") && text.contains("second-name"),
+            "{text}"
+        );
+        assert!(!text.contains("reef-store init"), "{text}");
+        assert_eq!(error.exit_code(), 2);
+    };
+
+    // A finished store.
+    names_both(init().await.expect_err("another instance"));
+
+    // Stopped before the epoch marker and the first key.
+    store
+        .client()
+        .delete(&store.key("meta/epoch"))
+        .await
+        .unwrap();
+    store
+        .sql()
+        .await
+        .batch_execute("DELETE FROM signing_keys")
+        .await
+        .unwrap();
+    names_both(init().await.expect_err("another instance"));
+    names_both(open().await.map(drop).expect_err("no signing key"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotated_key_is_sealed_under_the_kek_that_opened_the_last() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    let dir = tempfile::tempdir().unwrap();
+    let old = store.config.signing.kek_files.clone();
+    let new = another_kek(dir.path(), "new", 9);
+    // Partway through replacing a KEK: this host lists the new one first, and
+    // the replicas do not hold it yet.
+    store.config.signing.kek_files = vec![new, old[0].clone()];
+    reef_store::rotate_key(&store.config, &SystemClock, false)
+        .await
+        .unwrap();
+
+    store.config.signing.kek_files = old;
+    let replica = Store::open(&store.config, store.s3.clone(), Arc::new(SystemClock)).await;
+    replica
+        .map(drop)
+        .expect("the old KEK still opens the current key");
 }
