@@ -177,6 +177,13 @@ fn stored(sequence: u64, attestation: v1::Attestation) -> v1::StoredAttestation 
     }
 }
 
+fn linked_to(change_id: &str) -> v1::StoredAttestation {
+    v1::StoredAttestation {
+        change_ids: vec![change_id.to_owned()],
+        ..stored(1, attestation(b"one"))
+    }
+}
+
 fn attestations(listed: Vec<v1::StoredAttestation>) -> Script {
     Script {
         list_attestations: Box::new(move |_| {
@@ -295,6 +302,16 @@ fn cases() -> Vec<(&'static str, Call, Script)> {
                     ..attestation(b"one")
                 },
             )]),
+        ),
+        (
+            "an empty change id",
+            Call::ListAttestations,
+            attestations(vec![linked_to("")]),
+        ),
+        (
+            "a change id that is not one",
+            Call::ListAttestations,
+            attestations(vec![linked_to(&"g".repeat(32))]),
         ),
         (
             "attestations out of sequence",

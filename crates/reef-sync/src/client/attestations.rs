@@ -7,7 +7,7 @@ use reef_api::store::v1::attestation_service_client::AttestationServiceClient;
 use reef_evidence::MAX_ENVELOPE_BYTES;
 use reef_evidence::witness::MAX_WITNESS_ENVELOPE;
 use reef_store_core::limits::{MAX_ATTESTATIONS, MAX_RESPONSE_WITNESSES};
-use reef_store_core::names::hash_hex;
+use reef_store_core::names::{hash_hex, parse_change_id};
 
 use crate::client::{Repository, count_page};
 use crate::error::SyncError;
@@ -213,6 +213,15 @@ impl Repository {
                         .any(|witness| witness.envelope.len() > MAX_WITNESS_ENVELOPE)
                 {
                     return Err(broken("is over the protocol's limits"));
+                }
+                // Refused one by one, so that a list of empty ids cannot hold
+                // far more memory than the bytes that carried it.
+                if stored
+                    .change_ids
+                    .iter()
+                    .any(|id| parse_change_id(id).is_none())
+                {
+                    return Err(broken("is linked to what is no change id"));
                 }
                 if stored.sequence <= last {
                     return Err(broken("is out of sequence"));
