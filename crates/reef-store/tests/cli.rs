@@ -1,0 +1,333 @@
+//! `reef-store migrate`, `init` and `key` (ADR 0129 decisions 3, 8 and 11).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    reason = "test helpers outside #[test] fns: a panic is the failure report, and a skip is said on stdout"
+)]
+
+use std::fmt::Write as _;
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+use reef_store::StartError;
+use reef_store::bucket::fault::{FailPoint, KeyMatch};
+use reef_store::clock::SystemClock;
+
+use crate::support::TestServices;
+use crate::support::store::TestStore;
+
+mod support;
+
+/// The binary, on `store`'s configuration.
+fn reef_store(store: &TestStore, command: &[&str]) -> Output {
+    let file = store.config_file();
+    Command::new(env!("CARGO_BIN_EXE_reef-store"))
+        .arg("--config")
+        .arg(&file)
+        .args(command)
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_database_is_refused() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    store
+        .sql()
+        .await
+        .batch_execute("INSERT INTO schema_migrations VALUES (99, '0099_later', 'x', now())")
+        .await
+        .unwrap();
+
+    let refused = reef_store(&store, &["migrate"]);
+
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("newer than this reef-store"),
+        "{}",
+        stderr(&refused)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_migration_is_refused() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    store
+        .sql()
+        .await
+        .batch_execute("UPDATE schema_migrations SET digest = 'another' WHERE version = 1")
+        .await
+        .unwrap();
+
+    let refused = reef_store(&store, &["migrate"]);
+
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("differs from this build's"),
+        "{}",
+        stderr(&refused)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_migrate_once() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::new(&services).await;
+
+    let (first, second) = tokio::join!(
+        reef_store::migrate(&store.config, &SystemClock),
+        reef_store::migrate(&store.config, &SystemClock),
+    );
+
+    assert_eq!(first.unwrap() + second.unwrap(), 1);
+    let applied = store
+        .sql()
+        .await
+        .query_one("SELECT count(*) FROM schema_migrations", &[])
+        .await
+        .unwrap();
+    assert_eq!(applied.get::<_, i64>(0), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rotate_retires_then_inserts_and_reports_the_new_key() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let sql = store.sql().await;
+    let keys = "SELECT key_id, retired_at IS NULL FROM signing_keys ORDER BY created_at";
+    let first: String = sql.query_one(keys, &[]).await.unwrap().get(0);
+
+    let rotated = reef_store(&store, &["key", "rotate"]);
+
+    assert!(rotated.status.success(), "{}", stderr(&rotated));
+    let found: Vec<(String, bool)> = sql
+        .query(keys, &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0], (first, false));
+    assert!(found[1].1, "{found:?}");
+    let answer = String::from_utf8_lossy(&rotated.stdout);
+    assert_eq!(
+        answer.trim(),
+        format!("the signing key is now {}", found[1].0)
+    );
+}
+
+/// Neither the PEM nor the DER of a private key is in any row of any table.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_dump_holds_no_plaintext_key() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    reef_store::rotate_key(&store.config, &SystemClock)
+        .await
+        .unwrap();
+    let sql = store.sql().await;
+    let tables = sql
+        .query(
+            "SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let mut dump = String::new();
+    for table in &tables {
+        let table: String = table.get(0);
+        for row in sql
+            .query(&format!("SELECT t::text FROM {table} t"), &[])
+            .await
+            .unwrap()
+        {
+            dump.push_str(row.get(0));
+            dump.push('\n');
+        }
+    }
+
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+    };
+    // How every ed25519 PKCS#8 document starts.
+    let der = "302e020100300506032b6570";
+    assert!(!dump.contains("PRIVATE KEY"));
+    assert!(!dump.contains(&hex(b"PRIVATE KEY")));
+    assert!(!dump.contains(der));
+    // The dump is of the keys: both rows' ids are in it.
+    let ids = sql
+        .query("SELECT key_id FROM signing_keys", &[])
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|row| dump.contains(row.get::<_, &str>(0))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_creates_the_ownership_record() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::new(&services).await;
+
+    let made = reef_store(&store, &["init", "--create-kek"]);
+
+    assert!(made.status.success(), "{}", stderr(&made));
+    let sql = store.sql().await;
+    let database = sql
+        .query_one(
+            "SELECT encode(store_id, 'hex'), encode(owner_id, 'hex'), owner_generation,
+                    owner_pending_generation,
+                    (SELECT system_identifier::text FROM pg_control_system()),
+                    (SELECT oid::bigint FROM pg_database WHERE datname = current_database())
+             FROM store_meta",
+            &[],
+        )
+        .await
+        .unwrap();
+    let record = store.record().await;
+    assert_eq!(record["store_id"], database.get::<_, String>(0).as_str());
+    assert_eq!(record["owner_id"], database.get::<_, String>(1).as_str());
+    assert_eq!(record["generation"], 1);
+    assert_eq!(database.get::<_, i64>(2), 1);
+    assert_eq!(database.get::<_, Option<i64>>(3), None);
+    let identity = &record["identity"];
+    assert_eq!(
+        identity["system_identifier"].to_string(),
+        database.get::<_, String>(4)
+    );
+    assert_eq!(identity["database_oid"], database.get::<_, i64>(5));
+    let instance = identity["instance"].as_str().unwrap();
+    assert!(instance.ends_with(store.name()), "{instance}");
+    let marker: serde_json::Value =
+        serde_json::from_slice(&store.object("meta/epoch").await.expect("a marker")).unwrap();
+    assert_eq!(marker["epoch"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_refuses_an_existing_record() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let record = store.object("meta/owner").await;
+
+    let again = reef_store(&store, &["init"]);
+    assert_eq!(again.status.code(), Some(1), "{}", stderr(&again));
+    assert!(stderr(&again).contains("already"), "{}", stderr(&again));
+
+    // A second database, pointed at the same prefix.
+    let mut other = TestStore::new(&services).await;
+    other
+        .config
+        .bucket
+        .prefix
+        .clone_from(&store.config.bucket.prefix);
+    let refused = reef_store(&other, &["init", "--create-kek"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+
+    assert_eq!(store.object("meta/owner").await, record);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_run_again_finishes_what_is_missing() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let sql = store.sql().await;
+    let client = store.client();
+    let record = store.record().await;
+
+    // Stopped after the record's PUT, before the row, the marker and the key.
+    client.delete(&store.key("meta/epoch")).await.unwrap();
+    sql.batch_execute("DELETE FROM signing_keys").await.unwrap();
+    let write_id = record["write_id"].as_str().unwrap();
+    sql.batch_execute(&format!(
+        "UPDATE store_meta SET owner_generation = 0, owner_pending_generation = 1,
+             owner_pending_write_id = decode('{write_id}', 'hex')"
+    ))
+    .await
+    .unwrap();
+
+    let mut elsewhere = store.config.clone();
+    elsewhere.ownership.instance = Some("elsewhere".to_owned());
+    let refused = reef_store::init(&elsewhere, store.s3.clone(), &SystemClock, false).await;
+    assert!(
+        matches!(refused, Err(StartError::AlreadyInitialized)),
+        "{refused:?}"
+    );
+
+    store.init().await;
+
+    assert_eq!(store.record().await, record);
+    assert_eq!(store.generation().await, (1, false));
+    assert!(store.object("meta/epoch").await.is_some());
+
+    // Stopped before the record's PUT.
+    client.delete(&store.key("meta/owner")).await.unwrap();
+    client.delete(&store.key("meta/epoch")).await.unwrap();
+    sql.batch_execute(&format!(
+        "UPDATE store_meta SET owner_generation = 0, owner_pending_generation = 1,
+             owner_pending_write_id = decode('{write_id}', 'hex')"
+    ))
+    .await
+    .unwrap();
+
+    store.init().await;
+
+    let written = store.record().await;
+    assert_eq!(written["write_id"], record["write_id"]);
+    assert_eq!(written["owner_id"], record["owner_id"]);
+    assert_eq!(store.generation().await, (1, false));
+}
+
+/// A listing that omits the newest key would let the sweeps delete what a
+/// write has just made.
+#[tokio::test(flavor = "multi_thread")]
+async fn init_refuses_a_bucket_without_read_after_write_listing() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::new(&services).await;
+    let faults = store.faults();
+    faults.fail(KeyMatch::Meta, FailPoint::ListStale);
+
+    let refused =
+        reef_store::init(&store.config, Arc::clone(&faults) as _, &SystemClock, true).await;
+
+    let error = refused.expect_err("a stale listing");
+    assert!(matches!(error, StartError::Probe(_)), "{error:?}");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(store.object("meta/owner").await, None);
+    let written = store
+        .sql()
+        .await
+        .query_one("SELECT to_regclass('store_meta') IS NULL", &[])
+        .await
+        .unwrap();
+    assert!(written.get::<_, bool>(0), "the probes come first");
+}

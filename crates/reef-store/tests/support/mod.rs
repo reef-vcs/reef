@@ -1,5 +1,13 @@
 //! The services the integration tests run against, as
-//! `scripts/store-services.sh` writes them to `target/store-services.env`.
+//! `scripts/store-services.sh` writes them to `target/store-services.env`,
+//! and in [`store`] a store of its own on them for one test.
+
+#![allow(
+    dead_code,
+    reason = "each test binary uses its own part of the helpers"
+)]
+
+pub(crate) mod store;
 
 use std::path::Path;
 
@@ -9,8 +17,9 @@ use reef_store::config::BucketConfig;
 /// skips without them.
 const REQUIRE: &str = "REEF_STORE_TESTS_REQUIRE_SERVICES";
 
-/// An S3 server with one bucket.
+/// Postgres, and an S3 server with one bucket.
 pub(crate) struct TestServices {
+    database_url: String,
     endpoint: String,
     bucket: String,
     access_key: String,
@@ -32,6 +41,7 @@ impl TestServices {
         };
         let required = |name: &str| var(name).unwrap_or_else(|| panic!("{name} is unset"));
         Some(Self {
+            database_url: required("REEF_STORE_TEST_DATABASE_URL"),
             endpoint,
             bucket: required("REEF_STORE_TEST_S3_BUCKET"),
             access_key: required("REEF_STORE_TEST_S3_ACCESS_KEY"),

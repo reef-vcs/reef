@@ -4,6 +4,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::print_stdout,
     reason = "test helpers outside #[test] fns: a panic is the failure report, and a skip is said on stdout"
 )]

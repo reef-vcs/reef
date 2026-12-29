@@ -18,6 +18,11 @@ workspace = true
 [lib]
 bench = false
 
+[[bin]]
+name = "reef-store"
+path = "src/main.rs"
+bench = false
+
 [features]
 # The test doubles `bucket::{fs, fault}`, for this crate's own tests. It names no dependency, so
 # the crate stays publishable (ADR 0129 decision 1).
@@ -25,6 +30,23 @@ testing = []
 
 [dependencies]
 reef-error.workspace = true
+# The create rules, the log's chain and the store's error envelope.
+reef-api.workspace = true
+reef-store-core.workspace = true
+# The binary's log subscriber (ADR 0009): the store links neither `reef-lib` nor `reef-daemon`.
+reef-client.workspace = true
+# The store's ed25519 signing key and its id (ADR 0129 decision 11).
+reef-evidence.workspace = true
+anyhow.workspace = true          # main.rs only
+# A KEK's id and the chains' form in the bucket.
+blake3.workspace = true
+clap.workspace = true
+deadpool-postgres.workspace = true
+futures.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+tonic.workspace = true
+tracing-subscriber.workspace = true
 async-trait.workspace = true
 # The S3 client is five operations of Reef's own over `hyper-util`'s pooled client and
 # `tokio-rustls`, signed with `ring`; responses are read by `quick-xml` (ADR 0129 decision 1).
@@ -40,6 +62,7 @@ ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true

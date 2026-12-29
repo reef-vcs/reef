@@ -1,0 +1,299 @@
+//! The ledger (ADR 0129 decision 8, G1): before a position is shown, the
+//! bucket holds, under the repository's epoch, the chain at it and at every
+//! position below it.
+//!
+//! `ledger_heads` marks the highest position this database has seen keyed,
+//! and the chain it had there. A chain at the mark that no longer matches
+//! says the database's history moved under the mark, and then nothing below
+//! the mark is taken on trust: the keys are read back down to the last one
+//! that agrees.
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use deadpool_postgres::Pool;
+use futures::{StreamExt as _, stream};
+use hyper::body::Bytes;
+use reef_store_core::names::RepoId;
+
+use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
+use crate::db::DbError;
+use crate::db::ledger::{self, Kind, Mark};
+use crate::owner::Owner;
+
+/// Positions read from the database at a time.
+const WINDOW: u64 = 1000;
+/// The same, walking down.
+const BELOW: i64 = 64;
+/// PUTs of one ensure in flight.
+const IN_FLIGHT: usize = 16;
+
+/// Why a position may not be shown.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LedgerError {
+    /// The bucket holds another history here, or did before.
+    #[error("the repository is blocked: the ledger holds another history")]
+    Blocked,
+    /// A key is missing and this replica may not write it.
+    #[error("a position is not in the ledger, and this replica is not the bucket's owner")]
+    NotOwner,
+    #[error(transparent)]
+    Bucket(#[from] BucketError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+/// What a key holds, against the chain the database has at its position.
+enum Read {
+    Same,
+    Other,
+    Missing,
+}
+
+pub(crate) struct Ledger {
+    pool: Pool,
+    bucket: Arc<Client>,
+    prefix: String,
+    owner: Arc<Owner>,
+}
+
+/// `{prefix}l/{repo}/{log|att}/{epoch}/{sequence}`, so that keys sort by
+/// epoch and then by sequence.
+fn key_name(prefix: &str, repo: RepoId, kind: Kind, epoch: u64, sequence: u64) -> String {
+    format!(
+        "{prefix}l/{repo}/{}/{epoch:016x}/{sequence:016x}",
+        kind.as_str()
+    )
+}
+
+impl Ledger {
+    pub(crate) fn new(pool: Pool, bucket: Arc<Client>, prefix: String, owner: Arc<Owner>) -> Self {
+        Self {
+            pool,
+            bucket,
+            prefix,
+            owner,
+        }
+    }
+
+    /// Makes sure every position of `kind` up to `position` is keyed under
+    /// `epoch`, or says why `position` may not be shown.
+    pub(crate) async fn ensure(
+        &self,
+        repo: RepoId,
+        kind: Kind,
+        epoch: u64,
+        position: u64,
+        now: SystemTime,
+    ) -> Result<(), LedgerError> {
+        if position == 0 {
+            return Ok(());
+        }
+        let client = self.pool.get().await.map_err(DbError::from)?;
+        let state = ledger::state(&**client, repo, kind)
+            .await?
+            .ok_or_else(|| DbError::Corrupt("a repository has no ledger row".to_owned()))?;
+        drop(client);
+        if state.blocked {
+            return Err(LedgerError::Blocked);
+        }
+        let ensure = Ensure {
+            ledger: self,
+            repo,
+            kind,
+            epoch,
+            now,
+        };
+        let agrees = state.mark.chain == state.chain_at_mark;
+        if agrees && state.mark.sequence >= position {
+            return Ok(());
+        }
+        let from = if agrees {
+            state.mark
+        } else {
+            ensure
+                .agreeing_at_or_below(state.mark.sequence.min(position))
+                .await?
+        };
+        let (keyed, outcome) = ensure.key(from, position).await;
+        // Only the owner's database records what is keyed.
+        if keyed != state.mark && self.owner.is_valid() {
+            let client = self.pool.get().await.map_err(DbError::from)?;
+            ledger::set_mark(&**client, repo, kind, state.mark, keyed).await?;
+        }
+        outcome
+    }
+}
+
+/// One ensure's repository, kind and epoch.
+struct Ensure<'a> {
+    ledger: &'a Ledger,
+    repo: RepoId,
+    kind: Kind,
+    epoch: u64,
+    now: SystemTime,
+}
+
+impl Ensure<'_> {
+    fn key_at(&self, sequence: u64) -> Result<Key, BucketError> {
+        let name = key_name(
+            &self.ledger.prefix,
+            self.repo,
+            self.kind,
+            self.epoch,
+            sequence,
+        );
+        Key::new(name).ok_or_else(|| BucketError::Setup("a ledger key cannot be named".to_owned()))
+    }
+
+    async fn read(&self, sequence: u64, chain: [u8; 32]) -> Result<Read, BucketError> {
+        let found = self
+            .ledger
+            .bucket
+            .get(&self.key_at(sequence)?, None)
+            .await?;
+        Ok(match found {
+            Some((body, _)) if body[..] == chain => Read::Same,
+            Some(_) => Read::Other,
+            None => Read::Missing,
+        })
+    }
+
+    /// Records that the bucket holds another history at `sequence`.
+    async fn conflict(&self, sequence: u64) -> LedgerError {
+        tracing::error!(
+            repository_id = %self.repo,
+            kind = self.kind.as_str(),
+            epoch = self.epoch,
+            sequence,
+            "the ledger holds another history; the repository is blocked"
+        );
+        let blocked = async {
+            let client = self.ledger.pool.get().await?;
+            ledger::block(
+                &**client, self.repo, self.kind, self.epoch, sequence, self.now,
+            )
+            .await
+        };
+        match blocked.await {
+            Ok(()) => LedgerError::Blocked,
+            Err(error) => error.into(),
+        }
+    }
+
+    /// The highest position at or below `through` whose key agrees with the
+    /// database, as a mark; the empty mark when none does.
+    async fn agreeing_at_or_below(&self, through: u64) -> Result<Mark, LedgerError> {
+        let mut through = through;
+        while through > 0 {
+            let client = self.ledger.pool.get().await.map_err(DbError::from)?;
+            let positions = ledger::below(&**client, self.repo, self.kind, through, BELOW).await?;
+            drop(client);
+            let Some((lowest, _)) = positions.last().copied() else {
+                break;
+            };
+            for (sequence, chain) in positions {
+                match self.read(sequence, chain).await? {
+                    Read::Same => {
+                        return Ok(Mark {
+                            sequence,
+                            chain: Some(chain),
+                        });
+                    }
+                    Read::Other => return Err(self.conflict(sequence).await),
+                    Read::Missing => {}
+                }
+            }
+            through = lowest - 1;
+        }
+        Ok(Mark::default())
+    }
+
+    /// Creates or verifies the key of every position after `from` up to
+    /// `position`. Returns the last of the unbroken run that is keyed, and
+    /// what stopped it.
+    async fn key(&self, from: Mark, position: u64) -> (Mark, Result<(), LedgerError>) {
+        let mut keyed = from;
+        let mut after = from.sequence;
+        while after < position {
+            let through = position.min(after.saturating_add(WINDOW));
+            let window = async {
+                let client = self.ledger.pool.get().await?;
+                ledger::chains(&**client, self.repo, self.kind, after, through).await
+            };
+            let window = match window.await {
+                Ok(window) => window,
+                Err(error) => return (keyed, Err(error.into())),
+            };
+            let mut puts = stream::iter(window)
+                .map(|(sequence, chain)| async move {
+                    (sequence, chain, self.put(sequence, chain).await)
+                })
+                .buffered(IN_FLIGHT);
+            while let Some((sequence, chain, put)) = puts.next().await {
+                match put {
+                    Ok(true) => {
+                        keyed = Mark {
+                            sequence,
+                            chain: Some(chain),
+                        };
+                    }
+                    Ok(false) => return (keyed, Err(self.conflict(sequence).await)),
+                    Err(BucketError::Withheld) => return (keyed, Err(LedgerError::NotOwner)),
+                    Err(error) => return (keyed, Err(error.into())),
+                }
+            }
+            after = through;
+        }
+        (keyed, Ok(()))
+    }
+
+    /// Whether the key at `sequence` holds `chain`, creating it if this
+    /// replica may. A replica that may not only reads it.
+    async fn put(&self, sequence: u64, chain: [u8; 32]) -> Result<bool, BucketError> {
+        let owner = &self.ledger.owner;
+        let may_write = || owner.is_valid();
+        let written = self
+            .ledger
+            .bucket
+            .put_own_with(
+                &self.key_at(sequence)?,
+                Bytes::copy_from_slice(&chain),
+                Condition::IfNoneMatch,
+                |body| body == chain,
+                Attempts {
+                    may_write: &may_write,
+                    ..Attempts::default()
+                },
+            )
+            .await?;
+        Ok(matches!(written, Owned::Landed { .. }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_sort_by_epoch_then_sequence() {
+        let repo = RepoId(0x00ff);
+        let key = |epoch, sequence| key_name("p/", repo, Kind::Log, epoch, sequence);
+        assert_eq!(
+            key(1, 2),
+            "p/l/00000000000000ff/log/0000000000000001/0000000000000002"
+        );
+        let ascending = [
+            key(1, 1),
+            key(1, 2),
+            key(1, 10),
+            key(1, u64::MAX),
+            key(2, 1),
+            key(16, 1),
+        ];
+        assert!(ascending.is_sorted(), "{ascending:#?}");
+        assert!(
+            key_name("", repo, Kind::Attestations, 1, 1).starts_with("l/00000000000000ff/att/")
+        );
+    }
+}

@@ -1,0 +1,278 @@
+//! One test's store: a database and a role of its own, a bucket prefix of its
+//! own, and a fresh KEK. The database is dropped with it.
+
+use std::path::PathBuf;
+use std::str::FromStr as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use prometheus_client::registry::Registry;
+use reef_api::store::auth::{Caller, Scope};
+use reef_api::store::v1;
+use reef_store::Store;
+use reef_store::bucket::fault::FaultBucket;
+use reef_store::bucket::{Bucket, BucketMetrics, Client, Key, S3Bucket};
+use reef_store::clock::{Clock, SystemClock};
+use reef_store::config::{Config, DatabaseTls};
+use reef_store::testing::Knobs;
+use ring::rand::SecureRandom as _;
+use tokio_postgres::NoTls;
+use tokio_postgres::config::Host;
+
+use super::TestServices;
+
+/// No loops: a test beats and polls by hand.
+pub(crate) const BY_HAND: Knobs = Knobs {
+    beat: Duration::from_secs(10),
+    retry: Duration::from_secs(1),
+    poll: Duration::from_secs(5),
+    background: false,
+};
+
+fn random_hex() -> String {
+    let mut random = [0_u8; 8];
+    ring::rand::SystemRandom::new().fill(&mut random).unwrap();
+    format!("{:016x}", u64::from_be_bytes(random))
+}
+
+/// A writer's token.
+pub(crate) fn caller() -> Caller {
+    Caller {
+        token_id: "00000000000000a1".to_owned(),
+        identity_id: None,
+        scope: Scope::Write,
+    }
+}
+
+pub(crate) fn create_request(name: &str) -> v1::CreateRepositoryRequest {
+    v1::CreateRepositoryRequest {
+        name: name.to_owned(),
+        object_format: 1,
+        default_bookmark: "main".to_owned(),
+    }
+}
+
+/// The `cause` of an `UNAVAILABLE` status.
+pub(crate) fn cause(status: &tonic::Status) -> String {
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    reef_api::error::detail(status)
+        .expect("a detail")
+        .metadata
+        .get("cause")
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) struct TestStore {
+    pub(crate) config: Config,
+    /// The S3 server, without faults.
+    pub(crate) s3: Arc<S3Bucket>,
+    server: tokio_postgres::Config,
+    database: String,
+    role: String,
+    /// Holds the password, the KEK, the bucket's credential files and the
+    /// configuration file.
+    dir: tempfile::TempDir,
+}
+
+impl TestStore {
+    /// A database, a role and a configuration, before `init`.
+    pub(crate) async fn new(services: &TestServices) -> Self {
+        let server = tokio_postgres::Config::from_str(&services.database_url).unwrap();
+        let name = format!("reef_store_t_{}", random_hex());
+        let password = random_hex();
+        let admin = connect(&server).await;
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN NOSUPERUSER NOCREATEDB NOREPLICATION \
+                 PASSWORD '{password}'"
+            ))
+            .await
+            .unwrap();
+        admin
+            .batch_execute(&format!("CREATE DATABASE {name} OWNER {name}"))
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let password_file = dir.path().join("password");
+        std::fs::write(&password_file, &password).unwrap();
+        let mut config = Config {
+            bucket: services.bucket_config(dir.path()),
+            ..Config::default()
+        };
+        config.bucket.prefix = format!("t/{}/", random_hex());
+        config.database.url = url(&server, &name, &name);
+        config.database.password_file = Some(password_file);
+        config.database.tls = DatabaseTls::Disable;
+        config.database.max_connections = 8;
+        config.signing.kek_files = vec![dir.path().join("kek")];
+        let s3 = Arc::new(S3Bucket::new(&config.bucket).unwrap());
+        Self {
+            config,
+            s3,
+            server,
+            database: name.clone(),
+            role: name,
+            dir,
+        }
+    }
+
+    /// The configuration as a file, for the binary.
+    pub(crate) fn config_file(&self) -> PathBuf {
+        let path = self.dir.path().join("config.toml");
+        std::fs::write(&path, toml::to_string(&self.config).unwrap()).unwrap();
+        path
+    }
+
+    /// A store after `init`.
+    pub(crate) async fn start(services: &TestServices) -> Self {
+        let store = Self::new(services).await;
+        store.init().await;
+        store
+    }
+
+    pub(crate) async fn init(&self) {
+        reef_store::init(&self.config, self.s3.clone(), &SystemClock, true)
+            .await
+            .unwrap();
+    }
+
+    /// The S3 server behind faults a test plans.
+    pub(crate) fn faults(&self) -> Arc<FaultBucket> {
+        Arc::new(FaultBucket::new(self.s3.clone()))
+    }
+
+    /// A replica that runs no loop, with `bucket` and `clock`.
+    pub(crate) async fn replica_with(
+        &self,
+        bucket: Arc<dyn Bucket>,
+        clock: Arc<dyn Clock>,
+    ) -> Store {
+        Store::open_with(&self.config, bucket, clock, BY_HAND)
+            .await
+            .unwrap()
+    }
+
+    pub(crate) async fn replica(&self) -> Store {
+        self.replica_with(self.s3.clone(), Arc::new(SystemClock))
+            .await
+    }
+
+    /// A replica that has beaten once, so it is owner-valid.
+    pub(crate) async fn owner(&self) -> Store {
+        let owner = self.replica().await;
+        assert_eq!(owner.hooks().beat().await, "advanced");
+        assert!(owner.hooks().is_owner_valid());
+        owner
+    }
+
+    /// A session on the store's database, as the server's superuser.
+    pub(crate) async fn sql(&self) -> tokio_postgres::Client {
+        let mut server = self.server.clone();
+        server.dbname(&self.database);
+        connect(&server).await
+    }
+
+    /// A session on the server's own database, as its superuser.
+    pub(crate) async fn admin(&self) -> tokio_postgres::Client {
+        connect(&self.server).await
+    }
+
+    /// The name of the store's database and of its role.
+    pub(crate) fn name(&self) -> &str {
+        &self.database
+    }
+
+    /// The configuration of this store over another database of the same
+    /// server.
+    pub(crate) fn over_database(&self, database: &str) -> Config {
+        let mut config = self.config.clone();
+        config.database.url = url(&self.server, &self.role, database);
+        config
+    }
+
+    /// The object at `name` under the store's prefix.
+    pub(crate) async fn object(&self, name: &str) -> Option<Vec<u8>> {
+        self.client()
+            .get(&self.key(name), None)
+            .await
+            .unwrap()
+            .map(|(body, _)| body.to_vec())
+    }
+
+    pub(crate) fn key(&self, name: &str) -> Key {
+        Key::new(format!("{}{name}", self.config.bucket.prefix)).unwrap()
+    }
+
+    /// A bucket client without faults.
+    pub(crate) fn client(&self) -> Client {
+        Client::new(
+            self.s3.clone(),
+            BucketMetrics::register(&mut Registry::default()),
+        )
+    }
+
+    /// `store_meta`'s generation and whether a pair is pending.
+    pub(crate) async fn generation(&self) -> (i64, bool) {
+        let row = self
+            .sql()
+            .await
+            .query_one(
+                "SELECT owner_generation, owner_pending_generation IS NOT NULL FROM store_meta",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    /// The ownership record, as JSON.
+    pub(crate) async fn record(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.object("meta/owner").await.expect("a record")).unwrap()
+    }
+}
+
+impl Drop for TestStore {
+    fn drop(&mut self) {
+        let server = self.server.clone();
+        let statements = [
+            format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.database),
+            format!("DROP ROLE IF EXISTS {}", self.role),
+        ];
+        // Its own thread and runtime: a drop cannot await.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let admin = connect(&server).await;
+                for statement in &statements {
+                    if let Err(error) = admin.batch_execute(statement).await {
+                        println!("left behind: {statement}: {error}");
+                    }
+                }
+            });
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+async fn connect(config: &tokio_postgres::Config) -> tokio_postgres::Client {
+    let (client, connection) = config.connect(NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+/// The keyword form of `server`'s address, for `user` and `database`.
+fn url(server: &tokio_postgres::Config, user: &str, database: &str) -> String {
+    let host = match &server.get_hosts()[0] {
+        Host::Tcp(name) => name.clone(),
+        #[cfg(unix)]
+        Host::Unix(path) => path.display().to_string(),
+    };
+    let port = server.get_ports().first().copied().unwrap_or(5432);
+    format!("host='{host}' port={port} user={user} dbname={database}")
+}

@@ -1106,3 +1106,55 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 ## Amendment, 2026-12-27 (R4.02 PR 1): the quota refuses at n
 
 Decision 1's `MemoryStoreBuilder::unreferenced_object_quota(n)` refuses `PutObjects` with `RESOURCE_EXHAUSTED`, `limit` `unanchored_objects`, while `n` or more stored objects are reached by no ref: the same at-or-over comparison as decision 10's `quota.unanchored_objects` and decision 7 step (b). Decision 1's own text above is unchanged; the two stores agree on the boundary.
+
+## Amendment, 2026-12-29 (R4.02 PR 2b): the fence, the write check, the ledger and the schema
+
+A check of decisions 3, 4 and 8 against a model and a real database, made before this part was built, found that four rules below do not hold as written. Each rule here replaces the text above, which is unchanged. `crates/reef-store` holds each to a test.
+
+**The heartbeat (decision 8).** A replica that loses its lock session after it sends the record's PUT leaves a PUT that may land late. A second holder that makes a new `write_id` then reads its predecessor's landed PUT as another database's takeover, and no replica ever advances again.
+
+- A replica that finds a pending pair for `g + 1` reuses its `write_id`.
+- Step 4 is conditional on the generation and that `write_id`.
+- A PUT is sent only after step 2's commit returned success, or a later read showed the pair.
+- A 412 whose body holds another `write_id` leaves the pending pair in place. A replica's read of generation `g` with no pair is therefore older than every PUT of `g + 1`, which the next rule needs.
+- A replica that fails step 1 releases the lock, and does not compete for it again until `store_meta.owner_id` changes.
+- The record's PUT is one attempt of 5 s. A beat that fails is retried after 1 s with the same pending write. A beat that finds a lost step 4 finishes it and beats again at once.
+- The lock session sets `idle_session_timeout`, `idle_in_transaction_session_timeout`, `statement_timeout`, `lock_timeout` and TCP keepalives, so that a stalled holder gives up the lock. These serve liveness only. No safety rule depends on them, and no timeout ends a commit that is waiting for a synchronous standby.
+
+**Owner-valid (decision 8).** An advance that a replica sees late is not a new one. Its host may have slept, or the commit of step 4 may have waited on a synchronous standby and become visible long after the PUT landed. A replica that dates the advance to when it sees it can be owner-valid after a takeover.
+
+- Each replica keeps `clear_at`: the `boot_now()` taken just before it sent the most recent query that returned its current generation and no pending pair. One statement reads the generation and the pair.
+- When an observation shows a higher generation, the replica is owner-valid until `clear_at + 30 s`, with `clear_at` as it was before that observation. With no `clear_at`, the advance gives no validity.
+- After that, an observation that shows no pending pair sets `clear_at` to its own start. One that shows a pair leaves it.
+- The lock holder follows the same rule. It does not date an advance from its own PUT, because the PUT that landed may be an earlier attempt.
+- A write's locked statement is an observation too, dated before it is sent.
+
+Step 2 is visible before any PUT of its `write_id` is sent. So a read with no pending pair precedes the PUT, validity ends at most 30 s after the PUT landed, and a takeover waits 60 s after the last landing. The rule uses one host's suspend-counting clock and no database clock. With beats every 10 s and polls every 5 s, every replica keeps at least 10 s of validity. A newly started replica that does not hold the lock is owner-valid after it has seen one whole advance, not within one poll.
+
+**The write check (decision 8).** A write's locked statement refuses a generation lower than the last one the replica saw. A higher one is an observation, and the write then requires owner-valid. Requiring equality refuses a healthy write whenever a beat falls between two polls.
+
+**The ledger (decision 8).** After a hand rollback that keeps `ledger_heads`, the slow path's range `(mark, p]` is empty when `p` is at or below the mark, so the position would be shown with no check.
+
+- When the chain at the mark does not match, `ensure(p)` first walks down from `min(mark, p)` with GETs. A key with another chain is a conflict. A key with the same chain is the new lower bound. A missing key means keep going. It then keys upward from there.
+- The mark moves by compare-and-set, and may go down.
+- A replica that is not owner-valid only GETs, and never raises the mark. Sequence 0 needs no key. The owner check runs before each PUT attempt.
+- `ledger_heads` records no epoch. Whatever raises a repository's epoch (PR 4) resets that repository's marks in the same transaction, or the fast path would show a position that has no key under the new epoch.
+
+**The takeover (decision 8, built in PR 4).** `restore-finish --takeover` restarts its 60 s watch on any change of the record, which it detects by the ETag, not only on an advance of the generation. Its PUT uses `If-Match` with the ETag it watched.
+
+**What remains.** Decision 8's split brain that keeps one identity is narrower, not closed. A replica that first meets such a copy while a pair is pending gains no validity from the shared beat. A replica that read the original before the copy was made and is then moved to it can, so both databases can have an owner-valid replica for up to 30 s. They never both land a later PUT. The owner-only deletions of PR 6 must be safe inside that window.
+
+**`init` (decision 8).** `init` commits `store_meta` with the first pair pending, then creates the record, then the epoch marker, then the first signing key. Run again after a failure, it finishes what is missing, only for the database the record names. It answers "already initialized" only when nothing is missing.
+
+**Sessions and TLS (decision 3).** The migration runner and the sessions that `init` and `key` hold locks on have no statement or lock timeout: a replica waits for the one ahead of it however long that takes. `database.tls = "require"` verifies the server's certificate chain and host name.
+
+**The schema (decision 4).**
+
+- `store_meta` gains `owner_pending_owner_id`, so that a takeover that stops after its PUT can recognize its own `owner_id` (PR 4).
+- A `CHECK` holds the pending generation and `write_id` both set or both null.
+- A `CHECK` holds the four `blocked_*` columns all set or all null.
+- `attestations.chain` is replaced by `attestation_log (repo_id, sequence, chain)`. An attestation that gains a witness moves to a new sequence, and the chain at the old one must stay for the ledger to compare. This removes decision 8's special case for attestation sequences with no row.
+
+**Decision 11.** `reef_store::keys::Signer` is added with its first caller (R4.11, R4.12), not in this part.
+
+**The S3 server and the test names (decisions 16 and 17, and "Open questions").** The `store` job runs versitygw, not MinIO, whose images can no longer be pulled. R4.18 chooses the S3 server of the reference deployment. `conditional_writes_against_the_service` is in `tests/bucket.rs`, not `tests/repository.rs`.

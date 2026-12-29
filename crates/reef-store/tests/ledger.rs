@@ -1,0 +1,297 @@
+//! The ledger against Postgres and an S3 server: no position is shown that
+//! the bucket does not hold with the same chain (ADR 0129 decision 8, G1).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    reason = "test helpers outside #[test] fns: a panic is the failure report, and a skip is said on stdout"
+)]
+
+mod support;
+
+use std::sync::Arc;
+
+use hyper::body::Bytes;
+use reef_api::store::v1;
+use reef_store::Store;
+use reef_store::bucket::Condition;
+use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
+use reef_store::clock::SystemClock;
+use support::TestServices;
+use support::store::{TestStore, caller, cause, create_request};
+
+async fn get(replica: &Store, name: &str) -> Result<v1::Repository, tonic::Status> {
+    replica
+        .get_repository(v1::GetRepositoryRequest {
+            repository: name.to_owned(),
+        })
+        .await
+        .map(|response| response.repository.unwrap())
+}
+
+async fn create(replica: &Store, name: &str) -> Result<v1::Repository, tonic::Status> {
+    replica
+        .create_repository(&caller(), create_request(name))
+        .await
+        .map(|response| response.repository.unwrap())
+}
+
+/// An owner whose bucket a test can fail.
+async fn owner(store: &TestStore) -> (Store, Arc<FaultBucket>) {
+    let faults = store.faults();
+    let replica = store
+        .replica_with(faults.clone(), Arc::new(SystemClock))
+        .await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    (replica, faults)
+}
+
+/// Every attempt at the next ledger PUT fails.
+fn fail_ledger_put(faults: &FaultBucket) {
+    for _ in 0..3 {
+        faults.fail(KeyMatch::Ledger, FailPoint::Put);
+    }
+}
+
+fn key(repo_id: &str, sequence: u64) -> String {
+    format!("l/{repo_id}/log/{:016x}/{sequence:016x}", 1)
+}
+
+async fn id_of(store: &TestStore, name: &str) -> (i64, String) {
+    let found: i64 = store
+        .sql()
+        .await
+        .query_one("SELECT repo_id FROM repositories WHERE name = $1", &[&name])
+        .await
+        .unwrap()
+        .get(0);
+    (found, format!("{:016x}", found.cast_unsigned()))
+}
+
+/// The chain the database holds at `sequence`.
+async fn chain(store: &TestStore, repo_id: i64, sequence: i64) -> Vec<u8> {
+    store
+        .sql()
+        .await
+        .query_one(
+            "SELECT decode(id, 'hex') FROM operations WHERE repo_id = $1 AND sequence = $2",
+            &[&repo_id, &sequence],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Writes operations 2 to `through` into the database, unkeyed, as writes
+/// whose ledger PUTs never ran.
+async fn add_operations(store: &TestStore, repo_id: i64, from: i64, through: i64, history: &str) {
+    let sql = store.sql().await;
+    for sequence in from..=through {
+        sql.execute(
+            "INSERT INTO operations (repo_id, sequence, id, kind, recorded_at, body)
+             VALUES ($1, $2, encode(sha256(convert_to($3, 'UTF8')), 'hex'), 2, clock_timestamp(), '')",
+            &[&repo_id, &sequence, &format!("{history} {sequence}")],
+        )
+        .await
+        .unwrap();
+    }
+    sql.execute(
+        "UPDATE log_heads SET head_sequence = $2,
+             chain = (SELECT decode(id, 'hex') FROM operations
+                      WHERE repo_id = $1 AND sequence = $2)
+         WHERE repo_id = $1",
+        &[&repo_id, &through],
+    )
+    .await
+    .unwrap();
+}
+
+async fn blocked(store: &TestStore, repo_id: i64) -> Option<i64> {
+    store
+        .sql()
+        .await
+        .query_one(
+            "SELECT blocked_sequence FROM repositories WHERE repo_id = $1",
+            &[&repo_id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_whose_ledger_put_fails_is_keyed_by_the_retry() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    fail_ledger_put(&faults);
+    let status = create(&replica, "a").await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    let (repo_id, hex) = id_of(&store, "a").await;
+    assert_eq!(store.object(&key(&hex, 1)).await, None);
+
+    let retried = replica
+        .create_repository(&caller(), create_request("a"))
+        .await
+        .unwrap();
+    assert!(retried.already_existed);
+    assert_eq!(retried.operation, None);
+    assert_eq!(
+        store.object(&key(&hex, 1)).await,
+        Some(chain(&store, repo_id, 1).await)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_put_whose_answer_was_lost_is_its_own() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    faults.fail(KeyMatch::Ledger, FailPoint::PutAfter);
+    let created = create(&replica, "a").await.unwrap();
+    assert_eq!(created.head_sequence, 1);
+    let (repo_id, _) = id_of(&store, "a").await;
+    assert_eq!(blocked(&store, repo_id).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_repository_keys_every_position_before_showing_it() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, _) = owner(&store).await;
+    create(&replica, "a").await.unwrap();
+    let (repo_id, hex) = id_of(&store, "a").await;
+    add_operations(&store, repo_id, 2, 4, "one").await;
+    assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 4);
+    for sequence in 2..=4_i64 {
+        assert_eq!(
+            store.object(&key(&hex, sequence.cast_unsigned())).await,
+            Some(chain(&store, repo_id, sequence).await),
+            "{sequence}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_is_not_the_owner_shows_only_keyed_positions() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    create(&replica, "keyed").await.unwrap();
+    fail_ledger_put(&faults);
+    create(&replica, "unkeyed").await.unwrap_err();
+
+    let other = store.replica().await;
+    assert!(!other.hooks().is_owner_valid());
+    assert_eq!(get(&other, "keyed").await.unwrap().head_sequence, 1);
+    let status = get(&other, "unkeyed").await.unwrap_err();
+    assert_eq!(cause(&status), "not_owner");
+    let (_, hex) = id_of(&store, "unkeyed").await;
+    assert_eq!(store.object(&key(&hex, 1)).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflicting_key_blocks_only_its_repository() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    fail_ledger_put(&faults);
+    create(&replica, "a").await.unwrap_err();
+    let (repo_id, hex) = id_of(&store, "a").await;
+    store
+        .client()
+        .put(
+            &store.key(&key(&hex, 1)),
+            Bytes::from_static(&[7; 32]),
+            Condition::IfNoneMatch,
+        )
+        .await
+        .unwrap();
+
+    let status = get(&replica, "a").await.unwrap_err();
+    assert_eq!(cause(&status), "repository_blocked");
+    assert_eq!(blocked(&store, repo_id).await, Some(1));
+    let status = replica
+        .create_repository(&caller(), create_request("a"))
+        .await
+        .unwrap_err();
+    assert_eq!(cause(&status), "repository_blocked");
+    create(&replica, "b").await.unwrap();
+    assert_eq!(get(&replica, "b").await.unwrap().head_sequence, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fast_path_rechecks_the_chain() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, _) = owner(&store).await;
+    create(&replica, "a").await.unwrap();
+    let (repo_id, _) = id_of(&store, "a").await;
+    add_operations(&store, repo_id, 2, 3, "shown").await;
+    assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 3);
+
+    // A hand rollback to sequence 2 with another history there, which keeps
+    // `ledger_heads` and its mark at 3. The head is at or below the mark.
+    store
+        .sql()
+        .await
+        .execute(
+            "DELETE FROM operations WHERE repo_id = $1 AND sequence > 1",
+            &[&repo_id],
+        )
+        .await
+        .unwrap();
+    add_operations(&store, repo_id, 2, 2, "restored").await;
+    let status = get(&replica, "a").await.unwrap_err();
+    assert_eq!(cause(&status), "repository_blocked");
+    assert_eq!(blocked(&store, repo_id).await, Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_that_agrees_with_the_ledger_moves_the_mark_down() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, _) = owner(&store).await;
+    create(&replica, "a").await.unwrap();
+    let (repo_id, _) = id_of(&store, "a").await;
+    add_operations(&store, repo_id, 2, 3, "one").await;
+    assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 3);
+    // Sequence 3 is gone, and nothing else moved.
+    let sql = store.sql().await;
+    sql.execute(
+        "DELETE FROM operations WHERE repo_id = $1 AND sequence = 3",
+        &[&repo_id],
+    )
+    .await
+    .unwrap();
+    add_operations(&store, repo_id, 3, 2, "none").await;
+    assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 2);
+    let mark: i64 = sql
+        .query_one(
+            "SELECT log_sequence FROM ledger_heads WHERE repo_id = $1",
+            &[&repo_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(mark, 2);
+    // A sequence 3 of another history is caught when it is shown.
+    add_operations(&store, repo_id, 3, 3, "two").await;
+    let status = get(&replica, "a").await.unwrap_err();
+    assert_eq!(cause(&status), "repository_blocked");
+}

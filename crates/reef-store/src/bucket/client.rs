@@ -90,6 +90,28 @@ pub enum Owned {
     },
 }
 
+/// How one request is attempted, where the client's own policy does not fit.
+#[derive(Clone, Copy)]
+pub struct Attempts<'a> {
+    /// How long one attempt may take.
+    pub timeout: Duration,
+    /// How many more attempts follow a transient failure, at most two.
+    pub retries: usize,
+    /// Asked before each PUT attempt. A PUT it refuses is not sent, and
+    /// answers [`BucketError::Withheld`].
+    pub may_write: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+impl Default for Attempts<'_> {
+    fn default() -> Self {
+        Self {
+            timeout: TIMEOUT,
+            retries: BACKOFF.len(),
+            may_write: &|| true,
+        }
+    }
+}
+
 /// Why a bucket cannot be used by the store.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -145,10 +167,23 @@ impl Client {
         bytes: Bytes,
         condition: Condition,
     ) -> Result<Put, BucketError> {
+        self.put_with(key, bytes, condition, Attempts::default())
+            .await
+    }
+
+    async fn put_with(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+        condition: Condition,
+        attempts: Attempts<'_>,
+    ) -> Result<Put, BucketError> {
         let conditional = condition != Condition::None;
         self.request(
             "put",
             conditional,
+            attempts,
+            attempts.may_write,
             || self.bucket.put(key, bytes.clone(), condition.clone()),
             |answer| match answer {
                 Put::Created { .. } => "ok",
@@ -178,12 +213,28 @@ impl Client {
         condition: Condition,
         is_mine: impl Fn(&[u8]) -> bool + Send,
     ) -> Result<Owned, BucketError> {
+        self.put_own_with(key, bytes, condition, is_mine, Attempts::default())
+            .await
+    }
+
+    /// [`Client::put_own`] under `attempts`, which its GET follows too.
+    pub async fn put_own_with(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+        condition: Condition,
+        is_mine: impl Fn(&[u8]) -> bool + Send,
+        attempts: Attempts<'_>,
+    ) -> Result<Owned, BucketError> {
         // A key deleted between the refusal and the GET is written again.
         for _ in 0..PUT_OWN_ROUNDS {
-            match self.put(key, bytes.clone(), condition.clone()).await {
+            match self
+                .put_with(key, bytes.clone(), condition.clone(), attempts)
+                .await
+            {
                 Ok(Put::Created { etag }) => return Ok(Owned::Landed { etag }),
                 Ok(Put::PreconditionFailed) => {
-                    if let Some((body, etag)) = self.get(key, None).await? {
+                    if let Some((body, etag)) = self.get_with(key, None, attempts).await? {
                         return Ok(if is_mine(&body) {
                             Owned::Landed { etag }
                         } else {
@@ -195,7 +246,7 @@ impl Client {
                 // landed. With nothing there, the object to be replaced still
                 // there, or no answer, the write may yet land.
                 Err(error) => {
-                    return match self.get(key, None).await {
+                    return match self.get_with(key, None, attempts).await {
                         Ok(Some((body, etag))) if is_mine(&body) => Ok(Owned::Landed { etag }),
                         Ok(Some((body, etag))) if condition.rules_out(&etag) => {
                             Ok(Owned::Lost { body, etag })
@@ -214,9 +265,21 @@ impl Client {
         key: &Key,
         range: Option<Range<u64>>,
     ) -> Result<Option<(Bytes, String)>, BucketError> {
+        self.get_with(key, range, Attempts::default()).await
+    }
+
+    /// [`Client::get`] under `attempts`.
+    pub async fn get_with(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+        attempts: Attempts<'_>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
         self.request(
             "get",
             false,
+            attempts,
+            &|| true,
             || self.bucket.get(key, range.clone()),
             |_| "ok",
         )
@@ -225,41 +288,68 @@ impl Client {
 
     /// [`Bucket::head`].
     pub async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
-        self.request("head", false, || self.bucket.head(key), |_| "ok")
-            .await
+        self.request(
+            "head",
+            false,
+            Attempts::default(),
+            &|| true,
+            || self.bucket.head(key),
+            |_| "ok",
+        )
+        .await
     }
 
     /// [`Bucket::delete`].
     pub async fn delete(&self, key: &Key) -> Result<(), BucketError> {
-        self.request("delete", false, || self.bucket.delete(key), |()| "ok")
-            .await
+        self.request(
+            "delete",
+            false,
+            Attempts::default(),
+            &|| true,
+            || self.bucket.delete(key),
+            |()| "ok",
+        )
+        .await
     }
 
     /// [`Bucket::list`].
     pub async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
-        self.request("list", false, || self.bucket.list(request), |_| "ok")
-            .await
+        self.request(
+            "list",
+            false,
+            Attempts::default(),
+            &|| true,
+            || self.bucket.list(request),
+            |_| "ok",
+        )
+        .await
     }
 
     async fn request<T, F>(
         &self,
         op: &'static str,
         conditional: bool,
+        attempts: Attempts<'_>,
+        may_send: &(dyn Fn() -> bool + Send + Sync),
         attempt: impl Fn() -> F,
         outcome_of: fn(&T) -> &'static str,
     ) -> Result<T, BucketError>
     where
         F: Future<Output = Result<T, BucketError>>,
     {
-        let mut waits = BACKOFF.iter();
+        let mut waits = BACKOFF.iter().take(attempts.retries);
         loop {
             // Held for the attempt only, so a waiting retry blocks no one.
             let result = {
                 let _permit = self.in_flight.acquire().await;
+                // Asked with the permit held: the wait for one can be long.
+                if !may_send() {
+                    return Err(BucketError::Withheld);
+                }
                 let started = Instant::now();
-                let result = timeout(TIMEOUT, attempt())
+                let result = timeout(attempts.timeout, attempt())
                     .await
-                    .unwrap_or(Err(BucketError::Timeout(TIMEOUT)));
+                    .unwrap_or(Err(BucketError::Timeout(attempts.timeout)));
                 let outcome = match &result {
                     Ok(answer) => outcome_of(answer),
                     Err(BucketError::Conflict) => "conflict",

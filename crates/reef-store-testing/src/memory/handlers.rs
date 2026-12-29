@@ -1,6 +1,5 @@
 //! The five `reef.store.v1` services over [`Shared`].
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use reef_api::store::auth::Caller;
@@ -13,12 +12,10 @@ use reef_api::store::v1::{
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 
-use reef_store_core::errors::{failure, invalid_argument};
 use reef_store_core::limits::{
     MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART,
 };
-use reef_store_core::log::{CHAIN_START, op_chain};
-use reef_store_core::names::{hex_of, is_bookmark_ref, is_repository_name};
+use reef_store_core::repository::{Create, create_operation, decide_create, validate_create};
 
 use crate::memory::objects::{now_ms, ts};
 use crate::memory::{Repo, Shared, resolved_repo};
@@ -80,76 +77,23 @@ impl RepositoryService for Store {
     ) -> Result<Response<v1::CreateRepositoryResponse>, Status> {
         let caller = caller_of(&request)?;
         let request = request.into_inner();
-        if !is_repository_name(&request.name) {
-            return Err(invalid_argument(
-                "",
-                "name is not one to four [a-z0-9][a-z0-9._-]{0,62} segments joined by /",
-                BTreeMap::new(),
-            ));
-        }
-        if !request.default_bookmark.is_empty() && !is_bookmark_ref(&request.default_bookmark) {
-            return Err(invalid_argument(
-                "",
-                "default_bookmark is not a bookmark name",
-                BTreeMap::new(),
-            ));
-        }
+        validate_create(&request)?;
         let mut data = self.shared.lock();
-        if let Some(existing) = data
-            .repos
-            .values()
-            .find(|repo| repo.name == request.name)
-            .cloned()
+        let existing = data.repos.values().find(|repo| repo.name == request.name);
+        let found = existing.map(|repo| repo.object_format);
+        if decide_create(found, &request)? == Create::Existing
+            && let Some(existing) = existing
         {
-            if existing.object_format == request.object_format {
-                let response = v1::CreateRepositoryResponse {
-                    repository: Some(wire_repository(&existing, data.epoch)),
-                    operation: None,
-                    already_existed: true,
-                };
-                return Ok(Response::new(response));
-            }
-            return Err(failure(
-                tonic::Code::AlreadyExists,
-                reef_api::v1::ErrorKind::AlreadyExists,
-                reef_api::error::REPOSITORY_EXISTS,
-                format!(
-                    "repository {} already exists with object format {}",
-                    request.name, existing.object_format
-                ),
-                BTreeMap::from([("name".to_owned(), request.name.clone())]),
-            ));
-        }
-        if request.object_format != 1 {
-            return Err(failure(
-                tonic::Code::Unimplemented,
-                reef_api::v1::ErrorKind::Unsupported,
-                reef_api::error::FORMAT_UNSUPPORTED,
-                format!("object format {} is not supported", request.object_format),
-                BTreeMap::from([(
-                    "object_format".to_owned(),
-                    request.object_format.to_string(),
-                )]),
-            ));
+            return Ok(Response::new(v1::CreateRepositoryResponse {
+                repository: Some(wire_repository(existing, data.epoch)),
+                operation: None,
+                already_existed: true,
+            }));
         }
         let now = now_ms(data.clock_offset);
         let id = format!("{:016x}", data.next_repo);
         data.next_repo += 1;
-        let mut operation = v1::StoreOperation {
-            id: String::new(),
-            repository_id: id.clone(),
-            sequence: 1,
-            kind: v1::StoreOperationKind::Repository.into(),
-            recorded_at: Some(ts(now)),
-            description: String::new(),
-            identity_id: String::new(),
-            token_id: caller.token_id,
-            agent: String::new(),
-            ref_changes: Vec::new(),
-            attributes: BTreeMap::new(),
-        };
-        let chain = op_chain(&CHAIN_START, &operation);
-        operation.id = hex_of(&chain);
+        let (operation, chain) = create_operation(&id, ts(now), &caller.token_id);
         let repo = Repo {
             id: id.clone(),
             name: request.name,

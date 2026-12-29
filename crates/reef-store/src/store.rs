@@ -1,0 +1,501 @@
+//! [`Store`]: one replica, over its database and its bucket. This part serves
+//! `RepositoryService`'s three calls as plain methods.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use deadpool_postgres::Pool;
+use prometheus_client::registry::Registry;
+use reef_api::store::auth::Caller;
+use reef_api::store::v1;
+use reef_error::{Classify, ErrorKind};
+use reef_store_core::errors::{repository_not_found, unavailable, unavailable_cause};
+use reef_store_core::limits::{
+    MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART,
+};
+use reef_store_core::names::{RepoId, RepositoryRef, repository_ref};
+use reef_store_core::repository::{Create, create_operation, decide_create, validate_create};
+use ring::rand::{SecureRandom as _, SystemRandom};
+use tokio::task::AbortHandle;
+use tokio::time::sleep;
+use tokio_postgres::error::SqlState;
+use tonic::Status;
+
+use crate::bucket::{Bucket, BucketError, BucketMetrics, Client, Key, ProbeError};
+use crate::clock::Clock;
+use crate::config::{Config, ConfigError};
+use crate::db::ledger::Kind;
+use crate::db::repos::{self, Repository};
+use crate::db::{self, Database, DbError, commit, meta, migrate};
+use crate::keys::{Keks, KeyError};
+use crate::ledger::{Ledger, LedgerError};
+use crate::owner::record::OwnerRecord;
+use crate::owner::{self, BEAT, Owner, POLL, RETRY};
+
+/// What a refused caller waits before it tries again.
+const RETRY_AFTER_MS: u64 = 1000;
+
+/// The intervals of a replica's two loops. Production's are the defaults; a
+/// test sets its own, or runs no loop and beats and polls by hand.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "testing"), allow(unreachable_pub))]
+pub struct Knobs {
+    /// Between two heartbeats that advance.
+    pub beat: Duration,
+    /// After a heartbeat that failed.
+    pub retry: Duration,
+    /// Between two reads of the generation, and two tries for the lock.
+    pub poll: Duration,
+    /// Whether the replica runs the loops.
+    pub background: bool,
+}
+
+impl Default for Knobs {
+    fn default() -> Self {
+        Self {
+            beat: BEAT,
+            retry: RETRY,
+            poll: POLL,
+            background: true,
+        }
+    }
+}
+
+/// Why the store cannot start, or a command cannot run.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartError {
+    /// The configuration is refused.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// The KEKs or the signing key cannot be used.
+    #[error(transparent)]
+    Keys(#[from] KeyError),
+    /// The database failed.
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// The schema cannot be brought up to date.
+    #[error(transparent)]
+    Migrate(#[from] migrate::MigrateError),
+    /// The bucket failed.
+    #[error(transparent)]
+    Bucket(#[from] BucketError),
+    /// The bucket lacks something the store's safety rests on.
+    #[error(transparent)]
+    Probe(#[from] ProbeError),
+    /// The database holds no store, or `init` did not finish.
+    #[error("the database holds no store: run `reef-store init`")]
+    NotInitialized,
+    /// The bucket prefix belongs to another store.
+    #[error("the bucket prefix holds another store's ownership record: {0}")]
+    OtherStore(String),
+    /// `init` has nothing left to do.
+    #[error("already initialized")]
+    AlreadyInitialized,
+    /// The ownership record or the epoch marker is not as `init` left it.
+    #[error("{0}")]
+    Record(String),
+    /// Another process holds the ownership lock.
+    #[error("another process holds the store's ownership lock: stop the replicas first")]
+    Locked,
+}
+
+impl StartError {
+    /// The exit code: 2 for what the operator has to change in the
+    /// configuration, the keys or the bucket, else 1.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Config(_)
+            | Self::Keys(_)
+            | Self::OtherStore(_)
+            | Self::Probe(ProbeError::NoConditionalWrites | ProbeError::StaleListing)
+            | Self::Db(DbError::Setup(_))
+            | Self::Bucket(BucketError::Setup(_)) => 2,
+            _ => 1,
+        }
+    }
+}
+
+impl Classify for StartError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Config(error) => error.kind(),
+            Self::Keys(error) => error.kind(),
+            Self::Db(error) => error.kind(),
+            Self::Migrate(error) => error.kind(),
+            Self::Bucket(error) => error.kind(),
+            Self::Probe(error) => error.kind(),
+            Self::NotInitialized | Self::Record(_) | Self::Locked => ErrorKind::Conflict,
+            Self::OtherStore(_) | Self::AlreadyInitialized => ErrorKind::AlreadyExists,
+        }
+    }
+}
+
+/// `ms` since the epoch, as Postgres takes it.
+pub(crate) fn system_time(ms: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0))
+}
+
+/// The client every bucket request of a command or a replica goes through.
+pub(crate) fn bucket_client(bucket: Arc<dyn Bucket>, registry: &mut Registry) -> Arc<Client> {
+    Arc::new(Client::new(bucket, BucketMetrics::register(registry)))
+}
+
+pub(crate) fn record_key(prefix: &str) -> Result<Key, BucketError> {
+    Key::new(format!("{prefix}meta/owner"))
+        .ok_or_else(|| BucketError::Setup(format!("no key can start with {prefix:?}")))
+}
+
+/// The ownership record in the bucket, with its `ETag`.
+pub(crate) async fn read_record(
+    bucket: &Client,
+    prefix: &str,
+) -> Result<Option<OwnerRecord>, StartError> {
+    let Some((body, _)) = bucket.get(&record_key(prefix)?, None).await? else {
+        return Ok(None);
+    };
+    owner::parse_record(&body)
+        .map(Some)
+        .ok_or_else(|| StartError::Record("meta/owner is not an ownership record".to_owned()))
+}
+
+/// What a replica's requests share.
+pub(crate) struct Replica {
+    pub(crate) pool: Pool,
+    pub(crate) owner: Arc<Owner>,
+    ledger: Ledger,
+    clock: Arc<dyn Clock>,
+}
+
+/// One replica of the store. Dropping it stops its loops.
+pub struct Store {
+    pub(crate) replica: Arc<Replica>,
+    loops: Vec<AbortHandle>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        for task in &self.loops {
+            task.abort();
+        }
+    }
+}
+
+impl Store {
+    /// Opens a replica over an initialized store: migrates, checks the keys,
+    /// the bucket and whose the bucket is, and starts the loops.
+    pub async fn open(
+        config: &Config,
+        bucket: Arc<dyn Bucket>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, StartError> {
+        Self::start(config, bucket, clock, Knobs::default()).await
+    }
+
+    pub(crate) async fn start(
+        config: &Config,
+        bucket: Arc<dyn Bucket>,
+        clock: Arc<dyn Clock>,
+        knobs: Knobs,
+    ) -> Result<Self, StartError> {
+        config.validate()?;
+        let keks = Keks::load(&config.signing.kek_files)?;
+        let database = Database::new(&config.database)?;
+        migrate::run(&database, system_time(clock.now_ms())).await?;
+        let pool = database.pool(config.database.max_connections)?;
+
+        let client = pool.get().await.map_err(DbError::from)?;
+        let found = meta::read(&**client)
+            .await?
+            .filter(|found| found.row.generation > 0)
+            .ok_or(StartError::NotInitialized)?;
+        let signing = db::keys::current(&**client)
+            .await?
+            .ok_or(StartError::NotInitialized)?;
+        keks.open(&signing.key_id, &signing.sealed)?;
+        drop(client);
+
+        let prefix = config.bucket.prefix.clone();
+        let bucket = bucket_client(bucket, &mut Registry::default());
+        bucket.probe_conditional_writes(&prefix).await?;
+        if let Some(record) = read_record(&bucket, &prefix).await?
+            && record.store_id != found.row.store_id
+        {
+            return Err(StartError::OtherStore(format!("store {}", record.store_id)));
+        }
+        let identity = owner::identity(&database, &pool, &config.ownership).await?;
+        let owner = Arc::new(Owner::new(
+            database,
+            pool.clone(),
+            bucket.clone(),
+            record_key(&prefix)?,
+            identity,
+            clock.clone(),
+        ));
+        let ledger = Ledger::new(pool.clone(), bucket, prefix, owner.clone());
+        let loops = if knobs.background {
+            vec![
+                heartbeat_loop(owner.clone(), knobs),
+                poll_loop(owner.clone(), knobs.poll),
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            replica: Arc::new(Replica {
+                pool,
+                owner,
+                ledger,
+                clock,
+            }),
+            loops,
+        })
+    }
+
+    /// `GetStoreInfo`.
+    pub async fn store_info(&self) -> Result<v1::GetStoreInfoResponse, Status> {
+        let client = self.replica.client().await?;
+        let found = meta::read(&**client)
+            .await
+            .map_err(database)?
+            .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
+        let signing = db::keys::current(&**client)
+            .await
+            .map_err(database)?
+            .ok_or_else(|| database(DbError::Corrupt("no current signing key".to_owned())))?;
+        let limit = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        Ok(v1::GetStoreInfoResponse {
+            store_revision: reef_api::STORE_REVISION,
+            api_revision: reef_api::API_REVISION,
+            object_formats: vec![1],
+            max_object_bytes: limit(MAX_OBJECT),
+            max_batch_bytes: limit(MAX_BATCH_BYTES),
+            max_check_ids: limit(MAX_CHECK_IDS),
+            version: format!("reef-store {}", env!("CARGO_PKG_VERSION")),
+            max_part_bytes: limit(MAX_PART),
+            max_batch_entries: limit(MAX_BATCH_ENTRIES),
+            epoch: found.epoch,
+            signing_public_key: signing.public_key,
+            signing_key_id: signing.key_id,
+        })
+    }
+
+    /// `GetRepository`. A replica that is not the owner answers it too, for
+    /// positions the ledger already holds.
+    pub async fn get_repository(
+        &self,
+        request: v1::GetRepositoryRequest,
+    ) -> Result<v1::GetRepositoryResponse, Status> {
+        let found = self
+            .replica
+            .find(repository_ref(&request.repository))
+            .await?
+            .ok_or_else(|| repository_not_found(&request.repository))?;
+        Ok(v1::GetRepositoryResponse {
+            repository: Some(self.replica.show(found).await?),
+        })
+    }
+
+    /// `CreateRepository`, which only the owner answers.
+    pub async fn create_repository(
+        &self,
+        caller: &Caller,
+        request: v1::CreateRepositoryRequest,
+    ) -> Result<v1::CreateRepositoryResponse, Status> {
+        validate_create(&request)?;
+        let replica = &*self.replica;
+        if !replica.owner.is_valid() {
+            return Err(not_owner());
+        }
+        loop {
+            match replica.try_create(caller, &request).await? {
+                Attempt::Existing(found) => {
+                    // A retry after a failed ledger PUT finds the repository
+                    // here, so it keys it before it answers.
+                    return Ok(v1::CreateRepositoryResponse {
+                        repository: Some(replica.show(found).await?),
+                        operation: None,
+                        already_existed: true,
+                    });
+                }
+                Attempt::Created(found, operation) => {
+                    return Ok(v1::CreateRepositoryResponse {
+                        repository: Some(replica.show(found).await?),
+                        operation: Some(*operation),
+                        already_existed: false,
+                    });
+                }
+                Attempt::Again => {}
+            }
+        }
+    }
+}
+
+/// What one transaction of `CreateRepository` did.
+enum Attempt {
+    Existing(Repository),
+    Created(Repository, Box<v1::StoreOperation>),
+    /// The name or the id was taken meanwhile.
+    Again,
+}
+
+impl Replica {
+    async fn client(&self) -> Result<deadpool_postgres::Object, Status> {
+        self.pool
+            .get()
+            .await
+            .map_err(|error| database(error.into()))
+    }
+
+    async fn find(&self, reference: RepositoryRef<'_>) -> Result<Option<Repository>, Status> {
+        let client = self.client().await?;
+        repos::find(&**client, reference).await.map_err(database)
+    }
+
+    /// The repository as a response shows it, once the ledger holds its heads.
+    async fn show(&self, found: Repository) -> Result<v1::Repository, Status> {
+        if found.blocked {
+            return Err(ledger(LedgerError::Blocked));
+        }
+        let now = system_time(self.clock.now_ms());
+        for (kind, position) in [
+            (Kind::Log, found.head_sequence),
+            (Kind::Attestations, found.attestation_sequence),
+        ] {
+            self.ledger
+                .ensure(found.id, kind, found.epoch, position, now)
+                .await
+                .map_err(ledger)?;
+        }
+        Ok(v1::Repository {
+            id: found.id.to_string(),
+            name: found.name,
+            object_format: found.object_format,
+            created_at: Some(found.created_at.into()),
+            head_sequence: found.head_sequence,
+            attestation_sequence: found.attestation_sequence,
+            epoch: found.epoch,
+            default_bookmark: found.default_bookmark,
+        })
+    }
+
+    async fn try_create(
+        &self,
+        caller: &Caller,
+        request: &v1::CreateRepositoryRequest,
+    ) -> Result<Attempt, Status> {
+        let mut client = self.client().await?;
+        let client: &mut tokio_postgres::Client = &mut client;
+        let before = self.owner.before_write();
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| database(error.into()))?;
+        let meta = meta::read(&tx)
+            .await
+            .map_err(database)?
+            .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
+        if !self.owner.admit(before, &meta.row) {
+            return Err(not_owner());
+        }
+        let existing = repos::find(&tx, RepositoryRef::Name(&request.name))
+            .await
+            .map_err(database)?;
+        if decide_create(existing.as_ref().map(|found| found.object_format), request)?
+            == Create::Existing
+            && let Some(existing) = existing
+        {
+            return Ok(Attempt::Existing(existing));
+        }
+        let mut random = [0_u8; 8];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| unavailable(RETRY_AFTER_MS))?;
+        let id = RepoId(u64::from_be_bytes(random));
+        let now_ms = self.clock.now_ms();
+        let now = system_time(now_ms);
+        let recorded_at = prost_types::Timestamp::from(now);
+        let (operation, chain) = create_operation(&id.to_string(), recorded_at, &caller.token_id);
+        let new = repos::New {
+            id,
+            name: &request.name,
+            default_bookmark: &request.default_bookmark,
+            epoch: meta.epoch,
+            operation: &operation,
+            chain,
+            now,
+        };
+        match repos::insert(&tx, &new).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(Attempt::Again),
+            // 64 random bits met an id in use.
+            Err(error) if error.has_code(&SqlState::UNIQUE_VIOLATION) => {
+                return Ok(Attempt::Again);
+            }
+            Err(error) => return Err(database(error)),
+        }
+        commit(tx).await.map_err(database)?;
+        Ok(Attempt::Created(
+            Repository {
+                id,
+                name: request.name.clone(),
+                object_format: request.object_format,
+                default_bookmark: request.default_bookmark.clone(),
+                created_at: now,
+                epoch: meta.epoch,
+                head_sequence: 1,
+                attestation_sequence: 0,
+                blocked: false,
+            },
+            Box::new(operation),
+        ))
+    }
+}
+
+fn not_owner() -> Status {
+    unavailable_cause("not_owner", RETRY_AFTER_MS)
+}
+
+#[allow(clippy::needless_pass_by_value, reason = "it is `map_err`'s function")]
+fn database(error: DbError) -> Status {
+    tracing::warn!(error = %error, "a request failed on the database");
+    unavailable(if error.is_contention() {
+        100
+    } else {
+        RETRY_AFTER_MS
+    })
+}
+
+fn ledger(error: LedgerError) -> Status {
+    match error {
+        LedgerError::Blocked => unavailable_cause("repository_blocked", RETRY_AFTER_MS),
+        LedgerError::NotOwner => not_owner(),
+        LedgerError::Db(error) => database(error),
+        LedgerError::Bucket(error) => {
+            tracing::warn!(error = %error, "a request failed on the bucket");
+            unavailable(RETRY_AFTER_MS)
+        }
+    }
+}
+
+fn heartbeat_loop(owner: Arc<Owner>, knobs: Knobs) -> AbortHandle {
+    tokio::spawn(async move {
+        loop {
+            let tick = owner.beat().await;
+            sleep(tick.wait(knobs.beat, knobs.retry, knobs.poll)).await;
+        }
+    })
+    .abort_handle()
+}
+
+fn poll_loop(owner: Arc<Owner>, every: Duration) -> AbortHandle {
+    tokio::spawn(async move {
+        loop {
+            sleep(every).await;
+            if let Err(error) = owner.poll().await {
+                tracing::warn!(error = %error, "the ownership poll failed");
+            }
+        }
+    })
+    .abort_handle()
+}
