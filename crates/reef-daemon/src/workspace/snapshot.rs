@@ -130,6 +130,8 @@ pub const REEFIGNORE: &str = ".reefignore";
 )]
 struct Ran {
     recorded: Recorded,
+    /// `Some` when the commit made the change divergent.
+    diverged: Option<Diverged>,
     adopted: bool,
     recovered: bool,
     /// The landed commit a new change was started on (issue #248).
@@ -184,6 +186,36 @@ pub(super) struct MovedBy {
     pub(super) operation: String,
     /// The snapshot's change.
     pub(super) change: String,
+}
+
+/// What a divergent snapshot's workspace had of its own, for its log line.
+/// Who moved its commit is not known here.
+#[derive(Clone, Copy)]
+enum Diverged {
+    /// Files that differ from those of the commit it rewrote.
+    Edited,
+    /// The same files.
+    Clean,
+    /// The two commits could not be compared.
+    Unread,
+}
+
+impl Diverged {
+    fn of(committed: &SnapshotCommit) -> Self {
+        let Some(rewrote) = &committed.rewrote else {
+            return Self::Unread;
+        };
+        let changed =
+            reef_lib::jj::diff::changed_paths(&committed.repo, rewrote, &committed.commit_id, 1);
+        match pollster::block_on(changed) {
+            Ok(paths) if paths.is_empty() => Self::Clean,
+            Ok(_) => Self::Edited,
+            Err(error) => {
+                tracing::warn!(error = %ErrorChain(&error), "cannot compare a divergent snapshot with the commit it rewrote");
+                Self::Unread
+            }
+        }
+    }
 }
 
 /// Whether the snapshot wrote an operation.
@@ -678,6 +710,7 @@ impl Manager {
         };
         log_outcome(
             &outcome,
+            ran.diverged,
             record.repo_id,
             (ran.updated_files, ran.conflict),
             trigger.stale,
@@ -1097,6 +1130,7 @@ impl Pipeline<'_> {
                     wc_change,
                 },
                 adopted,
+                diverged: None,
                 recovered: false,
                 started_on: None,
                 updated_files,
@@ -1151,8 +1185,12 @@ impl Pipeline<'_> {
         }
         let row = record_commit(self.db, self.entry, self.kind, &committed, recovered);
         let finished = self.finish(pending, &committed.op_id);
+        // Only words a log line: after the row, so a panic here cannot lose
+        // its divergent mark.
+        let diverged = committed.divergent.then(|| Diverged::of(&committed));
         let ran = row.and(finished).map(|()| Ran {
             recorded: Recorded::Committed(committed),
+            diverged,
             adopted: false,
             recovered,
             started_on,
@@ -1458,6 +1496,7 @@ fn walk_reason(trigger: &Trigger, ran: &Ran) -> Option<WalkReason> {
 /// carried commit has one.
 fn log_outcome(
     outcome: &SnapshotOutcome,
+    diverged: Option<Diverged>,
     repo: RepoId,
     (updated_files, conflict): (u32, bool),
     stale: Option<WalkReason>,
@@ -1485,14 +1524,23 @@ fn log_outcome(
             "edits made during a write carried onto its commit"
         );
     }
-    if outcome.divergent {
+    if let Some(diverged) = diverged {
+        let cause = match diverged {
+            Diverged::Edited => {
+                "the workspace had edits of its own and did not follow a move of its commit"
+            }
+            Diverged::Clean => {
+                "the workspace had no edits, but did not follow a move of its commit and kept its files"
+            }
+            Diverged::Unread => "the workspace did not follow a move of its commit",
+        };
         tracing::warn!(
             workspace_id = %outcome.workspace,
             %repo,
             op_id = %outcome.op_id,
             commit_id = %outcome.commit_id,
             change_id = %outcome.change_id,
-            "another workspace rewrote this workspace's change while it had edits; the change is divergent"
+            "{cause}; the change is marked divergent"
         );
     } else if outcome.recovered {
         tracing::warn!(

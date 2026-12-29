@@ -212,8 +212,9 @@ pub struct SnapshotOutcome {
     /// The working copy was stale with no edits of its own and was updated
     /// to its rewritten commit; no operation was written.
     pub adopted: bool,
-    /// The snapshot rewrote a commit another workspace had already
-    /// rewritten, so the change has more than one visible commit.
+    /// The snapshot rewrote a commit that was no longer the workspace's
+    /// working-copy commit. The change is marked divergent, though it can
+    /// have only one visible commit (ADR 0089).
     pub divergent: bool,
     /// The view had no working-copy commit for the workspace, so it was
     /// given a new change.

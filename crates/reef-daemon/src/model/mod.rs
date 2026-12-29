@@ -123,8 +123,9 @@ impl WorkspaceState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Attention {
-    /// Another workspace rewrote this workspace's change while it had local
-    /// edits; the change is divergent (R1.13).
+    /// Its change is marked divergent (R1.13, ADR 0018): a snapshot did not
+    /// follow a move of its commit, whether or not it had edits (ADR 0089),
+    /// or a write moved it onto a divergent change.
     Divergent,
     /// The working-copy commit vanished from the view and the workspace
     /// recovered onto a new change (R1.13).
