@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -334,35 +335,54 @@ fn client_config(pin: Option<&str>) -> Result<(ClientConfig, Arc<Mutex<Seen>>), 
     Ok((config, seen))
 }
 
-/// How long reaching a peer and verifying it may take together.
+/// How long each step of connecting may take: looking the name up, reaching
+/// one address of it, and the handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `step`, or a time-out after [`CONNECT_TIMEOUT`].
+async fn in_time<T>(step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(CONNECT_TIMEOUT, step)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+/// What `connect` makes of the first of `addresses` it reaches, or why the
+/// last one was not reached.
+async fn first_reached<T, F: Future<Output = io::Result<T>>>(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    let mut failed = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
+    for address in addresses {
+        match in_time(connect(address)).await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => failed = error,
+        }
+    }
+    Err(failed)
+}
 
 /// A verified TLS connection to `url`, or why it failed. `Err(Ok(_))` is
 /// a refusal of the peer's certificate; `Err(Err(_))` an I/O failure
-/// before or during the handshake, one that took over 30 s included.
+/// before or during the handshake. The name lookup, each address of the
+/// name and the handshake have 30 s each.
 /// Nothing is sent over the connection.
 pub async fn tls_connect(
-    url: &RemoteUrl,
-    pin: Option<&str>,
-) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Result<TlsFailure, io::Error>> {
-    tokio::time::timeout(CONNECT_TIMEOUT, handshake(url, pin))
-        .await
-        .unwrap_or_else(|_| Err(Err(io::ErrorKind::TimedOut.into())))
-}
-
-async fn handshake(
     url: &RemoteUrl,
     pin: Option<&str>,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Result<TlsFailure, io::Error>> {
     let (config, seen) = client_config(pin).map_err(Ok)?;
     let server_name = ServerName::try_from(url.host.clone())
         .map_err(|error| Err(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
-    let tcp = tokio::net::TcpStream::connect((url.host.as_str(), url.port))
+    let addresses = in_time(tokio::net::lookup_host((url.host.as_str(), url.port)))
+        .await
+        .map_err(Err)?;
+    let tcp = first_reached(addresses, tokio::net::TcpStream::connect)
         .await
         .map_err(Err)?;
     tcp.set_nodelay(true).ok();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    match connector.connect(server_name, tcp).await {
+    match in_time(connector.connect(server_name, tcp)).await {
         Ok(stream) => Ok(stream),
         Err(error) => {
             let failure = seen
@@ -604,7 +624,7 @@ mod tests {
 
     /// A TLS server on loopback presenting `cert`, signing with `key`; its
     /// address.
-    async fn server(cert: CertificateDer<'static>, key: &rcgen::KeyPair) -> std::net::SocketAddr {
+    async fn server(cert: CertificateDer<'static>, key: &rcgen::KeyPair) -> SocketAddr {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         let provider = provider();
         let signer = provider
@@ -646,7 +666,7 @@ mod tests {
             .unwrap();
         let der = cert.der().clone();
         let pin = fingerprint(&der).unwrap();
-        let url = |addr: std::net::SocketAddr| RemoteUrl {
+        let url = |addr: SocketAddr| RemoteUrl {
             host: "127.0.0.1".to_owned(),
             port: addr.port(),
         };
@@ -655,6 +675,37 @@ mod tests {
         let impostor = server(der, &other).await;
         let refused = tls_connect(&url(impostor), Some(&pin)).await;
         assert!(refused.is_err(), "the impostor's handshake was accepted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_does_not_use_up_the_next_ones_time() {
+        let [dead, live] = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let started = tokio::time::Instant::now();
+        let reached = first_reached([dead, live], |address| async move {
+            if address == dead {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            Ok(address)
+        })
+        .await;
+        assert_eq!(reached.unwrap(), live);
+        assert_eq!(started.elapsed(), Duration::from_secs(59));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_answers_the_handshake_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RemoteUrl {
+            host: "127.0.0.1".to_owned(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let pin = format!("sha256:{}", "0".repeat(64));
+        let ended = tokio::time::timeout(Duration::from_secs(120), tls_connect(&url, Some(&pin)));
+        match ended.await.expect("given up") {
+            Err(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
