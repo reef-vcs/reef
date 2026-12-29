@@ -762,7 +762,8 @@ pub async fn total(conn: &impl GenericClient, repo: RepoId) -> Result<Usage, Sta
 // bucket/mod.rs: owns every bucket request; five operations.
 pub struct Key(String);
 impl Key {
-    pub fn new(key: impl Into<String>) -> Key;  pub fn as_str(&self) -> &str;
+    pub fn new(key: impl Into<String>) -> Option<Key>;  // None for one that could name the bucket itself
+    pub fn as_str(&self) -> &str;
     // The layout's constructors come with the parts that write each kind of key:
     pub fn segment(prefix: &str, repo: RepoId, segment: [u8; 16]) -> Key;
     pub fn ledger(prefix: &str, repo: RepoId, kind: LedgerKind, epoch: u64, sequence: u64) -> Key; // l/{repo}/{log|att}/{epoch:016x}/{seq:016x}
@@ -788,7 +789,8 @@ pub struct Client { /* bucket: Arc<dyn Bucket>, in_flight: Semaphore (64), metri
 impl Client {
     pub fn new(bucket: Arc<dyn Bucket>, metrics: BucketMetrics) -> Client;
     // put, get, head, delete, list: as Bucket's, with 10 s an attempt and retries after 100 ms and 400 ms.
-    /// A conditional PUT whose 412 is followed by a GET that `is_mine` judges; no key: write again.
+    /// A conditional PUT whose 412 or error is followed by a GET that `is_mine` judges. After a 412,
+    /// no key: write again. After an error, a GET that settles nothing returns that error.
     pub async fn put_own(&self, key: &Key, bytes: Bytes, condition: Condition,
                          is_mine: impl Fn(&[u8]) -> bool + Send) -> Result<Owned, BucketError>;
     pub async fn probe_conditional_writes(&self, prefix: &str) -> Result<(), ProbeError>;  // {prefix}meta/probe/<random>
