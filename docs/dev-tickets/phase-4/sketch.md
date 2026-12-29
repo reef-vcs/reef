@@ -235,7 +235,10 @@ pub fn import_remote_refs(tx: &mut Transaction, refs: &RemoteRefs) -> Result<Imp
 /// one tree's git id, fetching that tree's files through the source on a lazy repository.
 pub async fn check_claims(repo: &Repo, kind: MapKind, git_id: &[u8]) -> Result<Option<ObjectId>, CheckError>;
 
-// migrate.rs — 0128 decision 14
+// op_heads.rs — the op-heads store of a Reef repository, in a directory the git store's does not use,
+// so that a jj process that loaded the git store before the swap fails instead of writing (PR 9c).
+
+// migrate.rs (objects and operations, PR 9e) and migrate/swap.rs (PR 9f) — 0128 decision 14
 pub struct MigrateOptions { pub progress: Box<dyn FnMut(MigrateProgress) + Send> }
 pub enum MigrateStep {
     Objects, Operations, Swapping, Swapped, WorkingCopies, DaemonState,
@@ -246,6 +249,7 @@ pub enum MigrateStep {
 /// `.jj/reef-migration.json`.
 pub struct MigrationJournal {
     pub step: MigrateStep,
+    pub owner: String,                       // the state directory's instance id; others refuse it
     pub old_head: OperationIdHex, pub new_head: OperationIdHex,
     pub rewritten: Vec<(OperationIdHex, OperationIdHex)>,      // as GcOutcome.rewritten
     pub workspaces: Vec<PathBuf>,                               // each .jj/working_copy rebound
@@ -254,7 +258,7 @@ pub struct MigrationJournal {
 pub async fn migrate_to_reef(git_repo: &Repo, opts: MigrateOptions) -> Result<Migrated, MigrateError>;
 pub fn resume_migration(root: &Path) -> Result<Option<MigrationJournal>, MigrateError>;   // at daemon start
 pub async fn undo_migration(root: &Path, journal: &MigrationJournal) -> Result<(), MigrateError>; // MIGRATION_NOT_UNDOABLE
-pub fn finish_migration(root: &Path) -> Result<(), MigrateError>;   // deletes .jj/repo.git-backend and *.git-backend
+pub fn finish_migration(root: &Path) -> Result<(), MigrateError>;   // renames to .jj/repo.git-deleting, then deletes it and *.git-backend
 pub struct Migrated { pub journal: MigrationJournal, pub commits: u64, pub trees: u64, pub files: u64 }
 /// Rewrites TreeState.tree_ids through git_map and Checkout.operation_id through the rewrite list.
 fn rebind_working_copy(state_path: &Path, map: &GitMap<'_>, rewritten: &HashMap<OperationId, OperationId>) -> io::Result<()>;
@@ -367,9 +371,12 @@ src/sync/resolver.rs   impl SourceResolver: remote.toml → StoreSource on the d
 src/maintenance/migrate.rs   MigrateRepository: locks, jj::migrate_to_reef, 0128 decision 16's transaction
                        driven by db::idcolumns with the meta row reef-migration/<repo id>, undo, finish,
                        resume at start
-src/db/idcolumns.rs    ID_COLUMNS: &[IdColumn { table, column, kind: Tree | Commit | Operation,
-                       at_migration: Map | Keep | Drop }], NON_ID_COLUMNS: &[(&str, &str)]; test
-                       `every_column_is_classified` applies every migration and checks pragma_table_info
+src/db/idcolumns.rs    ID_COLUMNS: &[IdColumn { table, column, shape: One | List | Json of
+                       Commit | Tree | Blob | Operation | ConflictId, at_migration: Map |
+                       MapCheckedPairs | Keep | Drop, read_with_current: the functions that
+                       compare a Keep value with a current id }], NON_ID_COLUMNS: &[(&str,
+                       &[&str])]; test `every_column_is_classified` applies every migration and
+                       checks pragma_table_xinfo. Test-only until PR 9f reads it
 src/db/migrations/0056_store_remotes.sql
 ```
 
@@ -392,8 +399,9 @@ The migration's DDL is 0128 decision 12's (`store_remotes`, `evidence.digest`, `
 | Operation log, local bookmarks, working copies | jj, on the repository thread ([0012](../../adr/0012-daemon-process-model-and-threading.md)); migration rewrites them once | `.jj/repo/op_store`, `op_heads`, `<ws>/.jj/working_copy` | unchanged |
 | The store's bookmarks as last seen | `jj::import_remote_refs` only | the jj view's remote bookmarks for the remote | revsets, `ListChanges` |
 | Commit index | jj's default index, derived | `.jj/repo/index` | unchanged |
-| Migration progress | `jj::migrate`, then the daemon's step 5 | `.jj/reef-migration.json` (deleted when done); `reef.sqlite3` `meta` row `reef-migration/<repo id>` | `resume_migration` at start |
-| The kept git backend | `MigrateRepository`; deleted only by `--finish` | `.jj/repo.git-backend` | `--undo` |
+| Migration progress | `jj::migrate`, then the daemon's step 5 | `.jj/reef-migration.json` (deleted when done), naming the state directory that owns it; `reef.sqlite3` `meta` row `reef-migration/<repo id>` | `resume_migration`, before the repository opens at start |
+| The values step 5 replaced | the daemon's step 5 and undo | `reef.sqlite3` `migration_undo`, until `--finish` | `--undo` |
+| The kept git backend | `MigrateRepository`; deleted only by `--finish`, under the name `.jj/repo.git-deleting` | `.jj/repo.git-backend` | `--undo`; GC skips the repository while it is there |
 | Which `reef.sqlite3` columns hold ids | `db/idcolumns.rs` | source | migration, the schema test |
 | Shared refs, the store log, attestation sequences, epochs (one per repository, 0129 decision 8) | the store (R4.02) | Postgres, with the ledger of shown positions and the ownership fence in its bucket | `reef.store.v1` |
 | Objects, remote | the store | object storage | `ObjectService` |

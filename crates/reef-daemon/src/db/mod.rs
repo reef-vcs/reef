@@ -39,6 +39,8 @@ pub(crate) mod charges;
 pub(crate) mod comments;
 pub(crate) mod conflict_assignments;
 mod evidence;
+#[cfg(test)]
+mod idcolumns;
 mod identity;
 pub(crate) mod inbox;
 pub(crate) mod jobs;
