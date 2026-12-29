@@ -192,6 +192,13 @@ regex = "1"
 # Pinned to the minor: 0.42 deprecated `unescape_value` for `normalized_value`.
 quick-xml = { version = "0.42", default-features = false }
 
+# The store server (R4.02, ADR 0129 decision 1). `tokio-postgres`: `reef-store` judges
+# `database.url`'s hosts with the parser that connects, and queries Postgres through it.
+tokio-postgres = "0.7"
+# The store server's metrics (R4.02, ADR 0129 decision 14): the OpenMetrics text its ops
+# listener serves.
+prometheus-client = "0.26"
+
 # Repository policy (R3.07, ADR 0061): CEL through cel-rust's `cel`. Pinned exactly: each minor
 # release has broken its API and could change what an expression evaluates to, so an upgrade is
 # its own PR that runs reef-policy's corpus. No default features: no `chrono` (times are integers

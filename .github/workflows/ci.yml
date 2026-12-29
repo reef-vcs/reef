@@ -163,6 +163,41 @@ jobs:
       # in a couple of minutes instead of 13 or more into a check job.
       - run: just doc
 
+  # The store's tests against Postgres and an S3 server (R4.02, ADR 0129 decision 17). The other
+  # jobs run them without either, where the service tests print `skipped:`. Here
+  # REEF_STORE_TESTS_REQUIRE_SERVICES makes a skip a failure.
+  store:
+    name: store (Postgres and S3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-save-if: ${{ env.RUST_CACHE_SAVE }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9
+      # Service containers take no command, and the S3 server needs one, so both run by
+      # `docker run`, on free ports the script picks on 127.0.0.1.
+      - name: Postgres and S3
+        run: |
+          scripts/store-services.sh up
+          cat target/store-services.env >>"$GITHUB_ENV"
+          echo "REEF_STORE_TESTS_REQUIRE_SERVICES=1" >>"$GITHUB_ENV"
+      - name: Store tests
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest run -p reef-store-core -p reef-store-testing -p reef-store
+      - name: Flaky tests
+        if: always()
+        run: python3 scripts/ci-flaky-tests.py "store" || echo "::notice::could not list the flaky tests"
+      - name: Services down
+        if: always()
+        run: scripts/store-services.sh down
+
   # On the self-hosted Mac (see `plan`), checkout keeps target/ (mac-runner-hook.sh removes every
   # other untracked file before the job), and rustup installs the toolchain in place of
   # setup-rust-toolchain, whose macOS step needs Homebrew's bash and whose Rust cache would only
@@ -830,7 +865,7 @@ jobs:
     # always(), not !cancelled(): a skipped required check counts as passing on GitHub, so this
     # job must run and fail when anything it needs was cancelled.
     if: always()
-    needs: [plan, fmt, api, deny, lint, check, overlayfs, synth-determinism, cli-shape, web, web-e2e, python, typescript, executor-sandbox-macos, shell, shell-linux]
+    needs: [plan, fmt, api, deny, lint, check, overlayfs, synth-determinism, cli-shape, web, web-e2e, python, typescript, executor-sandbox-macos, shell, shell-linux, store]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -855,8 +890,9 @@ jobs:
           EXECUTOR_MAC: ${{ needs.executor-sandbox-macos.result }}
           SHELL_MAC: ${{ needs.shell.result }}
           SHELL_LINUX: ${{ needs.shell-linux.result }}
+          STORE: ${{ needs.store.result }}
         run: |
           echo "$NEEDS"
-          [[ "$PLAN" == "success" && "$FMT" == "success" &&"$API" == "success" && "$DENY" == "success" && "$LINT" == "success" && "$CHECK" == "success" && "$OVERLAYFS" == "success" && "$SYNTH" == "success" && "$CLI_SHAPE" == "success" && "$WEB" == "success" && "$WEB_E2E" == "success" && "$PYTHON" == "success" && "$TYPESCRIPT" == "success" && "$SHELL_LINUX" == "success" ]]
+          [[ "$PLAN" == "success" && "$FMT" == "success" &&"$API" == "success" && "$DENY" == "success" && "$LINT" == "success" && "$CHECK" == "success" && "$OVERLAYFS" == "success" && "$SYNTH" == "success" && "$CLI_SHAPE" == "success" && "$WEB" == "success" && "$WEB_E2E" == "success" && "$PYTHON" == "success" && "$TYPESCRIPT" == "success" && "$SHELL_LINUX" == "success" && "$STORE" == "success" ]]
           [[ "$EXECUTOR_MAC" == "success" || "$EXECUTOR_MAC" == "skipped" ]]
           [[ "$SHELL_MAC" == "success" || "$SHELL_MAC" == "skipped" ]]

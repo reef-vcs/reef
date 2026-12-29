@@ -1,0 +1,623 @@
+//! [`Client`]: what every bucket request goes through.
+
+use std::future::Future;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hyper::body::Bytes;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::histogram::Histogram;
+use prometheus_client::registry::Registry;
+use reef_error::{Classify, ErrorKind};
+use ring::rand::SecureRandom as _;
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, sleep, timeout};
+
+use super::sigv4::hex;
+use super::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
+
+/// How long one attempt may take.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// The waits before the second and third attempts.
+const BACKOFF: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(400)];
+/// How many times [`Client::put_own`] writes a key that is refused and then
+/// found empty, before it gives up.
+const PUT_OWN_ROUNDS: usize = 3;
+/// Requests in flight at once, per replica (ADR 0129 decision 13).
+const IN_FLIGHT: usize = 64;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct AttemptLabels {
+    op: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OpLabels {
+    op: &'static str,
+}
+
+/// `reef_store_bucket_requests_total` and `reef_store_bucket_seconds`, both
+/// counted per attempt.
+#[derive(Clone, Debug)]
+pub struct BucketMetrics {
+    requests: Family<AttemptLabels, Counter>,
+    seconds: Family<OpLabels, Histogram>,
+}
+
+impl BucketMetrics {
+    /// The metrics, registered in `registry`.
+    pub fn register(registry: &mut Registry) -> Self {
+        let requests = Family::<AttemptLabels, Counter>::default();
+        // 1 ms to 10 s, the range of the RPC histogram.
+        let seconds = Family::<OpLabels, Histogram>::new_with_constructor(|| {
+            Histogram::new([
+                0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+            ])
+        });
+        registry.register(
+            "reef_store_bucket_requests",
+            "Attempts at bucket requests",
+            requests.clone(),
+        );
+        registry.register(
+            "reef_store_bucket_seconds",
+            "How long an attempt at a bucket request took",
+            seconds.clone(),
+        );
+        Self { requests, seconds }
+    }
+}
+
+/// What [`Client::put_own`] found at the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owned {
+    /// The key holds the caller's write.
+    Landed {
+        /// Its `ETag`.
+        etag: String,
+    },
+    /// Another writer's object holds the key.
+    Lost {
+        /// Its body.
+        body: Bytes,
+        /// Its `ETag`.
+        etag: String,
+    },
+}
+
+/// Why a bucket cannot be used by the store.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProbeError {
+    /// A conditional PUT was applied when its condition did not hold, or
+    /// refused when it did.
+    #[error("the bucket does not honour If-None-Match and If-Match on PutObject")]
+    NoConditionalWrites,
+    /// A listing left out a key written before it.
+    #[error("the bucket's listing does not show a key that was just written")]
+    StaleListing,
+    /// A probe request failed.
+    #[error(transparent)]
+    Bucket(#[from] BucketError),
+}
+
+impl Classify for ProbeError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::NoConditionalWrites | Self::StaleListing => ErrorKind::Unsupported,
+            Self::Bucket(error) => error.kind(),
+        }
+    }
+}
+
+/// A [`Bucket`] with a 10 s timeout per attempt, two retries of a transient
+/// failure (and of a 409 to a conditional write), at most 64 requests in
+/// flight, and metrics.
+pub struct Client {
+    bucket: Arc<dyn Bucket>,
+    in_flight: Semaphore,
+    metrics: BucketMetrics,
+}
+
+impl Client {
+    /// The client of `bucket`.
+    pub fn new(bucket: Arc<dyn Bucket>, metrics: BucketMetrics) -> Self {
+        Self {
+            bucket,
+            in_flight: Semaphore::new(IN_FLIGHT),
+            metrics,
+        }
+    }
+
+    /// [`Bucket::put`]. After a retry, [`Put::PreconditionFailed`] may be the
+    /// answer to this call's own earlier attempt: a writer that must know
+    /// uses [`Client::put_own`].
+    pub async fn put(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+        condition: Condition,
+    ) -> Result<Put, BucketError> {
+        let conditional = condition != Condition::None;
+        self.request(
+            "put",
+            conditional,
+            || self.bucket.put(key, bytes.clone(), condition.clone()),
+            |answer| match answer {
+                Put::Created { .. } => "ok",
+                Put::PreconditionFailed => "precondition_failed",
+            },
+        )
+        .await
+    }
+
+    /// A conditional PUT by a writer that can tell its own object from
+    /// another's, which an `ETag` alone cannot: a refusal is followed by a GET,
+    /// and `is_mine` judges the body found there. So a write that landed and
+    /// whose answer was lost counts as written.
+    pub async fn put_own(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+        condition: Condition,
+        is_mine: impl Fn(&[u8]) -> bool + Send,
+    ) -> Result<Owned, BucketError> {
+        // A key deleted between the refusal and the GET is written again.
+        for _ in 0..PUT_OWN_ROUNDS {
+            let put = self.put(key, bytes.clone(), condition.clone()).await?;
+            if let Put::Created { etag } = put {
+                return Ok(Owned::Landed { etag });
+            }
+            if let Some((body, etag)) = self.get(key, None).await? {
+                return Ok(if is_mine(&body) {
+                    Owned::Landed { etag }
+                } else {
+                    Owned::Lost { body, etag }
+                });
+            }
+        }
+        Err(BucketError::Vanished)
+    }
+
+    /// [`Bucket::get`].
+    pub async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        self.request(
+            "get",
+            false,
+            || self.bucket.get(key, range.clone()),
+            |_| "ok",
+        )
+        .await
+    }
+
+    /// [`Bucket::head`].
+    pub async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.request("head", false, || self.bucket.head(key), |_| "ok")
+            .await
+    }
+
+    /// [`Bucket::delete`].
+    pub async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.request("delete", false, || self.bucket.delete(key), |()| "ok")
+            .await
+    }
+
+    /// [`Bucket::list`].
+    pub async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.request("list", false, || self.bucket.list(request), |_| "ok")
+            .await
+    }
+
+    async fn request<T, F>(
+        &self,
+        op: &'static str,
+        conditional: bool,
+        attempt: impl Fn() -> F,
+        outcome_of: fn(&T) -> &'static str,
+    ) -> Result<T, BucketError>
+    where
+        F: Future<Output = Result<T, BucketError>>,
+    {
+        let mut waits = BACKOFF.iter();
+        loop {
+            // Held for the attempt only, so a waiting retry blocks no one.
+            let result = {
+                let _permit = self.in_flight.acquire().await;
+                let started = Instant::now();
+                let result = timeout(TIMEOUT, attempt())
+                    .await
+                    .unwrap_or(Err(BucketError::Timeout(TIMEOUT)));
+                let outcome = match &result {
+                    Ok(answer) => outcome_of(answer),
+                    Err(BucketError::Conflict) => "conflict",
+                    Err(BucketError::Timeout(_)) => "timeout",
+                    Err(_) => "error",
+                };
+                self.metrics
+                    .requests
+                    .get_or_create(&AttemptLabels { op, outcome })
+                    .inc();
+                self.metrics
+                    .seconds
+                    .get_or_create(&OpLabels { op })
+                    .observe(started.elapsed().as_secs_f64());
+                result
+            };
+            let error = match result {
+                Ok(answer) => return Ok(answer),
+                Err(error) => error,
+            };
+            let retry =
+                error.is_transient() || (conditional && matches!(error, BucketError::Conflict));
+            match waits.next() {
+                Some(wait) if retry => {
+                    tracing::warn!(method = op, error = %error, "bucket request failed; retrying");
+                    sleep(*wait).await;
+                }
+                _ => return Err(error),
+            }
+        }
+    }
+
+    /// Checks that the bucket applies `If-None-Match: *` and `If-Match`,
+    /// without which two writers could both win a key. Writes one key under
+    /// `{prefix}meta/probe/`, named at random so replicas starting together
+    /// do not meet, and removes it.
+    pub async fn probe_conditional_writes(&self, prefix: &str) -> Result<(), ProbeError> {
+        let key = probe_key(prefix)?;
+        let probed = self.probe_conditions(&key).await;
+        let removed = self.delete(&key).await;
+        probed?;
+        Ok(removed?)
+    }
+
+    async fn probe_conditions(&self, key: &Key) -> Result<(), ProbeError> {
+        let (first, second) = (Bytes::from_static(b"first"), Bytes::from_static(b"second"));
+        // A server without the headers may say so rather than ignore them.
+        let unsupported = |error: BucketError| match error {
+            BucketError::Status { status: 501, .. } => ProbeError::NoConditionalWrites,
+            error => error.into(),
+        };
+        let created = self
+            .put_own(key, first.clone(), Condition::IfNoneMatch, |body| {
+                body == b"first"
+            })
+            .await
+            .map_err(unsupported)?;
+        let Owned::Landed { etag } = created else {
+            return Err(ProbeError::NoConditionalWrites);
+        };
+        for condition in [
+            Condition::IfNoneMatch,
+            Condition::IfMatch("\"00000000000000000000000000000000\"".to_owned()),
+        ] {
+            let refused = self
+                .put(key, second.clone(), condition)
+                .await
+                .map_err(unsupported)?;
+            if refused != Put::PreconditionFailed {
+                return Err(ProbeError::NoConditionalWrites);
+            }
+        }
+        let replaced = self
+            .put_own(key, second, Condition::IfMatch(etag), |body| {
+                body == b"second"
+            })
+            .await
+            .map_err(unsupported)?;
+        match replaced {
+            Owned::Landed { .. } => Ok(()),
+            Owned::Lost { .. } => Err(ProbeError::NoConditionalWrites),
+        }
+    }
+
+    /// Checks that a listing shows a key written just before it, which the
+    /// sweeps that compare the bucket with the database rely on.
+    pub async fn probe_listing(&self, prefix: &str) -> Result<(), ProbeError> {
+        let key = probe_key(prefix)?;
+        self.put(&key, Bytes::from_static(b"probe"), Condition::None)
+            .await?;
+        let listed = self
+            .list(&List {
+                prefix: key.as_str(),
+                delimiter: None,
+                start_after: None,
+                max_keys: 1,
+                continuation: None,
+            })
+            .await;
+        let removed = self.delete(&key).await;
+        let found = listed?.keys.iter().any(|(name, _)| name == key.as_str());
+        removed?;
+        if found {
+            Ok(())
+        } else {
+            Err(ProbeError::StaleListing)
+        }
+    }
+}
+
+fn probe_key(prefix: &str) -> Result<Key, BucketError> {
+    let mut random = [0_u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| BucketError::Setup("the system's random source failed".to_owned()))?;
+    Ok(Key::new(format!("{prefix}meta/probe/{}", hex(&random))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
+    use crate::bucket::fs::FsBucket;
+    use crate::bucket::s3::tests::{FakeS3, Reply};
+
+    struct Rig {
+        client: Client,
+        faults: Arc<FaultBucket>,
+        registry: Registry,
+        _dir: tempfile::TempDir,
+    }
+
+    fn rig() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let faults = Arc::new(FaultBucket::new(Arc::new(FsBucket::new(dir.path()))));
+        let mut registry = Registry::default();
+        let client = Client::new(faults.clone(), BucketMetrics::register(&mut registry));
+        Rig {
+            client,
+            faults,
+            registry,
+            _dir: dir,
+        }
+    }
+
+    fn attempts(registry: &Registry, op: &str, outcome: &str) -> u64 {
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
+        let line =
+            format!("reef_store_bucket_requests_total{{op=\"{op}\",outcome=\"{outcome}\"}} ");
+        text.lines()
+            .find_map(|l| l.strip_prefix(&line))
+            .map_or(0, |n| n.parse().unwrap())
+    }
+
+    fn body(text: &'static str) -> Bytes {
+        Bytes::from_static(text.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn a_409_to_a_conditional_write_is_retried() {
+        let fake = FakeS3::start(vec![Reply::status(409), Reply::status(200)]).await;
+        let mut registry = Registry::default();
+        let client = Client::new(
+            Arc::new(fake.bucket()),
+            BucketMetrics::register(&mut registry),
+        );
+
+        let put = client
+            .put(&Key::new("k"), body("x"), Condition::IfNoneMatch)
+            .await
+            .unwrap();
+
+        assert!(matches!(put, Put::Created { .. }), "{put:?}");
+        assert_eq!(fake.requests(), 2);
+        assert_eq!(attempts(&registry, "put", "conflict"), 1);
+        assert_eq!(attempts(&registry, "put", "ok"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_500_or_503_is_retried_twice_and_then_returned() {
+        let fake = FakeS3::start(vec![
+            Reply::status(500),
+            Reply::status(503),
+            Reply::status(503),
+            Reply::status(200),
+        ])
+        .await;
+        let mut registry = Registry::default();
+        let client = Client::new(
+            Arc::new(fake.bucket()),
+            BucketMetrics::register(&mut registry),
+        );
+
+        let error = client.head(&Key::new("k")).await.unwrap_err();
+
+        assert!(
+            matches!(error, BucketError::Status { status: 503, .. }),
+            "{error:?}"
+        );
+        assert_eq!(fake.requests(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_retried() {
+        let fake = FakeS3::start(vec![Reply::status(403), Reply::status(200)]).await;
+        let mut registry = Registry::default();
+        let client = Client::new(
+            Arc::new(fake.bucket()),
+            BucketMetrics::register(&mut registry),
+        );
+
+        let error = client.delete(&Key::new("k")).await.unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fake.requests(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_attempt_times_out_after_10_s_and_is_retried() {
+        let rig = rig();
+        rig.faults
+            .fail(KeyMatch::Any, FailPoint::Stall(Duration::from_secs(60)));
+        let started = Instant::now();
+
+        rig.client.head(&Key::new("k")).await.unwrap();
+
+        assert_eq!(started.elapsed(), TIMEOUT + BACKOFF[0]);
+        assert_eq!(attempts(&rig.registry, "head", "timeout"), 1);
+        assert_eq!(attempts(&rig.registry, "head", "ok"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn at_most_64_requests_are_in_flight() {
+        struct Gauge {
+            now: AtomicUsize,
+            most: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Bucket for Gauge {
+            async fn put(&self, _: &Key, _: Bytes, _: Condition) -> Result<Put, BucketError> {
+                unreachable!("only HEAD is sent")
+            }
+            async fn get(
+                &self,
+                _: &Key,
+                _: Option<Range<u64>>,
+            ) -> Result<Option<(Bytes, String)>, BucketError> {
+                unreachable!("only HEAD is sent")
+            }
+            async fn head(&self, _: &Key) -> Result<Option<u64>, BucketError> {
+                let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most.fetch_max(now, Ordering::SeqCst);
+                sleep(Duration::from_secs(1)).await;
+                self.now.fetch_sub(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            async fn delete(&self, _: &Key) -> Result<(), BucketError> {
+                unreachable!("only HEAD is sent")
+            }
+            async fn list(&self, _: &List<'_>) -> Result<ListPage, BucketError> {
+                unreachable!("only HEAD is sent")
+            }
+        }
+        let gauge = Arc::new(Gauge {
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let client = Arc::new(Client::new(
+            gauge.clone(),
+            BucketMetrics::register(&mut Registry::default()),
+        ));
+
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let client = client.clone();
+            calls.spawn(async move { client.head(&Key::new("k")).await.unwrap() });
+        }
+        calls.join_all().await;
+
+        assert_eq!(gauge.most.load(Ordering::SeqCst), IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn a_put_whose_answer_was_lost_is_recognized_as_its_own() {
+        let rig = rig();
+        let key = Key::new("meta/owner");
+        rig.faults.fail(KeyMatch::Meta, FailPoint::PutAfter);
+
+        let owned = rig
+            .client
+            .put_own(&key, body("mine"), Condition::IfNoneMatch, |b| b == b"mine")
+            .await
+            .unwrap();
+
+        assert!(matches!(owned, Owned::Landed { .. }), "{owned:?}");
+        assert_eq!(attempts(&rig.registry, "put", "error"), 1);
+        assert_eq!(attempts(&rig.registry, "put", "precondition_failed"), 1);
+    }
+
+    #[tokio::test]
+    async fn another_writers_object_is_a_loss() {
+        let rig = rig();
+        let key = Key::new("k");
+        rig.client
+            .put(&key, body("theirs"), Condition::None)
+            .await
+            .unwrap();
+
+        let owned = rig
+            .client
+            .put_own(&key, body("mine"), Condition::IfNoneMatch, |b| b == b"mine")
+            .await
+            .unwrap();
+
+        match owned {
+            Owned::Lost { body: found, .. } => assert_eq!(found, body("theirs")),
+            landed @ Owned::Landed { .. } => panic!("{landed:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_of_a_key_that_holds_nothing_gives_up() {
+        let rig = rig();
+        let stale = Condition::IfMatch("\"gone\"".to_owned());
+
+        let error = rig
+            .client
+            .put_own(&Key::new("k"), body("mine"), stale, |_| true)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, BucketError::Vanished), "{error:?}");
+        assert_eq!(attempts(&rig.registry, "put", "precondition_failed"), 3);
+    }
+
+    async fn probe_keys(client: &Client) -> usize {
+        client
+            .list(&List {
+                prefix: "p/",
+                delimiter: None,
+                start_after: None,
+                max_keys: 1000,
+                continuation: None,
+            })
+            .await
+            .unwrap()
+            .keys
+            .len()
+    }
+
+    #[tokio::test]
+    async fn the_probes_accept_a_conforming_bucket_and_leave_nothing() {
+        let rig = rig();
+        rig.client.probe_conditional_writes("p/").await.unwrap();
+        rig.client.probe_listing("p/").await.unwrap();
+        assert_eq!(probe_keys(&rig.client).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_bucket_that_ignores_conditions_fails_the_probe() {
+        let rig = rig();
+        rig.faults.fail(KeyMatch::Any, FailPoint::NoConditional);
+
+        let error = rig.client.probe_conditional_writes("p/").await.unwrap_err();
+
+        assert!(
+            matches!(error, ProbeError::NoConditionalWrites),
+            "{error:?}"
+        );
+        assert_eq!(probe_keys(&rig.client).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stale_listing_fails_the_probe() {
+        let rig = rig();
+        rig.faults.fail(KeyMatch::Meta, FailPoint::ListStale);
+
+        let error = rig.client.probe_listing("p/").await.unwrap_err();
+
+        assert!(matches!(error, ProbeError::StaleListing), "{error:?}");
+        assert_eq!(probe_keys(&rig.client).await, 0);
+    }
+}

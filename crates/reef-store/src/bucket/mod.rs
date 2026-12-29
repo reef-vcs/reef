@@ -1,0 +1,180 @@
+//! The store's bucket: five S3 operations behind one trait (ADR 0129
+//! decision 5).
+//!
+//! A [`Bucket`] makes one attempt. A [`Client`] wraps it with the timeout,
+//! the retries, the bound on requests in flight and the metrics, so a fault
+//! injected into the bucket underneath meets the same handling a real one
+//! would.
+
+mod client;
+#[cfg(feature = "testing")]
+pub mod fault;
+#[cfg(feature = "testing")]
+pub mod fs;
+mod s3;
+mod sigv4;
+
+use std::ops::Range;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use hyper::body::Bytes;
+use reef_error::{Classify, ErrorKind};
+
+pub use client::{BucketMetrics, Client, Owned, ProbeError};
+pub use s3::S3Bucket;
+
+/// An object's whole name in the bucket, its configured prefix included.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key(String);
+
+impl Key {
+    /// The key `key`.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    /// The name, as the bucket lists it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What must hold of the key for a PUT to take effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// Nothing: the object is written or overwritten.
+    None,
+    /// The key holds no object (`If-None-Match: *`).
+    IfNoneMatch,
+    /// The key holds the object with this `ETag` (`If-Match`).
+    IfMatch(String),
+}
+
+/// What a PUT did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// The object was written.
+    Created {
+        /// Its `ETag`, for a later [`Condition::IfMatch`].
+        etag: String,
+    },
+    /// The condition did not hold, and nothing was written.
+    PreconditionFailed,
+}
+
+/// One page of a listing.
+#[derive(Clone, Copy, Debug)]
+pub struct List<'a> {
+    /// Keys start with this.
+    pub prefix: &'a str,
+    /// Keys that share a part up to this, after the prefix, are answered once
+    /// as a common prefix.
+    pub delimiter: Option<char>,
+    /// Keys sort after this.
+    pub start_after: Option<&'a str>,
+    /// At most this many keys and common prefixes together.
+    pub max_keys: u16,
+    /// [`ListPage::next`] of the page before.
+    pub continuation: Option<&'a str>,
+}
+
+/// The answer to a [`List`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListPage {
+    /// Each key, with when it was last written, in byte order.
+    pub keys: Vec<(String, SystemTime)>,
+    /// The common prefixes, in byte order.
+    pub prefixes: Vec<String>,
+    /// Where the next page starts; `None` on the last.
+    pub next: Option<String>,
+}
+
+/// Why a bucket request failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BucketError {
+    /// No answer: the connection failed or broke.
+    #[error("the bucket could not be reached: {0}")]
+    Transport(String),
+    /// No answer in time.
+    #[error("the bucket did not answer within {} s", .0.as_secs())]
+    Timeout(Duration),
+    /// Another write of the key was in progress, so this conditional write
+    /// was neither applied nor judged.
+    #[error("the bucket answered 409 to a conditional write")]
+    Conflict,
+    /// A conditional write is refused again and again, yet the key it names
+    /// holds nothing.
+    #[error("the bucket refuses a conditional write of a key that holds nothing")]
+    Vanished,
+    /// The bucket refused the request.
+    #[error("the bucket answered {status} {code}: {message}")]
+    Status {
+        /// The HTTP status.
+        status: u16,
+        /// S3's error code, such as `AccessDenied`; empty without a body.
+        code: String,
+        /// S3's message.
+        message: String,
+    },
+    /// The answer is not one S3 gives.
+    #[error("the bucket's answer could not be read: {0}")]
+    Malformed(String),
+    /// The client cannot be built from its configuration.
+    #[error("bucket setup: {0}")]
+    Setup(String),
+}
+
+impl BucketError {
+    /// Whether the same request may succeed if sent again.
+    fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_)
+                | Self::Timeout(_)
+                | Self::Status {
+                    status: 500 | 503,
+                    ..
+                }
+        )
+    }
+}
+
+impl Classify for BucketError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Transport(_) | Self::Timeout(_) | Self::Conflict | Self::Vanished => {
+                ErrorKind::Unavailable
+            }
+            Self::Status { status: 403, .. } => ErrorKind::PermissionDenied,
+            Self::Status { status, .. } if *status >= 500 => ErrorKind::Unavailable,
+            Self::Status { .. } | Self::Malformed(_) => ErrorKind::Internal,
+            Self::Setup(_) => ErrorKind::InvalidArgument,
+        }
+    }
+}
+
+/// The five operations the store asks of a bucket, one attempt each.
+#[async_trait]
+pub trait Bucket: Send + Sync + 'static {
+    /// Writes `bytes` at `key` if `condition` holds.
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError>;
+
+    /// The object at `key`, or the bytes of `range` in it, with its `ETag`;
+    /// `None` when there is no object.
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError>;
+
+    /// The size of the object at `key`; `None` when there is none.
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError>;
+
+    /// Removes the object at `key`; a key with none is success.
+    async fn delete(&self, key: &Key) -> Result<(), BucketError>;
+
+    /// One page of keys (`ListObjectsV2`).
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError>;
+}

@@ -417,7 +417,8 @@ The crates, modules and signatures of [ADR 0129](../../adr/0129-store-server.md)
 | `reef-store-testing` | no | `MemoryStore` as an adapter over the core; `conformance`, plus `run_only` | adds `reef-store-core` | as today |
 
 `crate_graph.rs` changes:
-- `MEMBERS` goes from 17 to 19.
+- `MEMBERS` goes from 17 to 18 with PR 1 and to 19 with PR 2a.
+- Each part of the server pins the Reef edges its code uses; `reef-store`'s row starts at `reef-error` alone.
 - `crate_edges` gains the two new rows and `reef-store-testing`'s new edge.
 - `NOT_IN_STORE_CORE` and three new tests: `reef_store_core_links_no_storage_tls_or_jj`, which uses `assert_unreachable_but` with `reef-api`, `reef-error`, `reef-evidence` and `reef-objects` allowed; `reef_store_links_no_jj_or_daemon`; and `store_crates_reach_no_unpublished_crate`.
 - `tls_is_ring_only`'s roots gain both crates.
@@ -659,12 +660,13 @@ crates/reef-store/
   src/subscribe/{feed,reader}.rs   LogFeed (LISTEN, polls, the broker's producer), the reader task
   src/gc.rs                        Collector, the scheduler, Mark, the batches, the owner-only passes
   src/bucket/{mod,s3,sigv4}.rs     Bucket, Key, S3Bucket, SigV4
+  src/bucket/client.rs             Client: timeout, retries, the in-flight bound, metrics, put_own, the start-up probes
   src/bucket/{fs,fault}.rs         FsBucket, FaultBucket (feature `testing`)
   src/db/{mod,pgtls,migrate,meta,repos,objects,usage,refs,log,ledger,attest,tokens,keys,gc}.rs
   src/db/migrations/0001_store.sql
   src/testing.rs                   ManualClock, Knobs, Hooks (feature `testing`; names no crate)
   tests/support/{mod,control}.rs   TestServices, TestStore, ControlBridge (impl Control)
-  tests/{cli,repository,listener,objects,refs,ledger,subscribe,attest,gc,continuity,differential,conformance,image,ops,shutdown}.rs
+  tests/{bucket,owner,cli,repository,listener,objects,refs,ledger,subscribe,attest,gc,continuity,differential,conformance,image,ops,shutdown}.rs
 ```
 
 ```rust
@@ -691,13 +693,13 @@ pub enum StartError { Config(String), MissingKek(PathBuf), OtherStore { found: S
 // clock.rs
 pub trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> i64;
-    fn changed(&self) -> tokio::sync::watch::Receiver<u64>;   // bumped by ManualClock::advance; never by SystemClock
+    fn boot_now(&self) -> Duration;                       // the fence's durations; ManualClock moves it
 }
-pub async fn sleep_until(clock: &dyn Clock, at_ms: i64);      // a timer, re-armed on every change
-/// Suspend-counting monotonic time for the fence's durations (0129 decision 8): Linux
-/// `libc::clock_gettime(libc::CLOCK_BOOTTIME, ..)`, macOS `libc::clock_gettime(libc::CLOCK_MONOTONIC, ..)`.
-/// One `#[allow(unsafe_code)]` block. Never `std::time::Instant`, which does not count suspend on Linux.
+pub struct SystemClock;
+/// Suspend-counting monotonic time (0129 decision 8): `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS,
+/// through `nix`. Never `std::time::Instant`, which does not count suspend on Linux.
 pub fn boot_now() -> Duration;
+// PR 2b, with ManualClock: Clock::changed() and sleep_until(clock, at_ms).
 
 // store.rs: the only path from a handler to state. It owns nothing itself.
 pub struct Store { inner: Arc<Inner> }
@@ -760,6 +762,8 @@ pub async fn total(conn: &impl GenericClient, repo: RepoId) -> Result<Usage, Sta
 // bucket/mod.rs: owns every bucket request; five operations.
 pub struct Key(String);
 impl Key {
+    pub fn new(key: impl Into<String>) -> Key;  pub fn as_str(&self) -> &str;
+    // The layout's constructors come with the parts that write each kind of key:
     pub fn segment(prefix: &str, repo: RepoId, segment: [u8; 16]) -> Key;
     pub fn ledger(prefix: &str, repo: RepoId, kind: LedgerKind, epoch: u64, sequence: u64) -> Key; // l/{repo}/{log|att}/{epoch:016x}/{seq:016x}
     pub fn ledger_prefix(prefix: &str, repo: RepoId) -> String;
@@ -779,10 +783,24 @@ pub enum Put { Created { etag: String }, PreconditionFailed }
 pub struct List<'a> { pub prefix: &'a str, pub delimiter: Option<char>, pub start_after: Option<&'a str>,
                       pub max_keys: u16, pub continuation: Option<&'a str> }
 pub struct ListPage { pub keys: Vec<(String, SystemTime)>, pub prefixes: Vec<String>, pub next: Option<String> }
-// bucket/sigv4.rs
-pub fn sign(request: &mut http::Request<()>, payload_sha256: &[u8; 32], creds: &Credentials, region: &str, at: SystemTime);
+// bucket/client.rs: every request of the store's goes through it.
+pub struct Client { /* bucket: Arc<dyn Bucket>, in_flight: Semaphore (64), metrics: BucketMetrics */ }
+impl Client {
+    pub fn new(bucket: Arc<dyn Bucket>, metrics: BucketMetrics) -> Client;
+    // put, get, head, delete, list: as Bucket's, with 10 s an attempt and retries after 100 ms and 400 ms.
+    /// A conditional PUT whose 412 is followed by a GET that `is_mine` judges; no key: write again.
+    pub async fn put_own(&self, key: &Key, bytes: Bytes, condition: Condition,
+                         is_mine: impl Fn(&[u8]) -> bool + Send) -> Result<Owned, BucketError>;
+    pub async fn probe_conditional_writes(&self, prefix: &str) -> Result<(), ProbeError>;  // {prefix}meta/probe/<random>
+    pub async fn probe_listing(&self, prefix: &str) -> Result<(), ProbeError>;             // read-after-write LIST
+}
+pub enum Owned { Landed { etag: String }, Lost { body: Bytes, etag: String } }
+pub struct BucketMetrics;  impl BucketMetrics { pub fn register(registry: &mut Registry) -> BucketMetrics; }
+// bucket/sigv4.rs, private
+fn sign<T>(request: &mut http::Request<T>, payload_sha256: &str, creds: &Credentials, region: &str, service: &str,
+           at: SystemTime) -> Result<(), String>;
 // bucket/fault.rs (testing): fault injection over any Bucket (from candidate B).
-pub enum FailPoint { Put, PutAfter, Get, Delete, DeleteAfter, List, ListStale, Stall(Duration), NoConditional } // *After: the write lands, then the call errs
+pub enum FailPoint { Put, PutAfter, Get, Delete, DeleteAfter, List, ListStale, Stall(Duration), NoConditional } // *After: the write lands, then the call errs; NoConditional stays, the rest fire once
 pub enum KeyMatch { Any, Segments, LargerThan(u64), Ledger, Meta }
 pub struct FaultBucket { /* inner: Arc<dyn Bucket>, plan: Mutex<VecDeque<(KeyMatch, FailPoint)>> */ }
 impl FaultBucket {

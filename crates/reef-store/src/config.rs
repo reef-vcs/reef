@@ -1,0 +1,481 @@
+//! `config.toml` (ADR 0129 decision 15). Every section refuses keys it does
+//! not know, and secrets are only ever paths to files.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::str::FromStr as _;
+
+use hyper::Uri;
+use hyper::http::uri::{Authority, Scheme};
+use reef_error::{Classify, ErrorKind};
+use serde::{Deserialize, Serialize};
+use tokio_postgres::config::Host;
+
+/// Every key `config.toml` accepts, by section. A test keeps this in step
+/// with [`Config`].
+pub const KEYS: &[(&str, &[&str])] = &[
+    ("database", &["url", "tls", "plaintext_ok"]),
+    (
+        "bucket",
+        &[
+            "endpoint",
+            "region",
+            "name",
+            "prefix",
+            "path_style",
+            "access_key_id_file",
+            "secret_access_key_file",
+            "plaintext_ok",
+            "ca_file",
+        ],
+    ),
+    ("ops", &["address", "tls"]),
+];
+
+/// The whole file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// `[database]`.
+    pub database: DatabaseConfig,
+    /// `[bucket]`.
+    pub bucket: BucketConfig,
+    /// `[ops]`.
+    pub ops: OpsConfig,
+}
+
+/// How the connection to Postgres is protected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseTls {
+    /// TLS, with the server's certificate chain and host name verified.
+    #[default]
+    Require,
+    /// Plaintext.
+    Disable,
+}
+
+/// `[database]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DatabaseConfig {
+    /// A Postgres URL or keyword string, with no password.
+    pub url: String,
+    /// `require` or `disable`.
+    pub tls: DatabaseTls,
+    /// Accepts plaintext to a host that is not this machine.
+    pub plaintext_ok: bool,
+}
+
+/// `[bucket]`: an S3-compatible bucket the operator created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BucketConfig {
+    /// `https://host[:port]`, or `http://` on this machine or with
+    /// `plaintext_ok`.
+    pub endpoint: String,
+    /// The region requests are signed for.
+    pub region: String,
+    /// The bucket's name.
+    pub name: String,
+    /// Prepended to every key, so one bucket can hold several stores.
+    pub prefix: String,
+    /// `endpoint/name/key` when true, `name.endpoint/key` when false.
+    pub path_style: bool,
+    /// A file holding the access key id.
+    pub access_key_id_file: PathBuf,
+    /// A file holding the secret access key.
+    pub secret_access_key_file: PathBuf,
+    /// Accepts plaintext to a host that is not this machine.
+    pub plaintext_ok: bool,
+    /// Root certificates to trust for the endpoint, in place of the system's.
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Default for BucketConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            region: "us-east-1".to_owned(),
+            name: String::new(),
+            prefix: String::new(),
+            path_style: true,
+            access_key_id_file: PathBuf::new(),
+            secret_access_key_file: PathBuf::new(),
+            plaintext_ok: false,
+            ca_file: None,
+        }
+    }
+}
+
+/// `[ops]`: the listener for health, readiness and metrics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OpsConfig {
+    /// Where it listens.
+    pub address: SocketAddr,
+    /// Serves TLS. Required off a loopback address.
+    pub tls: bool,
+}
+
+impl Default for OpsConfig {
+    fn default() -> Self {
+        Self {
+            address: SocketAddr::from(([127, 0, 0, 1], 9464)),
+            tls: false,
+        }
+    }
+}
+
+/// Why a configuration is refused.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The file is not TOML, or names a key the store does not know.
+    #[error("the configuration does not parse: {0}")]
+    Parse(#[from] toml::de::Error),
+    /// A value cannot be used.
+    #[error("{key}: {problem}")]
+    Invalid {
+        /// The `section.key` at fault.
+        key: &'static str,
+        /// What is wrong, and what to do.
+        problem: String,
+    },
+}
+
+impl Classify for ConfigError {
+    fn kind(&self) -> ErrorKind {
+        ErrorKind::InvalidArgument
+    }
+}
+
+fn invalid(key: &'static str, problem: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        key,
+        problem: problem.into(),
+    }
+}
+
+/// Whether traffic to `host` stays on this machine. A name other than
+/// `localhost` may resolve anywhere, so it does not count.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl Config {
+    /// Reads a file's text. [`Config::validate`] then judges the values.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Refuses values the store cannot serve safely.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.database.validate()?;
+        self.bucket.validate()?;
+        if !self.ops.tls && !self.ops.address.ip().is_loopback() {
+            return Err(invalid(
+                "ops.address",
+                "plaintext is served on a loopback address only; set ops.tls = true",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl DatabaseConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.url.is_empty() {
+            return Err(invalid("database.url", "is required"));
+        }
+        // The parser that connects, so what is judged here is what is dialled:
+        // a URL can name further hosts and addresses in its query.
+        let url = tokio_postgres::Config::from_str(&self.url)
+            .map_err(|error| invalid("database.url", error.to_string()))?;
+        if url.get_password().is_some() {
+            return Err(invalid(
+                "database.url",
+                "holds a password; secrets are read only from files",
+            ));
+        }
+        if url.get_hosts().is_empty() && url.get_hostaddrs().is_empty() {
+            return Err(invalid("database.url", "names no host"));
+        }
+        // `hostaddr`, when given, is where the connection goes.
+        let local = if url.get_hostaddrs().is_empty() {
+            url.get_hosts().iter().all(|host| match host {
+                Host::Tcp(name) => is_loopback_host(name),
+                Host::Unix(_) => true,
+            })
+        } else {
+            url.get_hostaddrs().iter().all(IpAddr::is_loopback)
+        };
+        if self.tls == DatabaseTls::Disable && !local && !self.plaintext_ok {
+            return Err(invalid(
+                "database.tls",
+                "plaintext to another host needs database.plaintext_ok = true",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `bucket.endpoint`, parsed: the one reading both the validation and the
+/// client use.
+#[derive(Debug)]
+pub(crate) struct Endpoint {
+    pub(crate) scheme: Scheme,
+    pub(crate) authority: Authority,
+}
+
+impl Endpoint {
+    fn plaintext_off_host(&self) -> bool {
+        self.scheme == Scheme::HTTP && !is_loopback_host(self.authority.host())
+    }
+}
+
+impl BucketConfig {
+    pub(crate) fn validate(&self) -> Result<Endpoint, ConfigError> {
+        let uri = Uri::from_str(&self.endpoint)
+            .map_err(|error| invalid("bucket.endpoint", error.to_string()))?;
+        let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority()) else {
+            return Err(invalid(
+                "bucket.endpoint",
+                "needs the form https://host[:port]",
+            ));
+        };
+        if ![Scheme::HTTP, Scheme::HTTPS].contains(scheme)
+            || authority.as_str().contains('@')
+            || !matches!(uri.path(), "" | "/")
+            || uri.query().is_some()
+        {
+            return Err(invalid(
+                "bucket.endpoint",
+                "needs the form https://host[:port], with no user, path or query",
+            ));
+        }
+        let endpoint = Endpoint {
+            scheme: scheme.clone(),
+            authority: authority.clone(),
+        };
+        if endpoint.plaintext_off_host() && !self.plaintext_ok {
+            return Err(invalid(
+                "bucket.endpoint",
+                "http:// to another host needs bucket.plaintext_ok = true",
+            ));
+        }
+        if self.name.is_empty() || self.name.contains('/') {
+            return Err(invalid("bucket.name", "is one non-empty path segment"));
+        }
+        // A server or proxy may rewrite these in a path, which would change
+        // the key and break the signature.
+        if self.prefix.starts_with('/')
+            || self
+                .prefix
+                .split('/')
+                .any(|part| part == "." || part == "..")
+        {
+            return Err(invalid(
+                "bucket.prefix",
+                "starts with no `/` and has no `.` or `..` segment",
+            ));
+        }
+        for (key, path) in [
+            ("bucket.access_key_id_file", &self.access_key_id_file),
+            (
+                "bucket.secret_access_key_file",
+                &self.secret_access_key_file,
+            ),
+        ] {
+            if path.as_os_str().is_empty() {
+                return Err(invalid(key, "is required"));
+            }
+        }
+        Ok(endpoint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn valid() -> Config {
+        Config {
+            database: DatabaseConfig {
+                url: "postgresql://reef@localhost/reef".to_owned(),
+                ..DatabaseConfig::default()
+            },
+            bucket: BucketConfig {
+                endpoint: "https://s3.example.com".to_owned(),
+                name: "reef".to_owned(),
+                access_key_id_file: "/run/secrets/id".into(),
+                secret_access_key_file: "/run/secrets/key".into(),
+                ..BucketConfig::default()
+            },
+            ops: OpsConfig::default(),
+        }
+    }
+
+    /// The `section.key` a configuration is refused for.
+    fn refused(config: &Config) -> &'static str {
+        match config.validate() {
+            Err(ConfigError::Invalid { key, .. }) => key,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keys_match_the_struct() {
+        let mut full = valid();
+        full.bucket.ca_file = Some("/ca.pem".into());
+        let written = toml::Value::try_from(&full).unwrap();
+        let in_struct: BTreeSet<String> = written
+            .as_table()
+            .unwrap()
+            .iter()
+            .flat_map(|(section, keys)| {
+                keys.as_table()
+                    .unwrap()
+                    .keys()
+                    .map(move |key| format!("{section}.{key}"))
+            })
+            .collect();
+        let in_table: BTreeSet<String> = KEYS
+            .iter()
+            .flat_map(|(section, keys)| keys.iter().map(move |key| format!("{section}.{key}")))
+            .collect();
+        assert_eq!(in_table, in_struct);
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused() {
+        for text in [
+            "[database]\nurl = \"x\"\npassword = \"p\"",
+            "[bucket]\nsecret_access_key = \"p\"",
+            "[ops]\nadress = \"127.0.0.1:1\"",
+            "[databse]\nurl = \"x\"",
+        ] {
+            assert!(
+                matches!(Config::parse(text), Err(ConfigError::Parse(_))),
+                "{text}"
+            );
+        }
+        Config::parse("[database]\nurl = \"x\"").unwrap();
+    }
+
+    #[test]
+    fn plaintext_postgres_off_loopback_needs_plaintext_ok() {
+        let mut config = valid();
+        config.database.tls = DatabaseTls::Disable;
+        for url in [
+            "postgresql://reef@localhost/reef",
+            "postgresql://reef@127.0.0.1:5432/reef",
+            "postgresql://reef@[::1]/reef",
+            "postgresql:///reef?host=/var/run/postgresql",
+            "host=/tmp user=reef",
+        ] {
+            config.database.url = url.to_owned();
+            config.validate().unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+        for url in [
+            "postgresql://reef@db.internal/reef",
+            "postgresql://reef@10.0.0.5/reef",
+            "postgresql://reef@localhost/reef?host=db.internal",
+            "postgresql://reef@localhost/reef?hostaddr=10.0.0.5",
+            "host=localhost,db.internal user=reef",
+        ] {
+            config.database.url = url.to_owned();
+            assert_eq!(refused(&config), "database.tls", "{url}");
+            config.database.plaintext_ok = true;
+            config.validate().unwrap();
+            config.database.plaintext_ok = false;
+            config.database.tls = DatabaseTls::Require;
+            config.validate().unwrap();
+            config.database.tls = DatabaseTls::Disable;
+        }
+    }
+
+    #[test]
+    fn a_database_url_with_a_password_or_no_host_is_refused() {
+        let mut config = valid();
+        for url in [
+            "postgresql://reef:hunter2@localhost/reef",
+            "postgresql://reef@localhost/reef?password=hunter2",
+            "user=reef dbname=reef",
+            "",
+        ] {
+            config.database.url = url.to_owned();
+            assert_eq!(refused(&config), "database.url", "{url}");
+        }
+    }
+
+    #[test]
+    fn an_http_bucket_off_loopback_needs_plaintext_ok() {
+        let mut config = valid();
+        for endpoint in [
+            "http://localhost:7070",
+            "http://127.0.0.1:7070",
+            "http://[::1]:7070",
+            "https://s3.example.com",
+        ] {
+            config.bucket.endpoint = endpoint.to_owned();
+            config
+                .validate()
+                .unwrap_or_else(|e| panic!("{endpoint}: {e}"));
+        }
+        config.bucket.endpoint = "http://s3.internal:7070".to_owned();
+        assert_eq!(refused(&config), "bucket.endpoint");
+        config.bucket.plaintext_ok = true;
+        config.validate().unwrap();
+        for endpoint in [
+            "s3.example.com",
+            "ftp://s3.example.com",
+            "https://localhost@s3.example.com",
+            "https://s3.example.com/path",
+            "https://s3.example.com?x=1",
+        ] {
+            config.bucket.endpoint = endpoint.to_owned();
+            assert_eq!(refused(&config), "bucket.endpoint", "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn a_bucket_name_prefix_or_credential_file_that_cannot_be_used_is_refused() {
+        for (key, change) in [
+            (
+                "bucket.name",
+                (|b: &mut BucketConfig| b.name = String::new()) as fn(&mut BucketConfig),
+            ),
+            ("bucket.name", |b| b.name = "a/b".to_owned()),
+            ("bucket.prefix", |b| b.prefix = "/a/".to_owned()),
+            ("bucket.prefix", |b| b.prefix = "a/../b/".to_owned()),
+            ("bucket.access_key_id_file", |b| {
+                b.access_key_id_file = PathBuf::new();
+            }),
+            ("bucket.secret_access_key_file", |b| {
+                b.secret_access_key_file = PathBuf::new();
+            }),
+        ] {
+            let mut config = valid();
+            change(&mut config.bucket);
+            assert_eq!(refused(&config), key);
+        }
+    }
+
+    #[test]
+    fn plaintext_ops_off_loopback_is_refused() {
+        let mut config = valid();
+        config.validate().unwrap();
+        config.ops.address = "0.0.0.0:9464".parse().unwrap();
+        assert_eq!(refused(&config), "ops.address");
+        config.ops.tls = true;
+        config.validate().unwrap();
+    }
+}
