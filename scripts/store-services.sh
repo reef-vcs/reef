@@ -5,9 +5,10 @@
 #   scripts/store-services.sh up --native    # two local processes, no container runtime
 #   scripts/store-services.sh down
 #
-# `up` writes target/store-services.env (KEY=VALUE lines) for the tests; export them to run the
-# tests, and CI appends them to $GITHUB_ENV. Without them the tests skip. Ports are free ones on
-# 127.0.0.1, so it never meets a Postgres or an S3 server already running.
+# `up` writes target/store-services.env (KEY=VALUE lines) for the tests. `set -a && .
+# target/store-services.env && set +a` exports them, and CI appends the file to $GITHUB_ENV.
+# Without them the tests skip. Ports are free ones on 127.0.0.1, so it never meets a Postgres or
+# an S3 server already running.
 #
 # --native runs Postgres 16 or later from $PG_BIN (or `pg_config --bindir`) on a Unix socket in a
 # temporary directory, with no TCP port, and the S3 server's release binary, checked against its
@@ -96,9 +97,15 @@ up_containers() {
     } >"$env_file"
 }
 
-# The release binary for this machine, at $state/versitygw.
-fetch_s3_server() {
-    local platform sum archive
+# verified SUM FILE: FILE is there, with that SHA-256.
+verified() {
+    [[ -f $2 ]] && echo "$1  $2" | shasum -a 256 -c - >/dev/null 2>&1
+}
+
+# The release binary for this machine, unpacked into the directory $1 from an archive that is
+# checked on every use: a new version or pin fetches its own, and a changed file is not run.
+unpack_s3_server() {
+    local into=$1 platform sum archive
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) platform=Darwin_arm64 sum=82ac17ed41ab90feff4faf02c4e97ed9ef6bbfa5f20575171376deb54b40f6b3 ;;
         Darwin-x86_64) platform=Darwin_x86_64 sum=89f9e40c397aeeff7d83d9452782a42078210df14d29cd00b1d85144eff5aa9a ;;
@@ -107,13 +114,15 @@ fetch_s3_server() {
         *) die "no S3 server binary is pinned for $(uname -s) $(uname -m)" ;;
     esac
     archive=versitygw_v${s3_version}_$platform
-    curl -fsSL -o "$state/$archive.tar.gz" \
-        "https://github.com/versity/versitygw/releases/download/v$s3_version/$archive.tar.gz"
-    echo "$sum  $state/$archive.tar.gz" | shasum -a 256 -c - >/dev/null ||
-        die "$archive.tar.gz does not match its pinned SHA-256"
-    tar -xzf "$state/$archive.tar.gz" -C "$state" "$archive/versitygw"
-    mv "$state/$archive/versitygw" "$state/versitygw"
-    rm -r "${state:?}/$archive" "$state/$archive.tar.gz"
+    if ! verified "$sum" "$state/$archive.tar.gz"; then
+        curl -fsSL -o "$state/$archive.tar.gz" \
+            "https://github.com/versity/versitygw/releases/download/v$s3_version/$archive.tar.gz"
+        verified "$sum" "$state/$archive.tar.gz" ||
+            die "$archive.tar.gz does not match its pinned SHA-256"
+    fi
+    tar -xzf "$state/$archive.tar.gz" -C "$into" "$archive/versitygw"
+    mv "$into/$archive/versitygw" "$into/versitygw"
+    rmdir "$into/$archive"
 }
 
 up_native() {
@@ -122,11 +131,11 @@ up_native() {
     [[ -x "$pg_bin/initdb" ]] || die "set PG_BIN to a directory holding initdb and pg_ctl"
     version=$("$pg_bin/initdb" --version | sed -E 's/.* ([0-9]+).*/\1/')
     ((version >= 16)) || die "Postgres $version is too old; the store needs 16 or later"
-    [[ -x "$state/versitygw" ]] || fetch_s3_server
 
     # Under /tmp, not $TMPDIR: a Unix socket's path has about 100 bytes to fit in.
     dir=$(mktemp -d /tmp/reef-store.XXXXXX)
     echo "$dir" >"$state/native-dir"
+    unpack_s3_server "$dir"
     read -r s3 pg_port <<<"$(free_ports 2)"
     key=$(random_hex)
     secret=$(random_hex)
@@ -139,37 +148,54 @@ up_native() {
         >/dev/null
 
     mkdir "$dir/s3"
-    ROOT_ACCESS_KEY=$key ROOT_SECRET_KEY=$secret nohup "$PWD/$state/versitygw" \
+    ROOT_ACCESS_KEY=$key ROOT_SECRET_KEY=$secret nohup "$dir/versitygw" \
         --port "127.0.0.1:$s3" --health /health --keep-alive --quiet posix "$dir/s3" \
         >"$dir/s3.log" 2>&1 &
     echo $! >"$state/s3-pid"
     wait_for "the S3 server" curl -fsS "http://127.0.0.1:$s3/health"
     create_bucket "$key" "$secret" "http://127.0.0.1:$s3"
     {
-        echo "REEF_STORE_TEST_DATABASE_URL=postgresql:///postgres?host=$dir&port=$pg_port&user=postgres"
+        echo "REEF_STORE_TEST_DATABASE_URL=postgresql://postgres@${dir//\//%2F}:$pg_port/postgres"
         s3_env "http://127.0.0.1:$s3" "$key" "$secret"
     } >"$env_file"
 }
 
+# Both ways of reading the env file must give the same values, and $GITHUB_ENV takes quotes as
+# part of a value: so no value may need quoting.
+check_env_file() {
+    ! grep -qvE '^[A-Z0-9_]+=[A-Za-z0-9_./:@%-]*$' "$env_file" ||
+        die "a value in $env_file needs quoting"
+}
+
+# runs_with PID TEXT: the process has TEXT in its command line. A recorded id may be another
+# process's by now.
+runs_with() {
+    [[ "$(ps -ww -p "$1" -o command= 2>/dev/null) " == *"$2"* ]]
+}
+
 down() {
-    local dir pid
+    local dir='' pid
+    if [[ -f $state/native-dir ]]; then
+        dir=$(<"$state/native-dir")
+        [[ $dir == /tmp/reef-store.* ]] || die "unexpected directory in $state/native-dir: $dir"
+    fi
     if [[ -f $state/s3-pid ]]; then
         pid=$(<"$state/s3-pid")
-        # The id may be another process's by now.
-        if [[ "$(ps -p "$pid" -o command= 2>/dev/null)" == *versitygw* ]]; then
+        if [[ -n $dir ]] && runs_with "$pid" " posix $dir/s3 "; then
             kill "$pid"
         fi
         rm "$state/s3-pid"
     fi
-    if [[ -f $state/native-dir ]]; then
-        dir=$(<"$state/native-dir")
-        [[ $dir == /tmp/reef-store.* ]] || die "unexpected directory in $state/native-dir: $dir"
+    if [[ -n $dir ]]; then
         if [[ -f $dir/pg/postmaster.pid ]]; then
-            kill -INT "$(head -1 "$dir/pg/postmaster.pid")" 2>/dev/null || true
-            for _ in $(seq 100); do
-                [[ -f $dir/pg/postmaster.pid ]] || break
-                sleep 0.1
-            done
+            pid=$(head -1 "$dir/pg/postmaster.pid")
+            if runs_with "$pid" " -D $dir/pg "; then
+                kill -INT "$pid"
+                for _ in $(seq 100); do
+                    [[ -f $dir/pg/postmaster.pid ]] || break
+                    sleep 0.1
+                done
+            fi
         fi
         rm -rf "$dir" "$state/native-dir"
     fi
@@ -186,6 +212,7 @@ case "${1:-} ${2:-}" in
         # A failed `up` leaves its processes for `down` to remove.
         [[ ! -e $env_file && ! -e $state/native-dir ]] || die "already up; run '$0 down' first"
         if [[ ${2:-} == --native ]]; then up_native; else up_containers; fi
+        check_env_file
         echo "store-services: up; the tests' variables are in $env_file"
         ;;
     "down ") down ;;
