@@ -295,12 +295,11 @@ impl Repository {
     /// When a request gets no usable answer, the repository's head is asked,
     /// and then the store's log is read from where it was before the first
     /// request. If an operation there applied these updates, that is the
-    /// answer, even if a later operation moved a ref again; if another
-    /// operation moved one of these refs, the answer is
-    /// [`SyncError::RefMoved`] and nothing is sent again; and only when a log
-    /// that reaches the head names none of them is the request sent again. A
-    /// log that stops short of the head is read again while the call's budget
-    /// lasts.
+    /// answer, even if a later operation moved a ref again. Only a log that
+    /// reaches the head says more: if another operation there moved one of
+    /// these refs, the answer is [`SyncError::RefMoved`] and nothing is sent
+    /// again, and if none names them the request is sent again. A log that
+    /// stops short of the head is read again while the call's budget lasts.
     ///
     /// Once a request has gone out that the store did not refuse, every
     /// failure is [`SyncError::OutcomeUnknown`], except
@@ -434,17 +433,17 @@ impl Repository {
         Ok(Updated { operation })
     }
 
-    /// What the log after `start` says about the call. It says
-    /// [`Found::Nothing`] only when it reaches the head the repository had
-    /// before it was read.
+    /// What the log after `start` says about the call. Short of the head the
+    /// repository had before it was read, it says only [`Found::Applied`]:
+    /// this call's operation can be in the part not read.
     async fn found_since(
         &self,
         start: Position,
         updates: &[RefUpdate],
         backoff: &mut Backoff,
     ) -> Result<Found, SyncError> {
-        // Asked first: a request and a revert that land after the log was read
-        // then leave the log short of this head.
+        // Asked first: everything recorded before this answer must then be in
+        // the log, so a log that reaches this head has all of it.
         let now = self.fetch_info(backoff).await?.position;
         Position::check(Some(start), now)?;
         let (found, read) = loop {
@@ -455,13 +454,13 @@ impl Repository {
                 .position
                 .is_some_and(|read| read.sequence >= now.sequence);
             let found = find(updates, listed.operations);
-            if complete || matches!(found, Found::Applied(_)) || !backoff.wait(None).await {
-                if !complete && matches!(found, Found::Nothing) {
-                    return Err(SyncError::NoProgress(
-                        "the operation log does not reach the repository's head".to_owned(),
-                    ));
-                }
+            if complete || matches!(found, Found::Applied(_)) {
                 break (found, listed.position);
+            }
+            if !backoff.wait(None).await {
+                return Err(SyncError::NoProgress(
+                    "the operation log does not reach the repository's head".to_owned(),
+                ));
             }
         };
         // Saved once the log has been judged, so that a failure to save does

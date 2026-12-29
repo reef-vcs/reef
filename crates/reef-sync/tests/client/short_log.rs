@@ -277,18 +277,67 @@ async fn what_a_short_log_does_show_counts() {
             assert_eq!(applied_at(&ended), 2);
             assert_eq!(sent, 1);
         }
+    }
+}
 
+/// Another writer moves the ref away and back, then this call lands, and the
+/// log stops before it: the move it shows may not be the last word.
+#[tokio::test(start_paused = true)]
+async fn a_short_log_never_says_another_writer_moved_the_ref() {
+    for (old, new) in shapes() {
+        let theirs = Some(commit(3).0);
+        let away = changed(2, "main", old, theirs);
+        let back = changed(3, "main", theirs, old);
+        let ours = changed(4, "main", old, Some(new));
+        for short in [
+            page(2, vec![away.clone()]),
+            page(3, vec![away.clone(), back.clone()]),
+        ] {
+            let story = Story {
+                head: 4,
+                reads: vec![short],
+            };
+            let (ended, sent) = told((old, new), story).await;
+            assert!(unknown(&ended), "{ended:?}");
+            assert_eq!(sent, 1);
+        }
+
+        // Read again, the log reaches the call.
+        let short = page(2, vec![away.clone()]);
         let story = Story {
-            head: 3,
-            reads: vec![page(2, vec![changed(2, "main", old, Some(commit(3).0))])],
+            head: 4,
+            reads: vec![short.clone(), short, page(4, vec![away, back, ours])],
         };
         let (ended, sent) = told((old, new), story).await;
-        assert!(
-            matches!(ended, Err(SyncError::RefMoved { .. })),
-            "{ended:?}"
-        );
+        assert_eq!(applied_at(&ended), 4);
         assert_eq!(sent, 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_behind_an_earlier_page_is_refused() {
+    let script = Script {
+        list_store_operations: Box::new(|request| {
+            if request.page_token.is_empty() {
+                ok(v1::ListStoreOperationsResponse {
+                    next_page_token: "more".to_owned(),
+                    ..page(5, vec![elsewhere(2)])
+                })
+            } else {
+                ok(page(4, vec![elsewhere(3)]))
+            }
+        }),
+        ..Script::default()
+    };
+    let (_fake, repository) = open(script).await;
+    let error = repository
+        .list_store_operations(1)
+        .await
+        .expect_err("went back");
+    assert!(
+        matches!(error, SyncError::StoreRolledBack { .. }),
+        "{error:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

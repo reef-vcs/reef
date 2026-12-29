@@ -276,7 +276,7 @@ impl Report {
     }
 }
 
-/// The 14 case names, in the suite's order.
+/// The case names, in the suite's order.
 pub const CASES: [&str; 15] = [
     "every_rpc_answers",
     "every_reason_is_reachable",
