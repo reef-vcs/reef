@@ -1,0 +1,236 @@
+//! `PutAttestations` and `ListAttestations` (ADR 0127 decision 11).
+
+use std::collections::BTreeMap;
+
+use reef_api::store::v1;
+use reef_api::store::v1::attestation_service_client::AttestationServiceClient;
+use reef_evidence::MAX_ENVELOPE_BYTES;
+use reef_store_core::limits::{MAX_ATTESTATIONS, MAX_RESPONSE_WITNESSES};
+use reef_store_core::names::hash_hex;
+
+use crate::client::Repository;
+use crate::error::SyncError;
+
+/// The most attestations one listing returns.
+const MAX_LISTED_ATTESTATIONS: usize = 1_000_000;
+
+/// An attestation to store, and the changes it belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewAttestation {
+    /// The attestation, its envelope canonical.
+    pub attestation: v1::Attestation,
+    /// The change ids to link it to.
+    pub change_ids: Vec<String>,
+}
+
+/// An attestation as the store holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredAttestation {
+    /// SHA-256 of the envelope, computed here and not taken from the store.
+    pub id: String,
+    /// Its place in the repository's attestation sequence.
+    pub sequence: u64,
+    /// The change ids it is linked to.
+    pub change_ids: Vec<String>,
+    /// The attestation. Its signatures are the reader's to verify.
+    pub attestation: v1::Attestation,
+}
+
+/// Which attestations to list: each filter left empty matches everything.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttestationQuery {
+    /// Their subjects.
+    pub subjects: Vec<v1::SubjectDigest>,
+    /// Their predicate types.
+    pub predicate_types: Vec<String>,
+    /// The changes they are linked to.
+    pub change_ids: Vec<String>,
+    /// Their ids.
+    pub ids: Vec<String>,
+    /// Only those after this attestation sequence.
+    pub after_sequence: u64,
+    /// The witnesses to answer first.
+    pub witness_key_ids: Vec<String>,
+}
+
+fn sent_bytes(attestation: &v1::Attestation) -> usize {
+    attestation.envelope.len()
+        + attestation.public_key.len()
+        + attestation.certificate.len()
+        + attestation.issuer_public_key.len()
+        + attestation
+            .witnesses
+            .iter()
+            .map(|witness| witness.envelope.len() + witness.public_key.len())
+            .sum::<usize>()
+}
+
+impl Repository {
+    /// Stores `rows` and answers their ids, in the rows' order.
+    ///
+    /// A store takes one list of change ids per call, so rows are grouped by
+    /// theirs and sent in batches within the store's limits. A refused row
+    /// fails its batch: [`SyncError::AttestationRefused`] names it, batches
+    /// already sent stay stored, and sending a row again is harmless.
+    pub async fn put_attestations(
+        &self,
+        rows: &[NewAttestation],
+    ) -> Result<Vec<String>, SyncError> {
+        let max_bytes = self.limits().max_batch_bytes;
+        let mut groups: BTreeMap<Vec<&String>, Vec<usize>> = BTreeMap::new();
+        for (row, new) in rows.iter().enumerate() {
+            if sent_bytes(&new.attestation) > max_bytes {
+                return Err(SyncError::Invalid(format!(
+                    "attestation {row} is over the store's {max_bytes} bytes"
+                )));
+            }
+            let mut change_ids: Vec<&String> = new.change_ids.iter().collect();
+            change_ids.sort_unstable();
+            change_ids.dedup();
+            groups.entry(change_ids).or_default().push(row);
+        }
+        let mut ids = vec![String::new(); rows.len()];
+        for (change_ids, group) in groups {
+            let mut rest = group.as_slice();
+            while !rest.is_empty() {
+                let mut bytes = 0;
+                let take = rest
+                    .iter()
+                    .take(MAX_ATTESTATIONS)
+                    .take_while(|&&row| {
+                        bytes += sent_bytes(&rows[row].attestation);
+                        bytes <= max_bytes
+                    })
+                    .count();
+                let (batch, later) = rest.split_at(take);
+                rest = later;
+                let request = v1::PutAttestationsRequest {
+                    repository: self.id().to_owned(),
+                    attestations: batch
+                        .iter()
+                        .map(|&row| rows[row].attestation.clone())
+                        .collect(),
+                    change_ids: change_ids.iter().map(|&id| id.clone()).collect(),
+                };
+                self.put_batch(request, batch, &mut ids).await?;
+            }
+        }
+        Ok(ids)
+    }
+
+    async fn put_batch(
+        &self,
+        request: v1::PutAttestationsRequest,
+        batch: &[usize],
+        ids: &mut [String],
+    ) -> Result<(), SyncError> {
+        let sent = request.attestations.clone();
+        let answer = self
+            .connection()
+            .unary(request, |channel, request| async move {
+                AttestationServiceClient::new(channel)
+                    .put_attestations(request)
+                    .await
+            })
+            .await
+            .map_err(|error| match error {
+                SyncError::Refused(refusal)
+                    if refusal.reason == reef_api::error::ATTESTATION_INVALID =>
+                {
+                    let row = refusal
+                        .metadata
+                        .get("index")
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|index| batch.get(index));
+                    match row {
+                        Some(&row) => SyncError::AttestationRefused {
+                            row,
+                            why: refusal.message,
+                        },
+                        None => SyncError::Refused(refusal),
+                    }
+                }
+                error => error,
+            })?;
+        let same = answer.stored.len() == sent.len()
+            && answer.stored.iter().zip(&sent).all(|(stored, sent)| {
+                stored
+                    .attestation
+                    .as_ref()
+                    .is_some_and(|stored| stored.envelope == sent.envelope)
+            });
+        if !same {
+            return Err(SyncError::Protocol(
+                "PutAttestations did not answer for the attestations sent".to_owned(),
+            ));
+        }
+        for (&row, sent) in batch.iter().zip(&sent) {
+            ids[row] = hash_hex(&sent.envelope);
+        }
+        Ok(())
+    }
+
+    /// The attestations `query` matches, in sequence order.
+    pub async fn list_attestations(
+        &self,
+        query: AttestationQuery,
+    ) -> Result<Vec<StoredAttestation>, SyncError> {
+        let broken = |what: &str| SyncError::Protocol(format!("a listed attestation {what}"));
+        let asked = query.ids.clone();
+        let mut last = query.after_sequence;
+        let mut request = v1::ListAttestationsRequest {
+            repository: self.id().to_owned(),
+            subjects: query.subjects,
+            predicate_types: query.predicate_types,
+            change_ids: query.change_ids,
+            ids: query.ids,
+            after_sequence: query.after_sequence,
+            page_size: 1000,
+            page_token: String::new(),
+            witness_key_ids: query.witness_key_ids,
+        };
+        let mut found = Vec::new();
+        loop {
+            let answer = self
+                .connection()
+                .unary(request.clone(), |channel, request| async move {
+                    AttestationServiceClient::new(channel)
+                        .list_attestations(request)
+                        .await
+                })
+                .await?;
+            let empty = answer.attestations.is_empty();
+            for stored in answer.attestations {
+                let attestation = stored.attestation.ok_or_else(|| broken("is missing"))?;
+                if attestation.envelope.len() > MAX_ENVELOPE_BYTES
+                    || attestation.witnesses.len() > MAX_RESPONSE_WITNESSES
+                {
+                    return Err(broken("is over the protocol's limits"));
+                }
+                if stored.sequence <= last {
+                    return Err(broken("is out of sequence"));
+                }
+                last = stored.sequence;
+                let id = hash_hex(&attestation.envelope);
+                if !asked.is_empty() && !asked.contains(&id) {
+                    return Err(broken("was not asked for"));
+                }
+                found.push(StoredAttestation {
+                    id,
+                    sequence: stored.sequence,
+                    change_ids: stored.change_ids,
+                    attestation,
+                });
+            }
+            if answer.next_page_token.is_empty() {
+                return Ok(found);
+            }
+            if empty || found.len() >= MAX_LISTED_ATTESTATIONS {
+                return Err(SyncError::Protocol(
+                    "the listing of attestations does not end".to_owned(),
+                ));
+            }
+            request.page_token = answer.next_page_token;
+        }
+    }
+}

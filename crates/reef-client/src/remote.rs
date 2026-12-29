@@ -17,6 +17,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -333,10 +334,23 @@ fn client_config(pin: Option<&str>) -> Result<(ClientConfig, Arc<Mutex<Seen>>), 
     Ok((config, seen))
 }
 
+/// How long reaching a peer and verifying it may take together.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A verified TLS connection to `url`, or why it failed. `Err(Ok(_))` is
-/// a refusal of the daemon's certificate; `Err(Err(_))` an I/O failure
-/// before or during the handshake.
-pub(crate) async fn tls_connect(
+/// a refusal of the peer's certificate; `Err(Err(_))` an I/O failure
+/// before or during the handshake, one that took over 30 s included.
+/// Nothing is sent over the connection.
+pub async fn tls_connect(
+    url: &RemoteUrl,
+    pin: Option<&str>,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Result<TlsFailure, io::Error>> {
+    tokio::time::timeout(CONNECT_TIMEOUT, handshake(url, pin))
+        .await
+        .unwrap_or_else(|_| Err(Err(io::ErrorKind::TimedOut.into())))
+}
+
+async fn handshake(
     url: &RemoteUrl,
     pin: Option<&str>,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Result<TlsFailure, io::Error>> {

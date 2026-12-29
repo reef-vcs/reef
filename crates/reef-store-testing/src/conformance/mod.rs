@@ -1,6 +1,6 @@
 //! The store conformance suite (R4.01, ADR 0127 decisions 9 and 16).
 //!
-//! [`run`] runs the suite's 13 named cases against any `reef.store.v1`
+//! [`run`] runs the suite's 14 named cases against any `reef.store.v1`
 //! endpoint and reports each failure or skip; [`run_with`] takes [`Options`]
 //! (a configurable per-call timeout). `tests/conformance.rs` runs it against
 //! `MemoryStore`; R4.02 runs the same function against its server.
@@ -276,8 +276,8 @@ impl Report {
     }
 }
 
-/// The 13 case names, in the suite's order.
-pub const CASES: [&str; 13] = [
+/// The 14 case names, in the suite's order.
+pub const CASES: [&str; 14] = [
     "every_rpc_answers",
     "every_reason_is_reachable",
     "object_states",
@@ -288,6 +288,7 @@ pub const CASES: [&str; 13] = [
     "forgeries_are_refused",
     "partial_uploads_are_per_caller",
     "witness_caps",
+    "provenance_subjects",
     "subscriptions",
     "retained_until_is_a_day_ahead",
     "messages_fit",
@@ -341,6 +342,7 @@ async fn run_case(suite: &Suite, name: &'static str) -> Result<(), CaseError> {
         "forgeries_are_refused" => forgeries_are_refused(suite).await,
         "partial_uploads_are_per_caller" => objects::partial_uploads_are_per_caller(suite).await,
         "witness_caps" => attestations::witness_caps(suite).await,
+        "provenance_subjects" => attestations::provenance_subjects(suite).await,
         "subscriptions" => log::subscriptions(suite).await,
         "retained_until_is_a_day_ahead" => objects::retained_until_is_a_day_ahead(suite).await,
         "messages_fit" => messages_fit(suite).await,

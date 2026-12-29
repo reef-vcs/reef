@@ -1,6 +1,8 @@
-//! The `witness_caps` case (ADR 0127 decision 11).
+//! The `witness_caps` and `provenance_subjects` cases (ADR 0127 decision
+//! 11).
 
 use reef_api::store::v1;
+use reef_evidence::provenance::CommitDigest;
 
 use crate::conformance::fixtures;
 use crate::conformance::limits;
@@ -244,5 +246,72 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         returned[1].public_key == keys[0].public_key().spki(),
         "the earliest stored witness did not follow the preferred one",
     )?;
+    Ok(())
+}
+
+/// `provenance_subjects`: a provenance record is found by its commit under
+/// its own digest key, `gitCommit` or `reefCommit`, and not under the other,
+/// even when the two ids are the same digits (ADR 0128 decision 16).
+pub(crate) async fn provenance_subjects(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("provenance", "").await?;
+    let signer = fixtures::key(41);
+    let hex = "ab".repeat(32);
+    let commits = [
+        CommitDigest::git(&hex).expect("a SHA-256 git id"),
+        CommitDigest::reef(&hex).expect("a Reef id"),
+    ];
+    let attestations: Vec<v1::Attestation> = commits
+        .iter()
+        .map(|commit| fixtures::provenance_attestation(&signer, commit.clone()))
+        .collect();
+    let stored = ok(
+        "PutAttestations with provenance",
+        suite
+            .put_attestations(
+                &suite.tokens.write,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: attestations.clone(),
+                    change_ids: Vec::new(),
+                },
+            )
+            .await,
+    )?;
+    ensure(
+        stored.stored.len() == 2,
+        "PutAttestations answered the wrong count",
+    )?;
+    for (commit, attestation) in commits.iter().zip(&attestations) {
+        let listed = ok(
+            "ListAttestations by a commit subject",
+            suite
+                .list_attestations(
+                    &suite.tokens.read,
+                    v1::ListAttestationsRequest {
+                        repository: repo.id.clone(),
+                        subjects: vec![v1::SubjectDigest {
+                            key: commit.key().to_owned(),
+                            hex: hex.clone(),
+                        }],
+                        ..v1::ListAttestationsRequest::default()
+                    },
+                )
+                .await,
+        )?;
+        let envelopes: Vec<&[u8]> = listed
+            .attestations
+            .iter()
+            .filter_map(|stored| stored.attestation.as_ref())
+            .map(|attestation| attestation.envelope.as_slice())
+            .collect();
+        ensure(
+            envelopes == [attestation.envelope.as_slice()],
+            format!(
+                "the {} subject matched {} attestations, not its own",
+                commit.key(),
+                envelopes.len()
+            ),
+        )?;
+    }
     Ok(())
 }

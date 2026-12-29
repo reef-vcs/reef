@@ -4,6 +4,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use reef_api::store::v1;
+use reef_evidence::provenance::{self, CommitDigest};
 use reef_evidence::witness::{Timestamp, WitnessKind, WitnessStatement, sign_witness};
 use reef_evidence::{
     Claim, Envelope, Outcome, PAYLOAD_TYPE, SigningKey, TreeDigest, Verified, pae,
@@ -144,6 +145,29 @@ pub(crate) fn evidence_attestation(
             witnesses: Vec::new(),
         },
     )
+}
+
+/// A valid provenance attestation about `commit`, by `signer`.
+pub(crate) fn provenance_attestation(signer: &SigningKey, commit: CommitDigest) -> v1::Attestation {
+    let record = provenance::Record {
+        commit,
+        change_id: "8f3a0c2d91e4b6751c2d0e9f4a7b3c18".to_owned(),
+        tree: None,
+        workspace: "0123456789abcdef".to_owned(),
+        kind: "watcher".to_owned(),
+        session: "ses_41c9e07ab2d35f18".to_owned(),
+        sequence: 1,
+        agent: None,
+        recorded_on_ms: 1_700_000_000_000,
+        context: provenance::Context::default(),
+    };
+    v1::Attestation {
+        envelope: provenance::sign(signer, &record)
+            .expect("a valid record")
+            .to_bytes(),
+        public_key: signer.public_key().spki().to_vec(),
+        ..v1::Attestation::default()
+    }
 }
 
 /// A valid witness over `attestation_id` by `signer` at `millis`.

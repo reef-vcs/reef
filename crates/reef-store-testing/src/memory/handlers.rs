@@ -14,9 +14,7 @@ use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 
 use reef_store_core::errors::{failure, invalid_argument};
-use reef_store_core::limits::{
-    MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART,
-};
+use reef_store_core::limits::{MAX_BATCH_BYTES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART};
 use reef_store_core::log::{CHAIN_START, op_chain};
 use reef_store_core::names::{hex_of, is_bookmark_ref, is_repository_name};
 
@@ -67,7 +65,7 @@ impl RepositoryService for Store {
             max_check_ids: u32::try_from(MAX_CHECK_IDS).unwrap_or(u32::MAX),
             version: format!("reef-store-testing {}", env!("CARGO_PKG_VERSION")),
             max_part_bytes: u32::try_from(MAX_PART).unwrap_or(u32::MAX),
-            max_batch_entries: u32::try_from(MAX_BATCH_ENTRIES).unwrap_or(u32::MAX),
+            max_batch_entries: u32::try_from(self.shared.max_batch_entries).unwrap_or(u32::MAX),
             epoch: data.epoch,
             signing_public_key: self.shared.signing.public_key().spki().to_vec(),
             signing_key_id: self.shared.signing.public_key().id().to_string(),
@@ -212,6 +210,17 @@ impl ObjectService for Store {
         let data = self.shared.lock();
         let repo_id = resolved_repo(&data, &request.repository)?;
         drop(data);
+        let entries = request.objects.len() + request.parts.len();
+        if entries > self.shared.max_batch_entries {
+            return Err(invalid_argument(
+                reef_api::error::BATCH_TOO_LARGE,
+                format!(
+                    "PutObjects names {entries} entries; at most {}",
+                    self.shared.max_batch_entries
+                ),
+                BTreeMap::new(),
+            ));
+        }
         let response =
             crate::memory::objects::put_objects(&self.shared, &repo_id, &caller, request)?;
         Ok(Response::new(response))

@@ -9,7 +9,7 @@ The Rust crates, modules and signatures of [ADR 0127](../../adr/0127-store-proto
 | `reef-objects` | yes | The object format: encode, decode, hash, the chunker, git-id recomputation (moved from `reef-executor/src/githash.rs`) | `blake3`, `sha1dc` and `sha2` (feature `git`), `reef-error` | jj-lib, tokio, tonic, prost, rusqlite |
 | `reef-pack` | yes | The local cache: packs and their locks, the SQLite index, `file_sizes`, GC, compaction, `git_map` and `git_claims` | `reef-objects`, `rusqlite`, `zstd` | jj-lib, tokio, tonic |
 | `reef-api` | no | Gains `proto/reef/store/v1/*.proto`, `reef_api::store::v1`, `STORE_REVISION`, `STORE_DIGESTS`, `store_access`, `store_methods`, `STORE_FILE_DESCRIPTOR_SET`, and `reef_api::store::auth` (the server-side seam); `build.rs` gains `STORE_V1` beside `V1`, with tables of its own (`access`, `methods()` and `FILE_DESCRIPTOR_SET` stay v1 only) | as today | as today |
-| `reef-sync` | yes | The store client: transport, credentials, push and fetch plans over objects, large-object parts, the epoch check, `StoreSource` | `reef-api`, `reef-client` (for `client_config`, made `pub`), `reef-objects`, `reef-pack`, `reef-evidence`, `tokio`, `tonic`, `rustls` | jj-lib |
+| `reef-sync` | yes | The store client: transport, credentials, push and fetch plans over objects, large-object parts, the epoch check, `StoreSource` | `reef-api`, `reef-client` (for `tls_connect`, made `pub`, and `Token`), `reef-error`, `reef-objects`, `reef-store-core` (limits, ref names), `reef-pack` (from PR 10b), `reef-evidence`, `tokio`, `tonic` | jj-lib, reef-lib |
 | `reef-lib` | no | `jj::reef_backend` (the `Backend` impl), `jj::store_factories`, `jj::migrate`, `jj::remote_view` | adds `reef-objects`, `reef-pack` | tonic (unchanged rule) |
 | `reef-daemon` | no | `sync/` (per-repository follower, clone, push, the `SourceResolver`), `evidence/witness.rs`, migration service, `db/idcolumns.rs`, DB migration `0056` | adds `reef-sync` | |
 | `reef-evidence` | no | `TreeDigest::Reef`, `CommitDigest::Reef`, `witness` | unchanged | unchanged |
@@ -183,7 +183,7 @@ impl GitMap<'_> {
 pub enum Closure { Exact, Trees, Files }
 pub struct Want { pub ids: Vec<ObjectId>, pub closure: Closure, pub path_prefixes: Vec<String>, pub have: Vec<ObjectId> }
 pub trait ObjectSink: Send + Sync {
-    /// `complete`: the store reported the object COMPLETE; becomes on_store.
+    /// `complete`: becomes on_store. PR 11's source passes false and marks as "Marking `on_store`" says.
     fn put(&self, encoding: &[u8], complete: bool) -> Result<ObjectId, CacheError>;
 }
 pub trait ObjectSource: Send + Sync + std::fmt::Debug {
@@ -262,43 +262,70 @@ fn rebind_working_copy(state_path: &Path, map: &GitMap<'_>, rewritten: &HashMap<
 
 ## `reef-sync`
 
-```rust
-pub struct StoreClient { /* tonic channels for the five services, token, and limits from GetStoreInfo; each repository's epoch comes from ListRefs or GetRepository, never GetStoreInfo (0129 decision 8) */ }
-impl StoreClient {
-    pub async fn connect(remote: &Remote, token: &Secret) -> Result<Self, SyncError>;
-    pub async fn info(&self) -> Result<StoreInfo, SyncError>;
-    pub async fn repository(&self, repo: &str) -> Result<Repository, SyncError>;
-    pub async fn list_refs(&self, repo: &str, filter: RefFilter) -> Result<RefsAt, SyncError>;
-    /// FetchCommits; resumes on its own; reassembles parts; stages the stream in a temporary file
-    /// under .jj/repo/store/reef/, then inserts only commits reachable from `want` (0127 decision 6);
-    /// returns the wants the store lacks.
-    pub async fn fetch_commits(&self, repo: &str, want: &[ObjectId], have: &[ObjectId], sink: &dyn ObjectSink)
-        -> Result<Vec<ObjectId>, SyncError>;
-    pub async fn fetch_objects(&self, repo: &str, want: Want, sink: &dyn ObjectSink) -> Result<Vec<ObjectId>, SyncError>;
-    /// local_only → CheckObjects (stop at COMPLETE) → PutObjects (children first, 8 at once,
-    /// objects over 1 MiB as parts from a probe's `received`) → mark_on_store for COMPLETE answers.
-    pub async fn push_objects(&self, repo: &str, roots: &[ObjectId], cache: &ObjectCache) -> Result<PushStats, SyncError>;
-    pub async fn update_refs(&self, repo: &str, updates: Vec<RefUpdate>, description: &str) -> Result<RefsUpdated, SyncError>;
-    pub async fn put_attestations(&self, repo: &str, batch: Vec<Attestation>, changes: &[String]) -> Result<Vec<StoredAttestation>, SyncError>;
-    pub fn subscribe(&self, repo: &str, after: Option<Position>) -> impl Stream<Item = Result<LogFrame, SyncError>>;
-}
-pub struct RefsAt { pub refs: Vec<RefState>, pub at: Position }
-pub struct RefsUpdated { pub operation: Option<StoreOperation>, pub at: Position }
+The client, as PR 10a built it:
 
-/// 0127 decision 13: checked on every response that carries a position, before any import.
+```rust
+pub struct StoreRemote { pub url: RemoteUrl, pub pin: Option<String> }
+/// A token with the URL and pin it was given for: it is sent nowhere else.
+pub struct Credential { pub remote: StoreRemote, pub token: Token }
+pub struct Store { /* one channel, the token, and GetStoreInfo's limits, never over the protocol's */ }
+impl Store {
+    pub async fn connect(remote: &StoreRemote, credential: &Credential) -> Result<Store, SyncError>;
+    pub fn info(&self) -> &StoreInfo;
+    pub async fn create_repository(&self, name: &str, default_bookmark: &str) -> Result<RepositoryInfo, SyncError>;
+    /// Refuses a repository with another id than `id`.
+    pub async fn repository(&self, id: &str, positions: Arc<dyn PositionBook>) -> Result<Repository, SyncError>;
+}
+impl Repository {
+    pub async fn info(&self) -> Result<RepositoryInfo, SyncError>;
+    pub async fn check_objects(&self, ids: &[ObjectId]) -> Result<Vec<ObjectState>, SyncError>;
+    /// In order, in batches within the store's limits, an object over 1 MiB in parts from a probe's
+    /// `received`. It marks nothing and orders nothing.
+    pub async fn put_objects(&self, objects: &[Vec<u8>]) -> Result<Vec<ObjectState>, SyncError>;
+    pub async fn list_refs(&self, bookmarks: &[String], change_ids: &[String]) -> Result<RefList, SyncError>;
+    pub async fn update_refs(&self, updates: &[RefUpdate], description: &str, agent: &str) -> Result<Updated, SyncError>;
+    pub async fn list_store_operations(&self, after_sequence: u64) -> Result<Vec<StoreOperation>, SyncError>;
+    pub async fn subscribe(&self, after_sequence: Option<u64>, bookmarks: &[String], change_ids: &[String]) -> Result<Subscription, SyncError>;
+    pub async fn put_attestations(&self, rows: &[NewAttestation]) -> Result<Vec<String>, SyncError>;
+    pub async fn list_attestations(&self, query: AttestationQuery) -> Result<Vec<StoredAttestation>, SyncError>;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Position { pub epoch: u64, pub sequence: u64 }
-pub enum Seen { Newer, Same }
-/// STORE_ROLLED_BACK for a lower epoch or sequence; STORE_RESTORED for a higher epoch. Either stops the follower.
-pub fn check_position(last: Position, got: Position) -> Result<Seen, SyncError>;
-/// ResetStorePosition: ListRefs, applied_sequence = its head_sequence, attestation_sequence = 0,
-/// push what the store lost, new baseline. (on_store was already cleared when the follower stopped.)
-pub async fn store_reset(client: &StoreClient, repo: &str, cache: &ObjectCache, db: &dyn RemoteStateStore) -> Result<Position, SyncError>;
-
-#[derive(Debug)] pub struct StoreSource { /* client, repo, tokio Handle */ }
-impl ObjectSource for StoreSource { /* one FetchObjects per call; R4.04 replaces the policy */ }
-
+/// 0127 decision 13. An answer is compared with what `saved` returned when its request was sent:
+/// a lower epoch or sequence is STORE_ROLLED_BACK, a higher epoch STORE_RESTORED. `advance` keeps
+/// the higher sequence of one epoch and changes nothing else.
+pub trait PositionBook: Send + Sync {
+    fn saved(&self) -> Result<Option<Position>, BoxError>;
+    fn advance(&self, position: Position) -> Result<(), BoxError>;
+}
 ```
+
+**A lost `UpdateRefs` answer** (0127's amendment of 2026-12-29). `update_refs` keeps the repository's `epoch` and `head_sequence` before the first request. After a request with no usable answer it pages `ListStoreOperations` after that sequence and then checks the epoch. An operation that changed only the call's refs as the call asked, with every update that moves a ref, is success. Else an operation naming one of the refs is `REF_MOVED`, and nothing is sent again. Else the call is sent again. A log that cannot be read is an unknown outcome. Sending again on the answer alone could undo another writer's revert; `updated_sequence` was not used, since a push's last call also deletes refs, and a deleted ref has none. A first request delayed past the log read remains a known limit.
+
+PR 10b adds the push, and PR 11 the fetches:
+
+```rust
+impl Repository {
+    /// PR 10b: a children-first walk from `roots` to `on_store` rows (not `local_only`, whose ids are
+    /// in id order) → CheckObjects (stop at COMPLETE) → put_objects, staging on an unanchored quota.
+    pub async fn push_objects(&self, roots: &[ObjectId], cache: &ObjectCache) -> Result<PushStats, SyncError>;
+    /// PR 11. FetchCommits; resumes on its own; reassembles parts; stages the stream in a temporary file
+    /// under .jj/repo/store/reef/, then inserts only commits reachable from `want` (0127 decision 6),
+    /// with on_store 0; returns the wants the store lacks.
+    pub async fn fetch_commits(&self, want: &[ObjectId], have: &[ObjectId], sink: &dyn ObjectSink)
+        -> Result<Vec<ObjectId>, SyncError>;
+    pub async fn fetch_objects(&self, want: Want, sink: &dyn ObjectSink) -> Result<Vec<ObjectId>, SyncError>;
+}
+
+/// PR 11.
+#[derive(Debug)] pub struct StoreSource { /* repository, tokio Handle */ }
+impl ObjectSource for StoreSource { /* one FetchObjects per call; R4.04 replaces the policy */ }
+```
+
+**Marking `on_store`** (PR 10c). A `COMPLETE` answer is promised only until `retained_until`, so it marks nothing. Only an `UpdateRefs` answer for a real ref, never a staging bookmark, marks, since it carries the epoch. One lock per repository covers both "check the epoch and `stopped`, then mark" and "clear, then stop"; a stop clears first and saves `stopped` second. PR 11's fetch inserts with `false` and marks under the same lock, so no buffered mark outlives a clear.
+
+`ResetStorePosition` (PR 11) calls `ListRefs`, takes `applied_sequence` from its `head_sequence`, sets `attestation_sequence` to 0, pushes again what the store lost, and saves the new baseline.
 
 ## `reef_api::store::auth`
 
@@ -350,8 +377,8 @@ pub fn witness_time(attestation_id: &str, witnesses: &[CheckedWitness],
 ## `reef-daemon`
 
 ```text
-src/sync/mod.rs        Sync: one follower task per (repository, remote); owns StoreClient instances
-src/sync/follow.rs     SubscribeStoreOperations → check_position → fetch_commits → a repository-thread job
+src/sync/mod.rs        Sync: one follower task per (repository, remote); owns their Store connections
+src/sync/follow.rs     SubscribeStoreOperations (epoch check) → fetch_commits → a repository-thread job
                        that calls jj::import_remote_refs and commits one operation (attribute
                        reef.store-operation); on STORE_ROLLED_BACK or STORE_RESTORED stops until
                        ResetStorePosition
@@ -388,7 +415,7 @@ The migration's DDL is 0128 decision 12's (`store_remotes`, `evidence.digest`, `
 | Which backend | jj, at init | `.jj/repo/store/type` | `store_factories`, `Repo::backend_kind` |
 | Which store a repository follows | clone or migration, once | `.jj/repo/store/reef/remote.toml` | `SourceResolver`, `Sync` |
 | Store credentials | `reef repo clone`, `migrate` | `<state>/store-tokens.toml` | `Sync` |
-| How far the store's log is applied, its epoch and sequence | `sync::follow` | `reef.sqlite3` `store_remotes` | `check_position`, status reads |
+| How far the store's log is applied, its epoch and sequence | `sync::follow` | `reef.sqlite3` `store_remotes` | `PositionBook`, status reads |
 | Operation log, local bookmarks, working copies | jj, on the repository thread ([0012](../../adr/0012-daemon-process-model-and-threading.md)); migration rewrites them once | `.jj/repo/op_store`, `op_heads`, `<ws>/.jj/working_copy` | unchanged |
 | The store's bookmarks as last seen | `jj::import_remote_refs` only | the jj view's remote bookmarks for the remote | revsets, `ListChanges` |
 | Commit index | jj's default index, derived | `.jj/repo/index` | unchanged |
@@ -402,7 +429,7 @@ The migration's DDL is 0128 decision 12's (`store_remotes`, `evidence.digest`, `
 | Eviction state | R4.04 | a table it adds to `index.sqlite3` | not in R4.03 |
 | Landing request ids, 24 hours | the landing service, under a lock per (caller, request id) | `reef.sqlite3` `landing_requests` | `LandChange` |
 
-Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response `check_position` refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; only `on_store` rows are evicted, and after a partial walk only they are collected. The store's own state and its owners are in [R4.02's table](#who-owns-each-piece-of-state).
+Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response the position check refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; only `on_store` rows are evicted, and after a partial walk only they are collected. The store's own state and its owners are in [R4.02's table](#who-owns-each-piece-of-state).
 
 ## R4.02 store server
 
