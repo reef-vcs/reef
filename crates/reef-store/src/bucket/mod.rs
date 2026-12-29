@@ -29,15 +29,24 @@ pub use s3::S3Bucket;
 pub struct Key(String);
 
 impl Key {
-    /// The key `key`.
-    pub fn new(key: impl Into<String>) -> Self {
-        Self(key.into())
+    /// The key `key`; `None` for one that could name the bucket itself rather
+    /// than an object in it: the empty key does, and a server or proxy may
+    /// rewrite a leading `/` or a `.` or `..` segment into it.
+    pub fn new(key: impl Into<String>) -> Option<Self> {
+        let key = key.into();
+        (!key.is_empty() && !is_rewritable(&key)).then_some(Self(key))
     }
 
     /// The name, as the bucket lists it.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Whether a server or proxy may rewrite `path` in a request, which would
+/// change what it names and break the signature.
+pub(crate) fn is_rewritable(path: &str) -> bool {
+    path.starts_with('/') || path.split('/').any(|part| part == "." || part == "..")
 }
 
 /// What must hold of the key for a PUT to take effect.
@@ -49,6 +58,18 @@ pub enum Condition {
     IfNoneMatch,
     /// The key holds the object with this `ETag` (`If-Match`).
     IfMatch(String),
+}
+
+impl Condition {
+    /// Whether an object with `etag` at the key means that a write under this
+    /// condition will not be applied any more.
+    fn rules_out(&self, etag: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::IfNoneMatch => true,
+            Self::IfMatch(replaced) => replaced != etag,
+        }
+    }
 }
 
 /// What a PUT did.
@@ -118,6 +139,10 @@ pub enum BucketError {
         /// S3's message.
         message: String,
     },
+    /// An answer that may not be what was asked for: a body whose end cannot
+    /// be known, or other bytes than the range requested.
+    #[error("the bucket's answer cannot be trusted: {0}")]
+    Untrusted(String),
     /// The answer is not one S3 gives.
     #[error("the bucket's answer could not be read: {0}")]
     Malformed(String),
@@ -133,6 +158,7 @@ impl BucketError {
             self,
             Self::Transport(_)
                 | Self::Timeout(_)
+                | Self::Untrusted(_)
                 | Self::Status {
                     status: 500 | 503,
                     ..
@@ -144,9 +170,11 @@ impl BucketError {
 impl Classify for BucketError {
     fn kind(&self) -> ErrorKind {
         match self {
-            Self::Transport(_) | Self::Timeout(_) | Self::Conflict | Self::Vanished => {
-                ErrorKind::Unavailable
-            }
+            Self::Transport(_)
+            | Self::Timeout(_)
+            | Self::Conflict
+            | Self::Vanished
+            | Self::Untrusted(_) => ErrorKind::Unavailable,
             Self::Status { status: 403, .. } => ErrorKind::PermissionDenied,
             Self::Status { status, .. } if *status >= 500 => ErrorKind::Unavailable,
             Self::Status { .. } | Self::Malformed(_) => ErrorKind::Internal,
@@ -177,4 +205,19 @@ pub trait Bucket: Send + Sync + 'static {
 
     /// One page of keys (`ListObjectsV2`).
     async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_that_could_name_the_bucket_cannot_be_built() {
+        for key in ["", "/", "//", "/a", ".", "..", "a/./b", "a/../..", "a/.."] {
+            assert_eq!(Key::new(key), None, "{key:?}");
+        }
+        for key in ["a", "a/b", "a//b", ".a", "a..b", "p/", "..."] {
+            assert!(Key::new(key).is_some(), "{key:?}");
+        }
+    }
 }

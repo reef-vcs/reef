@@ -219,7 +219,7 @@ mod tests {
     async fn each_fault_takes_effect_once_where_it_is_named() {
         let dir = tempfile::tempdir().unwrap();
         let bucket = FaultBucket::new(Arc::new(FsBucket::new(dir.path())));
-        let ledger = Key::new("s/l/1");
+        let ledger = Key::new("s/l/1").unwrap();
         let put = async |key: &Key| {
             let body = Bytes::from_static(b"x");
             bucket.put(key, body, Condition::None).await
@@ -227,7 +227,7 @@ mod tests {
         let held = async |key: &Key| bucket.head(key).await.unwrap().is_some();
 
         bucket.fail(KeyMatch::Ledger, FailPoint::Put);
-        put(&Key::new("s/meta/owner")).await.unwrap();
+        put(&Key::new("s/meta/owner").unwrap()).await.unwrap();
         put(&ledger).await.unwrap_err();
         assert!(!held(&ledger).await, "Put writes nothing");
 
@@ -269,6 +269,6 @@ mod tests {
 
         bucket.fail(KeyMatch::Segments, FailPoint::Put);
         put(&ledger).await.unwrap();
-        put(&Key::new("r/1/s/2")).await.unwrap_err();
+        put(&Key::new("r/1/s/2").unwrap()).await.unwrap_err();
     }
 }

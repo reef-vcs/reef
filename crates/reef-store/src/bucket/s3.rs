@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::header::{
-    CONTENT_LENGTH, ETAG, HOST, HeaderMap, HeaderName, IF_MATCH, IF_NONE_MATCH, RANGE,
+    CONTENT_LENGTH, CONTENT_RANGE, ETAG, HOST, HeaderMap, HeaderName, IF_MATCH, IF_NONE_MATCH,
+    RANGE, TRANSFER_ENCODING,
 };
 use hyper::http::uri::Scheme;
 use hyper::rt::ReadBufCursor;
@@ -95,20 +96,18 @@ impl S3Bucket {
     /// The `Host` and percent-encoded path of `key`, or of the bucket itself.
     fn target(&self, key: Option<&str>) -> (String, String) {
         let key = key.map(|key| sigv4::encode(key, true));
-        let authority = self.endpoint.authority.as_str();
-        if self.path_style {
+        let path = if self.path_style {
             let mut path = format!("/{}", sigv4::encode(&self.name, false));
             if let Some(key) = key {
                 path.push('/');
                 path.push_str(&key);
             }
-            (authority.to_owned(), path)
+            path
         } else {
-            (
-                format!("{}.{authority}", self.name),
-                format!("/{}", key.unwrap_or_default()),
-            )
-        }
+            // The bucket's name is in the endpoint's authority already.
+            format!("/{}", key.unwrap_or_default())
+        };
+        (self.endpoint.authority.as_str().to_owned(), path)
     }
 
     async fn send(
@@ -411,6 +410,47 @@ fn refusal(answer: &Answer) -> BucketError {
     }
 }
 
+/// Refuses the body of a GET that may not be what was asked for: one that ends
+/// only where the connection does, which a cut body passes for, or a 206 of
+/// other bytes than `range`.
+fn check_body(answer: &Answer, range: Option<&Range<u64>>) -> Result<(), BucketError> {
+    let text = |name: HeaderName| answer.headers.get(name)?.to_str().ok();
+    let chunked = text(TRANSFER_ENCODING)
+        .is_some_and(|coding| coding.to_ascii_lowercase().ends_with("chunked"));
+    if !chunked && !answer.headers.contains_key(CONTENT_LENGTH) {
+        return Err(BucketError::Untrusted(
+            "neither Content-Length nor chunked, so a cut body would pass for a whole one"
+                .to_owned(),
+        ));
+    }
+    let Some(asked) = range else {
+        return Ok(());
+    };
+    let got = text(CONTENT_RANGE);
+    // The range asked for, or as much of it as the object holds.
+    let answers = got
+        .and_then(|got| {
+            let (span, total) = got.strip_prefix("bytes ")?.split_once('/')?;
+            let (first, last) = span.split_once('-')?;
+            let number = |text: &str| text.parse::<u64>().ok();
+            let (first, last, total) = (number(first)?, number(last)?, number(total)?);
+            Some(
+                first == asked.start
+                    && last == (asked.end - 1).min(total.checked_sub(1)?)
+                    && last.checked_sub(first)? + 1 == answer.body.len() as u64,
+            )
+        })
+        .unwrap_or(false);
+    if answers {
+        Ok(())
+    } else {
+        Err(BucketError::Untrusted(format!(
+            "Content-Range {got:?} with {} bytes does not answer {asked:?}",
+            answer.body.len()
+        )))
+    }
+}
+
 /// A 404 that says the key is missing, not the bucket.
 fn no_such_key(answer: &Answer) -> bool {
     answer.status == StatusCode::NOT_FOUND && error_of(&answer.body).0 == "NoSuchKey"
@@ -456,7 +496,7 @@ impl Bucket for S3Bucket {
         key: &Key,
         range: Option<Range<u64>>,
     ) -> Result<Option<(Bytes, String)>, BucketError> {
-        let range = match range {
+        let header = match &range {
             None => None,
             Some(range) if range.start < range.end => {
                 Some(format!("bytes={}-{}", range.start, range.end - 1))
@@ -465,7 +505,7 @@ impl Bucket for S3Bucket {
                 return Err(BucketError::Setup(format!("an empty range {range:?}")));
             }
         };
-        let headers: Vec<_> = range.iter().map(|r| (RANGE, r.as_str())).collect();
+        let headers: Vec<_> = header.iter().map(|r| (RANGE, r.as_str())).collect();
         let answer = self
             .send(Method::GET, Some(key.as_str()), &[], &headers, Bytes::new())
             .await?;
@@ -475,6 +515,7 @@ impl Bucket for S3Bucket {
             StatusCode::OK
         };
         if answer.status == expected {
+            check_body(&answer, range.as_ref())?;
             let etag = etag(&answer)?;
             Ok(Some((answer.body, etag)))
         } else if no_such_key(&answer) {
@@ -552,10 +593,13 @@ pub(super) mod tests {
     use hyper::Response;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
+    use prometheus_client::registry::Registry;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
+    use crate::bucket::{BucketMetrics, Client};
 
     /// One answer the fake server gives.
     pub(in crate::bucket) struct Reply {
@@ -628,6 +672,53 @@ pub(super) mod tests {
                     });
                 }
             });
+            Self::at(address, requests, seen, certificate)
+        }
+
+        /// A server that writes exactly the queued bytes, one answer to a
+        /// connection, and closes it: for framing an HTTP library would not
+        /// produce.
+        pub(in crate::bucket) async fn raw(answers: Vec<&'static str>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            tokio::spawn(async move {
+                let mut answers = VecDeque::from(answers);
+                loop {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut tcp = BufReader::new(tcp);
+                    // The whole request is read first: closing with bytes
+                    // unread would reset the connection.
+                    let (mut line, mut body) = (String::new(), 0);
+                    while tcp.read_line(&mut line).await.unwrap() > 0 && !line.ends_with("\r\n\r\n")
+                    {
+                        if let Some(length) = line.lines().last().and_then(|header| {
+                            header
+                                .to_ascii_lowercase()
+                                .strip_prefix("content-length: ")?
+                                .parse()
+                                .ok()
+                        }) {
+                            body = length;
+                        }
+                    }
+                    tcp.read_exact(&mut vec![0; body]).await.unwrap();
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let answer = answers.pop_front().unwrap_or("HTTP/1.1 418 \r\n\r\n");
+                    tcp.write_all(answer.as_bytes()).await.unwrap();
+                    tcp.shutdown().await.unwrap();
+                }
+            });
+            Self::at(address, requests, Arc::default(), None)
+        }
+
+        fn at(
+            address: std::net::SocketAddr,
+            requests: Arc<AtomicUsize>,
+            seen: Arc<Mutex<Vec<String>>>,
+            certificate: Option<String>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("id"), "test-id\n").unwrap();
             std::fs::write(dir.path().join("key"), "test-key\n").unwrap();
@@ -692,7 +783,7 @@ pub(super) mod tests {
         std::fs::write(&ca_file, identity().1).unwrap();
         let error = S3Bucket::new(&config)
             .unwrap()
-            .delete(&Key::new("k"))
+            .delete(&Key::new("k").unwrap())
             .await
             .unwrap_err();
         assert!(
@@ -704,7 +795,7 @@ pub(super) mod tests {
         std::fs::write(&ca_file, fake.certificate.as_ref().unwrap()).unwrap();
         S3Bucket::new(&config)
             .unwrap()
-            .delete(&Key::new("k"))
+            .delete(&Key::new("k").unwrap())
             .await
             .unwrap();
         assert_eq!(fake.requests(), 1);
@@ -713,7 +804,10 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_key_is_addressed_by_path_or_by_host() {
         let fake = FakeS3::start(vec![Reply::status(204)]).await;
-        fake.bucket().delete(&Key::new("a b/c+d")).await.unwrap();
+        fake.bucket()
+            .delete(&Key::new("a b/c+d").unwrap())
+            .await
+            .unwrap();
         let seen = fake.seen.lock().unwrap().clone();
         assert_eq!(
             seen,
@@ -746,17 +840,101 @@ pub(super) mod tests {
         let bucket = fake.bucket();
         let stale = || Condition::IfMatch("\"old\"".to_owned());
 
-        let put = bucket.put(&Key::new("k"), Bytes::new(), stale()).await;
+        let put = bucket
+            .put(&Key::new("k").unwrap(), Bytes::new(), stale())
+            .await;
         assert_eq!(put.unwrap(), Put::PreconditionFailed);
 
-        let put = bucket.put(&Key::new("k"), Bytes::new(), stale()).await;
+        let put = bucket
+            .put(&Key::new("k").unwrap(), Bytes::new(), stale())
+            .await;
         assert!(
             matches!(&put, Err(BucketError::Status { status: 404, code, message })
                 if code == "NoSuchBucket" && message == "no \"bucket\""),
             "{put:?}"
         );
         // A missing bucket is not a missing key.
-        assert!(bucket.get(&Key::new("k"), None).await.is_err());
+        assert!(bucket.get(&Key::new("k").unwrap(), None).await.is_err());
+    }
+
+    /// One GET through a [`Client`] of a server that answers `answer` to each
+    /// attempt, and the requests it took.
+    async fn get_of(
+        answer: &'static str,
+        range: Option<Range<u64>>,
+    ) -> (Result<Option<(Bytes, String)>, BucketError>, usize) {
+        let fake = FakeS3::raw(vec![answer; 3]).await;
+        let metrics = BucketMetrics::register(&mut Registry::default());
+        let client = Client::new(Arc::new(fake.bucket()), metrics);
+        let got = client.get(&Key::new("k").unwrap(), range).await;
+        (got, fake.requests())
+    }
+
+    macro_rules! answer {
+        ($status:literal, $headers:literal, $body:literal) => {
+            concat!(
+                "HTTP/1.1 ",
+                $status,
+                "\r\nETag: \"e\"\r\nConnection: close\r\n",
+                $headers,
+                "\r\n",
+                $body
+            )
+        };
+    }
+
+    #[tokio::test]
+    async fn a_body_whose_end_cannot_be_known_is_refused_and_retried() {
+        let (got, requests) = get_of(answer!("200 OK", "", "01234"), None).await;
+        assert!(got.is_err(), "{got:?}");
+        assert_eq!(requests, 3);
+
+        let chunked = answer!(
+            "200 OK",
+            "Transfer-Encoding: chunked\r\n",
+            "5\r\n01234\r\n0\r\n\r\n"
+        );
+        let (got, requests) = get_of(chunked, None).await;
+        assert_eq!(got.unwrap().unwrap().0, "01234");
+        assert_eq!(requests, 1);
+    }
+
+    #[tokio::test]
+    async fn a_206_is_taken_only_for_the_bytes_asked_for() {
+        for wrong in [
+            // Other bytes.
+            answer!(
+                "206 Partial Content",
+                "Content-Range: bytes 50-54/100\r\nContent-Length: 5\r\n",
+                "56789"
+            ),
+            // Fewer than the object holds.
+            answer!(
+                "206 Partial Content",
+                "Content-Range: bytes 0-2/100\r\nContent-Length: 3\r\n",
+                "012"
+            ),
+            // A body shorter than its own Content-Range.
+            answer!(
+                "206 Partial Content",
+                "Content-Range: bytes 0-4/100\r\nContent-Length: 3\r\n",
+                "012"
+            ),
+            answer!("206 Partial Content", "Content-Length: 5\r\n", "01234"),
+        ] {
+            let (got, requests) = get_of(wrong, Some(0..5)).await;
+            assert!(got.is_err(), "{wrong:?} gave {got:?}");
+            assert_eq!(requests, 3, "{wrong:?}");
+        }
+
+        // The object ends inside the range.
+        let tail = answer!(
+            "206 Partial Content",
+            "Content-Range: bytes 8-9/10\r\nContent-Length: 2\r\n",
+            "89"
+        );
+        let (got, _) = get_of(tail, Some(8..20)).await;
+        assert_eq!(got.unwrap().unwrap().0, "89");
     }
 
     #[test]

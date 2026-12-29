@@ -62,7 +62,7 @@ fn names(page: &ListPage) -> Vec<&str> {
 
 async fn five_operations(client: &Client) {
     let prefix = prefix();
-    let key = |name: &str| Key::new(format!("{prefix}{name}"));
+    let key = |name: &str| Key::new(format!("{prefix}{name}")).unwrap();
 
     // PUT and GET, whole and in ranges. The odd name has to survive the path
     // encoding and the signature.
@@ -215,7 +215,7 @@ async fn conditional_writes_against_the_service() {
     let (s3, client, _dir) = service(&services);
     let client = Arc::new(client);
     let prefix = prefix();
-    let key = Key::new(format!("{prefix}meta/record"));
+    let key = Key::new(format!("{prefix}meta/record")).unwrap();
 
     // If-None-Match: * writes once.
     let first = create(&client, &key, "first").await;
@@ -246,7 +246,7 @@ async fn conditional_writes_against_the_service() {
     // Under a race, too: a server that judges each request alone would pass
     // everything above.
     for round in 0..8 {
-        let key = Key::new(format!("{prefix}race/{round}"));
+        let key = Key::new(format!("{prefix}race/{round}")).unwrap();
         let won = race(&client, &key, &Condition::IfNoneMatch).await;
         let (held, etag) = client.get(&key, None).await.unwrap().unwrap();
         assert_eq!(held, won);

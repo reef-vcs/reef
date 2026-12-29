@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use hyper::body::Bytes;
@@ -15,8 +15,9 @@ use super::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 /// Objects as files in one directory, a key's `/` written `%2F`.
 pub struct FsBucket {
     dir: PathBuf,
-    /// Makes a condition and its write one step.
-    writing: Mutex<()>,
+    /// Held by every operation, so that a condition and its write are one step
+    /// and a read sees a write whole or not at all, as with S3.
+    one_at_a_time: Mutex<()>,
 }
 
 fn file_name(key: &str) -> String {
@@ -40,8 +41,14 @@ impl FsBucket {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            writing: Mutex::new(()),
+            one_at_a_time: Mutex::new(()),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.one_at_a_time
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn read(&self, key: &Key) -> Result<Option<Vec<u8>>, BucketError> {
@@ -56,7 +63,7 @@ impl FsBucket {
 #[async_trait]
 impl Bucket for FsBucket {
     async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
-        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _locked = self.lock();
         let held = self.read(key)?.map(|held| etag(&held));
         let holds = match condition {
             Condition::None => true,
@@ -75,6 +82,7 @@ impl Bucket for FsBucket {
         key: &Key,
         range: Option<Range<u64>>,
     ) -> Result<Option<(Bytes, String)>, BucketError> {
+        let _locked = self.lock();
         let Some(bytes) = self.read(key)? else {
             return Ok(None);
         };
@@ -96,10 +104,12 @@ impl Bucket for FsBucket {
     }
 
     async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        let _locked = self.lock();
         Ok(self.read(key)?.map(|bytes| bytes.len() as u64))
     }
 
     async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        let _locked = self.lock();
         match std::fs::remove_file(self.dir.join(file_name(key.as_str()))) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(&error)),
             _ => Ok(()),
@@ -107,6 +117,7 @@ impl Bucket for FsBucket {
     }
 
     async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        let _locked = self.lock();
         let mut keys = BTreeSet::new();
         for entry in std::fs::read_dir(&self.dir).map_err(|e| failed(&e))? {
             let entry = entry.map_err(|e| failed(&e))?;
@@ -153,5 +164,50 @@ impl Bucket for FsBucket {
             last = Some(item);
         }
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_or_a_listing_sees_a_write_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Arc::new(FsBucket::new(dir.path()));
+        let key = Key::new("meta/owner").unwrap();
+        let writer = tokio::spawn({
+            let (bucket, key) = (bucket.clone(), key.clone());
+            async move {
+                let body = Bytes::from(vec![b'x'; 300]);
+                for _ in 0..3000 {
+                    for _ in 0..2 {
+                        let put = bucket.put(&key, body.clone(), Condition::None);
+                        put.await.unwrap();
+                    }
+                    bucket.delete(&key).await.unwrap();
+                }
+            }
+        });
+        let everything = List {
+            prefix: "",
+            delimiter: None,
+            start_after: None,
+            max_keys: 10,
+            continuation: None,
+        };
+
+        while !writer.is_finished() {
+            if let Some((body, _)) = bucket.get(&key, None).await.unwrap() {
+                assert_eq!(body.len(), 300, "a GET saw part of a write");
+            }
+            if let Some(length) = bucket.head(&key).await.unwrap() {
+                assert_eq!(length, 300, "a HEAD saw part of a write");
+            }
+            bucket.list(&everything).await.unwrap();
+        }
+        writer.await.unwrap();
     }
 }

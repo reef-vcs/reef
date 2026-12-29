@@ -1,7 +1,7 @@
 //! `config.toml` (ADR 0129 decision 15). Every section refuses keys it does
 //! not know, and secrets are only ever paths to files.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr as _;
 
@@ -10,6 +10,8 @@ use hyper::http::uri::{Authority, Scheme};
 use reef_error::{Classify, ErrorKind};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::config::Host;
+
+use crate::bucket::is_rewritable;
 
 /// Every key `config.toml` accepts, by section. A test keeps this in step
 /// with [`Config`].
@@ -132,8 +134,13 @@ impl Default for OpsConfig {
 #[non_exhaustive]
 pub enum ConfigError {
     /// The file is not TOML, or names a key the store does not know.
-    #[error("the configuration does not parse: {0}")]
-    Parse(#[from] toml::de::Error),
+    #[error("the configuration does not parse at line {line}: {problem}")]
+    Parse {
+        /// The line at fault, from 1.
+        line: usize,
+        /// What is wrong there, without the input.
+        problem: String,
+    },
     /// A value cannot be used.
     #[error("{key}: {problem}")]
     Invalid {
@@ -157,6 +164,45 @@ fn invalid(key: &'static str, problem: impl Into<String>) -> ConfigError {
     }
 }
 
+/// `error` without the input: the parser's own rendering repeats the line at
+/// fault and serde's message repeats a refused value, and either may be a
+/// secret put here by mistake.
+fn parse_error(text: &str, error: &toml::de::Error) -> ConfigError {
+    let at = error.span().map_or(0, |span| span.start);
+    let before = text.get(..at).unwrap_or_default();
+    let line = before.matches('\n').count() + 1;
+    let message = error.message();
+    let mut problem = match message.rsplit_once(", expected ") {
+        // An unknown field's message repeats only the key's name.
+        Some((_, expected)) if !message.starts_with("unknown field ") => {
+            format!("expected {expected}")
+        }
+        _ => message.to_owned(),
+    };
+    // In a file that is TOML, the line at fault starts with its key. In one
+    // that is not, it may be the inside of a string.
+    if toml::from_str::<toml::Table>(text).is_ok() {
+        let start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        let at_fault = text.get(start..).and_then(|rest| rest.lines().next());
+        if let Some((key, _)) = at_fault.and_then(|line| line.split_once('=')) {
+            problem = format!("`{}`: {problem}", key.trim());
+        }
+    }
+    ConfigError::Parse { line, problem }
+}
+
+/// S3's rules for a bucket's name, which also keep it from being read as more
+/// than one path segment or one part of a host.
+fn is_bucket_name(name: &str) -> bool {
+    let inner = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (3..=63).contains(&name.len())
+        && name.chars().all(|c| inner(c) || c == '.' || c == '-')
+        && name.starts_with(inner)
+        && name.ends_with(inner)
+        && !name.contains("..")
+        && name.parse::<Ipv4Addr>().is_err()
+}
+
 /// Whether traffic to `host` stays on this machine. A name other than
 /// `localhost` may resolve anywhere, so it does not count.
 fn is_loopback_host(host: &str) -> bool {
@@ -171,7 +217,7 @@ fn is_loopback_host(host: &str) -> bool {
 impl Config {
     /// Reads a file's text. [`Config::validate`] then judges the values.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        Ok(toml::from_str(text)?)
+        toml::from_str(text).map_err(|error| parse_error(text, &error))
     }
 
     /// Refuses values the store cannot serve safely.
@@ -225,11 +271,13 @@ impl DatabaseConfig {
     }
 }
 
-/// `bucket.endpoint`, parsed: the one reading both the validation and the
+/// Where the client connects: the one reading both the validation and the
 /// client use.
 #[derive(Debug)]
 pub(crate) struct Endpoint {
     pub(crate) scheme: Scheme,
+    /// The host and port dialled and sent as `Host`: `bucket.endpoint`'s, with
+    /// the bucket's name before them when `path_style` is false.
     pub(crate) authority: Authority,
 }
 
@@ -259,27 +307,32 @@ impl BucketConfig {
                 "needs the form https://host[:port], with no user, path or query",
             ));
         }
+        // Before the host, which may hold the name.
+        if !is_bucket_name(&self.name) {
+            return Err(invalid(
+                "bucket.name",
+                "is 3 to 63 of a-z, 0-9, `.` and `-`, begins and ends with a letter or digit, \
+                 has no `..`, and is not an IP address",
+            ));
+        }
+        let authority = if self.path_style {
+            authority.clone()
+        } else {
+            Authority::from_str(&format!("{}.{authority}", self.name))
+                .map_err(|error| invalid("bucket.path_style", error.to_string()))?
+        };
         let endpoint = Endpoint {
             scheme: scheme.clone(),
-            authority: authority.clone(),
+            authority,
         };
         if endpoint.plaintext_off_host() && !self.plaintext_ok {
             return Err(invalid(
                 "bucket.endpoint",
-                "http:// to another host needs bucket.plaintext_ok = true",
+                "http:// to another host needs bucket.plaintext_ok = true; with path_style = \
+                 false the host is the bucket's name followed by the endpoint's",
             ));
         }
-        if self.name.is_empty() || self.name.contains('/') {
-            return Err(invalid("bucket.name", "is one non-empty path segment"));
-        }
-        // A server or proxy may rewrite these in a path, which would change
-        // the key and break the signature.
-        if self.prefix.starts_with('/')
-            || self
-                .prefix
-                .split('/')
-                .any(|part| part == "." || part == "..")
-        {
+        if is_rewritable(&self.prefix) {
             return Err(invalid(
                 "bucket.prefix",
                 "starts with no `/` and has no `.` or `..` segment",
@@ -363,7 +416,7 @@ mod tests {
             "[databse]\nurl = \"x\"",
         ] {
             assert!(
-                matches!(Config::parse(text), Err(ConfigError::Parse(_))),
+                matches!(Config::parse(text), Err(ConfigError::Parse { .. })),
                 "{text}"
             );
         }
@@ -443,6 +496,69 @@ mod tests {
         ] {
             config.bucket.endpoint = endpoint.to_owned();
             assert_eq!(refused(&config), "bucket.endpoint", "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn a_virtual_hosted_http_bucket_needs_plaintext_ok() {
+        let mut config = valid();
+        config.bucket.path_style = false;
+        for endpoint in ["http://127.0.0.1:7070", "http://localhost:7070"] {
+            config.bucket.endpoint = endpoint.to_owned();
+            assert_eq!(refused(&config), "bucket.endpoint", "{endpoint}");
+            config.bucket.plaintext_ok = true;
+            config.validate().unwrap();
+            config.bucket.plaintext_ok = false;
+        }
+    }
+
+    #[test]
+    fn a_bucket_name_s3_would_not_accept_is_refused() {
+        let mut config = valid();
+        let longest = "a".repeat(63);
+        for name in ["abc", "reef-store.example-1", longest.as_str()] {
+            config.bucket.name = name.to_owned();
+            config.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let too_long = "a".repeat(64);
+        for name in [
+            "evil.example:80?x=",
+            "ab",
+            too_long.as_str(),
+            "Reef",
+            "a_b",
+            "-reef",
+            "reef-",
+            ".reef",
+            "a..b",
+            "10.0.0.1",
+        ] {
+            config.bucket.name = name.to_owned();
+            assert_eq!(refused(&config), "bucket.name", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_parse_error_names_the_line_and_the_key_without_the_input() {
+        for (text, key) in [
+            (
+                "[bucket]\nsecret_access_key = \"hunter2\"",
+                "secret_access_key",
+            ),
+            ("[bucket]\nplaintext_ok = \"hunter2\"", "plaintext_ok"),
+            ("[database]\ntls = \"hunter2\"", "tls"),
+            ("[ops]\naddress = \"hunter2\"", "address"),
+            ("[bucket]\nname = \"a\" hunter2", ""),
+            ("[bucket]\nhunter2", ""),
+            ("[bucket]\nname = \"\"\"\nhunter2= \\q\"\"\"", ""),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            for rendered in [error.to_string(), format!("{error:?}")] {
+                assert!(!rendered.contains("hunter2"), "{rendered}");
+            }
+            let shown = error.to_string();
+            assert!(shown.contains("line "), "{shown}");
+            assert!(shown.contains(key), "{shown} should name {key}");
         }
     }
 

@@ -133,9 +133,11 @@ impl Client {
         }
     }
 
-    /// [`Bucket::put`]. After a retry, [`Put::PreconditionFailed`] may be the
-    /// answer to this call's own earlier attempt: a writer that must know
-    /// uses [`Client::put_own`].
+    /// [`Bucket::put`]. An error leaves the write unknown: after a timeout, a
+    /// lost connection or a 5xx it may have been applied, or may yet be. And
+    /// after a retry, [`Put::PreconditionFailed`] may be the answer to this
+    /// call's own earlier attempt. A writer that must know uses
+    /// [`Client::put_own`].
     pub async fn put(
         &self,
         key: &Key,
@@ -156,9 +158,12 @@ impl Client {
     }
 
     /// A conditional PUT by a writer that can tell its own object from
-    /// another's, which an `ETag` alone cannot: a refusal is followed by a GET,
-    /// and `is_mine` judges the body found there. So a write that landed and
-    /// whose answer was lost counts as written.
+    /// another's, which an `ETag` alone cannot. A refusal or an error is
+    /// followed by a GET, and `is_mine` judges the body found there, so a write
+    /// that landed and whose answer was lost counts as written.
+    ///
+    /// An error is returned when that GET cannot settle what happened, and then
+    /// the write may have been applied, or may yet be.
     pub async fn put_own(
         &self,
         key: &Key,
@@ -168,16 +173,29 @@ impl Client {
     ) -> Result<Owned, BucketError> {
         // A key deleted between the refusal and the GET is written again.
         for _ in 0..PUT_OWN_ROUNDS {
-            let put = self.put(key, bytes.clone(), condition.clone()).await?;
-            if let Put::Created { etag } = put {
-                return Ok(Owned::Landed { etag });
-            }
-            if let Some((body, etag)) = self.get(key, None).await? {
-                return Ok(if is_mine(&body) {
-                    Owned::Landed { etag }
-                } else {
-                    Owned::Lost { body, etag }
-                });
+            match self.put(key, bytes.clone(), condition.clone()).await {
+                Ok(Put::Created { etag }) => return Ok(Owned::Landed { etag }),
+                Ok(Put::PreconditionFailed) => {
+                    if let Some((body, etag)) = self.get(key, None).await? {
+                        return Ok(if is_mine(&body) {
+                            Owned::Landed { etag }
+                        } else {
+                            Owned::Lost { body, etag }
+                        });
+                    }
+                }
+                // Whatever the last attempt answered, an earlier one may have
+                // landed. With nothing there, the object to be replaced still
+                // there, or no answer, the write may yet land.
+                Err(error) => {
+                    return match self.get(key, None).await {
+                        Ok(Some((body, etag))) if is_mine(&body) => Ok(Owned::Landed { etag }),
+                        Ok(Some((body, etag))) if condition.rules_out(&etag) => {
+                            Ok(Owned::Lost { body, etag })
+                        }
+                        _ => Err(error),
+                    };
+                }
             }
         }
         Err(BucketError::Vanished)
@@ -350,7 +368,8 @@ fn probe_key(prefix: &str) -> Result<Key, BucketError> {
     ring::rand::SystemRandom::new()
         .fill(&mut random)
         .map_err(|_| BucketError::Setup("the system's random source failed".to_owned()))?;
-    Ok(Key::new(format!("{prefix}meta/probe/{}", hex(&random))))
+    Key::new(format!("{prefix}meta/probe/{}", hex(&random)))
+        .ok_or_else(|| BucketError::Setup(format!("no key can start with {prefix:?}")))
 }
 
 #[cfg(test)]
@@ -406,7 +425,7 @@ mod tests {
         );
 
         let put = client
-            .put(&Key::new("k"), body("x"), Condition::IfNoneMatch)
+            .put(&Key::new("k").unwrap(), body("x"), Condition::IfNoneMatch)
             .await
             .unwrap();
 
@@ -431,7 +450,7 @@ mod tests {
             BucketMetrics::register(&mut registry),
         );
 
-        let error = client.head(&Key::new("k")).await.unwrap_err();
+        let error = client.head(&Key::new("k").unwrap()).await.unwrap_err();
 
         assert!(
             matches!(error, BucketError::Status { status: 503, .. }),
@@ -449,7 +468,7 @@ mod tests {
             BucketMetrics::register(&mut registry),
         );
 
-        let error = client.delete(&Key::new("k")).await.unwrap_err();
+        let error = client.delete(&Key::new("k").unwrap()).await.unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         assert_eq!(fake.requests(), 1);
@@ -462,7 +481,7 @@ mod tests {
             .fail(KeyMatch::Any, FailPoint::Stall(Duration::from_secs(60)));
         let started = Instant::now();
 
-        rig.client.head(&Key::new("k")).await.unwrap();
+        rig.client.head(&Key::new("k").unwrap()).await.unwrap();
 
         assert_eq!(started.elapsed(), TIMEOUT + BACKOFF[0]);
         assert_eq!(attempts(&rig.registry, "head", "timeout"), 1);
@@ -513,7 +532,7 @@ mod tests {
         let mut calls = tokio::task::JoinSet::new();
         for _ in 0..100 {
             let client = client.clone();
-            calls.spawn(async move { client.head(&Key::new("k")).await.unwrap() });
+            calls.spawn(async move { client.head(&Key::new("k").unwrap()).await.unwrap() });
         }
         calls.join_all().await;
 
@@ -523,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn a_put_whose_answer_was_lost_is_recognized_as_its_own() {
         let rig = rig();
-        let key = Key::new("meta/owner");
+        let key = Key::new("meta/owner").unwrap();
         rig.faults.fail(KeyMatch::Meta, FailPoint::PutAfter);
 
         let owned = rig
@@ -540,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn another_writers_object_is_a_loss() {
         let rig = rig();
-        let key = Key::new("k");
+        let key = Key::new("k").unwrap();
         rig.client
             .put(&key, body("theirs"), Condition::None)
             .await
@@ -565,12 +584,170 @@ mod tests {
 
         let error = rig
             .client
-            .put_own(&Key::new("k"), body("mine"), stale, |_| true)
+            .put_own(&Key::new("k").unwrap(), body("mine"), stale, |_| true)
             .await
             .unwrap_err();
 
         assert!(matches!(error, BucketError::Vanished), "{error:?}");
         assert_eq!(attempts(&rig.registry, "put", "precondition_failed"), 3);
+    }
+
+    /// An [`FsBucket`] whose PUTs end in `error`, after the write when
+    /// `lands`.
+    struct Unanswered {
+        inner: FsBucket,
+        lands: bool,
+        reads: bool,
+        error: fn() -> BucketError,
+    }
+
+    #[async_trait::async_trait]
+    impl Bucket for Unanswered {
+        async fn put(
+            &self,
+            key: &Key,
+            bytes: Bytes,
+            condition: Condition,
+        ) -> Result<Put, BucketError> {
+            if self.lands {
+                self.inner.put(key, bytes, condition).await?;
+            }
+            Err((self.error)())
+        }
+        async fn get(
+            &self,
+            key: &Key,
+            range: Option<Range<u64>>,
+        ) -> Result<Option<(Bytes, String)>, BucketError> {
+            if self.reads {
+                self.inner.get(key, range).await
+            } else {
+                Err(BucketError::Transport("the read failed too".to_owned()))
+            }
+        }
+        async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+            self.inner.head(key).await
+        }
+        async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+            self.inner.delete(key).await
+        }
+        async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+            self.inner.list(request).await
+        }
+    }
+
+    fn status(status: u16) -> BucketError {
+        BucketError::Status {
+            status,
+            code: String::new(),
+            message: String::new(),
+        }
+    }
+
+    /// Ways a write can end that do not say whether it was applied.
+    const UNKNOWN: [fn() -> BucketError; 5] = [
+        || BucketError::Timeout(TIMEOUT),
+        || status(502),
+        || status(503),
+        || BucketError::Malformed("no ETag".to_owned()),
+        || BucketError::Conflict,
+    ];
+
+    /// `put_own` of `mine` over a key that holds `held`, and the condition on
+    /// the object held, through an [`Unanswered`] bucket.
+    async fn put_over(
+        held: Option<&'static str>,
+        replace: bool,
+        lands: bool,
+        reads: bool,
+        error: fn() -> BucketError,
+    ) -> Result<Owned, BucketError> {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = FsBucket::new(dir.path());
+        let key = Key::new("meta/owner").unwrap();
+        let mut condition = Condition::IfNoneMatch;
+        if let Some(held) = held {
+            let put = inner.put(&key, body(held), Condition::None).await.unwrap();
+            if let (true, Put::Created { etag }) = (replace, put) {
+                condition = Condition::IfMatch(etag);
+            }
+        }
+        let bucket = Arc::new(Unanswered {
+            inner,
+            lands,
+            reads,
+            error,
+        });
+        let metrics = BucketMetrics::register(&mut Registry::default());
+        Client::new(bucket, metrics)
+            .put_own(&key, body("mine"), condition, |b| b == b"mine")
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_ends_unknown_is_read_back() {
+        for error in UNKNOWN {
+            let ending = error().to_string();
+            for (held, replace) in [(None, false), (Some("old"), true)] {
+                let owned = put_over(held, replace, true, true, error).await;
+                assert!(
+                    matches!(owned, Ok(Owned::Landed { .. })),
+                    "{ending}, over {held:?}: {owned:?}"
+                );
+            }
+            // Another writer's object, which this write can no longer replace.
+            let owned = put_over(Some("theirs"), false, false, true, error).await;
+            assert!(
+                matches!(&owned, Ok(Owned::Lost { body, .. }) if body == "theirs"),
+                "{ending}: {owned:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_back_that_settles_nothing_returns_the_first_error() {
+        for error in UNKNOWN {
+            let first = error().to_string();
+            for (held, replace, reads) in [
+                // Nothing there, and the write may still be on its way.
+                (None, false, true),
+                // The object to be replaced is still there, likewise.
+                (Some("old"), true, true),
+                (None, false, false),
+            ] {
+                let owned = put_over(held, replace, false, reads, error).await;
+                assert_eq!(owned.unwrap_err().to_string(), first, "over {held:?}");
+            }
+        }
+        // A refusal of the write is read back too, and returned when the key
+        // shows nothing of it.
+        let owned = put_over(None, false, false, true, || status(403)).await;
+        assert_eq!(owned.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn a_write_answered_without_an_etag_is_read_back() {
+        let fake = FakeS3::raw(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmine",
+        ])
+        .await;
+        let metrics = BucketMetrics::register(&mut Registry::default());
+        let client = Client::new(Arc::new(fake.bucket()), metrics);
+
+        let owned = client
+            .put_own(
+                &Key::new("k").unwrap(),
+                body("mine"),
+                Condition::IfNoneMatch,
+                |b| b == b"mine",
+            )
+            .await;
+
+        assert!(
+            matches!(&owned, Ok(Owned::Landed { etag }) if etag == "\"e\""),
+            "{owned:?}"
+        );
     }
 
     async fn probe_keys(client: &Client) -> usize {
