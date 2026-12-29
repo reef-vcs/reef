@@ -209,6 +209,16 @@ jobs:
       - name: Rust toolchain (self-hosted)
         if: runner.environment == 'self-hosted'
         run: rustup toolchain install && rustc --version
+      # nextest and libtest run one test per core. The daemon's tests wait on the file system, where
+      # create, rename and unlink on one APFS volume peak at 4 to 6 processes, so on a many-core
+      # Mac more at once only makes each test longer, until those with time bounds fail. 4 keeps
+      # the slowest near half what it takes at 6, for about 5% more wall time. Hosted runners have
+      # few cores and keep the default.
+      - name: Cap test threads (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "NEXTEST_TEST_THREADS=4" >>"$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=4" >>"$GITHUB_ENV"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9
