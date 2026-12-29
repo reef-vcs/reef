@@ -58,8 +58,9 @@
 //!    same ages after a restore. Objects written meanwhile are harmless
 //!    extras: jj writes objects before the operations naming them.
 //! 5. The heads read at step 3 into `repo/` and `heads.json`. After every
-//!    repository, the manifest again with `complete: true`, and
-//!    `meta.last_backup_at = now`, which R1.17's GC reads. A partial backup
+//!    repository, every file and directory of the backup is synced, then
+//!    the manifest again with `complete: true` and synced too (`seal`),
+//!    and `meta.last_backup_at = now`, which R1.17's GC reads. A partial backup
 //!    sets it too, since it only widens what GC keeps.
 
 use std::collections::BTreeSet;
@@ -67,6 +68,7 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -243,6 +245,79 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> BackupError + use<> {
     move |source| BackupError::Io { path, source }
 }
 
+/// Marks the manifest complete and writes it once everything in `dest` is on
+/// disk, returning once the manifest is too, so a power loss after a backup
+/// reported success takes none of it.
+async fn seal(mut manifest: Manifest, dest: &Path) -> Result<Manifest, BackupError> {
+    let dest = dest.to_owned();
+    tokio::task::spawn_blocking(move || {
+        sync_tree(&dest)?;
+        manifest.complete = true;
+        write_manifest(&manifest, &dest)?;
+        fsync(&dest.join(MANIFEST_FILE))?;
+        fsync(&dest)?;
+        flush_drive(&dest)?;
+        Ok(manifest)
+    })
+    .await?
+}
+
+/// Syncs every file and directory under `dest`, and `dest`'s name in its
+/// parent. Each gets a plain `fsync` and one [`flush_drive`] covers them all:
+/// on macOS flushing the drive for each file takes milliseconds apiece.
+fn sync_tree(dest: &Path) -> Result<(), BackupError> {
+    let dest = fs::canonicalize(dest).map_err(io_at(dest))?;
+    for entry in walkdir::WalkDir::new(&dest) {
+        let entry = entry.map_err(|error| BackupError::Io {
+            path: dest.clone(),
+            source: error.into(),
+        })?;
+        // A symlink is only its name, which its directory's sync covers.
+        if !entry.file_type().is_symlink() {
+            fsync(entry.path())?;
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fsync(parent)?;
+    }
+    flush_drive(&dest)
+}
+
+/// `fsync(2)` on the file or directory at `path`. On macOS this hands it to
+/// the drive without flushing the drive's cache, which
+/// [`fs::File::sync_all`] also does there.
+fn fsync(path: &Path) -> Result<(), BackupError> {
+    let file = fs::File::open(path).map_err(io_at(path))?;
+    #[allow(
+        unsafe_code,
+        reason = "fsync(2) on a descriptor borrowed from an open file"
+    )]
+    // SAFETY: the descriptor is open for the whole call.
+    let result = unsafe { libc::fsync(file.as_raw_fd()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io_at(path)(io::Error::last_os_error()))
+    }
+}
+
+/// Flushes the drive's cache through the directory at `path`. A filesystem
+/// that cannot, a network share for one, has only the `fsync`s already done.
+fn flush_drive(path: &Path) -> Result<(), BackupError> {
+    match fs::File::open(path).and_then(|file| file.sync_all()) {
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
+            ) =>
+        {
+            tracing::warn!(path = %path.display(), %error, "the drive cannot be flushed");
+            Ok(())
+        }
+        result => result.map_err(io_at(path)),
+    }
+}
+
 /// Why one repository's copy stopped. A [`BackupError`] is the backup's own
 /// unless it is built with [`unreadable`].
 enum Failure {
@@ -393,8 +468,7 @@ pub async fn run(
         tokio::task::spawn_blocking(move || repo_heads.write(&dir)).await??;
         report(BackupStep::Heads, Some(id), 0, 0);
     }
-    manifest.complete = true;
-    write_manifest(&manifest, dest)?;
+    let manifest = seal(manifest, dest).await?;
     let finished = Timestamp::now();
     state
         .db
@@ -467,11 +541,21 @@ pub fn prepare_dest(state: &AppState, dest: &Path) -> Result<(), BackupError> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             use std::os::unix::fs::DirBuilderExt as _;
+            let existing = dest.ancestors().find(|ancestor| ancestor.exists());
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dest)
-                .map_err(io_at(dest))
+                .map_err(io_at(dest))?;
+            // Each new directory's name is in its parent. `seal` flushes the
+            // drive.
+            for parent in dest.ancestors().skip(1) {
+                fsync(parent)?;
+                if Some(parent) == existing {
+                    break;
+                }
+            }
+            Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
             Err(BackupError::DestNotEmpty(dest.to_owned()))
@@ -1097,6 +1181,30 @@ mod tests {
             failed,
             Err(Failure::Repository(why)) if why.contains("op_store")
         ));
+    }
+
+    /// Only the walk is tested: what a sync does shows after a power loss.
+    #[test]
+    fn syncing_takes_read_only_files_and_dangling_links() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("backup");
+        fs::create_dir_all(dest.join("objects/ab")).unwrap();
+        let object = dest.join("objects/ab/cd");
+        fs::write(&object, "object").unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink("nowhere", dest.join("objects/link")).unwrap();
+        sync_tree(&dest).unwrap();
+
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root opens it anyway.
+        if fs::File::open(&object).is_err() {
+            let error = sync_tree(&dest).unwrap_err();
+            assert!(
+                matches!(&error, BackupError::Io { path, .. } if path.ends_with("ab/cd")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

@@ -1332,7 +1332,8 @@ async fn a_backup_without_a_missing_list_restores() {
     for backend in TestBackend::ALL {
         backend.announce();
         let (daemon, _repo) = fixture_on(backend).await;
-        let dest = daemon.tmp.path().join("backup");
+        // Parents the backup creates, which it syncs (#743).
+        let dest = daemon.tmp.path().join("new/parents/backup");
         backup(&daemon, &dest, "").await;
         let mut manifest = manifest_json(&dest);
         manifest.as_object_mut().unwrap().remove("missing");

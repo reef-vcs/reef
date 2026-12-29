@@ -1,5 +1,6 @@
 //! Backups of the local cache: the index with SQLite's backup API, then each listed pack up to
-//! the copied index's length (ADR 0128 decision 11).
+//! the copied index's length (ADR 0128 decision 11). Every file and the directories naming them
+//! are synced before the backup is reported, so a power loss cannot take part of it.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -22,7 +23,9 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
     std::fs::create_dir_all(dest.join("packs"))?;
     let format = cache.dir.join("format");
     if format.exists() {
-        std::fs::copy(&format, dest.join("format"))?;
+        let copy = dest.join("format");
+        std::fs::copy(&format, &copy)?;
+        std::fs::File::open(&copy)?.sync_all()?;
     }
     let dest_index = dest.join("index.sqlite3");
     {
@@ -86,5 +89,7 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
         packs = packs.saturating_add(1);
         bytes = bytes.saturating_add(copied);
     }
+    crate::cache::sync_dir(&dest.join("packs"))?;
+    crate::cache::sync_dir(dest)?;
     Ok(BackupStats { packs, bytes })
 }
