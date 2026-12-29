@@ -21,7 +21,6 @@ use common::{GIT_ONLY, TestBackend};
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use jj_lib::config::{ConfigLayer, ConfigSource};
-use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::lock::FileLock;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_walk::{reparent_range, walk_ancestors};
@@ -30,7 +29,6 @@ use jj_lib::repo::Repo as _;
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace::Workspace;
 use reef_lib::jj::files::{Edit, EditAction};
-use reef_lib::jj::op_store_dir;
 use reef_lib::jj::oplog::{OpKind, OpMeta};
 use reef_lib::jj::settings::{
     Fsmonitor, Identity, SettingsSpec, user_settings, user_settings_from_spec,
@@ -40,6 +38,7 @@ use reef_lib::jj::{
     AbandonBlocked, CHECKOUT_LOCK_WAIT, CheckoutMove, CheckoutOutcome, CommitIdHex, GcError,
     OperationIdHex, Repo,
 };
+use reef_lib::jj::{default_index_store, op_store_dir};
 use tempfile::TempDir;
 
 const DAY: Duration = Duration::from_hours(24);
@@ -215,9 +214,7 @@ async fn strand_like_0_1(repo: &mut Repo, keep_newer: SystemTime) {
         .unwrap();
     let heads = loader.op_heads_store().get_op_heads().await.unwrap();
     loader.op_store().gc(&heads, keep_newer).await.unwrap();
-    repo.head()
-        .index_store()
-        .downcast_ref::<DefaultIndexStore>()
+    default_index_store(&**repo.head().index_store())
         .unwrap()
         .reinit()
         .unwrap();

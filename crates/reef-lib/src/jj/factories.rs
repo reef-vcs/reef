@@ -1,7 +1,7 @@
 //! jj-lib store factories with the `reef` backend (ADR 0128 decisions 6, 12 and 13).
 //!
-//! The index and working copy stay jj's, and so do the operation store and operation heads
-//! store, each in another directory (`fence`); only the object backend is new. A store
+//! The working copy stays jj's, and so do the index, workspace, operation and operation heads
+//! stores, each in another directory (`fence`); only the object backend is new. A store
 //! remote is resolved from `.jj/repo/store/reef/remote.toml` through a [`SourceResolver`].
 
 use std::io;
@@ -15,7 +15,7 @@ use jj_lib::simple_backend::SimpleBackend;
 use reef_pack::ObjectSource;
 use serde::{Deserialize, Serialize};
 
-use super::fence::{ReefOpHeadsStore, ReefOpStore};
+use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
 use super::reef_backend::ReefBackend;
 
 /// A repository's store remote, as `.jj/repo/store/reef/remote.toml` records it
@@ -68,9 +68,10 @@ impl BackendKind {
     }
 }
 
-/// jj-lib's default store factories plus the `reef` backend and its operation and op heads
-/// stores. The backend's factory reads `remote.toml` under the store directory and resolves
-/// the source through `sources`; a repository without `remote.toml` resolves to no remote.
+/// jj-lib's default store factories plus the `reef` backend and the stores that keep a Reef
+/// repository's other files in directories of their own. The backend's factory reads
+/// `remote.toml` under the store directory and resolves the source through `sources`; a
+/// repository without `remote.toml` resolves to no remote.
 pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
     let mut factories = default_backend_factories();
     // Reef repositories use git or reef; jj's Simple backend would otherwise
@@ -93,6 +94,14 @@ pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
     factories.add_op_heads_store(
         ReefOpHeadsStore::NAME,
         Box::new(|_settings, store_path| Ok(Box::new(ReefOpHeadsStore::load(store_path)))),
+    );
+    factories.add_index_store(
+        ReefIndexStore::NAME,
+        Box::new(|_settings, store_path| Ok(Box::new(ReefIndexStore::load(store_path)))),
+    );
+    factories.add_workspace_store(
+        ReefWorkspaceStore::NAME,
+        Box::new(|_settings, store_path| Ok(Box::new(ReefWorkspaceStore::load(store_path)?))),
     );
     factories.add_backend(
         ReefBackend::NAME,

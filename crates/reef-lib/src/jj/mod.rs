@@ -51,7 +51,7 @@ pub mod undo;
 pub mod workspace;
 
 pub use factories::{BackendKind, NoSources, RemoteConfig, SourceResolver, store_factories};
-pub use fence::{op_heads_dir, op_store_dir};
+pub use fence::{default_index_store, index_dir, op_heads_dir, op_store_dir};
 pub use gc::{
     AbandonBlocked, CHECKOUT_LOCK_WAIT, CheckoutMove, CheckoutOutcome, GcError, GcOutcome,
     WorkingCopyCheckError,

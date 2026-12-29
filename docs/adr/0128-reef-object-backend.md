@@ -290,3 +290,11 @@ Each table in decision 8 promises something different.
 - **`git_claims`: a hint about what to check.** It says nothing about whether the object is here: the tree claim read from a commit's `git_origin` may name a tree a lazy fetch has not brought. Nothing may conclude from a claim that an object was saved or converted, and a migration never resumes from one. So decision 14 step 1 no longer memoizes a tree in `git_claims`, and steps 1 to 5 no longer read it: what the migrator keeps about a tree whose git id its encoding cannot reproduce goes in a record of its own, which R4.03 PR 9 adds.
 
 Recovery and `reef fsck --rebuild-index` also sync a pack before they commit rows for what they read from it, since the writer that died may not have.
+
+## Amendment, 2026-12-29 (R4.03): Reef's index and workspace map have their own directories
+
+A Reef-backend repository keeps jj's commit index in `.jj/repo/index/reef/` and jj's map from workspace names to directories in `.jj/repo/workspace_store/reef/`. `index/type` holds `reef_index_store` and `workspace_store/type` holds `reef_workspace_store`: jj's `DefaultIndexStore` and `SimpleWorkspaceStore` in other directories under other names, which `store_factories` adds. This replaces the previous amendment on the two stores it left at jj's paths. A process that loaded the git store before the swap could write git's index link for the root operation, which both repositories share, into the new index, and the Reef repository then did not open. It could also replace the new workspace map with its copy of git's. Its writes now fail, or go to files a Reef repository does not read, and so does the empty map a `jj` command writes when it loads the store between the swap's two renames.
+
+jj records a workspace's directory relative to the parent of the store's directory, so a Reef map holds paths relative to `.jj/repo/workspace_store`, not `.jj/repo`. Migration therefore writes the new map through the store and does not copy git's. A workspace added to the git repository after that write is not in the new map, so the swap writes the map again while it holds `workspace_store/index.lock` (#742 item 6).
+
+A Reef-backend repository made before this amendment has `default` and `simple_workspace_store`, in jj's directories. It is opened, collected, backed up and restored as it is.

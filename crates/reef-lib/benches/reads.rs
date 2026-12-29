@@ -16,11 +16,10 @@ use std::ops::ControlFlow;
 use std::time::Instant;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use jj_lib::default_index::DefaultIndexStore;
 use reef_lib::jj::diff::{self, DiffBase, DiffFormat, DiffOptions};
 use reef_lib::jj::log::{self, Describer};
 use reef_lib::jj::revset::{self, RevsetScope};
-use reef_lib::jj::{CommitIdHex, Repo, effects, oplog};
+use reef_lib::jj::{CommitIdHex, Repo, default_index_store, effects, oplog};
 use reef_testing::synth::MutateOps;
 
 /// The page sizes the daemon uses by default.
@@ -254,7 +253,7 @@ fn read_benches(c: &mut Criterion) {
     // it builds and saves a full index for that operation, timed once and
     // reported. And a lookup by time back to 1,000 operations ago.
     let store = repo.readonly().index_store().clone();
-    if let Some(store) = store.downcast_ref::<DefaultIndexStore>() {
+    if let Some(store) = default_index_store(&*store) {
         store.reinit().expect("reinit the index");
     }
     rt.block_on(repo.reload_at_head())

@@ -38,7 +38,7 @@ use reef_daemon::maintenance::restore::{RestoreError, RestoreOptions, RestoreRep
 use reef_daemon::model::{RepoId, Timestamp};
 use reef_daemon::testing::unmount_under;
 use reef_lib::error::{Classify as _, ErrorKind};
-use reef_lib::jj::{CommitIdHex, Repo, RepoPath, op_store_dir};
+use reef_lib::jj::{CommitIdHex, Repo, RepoPath, index_dir, op_store_dir};
 use reef_testing::synth::Preset;
 
 const OWNER: &str = "tester@host";
@@ -441,7 +441,7 @@ async fn manifest_is_consistent() {
         }
         assert!(copy.join("index/type").is_file());
         assert_eq!(
-            std::fs::read_dir(copy.join("index/segments"))
+            std::fs::read_dir(copy.join(index_dir(&copy).unwrap()).join("segments"))
                 .unwrap()
                 .count(),
             0,
