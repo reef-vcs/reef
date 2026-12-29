@@ -77,6 +77,11 @@ pub const BUDGET_SPAN: std::ops::RangeInclusive<std::time::Duration> =
 /// is judged.
 pub const POLICY_FILES: [&str; 2] = [crate::POLICY_PATH, "reef-checks.toml"];
 
+/// Why `[[require]]`, `[targets]` and `[[transfer]]` refuse
+/// [`crate::BUDGET_KIND`].
+const BUDGET_NOT_A_CHECK: &str =
+    "\"budget\" is a person's raise of a spending budget, not a check's evidence";
+
 /// One problem with a policy file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -2112,6 +2117,11 @@ impl Loader<'_> {
                 require.kinds.get_ref(),
                 require.kinds.span().start,
             );
+            for kind in require.kinds.get_ref() {
+                if kind.get_ref() == crate::BUDGET_KIND {
+                    self.at(&name, "kinds", kind.span().start, BUDGET_NOT_A_CHECK);
+                }
+            }
             self.list(&name, "targets", &require.targets);
             let targets: Vec<String> = require
                 .targets
@@ -2760,7 +2770,9 @@ impl Loader<'_> {
                 };
                 for kind in rule.kinds.get_ref() {
                     let text = kind.get_ref();
-                    if signoffs.contains(text.as_str()) {
+                    if text == crate::BUDGET_KIND {
+                        self.at(&name, "kinds", kind.span().start, BUDGET_NOT_A_CHECK);
+                    } else if signoffs.contains(text.as_str()) {
                         self.at(
                             &name,
                             "kinds",
@@ -2844,7 +2856,9 @@ impl Loader<'_> {
             if from == TransferFrom::Earlier {
                 for kind in rule.kinds.get_ref() {
                     let signoff = signoffs.contains(kind.get_ref().as_str());
-                    if kind.get_ref() == crate::BEHAVIORAL_DIFF {
+                    if kind.get_ref() == crate::BUDGET_KIND {
+                        self.at(&name, "kinds", kind.span().start, BUDGET_NOT_A_CHECK);
+                    } else if kind.get_ref() == crate::BEHAVIORAL_DIFF {
                         self.at(
                             &name,
                             "kinds",
@@ -2903,7 +2917,9 @@ impl Loader<'_> {
                 );
             }
             for kind in rule.kinds.get_ref() {
-                if signoffs.contains(kind.get_ref().as_str()) {
+                if kind.get_ref() == crate::BUDGET_KIND {
+                    self.at(&name, "kinds", kind.span().start, BUDGET_NOT_A_CHECK);
+                } else if signoffs.contains(kind.get_ref().as_str()) {
                     self.at(
                         &name,
                         "kinds",
@@ -2978,6 +2994,9 @@ impl Loader<'_> {
                     at,
                     format!("{kind:?} is not an evidence kind: [a-z][a-z0-9_.-]{{0,63}}"),
                 );
+                false
+            } else if kind == crate::BUDGET_KIND {
+                self.at(&rule, "", at, BUDGET_NOT_A_CHECK);
                 false
             } else if signoffs.contains(kind.as_str()) {
                 self.at(
@@ -4360,6 +4379,47 @@ test = ["crates/*/Cargo.toml"]
             "{:#?}",
             unrequired.warnings()
         );
+    }
+
+    fn refusal(extra: &str) -> Option<Vec<Diagnostic>> {
+        Policy::load(with(extra).as_bytes()).err()
+    }
+
+    fn budget_refused(rule: &str, field: &str, line: u32, column: u32) -> Vec<Diagnostic> {
+        vec![Diagnostic {
+            rule: rule.to_owned(),
+            field: field.to_owned(),
+            line,
+            column,
+            message: "\"budget\" is a person's raise of a spending budget, not a check's evidence"
+                .to_owned(),
+        }]
+    }
+
+    #[test]
+    fn a_require_rule_cannot_name_the_budget_kind() {
+        let found = refusal(
+            "[attestors.ci]\nidentities = [\"ci-main\"]\nidentity_kinds = [\"ci\"]\n\
+             [[require]]\nname = \"tests\"\nkinds = [\"test\", \"budget\"]\nattestors = [\"ci\"]\n",
+        );
+        assert_eq!(found, Some(budget_refused("tests", "kinds", 9, 18)));
+    }
+
+    #[test]
+    fn targets_cannot_name_the_budget_kind() {
+        let found = refusal("[targets]\nbudget = [\"x/Cargo.toml\"]\n");
+        assert_eq!(found, Some(budget_refused("targets.budget", "", 5, 10)));
+    }
+
+    #[test]
+    fn a_transfer_rule_cannot_name_the_budget_kind() {
+        let found = ["submitted", "earlier", "unaffected"].map(|from| {
+            refusal(&format!(
+                "[[transfer]]\nname = \"cheap\"\nfrom = \"{from}\"\nkinds = [\"budget\"]\n"
+            ))
+        });
+        let wanted = [(); 3].map(|()| Some(budget_refused("cheap", "kinds", 7, 10)));
+        assert_eq!(found, wanted);
     }
 
     #[test]
