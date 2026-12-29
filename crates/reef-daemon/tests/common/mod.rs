@@ -218,8 +218,14 @@ const OWN_PROCESS: &str = "REEF_TEST_OWN_PROCESS";
 ///     return;
 /// }
 /// ```
+///
+/// nextest already gives each test its own process, and says so in
+/// `NEXTEST_EXECUTION_MODE`, so there this is `true` at once: a child's
+/// output is held until it exits, and a timeout would lose it.
 pub fn in_own_process() -> bool {
-    if std::env::var_os(OWN_PROCESS).is_some() {
+    if std::env::var_os(OWN_PROCESS).is_some()
+        || std::env::var_os("NEXTEST_EXECUTION_MODE").is_some_and(|mode| mode == "process-per-test")
+    {
         return true;
     }
     // libtest names a test's thread after the test.
