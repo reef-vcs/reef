@@ -9,6 +9,7 @@
     reason = "the next commits of this series use it"
 )]
 
+mod convert;
 mod plan;
 mod source;
 

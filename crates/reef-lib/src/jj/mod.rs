@@ -26,6 +26,7 @@ pub mod fetch;
 pub mod files;
 pub mod gc;
 pub mod git;
+mod git_check;
 pub mod history;
 pub mod ignore;
 pub mod land;
