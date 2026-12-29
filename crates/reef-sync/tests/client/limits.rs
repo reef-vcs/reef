@@ -3,7 +3,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use reef_api::store::v1;
-use reef_evidence::{Claim, Outcome, SigningKey, TreeDigest};
+use reef_evidence::{Claim, CommitDigest, Outcome, SigningKey, TreeDigest, provenance};
 use reef_objects::Object;
 use reef_store_testing::MemoryStore;
 use reef_store_testing::conformance::Control as _;
@@ -194,6 +194,80 @@ async fn a_change_id_no_store_accepts_is_not_sent() {
         .await
         .expect("listed");
     assert_eq!(listed, []);
+}
+
+fn provenance_row(signer: &SigningKey, change: &str) -> NewAttestation {
+    let record = provenance::Record {
+        commit: CommitDigest::git(&"c".repeat(40)).expect("a commit id"),
+        change_id: change.to_owned(),
+        tree: None,
+        workspace: "0123456789abcdef".to_owned(),
+        kind: "watcher".to_owned(),
+        session: "ses_41c9e07ab2d35f18".to_owned(),
+        sequence: 1,
+        agent: None,
+        recorded_on_ms: 1_700_000_000_000,
+        context: provenance::Context::default(),
+    };
+    NewAttestation {
+        attestation: v1::Attestation {
+            envelope: provenance::sign(signer, &record)
+                .expect("a record")
+                .to_bytes(),
+            public_key: signer.public_key().spki().to_vec(),
+            ..v1::Attestation::default()
+        },
+        change_ids: vec![change.to_owned()],
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_envelope_not_in_canonical_form_is_not_sent() {
+    let fixture = fixture().await;
+    let signer = SigningKey::from_seed(&[3; 32]).expect("a key");
+    // The good rows' group sorts first, so only a check made before any
+    // request keeps them from being stored.
+    let (early, late) = ("0".repeat(32), "f".repeat(32));
+    // Valid envelopes, which a store keeps in another form under another id.
+    let spellings: [fn(&mut Vec<u8>); 2] = [
+        |envelope| envelope.insert(0, b' '),
+        |envelope| envelope.retain(|&byte| byte != b'='),
+    ];
+    for respell in spellings {
+        for bad in [row(&signer, 2, &late), provenance_row(&signer, &late)] {
+            for at in 0..3 {
+                let mut bad = bad.clone();
+                let canonical = bad.attestation.envelope.clone();
+                respell(&mut bad.attestation.envelope);
+                assert_ne!(bad.attestation.envelope, canonical);
+                let mut rows = vec![row(&signer, 0, &early), row(&signer, 1, &early)];
+                rows.insert(at, bad);
+                let error = fixture
+                    .repository
+                    .put_attestations(&rows)
+                    .await
+                    .expect_err("refused");
+                assert!(
+                    matches!(&error, SyncError::Invalid(why) if why.contains(&format!("attestation {at}"))),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+    let listed = fixture
+        .repository
+        .list_attestations(AttestationQuery::default())
+        .await
+        .expect("listed");
+    assert_eq!(listed, []);
+
+    // In canonical form, the same rows are stored.
+    let rows = [row(&signer, 0, &early), provenance_row(&signer, &late)];
+    fixture
+        .repository
+        .put_attestations(&rows)
+        .await
+        .expect("stored");
 }
 
 #[tokio::test(start_paused = true)]

@@ -58,8 +58,10 @@ pub(crate) async fn large_log_fits(suite: &Suite) -> Result<(), CaseError> {
             .put_objects(&suite.tokens.write, &repo.id, vec![encoding], Vec::new())
             .await,
     )?;
-    // 14 operations of 1,000 names of 249 bytes are about 4.6 MiB.
-    let filler = "x".repeat(240);
+    // 14 operations of 1,000 names of 238 bytes are about 4.2 MiB. Ten are
+    // some 5 KiB over a page, so a store that cuts later than that puts ten
+    // on one.
+    let filler = "x".repeat(229);
     let mut written = Vec::new();
     for call in 0..14 {
         let updates = (0..1_000)
@@ -115,6 +117,15 @@ pub(crate) async fn large_log_fits(suite: &Suite) -> Result<(), CaseError> {
             ensure(
                 !page.operations.is_empty(),
                 "a page of the large log is empty",
+            )?;
+            let bytes: usize = page
+                .operations
+                .iter()
+                .map(prost::Message::encoded_len)
+                .sum();
+            ensure(
+                bytes <= limits::MAX_BATCH_BYTES,
+                format!("a page of the log holds {bytes} bytes of operations"),
             )?;
             listed.extend(page.operations.iter().map(|op| op.sequence));
             page_token = page.next_page_token;

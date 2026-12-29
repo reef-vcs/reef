@@ -637,7 +637,14 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
     // A change id that is not 32 lowercase hex digits refuses the whole
     // call: a client refuses a listing that holds one.
     let (_, unlinked) = fixtures::evidence_attestation(&signer, tree, "bad change id");
-    for bad in [String::new(), "AB".repeat(16), "a".repeat(31)] {
+    let bad_ids = [
+        String::new(),
+        "AB".repeat(16),
+        "g".repeat(32),
+        "a".repeat(31),
+        "a".repeat(33),
+    ];
+    for bad in bad_ids {
         expect_error(
             &format!("PutAttestations with the change id {bad:?}"),
             suite

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use reef_api::store::v1;
 use reef_api::store::v1::attestation_service_client::AttestationServiceClient;
-use reef_evidence::MAX_ENVELOPE_BYTES;
 use reef_evidence::witness::MAX_WITNESS_ENVELOPE;
+use reef_evidence::{MAX_ENVELOPE_BYTES, Verified, provenance};
 use reef_store_core::limits::{MAX_ATTESTATIONS, MAX_CHANGE_IDS, MAX_RESPONSE_WITNESSES};
 use reef_store_core::names::{hash_hex, parse_change_id};
 
@@ -54,6 +54,18 @@ pub struct AttestationQuery {
     pub witness_key_ids: Vec<String>,
 }
 
+/// The form a store keeps `attestation`'s envelope in. `None` for an envelope
+/// that neither check takes, which the store is left to refuse.
+fn canonical_envelope(attestation: &v1::Attestation) -> Option<Vec<u8>> {
+    let (envelope, key) = (&attestation.envelope, &attestation.public_key);
+    match Verified::check(envelope, key) {
+        Ok(verified) => Some(verified.canonical),
+        Err(_) => provenance::check(envelope, key)
+            .ok()
+            .map(|checked| checked.canonical),
+    }
+}
+
 fn sent_bytes(attestation: &v1::Attestation) -> usize {
     attestation.envelope.len()
         + attestation.public_key.len()
@@ -73,8 +85,9 @@ impl Repository {
     /// theirs and sent in batches within the store's limits. A refused row
     /// fails its batch: [`SyncError::AttestationRefused`] names it, batches
     /// already sent stay stored, and sending a row again is harmless. A row
-    /// with a change id that is not one, or with more than the 64 an
-    /// attestation holds, is [`SyncError::Invalid`] and nothing is sent.
+    /// with a change id that is not one, with more than the 64 an
+    /// attestation holds, or with an envelope that is valid but not in
+    /// canonical form, is [`SyncError::Invalid`] and nothing is sent.
     pub async fn put_attestations(
         &self,
         rows: &[NewAttestation],
@@ -94,6 +107,15 @@ impl Repository {
             if sent_bytes(&new.attestation) > max_bytes {
                 return Err(SyncError::Invalid(format!(
                     "attestation {row} is over the store's {max_bytes} bytes"
+                )));
+            }
+            // A store keeps the canonical form and answers its id, so the id
+            // of these bytes would not be the one stored.
+            if canonical_envelope(&new.attestation)
+                .is_some_and(|canonical| canonical != new.attestation.envelope)
+            {
+                return Err(SyncError::Invalid(format!(
+                    "attestation {row}: its envelope is not in canonical form"
                 )));
             }
             let mut change_ids: Vec<&String> = new.change_ids.iter().collect();

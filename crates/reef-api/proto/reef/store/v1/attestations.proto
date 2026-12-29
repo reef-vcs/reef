@@ -24,12 +24,12 @@ service AttestationService {
   // address: IDEMPOTENT.
   //
   // Limits: 1 to 50 `attestations`; at most 3,145,728 bytes of their bytes
-  // fields together; an envelope at most 65,536 bytes in canonical form; a
-  // witness envelope at most 4,096 bytes; at most 16 witnesses stored per
-  // attestation, and at most 64 change ids, counted after the call's are
-  // merged with the stored ones, duplicates once. The response acknowledges
-  // and leaves `attestation` unset: a caller that wants the stored form
-  // lists by `ids`.
+  // fields together; an envelope at most 65,536 bytes as sent and in
+  // canonical form; a witness envelope at most 4,096 bytes; at most 16
+  // witnesses stored per attestation, and at most 64 change ids, counted
+  // after the call's are merged with the stored ones, duplicates once. The
+  // response acknowledges and leaves `attestation` unset: a caller that wants
+  // the stored form lists by `ids`.
   //
   // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
   // with reason BATCH_TOO_LARGE for more than 50 attestations or more than
@@ -37,10 +37,10 @@ service AttestationService {
   // `index`, `witness` and `why`) for an invalid attestation or witness,
   // including a 17th witness (`why` `witnesses`), a 65th change id (`why`
   // `change_ids`), an `issuer_public_key` with no certificate (`why`
-  // `certificate`) and an envelope over 65,536 bytes in canonical form (`why`
-  // `size`), which refuses the whole call; INVALID_ARGUMENT with an empty
-  // reason for a change id that is not 32 lowercase hex digits, and nothing
-  // is stored.
+  // `certificate`) and an envelope over 65,536 bytes as sent or in canonical
+  // form (`why` `size`), which refuses the whole call; INVALID_ARGUMENT with
+  // an empty reason for a change id that is not 32 lowercase hex digits, and
+  // nothing is stored.
   rpc PutAttestations(PutAttestationsRequest) returns (PutAttestationsResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
     option idempotency_level = IDEMPOTENT;
@@ -78,8 +78,8 @@ message Witness {
 // An attestation by value: its envelope, what verifies it and who witnessed
 // it.
 message Attestation {
-  // ADR 0055's canonical DSSE envelope, at most 65,536 bytes.
-  // A longer canonical form is refused, however it was sent.
+  // ADR 0055's canonical DSSE envelope, at most 65,536 bytes as sent and in
+  // canonical form.
   bytes envelope = 1;
   // DER SubjectPublicKeyInfo of the signer.
   bytes public_key = 2;

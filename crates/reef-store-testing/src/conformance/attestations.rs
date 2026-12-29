@@ -248,7 +248,8 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         returned[1].public_key == keys[0].public_key().spki(),
         "the earliest stored witness did not follow the preferred one",
     )?;
-    link_caps(suite).await
+    link_caps(suite).await?;
+    acknowledged_form(suite).await
 }
 
 /// The witnesses a listed attestation carries.
@@ -377,6 +378,41 @@ async fn link_caps(suite: &Suite) -> Result<(), CaseError> {
     ensure(
         kept.len() == 1 && kept[0].change_ids == full,
         "a refused 65th change id changed the stored attestation",
+    )
+}
+
+/// An envelope that is valid and not in canonical form is acknowledged under
+/// the id of the form stored, when it is new and when it is held
+/// (`witness_caps`).
+async fn acknowledged_form(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("spelling", "").await?;
+    let signer = fixtures::key(43);
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let (id, mut spelled) = fixtures::evidence_attestation(&signer, tree, "spelled");
+    spelled.envelope.insert(0, b' ');
+    for what in ["a new", "a stored"] {
+        let answer = ok(
+            "PutAttestations of an envelope not in canonical form",
+            suite
+                .put_attestations(
+                    &suite.tokens.write,
+                    v1::PutAttestationsRequest {
+                        repository: repo.id.clone(),
+                        attestations: vec![spelled.clone()],
+                        change_ids: Vec::new(),
+                    },
+                )
+                .await,
+        )?;
+        let acknowledged: Vec<&str> = answer.stored.iter().map(|s| s.id.as_str()).collect();
+        ensure(
+            acknowledged == [id.as_str()],
+            format!("{what} envelope not in canonical form was acknowledged as {acknowledged:?}"),
+        )?;
+    }
+    ensure(
+        by_id(suite, &repo.id, &id).await?.len() == 1,
+        "the acknowledged id does not list the attestation",
     )
 }
 
