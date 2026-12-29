@@ -12,6 +12,7 @@ use reef_evidence::{Invalid, MAX_ENVELOPE_BYTES, Verified, provenance};
 use tonic::Status;
 
 use crate::limits::{MAX_ATTESTATIONS, MAX_BATCH_BYTES, MAX_RESPONSE_WITNESSES, MAX_WITNESSES};
+use crate::names::parse_change_id;
 
 /// One verified witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,7 +234,8 @@ fn check_attestation(
     })
 }
 
-/// Validates a `PutAttestations` request: bounds, then every attestation.
+/// Validates a `PutAttestations` request: bounds, the change ids, then every
+/// attestation.
 pub fn validate_put(
     request: &v1::PutAttestationsRequest,
     root: &TrustedRoot,
@@ -252,6 +254,19 @@ pub fn validate_put(
                 "PutAttestations takes at most {MAX_ATTESTATIONS} attestations, not {}",
                 request.attestations.len()
             ),
+            BTreeMap::new(),
+        ));
+    }
+    // A stored id stays in every listing of its attestation, and a client
+    // refuses a listing that holds one that is no change id.
+    if let Some(index) = request
+        .change_ids
+        .iter()
+        .position(|id| parse_change_id(id).is_none())
+    {
+        return Err(crate::errors::invalid_argument(
+            "",
+            format!("change id {index} is not 32 lowercase hex digits"),
             BTreeMap::new(),
         ));
     }

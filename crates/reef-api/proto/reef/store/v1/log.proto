@@ -16,7 +16,9 @@ service LogService {
   // sequence order. Idempotent: NO_SIDE_EFFECTS.
   //
   // Limits: `after_sequence` 0 starts from the first operation; `page_size`
-  // 0 means 100, more than 1,000 means 1,000.
+  // 0 means 100, more than 1,000 means 1,000; a page is also cut at
+  // 3,145,728 bytes of its operations, and holds at least one while any
+  // remain.
   //
   // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
   // with reason INVALID_PAGE_TOKEN for a token that does not decode or was
@@ -55,7 +57,7 @@ message ListStoreOperationsRequest {
   // Only operations after this sequence; 0 from the first.
   uint64 after_sequence = 2;
   // At most this many operations per page: 0 means 100, more than 1,000
-  // means 1,000.
+  // means 1,000; a page is also cut at 3,145,728 bytes of its operations.
   int32 page_size = 3;
   // A previous response's `next_page_token`; empty for the first page.
   string page_token = 4;

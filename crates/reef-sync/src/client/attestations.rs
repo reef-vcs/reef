@@ -80,6 +80,15 @@ impl Repository {
         let max_bytes = self.limits().max_batch_bytes;
         let mut groups: BTreeMap<Vec<&String>, Vec<usize>> = BTreeMap::new();
         for (row, new) in rows.iter().enumerate() {
+            if let Some(bad) = new
+                .change_ids
+                .iter()
+                .find(|id| parse_change_id(id).is_none())
+            {
+                return Err(SyncError::Invalid(format!(
+                    "attestation {row}: {bad:?} is no change id"
+                )));
+            }
             if sent_bytes(&new.attestation) > max_bytes {
                 return Err(SyncError::Invalid(format!(
                     "attestation {row} is over the store's {max_bytes} bytes"

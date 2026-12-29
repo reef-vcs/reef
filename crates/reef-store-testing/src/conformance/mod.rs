@@ -634,6 +634,28 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
         format!("witness metadata missing: {:?}", detail.metadata),
     )?;
 
+    // A change id that is not 32 lowercase hex digits refuses the whole
+    // call: a client refuses a listing that holds one.
+    let (_, unlinked) = fixtures::evidence_attestation(&signer, tree, "bad change id");
+    for bad in [String::new(), "AB".repeat(16), "a".repeat(31)] {
+        expect_error(
+            &format!("PutAttestations with the change id {bad:?}"),
+            suite
+                .put_attestations(
+                    write,
+                    v1::PutAttestationsRequest {
+                        repository: repo.id.clone(),
+                        attestations: vec![unlinked.clone()],
+                        change_ids: vec!["a".repeat(32), bad],
+                    },
+                )
+                .await,
+            tonic::Code::InvalidArgument,
+            reef_api::v1::ErrorKind::InvalidArgument,
+            "",
+        )?;
+    }
+
     let listed = ok(
         "ListAttestations after refused forgeries",
         suite
@@ -733,6 +755,8 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
             info.signing_key_id
         ),
     )?;
+
+    log::large_log_fits(suite).await?;
 
     let repo = suite.fresh_repo("messages", "").await?;
     let write = &suite.tokens.write;

@@ -47,6 +47,94 @@ async fn frame(
     }
 }
 
+/// Writes whose operations are over 4 MiB together are listed in pages a
+/// client can decode (`messages_fit`).
+pub(crate) async fn large_log_fits(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("large-log", "").await?;
+    let (commit, encoding) = fixtures::empty_commit(0x04);
+    ok(
+        "PutObjects of one commit",
+        suite
+            .put_objects(&suite.tokens.write, &repo.id, vec![encoding], Vec::new())
+            .await,
+    )?;
+    // 14 operations of 1,000 names of 249 bytes are about 4.6 MiB.
+    let filler = "x".repeat(240);
+    let mut written = Vec::new();
+    for call in 0..14 {
+        let updates = (0..1_000)
+            .map(|name| v1::RefUpdate {
+                r#ref: Some(v1::Ref {
+                    name: Some(v1::r#ref::Name::Bookmark(format!(
+                        "{call:03}-{name:04}-{filler}"
+                    ))),
+                }),
+                expected_commit_id: String::new(),
+                new_commit_id: commit.hex(),
+                visibility: 0,
+            })
+            .collect();
+        let response = ok(
+            "UpdateRefs of 1,000 long names",
+            suite
+                .update_refs(
+                    &suite.tokens.write,
+                    v1::UpdateRefsRequest {
+                        repository: repo.id.clone(),
+                        updates,
+                        description: String::new(),
+                        agent: String::new(),
+                    },
+                )
+                .await,
+        )?;
+        written.push(need(response.operation, "UpdateRefs answered no operation")?.sequence);
+    }
+
+    // From the start, and from where ten are left, so that a store whose
+    // page holds nine of them has one over.
+    let before_first = written.first().map_or(0, |first: &u64| first - 1);
+    for (after_sequence, expected) in [(before_first, &written[..]), (written[3], &written[4..])] {
+        let mut listed = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let page = ok(
+                "ListStoreOperations of a log over 4 MiB",
+                suite
+                    .list_store_operations(
+                        &suite.tokens.read,
+                        v1::ListStoreOperationsRequest {
+                            repository: repo.id.clone(),
+                            after_sequence,
+                            page_size: 0,
+                            page_token,
+                        },
+                    )
+                    .await,
+            )?;
+            ensure(
+                !page.operations.is_empty(),
+                "a page of the large log is empty",
+            )?;
+            listed.extend(page.operations.iter().map(|op| op.sequence));
+            page_token = page.next_page_token;
+            if page_token.is_empty() {
+                break;
+            }
+            ensure(
+                listed.last() == Some(&page.head_sequence),
+                "a cut page does not reach exactly its last operation",
+            )?;
+            ensure(listed.len() < expected.len(), "the listing does not end")?;
+        }
+        ensure(
+            listed == expected,
+            format!("the pages list {listed:?}, not {expected:?}"),
+        )?;
+    }
+    Ok(())
+}
+
 /// `subscriptions`: replay after a sequence then live, filters, a keepalive
 /// within 15 s from the store clock, `TOO_FAR_BEHIND` beyond 10,000 at
 /// subscribe time and mid-stream, and `STORE_RESTORED` after a restore.

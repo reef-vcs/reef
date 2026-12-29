@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_store_core::errors::{Bound, invalid_page_token, too_many_subscriptions};
-use reef_store_core::limits::KEEPALIVE_MS;
-use reef_store_core::log::{LogFramer, Start, check_live, subscribe_start};
+use reef_store_core::limits::{KEEPALIVE_MS, MAX_BATCH_BYTES};
+use reef_store_core::log::{LogFramer, Start, check_live, op_weight, subscribe_start};
 use reef_store_core::tokens::{Cursor, fingerprint, make, page_size, parse};
 use tokio::time::MissedTickBehavior;
 use tonic::Status;
@@ -18,7 +18,8 @@ use tonic::codegen::tokio_stream::Stream;
 
 use crate::memory::{Shared, resolved_repo};
 
-/// `ListStoreOperations` (ADR 0127 decision 10), paged by keyset cursor.
+/// `ListStoreOperations` (ADR 0127 decision 10), paged by keyset cursor and
+/// cut by the operations' encoded bytes, as a message has a size limit.
 pub(crate) fn list_store_operations(
     shared: &Shared,
     request: v1::ListStoreOperationsRequest,
@@ -47,18 +48,25 @@ pub(crate) fn list_store_operations(
     let floor = cursor.map_or(request.after_sequence, |after| {
         after.max(request.after_sequence)
     });
-    let mut filtered = repo.operations.iter().filter(|op| op.sequence > floor);
+    let mut filtered = repo
+        .operations
+        .iter()
+        .filter(|op| op.sequence > floor)
+        .peekable();
     let mut operations = Vec::new();
+    let mut bytes = 0;
     while operations.len() < limit {
-        match filtered.next() {
-            Some(op) => operations.push(op.clone()),
-            None => break,
+        let Some(op) = filtered.peek() else { break };
+        bytes += op_weight(op);
+        if !operations.is_empty() && bytes > MAX_BATCH_BYTES {
+            break;
         }
+        operations.extend(filtered.next().cloned());
     }
     // A page that names a next one reaches no further than its last
     // operation; the last page reaches the repository's head.
     let (next_page_token, head_sequence) = match operations.last() {
-        Some(last) if filtered.next().is_some() => (
+        Some(last) if filtered.peek().is_some() => (
             make(fp, &Cursor::AfterSequence(last.sequence)),
             last.sequence,
         ),

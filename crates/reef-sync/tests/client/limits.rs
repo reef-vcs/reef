@@ -170,6 +170,33 @@ async fn attestations_are_grouped_by_change_and_batched() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_change_id_no_store_accepts_is_not_sent() {
+    let fixture = fixture().await;
+    let signer = SigningKey::from_seed(&[3; 32]).expect("a key");
+    let change = "a".repeat(32);
+    for bad in [String::new(), "AB".repeat(16), "f".repeat(31)] {
+        // The good row's group sorts before the last bad one, so only a
+        // check made before any request keeps it from being stored.
+        let rows = [row(&signer, 0, &change), row(&signer, 1, &bad)];
+        let error = fixture
+            .repository
+            .put_attestations(&rows)
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&error, SyncError::Invalid(why) if why.contains("attestation 1")),
+            "{bad:?}: {error:?}"
+        );
+    }
+    let listed = fixture
+        .repository
+        .list_attestations(AttestationQuery::default())
+        .await
+        .expect("listed");
+    assert_eq!(listed, []);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refused_attestation_is_named_by_the_callers_row() {
     let fixture = fixture().await;
     let signer = SigningKey::from_seed(&[3; 32]).expect("a key");

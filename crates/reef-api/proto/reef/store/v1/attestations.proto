@@ -33,7 +33,8 @@ service AttestationService {
   // 3 MiB of bytes fields, or with reason ATTESTATION_INVALID (metadata
   // `index`, `witness` and `why`) for an invalid attestation or witness,
   // including a 17th witness (`why` `witnesses`), which refuses the whole
-  // call.
+  // call; INVALID_ARGUMENT with an empty reason for a change id that is not
+  // 32 lowercase hex digits, and nothing is stored.
   rpc PutAttestations(PutAttestationsRequest) returns (PutAttestationsResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
     option idempotency_level = IDEMPOTENT;
@@ -113,7 +114,7 @@ message PutAttestationsRequest {
   // 1 to 50 attestations; at most 3,145,728 bytes of their bytes fields
   // together.
   repeated Attestation attestations = 2;
-  // Links for every attestation in the call.
+  // Links for every attestation in the call, each 32 lowercase hex digits.
   repeated string change_ids = 3;
 }
 
