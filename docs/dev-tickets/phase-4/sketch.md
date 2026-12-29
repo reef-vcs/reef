@@ -371,7 +371,7 @@ src/sync/resolver.rs   impl SourceResolver: remote.toml → StoreSource on the d
 src/maintenance/migrate.rs   MigrateRepository: locks, jj::migrate_to_reef, 0128 decision 16's transaction
                        driven by db::idcolumns with the meta row reef-migration/<repo id>, undo, finish,
                        resume at start
-src/db/idcolumns.rs    ID_COLUMNS: &[IdColumn { table, column, shape: One | List | Json of
+src/db/idcolumns.rs    ID_COLUMNS: &[IdColumn { table, column, shape: One | List | Joined | BlobKey | Json of
                        Commit | Tree | Blob | Operation | ConflictId, at_migration: Map |
                        MapCheckedPairs | Keep | Drop, read_with_current: the functions that
                        compare a Keep value with a current id }], NON_ID_COLUMNS: &[(&str,

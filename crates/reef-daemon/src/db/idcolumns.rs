@@ -11,7 +11,7 @@
 
 use AtMigration::{Keep, Map, MapCheckedPairs};
 use IdKind::{Blob, Commit, ConflictId, Operation, Tree};
-use Shape::{Json, List, One};
+use Shape::{BlobKey, Joined, Json, List, One};
 
 /// What an id names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,9 @@ enum IdKind {
     Blob,
     Operation,
     /// A conflict's `cfl_` id. A tree conflict's hashes the ids of the files
-    /// in it, so it has no pair to look up: it is computed again.
+    /// in it, so it has no pair to look up: it is computed again. The other
+    /// kinds, `dependency` and `undone`, hash no git or jj id and are left
+    /// as they are.
     ConflictId,
 }
 
@@ -32,6 +34,12 @@ enum Shape {
     One(IdKind),
     /// Ids separated by spaces.
     List(IdKind),
+    /// A tree key: one id, or the ids of a conflicted tree's terms joined
+    /// with `+` in jj's order. Each is mapped and the order kept.
+    Joined(IdKind),
+    /// `blob:` and a blob id, or a SHA-256 of a file's bytes, which names
+    /// nothing.
+    BlobKey,
     /// JSON, or a signed envelope, with ids of these kinds inside.
     Json(&'static [IdKind]),
 }
@@ -39,7 +47,8 @@ enum Shape {
 impl Shape {
     fn kinds(&self) -> &[IdKind] {
         match self {
-            One(kind) | List(kind) => std::slice::from_ref(kind),
+            One(kind) | List(kind) | Joined(kind) => std::slice::from_ref(kind),
+            BlobKey => &[Blob],
             Json(kinds) => kinds,
         }
     }
@@ -48,8 +57,10 @@ impl Shape {
 /// What migration does with a column's ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AtMigration {
-    /// Rewritten to the new id: through the operation rewrite list, the
-    /// commit and tree pairs, or by computing the conflict again.
+    /// A current pointer, rewritten to the new id: through the operation
+    /// rewrite list, the migrator's own record of what each commit and tree
+    /// became (conflicted commits included), or by computing the conflict
+    /// again.
     Map,
     /// [`Map`](Self::Map), but only through checked pairs (`git_map`), never
     /// a claim. A person's sign-off counts when the commit or the base tree
@@ -58,8 +69,8 @@ enum AtMigration {
     /// sign-off given before the migration stops counting.
     MapCheckedPairs,
     /// Left byte for byte: signed, or a record of what happened under git
-    /// ids. A read that compares one with a current id translates it through
-    /// checked pairs; [`IdColumn::read_with_current`] names those reads.
+    /// ids. A read that compares one with a current id translates it, as
+    /// R4.03 PR 9d says; [`IdColumn::read_with_current`] names those reads.
     Keep,
     /// The row is deleted: a cache, or a record that does not outlive the
     /// migration.
@@ -109,10 +120,12 @@ const READ_PROVENANCE: (&str, &str) = ("service/policy.rs", "read_provenance");
 
 const ID_COLUMNS: &[IdColumn] = &[
     // Rebuilt from the converted trees. The path ends in the tree id.
-    column("base_cache", "tree_id", One(Tree), AtMigration::Drop),
-    column("base_cache", "path", One(Tree), AtMigration::Drop),
+    column("base_cache", "tree_id", Joined(Tree), AtMigration::Drop),
+    column("base_cache", "path", Joined(Tree), AtMigration::Drop),
     column("comment_events", "operation_id", One(Operation), Map),
-    // A comment's anchor, where the commit is visible.
+    // A comment's anchor, usually hidden by a later amend. Every converted
+    // one is mapped: `comments::outdated` reads the file at it, and takes a
+    // commit it cannot read for one without the file.
     column("comments", "commit_id", One(Commit), Map),
     column("comments", "operation_id", One(Operation), Map),
     // An open help request says its conflict moved when this is not the
@@ -126,6 +139,8 @@ const ID_COLUMNS: &[IdColumn] = &[
     ),
     // The `Map` columns of an assignment are rewritten in open rows. Left
     // alone, an open assignment would close and be handed out again.
+    // `conflict_id` also in tree rows closed within `REOPEN_WINDOW`, which
+    // `reopenable_assignment` finds by it; a reopen writes the others afresh.
     column("conflict_assignments", "commit_id", One(Commit), Map),
     column("conflict_assignments", "conflict_id", One(ConflictId), Map),
     column(
@@ -153,6 +168,9 @@ const ID_COLUMNS: &[IdColumn] = &[
         One(Commit),
         Keep,
     ),
+    // A policy file that cannot be read is keyed by its blob, and the key is
+    // compared with the current one to decide whether to read the tier again.
+    column("conflict_assignments", "tier_policy_sha256", BlobKey, Map),
     column("destination_pushes", "local_commit", One(Commit), Keep),
     // The remote's commits, not this repository's.
     column("destination_pushes", "remote_commit", One(Commit), Keep),
@@ -295,7 +313,7 @@ const ID_COLUMNS: &[IdColumn] = &[
     column("workspace_base_moves", "from_commit_id", One(Commit), Keep),
     column("workspace_base_moves", "to_commit_id", One(Commit), Keep),
     column("workspaces", "commit_id", One(Commit), Map),
-    column("workspaces", "base_tree_id", One(Tree), Map),
+    column("workspaces", "base_tree_id", Joined(Tree), Map),
     column("workspaces", "last_snapshot_op", One(Operation), Map),
 ];
 
@@ -491,7 +509,6 @@ const NON_ID_COLUMNS: &[(&str, &[&str])] = &[
             "tier",
             "attempt_cap",
             "tier_rule",
-            "tier_policy_sha256",
             "tier_error",
             "tier_at",
             "attempts",
@@ -1272,19 +1289,31 @@ mod tests {
         }
     }
 
-    /// Migration rewrites a whole value, never inside one.
+    /// Migration rewrites a value of these shapes from its ids alone.
     #[test]
-    fn a_rewritten_column_holds_one_id() {
+    fn a_rewritten_column_is_never_a_list_or_json() {
         for entry in ID_COLUMNS {
             if matches!(entry.at_migration, Map | MapCheckedPairs) {
                 assert!(
-                    matches!(entry.shape, One(_)),
+                    matches!(entry.shape, One(_) | Joined(_) | BlobKey),
                     "{}.{}",
                     entry.table,
                     entry.column
                 );
             }
         }
+    }
+
+    /// Whether `line` starts the definition of `function`. A comment or a
+    /// call that names it does not.
+    fn defines(line: &str, function: &str) -> bool {
+        let mut rest = line.trim_start();
+        for qualifier in ["pub(crate) ", "pub(super) ", "pub ", "const ", "async "] {
+            rest = rest.strip_prefix(qualifier).unwrap_or(rest);
+        }
+        rest.strip_prefix("fn ")
+            .and_then(|rest| rest.strip_prefix(function))
+            .is_some_and(|rest| rest.starts_with(['(', '<']))
     }
 
     #[test]
@@ -1298,9 +1327,11 @@ mod tests {
             );
             for (file, function) in entry.read_with_current {
                 let source = std::fs::read_to_string(src.join(file)).expect(file);
-                assert!(
-                    source.contains(&format!("fn {function}(")),
-                    "{column}: {file} has no `fn {function}`; name the function that reads it now"
+                let found = source.lines().filter(|line| defines(line, function));
+                assert_eq!(
+                    found.count(),
+                    1,
+                    "{column}: {file} must define `{function}` once; name the function that reads it now"
                 );
             }
         }
