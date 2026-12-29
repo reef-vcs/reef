@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_objects::ObjectId;
+use reef_store_core::names::hash_hex;
 use reef_sync::{AttestationQuery, NewAttestation, RefKey, Repository, SyncError};
 use tokio::time::Instant;
 use tonic::Status;
@@ -196,6 +197,26 @@ fn attestations(listed: Vec<v1::StoredAttestation>) -> Script {
     }
 }
 
+fn acknowledged(envelope: &[u8], attestation: Option<v1::Attestation>) -> v1::StoredAttestation {
+    v1::StoredAttestation {
+        attestation,
+        id: hash_hex(envelope),
+        sequence: 1,
+        ..v1::StoredAttestation::default()
+    }
+}
+
+fn acknowledging(rows: Vec<v1::StoredAttestation>) -> Script {
+    Script {
+        put_attestations: Box::new(move |_| {
+            ok(v1::PutAttestationsResponse {
+                stored: rows.clone(),
+            })
+        }),
+        ..Script::default()
+    }
+}
+
 #[expect(clippy::too_many_lines, reason = "one table of answers")]
 fn cases() -> Vec<(&'static str, Call, Script)> {
     let size = large().len() as u64;
@@ -332,16 +353,15 @@ fn cases() -> Vec<(&'static str, Call, Script)> {
             refs(vec![listed_ref("other")], ""),
         ),
         (
-            "another attestation than the one sent",
+            "an acknowledgement of another attestation",
             Call::PutAttestations,
-            Script {
-                put_attestations: Box::new(|_| {
-                    ok(v1::PutAttestationsResponse {
-                        stored: vec![stored(1, attestation(b"other"))],
-                    })
-                }),
-                ..Script::default()
-            },
+            // It echoes what was sent and names another id.
+            acknowledging(vec![acknowledged(b"other", Some(attestation(b"sent")))]),
+        ),
+        (
+            "an acknowledgement of nothing",
+            Call::PutAttestations,
+            acknowledging(Vec::new()),
         ),
         (
             "another call's operation",
@@ -373,6 +393,24 @@ async fn an_answer_the_protocol_does_not_allow_is_refused() {
             (_, error) => error,
         };
         assert!(matches!(error, SyncError::Protocol(_)), "{name}: {error:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_acknowledgement_is_read_for_its_ids_alone() {
+    ticker();
+    // With no attestation, and with one that is not what was sent.
+    for unasked in [None, Some(attestation(b"other"))] {
+        let fake = Fake::start(acknowledging(vec![acknowledged(b"sent", unasked)])).await;
+        let repository = crate::positions::open_with(&fake, std::sync::Arc::default()).await;
+        let ids = repository
+            .put_attestations(&[NewAttestation {
+                attestation: attestation(b"sent"),
+                change_ids: Vec::new(),
+            }])
+            .await
+            .expect("acknowledged");
+        assert_eq!(ids, [hash_hex(b"sent")]);
     }
 }
 

@@ -6,7 +6,7 @@ use reef_api::store::v1;
 use reef_api::store::v1::attestation_service_client::AttestationServiceClient;
 use reef_evidence::MAX_ENVELOPE_BYTES;
 use reef_evidence::witness::MAX_WITNESS_ENVELOPE;
-use reef_store_core::limits::{MAX_ATTESTATIONS, MAX_RESPONSE_WITNESSES};
+use reef_store_core::limits::{MAX_ATTESTATIONS, MAX_CHANGE_IDS, MAX_RESPONSE_WITNESSES};
 use reef_store_core::names::{hash_hex, parse_change_id};
 
 use crate::client::{Repository, count_page};
@@ -72,7 +72,9 @@ impl Repository {
     /// A store takes one list of change ids per call, so rows are grouped by
     /// theirs and sent in batches within the store's limits. A refused row
     /// fails its batch: [`SyncError::AttestationRefused`] names it, batches
-    /// already sent stay stored, and sending a row again is harmless.
+    /// already sent stay stored, and sending a row again is harmless. A row
+    /// with a change id that is not one, or with more than the 64 an
+    /// attestation holds, is [`SyncError::Invalid`] and nothing is sent.
     pub async fn put_attestations(
         &self,
         rows: &[NewAttestation],
@@ -97,6 +99,12 @@ impl Repository {
             let mut change_ids: Vec<&String> = new.change_ids.iter().collect();
             change_ids.sort_unstable();
             change_ids.dedup();
+            if change_ids.len() > MAX_CHANGE_IDS {
+                return Err(SyncError::Invalid(format!(
+                    "attestation {row} has {} change ids; an attestation holds at most {MAX_CHANGE_IDS}",
+                    change_ids.len()
+                )));
+            }
             groups.entry(change_ids).or_default().push(row);
         }
         let mut ids = vec![String::new(); rows.len()];
@@ -134,7 +142,11 @@ impl Repository {
         batch: &[usize],
         ids: &mut [String],
     ) -> Result<(), SyncError> {
-        let sent = request.attestations.clone();
+        let sent: Vec<String> = request
+            .attestations
+            .iter()
+            .map(|attestation| hash_hex(&attestation.envelope))
+            .collect();
         let answer = self
             .connection()
             .unary(request, |channel, request| async move {
@@ -162,25 +174,25 @@ impl Repository {
                 }
                 error => error,
             })?;
-        let same = answer.stored.len() == sent.len()
-            && answer.stored.iter().zip(&sent).all(|(stored, sent)| {
-                stored
-                    .attestation
-                    .as_ref()
-                    .is_some_and(|stored| stored.envelope == sent.envelope)
-            });
-        if !same {
+        // The answer acknowledges: its ids are all that is read from it.
+        if answer.stored.iter().map(|stored| &stored.id).ne(&sent) {
             return Err(SyncError::Protocol(
                 "PutAttestations did not answer for the attestations sent".to_owned(),
             ));
         }
-        for (&row, sent) in batch.iter().zip(&sent) {
-            ids[row] = hash_hex(&sent.envelope);
+        for (&row, id) in batch.iter().zip(sent) {
+            ids[row] = id;
         }
         Ok(())
     }
 
     /// The attestations `query` matches, in sequence order.
+    ///
+    /// The listing is read whole: one of more than 1,000,000 attestations or
+    /// 256 MiB fails and returns nothing. A caller with a long history keeps
+    /// the last sequence it has and asks again with `query.after_sequence`.
+    /// This method cannot stop part way, so what follows that sequence must
+    /// itself be within the caps.
     pub async fn list_attestations(
         &self,
         query: AttestationQuery,

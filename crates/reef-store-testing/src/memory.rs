@@ -1009,8 +1009,18 @@ mod tests {
             .await
             .expect("the store accepts a Sigstore-certified attestation");
         assert_eq!(stored.stored.len(), 1);
+        let listed = suite
+            .list_attestations(
+                ADMIN,
+                v1::ListAttestationsRequest {
+                    repository: repo.id.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("listed");
         assert_eq!(
-            stored.stored[0]
+            listed.attestations[0]
                 .attestation
                 .as_ref()
                 .map(|stored| stored.certificate.clone()),

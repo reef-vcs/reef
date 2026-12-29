@@ -47,10 +47,11 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         "PutAttestations answered the wrong count",
     )?;
     let first_sequence = first.stored[0].sequence;
-    let returned = first.stored[0]
-        .attestation
-        .as_ref()
-        .map_or(&[][..], |att| att.witnesses.as_slice());
+    let held = need(
+        by_id(suite, &repo.id, &id).await?.pop(),
+        "the attestation is not listed",
+    )?;
+    let returned = witnesses(&held);
     ensure(
         returned.len() == 1,
         format!("two witnesses under one key kept {}", returned.len()),
@@ -125,10 +126,11 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         full_sequence > second_sequence,
         "the 16 witnesses gave no new sequence",
     )?;
-    let returned = full.stored[0]
-        .attestation
-        .as_ref()
-        .map_or(&[][..], |att| att.witnesses.as_slice());
+    let held = need(
+        by_id(suite, &repo.id, &id).await?.pop(),
+        "the attestation is not listed",
+    )?;
+    let returned = witnesses(&held);
     ensure(
         returned.len() == limits::MAX_RESPONSE_WITNESSES,
         format!(
@@ -246,7 +248,222 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         returned[1].public_key == keys[0].public_key().spki(),
         "the earliest stored witness did not follow the preferred one",
     )?;
-    Ok(())
+    link_caps(suite).await
+}
+
+/// The witnesses a listed attestation carries.
+fn witnesses(stored: &v1::StoredAttestation) -> &[v1::Witness] {
+    stored
+        .attestation
+        .as_ref()
+        .map_or(&[][..], |att| att.witnesses.as_slice())
+}
+
+/// What a listing by `id` answers.
+async fn by_id(
+    suite: &Suite,
+    repo: &str,
+    id: &str,
+) -> Result<Vec<v1::StoredAttestation>, CaseError> {
+    let listed = ok(
+        "ListAttestations by id",
+        suite
+            .list_attestations(
+                &suite.tokens.read,
+                v1::ListAttestationsRequest {
+                    repository: repo.to_owned(),
+                    ids: vec![id.to_owned()],
+                    ..Default::default()
+                },
+            )
+            .await,
+    )?;
+    Ok(listed.attestations)
+}
+
+/// An attestation holds at most 64 change ids, counted after a put's ids are
+/// merged with the stored ones, duplicates once; and a put answers without
+/// attestations (`witness_caps`).
+async fn link_caps(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("links", "").await?;
+    let signer = fixtures::key(42);
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let (id, held) = fixtures::evidence_attestation(&signer, tree, "holds links");
+    let (other_id, other) = fixtures::evidence_attestation(&signer, tree, "holds none");
+    let ids = fixtures::change_ids(limits::MAX_CHANGE_IDS + 1);
+    let (full, one_more) = ids.split_at(limits::MAX_CHANGE_IDS);
+    let put = |attestations: Vec<v1::Attestation>, change_ids: Vec<String>| {
+        let repository = repo.id.clone();
+        async move {
+            suite
+                .put_attestations(
+                    &suite.tokens.write,
+                    v1::PutAttestationsRequest {
+                        repository,
+                        attestations,
+                        change_ids,
+                    },
+                )
+                .await
+        }
+    };
+    let over =
+        |what: &str, result: Result<v1::PutAttestationsResponse, tonic::Status>, index: &str| {
+            let detail = expect_error(
+                what,
+                result,
+                tonic::Code::InvalidArgument,
+                reef_api::v1::ErrorKind::InvalidArgument,
+                reef_api::error::ATTESTATION_INVALID,
+            )?;
+            ensure(
+                detail.metadata.get("why").map(String::as_str) == Some("change_ids")
+                    && detail.metadata.get("index").map(String::as_str) == Some(index),
+                format!("{what}: metadata is {:?}", detail.metadata),
+            )
+        };
+
+    over(
+        "PutAttestations with 65 change ids",
+        put(vec![held.clone()], ids.clone()).await,
+        "0",
+    )?;
+    ensure(
+        by_id(suite, &repo.id, &id).await?.is_empty(),
+        "a refused 65th change id stored the attestation",
+    )?;
+
+    let mut twice = full.to_vec();
+    twice.push(full[0].clone());
+    let first = ok(
+        "PutAttestations with 64 change ids, one of them twice",
+        put(vec![held.clone()], twice).await,
+    )?;
+    ensure(
+        first.stored.len() == 1
+            && first.stored[0].id == id
+            && first.stored[0].change_ids == full
+            && first.stored[0].added_at.is_some(),
+        format!("PutAttestations acknowledged {:?}", first.stored),
+    )?;
+    ensure(
+        first.stored[0].attestation.is_none(),
+        "a PutAttestationsResponse carries an attestation",
+    )?;
+    let again = ok(
+        "PutAttestations of the same 64 change ids again",
+        put(vec![held.clone()], full.to_vec()).await,
+    )?;
+    ensure(
+        again.stored.len() == 1
+            && again.stored[0].attestation.is_none()
+            && again.stored[0].change_ids == full,
+        format!(
+            "PutAttestations of a stored attestation acknowledged {:?}",
+            again.stored
+        ),
+    )?;
+
+    over(
+        "PutAttestations adding a 65th change id",
+        put(vec![other, held], one_more.to_vec()).await,
+        "1",
+    )?;
+    ensure(
+        by_id(suite, &repo.id, &other_id).await?.is_empty(),
+        "a refused call stored the attestation beside the full one",
+    )?;
+    let kept = by_id(suite, &repo.id, &id).await?;
+    ensure(
+        kept.len() == 1 && kept[0].change_ids == full,
+        "a refused 65th change id changed the stored attestation",
+    )
+}
+
+/// Rows that hold a certificate, four witnesses and 64 change ids are listed
+/// in pages cut by their whole encoding (`messages_fit`).
+pub(crate) async fn large_listing_fits(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("large-listing", "").await?;
+    let signer = fixtures::key(43);
+    let authority = fixtures::key(44);
+    let certificate = fixtures::certificate(&signer, &authority);
+    let keys: Vec<reef_evidence::SigningKey> = (0u8..4).map(|n| fixtures::key(140 + n)).collect();
+    let change_ids = fixtures::change_ids(limits::MAX_CHANGE_IDS);
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    // 800 rows of about 6 KiB encoded, over 4 MiB together.
+    let mut written = Vec::new();
+    for call in 0..16 {
+        let attestations = (0..limits::MAX_ATTESTATIONS)
+            .map(|row| {
+                let (id, mut att) =
+                    fixtures::evidence_attestation(&signer, tree, &format!("listed {call}-{row}"));
+                att.certificate.clone_from(&certificate);
+                att.issuer_public_key = authority.public_key().spki().to_vec();
+                att.witnesses = keys
+                    .iter()
+                    .map(|key| fixtures::witness(&id, 1_700_000_000_000, key))
+                    .collect();
+                written.push(id);
+                att
+            })
+            .collect();
+        ok(
+            "PutAttestations with certificates and witnesses",
+            suite
+                .put_attestations(
+                    &suite.tokens.write,
+                    v1::PutAttestationsRequest {
+                        repository: repo.id.clone(),
+                        attestations,
+                        change_ids: change_ids.clone(),
+                    },
+                )
+                .await,
+        )?;
+    }
+
+    let mut listed = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let page = ok(
+            "ListAttestations of rows over 4 MiB",
+            suite
+                .list_attestations(
+                    &suite.tokens.read,
+                    v1::ListAttestationsRequest {
+                        repository: repo.id.clone(),
+                        page_size: 1_000,
+                        page_token,
+                        ..Default::default()
+                    },
+                )
+                .await,
+        )?;
+        ensure(
+            !page.attestations.is_empty(),
+            "a page of the large listing is empty",
+        )?;
+        let bytes: usize = page
+            .attestations
+            .iter()
+            .map(prost::Message::encoded_len)
+            .sum();
+        ensure(
+            bytes <= limits::MAX_BATCH_BYTES,
+            format!("a page holds {bytes} bytes of attestations"),
+        )?;
+        listed.extend(page.attestations.into_iter().map(|stored| stored.id));
+        page_token = page.next_page_token;
+        if page_token.is_empty() {
+            break;
+        }
+        ensure(listed.len() < written.len(), "the listing does not end")?;
+    }
+    ensure(
+        listed == written,
+        format!("the pages list {} of {} rows", listed.len(), written.len()),
+    )
 }
 
 /// `provenance_subjects`: a provenance record is found by its commit under

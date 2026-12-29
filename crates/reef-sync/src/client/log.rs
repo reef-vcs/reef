@@ -86,6 +86,12 @@ pub(super) fn check_operation(
 
 impl Repository {
     /// Every operation after `after_sequence`, in order.
+    ///
+    /// The listing is read whole: one of more than 100,000 operations or
+    /// 256 MiB fails and returns nothing. A caller with a long history keeps
+    /// the last sequence it has and asks again with `after_sequence`. This
+    /// method cannot stop part way, so what follows that sequence must itself
+    /// be within the caps.
     pub async fn list_store_operations(
         &self,
         after_sequence: u64,

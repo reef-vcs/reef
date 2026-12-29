@@ -651,8 +651,7 @@ pub struct Merge { pub witnesses: Vec<CheckedWitness>, pub change_ids: Vec<Strin
 pub fn merge(index: usize, existing: Option<&Existing>, checked: &Checked, change_ids: &[String]) -> Result<Merge, Status>;
 pub fn att_chain(previous: &[u8; 32], attestation_id: &str, witness_key_ids: &[String]) -> [u8; 32];
 pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Vec<v1::Witness>; // preferred, then earliest
-pub fn stored_bytes(envelope: &[u8], public_key: &[u8], certificate: &[u8], issuer_public_key: &[u8],
-                    witnesses: &[CheckedWitness]) -> usize;                  // ListAttestations' 3 MiB page measure
+pub fn page_weight(stored: &v1::StoredAttestation) -> usize;                // ListAttestations' 3 MiB page measure
 pub struct ListFilter { pub limit: usize }
 pub fn validate_list(request: &v1::ListAttestationsRequest) -> Result<ListFilter, Status>;
 

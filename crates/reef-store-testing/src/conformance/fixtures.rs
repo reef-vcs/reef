@@ -5,11 +5,16 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use reef_api::store::v1;
 use reef_evidence::provenance::{self, CommitDigest};
+use reef_evidence::session::{
+    Actor, Binding, Custody, IdentityKind, IdentityRef, Issuer, IssuerKind, PresenceProof, certify,
+};
 use reef_evidence::witness::{Timestamp, WitnessKind, WitnessStatement, sign_witness};
 use reef_evidence::{
     Claim, Envelope, Outcome, PAYLOAD_TYPE, SigningKey, TreeDigest, Verified, pae,
 };
 use reef_objects::{ChunkList, Commit, Entry, EntryValue, Object, ObjectId, Person, Tree};
+
+use crate::conformance::limits;
 
 /// A deterministic signing key from `seed`.
 pub(crate) fn key(seed: u8) -> SigningKey {
@@ -145,6 +150,74 @@ pub(crate) fn evidence_attestation(
             witnesses: Vec::new(),
         },
     )
+}
+
+/// `count` change ids, in order.
+pub(crate) fn change_ids(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("{n:032x}")).collect()
+}
+
+/// A session certificate binding `signer`'s key, issued by `authority`.
+pub(crate) fn certificate(signer: &SigningKey, authority: &SigningKey) -> Vec<u8> {
+    let binding = Binding {
+        public_key: signer.public_key().clone(),
+        identity: IdentityRef {
+            id: "idn_8f3a0c2d91e4b675".to_owned(),
+            name: "alice".to_owned(),
+            kind: IdentityKind::Person,
+        },
+        actor: Actor::Agent,
+        agent: None,
+        session: "ses_41c9e07ab2d35f18".to_owned(),
+        presence: PresenceProof::None,
+        custody: Custody::Client,
+        not_before_ms: 1_700_000_000_000,
+        not_after_ms: 1_700_000_600_000,
+        issuer: Issuer {
+            kind: IssuerKind::ReefDaemon,
+            key_id: authority.public_key().id().clone(),
+            host: "conformance".to_owned(),
+        },
+    };
+    certify(authority, &binding)
+        .expect("a valid binding")
+        .to_bytes()
+}
+
+/// An evidence attestation sent in at most 65,536 bytes, its base64
+/// unpadded, whose canonical form is longer.
+pub(crate) fn stretched_attestation(signer: &SigningKey) -> v1::Attestation {
+    let tree = TreeDigest::git("4b825dc642cb6eb9a060e54bf8d69288fbee4904").expect("a tree hex id");
+    let canonical = |padding: usize| {
+        let claim = Claim {
+            kind: "test".to_owned(),
+            result: Outcome::Pass,
+            target: None,
+            started_on: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            finished_on: UNIX_EPOCH + Duration::from_secs(1_700_000_060),
+            artifacts: Vec::new(),
+            annotations: [("pad".to_owned(), "x".repeat(padding).into())]
+                .into_iter()
+                .collect(),
+        };
+        claim.sign(&tree, signer).expect("a valid claim").to_bytes()
+    };
+    let mut padding = (limits::MAX_ENVELOPE_BYTES - canonical(0).len()) * 3 / 4 - 8;
+    let mut envelope = canonical(padding);
+    while envelope.len() <= limits::MAX_ENVELOPE_BYTES {
+        padding += 1;
+        envelope = canonical(padding);
+    }
+    envelope.retain(|byte| *byte != b'=');
+    assert!(
+        envelope.len() <= limits::MAX_ENVELOPE_BYTES,
+        "unpadded, it is within the limit"
+    );
+    v1::Attestation {
+        envelope,
+        public_key: signer.public_key().spki().to_vec(),
+        ..v1::Attestation::default()
+    }
 }
 
 /// A valid provenance attestation about `commit`, by `signer`.

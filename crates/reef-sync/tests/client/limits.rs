@@ -197,6 +197,42 @@ async fn a_change_id_no_store_accepts_is_not_sent() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_row_with_more_than_64_change_ids_is_not_sent() {
+    let fixture = fixture().await;
+    let signer = SigningKey::from_seed(&[3; 32]).expect("a key");
+    let ids: Vec<String> = (0..65).map(|n| format!("1{n:031x}")).collect();
+    let mut within = row(&signer, 1, &ids[0]);
+    within.change_ids = ids[..64].to_vec();
+    within.change_ids.push(ids[0].clone());
+    fixture
+        .repository
+        .put_attestations(std::slice::from_ref(&within))
+        .await
+        .expect("64 distinct ids");
+
+    // The good row's group sorts first, so only a check made before any
+    // request keeps it from being stored.
+    let mut over = row(&signer, 2, &ids[0]);
+    over.change_ids = ids.clone();
+    let rows = [row(&signer, 3, &"0".repeat(32)), over];
+    let error = fixture
+        .repository
+        .put_attestations(&rows)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&error, SyncError::Invalid(why) if why.contains("attestation 1")),
+        "{error:?}"
+    );
+    let listed = fixture
+        .repository
+        .list_attestations(AttestationQuery::default())
+        .await
+        .expect("listed");
+    assert_eq!(listed.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refused_attestation_is_named_by_the_callers_row() {
     let fixture = fixture().await;
     let signer = SigningKey::from_seed(&[3; 32]).expect("a key");

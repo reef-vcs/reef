@@ -27,6 +27,10 @@ pub(crate) const MAX_ATTESTATIONS: usize = 50;
 pub(crate) const MAX_WITNESSES: usize = 16;
 /// The most witnesses a response carries per attestation.
 pub(crate) const MAX_RESPONSE_WITNESSES: usize = 4;
+/// The most change ids one attestation holds.
+pub(crate) const MAX_CHANGE_IDS: usize = 64;
+/// The largest attestation envelope, in its canonical form.
+pub(crate) const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
 /// The most entries `REF_MOVED` and `OBJECTS_MISSING` metadata carry.
 pub(crate) const MAX_METADATA_ENTRIES: usize = 20;
 /// The most operations behind a subscription may be.

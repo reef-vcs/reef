@@ -227,6 +227,10 @@ fn store_ref(state: v1::RefState) -> Result<StoreRef, SyncError> {
 impl Repository {
     /// The bookmarks in `bookmarks` and the change refs in `change_ids`; with
     /// both empty, every ref.
+    ///
+    /// The listing is read whole: one of more than 1,000,000 refs or 256 MiB
+    /// fails and returns nothing. There is no `after_sequence` for refs, so a
+    /// caller of a repository that large names the refs it wants.
     pub async fn list_refs(
         &self,
         bookmarks: &[String],

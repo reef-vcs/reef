@@ -656,6 +656,37 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
         )?;
     }
 
+    // An issuer key with no certificate would be bytes that nothing checks.
+    let (_, mut stray) = fixtures::evidence_attestation(&signer, tree, "stray issuer");
+    stray.issuer_public_key = signer.public_key().spki().to_vec();
+    // An envelope within the limit as sent and over it as stored.
+    let stretched = fixtures::stretched_attestation(&signer);
+    for (what, attestation, why) in [
+        ("an issuer key and no certificate", stray, "certificate"),
+        ("an envelope over 65,536 bytes as stored", stretched, "size"),
+    ] {
+        let detail = expect_error(
+            &format!("PutAttestations with {what}"),
+            suite
+                .put_attestations(
+                    write,
+                    v1::PutAttestationsRequest {
+                        repository: repo.id.clone(),
+                        attestations: vec![attestation],
+                        change_ids: Vec::new(),
+                    },
+                )
+                .await,
+            tonic::Code::InvalidArgument,
+            reef_api::v1::ErrorKind::InvalidArgument,
+            reef_api::error::ATTESTATION_INVALID,
+        )?;
+        ensure(
+            detail.metadata.get("why").map(String::as_str) == Some(why),
+            format!("{what}: metadata is {:?}", detail.metadata),
+        )?;
+    }
+
     let listed = ok(
         "ListAttestations after refused forgeries",
         suite
@@ -757,6 +788,7 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
     )?;
 
     log::large_log_fits(suite).await?;
+    attestations::large_listing_fits(suite).await?;
 
     let repo = suite.fresh_repo("messages", "").await?;
     let write = &suite.tokens.write;
@@ -894,14 +926,18 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
                 v1::PutAttestationsRequest {
                     repository: repo.id,
                     attestations,
-                    change_ids: Vec::new(),
+                    change_ids: fixtures::change_ids(limits::MAX_CHANGE_IDS),
                 },
             )
             .await,
     )?;
+    // The largest answer a put has: every row with every id it can hold.
     ensure(
-        stored.stored.len() == limits::MAX_ATTESTATIONS,
-        "PutAttestations lost attestations",
+        stored.stored.len() == limits::MAX_ATTESTATIONS
+            && stored.stored.iter().all(|row| {
+                row.change_ids.len() == limits::MAX_CHANGE_IDS && row.attestation.is_none()
+            }),
+        "PutAttestations did not acknowledge 50 rows of 64 change ids",
     )?;
 
     let max = suite.max_response_len();
