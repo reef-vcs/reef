@@ -16,7 +16,9 @@
 //! depends on it for `reef executor` (R3.06, ADR 0060). `reef-policy`,
 //! the policy format and evaluator, follows `reef-evidence`'s rule: no Reef
 //! crate but `reef-error`, and no jj-lib, gRPC, tokio or SQLite; the daemon
-//! and `reef-vcs` depend on it (R3.07, ADR 0061).
+//! and `reef-vcs` depend on it (R3.07, ADR 0061). `reef-sync`, the store
+//! client the daemon will link, connects through `reef-client` and links no
+//! jj-lib and no `reef-lib` (R4.03, ADR 0127).
 
 #![allow(
     clippy::expect_used,
@@ -29,7 +31,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const MEMBERS: [&str; 19] = [
+const MEMBERS: [&str; 20] = [
     "reef-api",
     "reef-broker",
     "reef-client",
@@ -46,6 +48,7 @@ const MEMBERS: [&str; 19] = [
     "reef-store-core",
     "reef-store-testing",
     "reef-symbols",
+    "reef-sync",
     "reef-testing",
     "reef-vcs",
     "reef-web",
@@ -279,6 +282,7 @@ fn reef_dependencies(metadata: &Value, name: &str, kinds: &[&str]) -> Vec<String
 
 /// R2.05 test 1: the edges between Reef crates that keep the client thin.
 #[test]
+#[expect(clippy::too_many_lines, reason = "one assertion per crate")]
 fn crate_edges() {
     let metadata = metadata();
     let shipped = ["normal", "build"];
@@ -337,6 +341,19 @@ fn crate_edges() {
         reef_dependencies(&metadata, "reef-store-testing", &shipped),
         [
             "reef-api",
+            "reef-evidence",
+            "reef-objects",
+            "reef-store-core"
+        ]
+    );
+    // R4.03: the store client takes its TLS connection and token from reef-client and the
+    // protocol's limits from the core.
+    assert_eq!(
+        reef_dependencies(&metadata, "reef-sync", &shipped),
+        [
+            "reef-api",
+            "reef-client",
+            "reef-error",
             "reef-evidence",
             "reef-objects",
             "reef-store-core"
@@ -432,6 +449,7 @@ fn tls_is_ring_only() {
         "reef-evidence",
         "reef-store-core",
         "reef-store",
+        "reef-sync",
     ] {
         assert_unreachable(&metadata, root, &NO_TLS_BACKEND, false);
     }
@@ -536,6 +554,30 @@ fn reef_store_links_no_jj_or_daemon() {
     assert!(reached > 5, "reef-store: only {reached} packages reached");
 }
 
+/// R4.03: the store client links no jj-lib, reef-lib, reef-daemon or SQLite.
+#[test]
+fn reef_sync_links_no_jj_lib_or_daemon() {
+    let metadata = resolved_metadata();
+    let reached = assert_unreachable(
+        &metadata,
+        "reef-sync",
+        &[
+            "jj-lib",
+            "jj-core",
+            "jj-default-index",
+            "jj-dsl",
+            "jj-git-backend",
+            "jj-local-util",
+            "gix",
+            "rusqlite",
+            "reef-lib",
+            "reef-daemon",
+        ],
+        false,
+    );
+    assert!(reached > 20, "reef-sync: only {reached} packages reached");
+}
+
 /// R4.02: the publishable store crates reach no unpublished crate, so
 /// `cargo package` works (ADR 0129 decision 1).
 #[test]
@@ -543,6 +585,7 @@ fn store_crates_reach_no_unpublished_crate() {
     let metadata = resolved_metadata();
     assert_publishable(&metadata, "reef-store-core");
     assert_publishable(&metadata, "reef-store");
+    assert_publishable(&metadata, "reef-sync");
 }
 
 fn assert_publishable(metadata: &Value, root: &str) {

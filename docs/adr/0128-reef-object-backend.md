@@ -302,3 +302,8 @@ jj creates the directories inside an index directory and not the directory itsel
 jj records a workspace's directory relative to the parent of the store's directory, so a Reef map holds paths relative to `.jj/repo/workspace_store`, not `.jj/repo`. A copy of git's map would give wrong paths, so decision 14 step 1 writes it through the store. A workspace added to the git repository after that write is not in the new map, so the swap writes the map again while it holds `workspace_store/index.lock` (#742 item 6).
 
 A Reef-backend repository made before this amendment has `default` and `simple_workspace_store`, in jj's directories. It is opened, collected, backed up and restored as it is.
+
+## Amendment, 2026-12-29 (R4.03 PR 9b): `ListFiles` returns modes only when asked
+
+`FileEntry.git_mode` is set only in answers to `ListFilesRequest.include_directories`, which also adds directories to a recursive listing: without them a listing cannot name an empty directory or a directory's mode, so it cannot recompute a tree id anyway. A request without the flag is answered byte for byte as before, no directory's Reef tree is read a second time for it, and the modes count against no page it asked for. Symlinks and submodules carry a mode as files and directories do. A conflicted tree has no id to recompute, so its listing carries no mode.
+

@@ -20,6 +20,8 @@ pub const MAX_ATTESTATIONS: usize = 50;
 pub const MAX_WITNESSES: usize = 16;
 /// The most witnesses a response carries per attestation.
 pub const MAX_RESPONSE_WITNESSES: usize = 4;
+/// The most change ids one attestation holds.
+pub const MAX_CHANGE_IDS: usize = 64;
 /// The most updates one `UpdateRefs` call may carry.
 pub const MAX_REF_UPDATES: usize = 1000;
 /// The most entries `REF_MOVED` and `OBJECTS_MISSING` metadata carry.

@@ -46,6 +46,7 @@ fn entry(info: &FileEntryInfo) -> FileEntry {
         path: info.path.clone(),
         r#type: convert::entry_type(Some(info.kind)).into(),
         file_id: info.id.clone().unwrap_or_default(),
+        git_mode: info.git_mode.clone(),
     }
 }
 
@@ -163,6 +164,7 @@ impl FileService for FilesHandler {
         let options = ListOptions {
             dir,
             recursive: request.recursive,
+            include_directories: request.include_directories,
             after,
             limit: page.size(),
         };
