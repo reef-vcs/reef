@@ -1,0 +1,58 @@
+[package]
+name = "reef-store"
+description = "Reef store server: reef.store.v1 over Postgres and an S3-compatible bucket (R4.02, ADR 0129). Reef is version control for fleets of coding agents."
+readme = "README.md"
+keywords = ["vcs", "version-control", "agents", "store", "s3"]
+categories = ["development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[features]
+# The test doubles `bucket::{fs, fault}`, for this crate's own tests. It names no dependency, so
+# the crate stays publishable (ADR 0129 decision 1).
+testing = []
+
+[dependencies]
+reef-error.workspace = true
+async-trait.workspace = true
+# The S3 client is five operations of Reef's own over `hyper-util`'s pooled client and
+# `tokio-rustls`, signed with `ring`; responses are read by `quick-xml` (ADR 0129 decision 1).
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+jiff.workspace = true
+# `boot_now`: `clock_gettime` behind a safe wrapper.
+nix = { workspace = true, features = ["time"] }
+prometheus-client.workspace = true
+quick-xml.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tower.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# Path only, with no version, so `cargo package` strips it.
+reef-store = { path = ".", features = ["testing"] }
+hyper = { workspace = true, features = ["server"] }
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

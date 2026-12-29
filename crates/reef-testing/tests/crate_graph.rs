@@ -29,7 +29,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const MEMBERS: [&str; 18] = [
+const MEMBERS: [&str; 19] = [
     "reef-api",
     "reef-broker",
     "reef-client",
@@ -42,6 +42,7 @@ const MEMBERS: [&str; 18] = [
     "reef-pack",
     "reef-policy",
     "reef-shell",
+    "reef-store",
     "reef-store-core",
     "reef-store-testing",
     "reef-symbols",
@@ -327,6 +328,11 @@ fn crate_edges() {
         reef_dependencies(&metadata, "reef-store-core", &shipped),
         ["reef-api", "reef-evidence", "reef-objects"]
     );
+    // The server, whose edges grow with what it serves.
+    assert_eq!(
+        reef_dependencies(&metadata, "reef-store", &shipped),
+        ["reef-error"]
+    );
     assert_eq!(
         reef_dependencies(&metadata, "reef-store-testing", &shipped),
         [
@@ -425,6 +431,7 @@ fn tls_is_ring_only() {
         "reef-client",
         "reef-evidence",
         "reef-store-core",
+        "reef-store",
     ] {
         assert_unreachable(&metadata, root, &NO_TLS_BACKEND, false);
     }
@@ -501,12 +508,41 @@ fn reef_store_core_links_no_storage_tls_or_jj() {
     assert_unreachable(&metadata, "reef-store-core", &NO_TLS_BACKEND, false);
 }
 
+/// R4.02: the store server links no jj, daemon or local database, and neither
+/// test crate (ADR 0129 decision 1).
+#[test]
+fn reef_store_links_no_jj_or_daemon() {
+    let metadata = resolved_metadata();
+    let reached = assert_unreachable(
+        &metadata,
+        "reef-store",
+        &[
+            "jj-lib",
+            "jj-core",
+            "jj-default-index",
+            "jj-dsl",
+            "jj-git-backend",
+            "jj-local-util",
+            "reef-lib",
+            "reef-daemon",
+            "reef-pack",
+            "rusqlite",
+            "gix",
+            "reef-store-testing",
+            "reef-testing",
+        ],
+        false,
+    );
+    assert!(reached > 5, "reef-store: only {reached} packages reached");
+}
+
 /// R4.02: the publishable store crates reach no unpublished crate, so
 /// `cargo package` works (ADR 0129 decision 1).
 #[test]
 fn store_crates_reach_no_unpublished_crate() {
     let metadata = resolved_metadata();
     assert_publishable(&metadata, "reef-store-core");
+    assert_publishable(&metadata, "reef-store");
 }
 
 fn assert_publishable(metadata: &Value, root: &str) {
