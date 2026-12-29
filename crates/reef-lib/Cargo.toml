@@ -25,6 +25,8 @@ bench = false
 # `watchman_client` crate re-exported for the daemon's trigger subscriptions. Off by default; the
 # daemon turns it on.
 watchman = ["jj-lib/watchman", "dep:watchman_client"]
+# Lets a test abort a migration at a named point (`jj::migrate`). No released build has it.
+testing = []
 
 [dependencies]
 reef-error.workspace = true      # `reef_lib::error` (R2.05)
@@ -47,6 +49,7 @@ serde_json.workspace = true      # the `reef.lifecycle` operation attribute (R3.
 sha2.workspace = true            # conflict and conflicted-file ids (R3.25)
 humantime-serde.workspace = true
 tempfile.workspace = true        # jj's checkout, written by GC (issue #94)
+nix.workspace = true             # statvfs: migration's free-space floor (R4.03)
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true            # fcntl(F_GETPATH): a reported path's spelling on disk (R1.30)

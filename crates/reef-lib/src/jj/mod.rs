@@ -32,6 +32,7 @@ pub mod land;
 pub mod lifecycle;
 pub mod log;
 pub mod materialize;
+pub mod migrate;
 pub mod oplog;
 pub mod overlap;
 pub mod projection;
