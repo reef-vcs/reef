@@ -86,8 +86,15 @@ impl ServerCertVerifier for AnyCert {
 }
 
 /// One gRPC-web request over TLS and HTTP/2 to `addr`, at `[remote]
-/// origin`, with `bearer`: the response's headers and whole body.
-async fn post(addr: SocketAddr, path: &str, bearer: &str, body: Vec<u8>) -> (HeaderMap, Bytes) {
+/// origin`, with `bearer` and `agent` as its `reef-agent`: the response's
+/// headers and whole body.
+async fn post(
+    addr: SocketAddr,
+    path: &str,
+    bearer: &str,
+    agent: Option<&str>,
+    body: Vec<u8>,
+) -> (HeaderMap, Bytes) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -108,15 +115,17 @@ async fn post(addr: SocketAddr, path: &str, bearer: &str, body: Vec<u8>) -> (Hea
             .await
             .unwrap();
     tokio::spawn(conn);
-    let request = http::Request::builder()
+    let mut request = http::Request::builder()
         .method(Method::POST)
         .uri(format!("https://{AT_ORIGIN}{path}"))
         .header("host", AT_ORIGIN)
         .header("content-type", "application/grpc-web+proto")
         .header("origin", ORIGIN)
-        .header("authorization", format!("Bearer {bearer}"))
-        .body(Full::new(Bytes::from(body)))
-        .unwrap();
+        .header("authorization", format!("Bearer {bearer}"));
+    if let Some(agent) = agent {
+        request = request.header("reef-agent", agent);
+    }
+    let request = request.body(Full::new(Bytes::from(body))).unwrap();
     let response = sender.send_request(request).await.unwrap();
     let (parts, body) = response.into_parts();
     (parts.headers, body.collect().await.unwrap().to_bytes())
@@ -192,7 +201,26 @@ impl Phone {
         path: &str,
         request: &Q,
     ) -> Result<A, tonic::Status> {
-        let (headers, body) = post(self.addr, path, &self.token, frame(request)).await;
+        self.send(None, path, request).await
+    }
+
+    /// [`Phone::call`] with a `reef-agent`, as a page script could send.
+    pub async fn call_naming_agent<Q: prost::Message, A: prost::Message + Default>(
+        &self,
+        agent: &str,
+        path: &str,
+        request: &Q,
+    ) -> Result<A, tonic::Status> {
+        self.send(Some(agent), path, request).await
+    }
+
+    async fn send<Q: prost::Message, A: prost::Message + Default>(
+        &self,
+        agent: Option<&str>,
+        path: &str,
+        request: &Q,
+    ) -> Result<A, tonic::Status> {
+        let (headers, body) = post(self.addr, path, &self.token, agent, frame(request)).await;
         let (message, trailers) = split(&body);
         let refused = tonic::Status::from_header_map(&headers)
             .or_else(|| tonic::Status::from_header_map(&trailers))
@@ -300,6 +328,7 @@ pub async fn pair_for(client: &Client, addr: SocketAddr, name: &str, identity: &
         addr,
         "/reef.api.v1.RemoteService/RedeemPairing",
         &format!("reef_pair_{code}"),
+        None,
         frame(&v1::RedeemPairingRequest {}),
     )
     .await;

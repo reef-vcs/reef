@@ -326,17 +326,16 @@ async fn current_authority(client: &Client) -> String {
         .key_id
 }
 
-/// `RequestApproval` over the socket, as `reef evidence add --verified`
-/// sends it: `key`'s proof for `identity`, the actor `human` and a new
-/// session.
-async fn request_approval(
+/// A `RequestApproval` as `reef evidence add --verified` sends it: `key`'s
+/// proof for `identity`, the actor `human` and a new session.
+async fn approval_request(
     client: &Client,
     identity: &str,
     repo: &str,
     revision: &str,
     statement: Vec<u8>,
     key: &SigningKey,
-) -> Result<v1::Approval, ClientError> {
+) -> RequestApprovalRequest {
     let authority = reef_evidence::KeyId::parse(&current_authority(client).await).unwrap();
     let proof = sign_proof(
         key,
@@ -347,16 +346,29 @@ async fn request_approval(
             session: "",
         },
     );
+    RequestApprovalRequest {
+        identity: identity.to_owned(),
+        repo: repo.to_owned(),
+        workspace: String::new(),
+        revision: revision.to_owned(),
+        statement,
+        public_key: key.public_key().spki().to_vec(),
+        proof,
+    }
+}
+
+/// [`approval_request`] sent over the socket.
+async fn request_approval(
+    client: &Client,
+    identity: &str,
+    repo: &str,
+    revision: &str,
+    statement: Vec<u8>,
+    key: &SigningKey,
+) -> Result<v1::Approval, ClientError> {
+    let request = approval_request(client, identity, repo, revision, statement, key).await;
     client
-        .request_approval(RequestApprovalRequest {
-            identity: identity.to_owned(),
-            repo: repo.to_owned(),
-            workspace: String::new(),
-            revision: revision.to_owned(),
-            statement,
-            public_key: key.public_key().spki().to_vec(),
-            proof,
-        })
+        .request_approval(request)
         .await
         .map(|response| response.approval.unwrap())
 }
@@ -2166,6 +2178,103 @@ async fn web_evidence_records_no_page_agent() {
         added.added_by_agent, "",
         "a reef-agent a page sends is not recorded"
     );
+    daemon.stop().await;
+}
+
+// #365 (ADR 0086): a page's approval request records its web UI session and
+// no `reef-agent` it sends, on the approval and on the key its approve
+// certifies. A socket caller's is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_approval_records_no_page_agent() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let page = ui(client).await;
+    let mut passkey = Authenticator::new(Algorithm::EdDsa);
+    let registered = register(&page, &mut passkey, "alice", None).await.unwrap();
+    let page_session = registered.created_web_session.unwrap();
+    let change = commit_on(client, &repo.id, "root()", &[("a.txt", "a\n")]).await;
+    let statement = payload(&signoff(None), &change.tree_id);
+
+    let http = HttpClient::builder(TokioExecutor::new()).build(web_connector());
+    let service = InterceptedService::new(
+        GrpcWebClientLayer::new().layer(http),
+        AgentBearer(page.token.clone()),
+    );
+    let origin: Uri = page.session.url.parse().unwrap();
+    let request = approval_request(
+        client,
+        "alice",
+        &repo.id,
+        &change.commit_id,
+        statement.clone(),
+        &fresh_key(),
+    )
+    .await;
+    let requested = IdentityServiceClient::with_origin(service, origin)
+        .request_approval(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .approval
+        .unwrap();
+    assert_eq!(
+        requested.requested_by_agent, "",
+        "a reef-agent a page sends is not recorded"
+    );
+    assert_eq!(requested.requested_through, "web");
+    assert_eq!(requested.requested_web_session, Some(page_session));
+    let key = approve(&page, &requested, &mut passkey)
+        .await
+        .unwrap()
+        .key
+        .unwrap();
+    assert_eq!(key.issued_by_agent, "");
+
+    let planner = client.clone().with_agent("planner-1").unwrap();
+    let from_socket = request_approval(
+        &planner,
+        "alice",
+        &repo.id,
+        &change.commit_id,
+        statement,
+        &fresh_key(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(from_socket.requested_by_agent, "planner-1");
+    assert_eq!(from_socket.requested_through, "socket");
+    daemon.stop().await;
+}
+
+// #365 (R3.40): a paired phone's call is a page's, so its approval request
+// records no `reef-agent` it sends either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_approval_records_no_page_agent() {
+    let (daemon, repo) = fixture_with(device::phone_daemon).await;
+    let client = &daemon.client;
+    create_identity(client, "alice").await;
+    let addr = device::listening(&daemon).await;
+    let phone = device::pair_for(client, addr, "alice-phone", "alice").await;
+    let change = commit_on(client, &repo.id, "root()", &[("a.txt", "a\n")]).await;
+    let request = approval_request(
+        client,
+        "alice",
+        &repo.id,
+        &change.commit_id,
+        payload(&signoff(None), &change.tree_id),
+        &fresh_key(),
+    )
+    .await;
+    let requested: v1::RequestApprovalResponse = phone
+        .call_naming_agent(
+            "planner-1",
+            "/reef.api.v1.IdentityService/RequestApproval",
+            &request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(requested.approval.unwrap().requested_by_agent, "");
     daemon.stop().await;
 }
 
