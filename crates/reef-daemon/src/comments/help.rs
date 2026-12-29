@@ -512,7 +512,7 @@ pub async fn withdraw(
     tokio::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
-            crate::testing::comment_step().await;
+            state.comments.test_hold.step().await;
             withdraw_inner(&state, request).await
         }
         .instrument(span),

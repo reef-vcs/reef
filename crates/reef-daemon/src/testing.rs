@@ -278,68 +278,79 @@ pub(crate) fn snapshot_caller(scheduler: &crate::snapshot::Scheduler) -> Snapsho
     SnapshotCaller(scheduler)
 }
 
-/// Holds every comment write in its spawned task while a test holds
-/// [`hold_comments`]. Nextest runs each test in its own process.
-static COMMENT_HOLD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
-
-/// Taken when a comment write reaches [`hold_comments`]' hold.
-static COMMENT_REACHED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
-
-/// Told when a comment write held in its spawned task has seen its caller
-/// give up.
-static COMMENT_CALLER_GONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
-
-/// Holds every comment write in its spawned task while the guard lives, so a
-/// test can reset its request there (#619).
-pub async fn hold_comments() -> tokio::sync::RwLockWriteGuard<'static, ()> {
-    COMMENT_HOLD.write().await
+/// One daemon's hold on its comment writes. A process-wide one would let
+/// tests that share a process under `cargo test` take each other's signals
+/// (#734).
+#[derive(Debug)]
+pub struct CommentHold {
+    writes: tokio::sync::RwLock<()>,
+    reached: tokio::sync::Semaphore,
+    caller_gone: tokio::sync::Semaphore,
 }
 
-/// Waits until a comment write reaches [`hold_comments`]' hold.
-pub async fn comment_reached() {
-    let _permit = COMMENT_REACHED
-        .acquire()
-        .await
-        .expect("the semaphore is never closed");
-}
-
-/// Waits until a comment write held in its spawned task ([`hold_comments`])
-/// has seen its caller give up.
-pub async fn comment_caller_gone() {
-    let _permit = COMMENT_CALLER_GONE
-        .acquire()
-        .await
-        .expect("the semaphore is never closed");
-}
-
-/// Holds a comment write in its spawned task while a test holds
-/// [`hold_comments`]. A caller that gives up does not end the hold: the
-/// write already spawned goes on (#619). Signals [`comment_reached`] when it
-/// reaches the hold.
-pub(crate) async fn comment_step() {
-    if COMMENT_HOLD.try_read().is_ok() {
-        return;
-    }
-    COMMENT_REACHED.add_permits(1);
-    let _held = COMMENT_HOLD.read().await;
-}
-
-/// Signals [`comment_caller_gone`] when dropped while a comment write is
-/// held, in the handler future: a reset request drops it while the spawned
-/// write goes on (#619).
-pub(crate) struct CommentCaller(());
-
-impl Drop for CommentCaller {
-    fn drop(&mut self) {
-        if COMMENT_HOLD.try_read().is_err() {
-            COMMENT_CALLER_GONE.add_permits(1);
+impl Default for CommentHold {
+    fn default() -> Self {
+        CommentHold {
+            writes: tokio::sync::RwLock::default(),
+            reached: tokio::sync::Semaphore::new(0),
+            caller_gone: tokio::sync::Semaphore::new(0),
         }
     }
 }
 
-/// A [`CommentCaller`] guard.
-pub(crate) fn comment_caller() -> CommentCaller {
-    CommentCaller(())
+impl CommentHold {
+    /// Holds every comment write in its spawned task while the guard lives,
+    /// so a test can reset its request there (#619).
+    pub async fn hold(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.writes.write().await
+    }
+
+    /// Waits until a comment write reaches the hold.
+    pub async fn reached(&self) {
+        let _permit = self
+            .reached
+            .acquire()
+            .await
+            .expect("the semaphore is never closed");
+    }
+
+    /// Waits until a held comment write has seen its caller give up.
+    pub async fn caller_gone(&self) {
+        let _permit = self
+            .caller_gone
+            .acquire()
+            .await
+            .expect("the semaphore is never closed");
+    }
+
+    /// Holds a comment write in its spawned task while a test holds
+    /// [`CommentHold::hold`]. A caller that gives up does not end the hold:
+    /// the write already spawned goes on (#619).
+    pub(crate) async fn step(&self) {
+        if self.writes.try_read().is_ok() {
+            return;
+        }
+        self.reached.add_permits(1);
+        let _held = self.writes.read().await;
+    }
+
+    /// A [`CommentCaller`] guard.
+    pub(crate) fn caller(&self) -> CommentCaller<'_> {
+        CommentCaller(self)
+    }
+}
+
+/// Signals [`CommentHold::caller_gone`] when dropped while a comment write is
+/// held, in the handler future: a reset request drops it while the spawned
+/// write goes on (#619).
+pub(crate) struct CommentCaller<'a>(&'a CommentHold);
+
+impl Drop for CommentCaller<'_> {
+    fn drop(&mut self) {
+        if self.0.writes.try_read().is_err() {
+            self.0.caller_gone.add_permits(1);
+        }
+    }
 }
 
 /// Holds every lifecycle transition in its spawned task while a test holds
