@@ -1,8 +1,8 @@
 //! jj-lib store factories with the `reef` backend (ADR 0128 decisions 6, 12 and 13).
 //!
-//! jj's operation store, operation heads store, index and working copy stay jj's;
-//! only the object backend is added. A store remote is resolved from
-//! `.jj/repo/store/reef/remote.toml` through a [`SourceResolver`].
+//! jj's operation store, index and working copy stay jj's, and the operation heads store is
+//! jj's in another directory (`op_heads`); only the object backend is new. A store
+//! remote is resolved from `.jj/repo/store/reef/remote.toml` through a [`SourceResolver`].
 
 use std::io;
 use std::path::Path;
@@ -15,6 +15,7 @@ use jj_lib::simple_backend::SimpleBackend;
 use reef_pack::ObjectSource;
 use serde::{Deserialize, Serialize};
 
+use super::op_heads::ReefOpHeadsStore;
 use super::reef_backend::ReefBackend;
 
 /// A repository's store remote, as `.jj/repo/store/reef/remote.toml` records it
@@ -67,9 +68,9 @@ impl BackendKind {
     }
 }
 
-/// jj-lib's default store factories plus the `reef` backend. Its factory reads
-/// `remote.toml` under the store directory and resolves the source through
-/// `sources`; a repository without `remote.toml` resolves to no remote.
+/// jj-lib's default store factories plus the `reef` backend and its op heads store. The
+/// backend's factory reads `remote.toml` under the store directory and resolves the source
+/// through `sources`; a repository without `remote.toml` resolves to no remote.
 pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
     let mut factories = default_backend_factories();
     // Reef repositories use git or reef; jj's Simple backend would otherwise
@@ -82,6 +83,10 @@ pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
                 "the Simple backend is not a supported Reef repository",
             )))
         }),
+    );
+    factories.add_op_heads_store(
+        ReefOpHeadsStore::NAME,
+        Box::new(|_settings, store_path| Ok(Box::new(ReefOpHeadsStore::load(store_path)))),
     );
     factories.add_backend(
         ReefBackend::NAME,

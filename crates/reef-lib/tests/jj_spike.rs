@@ -979,6 +979,65 @@ async fn init_reef_creates_an_openable_repo() {
     assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
 }
 
+// ADR 0128's 2026-12-29 amendment: migration renames a Reef repository over
+// `.jj/repo` while a `jj` process that loaded the git store may still publish.
+// An operation from it in the Reef op heads names a parent the Reef op store
+// lacks, so the repository would never open again.
+#[tokio::test]
+async fn a_process_that_loaded_the_git_store_cannot_publish_into_a_reef_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let (git, reef) = (dir.path().join("git"), dir.path().join("reef"));
+    std::fs::create_dir(&git).unwrap();
+    std::fs::create_dir(&reef).unwrap();
+    init_colocated_git(&git).await;
+    let stale = open(&git).await.readonly();
+    let mut tx = stale.start_transaction();
+    let wc = stale
+        .view()
+        .get_wc_commit_id(jj_lib::ref_name::WorkspaceName::DEFAULT)
+        .unwrap()
+        .clone();
+    // Only a bookmark moves, so no commit write stops it first.
+    tx.repo_mut().set_local_bookmark_target(
+        jj_lib::ref_name::RefName::new("pushed"),
+        jj_lib::op_store::RefTarget::normal(wc),
+    );
+
+    let migrated = Repo::init_reef(&reef, &settings()).await.unwrap().op_id();
+    std::fs::rename(git.join(".jj/repo"), git.join(".jj/repo.git-backend")).unwrap();
+    std::fs::rename(reef.join(".jj/repo"), git.join(".jj/repo")).unwrap();
+
+    let published = tx.commit("push bookmark pushed").await;
+    let reopened = Repo::open(&git, &settings()).await;
+    assert!(
+        published.is_err() && reopened.as_ref().is_ok_and(|repo| repo.op_id() == migrated),
+        "stale publish: {:?}; reopen: {:?}",
+        published.map(|repo| repo.op_id().hex()),
+        reopened.map(|repo| repo.op_id()),
+    );
+}
+
+// A Reef repository made before ADR 0128's 2026-12-29 amendment keeps its heads where jj
+// does, and is opened as it is.
+#[tokio::test]
+async fn a_reef_repository_with_jj_op_heads_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let op_id = Repo::init_reef(dir.path(), &settings())
+        .await
+        .unwrap()
+        .op_id();
+    let jj = dir.path().join(".jj/repo");
+    assert_eq!(reef_lib::jj::op_heads_dir(&jj), "op_heads/reef/heads");
+    std::fs::rename(jj.join("op_heads/reef/heads"), jj.join("op_heads/heads")).unwrap();
+    std::fs::write(jj.join("op_heads/type"), "simple_op_heads_store").unwrap();
+
+    assert_eq!(reef_lib::jj::op_heads_dir(&jj), "op_heads/heads");
+    let mut repo = open(dir.path()).await;
+    assert_eq!(repo.op_id(), op_id);
+    write(dir.path(), "a.txt", "a");
+    assert!(repo.snapshot("test").await.unwrap().changed);
+}
+
 // N8, R4.03 PR 6: jj's Simple backend is not a Reef repository, so it fails to
 // load rather than being reported as `BackendKind::Git`.
 #[tokio::test]

@@ -8,11 +8,16 @@ use std::sync::Arc;
 use jj_lib::backend::{Backend as _, BackendError, SymlinkId};
 use jj_lib::commit::Commit;
 use jj_lib::default_backend_factories::{
-    default_working_copy_factories, default_workspace_loader_factory,
+    default_index_store_initializer, default_op_store_initializer,
+    default_submodule_store_initializer, default_working_copy_factories,
+    default_working_copy_factory, default_workspace_loader_factory,
+    default_workspace_store_initializer,
 };
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceName;
-use jj_lib::repo::{BackendInitializer, ReadonlyRepo, Repo as _, RepoLoaderError};
+use jj_lib::repo::{
+    BackendInitializer, OpHeadsStoreInitializer, ReadonlyRepo, Repo as _, RepoLoaderError,
+};
 use jj_lib::repo_path::RepoPath;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
@@ -20,6 +25,7 @@ use jj_lib::workspace::{Workspace, WorkspaceInitError, WorkspaceLoadError};
 use reef_pack::ObjectCache;
 
 use super::factories::{BackendKind, NoSources, store_factories};
+use super::op_heads::ReefOpHeadsStore;
 use super::oplog::{IMPORT_GIT_HEAD, OpKind, OpMeta};
 use super::reef_backend::ReefBackend;
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -361,12 +367,22 @@ impl Repo {
         };
         let signer = jj_lib::signing_factory::signer_from_settings(settings)
             .map_err(WorkspaceInitError::from)?;
-        let (workspace, repo) = Workspace::init_with_backend(
+        let op_heads_initializer: &OpHeadsStoreInitializer<'_> =
+            &|_settings, store_path, root_op_id| {
+                Ok(Box::new(ReefOpHeadsStore::init(store_path, root_op_id)?))
+            };
+        let (workspace, repo) = Workspace::init_with_factories(
             settings,
             path,
             WorkspaceName::DEFAULT,
             backend_initializer,
             signer,
+            default_workspace_store_initializer(),
+            default_op_store_initializer(),
+            op_heads_initializer,
+            default_index_store_initializer(),
+            default_submodule_store_initializer(),
+            &*default_working_copy_factory(),
         )
         .await
         .map_err(InitError::from)

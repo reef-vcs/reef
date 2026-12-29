@@ -1000,6 +1000,14 @@ async fn a_reef_backend_repository_restores() {
         .unwrap()
         .count();
     assert!(packs > 0, "the Reef packs were copied");
+    // The copy keeps Reef's heads directory, or a restored repository would not open.
+    let mut copied_heads: Vec<String> = std::fs::read_dir(copied.join("op_heads/reef/heads"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    copied_heads.sort();
+    assert_eq!(copied_heads, live_heads(&repo.root));
+    assert!(!copied.join("op_heads/heads").exists());
 
     // Mark every copied object on_store = 1, so restore must clear the
     // flags itself (not merely inherit the backup's).
@@ -1033,6 +1041,7 @@ async fn a_reef_backend_repository_restores() {
             |row| row.get(0),
         )
         .unwrap();
+    assert!(!repo.root.join(".jj/repo/op_heads/heads").exists());
     assert!(total > 0, "objects came back");
     assert_eq!(on_store, 0, "every restored object has on_store 0");
     drop(conn);

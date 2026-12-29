@@ -31,6 +31,7 @@ pub mod land;
 pub mod lifecycle;
 pub mod log;
 pub mod materialize;
+mod op_heads;
 pub mod oplog;
 pub mod overlap;
 pub mod projection;
@@ -57,6 +58,7 @@ pub use gc::{
 pub use git::{ImportRefsError, ImportRefsOutcome};
 pub use ignore::IgnoreSources;
 pub use materialize::{MaterializeError, MaterializeStats, TreeStateEntry, TreeStateReadError};
+pub use op_heads::op_heads_dir;
 pub use oplog::{OpKind, OpMeta};
 pub use reef_backend::ReefBackend;
 pub use repo::{

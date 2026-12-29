@@ -1,10 +1,9 @@
 //! `git_map` and `git_claims` (ADR 0128 decision 15): checked pairings and claims kept apart.
 
 use reef_objects::ObjectId;
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::cache::{CacheError, hex};
-use crate::index::Index;
+use crate::cache::{CacheError, ObjectCache, WriterState, hex, lock_writer};
 
 /// The object kinds `git_map` and `git_claims` pair with git ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,20 +40,31 @@ pub enum Recorded {
     },
 }
 
-/// The checked pairings and claims of one object cache.
-#[derive(Debug)]
+/// The checked pairings and claims of one object cache. The two tables promise different
+/// things. A `git_map` row says that its object is saved: it commits in the same transaction
+/// as the object, or later. A `git_claims` row is only a hint about what to check: it says
+/// nothing about whether the object is here.
 pub struct GitMap<'a> {
-    index: &'a Index,
+    cache: &'a ObjectCache,
+}
+
+impl std::fmt::Debug for GitMap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitMap").finish_non_exhaustive()
+    }
 }
 
 impl<'a> GitMap<'a> {
-    pub(crate) fn new(index: &'a Index) -> GitMap<'a> {
-        GitMap { index }
+    pub(crate) fn new(cache: &'a ObjectCache) -> GitMap<'a> {
+        GitMap { cache }
     }
 
-    /// Records a pairing only after this machine checked it. The first checked pairing for a
-    /// git id and kind wins; a later one is refused, stays a claim and is logged. A matching
-    /// claim is removed when its pairing is checked.
+    /// Records a pairing only after this machine checked it, for an object that is saved or
+    /// pending here; any other object is refused. The pairing commits with the next flush,
+    /// never before its object. The first checked pairing for a git id and kind wins; a later
+    /// one is refused, stays a claim and is logged. A matching claim is removed when its
+    /// pairing commits. The answer is as of this instance: a pairing another instance commits
+    /// before this one's flush wins.
     pub fn record_checked(
         &self,
         kind: MapKind,
@@ -62,58 +72,34 @@ impl<'a> GitMap<'a> {
         reef: &ObjectId,
     ) -> Result<Recorded, CacheError> {
         check_git_id(git_id)?;
-        let kind_byte = kind.as_u8();
-        let recorded = self.index.immediate(|conn| {
-            let existing: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT reef_id FROM git_map WHERE kind = ?1 AND git_id = ?2",
-                    params![kind_byte, git_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing {
-                let kept = ObjectId::from_bytes(&existing)
-                    .map_err(|error| CacheError::Corrupt(format!("git_map reef_id: {error}")))?;
-                if kept == *reef {
-                    conn.execute(
-                        "DELETE FROM git_claims WHERE kind = ?1 AND git_id = ?2 AND reef_id = ?3",
-                        params![kind_byte, git_id, reef.as_bytes().as_slice()],
-                    )?;
-                    Ok(Recorded::Same)
-                } else {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) \
-                         VALUES (?1, ?2, ?3)",
-                        params![kind_byte, git_id, reef.as_bytes().as_slice()],
-                    )?;
-                    Ok(Recorded::RefusedSecond { kept })
-                }
-            } else {
-                conn.execute(
-                    "INSERT INTO git_map (kind, git_id, reef_id) VALUES (?1, ?2, ?3)",
-                    params![kind_byte, git_id, reef.as_bytes().as_slice()],
-                )?;
-                conn.execute(
-                    "DELETE FROM git_claims WHERE kind = ?1 AND git_id = ?2 AND reef_id = ?3",
-                    params![kind_byte, git_id, reef.as_bytes().as_slice()],
-                )?;
-                Ok(Recorded::New)
-            }
-        })?;
-        if let Recorded::RefusedSecond { kept } = recorded {
-            tracing::warn!(
-                kind = kind_byte,
-                git_id = %hex(git_id),
-                kept = %kept.hex(),
-                refused = %reef.hex(),
-                "a later checked pairing lost to the first"
-            );
+        let mut writer = lock_writer(&self.cache.writer);
+        if !self.cache.holds(reef)? {
+            return Err(CacheError::InvalidArgument(format!(
+                "object {} is not saved, so git_map cannot name it",
+                reef.hex()
+            )));
         }
-        Ok(recorded)
+        let kept = self.pairing(&writer, kind, git_id)?;
+        if let Some(kept) = kept
+            && kept != *reef
+        {
+            self.record_claim(kind, git_id, reef)?;
+            warn_refused(kind, git_id, &kept, reef);
+            return Ok(Recorded::RefusedSecond { kept });
+        }
+        writer.pairings.insert((kind, git_id.to_vec()), *reef);
+        self.cache.flush_if_full(&mut writer)?;
+        Ok(if kept.is_some() {
+            Recorded::Same
+        } else {
+            Recorded::New
+        })
     }
 
-    /// Records a claim read from a commit's `git_origin`. Claims are never read to resolve,
-    /// alias or export an id.
+    /// Records a claim read from a commit's `git_origin`. A claim is a hint about what to
+    /// check, so its object need not be here. Claims are never read to resolve, alias or
+    /// export an id, nothing may conclude from one that an object was saved or converted, and
+    /// a migration never resumes from them.
     pub fn record_claim(
         &self,
         kind: MapKind,
@@ -121,37 +107,35 @@ impl<'a> GitMap<'a> {
         reef: &ObjectId,
     ) -> Result<(), CacheError> {
         check_git_id(git_id)?;
-        let conn = self.index.conn();
-        conn.execute(
-            "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) VALUES (?1, ?2, ?3)",
-            params![kind.as_u8(), git_id, reef.as_bytes().as_slice()],
-        )?;
-        Ok(())
+        insert_claim(&self.cache.index.conn(), kind, git_id, reef)
     }
 
     /// The checked Reef object for a git id, if this machine checked one.
     pub fn to_reef(&self, kind: MapKind, git_id: &[u8]) -> Result<Option<ObjectId>, CacheError> {
-        let conn = self.index.conn();
-        let found: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT reef_id FROM git_map WHERE kind = ?1 AND git_id = ?2",
-                params![kind.as_u8(), git_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        found
-            .map(|bytes| {
-                ObjectId::from_bytes(&bytes)
-                    .map_err(|error| CacheError::Corrupt(format!("git_map reef_id: {error}")))
-            })
-            .transpose()
+        let writer = lock_writer(&self.cache.writer);
+        self.pairing(&writer, kind, git_id)
     }
 
-    /// Every claim naming a git id and kind, ordered by Reef id. Reads committed state only:
-    /// claims from pending inserts become visible after a flush, so a caller in the instance that
-    /// inserted them must flush first.
+    /// The committed pairing, else the one waiting for this instance's flush.
+    fn pairing(
+        &self,
+        writer: &WriterState,
+        kind: MapKind,
+        git_id: &[u8],
+    ) -> Result<Option<ObjectId>, CacheError> {
+        Ok(match committed(&self.cache.index.conn(), kind, git_id)? {
+            Some(kept) => Some(kept),
+            None => writer.pairings.get(&(kind, git_id.to_vec())).copied(),
+        })
+    }
+
+    /// Every claim naming a git id and kind, ordered by Reef id. A claim says nothing about
+    /// whether its object is here, so nothing may conclude from one that the object was saved
+    /// or converted. Claims from pending inserts become visible after a flush, so a caller in
+    /// the instance that inserted them must flush first.
     pub fn claims(&self, kind: MapKind, git_id: &[u8]) -> Result<Vec<ObjectId>, CacheError> {
-        let conn = self.index.conn();
+        self.cache.flush_pairings()?;
+        let conn = self.cache.index.conn();
         let mut statement = conn.prepare(
             "SELECT reef_id FROM git_claims WHERE kind = ?1 AND git_id = ?2 ORDER BY reef_id",
         )?;
@@ -170,7 +154,8 @@ impl<'a> GitMap<'a> {
 
     /// The checked git ids for a Reef object and kind, ordered by git id.
     pub fn to_git(&self, kind: MapKind, reef: &ObjectId) -> Result<Vec<Vec<u8>>, CacheError> {
-        let conn = self.index.conn();
+        self.cache.flush_pairings()?;
+        let conn = self.cache.index.conn();
         let mut statement = conn.prepare(
             "SELECT git_id FROM git_map WHERE kind = ?1 AND reef_id = ?2 ORDER BY git_id",
         )?;
@@ -184,6 +169,86 @@ impl<'a> GitMap<'a> {
         }
         Ok(ids)
     }
+}
+
+/// Commits one checked pairing inside a flush's transaction, after the flush's object rows.
+pub(crate) fn apply_pairing(
+    conn: &Connection,
+    kind: MapKind,
+    git_id: &[u8],
+    reef: &ObjectId,
+) -> Result<(), CacheError> {
+    // Another instance's GC can have collected the object since it was checked.
+    let saved = *reef == ObjectId::EMPTY_TREE
+        || conn
+            .prepare_cached("SELECT 1 FROM objects WHERE id = ?1")?
+            .exists(params![reef.as_bytes().as_slice()])?;
+    if !saved {
+        tracing::warn!(
+            git_id = %hex(git_id),
+            reef = %reef.hex(),
+            "dropping a pairing whose object is no longer saved"
+        );
+        return Ok(());
+    }
+    if let Some(kept) = committed(conn, kind, git_id)?
+        && kept != *reef
+    {
+        warn_refused(kind, git_id, &kept, reef);
+        return insert_claim(conn, kind, git_id, reef);
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO git_map (kind, git_id, reef_id) VALUES (?1, ?2, ?3)",
+        params![kind.as_u8(), git_id, reef.as_bytes().as_slice()],
+    )?;
+    conn.execute(
+        "DELETE FROM git_claims WHERE kind = ?1 AND git_id = ?2 AND reef_id = ?3",
+        params![kind.as_u8(), git_id, reef.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+fn committed(
+    conn: &Connection,
+    kind: MapKind,
+    git_id: &[u8],
+) -> Result<Option<ObjectId>, CacheError> {
+    let found: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT reef_id FROM git_map WHERE kind = ?1 AND git_id = ?2",
+            params![kind.as_u8(), git_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    found
+        .map(|bytes| {
+            ObjectId::from_bytes(&bytes)
+                .map_err(|error| CacheError::Corrupt(format!("git_map reef_id: {error}")))
+        })
+        .transpose()
+}
+
+fn insert_claim(
+    conn: &Connection,
+    kind: MapKind,
+    git_id: &[u8],
+    reef: &ObjectId,
+) -> Result<(), CacheError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO git_claims (kind, git_id, reef_id) VALUES (?1, ?2, ?3)",
+        params![kind.as_u8(), git_id, reef.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+fn warn_refused(kind: MapKind, git_id: &[u8], kept: &ObjectId, refused: &ObjectId) {
+    tracing::warn!(
+        kind = kind.as_u8(),
+        git_id = %hex(git_id),
+        kept = %kept.hex(),
+        refused = %refused.hex(),
+        "a later checked pairing lost to the first"
+    );
 }
 
 fn check_git_id(git_id: &[u8]) -> Result<(), CacheError> {
