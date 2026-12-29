@@ -126,8 +126,10 @@ unpack_s3_server() {
 }
 
 up_native() {
-    local pg_bin version dir s3 pg_port key secret
-    pg_bin=${PG_BIN:-$(command -v pg_config >/dev/null && pg_config --bindir || true)}
+    local pg_bin=${PG_BIN:-} version dir s3 pg_port key secret
+    if [[ -z $pg_bin ]] && command -v pg_config >/dev/null; then
+        pg_bin=$(pg_config --bindir)
+    fi
     [[ -x "$pg_bin/initdb" ]] || die "set PG_BIN to a directory holding initdb and pg_ctl"
     version=$("$pg_bin/initdb" --version | sed -E 's/.* ([0-9]+).*/\1/')
     ((version >= 16)) || die "Postgres $version is too old; the store needs 16 or later"
