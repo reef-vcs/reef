@@ -1051,7 +1051,10 @@ impl IdentityService for IdentityHandler {
         &self,
         request: Request<RequestApprovalRequest>,
     ) -> Result<Response<RequestApprovalResponse>, Status> {
-        let agent = super::agent_of(request.metadata())?;
+        // A page's request is a person's: its `reef-agent` is not recorded
+        // (ADR 0086), a paired device's included.
+        let agent =
+            super::agent_of(request.metadata())?.filter(|_| super::page_of(&request).is_none());
         let channel = channel_of(&self.state, &request);
         if matches!(channel, Channel::Remote { .. }) {
             return Err(status(IdentityError::PasskeyOverRemote {
