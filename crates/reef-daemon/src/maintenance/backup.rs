@@ -14,6 +14,11 @@
 //! <dest>/repos/<id>/heads.json    the operation heads, last
 //! ```
 //!
+//! A repository that cannot be read is left out: its directory is removed,
+//! the manifest names it in `missing`, and [`run`] fails with
+//! [`BackupError::Partial`] after the rest is written. A failure of the
+//! destination, the disk, or the database copy stops the whole backup.
+//!
 //! `repo/` is a `.jj/repo` jj can open as it is: its `index/` holds only its
 //! `type` file and empty directories, which jj rebuilds into on first load,
 //! and its heads directory ([`op_heads_dir`]) the heads of `heads.json`.
@@ -54,9 +59,12 @@
 //!    extras: jj writes objects before the operations naming them.
 //! 5. The heads read at step 3 into `repo/` and `heads.json`. After every
 //!    repository, the manifest again with `complete: true`, and
-//!    `meta.last_backup_at = now`, which R1.17's GC reads.
+//!    `meta.last_backup_at = now`, which R1.17's GC reads. A partial backup
+//!    sets it too, since it only widens what GC keeps.
 
 use std::collections::BTreeSet;
+use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -76,7 +84,8 @@ use crate::model::{RepoId, RepositoryRecord, Timestamp};
 use crate::repo::RepoThreadError;
 
 pub use reef_client::backup::{
-    MANIFEST_FILE, MANIFEST_VERSION, Manifest, ManifestError, RepoManifest, SqliteManifest,
+    MANIFEST_FILE, MANIFEST_VERSION, Manifest, ManifestError, MissingRepo, RepoManifest,
+    SqliteManifest,
 };
 
 /// The database copy's file name.
@@ -169,6 +178,30 @@ pub enum BackupError {
     /// A blocking task panicked.
     #[error("a backup task failed")]
     Task(#[from] tokio::task::JoinError),
+    /// The backup finished without some repositories.
+    #[error("{}", partial_message(.dest, .missing))]
+    Partial {
+        /// The backup's directory, complete but for `missing`.
+        dest: PathBuf,
+        /// What it could not copy.
+        missing: Vec<MissingRepo>,
+    },
+}
+
+fn partial_message(dest: &Path, missing: &[MissingRepo]) -> String {
+    let mut message = format!("{} is a partial backup; not copied:", dest.display());
+    for repo in missing {
+        // Writing to a `String` cannot fail.
+        let _ = write!(
+            message,
+            " repository {} at {}: {};",
+            repo.id,
+            repo.root.display(),
+            repo.error
+        );
+    }
+    message.pop();
+    message
 }
 
 impl Classify for BackupError {
@@ -179,7 +212,7 @@ impl Classify for BackupError {
             Self::DestNotOwned { .. } => ErrorKind::PermissionDenied,
             Self::Busy(error) => error.kind(),
             Self::Io { source, .. } => classify_by_source(source),
-            Self::Sqlite(_) => ErrorKind::Io,
+            Self::Sqlite(_) | Self::Partial { .. } => ErrorKind::Io,
             Self::Db(error) => error.kind(),
             Self::RepoThread(error) => error.kind(),
             Self::Encode(_) | Self::Task(_) => ErrorKind::Internal,
@@ -197,6 +230,9 @@ impl Advise for BackupError {
                 "Name a new directory, or an empty one the daemon's user owns; a backup is private to that user.",
             )),
             Self::Db(error) => error.advice(),
+            Self::Partial { .. } => Some(Advice::hint(
+                "Keep your last full backup. Repair each repository named, or drop it with `reef repo forget`, then back up again.",
+            )),
             _ => None,
         }
     }
@@ -205,6 +241,64 @@ impl Advise for BackupError {
 fn io_at(path: &Path) -> impl FnOnce(io::Error) -> BackupError + use<> {
     let path = path.to_owned();
     move |source| BackupError::Io { path, source }
+}
+
+/// Why one repository's copy stopped. A [`BackupError`] is the backup's own
+/// unless it is built with [`unreadable`].
+enum Failure {
+    /// The repository could not be read: the backup goes on without it.
+    Repository(String),
+    /// The backup cannot go on.
+    Backup(BackupError),
+}
+
+impl<E: Into<BackupError>> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Self::Backup(error.into())
+    }
+}
+
+/// The failure to read `path`, part of the repository being copied.
+fn unreadable(path: &Path, error: impl Error + Send + Sync + 'static) -> Failure {
+    if out_of_resources(&error) {
+        return Failure::Backup(BackupError::Io {
+            path: path.to_owned(),
+            source: io::Error::other(error),
+        });
+    }
+    Failure::Repository(format!("{}: {}", path.display(), ErrorChain(&error)))
+}
+
+/// Whether `error` comes from a full disk or an exhausted process, which no
+/// one repository is to blame for.
+fn out_of_resources(error: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        let io = error.downcast_ref::<io::Error>();
+        if let Some(io) = io {
+            let exhausted = matches!(
+                io.kind(),
+                io::ErrorKind::StorageFull
+                    | io::ErrorKind::QuotaExceeded
+                    | io::ErrorKind::OutOfMemory
+            ) || matches!(io.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+            if exhausted {
+                return true;
+            }
+        }
+        if let Some(rusqlite::Error::SqliteFailure(failure, _)) =
+            error.downcast_ref::<rusqlite::Error>()
+            && failure.code == rusqlite::ErrorCode::DiskFull
+        {
+            return true;
+        }
+        // An `io::Error`'s source skips the error it wraps.
+        current = match io.and_then(io::Error::get_ref) {
+            Some(wrapped) => Some(wrapped),
+            None => error.source(),
+        };
+    }
+    false
 }
 
 /// Runs a backup of every registered repository, or of `repo` (the
@@ -250,6 +344,7 @@ pub async fn run(
         jj_lib_version: JJ_LIB_VERSION.to_owned(),
         state_dir: state.config.paths.state_dir.clone(),
         repos: Vec::new(),
+        missing: Vec::new(),
         sqlite: SqliteManifest { pages: 0, bytes: 0 },
         complete: false,
     };
@@ -268,16 +363,35 @@ pub async fn run(
     // 3. and 4., per repository.
     let mut heads = Vec::with_capacity(records.len());
     for record in &records {
-        let (entry, repo_heads) = backup_repo(state, record, dest, &report).await?;
-        manifest.repos.push(entry);
-        heads.push(repo_heads);
+        match backup_repo(state, record, dest, &report).await {
+            Ok((entry, repo_heads)) => {
+                manifest.repos.push(entry);
+                heads.push((record.id, repo_heads));
+            }
+            Err(Failure::Backup(error)) => return Err(error),
+            Err(Failure::Repository(error)) => {
+                tracing::error!(repo = %record.id, %error, "repository not backed up");
+                let dir = repo_dir(dest, record.id);
+                match crate::backend::fs_util::remove_all(&dir) {
+                    Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                        return Err(BackupError::Io { path: dir, source });
+                    }
+                    _ => {}
+                }
+                manifest.missing.push(MissingRepo {
+                    id: record.id.as_hex(),
+                    root: record.root.clone(),
+                    error,
+                });
+            }
+        }
     }
 
     // 5.
-    for (record, repo_heads) in records.iter().zip(heads) {
-        let dir = repo_dir(dest, record.id);
+    for (id, repo_heads) in heads {
+        let dir = repo_dir(dest, id);
         tokio::task::spawn_blocking(move || repo_heads.write(&dir)).await??;
-        report(BackupStep::Heads, Some(record.id), 0, 0);
+        report(BackupStep::Heads, Some(id), 0, 0);
     }
     manifest.complete = true;
     write_manifest(&manifest, dest)?;
@@ -288,12 +402,19 @@ pub async fn run(
     tracing::info!(
         dest = %dest.display(),
         repo_count = manifest.repos.len(),
+        missing_count = manifest.missing.len(),
         sqlite_bytes = manifest.sqlite.bytes,
         files = manifest.repos.iter().map(|repo| repo.files).sum::<u64>(),
         bytes = manifest.repos.iter().map(|repo| repo.bytes).sum::<u64>(),
         elapsed_ms = elapsed_ms(begun),
         "backup finished"
     );
+    if !manifest.missing.is_empty() {
+        return Err(BackupError::Partial {
+            dest: dest.to_owned(),
+            missing: manifest.missing,
+        });
+    }
     Ok(manifest)
 }
 
@@ -436,7 +557,7 @@ async fn backup_repo(
     record: &RepositoryRecord,
     dest: &Path,
     report: &impl Fn(BackupStep, Option<RepoId>, u64, u64),
-) -> Result<(RepoManifest, RepoHeads), BackupError> {
+) -> Result<(RepoManifest, RepoHeads), Failure> {
     let id = record.id;
     let dir = repo_dir(dest, id);
     let jj = record.jj_repo_path.clone();
@@ -450,8 +571,7 @@ async fn backup_repo(
             if !from.is_dir() {
                 return Ok((0, 0));
             }
-            copy_tree_with(&from, &into, &[], Existing::Keep)
-                .map_err(|source| BackupError::Io { path: from, source })
+            copy_from(&from, &into, &[], Existing::Keep)
         })
         .await??
     };
@@ -471,13 +591,22 @@ async fn backup_repo(
     // A Reef-backend repository's cache is flushed under the pause that
     // reads the op heads (ADR 0128 decision 11), so the index copied below
     // covers every object the operations reach.
+    let thread_failure = |error: RepoThreadError| match error {
+        // The daemon is closing the repository, perhaps to stop.
+        RepoThreadError::Closed { .. } => Failure::from(error),
+        RepoThreadError::Panicked { .. } => Failure::Repository(error.to_string()),
+    };
     let reef_cache = if let Some(handle) = state.repos.get(id) {
-        handle.call(|head| head.repo.reef_cache()).await?
+        handle
+            .call(|head| head.repo.reef_cache())
+            .await
+            .map_err(thread_failure)?
     } else {
         None
     };
     let pause = if let Some(handle) = state.repos.get(id) {
-        Some(handle.pause(state.config.file.backup.quiesce_max).await?)
+        let max = state.config.file.backup.quiesce_max;
+        Some(handle.pause(max).await.map_err(thread_failure)?)
     } else {
         tracing::warn!(repo = %id, "repository is not open; copying its jj state without the pause");
         None
@@ -488,10 +617,9 @@ async fn backup_repo(
         let cache = reef_cache.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(cache) = cache {
-                cache.flush().map_err(|error| BackupError::Io {
-                    path: jj.join("store/reef"),
-                    source: io::Error::other(error),
-                })?;
+                cache
+                    .flush()
+                    .map_err(|error| unreadable(&jj.join("store/reef"), error))?;
             }
             copy_operations(&jj, &to)
         })
@@ -519,7 +647,14 @@ async fn backup_repo(
         let jj = jj.clone();
         tokio::task::spawn_blocking(move || crate::repo::read_store_type(&jj)).await?
     };
-    if backend == Some(BackendKind::Reef) {
+    // Without the store type, which objects to copy cannot be told.
+    let Some(backend) = backend else {
+        return Err(Failure::Repository(format!(
+            "{}: missing, unreadable or not a store type Reef has",
+            jj.join("store/type").display()
+        )));
+    };
+    if backend == BackendKind::Reef {
         let (from, dest_reef) = (jj.clone(), to.join("store/reef"));
         let copied = tokio::task::spawn_blocking(move || {
             // The live cache's index connection was flushed above and is now
@@ -528,22 +663,22 @@ async fn backup_repo(
             // SQLite's backup API to copy the index (ADR 0128 decision 11).
             // Recovery skips the packs the live instance still locks.
             let store_dir = from.join("store");
-            let backend = reef_lib::jj::ReefBackend::load(&store_dir, None).map_err(|error| {
-                BackupError::Io {
-                    path: store_dir.clone(),
-                    source: io::Error::other(error),
-                }
-            })?;
-            let copied =
-                backend
-                    .cache()
-                    .backup_to(&dest_reef)
-                    .map_err(|error| BackupError::Io {
+            let backend = reef_lib::jj::ReefBackend::load(&store_dir, None)
+                .map_err(|error| unreadable(&store_dir, error))?;
+            let copied = backend.cache().backup_to(&dest_reef).map_err(|error| {
+                // An I/O or SQLite error does not say which side failed, so
+                // only the cache's own findings are the repository's.
+                if io_or_sqlite(&error) {
+                    Failure::Backup(BackupError::Io {
                         path: dest_reef.clone(),
                         source: io::Error::other(error),
-                    })?;
+                    })
+                } else {
+                    unreadable(&store_dir, error)
+                }
+            })?;
             let index = fs::metadata(dest_reef.join("index.sqlite3")).map_err(io_at(&dest_reef))?;
-            Ok::<_, BackupError>((copied.packs + 1, copied.bytes + index.len()))
+            Ok::<_, Failure>((copied.packs + 1, copied.bytes + index.len()))
         })
         .await??;
         files += copied.0;
@@ -551,9 +686,20 @@ async fn backup_repo(
         report(BackupStep::Objects, Some(id), copied.0, copied.1);
     } else {
         let git = if record.colocated {
-            Some((record.root.join(".git"), dir.join("git")))
+            let from = record.root.join(".git");
+            // A missing tree copies as nothing, which would list a repository
+            // without its objects.
+            fs::metadata(&from).map_err(|error| unreadable(&from, error))?;
+            Some((from, dir.join("git")))
         } else {
             let internal = jj.join("store/git");
+            // `git_target` names this directory when the objects are the
+            // repository's own; elsewhere they are not part of the backup.
+            if fs::read_to_string(jj.join("store/git_target"))
+                .is_ok_and(|target| target.trim() == "git")
+            {
+                fs::metadata(&internal).map_err(|error| unreadable(&internal, error))?;
+            }
             internal.is_dir().then(|| (internal, to.join("store/git")))
         };
         if let Some((from, into)) = git {
@@ -582,16 +728,19 @@ async fn backup_repo(
 /// The immutable files of `.jj/repo` at `jj` into `to`: operations, views,
 /// and the git backend's extra-metadata tables (not their `heads/`). With
 /// [`Existing::Keep`], only files not copied yet. Returns files and bytes.
-fn copy_immutable(jj: &Path, to: &Path, existing: Existing) -> Result<(u64, u64), BackupError> {
+/// Every repository has `op_store/`; a Reef one has no `store/extra/`.
+fn copy_immutable(jj: &Path, to: &Path, existing: Existing) -> Result<(u64, u64), Failure> {
     let mut files = 0;
     let mut bytes = 0;
     for (from, skip) in [("op_store", &[][..]), ("store/extra", &["heads"][..])] {
         let src = jj.join(from);
-        if !src.exists() {
-            continue;
+        if let Err(error) = fs::metadata(&src) {
+            if from != "op_store" && error.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(unreadable(&src, error));
         }
-        let (f, b) = copy_tree_with(&src, &to.join(from), skip, existing)
-            .map_err(|source| BackupError::Io { path: src, source })?;
+        let (f, b) = copy_from(&src, &to.join(from), skip, existing)?;
         files += f;
         bytes += b;
     }
@@ -602,11 +751,11 @@ fn copy_immutable(jj: &Path, to: &Path, existing: Existing) -> Result<(u64, u64)
 /// read first, then the files they reach: the immutable ones written since
 /// [`copy_immutable`] ran, and the small mutable ones. Returns the heads,
 /// files, and bytes.
-fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), BackupError> {
-    let names = |dir: &Path| -> Result<Vec<String>, BackupError> {
+fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Failure> {
+    let names = |dir: &Path| -> Result<Vec<String>, Failure> {
         let mut names = BTreeSet::new();
-        for entry in fs::read_dir(dir).map_err(io_at(dir))? {
-            let entry = entry.map_err(io_at(dir))?;
+        for entry in fs::read_dir(dir).map_err(|error| unreadable(dir, error))? {
+            let entry = entry.map_err(|error| unreadable(dir, error))?;
             if let Some(name) = entry.file_name().to_str()
                 && !is_lock(name)
                 && !name.starts_with('.')
@@ -616,7 +765,8 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
         }
         Ok(names.into_iter().collect())
     };
-    let heads_dir = op_heads_dir(jj).map_err(io_at(&jj.join("op_heads/type")))?;
+    let heads_dir =
+        op_heads_dir(jj).map_err(|error| unreadable(&jj.join("op_heads/type"), error))?;
     let op_heads = names(&jj.join(heads_dir))?;
     let extra = jj.join("store/extra");
     let extra_heads = if extra.join("heads").is_dir() {
@@ -630,13 +780,12 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
         files += f;
         bytes += b;
     };
-    let copy = |from: &str, skip: &[&str]| -> Result<(u64, u64), BackupError> {
+    let copy = |from: &str, skip: &[&str]| -> Result<(u64, u64), Failure> {
         let src = jj.join(from);
         if !src.exists() {
             return Ok((0, 0));
         }
-        copy_tree(&src, &to.join(from), skip)
-            .map_err(|source| BackupError::Io { path: src, source })
+        copy_from(&src, &to.join(from), skip, Existing::Replace)
     };
     add(copy_immutable(jj, to, Existing::Keep)?);
     add(copy("workspace_store", &[])?);
@@ -670,17 +819,13 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
 /// Step 4: a git repository at `from` into `into`, everything but the
 /// objects first (refs before the objects they name), then the objects.
 /// Leaves out [`GIT_SKIP`] at the top level and `*.lock` everywhere.
-fn copy_git(from: &Path, into: &Path) -> Result<(u64, u64), BackupError> {
-    let failed = |source| BackupError::Io {
-        path: from.to_owned(),
-        source,
-    };
+fn copy_git(from: &Path, into: &Path) -> Result<(u64, u64), Failure> {
     let mut skip = GIT_SKIP.to_vec();
     skip.push("objects");
-    let (files, bytes) = copy_tree(from, into, &skip).map_err(failed)?;
+    let (files, bytes) = copy_from(from, into, &skip, Existing::Replace)?;
     let objects = from.join("objects");
     let (object_files, object_bytes) = if objects.is_dir() {
-        copy_tree(&objects, &into.join("objects"), &[]).map_err(failed)?
+        copy_from(&objects, &into.join("objects"), &[], Existing::Replace)?
     } else {
         (0, 0)
     };
@@ -714,6 +859,54 @@ pub fn copy_tree_with(
     skip: &[&str],
     existing: Existing,
 ) -> io::Result<(u64, u64)> {
+    walk_copy(src, dst, skip, existing).map_err(|error| match error {
+        CopyError::Source(_, error) | CopyError::Dest(error) => error,
+    })
+}
+
+/// [`copy_tree_with`] from a repository into the backup.
+fn copy_from(
+    src: &Path,
+    dst: &Path,
+    skip: &[&str],
+    existing: Existing,
+) -> Result<(u64, u64), Failure> {
+    walk_copy(src, dst, skip, existing).map_err(|error| match error {
+        CopyError::Source(path, error) => unreadable(&path, error),
+        CopyError::Dest(source) => Failure::Backup(BackupError::Io {
+            path: dst.to_owned(),
+            source,
+        }),
+    })
+}
+
+/// Which side of a tree copy failed, and the source path when it was that one.
+enum CopyError {
+    Source(PathBuf, io::Error),
+    Dest(io::Error),
+}
+
+/// Whether `path`, a file of `metadata`, is what made copying it fail: it is
+/// not a regular file, or it cannot be read to its end.
+fn at_fault(path: &Path, metadata: &fs::Metadata) -> bool {
+    !metadata.is_file()
+        || fs::File::open(path)
+            .and_then(|mut file| io::copy(&mut file, &mut io::sink()))
+            .is_err()
+}
+
+fn walk_copy(
+    src: &Path,
+    dst: &Path,
+    skip: &[&str],
+    existing: Existing,
+) -> Result<(u64, u64), CopyError> {
+    use CopyError::{Dest, Source};
+    let walk_failed = |error: walkdir::Error| {
+        let path = error.path().unwrap_or(src).to_owned();
+        Source(path, io::Error::from(error))
+    };
+
     let mut files = 0;
     let mut bytes = 0;
     let walk = walkdir::WalkDir::new(src)
@@ -731,7 +924,7 @@ pub fn copy_tree_with(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if vanished(error.io_error()) => continue,
-            Err(error) => return Err(io::Error::from(error)),
+            Err(error) => return Err(walk_failed(error)),
         };
         // `src` itself is `dst`: joining the empty path would add a slash.
         let to = match entry.path().strip_prefix(src) {
@@ -740,11 +933,11 @@ pub fn copy_tree_with(
         };
         let file_type = entry.file_type();
         if file_type.is_dir() {
-            fs::create_dir_all(&to)?;
+            fs::create_dir_all(&to).map_err(Dest)?;
             continue;
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(Dest)?;
         }
         let exists = fs::symlink_metadata(&to).is_ok();
         if exists && existing == Existing::Keep {
@@ -753,28 +946,30 @@ pub fn copy_tree_with(
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(error) if vanished(error.io_error()) => continue,
-            Err(error) => return Err(io::Error::from(error)),
+            Err(error) => return Err(walk_failed(error)),
         };
+        let source = |error| Source(entry.path().to_owned(), error);
         if exists {
             // A read-only file (a git object) cannot be opened for writing;
             // replace it instead.
-            fs::remove_file(&to)?;
+            fs::remove_file(&to).map_err(Dest)?;
         }
         if file_type.is_symlink() {
             match fs::read_link(entry.path()) {
-                Ok(target) => std::os::unix::fs::symlink(target, &to)?,
+                Ok(target) => std::os::unix::fs::symlink(target, &to).map_err(Dest)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(source(error)),
             }
         } else {
             match fs::copy(entry.path(), &to) {
                 Ok(copied) => bytes += copied,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) if at_fault(entry.path(), &metadata) => return Err(source(error)),
+                Err(error) => return Err(Dest(error)),
             }
             files += 1;
         }
-        restore_mtime(&to, &metadata)?;
+        restore_mtime(&to, &metadata).map_err(Dest)?;
     }
     Ok((files, bytes))
 }
@@ -795,6 +990,18 @@ fn is_lock(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|extension| extension == "lock")
+}
+
+/// Whether an I/O or SQLite error is anywhere in `error`'s chain.
+fn io_or_sqlite(error: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error.is::<io::Error>() || error.is::<rusqlite::Error>() {
+            return true;
+        }
+        current = error.source();
+    }
+    false
 }
 
 /// The op heads of `.jj/repo` at `jj`, sorted.
@@ -822,6 +1029,75 @@ pub fn log_failure(error: &BackupError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_is_the_backups_failure_wherever_it_shows() {
+        let at = Path::new("/repo");
+        for error in [
+            io::Error::from(io::ErrorKind::StorageFull),
+            io::Error::from_raw_os_error(libc::EMFILE),
+            io::Error::other(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                None,
+            )),
+        ] {
+            assert!(
+                matches!(unreadable(at, error), Failure::Backup(_)),
+                "not one repository's"
+            );
+        }
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert!(matches!(
+                unreadable(at, io::Error::from(kind)),
+                Failure::Repository(_)
+            ));
+        }
+    }
+
+    /// A copy says which side failed: the source a repository is read from,
+    /// or the destination it is written to.
+    #[test]
+    fn a_failed_copy_is_blamed_on_its_side() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested/file"), "content").unwrap();
+        fs::write(&dst, "a file where the copy's directory goes").unwrap();
+        assert!(matches!(
+            walk_copy(&src, &dst, &[], Existing::Replace),
+            Err(CopyError::Dest(_))
+        ));
+
+        fs::remove_file(&dst).unwrap();
+        let socket = src.join("nested/socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(matches!(
+            walk_copy(&src, &dst, &[], Existing::Replace),
+            Err(CopyError::Source(path, _)) if path == socket
+        ));
+        fs::remove_file(&socket).unwrap();
+
+        let unreadable = src.join("nested/file");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway.
+        if fs::File::open(&unreadable).is_err() {
+            assert!(matches!(
+                walk_copy(&src, &dst, &[], Existing::Replace),
+                Err(CopyError::Source(path, _)) if path == unreadable
+            ));
+        }
+    }
+
+    #[test]
+    fn a_repository_without_its_operation_store_is_not_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let failed = copy_immutable(tmp.path(), &tmp.path().join("copy"), Existing::Replace);
+        assert!(matches!(
+            failed,
+            Err(Failure::Repository(why)) if why.contains("op_store")
+        ));
+    }
 
     #[test]
     fn copy_tree_skips_top_level_names_and_locks_and_keeps_mtimes() {

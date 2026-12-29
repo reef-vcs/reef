@@ -4876,6 +4876,9 @@ pub struct ErrorDocument {
 pub struct Restored {
     /// The repositories restored.
     pub repos: Vec<RestoredRepo>,
+    /// The repositories the backup has no copy of, left as they were.
+    #[serde(default)]
+    pub missing: Vec<crate::backup::MissingRepo>,
     /// Active workspaces kept, rematerialized when the daemon starts.
     pub workspaces_kept: u64,
     /// Leases extended so their owners can come back.

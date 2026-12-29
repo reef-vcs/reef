@@ -71,19 +71,26 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<ExitCode, CliError> {
             Ok(None)
         }
     };
-    let manifest_path = match &args.repo {
+    let result = match &args.repo {
         Some(repo) => {
             ctx.call_with_repo_within(deadline, &RepoArg::parse(repo)?, streamed)
-                .await?
+                .await
         }
-        None => ctx.call_within(deadline, streamed(String::new())).await?,
+        None => ctx.call_within(deadline, streamed(String::new())).await,
     };
-    let Some(manifest_path) = manifest_path else {
-        return Err(missing("backup result"));
+    // A partial backup is a result to print, and then a failure.
+    let (manifest_path, partial) = match result {
+        Ok(Some(manifest_path)) => (PathBuf::from(manifest_path), None),
+        Ok(None) => return Err(missing("backup result")),
+        Err(error) if error.reason() == reef_api::error::BACKUP_PARTIAL => {
+            let path = error.metadata().get("manifest_path").cloned();
+            (PathBuf::from(path.unwrap_or_default()), Some(error))
+        }
+        Err(error) => return Err(error),
     };
     let manifest = Manifest::read(&dest).map_err(|error| CliError::Io {
         op: "read",
-        path: PathBuf::from(&manifest_path),
+        path: manifest_path,
         source: std::io::Error::other(reef_error::ErrorChain(&error).to_string()),
     })?;
     let files: u64 = manifest.repos.iter().map(|repo| repo.files).sum();
@@ -102,5 +109,19 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<ExitCode, CliError> {
         begun.elapsed().as_secs_f64()
     );
     ctx.out.done(&manifest, &note)?;
-    Ok(ExitCode::SUCCESS)
+    let Some(partial) = partial else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    for repo in &manifest.missing {
+        ctx.out.error_line(&format!(
+            "error: repository {} at {} was not backed up: {}",
+            repo.id,
+            repo.root.display(),
+            repo.error
+        ));
+    }
+    if let Some(advice) = partial.advice() {
+        ctx.out.error_line(&format!("hint: {}", advice.hint));
+    }
+    Ok(ExitCode::from(partial.exit_code()))
 }

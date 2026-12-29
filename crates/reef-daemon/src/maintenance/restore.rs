@@ -8,8 +8,10 @@
 //!    database copy from a newer schema than this binary knows.
 //! 2. Check everything before writing anything: an existing database is
 //!    replaced only with `--force`, and so is a repository whose live op
-//!    heads are not all in the backup's `heads.json` (the live repository is
-//!    newer than the backup; restoring it goes back in time).
+//!    heads cannot be read, or are not all in the backup's `heads.json` (the
+//!    live repository is newer than the backup; restoring it goes back in
+//!    time). A repository the manifest lists as `missing` is not touched;
+//!    the report names it.
 //! 3. Each repository's `.jj/repo` copy staged beside its target (the
 //!    manifest's, or `<root>/.jj/repo` with `--root`), and its stored
 //!    artifacts (R3.02) beside `<state>/repos/<id>/artifacts`, so a failed
@@ -46,13 +48,15 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_lib::error::{Classify, ErrorKind, classify_by_source};
-use reef_lib::jj::{BackendKind, OperationIdHex, RecreateWorkingCopyError, Repo, UserSettings};
+use reef_lib::jj::{
+    BackendKind, OperationIdHex, RecreateWorkingCopyError, Repo, UserSettings, op_heads_dir,
+};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::backup::{
-    Existing, HEADS_FILE, MANIFEST_VERSION, Manifest, ManifestError, RepoManifest, SQLITE_FILE,
-    copy_tree, copy_tree_with, read_op_heads, repo_dir,
+    Existing, HEADS_FILE, MANIFEST_VERSION, Manifest, ManifestError, MissingRepo, RepoManifest,
+    SQLITE_FILE, copy_tree, copy_tree_with, read_op_heads, repo_dir,
 };
 use crate::config::{Config, ConfigError, DB_FILE, LOCK_FILE, LeaseSection};
 use crate::daemon::PrivateDirError;
@@ -126,6 +130,9 @@ impl StateFiles {
 pub struct RestoreReport {
     /// The repositories restored, and where their `.jj/repo` went.
     pub repos: Vec<(RepoId, PathBuf)>,
+    /// The repositories the backup has no copy of; empty when `--repo` named
+    /// one it has.
+    pub missing: Vec<MissingRepo>,
     /// Active workspace records in the restored database.
     pub workspaces_kept: u64,
     /// Leases given the restart grace.
@@ -173,8 +180,11 @@ pub enum RestoreError {
     /// `--repo` names a repository the backup does not have.
     #[error("the backup has no repository {0}")]
     NoSuchRepo(RepoId),
+    /// `--repo` names a repository the backup could not copy.
+    #[error("the backup has no copy of repository {}: {}", .0.id, .0.error)]
+    NotBackedUp(MissingRepo),
     /// `--root` with several repositories and no `--repo`.
-    #[error("--root needs --repo: the backup has {0} repositories")]
+    #[error("--root needs --repo: the backup names {0} repositories")]
     RootNeedsRepo(usize),
     /// A database exists and `--force` was not given.
     #[error("{} exists; restoring replaces it", .0.display())]
@@ -186,6 +196,18 @@ pub enum RestoreError {
         repo: RepoId,
         /// Its `.jj/repo`.
         path: PathBuf,
+    },
+    /// A live repository's operation heads cannot be read, so whether it is
+    /// newer than the backup is unknown.
+    #[error("cannot read the operation heads of repository {repo}: {}", path.display())]
+    LiveUnreadable {
+        /// The repository.
+        repo: RepoId,
+        /// The file or directory that is missing or damaged.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        source: io::Error,
     },
     /// The target state directory is another user's (RX.01, S-01).
     #[error("{} is owned by uid {uid}, not by uid {euid}, which runs the restore", path.display())]
@@ -241,10 +263,12 @@ impl Classify for RestoreError {
             | Self::RootNeedsRepo(_)
             | Self::BadManifest { .. }
             | Self::Settings(_) => ErrorKind::InvalidArgument,
-            Self::NoSuchRepo(_) => ErrorKind::NotFound,
+            Self::NoSuchRepo(_) | Self::NotBackedUp(_) => ErrorKind::NotFound,
             Self::NotOwned { .. } => ErrorKind::PermissionDenied,
             Self::DbExists(_) => ErrorKind::AlreadyExists,
-            Self::SchemaTooNew { .. } | Self::NewerLive { .. } => ErrorKind::Conflict,
+            Self::SchemaTooNew { .. } | Self::NewerLive { .. } | Self::LiveUnreadable { .. } => {
+                ErrorKind::Conflict
+            }
             Self::Lock(error) => error.kind(),
             Self::Config(error) => error.kind(),
             Self::Io { source, .. } => classify_by_source(source),
@@ -270,6 +294,12 @@ impl Advise for RestoreError {
             )),
             Self::NewerLive { .. } => Some(Advice::hint(
                 "The repository has work the backup lacks; --force discards it and goes back to the backup.",
+            )),
+            Self::LiveUnreadable { .. } => Some(Advice::hint(
+                "--force replaces the repository with the backup's copy and keeps the damaged one under a .replaced- name.",
+            )),
+            Self::NotBackedUp(_) => Some(Advice::hint(
+                "An older backup that has it can restore it, along with that backup's database.",
             )),
             Self::Incomplete(_) => Some(Advice::hint(
                 "The backup did not finish; take a new one with `reef backup`.",
@@ -398,6 +428,10 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     );
     Ok(RestoreReport {
         repos,
+        missing: match opts.repo {
+            Some(_) => Vec::new(),
+            None => manifest.missing.clone(),
+        },
         replaced,
         workspaces_kept: u64::try_from(workspaces_kept).unwrap_or(u64::MAX),
         leases_extended: u64::try_from(leases_extended).unwrap_or(u64::MAX),
@@ -508,15 +542,22 @@ fn targets<'a>(
     opts: &RestoreOptions,
 ) -> Result<Vec<Target<'a>>, RestoreError> {
     let chosen: Vec<&RepoManifest> = match opts.repo {
-        Some(id) => vec![
-            manifest
-                .repo(&id.as_hex())
-                .ok_or(RestoreError::NoSuchRepo(id))?,
-        ],
+        Some(id) => {
+            let hex = id.as_hex();
+            vec![manifest.repo(&hex).ok_or_else(|| {
+                match manifest.missing.iter().find(|repo| repo.id == hex) {
+                    Some(repo) => RestoreError::NotBackedUp(repo.clone()),
+                    None => RestoreError::NoSuchRepo(id),
+                }
+            })?]
+        }
         None => manifest.repos.iter().collect(),
     };
-    if opts.root.is_some() && chosen.len() > 1 {
-        return Err(RestoreError::RootNeedsRepo(chosen.len()));
+    // A partial backup of several repositories may list one: `--root` must
+    // still say which it means.
+    let registered = chosen.len() + manifest.missing.len();
+    if opts.root.is_some() && opts.repo.is_none() && registered > 1 {
+        return Err(RestoreError::RootNeedsRepo(registered));
     }
     let mut targets = Vec::with_capacity(chosen.len());
     for entry in chosen {
@@ -530,7 +571,7 @@ fn targets<'a>(
         };
         if jj.exists() && !opts.force {
             let backed_up = backup_heads(&repo_dir(src, id))?;
-            let live = read_op_heads(&jj).map_err(io_at(&jj))?;
+            let live = live_heads(id, &jj)?;
             if live.iter().any(|head| !backed_up.contains(head)) {
                 return Err(RestoreError::NewerLive { repo: id, path: jj });
             }
@@ -548,6 +589,14 @@ fn targets<'a>(
         });
     }
     Ok(targets)
+}
+
+/// The op heads of the live `.jj/repo` at `jj`.
+fn live_heads(repo: RepoId, jj: &Path) -> Result<Vec<OperationIdHex>, RestoreError> {
+    let unreadable =
+        |path: PathBuf| move |source| RestoreError::LiveUnreadable { repo, path, source };
+    let dir = op_heads_dir(jj).map_err(unreadable(jj.join("op_heads/type")))?;
+    read_op_heads(jj).map_err(unreadable(jj.join(dir)))
 }
 
 /// `heads.json` in a repository's backup directory.

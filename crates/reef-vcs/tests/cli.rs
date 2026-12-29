@@ -1346,6 +1346,48 @@ async fn backup_then_restore_refuses_a_running_daemon() {
     );
 }
 
+/// #746: a backup that leaves a repository out prints its manifest, names
+/// the repository, and exits 8; `reef restore` says it was not restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_backup_prints_its_manifest_and_fails() {
+    let (daemon, repo) = with_repo().await;
+    std::fs::write(repo.root.join(".jj/repo/op_heads/type"), "damaged").unwrap();
+    let dest = daemon.tmp.path().join("backup");
+    let output = run(reef(&daemon), &["backup", dest.to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let manifest: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(manifest["complete"], true, "{manifest}");
+    assert_eq!(manifest["missing"][0]["id"], repo.id.as_str(), "{manifest}");
+    let said = stderr(&output);
+    assert!(
+        said.contains(&format!("error: repository {} at ", repo.id)),
+        "{said}"
+    );
+    assert!(said.contains("was not backed up"), "{said}");
+    assert!(said.contains("reef repo forget"), "{said}");
+
+    let restore_state = daemon.tmp.path().join("restored");
+    let restore = run(
+        reef(&daemon),
+        &[
+            "restore",
+            dest.to_str().unwrap(),
+            "--into",
+            restore_state.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let report = json(&restore);
+    assert_eq!(report["missing"][0]["id"], repo.id.as_str(), "{report}");
+    assert!(stderr(&restore).contains("was not restored"), "{report}");
+
+    // The hint's way out: without the damaged repository the backup is whole.
+    json(&run(reef(&daemon), &["repo", "forget", repo.id.as_str()]).await);
+    let next = daemon.tmp.path().join("next");
+    let manifest = json(&run(reef(&daemon), &["backup", next.to_str().unwrap()]).await);
+    assert_eq!(manifest["missing"], serde_json::json!([]), "{manifest}");
+}
+
 /// `ws gc --dry-run` (R1.17, moved here from R1.22 with the subcommand):
 /// on a fresh daemon it reports every category with zero bytes and exits
 /// 0; with a repository, one line for it.

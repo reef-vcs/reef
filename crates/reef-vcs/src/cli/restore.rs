@@ -70,5 +70,14 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         src.display(),
         restored.workspaces_kept
     );
-    out.done(&restored, &note)
+    out.done(&restored, &note)?;
+    for repo in &restored.missing {
+        out.error_line(&format!(
+            "warning: repository {} at {} is not in the backup and was not restored: {}",
+            repo.id,
+            repo.root.display(),
+            repo.error
+        ));
+    }
+    Ok(())
 }

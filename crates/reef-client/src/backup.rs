@@ -30,12 +30,16 @@ pub struct Manifest {
     pub jj_lib_version: String,
     /// The state directory backed up.
     pub state_dir: PathBuf,
-    /// The repositories, in registration order.
+    /// The repositories copied, in registration order.
     pub repos: Vec<RepoManifest>,
+    /// The repositories the backup could not copy. Any entry makes this a
+    /// partial backup.
+    #[serde(default)]
+    pub missing: Vec<MissingRepo>,
     /// The database copy.
     pub sqlite: SqliteManifest,
-    /// Every repository's heads are written; a manifest without it is an
-    /// interrupted backup, which restore refuses.
+    /// The heads of every repository in `repos` are written; a manifest
+    /// without it is an interrupted backup, which restore refuses.
     #[serde(default)]
     pub complete: bool,
 }
@@ -66,6 +70,17 @@ pub struct RepoManifest {
     /// Their bytes.
     #[serde(default)]
     pub artifact_bytes: u64,
+}
+
+/// A repository the backup could not copy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MissingRepo {
+    /// The repository's id, in hex.
+    pub id: String,
+    /// Its registered root.
+    pub root: PathBuf,
+    /// Why it was not copied.
+    pub error: String,
 }
 
 /// The database copy in the manifest.

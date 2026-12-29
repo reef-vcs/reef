@@ -43,7 +43,10 @@ Reef writes every jj operation from the repository's thread (ADR 0012), so pausi
    - `version` (1), `created_at`, `daemon_instance_id`, `reef_version`, `jj_lib_version`, and `state_dir`;
    - per repository: id, root, `.jj/repo` path, colocated, op heads, files, bytes, and how long its thread was paused;
    - the database's pages and bytes;
-   - `complete`.
+   - `complete`;
+   - `missing`: the repositories the backup could not copy, each with its id, root and why.
+
+   *(amended for #746)* A repository that cannot be read does not end the backup. Its directory is removed, `missing` names it, the rest is written with `complete: true`, and the RPC ends with an error (reason `BACKUP_PARTIAL`) rather than its done step, so a client that knows nothing of `missing` still sees a failure. Only a failure to read one repository counts: a full disk, an exhausted process, a destination that cannot be written, a failed database copy, or a daemon that is stopping ends the backup as before, without `complete`. For a Reef-backend repository an I/O or SQLite error while its cache is copied also ends the backup, since it does not say which side failed. The version stays 1: a manifest without `missing` restores as before, and an older reef restores a partial backup, leaving out what is not listed without saying so.
 
    `repos/<id>/repo/` opens in jj as it is: `index/` holds its `type` file and empty directories, and `op_heads/heads/` holds the heads in `heads.json`. *(addition: the brief said "without `index/`", but jj will not load a repository without `index/type`.)*
 

@@ -23,21 +23,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{GIT_ONLY, SyntheticRepo, TestBackend, TestDaemon, logs, test_settings};
+use common::{
+    GIT_ONLY, SyntheticRepo, TestBackend, TestDaemon, init_synthetic_repo_on, logs, test_settings,
+};
 use jj_lib::backend::CommitId;
 use jj_lib::repo::Repo as _;
 use reef_api::v1::{
     BackupResponse, BackupStep, CreateWorkspaceRequest, IfNotJj, ListWorkspacesRequest, Workspace,
     WorkspaceState, create_workspace_request,
 };
+use reef_daemon::client::ClientError;
 use reef_daemon::client::json::millis_of;
 use reef_daemon::config::Config;
 use reef_daemon::db::META_REMATERIALIZE_PENDING;
+use reef_daemon::error::Advise as _;
 use reef_daemon::maintenance::backup::{HEADS_FILE, MANIFEST_FILE, Manifest, read_op_heads};
 use reef_daemon::maintenance::restore::{RestoreError, RestoreOptions, RestoreReport, restore};
 use reef_daemon::model::{RepoId, Timestamp};
 use reef_daemon::testing::unmount_under;
-use reef_lib::error::{Classify as _, ErrorKind};
+use reef_lib::error::{Classify as _, ErrorChain, ErrorKind};
 use reef_lib::jj::{CommitIdHex, Repo, RepoPath, op_store_dir};
 use reef_testing::synth::Preset;
 
@@ -788,6 +792,42 @@ async fn colocated_repo_round_trips() {
     );
 }
 
+/// #746: a repository whose git objects are gone, colocated or its own, is not listed as
+/// backed up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_without_its_git_objects_is_missing() {
+    GIT_ONLY.announce();
+    let (daemon, internal) = fixture_on(GIT_ONLY).await;
+    remove(&internal.root.join(".jj/repo/store/git"));
+    let root = daemon.tmp.path().join("colocated");
+    std::fs::create_dir(&root).unwrap();
+    let at = root.clone();
+    tokio::task::spawn_blocking(move || {
+        pollster::block_on(Repo::init_colocated_git(&at, &test_settings())).unwrap();
+    })
+    .await
+    .unwrap();
+    daemon
+        .client
+        .register_repository(&root, IfNotJj::Fail)
+        .await
+        .unwrap();
+    remove(&root.join(".git"));
+
+    let dest = daemon.tmp.path().join("backup");
+    let error = backup_error(&daemon, &dest).await;
+    assert_eq!(error.reason(), "BACKUP_PARTIAL", "{error:?}");
+    let manifest = Manifest::read(&dest).unwrap();
+    assert!(manifest.repos.is_empty(), "{manifest:?}");
+    let why: Vec<&str> = manifest
+        .missing
+        .iter()
+        .map(|repo| repo.error.as_str())
+        .collect();
+    assert!(why[0].contains("store/git"), "{why:?}");
+    assert!(why[1].contains("colocated/.git"), "{why:?}");
+}
+
 // 9
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_respects_retention() {
@@ -1081,4 +1121,264 @@ async fn a_reef_backend_repository_restores() {
         std::fs::read_to_string(Path::new(&restored[0].path).join("reef.txt")).unwrap(),
         "a reef-backed file\n"
     );
+}
+
+/// Three registered repositories, in registration order.
+async fn three_repos(backend: TestBackend) -> (TestDaemon, Vec<SyntheticRepo>) {
+    let (daemon, first) = fixture_on(backend).await;
+    let mut repos = vec![first];
+    for name in ["second", "third"] {
+        let root = daemon.tmp.path().join(name);
+        let at = root.clone();
+        tokio::task::spawn_blocking(move || init_synthetic_repo_on(&at, Preset::Small, backend))
+            .await
+            .unwrap();
+        let registered = daemon
+            .client
+            .register_repository(&root, IfNotJj::Fail)
+            .await
+            .unwrap();
+        repos.push(SyntheticRepo {
+            root: std::fs::canonicalize(&root).unwrap(),
+            id: registered.repository.unwrap().id,
+        });
+    }
+    (daemon, repos)
+}
+
+/// The error a backup of every repository into `dest` ends with.
+async fn backup_error(daemon: &TestDaemon, dest: &Path) -> ClientError {
+    let mut stream = daemon.client.backup(dest, "").await.unwrap();
+    loop {
+        match stream.message().await {
+            Ok(Some(step)) => assert_ne!(step.step(), BackupStep::Done, "the backup succeeded"),
+            Ok(None) => panic!("the backup ended without a result"),
+            Err(status) => return ClientError::from(status),
+        }
+    }
+}
+
+fn manifest_json(dest: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(dest.join(MANIFEST_FILE)).unwrap()).unwrap()
+}
+
+/// How a test damages a repository.
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    /// `op_heads/type` names no store jj has.
+    HeadsType,
+    /// `op_heads/` is gone.
+    HeadsGone,
+}
+
+impl Damage {
+    fn apply(self, root: &Path) {
+        let op_heads = root.join(".jj/repo/op_heads");
+        match self {
+            Self::HeadsType => std::fs::write(op_heads.join("type"), "damaged").unwrap(),
+            Self::HeadsGone => std::fs::remove_dir_all(&op_heads).unwrap(),
+        }
+    }
+}
+
+/// #746: one repository the backup cannot read is named and left out, and the others restore.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_repository_does_not_stop_the_others() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        for damage in [Damage::HeadsType, Damage::HeadsGone] {
+            let (daemon, repos) = three_repos(backend).await;
+            damage.apply(&repos[1].root);
+            let dest = daemon.tmp.path().join("backup");
+
+            let error = backup_error(&daemon, &dest).await;
+            assert_eq!(error.reason(), "BACKUP_PARTIAL", "{damage:?}: {error:?}");
+            let message = error.to_string();
+            assert!(message.contains(&repos[1].id), "{message}");
+            assert!(message.contains("op_heads"), "{message}");
+            assert_eq!(
+                error.metadata()["manifest_path"],
+                dest.join(MANIFEST_FILE).display().to_string()
+            );
+
+            let manifest = manifest_json(&dest);
+            assert_eq!(manifest["complete"], true);
+            let ids = |key: &str| -> Vec<String> {
+                manifest[key]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("no {key}: {manifest}"))
+                    .iter()
+                    .map(|repo| repo["id"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            assert_eq!(ids("repos"), [repos[0].id.clone(), repos[2].id.clone()]);
+            assert_eq!(ids("missing"), [repos[1].id.clone()]);
+            let why = manifest["missing"][0]["error"].as_str().unwrap();
+            assert!(why.contains("op_heads"), "{why}");
+            assert!(
+                !dest.join("repos").join(&repos[1].id).exists(),
+                "no partial copy is left behind"
+            );
+
+            let good: Vec<Vec<String>> = [&repos[0], &repos[2]]
+                .iter()
+                .map(|repo| live_heads(&repo.root))
+                .collect();
+            let stopped = daemon.stop_keeping().await;
+            let state_dir = stopped.config.paths.state_dir.clone();
+            remove(&repos[0].root.join(".jj/repo"));
+            remove(&repos[2].root.join(".jj/repo"));
+            let mut opts = options(&stopped.config, &state_dir);
+            opts.force = true;
+            let report = run_restore(&dest, opts.clone()).await.unwrap();
+            assert_eq!(report.repos.len(), 2, "{report:?}");
+            assert_eq!(report.missing.len(), 1, "{report:?}");
+            assert_eq!(report.missing[0].id, repos[1].id);
+
+            opts.repo = Some(repos[1].id.parse().unwrap());
+            let refused = run_restore(&dest, opts.clone()).await.unwrap_err();
+            assert!(
+                matches!(&refused, RestoreError::NotBackedUp(repo) if repo.id == repos[1].id),
+                "{refused:?}"
+            );
+            opts.repo = None;
+            opts.root = Some(daemon_root(&state_dir));
+            let refused = run_restore(&dest, opts).await.unwrap_err();
+            assert!(
+                matches!(refused, RestoreError::RootNeedsRepo(3)),
+                "{refused:?}"
+            );
+            assert_eq!(live_heads(&repos[0].root), good[0]);
+            assert_eq!(live_heads(&repos[2].root), good[1]);
+        }
+    }
+}
+
+/// A directory beside the state directory, never created.
+fn daemon_root(state_dir: &Path) -> PathBuf {
+    state_dir.with_file_name("another-root")
+}
+
+/// #746: a repository whose store type is damaged is not listed as backed up, since what holds
+/// its objects cannot be told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_of_unknown_store_type_is_missing() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repo) = fixture_on(backend).await;
+        std::fs::write(repo.root.join(".jj/repo/store/type"), "damaged").unwrap();
+        // A daemon that already has the repository open knows what it is.
+        let daemon = daemon.restart().await;
+        let dest = daemon.tmp.path().join("backup");
+
+        let error = backup_error(&daemon, &dest).await;
+        assert_eq!(error.reason(), "BACKUP_PARTIAL", "{error:?}");
+        assert!(error.to_string().contains("store/type"), "{error}");
+        let manifest = Manifest::read(&dest).unwrap();
+        assert!(manifest.repos.is_empty(), "{manifest:?}");
+    }
+}
+
+/// #746: a destination that stops taking writes fails the whole backup; it is not a
+/// repository left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_failure_stops_the_backup() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, repos) = three_repos(backend).await;
+        let dest = daemon.tmp.path().join("backup");
+        // The backup waits for the second repository's thread, so the destination is broken
+        // between the first repository and the third.
+        let second = daemon
+            .handle
+            .state()
+            .repos
+            .get(repos[1].id.parse::<RepoId>().unwrap())
+            .unwrap();
+        let held = second.pause(Duration::from_secs(60)).await.unwrap();
+        let mut stream = daemon.client.backup(&dest, "").await.unwrap();
+        loop {
+            let step = stream.message().await.unwrap().expect("progress");
+            if step.step() == BackupStep::Artifacts && step.repo_id == repos[1].id {
+                break;
+            }
+        }
+        std::fs::write(dest.join("repos").join(&repos[2].id), "in the way").unwrap();
+        drop(held);
+        let error = loop {
+            match stream.message().await {
+                Ok(Some(step)) => assert_ne!(step.step(), BackupStep::Done),
+                Ok(None) => panic!("the backup ended without a result"),
+                Err(status) => break ClientError::from(status),
+            }
+        };
+        assert_eq!(error.reason(), "", "{error:?}");
+        assert!(error.to_string().contains(&repos[2].id), "{error}");
+        assert_eq!(manifest_json(&dest)["complete"], false);
+        let into = daemon.tmp.path().join("restored");
+        let refused = run_restore(&dest, options(&daemon.config, &into))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, RestoreError::Incomplete(_)),
+            "{refused:?}"
+        );
+    }
+}
+
+/// #746: a backup taken before manifests listed missing repositories restores.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_without_a_missing_list_restores() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        let (daemon, _repo) = fixture_on(backend).await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, "").await;
+        let mut manifest = manifest_json(&dest);
+        manifest.as_object_mut().unwrap().remove("missing");
+        std::fs::write(dest.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+        let into = daemon.tmp.path().join("restored");
+        let root = daemon.tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut opts = options(&daemon.config, &into);
+        opts.root = Some(root);
+        let report = run_restore(&dest, opts).await.unwrap();
+        assert_eq!(report.repos.len(), 1, "{report:?}");
+    }
+}
+
+/// #746: restoring over a repository whose heads cannot be read names the file and asks for
+/// `--force`.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_over_unreadable_heads_names_the_file() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        for (damage, file) in [
+            (Damage::HeadsType, "op_heads/type"),
+            (Damage::HeadsGone, "op_heads/type"),
+        ] {
+            let (daemon, repo) = fixture_on(backend).await;
+            let dest = daemon.tmp.path().join("backup");
+            backup(&daemon, &dest, "").await;
+            let heads = live_heads(&repo.root);
+            let stopped = daemon.stop_keeping().await;
+            let state_dir = stopped.config.paths.state_dir.clone();
+            damage.apply(&repo.root);
+            remove(&state_dir.join("reef.sqlite3"));
+
+            let error = run_restore(&dest, options(&stopped.config, &state_dir))
+                .await
+                .unwrap_err();
+            let message = ErrorChain(&error).to_string();
+            let named = repo.root.join(".jj/repo").join(file);
+            assert!(message.contains(&named.display().to_string()), "{message}");
+            let hint = error.advice().expect("advice").hint;
+            assert!(hint.contains("--force"), "{hint}");
+
+            let mut opts = options(&stopped.config, &state_dir);
+            opts.force = true;
+            run_restore(&dest, opts).await.unwrap();
+            assert_eq!(live_heads(&repo.root), heads);
+        }
+    }
 }
