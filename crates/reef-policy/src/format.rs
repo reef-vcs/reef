@@ -82,6 +82,11 @@ pub const POLICY_FILES: [&str; 2] = [crate::POLICY_PATH, "reef-checks.toml"];
 const BUDGET_NOT_A_CHECK: &str =
     "\"budget\" is a person's raise of a spending budget, not a check's evidence";
 
+/// Why `[[signoff]]` and `[[independent_tests]]` refuse
+/// [`crate::BUDGET_KIND`].
+const BUDGET_NOT_A_SIGNOFF: &str =
+    "\"budget\" is a person's raise of a spending budget, not a sign-off";
+
 /// One problem with a policy file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1726,6 +1731,19 @@ impl Loader<'_> {
         }
         out
     }
+
+    /// The `kinds` a sign-off table counts, `["signoff"]` when it names none.
+    fn signoff_table_kinds(&mut self, rule: &str, kinds: Option<&Spanned<List>>) -> Vec<String> {
+        let Some(kinds) = kinds else {
+            return vec!["signoff".to_owned()];
+        };
+        for kind in kinds.get_ref() {
+            if kind.get_ref() == crate::BUDGET_KIND {
+                self.at(rule, "kinds", kind.span().start, BUDGET_NOT_A_SIGNOFF);
+            }
+        }
+        self.kinds(rule, "kinds", kinds.get_ref(), kinds.span().start)
+    }
 }
 
 fn add_member(members: &mut Members, entry: &str) {
@@ -2252,10 +2270,7 @@ impl Loader<'_> {
             let members = self.members(&name, &signoff.groups, &signoff.identities, &groups, at);
             let count = self.count(&name, signoff.count.as_ref());
             let presence = self.presence(&name, signoff.presence.as_ref(), &members, &passkeys);
-            let kinds = match &signoff.kinds {
-                Some(kinds) => self.kinds(&name, "kinds", kinds.get_ref(), kinds.span().start),
-                None => vec!["signoff".to_owned()],
-            };
+            let kinds = self.signoff_table_kinds(&name, signoff.kinds.as_ref());
             let (when, _) = self.when(&name, signoff.when.as_ref(), Scope::Change);
             entries.push((
                 at,
@@ -2348,10 +2363,7 @@ impl Loader<'_> {
                 let count = self.count(&name, independent.count.as_ref());
                 let presence =
                     self.presence(&name, independent.presence.as_ref(), &members, &passkeys);
-                let kinds = match &independent.kinds {
-                    Some(kinds) => self.kinds(&name, "kinds", kinds.get_ref(), kinds.span().start),
-                    None => vec!["signoff".to_owned()],
-                };
+                let kinds = self.signoff_table_kinds(&name, independent.kinds.as_ref());
                 Some(Signoff {
                     name: name.clone(),
                     filter: PathFilter {
@@ -4420,6 +4432,33 @@ test = ["crates/*/Cargo.toml"]
         });
         let wanted = [(); 3].map(|()| Some(budget_refused("cheap", "kinds", 7, 10)));
         assert_eq!(found, wanted);
+    }
+
+    fn budget_sign_off_refused(rule: &str, line: u32, column: u32) -> Vec<Diagnostic> {
+        vec![Diagnostic {
+            rule: rule.to_owned(),
+            field: "kinds".to_owned(),
+            line,
+            column,
+            message: "\"budget\" is a person's raise of a spending budget, not a sign-off"
+                .to_owned(),
+        }]
+    }
+
+    #[test]
+    fn a_signoff_rule_cannot_name_the_budget_kind() {
+        let found = refusal(
+            "[[signoff]]\nname = \"review\"\nidentities = [\"alice\"]\nkinds = [\"signoff\", \"budget\"]\n",
+        );
+        assert_eq!(found, Some(budget_sign_off_refused("review", 7, 21)));
+    }
+
+    #[test]
+    fn an_independent_tests_sign_off_cannot_name_the_budget_kind() {
+        let found = refusal(
+            "[[independent_tests]]\nname = \"core\"\ncode = [\"src/**\"]\ntests = [\"tests/**\"]\nkinds = [\"budget\"]\n",
+        );
+        assert_eq!(found, Some(budget_sign_off_refused("core", 8, 10)));
     }
 
     #[test]
