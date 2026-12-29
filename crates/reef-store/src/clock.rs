@@ -39,7 +39,7 @@ impl Clock for SystemClock {
 /// `CLOCK_MONOTONIC`, which does not.
 pub fn boot_now() -> Duration {
     #[cfg(target_os = "linux")]
-    const BOOT: ClockId = ClockId::CLOCK_MONOTONIC;
+    const BOOT: ClockId = ClockId::CLOCK_BOOTTIME;
     #[cfg(not(target_os = "linux"))]
     const BOOT: ClockId = ClockId::CLOCK_MONOTONIC;
     #[allow(
