@@ -1183,9 +1183,11 @@ impl Pipeline<'_> {
                 Err(error) => return (Err(error), new_head),
             }
         }
-        let diverged = committed.divergent.then(|| Diverged::of(&committed));
         let row = record_commit(self.db, self.entry, self.kind, &committed, recovered);
         let finished = self.finish(pending, &committed.op_id);
+        // Only words a log line: after the row, so a panic here cannot lose
+        // its divergent mark.
+        let diverged = committed.divergent.then(|| Diverged::of(&committed));
         let ran = row.and(finished).map(|()| Ran {
             recorded: Recorded::Committed(committed),
             diverged,

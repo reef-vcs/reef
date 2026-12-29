@@ -283,8 +283,9 @@ pub struct SnapshotPlan {
     pub tree_ids: Merge<TreeId>,
     /// The scanned tree's conflict labels.
     pub labels: ConflictLabels,
-    /// `rewrite_of` is no longer the view's working-copy commit: another
-    /// workspace rewrote it while this one had edits of its own.
+    /// `rewrite_of` is no longer the view's working-copy commit, and the
+    /// scan neither checked that commit out nor carried onto it (ADR 0018),
+    /// whether or not the workspace had edits.
     pub divergent: bool,
     /// `Some(parents)`: the view has no working-copy commit for the
     /// workspace, so a new commit on `parents`, with a new change id, is
@@ -722,9 +723,9 @@ pub struct SnapshotCommit {
     /// and the commit.
     pub started_on: Option<CommitIdHex>,
     /// The rewritten commit was not the head's working-copy commit for the
-    /// workspace, so the change now has more than one visible commit. True
-    /// when the plan said so, and also when another workspace rewrote the
-    /// commit between the scan and this transaction.
+    /// workspace, so the change is marked divergent; it can still have only
+    /// one visible commit (ADR 0089). True when the plan said so, and also
+    /// when the commit was moved between the scan and this transaction.
     pub divergent: bool,
     /// Writing the commit and rebasing descendants.
     pub write: Duration,
