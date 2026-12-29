@@ -982,6 +982,27 @@ fn lay_out_reef(
     Ok((bytes, checks_file))
 }
 
+/// Opens a file the directory read called regular, refusing it if it no
+/// longer is one; `O_NONBLOCK` keeps a FIFO swapped in since then from
+/// blocking the open. The metadata is the open file's, so the mode and the
+/// bytes read are one inode's.
+fn open_listed_file(
+    on_disk: &Path,
+    path: &str,
+) -> Result<(std::fs::File, std::fs::Metadata), MaterializeError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(on_disk)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(MaterializeError::Disk(format!(
+            "{path}: the disk entry is not a regular file"
+        )));
+    }
+    Ok((file, meta))
+}
+
 /// Checks the laid-out Reef tree on disk the way git's `disk_tree_id`
 /// walks it: every file's id and size and every symlink's id are
 /// recomputed from disk without following links, a file's executable bit
@@ -1066,17 +1087,7 @@ fn verify_reef_disk(
                         "{path}: the disk has a file where the listing does not"
                     )));
                 };
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(entry.path())?;
-                // From the open file, so the mode and the bytes are one inode's.
-                let meta = file.metadata()?;
-                if !meta.is_file() {
-                    return Err(MaterializeError::Disk(format!(
-                        "{path}: the disk entry is not a regular file"
-                    )));
-                }
+                let (file, meta) = open_listed_file(&entry.path(), &path)?;
                 let (got, size) = reef_objects::chunk::file_id(file)?;
                 if got != *id {
                     return Err(MaterializeError::Disk(format!(
@@ -1340,6 +1351,23 @@ mod tests {
         std::fs::remove_file(dir.join("file.txt")).unwrap();
         std::os::unix::fs::symlink("elsewhere", dir.join("file.txt")).unwrap();
         let error = verify_reef_disk(&dir, &entries, &tree_id).unwrap_err();
+        assert!(matches!(error, MaterializeError::Disk(_)), "{error}");
+    }
+
+    // `verify_reef_disk` refuses a FIFO the directory read sees before it
+    // opens anything, so only the open itself can be handed one swapped in
+    // later.
+    #[test]
+    fn reef_disk_check_refuses_a_fifo_at_the_open_without_blocking() {
+        let work = tempfile::tempdir().unwrap();
+        let fifo = work.path().join("file.txt");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(open_listed_file(&fifo, "file.txt").map(drop)));
+        let error = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the open blocked on a FIFO with no writer")
+            .unwrap_err();
         assert!(matches!(error, MaterializeError::Disk(_)), "{error}");
     }
 
