@@ -16,6 +16,7 @@ use reef_store::clock::{Clock, SystemClock};
 use reef_store::config::{Config, DatabaseTls};
 use reef_store::testing::Knobs;
 use ring::rand::SecureRandom as _;
+use tokio::time::{Instant, sleep};
 use tokio_postgres::NoTls;
 use tokio_postgres::config::Host;
 
@@ -283,6 +284,56 @@ impl Drop for TestStore {
         })
         .join()
         .unwrap();
+    }
+}
+
+/// Waits until `done` answers true.
+pub(crate) async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done().await {
+        assert!(Instant::now() < deadline, "{what}: not within 30 s");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A session that holds what `statements` lock, inside a transaction, until it
+/// is told to end it.
+pub(crate) struct Held(tokio_postgres::Client);
+
+impl Held {
+    pub(crate) async fn commit(self) {
+        self.0.batch_execute("COMMIT").await.unwrap();
+    }
+
+    pub(crate) async fn rollback(self) {
+        self.0.batch_execute("ROLLBACK").await.unwrap();
+    }
+}
+
+impl TestStore {
+    pub(crate) async fn hold(&self, statements: &str) -> Held {
+        let sql = self.sql().await;
+        sql.batch_execute(&format!("BEGIN; {statements}"))
+            .await
+            .unwrap();
+        Held(sql)
+    }
+
+    /// Waits until `count` of the replicas' statements wait for a lock.
+    pub(crate) async fn until_blocked(&self, count: i64) {
+        let sql = self.sql().await;
+        until("a replica waits for the lock", async || {
+            sql.query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE usename = $1 AND wait_event_type = 'Lock'",
+                &[&self.role],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+                == count
+        })
+        .await;
     }
 }
 

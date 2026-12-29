@@ -75,11 +75,13 @@ impl Hooks<'_> {
         }
     }
 
-    /// Reads the generation once.
-    pub async fn poll(&self) {
-        if let Err(error) = self.0.replica.owner.poll().await {
+    /// Reads the generation once; whether it was read.
+    pub async fn poll(&self) -> bool {
+        let polled = self.0.replica.owner.poll().await;
+        if let Err(error) = &polled {
             tracing::warn!(error = %error, "the ownership poll failed");
         }
+        polled.is_ok()
     }
 
     /// Whether this replica may write now.
