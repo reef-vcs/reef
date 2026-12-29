@@ -33,6 +33,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::Viewer;
 use crate::daemon::AppState;
 use crate::inbox::board::RepoBoard;
 use crate::inbox::{SETTLE, refresh_operations, refresh_presence, settles};
@@ -59,21 +60,15 @@ pub(crate) struct Board {
 }
 
 /// The board's owner; one in [`AppState::inbox`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct InboxWatch {
     shared: Arc<Mutex<Weak<Shared>>>,
-    marks: watch::Sender<u64>,
+    /// A channel per viewer with a stream open, sent to when a mark that
+    /// wakes it moves.
+    marks: Mutex<HashMap<Viewer, watch::Sender<()>>>,
     reads: Arc<AtomicU64>,
-}
-
-impl Default for InboxWatch {
-    fn default() -> InboxWatch {
-        InboxWatch {
-            shared: Arc::new(Mutex::new(Weak::new())),
-            marks: watch::Sender::new(0),
-            reads: Arc::new(AtomicU64::new(0)),
-        }
-    }
+    #[cfg(feature = "testing")]
+    digests: Mutex<HashMap<RepoId, u64>>,
 }
 
 /// What the watchers of one running task share; the task stops when the
@@ -84,12 +79,25 @@ struct Shared {
     _stop: DropGuard,
 }
 
-/// One watcher's view: the newest board, and a bump whenever a mark moved.
+/// One watcher's view: the newest board.
 #[derive(Debug)]
 pub(crate) struct Watch {
     pub(crate) board: watch::Receiver<Arc<Board>>,
-    pub(crate) marks: watch::Receiver<u64>,
     _shared: Arc<Shared>,
+}
+
+impl Watch {
+    /// A watcher of a board a test publishes, with no task.
+    #[cfg(test)]
+    pub(crate) fn of(board: watch::Receiver<Arc<Board>>) -> Watch {
+        Watch {
+            board: board.clone(),
+            _shared: Arc::new(Shared {
+                board,
+                _stop: CancellationToken::new().drop_guard(),
+            }),
+        }
+    }
 }
 
 impl InboxWatch {
@@ -98,6 +106,20 @@ impl InboxWatch {
     #[cfg(feature = "testing")]
     pub fn read_count(&self) -> u64 {
         self.reads.load(Ordering::Relaxed)
+    }
+
+    /// How many times the streams have read `repo`'s digest, for a test
+    /// that says which marks make a stream read.
+    #[cfg(feature = "testing")]
+    pub fn digest_reads(&self, repo: RepoId) -> u64 {
+        let digests = self.digests.lock().unwrap_or_else(PoisonError::into_inner);
+        digests.get(&repo).copied().unwrap_or(0)
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn digest_read(&self, repo: RepoId) {
+        let mut digests = self.digests.lock().unwrap_or_else(PoisonError::into_inner);
+        *digests.entry(repo).or_default() += 1;
     }
 
     /// A watcher of the board, starting the task if none runs.
@@ -136,27 +158,33 @@ impl InboxWatch {
         };
         Watch {
             board: shared.board.clone(),
-            marks: self.marks.subscribe(),
             _shared: shared,
         }
     }
 
-    /// A watcher of a board a test publishes, with no task.
-    #[cfg(test)]
-    pub(crate) fn of(&self, board: watch::Receiver<Arc<Board>>) -> Watch {
-        Watch {
-            board: board.clone(),
-            marks: self.marks.subscribe(),
-            _shared: Arc::new(Shared {
-                board,
-                _stop: CancellationToken::new().drop_guard(),
-            }),
-        }
+    /// Changes whenever a mark that wakes `viewer`'s streams moves, from
+    /// this call on: subscribe before the first digest read.
+    pub(crate) fn marks(&self, viewer: &Viewer) -> watch::Receiver<()> {
+        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        // Drops the channels of viewers whose streams have all ended.
+        marks.retain(|_, sender| sender.receiver_count() > 0);
+        marks
+            .entry(viewer.clone())
+            .or_insert_with(|| watch::Sender::new(()))
+            .subscribe()
     }
 
-    /// `MarkInboxSeen` moved a mark: watchers read their digests again.
-    pub(crate) fn marks_moved(&self) {
-        self.marks.send_modify(|n| *n += 1);
+    /// `MarkInboxSeen` moved a mark of `identity`'s: its streams read their
+    /// digests again. So do the streams with no identity: they have no mark,
+    /// and a move is one of the times their base of a day ago catches up
+    /// (#391).
+    pub(crate) fn marks_moved(&self, identity: &str) {
+        let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        for viewer in [Viewer::Identity(identity.to_owned()), Viewer::Nobody] {
+            if let Some(sender) = marks.get(&viewer) {
+                sender.send_replace(());
+            }
+        }
     }
 
     /// Repository reads the task has finished since the daemon started.
@@ -701,6 +729,33 @@ mod tests {
         settled.settled = true;
         task.finish(finished(settled));
         assert!(!task.retry.contains_key(&repo), "a settled read ends them");
+    }
+
+    // #391: a move stays pending on its identity's channel and on the one
+    // for streams with no identity, and a channel nobody holds is dropped.
+    #[test]
+    fn a_mark_wakes_its_identity_and_whoever_has_none() {
+        let inbox = InboxWatch::default();
+        let identity = |id: &str| Viewer::Identity(id.to_owned());
+        let a = inbox.marks(&identity("a"));
+        let second = inbox.marks(&identity("a"));
+        let b = inbox.marks(&identity("b"));
+        let mut nobody = inbox.marks(&Viewer::Nobody);
+        let woken = |marks: &watch::Receiver<()>| marks.has_changed().unwrap();
+
+        inbox.marks_moved("a");
+        assert!(woken(&a) && woken(&second) && woken(&nobody) && !woken(&b));
+
+        // Another identity's move right after takes nothing from a's.
+        nobody.borrow_and_update();
+        inbox.marks_moved("b");
+        assert!(woken(&a) && woken(&b) && woken(&nobody));
+
+        drop((a, second, b, nobody));
+        for id in 0..100 {
+            drop(inbox.marks(&identity(&id.to_string())));
+        }
+        assert_eq!(inbox.marks.lock().unwrap().len(), 1);
     }
 
     #[test]

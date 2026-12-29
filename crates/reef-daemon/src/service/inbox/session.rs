@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use reef_api::v1::{self, WatchInboxResponse};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tonic::Status;
 
@@ -43,6 +43,7 @@ pub(crate) struct Start {
 /// Starts the stream's task; its frames arrive on the receiver.
 pub(crate) fn spawn(state: Arc<AppState>, start: Start) -> mpsc::Receiver<Frame> {
     let (tx, rx) = mpsc::channel(1);
+    let marks = state.inbox.marks(&start.viewer);
     tokio::spawn(async move {
         let Start {
             viewer,
@@ -58,6 +59,7 @@ pub(crate) fn spawn(state: Arc<AppState>, start: Start) -> mpsc::Receiver<Frame>
             viewer,
             named,
             watch,
+            marks,
             sent: BTreeMap::new(),
             frames: VecDeque::new(),
             synced: false,
@@ -90,6 +92,9 @@ struct Session {
     viewer: Viewer,
     named: Option<Vec<RepoId>>,
     watch: Watch,
+    /// Changes when a mark moves that wakes this stream
+    /// ([`super::watch::InboxWatch::marks`]).
+    marks: watch::Receiver<()>,
     keepalive: Duration,
     sent: BTreeMap<RepoId, Sent>,
     /// The rest of one difference, cut into frames.
@@ -135,7 +140,7 @@ impl Session {
                             return Err(board_ended(&self.state));
                         }
                     }
-                    changed = self.watch.marks.changed() => {
+                    changed = self.marks.changed() => {
                         if changed.is_err() {
                             return Err(shutting_down());
                         }
@@ -154,8 +159,8 @@ impl Session {
                 },
             };
             if self.frames.is_empty() {
-                marks_moved |= self.watch.marks.has_changed().unwrap_or(false);
-                self.watch.marks.borrow_and_update();
+                marks_moved |= self.marks.has_changed().unwrap_or(false);
+                self.marks.borrow_and_update();
                 let board = Arc::clone(&self.watch.board.borrow_and_update());
                 whole = self.complete(&board);
                 let changes = self.changes(&board, std::mem::take(&mut marks_moved)).await;
@@ -214,6 +219,8 @@ impl Session {
                 continue;
             }
             let (items, left) = board::diff(sent.map(|sent| &*sent.board), now);
+            #[cfg(feature = "testing")]
+            self.state.inbox.digest_read(*repo);
             let (landed, digest_error) =
                 match super::digest(&self.state, *repo, &self.viewer, None, Some(&now.subjects))
                     .await
@@ -294,8 +301,6 @@ impl Session {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use tokio::sync::watch;
-
     use super::*;
     use crate::testing::TestDaemon;
 
@@ -339,7 +344,7 @@ mod tests {
         let start = Start {
             viewer: Viewer::Nobody,
             named: None,
-            watch: state.inbox.of(read),
+            watch: Watch::of(read),
             slot: state.subscriptions.admit(usize::MAX).unwrap(),
             raise_epoch: String::new(),
         };
@@ -390,7 +395,7 @@ mod tests {
         let start = Start {
             viewer: Viewer::Nobody,
             named: None,
-            watch: state.inbox.of(read),
+            watch: Watch::of(read),
             slot: state.subscriptions.admit(usize::MAX).unwrap(),
             raise_epoch: "epoch".to_owned(),
         };

@@ -18,7 +18,7 @@ use reef_api::v1::{
     self, CommentKind, CreateCommentRequest, CreateIdentityRequest, DescribeChangeRequest,
     EditFilesRequest, FileEdit, GetInboxRequest, GetStatusRequest, HelpInput, HelpReason,
     IdentityKind, InboxMark, InboxReason, LandChangeRequest, MarkInboxSeenRequest, RemoteScope,
-    TransitionChangeRequest, edit_files_request, file_edit,
+    TransitionChangeRequest, WatchInboxRequest, WatchInboxResponse, edit_files_request, file_edit,
 };
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
@@ -1020,6 +1020,165 @@ async fn remote_client(
         token: Some(Token::new(&created.secret)),
     };
     Client::connect_remote(&target).await.unwrap()
+}
+
+/// A `WatchInbox` stream of every repository, past its first inbox.
+async fn watching(client: &Client) -> tonic::Streaming<WatchInboxResponse> {
+    let mut stream = client
+        .watch_inbox(WatchInboxRequest::default())
+        .await
+        .unwrap();
+    frame_until(&mut stream, "the first inbox", |frame| frame.synced).await;
+    stream
+}
+
+/// Reads `stream` until `found` holds of a frame, and returns that frame.
+async fn frame_until(
+    stream: &mut tonic::Streaming<WatchInboxResponse>,
+    what: &str,
+    found: impl Fn(&WatchInboxResponse) -> bool,
+) -> WatchInboxResponse {
+    let read = async {
+        loop {
+            let frame = stream.message().await.unwrap().expect("the stream is open");
+            if found(&frame) {
+                return frame;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .unwrap_or_else(|_| panic!("never {what}"))
+}
+
+// #391: a mark makes no other identity's stream read a digest. The help
+// request is the barrier: the frame that carries it comes from a pass that
+// began after the mark, and reads every digest that pass owes.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_identitys_mark_reads_no_digest() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, PERMISSIVE).await;
+    let other = daemon.tmp.path().join("other");
+    let at = other.clone();
+    tokio::task::spawn_blocking(move || {
+        reef_daemon::testing::init_synthetic_repo(&at, Preset::Small);
+    })
+    .await
+    .unwrap();
+    let quiet = client
+        .register_repository(&other, v1::IfNotJj::Fail)
+        .await
+        .unwrap()
+        .repository
+        .unwrap()
+        .id;
+    let draft = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    let alice = remote_client(&daemon, "linked", RemoteScope::Write, "alice").await;
+    let mut mine = watching(client).await;
+    let inbox = &daemon.handle.state().inbox;
+    let read = inbox.digest_reads(quiet.parse().unwrap());
+
+    // A first mark always moves.
+    alice
+        .mark_inbox_seen(MarkInboxSeenRequest {
+            marks: vec![InboxMark {
+                repo: quiet.clone(),
+                seq: 0,
+            }],
+        })
+        .await
+        .unwrap();
+    let asked = client
+        .create_comment(CreateCommentRequest {
+            repo: repo.id.clone(),
+            revision: draft.commit_id.clone(),
+            kind: CommentKind::HelpRequest.into(),
+            text: "Which format?".to_owned(),
+            help: Some(HelpInput {
+                reason: HelpReason::Decision.into(),
+                tried: "read the docs".to_owned(),
+                question: "TOML or YAML?".to_owned(),
+                ..HelpInput::default()
+            }),
+            client_session: "agent-a".to_owned(),
+            ..CreateCommentRequest::default()
+        })
+        .await
+        .unwrap()
+        .comment
+        .unwrap();
+    let key = format!("help:{}:{}", repo.id, asked.id);
+    frame_until(&mut mine, "the help request", |frame| {
+        frame
+            .sections
+            .iter()
+            .any(|section| section.items.iter().any(|item| item.key == key))
+    })
+    .await;
+    assert_eq!(
+        inbox.digest_reads(quiet.parse().unwrap()),
+        read,
+        "alice's mark made the default person's stream read"
+    );
+}
+
+// #391: every stream of the identity that marked reads the digest `GetInbox`
+// does, and two identities marking back to back each reach their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_reaches_every_stream_of_its_identity() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, PERMISSIVE).await;
+    let change = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, &repo.id, &change).await;
+    client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let read = inbox_until(client, &[&repo.id], "the landing is counted", |read| {
+        read.sections[0]
+            .landed
+            .as_ref()
+            .is_some_and(|landed| landed.count == 1)
+    })
+    .await;
+    let through = read.sections[0].landed.as_ref().unwrap().through_seq;
+
+    let alice = remote_client(&daemon, "linked", RemoteScope::Write, "alice").await;
+    let mut streams = [
+        watching(client).await,
+        watching(client).await,
+        watching(&alice).await,
+    ];
+    let mark = MarkInboxSeenRequest {
+        marks: vec![InboxMark {
+            repo: repo.id.clone(),
+            seq: through,
+        }],
+    };
+    client.mark_inbox_seen(mark.clone()).await.unwrap();
+    alice.mark_inbox_seen(mark).await.unwrap();
+
+    let seen_by = [client, client, &alice];
+    for (stream, caller) in streams.iter_mut().zip(seen_by) {
+        let frame = frame_until(stream, "its own mark's digest", |frame| {
+            frame.sections.iter().any(|section| {
+                section
+                    .landed
+                    .as_ref()
+                    .is_some_and(|landed| landed.from_mark)
+            })
+        })
+        .await;
+        let read = caller.get_inbox(GetInboxRequest::default()).await.unwrap();
+        assert_eq!(frame.sections[0].landed, read.sections[0].landed);
+    }
 }
 
 /// R3.29 test 20, through the daemon: an escalation is one item, the
