@@ -346,12 +346,13 @@ async fn in_time<T>(step: impl Future<Output = io::Result<T>>) -> io::Result<T> 
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
-/// What `connect` makes of the first of `addresses` it reaches, or why the
-/// last one was not reached.
+/// What `connect` makes of the first address it reaches among those `lookup`
+/// answers, or why the last one was not reached.
 async fn first_reached<T, F: Future<Output = io::Result<T>>>(
-    addresses: impl IntoIterator<Item = SocketAddr>,
+    lookup: impl Future<Output = io::Result<impl IntoIterator<Item = SocketAddr>>>,
     connect: impl Fn(SocketAddr) -> F,
 ) -> io::Result<T> {
+    let addresses = in_time(lookup).await?;
     let mut failed = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
     for address in addresses {
         match in_time(connect(address)).await {
@@ -374,10 +375,8 @@ pub async fn tls_connect(
     let (config, seen) = client_config(pin).map_err(Ok)?;
     let server_name = ServerName::try_from(url.host.clone())
         .map_err(|error| Err(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
-    let addresses = in_time(tokio::net::lookup_host((url.host.as_str(), url.port)))
-        .await
-        .map_err(Err)?;
-    let tcp = first_reached(addresses, tokio::net::TcpStream::connect)
+    let lookup = tokio::net::lookup_host((url.host.as_str(), url.port));
+    let tcp = first_reached(lookup, tokio::net::TcpStream::connect)
         .await
         .map_err(Err)?;
     tcp.set_nodelay(true).ok();
@@ -681,7 +680,7 @@ mod tests {
     async fn an_address_that_never_answers_does_not_use_up_the_next_ones_time() {
         let [dead, live] = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
         let started = tokio::time::Instant::now();
-        let reached = first_reached([dead, live], |address| async move {
+        let reached = first_reached(async { Ok([dead, live]) }, |address| async move {
             if address == dead {
                 std::future::pending::<()>().await;
             }
@@ -694,15 +693,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_name_lookup_that_never_answers_is_given_up() {
+        let lookup = std::future::pending::<io::Result<[SocketAddr; 0]>>();
+        let reached = first_reached(lookup, |_| async { Ok(()) });
+        let ended = tokio::time::timeout(Duration::from_secs(120), reached).await;
+        let error = ended.expect("given up").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    // The clock is paused only once the peer has the client's first byte: a
+    // paused clock jumps while a connection is still being made, which would
+    // end the call on the address's limit instead.
+    #[tokio::test]
     async fn a_peer_that_never_answers_the_handshake_is_given_up() {
+        use tokio::io::AsyncReadExt as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = RemoteUrl {
             host: "127.0.0.1".to_owned(),
             port: listener.local_addr().unwrap().port(),
         };
         let pin = format!("sha256:{}", "0".repeat(64));
-        let ended = tokio::time::timeout(Duration::from_secs(120), tls_connect(&url, Some(&pin)));
-        match ended.await.expect("given up") {
+        let connecting = tokio::spawn(async move { tls_connect(&url, Some(&pin)).await });
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.read_exact(&mut [0]).await.unwrap();
+        tokio::time::pause();
+        let ended = tokio::time::timeout(Duration::from_secs(120), connecting).await;
+        match ended.expect("given up").unwrap() {
             Err(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
             other => panic!("{other:?}"),
         }

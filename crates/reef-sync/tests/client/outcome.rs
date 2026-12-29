@@ -128,6 +128,31 @@ async fn a_resend_that_finds_everything_done_is_success_without_a_log() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_last_reading_of_the_log_hides_no_restored_or_rolled_back_store() {
+    let restored = v1::ListStoreOperationsResponse {
+        epoch: 2,
+        ..page(2, Vec::new())
+    };
+    for (last, name) in [(restored, "restored"), (page(0, Vec::new()), "rolled back")] {
+        let (ended, sent) = resent(done, move |sent| {
+            Ok(if sent < 2 {
+                page(1, Vec::new())
+            } else {
+                last.clone()
+            })
+        })
+        .await;
+        let told = match &ended {
+            Err(SyncError::StoreRestored { epoch: 2 }) => "restored",
+            Err(SyncError::StoreRolledBack { .. }) => "rolled back",
+            _ => "neither",
+        };
+        assert_eq!(told, name, "{ended:?}");
+        assert_eq!(sent, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_budget_spent_on_silence_leaves_the_outcome_unknown() {
     let script = Script {
         update_refs: Box::new(|_| Reply {

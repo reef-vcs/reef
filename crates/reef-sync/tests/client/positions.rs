@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use reef_store_testing::conformance::Control as _;
 use reef_sync::{MemoryPositions, Position, PositionBook, Repository, SyncError};
+use tonic::Status;
 
-use crate::fake::{Fake, REPOSITORY, Reply, Script, ok, repository};
-use crate::support::{Fixture, apply, bookmark, connect, fixture, ticker, upload};
+use crate::fake::{Fake, REPOSITORY, Reply, Script, fail, ok, repository};
+use crate::support::{Fixture, apply, bookmark, commit, connect, fixture, ticker, upload};
 
 pub(crate) async fn open_with(fake: &Fake, positions: Arc<MemoryPositions>) -> Repository {
     connect(&fake.url, &fake.pin)
@@ -28,6 +29,42 @@ pub(crate) async fn open(script: Script) -> (Fake, Repository) {
 
 fn at(epoch: u64, sequence: u64) -> Position {
     Position { epoch, sequence }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_of_the_log_moves_the_saved_position_forward() {
+    ticker();
+    let fake = Fake::start(Script {
+        list_store_operations: Box::new(|_| ok(crate::short_log::page(5, Vec::new()))),
+        ..Script::default()
+    })
+    .await;
+    let positions = Arc::new(MemoryPositions::default());
+    let repository = open_with(&fake, Arc::clone(&positions)).await;
+    repository.list_store_operations(0).await.expect("listed");
+    assert_eq!(positions.saved().expect("read"), Some(at(1, 5)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_position_of_a_log_that_settled_a_call_is_saved() {
+    ticker();
+    let (old, new) = (commit(1).0, commit(2).0);
+    let ours = crate::short_log::changed(2, "main", Some(old), Some(new));
+    let fake = Fake::start(Script {
+        get_repository: Box::new(|_| ok(repository(1))),
+        update_refs: Box::new(|_| fail(Status::unavailable("lost"))),
+        // Further than the head `GetRepository` answered.
+        list_store_operations: Box::new(move |_| ok(crate::short_log::page(4, vec![ours.clone()]))),
+        ..Script::default()
+    })
+    .await;
+    let positions = Arc::new(MemoryPositions::default());
+    let repository = open_with(&fake, Arc::clone(&positions)).await;
+    repository
+        .update_refs(&[bookmark("main", Some(old), Some(new))], "", "")
+        .await
+        .expect("applied");
+    assert_eq!(positions.saved().expect("read"), Some(at(1, 4)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -87,7 +124,7 @@ async fn a_store_going_back_within_an_epoch_is_rolled_back() {
             .await
             .expect_err("refs"),
     );
-    let update = [bookmark("main", None, Some(crate::support::commit(1).0))];
+    let update = [bookmark("main", None, Some(commit(1).0))];
     rolled_back(
         fixture
             .repository
@@ -165,7 +202,7 @@ async fn a_store_going_back_while_a_lost_update_is_settled_stops_it() {
         let [b] = upload(&fixture.repository, [2]).await;
         // GetRepository, then the UpdateRefs whose answer is lost.
         fixture.memory.lose_answer(2);
-        let update = [bookmark("main", Some(crate::support::commit(1).0), Some(b))];
+        let update = [bookmark("main", Some(commit(1).0), Some(b))];
         let repository = fixture.repository.clone();
         let call = tokio::spawn(async move { repository.update_refs(&update, "", "").await });
         tokio::time::sleep(Duration::from_millis(500)).await;
