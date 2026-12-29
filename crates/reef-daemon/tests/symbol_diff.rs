@@ -996,6 +996,13 @@ async fn on_demand() {
         )
         .await;
     fx.state().symbols.set_call_site_wait(Duration::ZERO);
+    // The request starts the new tree's pass for its call sites, which
+    // extracts every other file into the same counter (#745).
+    let (_held, release) = fx
+        .state()
+        .symbols
+        .hold_next_pass(fx.repo.parse().unwrap())
+        .unwrap();
     let extracted = fx.state().symbols.extracted();
     let diff = fx.symbols(&before, &after).await;
     assert_eq!(
@@ -1014,6 +1021,7 @@ async fn on_demand() {
         .unwrap();
     assert_ne!(to_index.state(), SymbolIndexState::Complete);
 
+    drop(release);
     fx.index(&after).await;
     let diff = fx.symbols(&before, &after).await;
     assert_eq!(
